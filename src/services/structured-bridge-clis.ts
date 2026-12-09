@@ -3,9 +3,15 @@
  * bridge (CodexBridgeQueue path in the worker).
  *
  * Split intentionally:
- *   - ALWAYS: harvested whenever the CLI is botmux-spawned (or adopted)
- *   - CURSOR: adopt-only — botmux-spawned cursor replies via `botmux send`,
- *     so the transcript bridge stays off outside adopt mode
+ *   - ALWAYS: harvested whenever the CLI is botmux-spawned (or adopted).
+ *     cursor rides the same always-on fallback as codex since #932: a
+ *     botmux-spawned cursor turn that forgets `botmux send` is harvested from
+ *     its agent-transcript JSONL, and the send-marker gate in
+ *     bridge-fallback-gate.ts suppresses the transcript emit when the model
+ *     did send — exactly like the other structured CLIs.
+ *   - ZERO_PROMPT: additional drivers enabled by zero-prompt. Antigravity's
+ *     ordinary terminal fallback also needs a runtime backend check in
+ *     turn-terminal-capability.ts.
  *
  * File-path resolution for JSONL-style bridges lives in
  * `resolveFileBridgePath` (same module family, worker-facing). Hermes/MTR
@@ -26,6 +32,21 @@ export const STRUCTURED_BRIDGE_ALWAYS_CLI_IDS = [
   'oh-my-pi',
   'ebsd',
   'grok',
+  'cursor',
+  // Doubao has no CLI-NATIVE reply channel (no machine-readable stdout or
+  // first-class send integration): its final answer comes from its own
+  // trajectory.jsonl, so the bridge is always-on for spawned sessions. The
+  // generic `botmux send` command is still on PATH and the model can execute
+  // it (that is precisely why send is not the default — the account-wide
+  // resident service process misattributes it, see defaultReplyDeliveryFor).
+  // Like coco/cursor it lacks a complete interrupted/error terminal contract
+  // and stays OUT of the lifecycle-blocking list.
+  'doubao',
+  'nca',
+  // CodeBuddy Code: user / final records in its session JSONL; a turn ends on
+  // `turn-metrics` or an incomplete assistant record. No complete terminal
+  // contract for every abort shape, so it stays out of the lifecycle-blocking list.
+  'codebuddy',
 ] as const satisfies readonly CliId[];
 
 /** Adopt must forward pid/cwd/cliSessionId for these (CLIs whose worker
@@ -46,14 +67,44 @@ export const STRUCTURED_BRIDGE_ADOPT_CLI_IDS = [
   'pi',
   'grok',
   'cursor',
+  'antigravity',
 ] as const satisfies readonly CliId[];
+
+export const STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS = ['opencode2'] as const satisfies readonly CliId[];
+const SPAWN_ONLY_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS);
+
+export function isStructuredBridgeSpawnOnlyCli(cliId: string | undefined): boolean {
+  return !!cliId && SPAWN_ONLY_SET.has(cliId);
+}
 
 const ALWAYS_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS);
 const ADOPT_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ADOPT_CLI_IDS);
 
+/** Additional CLIs supported by zero-prompt injection (`promptInjection: 'none'`).
+ *  Antigravity has an append-only local transcript that can be distilled to
+ *  the user → assistant_final shape:
+ *
+ *   - antigravity: `brain/<id>/.system_generated/logs/transcript.jsonl`
+ *     (`drainAntigravityTranscript`). Adopted processes use the same reader.
+ *
+ *  cursor USED to be listed here; it now rides the ALWAYS fallback (#932) —
+ *  its send-marker gate makes zero-prompt vs ordinary mode irrelevant.
+ *
+ *  Neither driver has a complete interrupted/error terminal contract, so it
+ *  stays OUT of STRUCTURED_BRIDGE_LIFECYCLE_BLOCKING_CLI_IDS — the screen-ready
+ *  heuristic keeps owning turn boundaries. */
+export const STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS = [
+  'antigravity',
+] as const satisfies readonly CliId[];
+
+const ZERO_PROMPT_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS);
+
 /** Drivers whose transcript contract exposes every terminal edge needed for a
  *  strong started-turn status gate. Codex has final_answer plus explicit
- *  turn_aborted parsing. Pi's drainPiTranscript closes a turn on
+ *  turn_aborted parsing. TRAE has task_complete (including error) and
+ *  turn_aborted; intermediate assistant messages are not terminal records.
+ *  Keep its caller authority alive through quiet tool/model waits too.
+ *  Pi's drainPiTranscript closes a turn on
  *  stop/length-without-toolcall and on the hard error/aborted edges (verified
  *  against pi 0.84.2: `terminate:true` is still not persisted and the newer
  *  pending/deferred StopReasons never reach the session JSONL), so a started
@@ -74,7 +125,9 @@ const ADOPT_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_ADOPT_CLI_IDS);
  *  use the queue for attribution, but their interrupted/error shapes are not
  *  yet complete enough to let a started turn suppress screen-ready forever. */
 export const STRUCTURED_BRIDGE_LIFECYCLE_BLOCKING_CLI_IDS = [
+  'opencode2',
   'codex',
+  'traex',
   'pi',
   'oh-my-pi',
   'ebsd',
@@ -87,15 +140,41 @@ export function isStructuredBridgeLifecycleBlockingCli(cliId: string | undefined
   return !!cliId && LIFECYCLE_BLOCKING_SET.has(cliId);
 }
 
-/** Worker `codexBridgeFallbackActive` — cursor only when adoptMode. */
+/** Static bridge eligibility. The worker also checks Antigravity's local
+ *  terminal capability before enabling fallback for an ordinary spawn. */
 export function isStructuredBridgeFallbackActive(
   cliId: string | undefined,
   adoptMode?: boolean,
+  /** The observing session runs with promptInjection:'none'. Antigravity's
+   *  bridge exists only with it. */
+  zeroPrompt?: boolean,
 ): boolean {
   if (!cliId) return false;
+  if (SPAWN_ONLY_SET.has(cliId)) return adoptMode !== true && zeroPrompt !== true;
   if (ALWAYS_SET.has(cliId)) return true;
-  if (cliId === 'cursor') return adoptMode === true;
+  if (cliId === 'antigravity') return adoptMode === true || zeroPrompt === true;
   return false;
+}
+
+/** Automatic final replies for botmux-spawned CLI sessions, WITHOUT an adopt
+ *  context: claude uses its own transcript bridge; the structured drivers that
+ *  are always on plus the zero-prompt-only CLIs above. The latter MUST still be
+ *  gated on promptInjection:'none' by the caller (see
+ *  core/prompt-injection.supportsZeroPromptInjection) — this predicate only
+ *  states that a harvestable transcript exists. */
+export function supportsZeroPromptStructuredBridge(cliId: string | undefined): boolean {
+  return !!cliId && (ALWAYS_SET.has(cliId) || ZERO_PROMPT_SET.has(cliId));
+}
+
+/** Automatic final replies for ordinary bot-spawned CLI sessions. Claude uses
+ * its own transcript bridge; AtomCode and Qoder CLI emit authoritative per-turn
+ * `final` control records over their runner OSC channel (not the disk-tailing
+ * structured bridge); the remaining drivers share the structured one. This
+ * predicate governs opting into `replyDelivery: transcript`. Antigravity keeps
+ * its ordinary send mode and can harvest a missing reply via the runtime
+ * fallback in turn-terminal-capability.ts. */
+export function supportsTranscriptReplyDelivery(cliId: string | undefined): boolean {
+  return cliId === 'claude-code' || cliId === 'atomcode' || cliId === 'qodercli' || (!!cliId && (ALWAYS_SET.has(cliId) || SPAWN_ONLY_SET.has(cliId)));
 }
 
 /** Daemon adopt path — forward transcript bind fields. */

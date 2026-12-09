@@ -12,7 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { isBunRuntime, nodeTsRunnerPrefix } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
@@ -92,6 +92,7 @@ function makeFixture(
   adoptTmuxTarget?: string,
   dormantTmux = false,
   wakeDaemonPort?: number,
+  pendingSnapshot = false,
 ): { root: string; dataDir: string } {
   const root = mkdtempSync(join(tmpdir(), 'botmux-picker-responsive-'));
   tempDirs.push(root);
@@ -160,9 +161,37 @@ function makeFixture(
       chmodSync(secretPath, 0o600);
     }
   }
-  // The picker (`botmux list`) reads the SQLite session store; these rows carry
-  // no larkAppId, so they belong in the flat legacy store `<dataDir>/sessions.db`.
-  seedPersistedSessionRows(dataDir, undefined, sessions);
+  if (pendingSnapshot) {
+    // R3 P2 shape: the newest row (cursor 0) is a pre-launch `/cli` selection.
+    // It carries a pending launch snapshot but NO top-level cliId/pid and NO
+    // backendType stamp, so sessionBackingInfo synthesizes the legacy tmux
+    // target (the undefined-backend compatibility path). A bot configured with
+    // backendType 'pty' would actually spawn PTY on wake; the picker must not
+    // offer the tmux "Enter 恢复并连接" action for this deferred-intent row.
+    const selectedId = `48000000-1111-2222-3333-444444444444`;
+    const selected = sessions[selectedId] as Record<string, unknown>;
+    delete selected.cliId;
+    delete selected.pid;
+    delete selected.backendType;
+    selected.cliLaunchSnapshot = { state: 'pending', cliId: 'codex' };
+    if (wakeDaemonPort !== undefined) {
+      selected.larkAppId = 'cli_test_wake';
+      const daemonDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(daemonDir, { recursive: true });
+      writeFileSync(join(daemonDir, 'cli_test_wake.json'), JSON.stringify({
+        larkAppId: 'cli_test_wake',
+        ipcPort: wakeDaemonPort,
+        lastHeartbeat: Date.now(),
+      }));
+      const configDir = join(root, '.botmux');
+      mkdirSync(configDir, { recursive: true });
+      const secretPath = join(configDir, '.dashboard-secret');
+      writeFileSync(secretPath, 'picker-wake-test-secret');
+      chmodSync(secretPath, 0o600);
+    }
+  }
+  // The picker (`botmux list`) enumerates per-bot SQLite stores.
+  seedPersistedSessionRows(dataDir, 'picker-app', sessions);
   return { root, dataDir };
 }
 
@@ -174,18 +203,16 @@ async function spawnPicker(
   adoptTmuxTarget?: string,
   dormantTmux = false,
   wakeDaemonPort?: number,
-): Promise<{
-  child: pty.IPty;
-  terminal: InstanceType<typeof Terminal>;
-  renderCount: () => number;
-  waitForRender: (minimum: number) => Promise<void>;
-}> {
+  startupDelayMs?: number,
+  pendingSnapshot = false,
+): Promise<AttachedPicker> {
   const fixture = makeFixture(
     multiBot,
     titleFor,
     adoptTmuxTarget,
     dormantTmux,
     wakeDaemonPort,
+    pendingSnapshot,
   );
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
@@ -203,32 +230,92 @@ async function spawnPicker(
   // Drive the picker with Node+tsx even under `bun test`. bun-as-PTY-child
   // produced a blank TUI (0 `botmux sessions` renders in 5s on CI Linux).
   const { command, prefixArgs } = nodeTsRunnerPrefix();
-  const child = pty.spawn(command, [...prefixArgs, CLI_PATH, 'list'], {
+  const launch = [command, ...prefixArgs, CLI_PATH, 'list'];
+  const [file, ...args] = startupDelayMs === undefined
+    ? launch
+    : ['/bin/sh', '-c', `sleep ${startupDelayMs / 1000} && exec "$@"`, 'sh', ...launch];
+  const child = pty.spawn(file, args, {
     cwd: join(TEST_DIR, '..'),
     env,
     cols,
     rows: 24,
     name: 'xterm-256color',
   });
+  const picker = attachPicker(child, cols, modern, command);
+  await picker.waitForRender(1);
+  return picker;
+}
+
+// render() writes the keybinding hints last, so their arrival is the
+// deterministic "this frame is fully painted" signal; the title is not.
+const FRAME_END = '↑/↓ 选择';
+
+interface AttachedPicker {
+  child: pty.IPty;
+  terminal: InstanceType<typeof Terminal>;
+  renderCount: () => number;
+  waitForRender: (minimum: number) => Promise<void>;
+  waitForOutput: (text: string) => Promise<void>;
+}
+
+/** Mirror a PTY child into a headless terminal and wait on what it paints.
+ *  Waits are event-driven and have no wall-clock deadline of their own: a cold
+ *  Node+tsx start of src/cli.ts takes ~1s on an idle machine but 6–7s on a
+ *  contended CI shard (#2455), and a fixed budget turned that into an
+ *  empty-screen failure. A child that exits fails the wait at once; a genuine
+ *  hang is still bounded by the test timeout. */
+function attachPicker(
+  child: pty.IPty,
+  cols: number,
+  modern: boolean,
+  label: string,
+): AttachedPicker {
   children.push(child);
   const terminal = makeTerminal(cols, modern);
   let raw = '';
+  let exit: { exitCode: number; signal?: number } | undefined;
   let writes = Promise.resolve();
+  const pending = new Set<() => void>();
+  const recheck = () => { for (const check of [...pending]) check(); };
   child.onData(data => {
     raw += data;
     writes = writes.then(() => new Promise<void>(resolve => terminal.write(data, resolve)));
+    recheck();
+  });
+  child.onExit(event => { exit = event; recheck(); });
+  // onTestFinished, not onTestFailed: bun:test exports only the former, and a
+  // named import it lacks fails the whole file at load, before runIf skips it.
+  onTestFinished(({ task }) => {
+    if (task.result?.state === 'fail') console.error(`picker output (${label}): ${JSON.stringify(raw.slice(-2000))}`);
   });
 
-  const renderCount = () => raw.split('botmux sessions').length - 1;
-  const waitForRender = async (minimum: number): Promise<void> => {
-    const deadline = Date.now() + 5_000;
-    while (renderCount() < minimum && Date.now() < deadline) await delay(20);
-    expect(renderCount(), `picker TUI was empty. command=${command} raw=${JSON.stringify(raw.slice(0, 800))}`).toBeGreaterThanOrEqual(minimum);
-    await delay(60);
-    await writes;
+  const waitUntil = (done: () => boolean, what: string) => new Promise<void>((resolve, reject) => {
+    const check = () => {
+      if (done()) {
+        pending.delete(check);
+        resolve();
+      } else if (exit) {
+        pending.delete(check);
+        reject(new Error(`picker exited (code ${exit.exitCode}, signal ${exit.signal ?? 0}) before ${what}: ${JSON.stringify(raw.slice(-800))}`));
+      }
+    };
+    pending.add(check);
+    check();
+  });
+  const renderCount = () => raw.split(FRAME_END).length - 1;
+  return {
+    child,
+    terminal,
+    renderCount,
+    waitForRender: async minimum => {
+      await waitUntil(() => renderCount() >= minimum, `painting frame ${minimum}`);
+      await writes;
+    },
+    waitForOutput: async text => {
+      await waitUntil(() => raw.includes(text), `writing ${JSON.stringify(text)}`);
+      await writes;
+    },
   };
-  await waitForRender(1);
-  return { child, terminal, renderCount, waitForRender };
 }
 
 function inspectScreen(terminal: InstanceType<typeof Terminal>): {
@@ -422,16 +509,12 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
       picker.child.write('\r');
       await picker.waitForRender(beforeWake + 1);
       expect(inspectScreen(picker.terminal).lines.some(line => line.includes('正在恢复 tmux'))).toBe(true);
-      await Promise.race([
-        requestStarted,
-        delay(2_000).then(() => { throw new Error('wake request did not reach test daemon'); }),
-      ]);
+      // Event-driven like the render waits: a contended runner can take longer
+      // than any fixed budget; a request that never comes fails the test timeout.
+      await requestStarted;
 
       picker.child.write('q');
-      await Promise.race([
-        exited,
-        delay(1_000).then(() => { throw new Error('picker did not exit after q'); }),
-      ]);
+      await exited;
       picker.terminal.dispose();
       const idx = children.indexOf(picker.child);
       if (idx >= 0) children.splice(idx, 1);
@@ -439,4 +522,102 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
+
+  // #2455: the first frame of a cold Node+tsx start took 6–7s on a contended
+  // CI shard and failed a fixed 5s budget with an empty screen. Starting the
+  // picker 6s late keeps that shape on every run, loaded or not.
+  it('waits for a picker that starts later than any fixed budget', async () => {
+    const picker = await spawnPicker(99, false, undefined, false, undefined, false, undefined, 6_000);
+    const screen = inspectScreen(picker.terminal);
+    expect(screen.lines[0]).toContain('botmux sessions  (1/48)');
+    expect(screen.lines.some(line => line.includes('❯') && line.includes('48000000'))).toBe(true);
+    await closePicker(picker.child, picker.terminal);
+  }, 30_000);
+
+  it('treats a frame as painted only once its keybinding hints arrive', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-picker-frame-'));
+    tempDirs.push(root);
+    const gate = join(root, 'rest-of-frame');
+    // A stand-in TUI that flushes the title, then the rest of the frame only
+    // once the test lets it: the frame is split exactly where a busy writer
+    // could split it.
+    const script = `
+      const fs = require('node:fs');
+      process.stdout.write('\\x1b[H\\x1b[J\\x1b[1m botmux sessions\\x1b[0m  (1/1)\\n\\n');
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(gate)})) return;
+        clearInterval(timer);
+        process.stdout.write('❯ 48000000 row\\n\\n\\x1b[2m${FRAME_END}  q 退出\\x1b[0m\\n');
+      }, 10);
+      setInterval(() => {}, 1000);
+    `;
+    const picker = attachPicker(pty.spawn(nodeTsRunnerPrefix().command, ['-e', script], {
+      cols: 80, rows: 24, name: 'xterm-256color',
+    }), 80, false, 'split-frame stand-in');
+    let painted = false;
+    const frame = picker.waitForRender(1).then(() => { painted = true; });
+    await picker.waitForOutput('botmux sessions');
+    expect(painted).toBe(false);
+
+    writeFileSync(gate, '');
+    await frame;
+    const screen = inspectScreen(picker.terminal);
+    expect(screen.lines.some(line => line.includes('48000000'))).toBe(true);
+    expect(screen.lines.some(line => line.includes(FRAME_END))).toBe(true);
+    await closePicker(picker.child, picker.terminal);
+  });
+
+  it('fails at once with the output when the picker exits before painting', async () => {
+    const picker = attachPicker(pty.spawn(nodeTsRunnerPrefix().command, [
+      '-e', `process.stdout.write('boom: picker cannot start\\n'); process.exit(3);`,
+    ], { cols: 80, rows: 24, name: 'xterm-256color' }), 80, false, 'crashing stand-in');
+    await expect(picker.waitForRender(1)).rejects.toThrow(/exited \(code 3[\s\S]*boom: picker cannot start/);
+  });
+
+  it('does not offer wake/attach for a pending cliLaunchSnapshot row without a backend stamp', async () => {
+    // R3 P2 regression: broadening isRealManagedSession for prune protection
+    // also flipped canWake for this row, because sessionBackingInfo synthesizes
+    // a legacy tmux target when backendType is undefined. The wake eligibility
+    // predicate must stay transcript-backed (no snapshot inheritance).
+    const picker = await spawnPicker(120, false, undefined, false, undefined, false, undefined, undefined, true);
+    const screen = inspectScreen(picker.terminal);
+    // Cursor 0 is the newest seeded row (id prefix 48000000, title session-48).
+    expect(screen.lines.some(line => line.includes('❯') && line.includes('48000000'))).toBe(true);
+    expect(screen.lines.some(line => line.includes('session-48'))).toBe(true);
+    // The wrong wake offer (ba9ff7fe rendered `-（Enter 恢复并连接）`).
+    expect(screen.lines.some(line => line.includes('Enter 恢复并连接'))).toBe(false);
+    expect(screen.lines.some(line => line.includes('⏎ 恢复'))).toBe(false);
+    // The row is classified as not connectable instead.
+    expect(screen.lines.some(line => line.includes('不可连接'))).toBe(true);
+    await closePicker(picker.child, picker.terminal);
+  }, 30_000);
+
+  it('shows the no-backend flash and sends no wake request on Enter for a pending snapshot row', async () => {
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(`${req.method} ${req.url ?? ''}`);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test daemon did not bind a TCP port');
+    try {
+      const picker = await spawnPicker(120, false, undefined, false, undefined, false, address.port, undefined, true);
+      await picker.waitForRender(1);
+      picker.child.write('\r');
+      // The fixed no-action branch paints this flash synchronously; event-driven
+      // wait avoids a fixed-budget race with the contended cold CLI start.
+      await picker.waitForOutput('该会话没有可连接的持久后端');
+      // Let any wrongly-issued wake request leave the process (under the bug the
+      // POST is dispatched within milliseconds of Enter).
+      await delay(1_000);
+      expect(requests.some(request => request.includes('/wake'))).toBe(false);
+      await closePicker(picker.child, picker.terminal);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
 });

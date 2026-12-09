@@ -12,6 +12,10 @@
  * Both were invisible to `capabilities --json`. This script exercises the
  * layers that carry real risk under `bun build --compile`:
  *
+ *   0. screenshot     — the real terminal renderer encodes a PNG without an
+ *                       external native library or node_modules in its cwd.
+ *      statusline     — the short-lived hook writes a snapshot and forwards
+ *                       the original pipe bytes with the user command's exit.
  *   1. capabilities   — CLI graph loads at all (cheap canary, kept).
  *   1b. version       — the binary reports its own version rather than the
  *                       `unknown` sentinel. Compiled mode has no package.json on
@@ -63,8 +67,10 @@ if (!existsSync(binary)) {
 const PORTS = { ipc: 19950, proxy: 19800, dashboard: 19891 };
 const DASHBOARD_ONLINE_TIMEOUT_MS = 30_000;
 /** Separate budget for "the HTTP listener is bound": fleet-state `online` only
- *  proves the process spawned, so this waits on the socket after that. */
-const DASHBOARD_HTTP_TIMEOUT_MS = 20_000;
+ *  proves the process spawned, so this waits on the socket after that. ARM64
+ *  musl release runners have taken longer than 20s to load the compiled binary
+ *  and bind the listener, so keep enough headroom for the slow shipped leg. */
+const DASHBOARD_HTTP_TIMEOUT_MS = 40_000;
 
 const home = mkdtempSync(join(tmpdir(), 'botmux-bun-smoke-'));
 mkdirSync(join(home, '.botmux'), { recursive: true });
@@ -86,6 +92,7 @@ const inheritedEnv = Object.fromEntries(
 );
 const childEnv = {
   ...inheritedEnv,
+  BOTMUX_TOPIC_SEARCH: '1',
   HOME: home,
   BOTMUX_DAEMON_IPC_BASE_PORT: String(PORTS.ipc),
   BOTMUX_WEB_PROXY_BASE_PORT: String(PORTS.proxy),
@@ -203,6 +210,60 @@ if (process.platform === 'darwin') {
   }
 }
 
+try {
+  const screenshotPath = join(home, 'screenshot.png');
+  execFileSync(binary, ['__screenshot-smoke', screenshotPath], {
+    cwd: home,
+    env: { ...childEnv, NAPI_RS_NATIVE_LIBRARY_PATH: '', NODE_PATH: '' },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  const png = readFileSync(screenshotPath);
+  if (png.length < 33 || !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      || png.toString('ascii', 12, 16) !== 'IHDR' || png.readUInt32BE(16) === 0 || png.readUInt32BE(20) === 0) {
+    fail('screenshot', 'the compiled screenshot renderer did not produce a valid PNG');
+  }
+  console.log(`smoke: ✅ screenshot — ${png.readUInt32BE(16)}×${png.readUInt32BE(20)} PNG (${png.length} bytes), no external native override`);
+} catch (error) {
+  fail('screenshot', `compiled terminal PNG rendering failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+try {
+  const dataDir = join(home, '.botmux', 'data');
+  const input = Buffer.from(JSON.stringify({
+    session_id: 'claude-smoke',
+    context_window: { used_percentage: 27, context_window_size: 200_000 },
+    model: { id: 'smoke-model' },
+    message: '原始输入',
+  }) + '\n');
+  const hook = spawnSync(binary, ['statusline'], {
+    cwd: home,
+    env: {
+      ...childEnv,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'compiled-smoke',
+      BOTMUX_STATUSLINE_GEN: 'compiled-smoke-generation',
+      BOTMUX_STATUSLINE_CHAIN: 'cat; printf "%s" "${BUN_JSC_numberOfGCMarkers-}${BUN_JSC_useConcurrentJIT-}"; exit 3',
+      BUN_JSC_numberOfGCMarkers: '1',
+      BUN_JSC_useConcurrentJIT: 'false',
+    },
+    input,
+    timeout: 20_000,
+  });
+  if (hook.error || hook.status !== 3 || !hook.stdout?.equals(input)) {
+    fail('statusline', `input or exit changed (status=${hook.status}, error=${hook.error?.message ?? ''}, stderr=${hook.stderr ?? ''})`);
+  }
+  const snapshot = JSON.parse(readFileSync(join(dataDir, 'statusline', 'compiled-smoke', 'latest.json'), 'utf8'));
+  if (snapshot.claudeSessionId !== 'claude-smoke' || snapshot.contextPercent !== 27
+      || snapshot.contextWindowTokens !== 200_000 || snapshot.model !== 'smoke-model'
+      || snapshot.launchGen !== 'compiled-smoke-generation') {
+    fail('statusline', 'compiled statusline wrote an unexpected snapshot');
+  }
+  console.log('smoke: ✅ statusline — exact incoming bytes, chain exit code, snapshot and launch generation');
+} catch (error) {
+  fail('statusline', error instanceof Error ? error.message : String(error));
+}
+
 // ── 1. capabilities: the CLI graph loads ─────────────────────────────────────
 // Run from a scratch cwd with NO node_modules so a missing native/embedded
 // module surfaces here instead of being masked by a sibling install.
@@ -281,7 +342,8 @@ try {
   const pluginState = join(home, '.botmux', 'plugin-supervisor', 'state.json');
   const emptyPath = join(home, 'empty-path');
   mkdirSync(emptyPath);
-  const pluginEnv = { ...childEnv, PATH: emptyPath };
+  const pluginEnv = { ...childEnv, PATH: emptyPath, SYNTH_PARENT_TOKEN: 'synthetic-parent', SYNTH_EMPTY_PASSWORD: '' };
+  writeFileSync(join(home, '.botmux', '.env'), 'SYNTH_HOME_FILE_TOKEN=synthetic-home\n');
   mkdirSync(join(plugin, 'dist', 'service'), { recursive: true });
   writeFileSync(join(plugin, 'package.json'), JSON.stringify({
     name: '@botmux-ai/plugin-binary-smoke', version: '1.0.0', keywords: ['botmux-plugin'],
@@ -290,11 +352,17 @@ try {
   writeFileSync(join(plugin, 'dist', 'package.json'), '{"type":"commonjs"}');
   writeFileSync(join(plugin, 'dist', 'service', 'index.js'), `module.exports = {
     pm2: { script: './service/server.cjs', args: ['argument with spaces'], killTimeoutMs: 500,
-      env: { SMOKE_MARKER: ${JSON.stringify(marker)} } }
+      env: { SMOKE_MARKER: ${JSON.stringify(marker)}, SMOKE_ENV_POLICY: 'all', SYNTH_OWN_TOKEN: 'synthetic-own' } }
   };`);
   writeFileSync(join(plugin, 'dist', 'service', 'server.cjs'), `
     if (process.env.BUN_BE_BUN !== undefined) throw new Error('bootstrap env leaked');
     if (require.main !== module) throw new Error('service is not the main module');
+    if (process.env.SYNTH_OWN_TOKEN !== 'synthetic-own') throw new Error('explicit service env lost');
+    const isolated = process.env.SMOKE_ENV_POLICY === 'system';
+    for (const key of ['SYNTH_PARENT_TOKEN','SYNTH_EMPTY_PASSWORD','SYNTH_HOME_FILE_TOKEN','SYNTH_CWD_FILE_TOKEN']) {
+      if (isolated && Object.hasOwn(process.env,key)) throw new Error('ambient env reached isolated service');
+      if (!isolated && !Object.hasOwn(process.env,key)) throw new Error('legacy env compatibility lost');
+    }
     const nested = require('node:child_process').execFileSync(process.execPath, ['capabilities', '--json'],
       { encoding: 'utf8', timeout: 5000 });
     JSON.parse(nested); // nested botmux must not enter Bun CLI or print help
@@ -329,25 +397,50 @@ try {
   cli(['install', plugin]);
   cli(['service', 'status']);
   if (existsSync(pluginState)) throw new Error('install/status started a supervisor');
+  writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
   cli(['service', 'start', 'binary-smoke']);
   const firstPid = await ready();
   pluginSupervisorPid = JSON.parse(readFileSync(pluginState, 'utf8')).supervisorPid;
   cli(['uninstall', 'binary-smoke'], 1); // runtime must remain intact while live
   cli(['service', 'stop', 'binary-smoke']);
   if (alive(firstPid)) throw new Error('stop returned with a live service');
+  // The same plugin opts into the generic parent boundary; other plugins keep
+  // the legacy behavior verified above. No host plugin-id special case exists.
+  const definitionFile = join(plugin, 'dist', 'service', 'index.js');
+  writeFileSync(definitionFile, readFileSync(definitionFile, 'utf8')
+    .replace("pm2: { script:", "pm2: { envInheritance: 'system', script:")
+    .replace("SMOKE_ENV_POLICY: 'all'", "SMOKE_ENV_POLICY: 'system'"));
   cli(['install', plugin]); // stopped service permits replacement
+  writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
   cli(['service', 'start', 'binary-smoke']);
-  const secondPid = await ready(firstPid);
+  let secondPid = await ready(firstPid);
+  process.kill(secondPid, 'SIGKILL');
+  secondPid = await ready(secondPid); // automatic restart repeats the boundary
+  cli(['service', 'stop', 'binary-smoke']);
+  // Keep the recognized-JS check above, then exercise the same policy through
+  // an extensionless Bun shebang. PATH is still empty: only the embedded Bun
+  // can run this service, and the preload must preserve argv/require.main.
+  writeFileSync(definitionFile, readFileSync(definitionFile, 'utf8')
+    .replace("script: './service/server.cjs'", "script: './service/run'"));
+  const shebangService = join(plugin, 'dist', 'service', 'run');
+  writeFileSync(shebangService, `#!/usr/bin/env -S bun --\n${readFileSync(join(plugin, 'dist', 'service', 'server.cjs'), 'utf8')}`);
+  chmodSync(shebangService, 0o755);
+  cli(['install', plugin]);
+  writeFileSync(join(home, '.botmux', 'plugins', 'binary-smoke', 'dist', '.env'), 'SYNTH_CWD_FILE_TOKEN=synthetic-cwd\n');
+  cli(['service', 'start', 'binary-smoke']);
+  let thirdPid = await ready(secondPid);
+  process.kill(thirdPid, 'SIGKILL');
+  thirdPid = await ready(thirdPid); // persisted shebang launch repeats the boundary
   cli(['service', 'stop', 'binary-smoke']);
   cli(['uninstall', 'binary-smoke']);
   await delay(750);
-  if (alive(secondPid) || JSON.parse(readFileSync(pluginState, 'utf8')).procs.length !== 0) {
+  if (alive(secondPid) || alive(thirdPid) || JSON.parse(readFileSync(pluginState, 'utf8')).procs.length !== 0) {
     throw new Error('uninstall left a process or restartable member');
   }
   if ([join(home, '.botmux', 'pm2'), join(home, '.pm2')].some(dir => existsSync(join(dir, 'pm2.pid')))) {
     throw new Error('plugin lifecycle created PM2');
   }
-  console.log('smoke: ✅ plugin service — install/start/HTTP/guard/stop/update/uninstall without PM2');
+  console.log('smoke: ✅ plugin service — install/start/HTTP/env-policy/shebang/restart/guard/stop/update/uninstall without PM2');
 
   process.kill(pluginSupervisorPid, 'SIGTERM');
   const shutdownDeadline = Date.now() + 5_000;
@@ -423,6 +516,34 @@ if ((row.restarts ?? 0) > 0) {
 }
 console.log('smoke: ✅ dashboard — booted clean (0 restarts), embedded modules resolve');
 
+const topicDeadline = Date.now() + DASHBOARD_ONLINE_TIMEOUT_MS;
+let topicRow;
+let topicReady = false;
+while (Date.now() < topicDeadline) {
+  try { topicRow = JSON.parse(readFileSync(statePath,'utf8')).procs.find(p => p.name === 'topic-index'); } catch {}
+  try {
+    const status = JSON.parse(execFileSync(binary,['topic','status'],{ cwd: home,env: childEnv,encoding: 'utf8',timeout: 5000,stdio: ['ignore','pipe','pipe'] }));
+    topicReady = status.available && status.index.lastSyncAt !== null && status.engine.fts5Trigram;
+  } catch {}
+  if (topicReady && topicRow?.status === 'online' && topicRow.pid > 0 && alive(topicRow.pid)) break;
+  await delay(250);
+}
+if (!topicReady || topicRow?.status !== 'online' || !alive(topicRow.pid) || topicRow.restarts !== 0) {
+  fail('topic-index',`expected online with zero restarts: ${JSON.stringify(topicRow)}`);
+}
+console.log('smoke: ✅ topic-index — online, 0 restarts');
+const queryResultPath = join(home,'topic-query-result.json');
+execFileSync(binary,['__topic-search-query',queryResultPath],{
+  cwd: home,env: childEnv,encoding: 'utf8',timeout: 5000,
+  input: JSON.stringify({ dataDir: join(home,'.botmux','data'),request: { query: 'smoke',limit: 1,hits: 1 },options: { sessions: [] } }),
+  stdio: ['pipe','ignore','pipe'],
+});
+const queryEnvelope = JSON.parse(readFileSync(queryResultPath,'utf8'));
+if (!queryEnvelope.ok || !Array.isArray(queryEnvelope.result?.results)) {
+  fail('topic-search-query',`compiled query worker failed: ${JSON.stringify(queryEnvelope)}`);
+}
+console.log('smoke: ✅ topic-search-query — compiled worker returns a query envelope');
+
 // ── 4. the dashboard actually serves ────────────────────────────────────────
 // ANY HTTP status proves the listener bound (an unauthenticated `/` legitimately
 // answers 404). A connection error means the process exists but never listened.
@@ -457,6 +578,19 @@ for (;;) {
   await delay(250);
 }
 console.log(`smoke: ✅ http — dashboard is serving (status ${served})`);
+const dashboardOutPath = join(home, '.botmux', 'logs', 'dashboard-out.log');
+// Serving HTTP and flushing stdout to the supervisor's log file are separate
+// readiness signals. Allow the write to land without accepting a missing log.
+const dashboardLogDeadline = Date.now() + 5_000;
+while (true) {
+  const dashboardOut = existsSync(dashboardOutPath) ? readFileSync(dashboardOutPath, 'utf8') : '';
+  if (dashboardOut.includes('[INFO] [dashboard] listening on')) break;
+  if (supervisor.exitCode !== null || !alive(row.pid) || Date.now() >= dashboardLogDeadline) {
+    fail('logging', 'compiled dashboard served HTTP but its normal startup log was suppressed');
+  }
+  await delay(50);
+}
+console.log('smoke: ✅ logging — compiled fleet entry preserves normal startup logs');
 
 // ── 4b. the embedded frontend must actually be there ─────────────────────────
 // REGRESSION GUARD for a shipped bug this smoke test walked straight past.

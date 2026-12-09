@@ -9,6 +9,9 @@
  * screenshot-renderer test. Here we verify the routing + the dimensions
  * end up correct after clamping.
  */
+// Must stay the first import: this file fakes node:fs, so refuse to run outside
+// the data-dir fence instead of touching live botmux data (see the helper).
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Factories use a synchronous `require`, never `await vi.importActual(...)`: bun's `vi`
@@ -21,6 +24,7 @@ vi.mock('node:child_process', () => {
   const actual = require('node:child_process') as typeof import('node:child_process');
   return {
     ...actual,
+    execFile: vi.fn(),
     execSync: vi.fn(),
     execFileSync: vi.fn(),
     spawnSync: vi.fn(),
@@ -168,6 +172,8 @@ describe('snapshotToPng', () => {
     // Transient renderer must be sized off the live pane, not the fallback.
     const opts = mockedCaptureToPng.mock.calls[0][1];
     expect(opts).toEqual({ cols: 200, rows: 60, startY: 0 });
+    // Callers key their dedup on this grid: same ANSI, new canvas → new frame.
+    expect(result).toMatchObject({ cols: 200, rows: 60 });
   });
 });
 
@@ -188,5 +194,27 @@ describe('snapshotToText', () => {
     expect(result).not.toBeNull();
     expect(result!.content).toContain('line one');
     expect(result!.content).toContain('line two');
+    expect(result).toMatchObject({ cols: 200, rows: 60 });
+  });
+
+  it('returns filtered text, analyzer text and cells from a single pane capture', async () => {
+    const backend = {
+      getPaneSize: vi.fn(() => ({ cols: 80, rows: 24 })),
+      captureCurrentScreen: vi.fn(),
+      captureViewport: vi.fn()
+        .mockReturnValueOnce('\r\n❯ secret draft\r\n\r\nfirst frame\r\n\r\n>\r\n')
+        .mockReturnValue('later frame'),
+    };
+    const result = await snapshotToText(backend, 80, 24, {
+      filter: true, cells: true, includeUnfiltered: true,
+    });
+
+    expect(backend.captureViewport).toHaveBeenCalledOnce();
+    expect(backend.getPaneSize).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      content: 'first frame',
+      unfilteredContent: '\n❯ secret draft\n\nfirst frame\n\n>',
+    });
+    expect(result?.cells?.length).toBeGreaterThan(0);
   });
 });

@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { diagnoseBackendSubmitFailure, shouldWaitThroughBusyTurn } from '../src/services/submit-failure-diagnosis.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -13,6 +15,68 @@ import {
 } from '../src/services/codex-bridge-queue.js';
 
 describe('decideSubmitConfirmationAction', () => {
+  it('keeps the worker structured head alive past verification grace after a weak-activity recheck', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    try {
+      await h.flush();
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+      expect(h.queue.hasPendingTurn('delivery', 1)).toBe(true);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.settlements[0]).toMatchObject({
+        action: { kind: 'suppress-active', evidence: 'pty-output' }, lifecycle: 'confirmed',
+      });
+      await vi.advanceTimersByTimeAsync(11_000);
+      const emit = vi.fn();
+      const terminal = vi.fn();
+      expect(pruneExpiredPreStartHeadsAndEmit(h.queue, emit, Date.now(), terminal)).toEqual([]);
+      expect(h.queue.hasPendingTurn('delivery', 1)).toBe(true);
+      expect(terminal).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips a late worker adapter recheck once the exact structured head has already expired', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    try {
+      await h.flush();
+      // A delayed callback can run after the 30s verification grace was pruned.
+      vi.setSystemTime(31_000);
+      expect(pruneExpiredPreStartHeadsAndEmit(h.queue, vi.fn(), Date.now()).map(t => t.turnId)).toEqual(['delivery']);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(h.settlements[0]).toEqual({ stale: true, staleReason: 'attempt', lifecycle: 'unchanged' });
+      expect(h.recheck).not.toHaveBeenCalled();
+      expect(h.scope.persistCliSessionId).not.toHaveBeenCalled();
+      expect(h.scope.releaseInputDeliveryQuarantine).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not claim a deferred recheck was queued after an early terminal settled its chain', async () => {
+    vi.useFakeTimers();
+    const h = workerSubmitHarness();
+    const identity = { turnId: 'delivery', dispatchAttempt: 1, cliGeneration: 7 };
+    try {
+      h.submitFailureChains.observeTerminal(identity);
+      h.schedule('payload', h.recheck, 'history', 'delivery', undefined, 1, identity, 'failed', true);
+      expect(h.submitFailureChains.size()).toBe(0);
+      expect(h.scope.log.mock.calls.some(([message]: [string]) => message.includes('recheck queued'))).toBe(false);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.recheck).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('notifies immediately when the adapter reports a hard failure reason', () => {
     expect(decideSubmitConfirmationAction({
       failureReason: 'unsupported submit key',
@@ -170,6 +234,90 @@ describe('decideSubmitConfirmationAction', () => {
       }),
     ]);
     expect(queue.peek()[0]?.submitConfirmedAtMs).toBeUndefined();
+  });
+
+  it('still settles an exact attempt whose native terminal is FIFO-held behind an open predecessor', async () => {
+    // Two distinct native turns: the predecessor stays open, the successor
+    // already closed. The successor is no longer pending but is not replaced
+    // either — its recheck is the only release for an input-delivery hold.
+    const queue = new CodexBridgeQueue();
+    queue.mark('working', 'working ask', 100);
+    queue.mark('capacity', 'correction', 101);
+    queue.ingest([
+      { uuid: 'u-working', timestampMs: 200, kind: 'user', text: 'working ask', sourceTurnId: 'native-working' },
+      { uuid: 'u-capacity', timestampMs: 300, kind: 'user', text: 'correction', sourceTurnId: 'native-capacity' },
+      { uuid: 'a-capacity', timestampMs: 400, kind: 'assistant_final', text: 'done', sourceTurnId: 'native-capacity' },
+    ]);
+    expect(queue.drainEmittable()).toEqual([]);
+    expect(queue.hasPendingTurn('capacity')).toBe(false);
+    expect(queue.hasTerminalTurn('capacity')).toBe(true);
+    let recheckCalls = 0;
+
+    // A missed receipt plus a usage-limit signal (or no activity) would
+    // otherwise fail the attempt and drop its already-collected final.
+    const settlement = await settleDeferredSubmitConfirmation(queue, {
+      turnId: 'capacity',
+      structuredTarget: true,
+      recheck: async () => { recheckCalls++; return false; },
+      usageLimitDetected: () => true,
+      activityEvidence: () => undefined,
+      isCurrent: () => true,
+    });
+
+    expect(recheckCalls).toBe(0);
+    expect(settlement).toEqual({
+      stale: false,
+      action: { kind: 'suppress-active', evidence: 'structured-transcript' },
+      lifecycle: 'unchanged',
+    });
+    expect(queue.hasTerminalTurn('capacity')).toBe(true);
+  });
+
+  it('treats an aborted (empty-final) native terminal as the same closed-but-undrained success', async () => {
+    // turn_aborted closes the exact attempt with an EMPTY finalText, so a
+    // hasTerminalTurn that required non-empty text would silently fall back to
+    // the old stale:attempt drop — stranding the quarantine on TraeX and never
+    // emitting the abort's terminal. An abort proves the input was received and
+    // the turn ran; it is not an "input not submitted" signal.
+    const queue = new CodexBridgeQueue();
+    queue.mark('working', 'working ask', 100);
+    queue.mark('capacity', 'correction', 101);
+    queue.ingest([
+      { uuid: 'u-working', timestampMs: 200, kind: 'user', text: 'working ask', sourceTurnId: 'native-working' },
+      { uuid: 'u-capacity', timestampMs: 300, kind: 'user', text: 'correction', sourceTurnId: 'native-capacity' },
+      { uuid: 't-capacity', timestampMs: 400, kind: 'turn_aborted', text: 'interrupted',
+        terminalStatus: 'ambiguous', terminalErrorCode: 'structured_turn_aborted',
+        sourceTurnId: 'native-capacity' },
+    ]);
+    expect(queue.drainEmittable()).toEqual([]);
+    expect(queue.hasPendingTurn('capacity')).toBe(false);
+    // The empty-string final must still count as a terminal (not as pending and
+    // not as missing): this is the line a `finalText !== ''` regression breaks.
+    expect(queue.hasTerminalTurn('capacity')).toBe(true);
+    let recheckCalls = 0;
+
+    const settlement = await settleDeferredSubmitConfirmation(queue, {
+      turnId: 'capacity',
+      structuredTarget: true,
+      recheck: async () => { recheckCalls++; return false; },
+      usageLimitDetected: () => true,
+      activityEvidence: () => undefined,
+      isCurrent: () => true,
+    });
+
+    expect(recheckCalls).toBe(0);
+    expect(settlement).toEqual({
+      stale: false,
+      action: { kind: 'suppress-active', evidence: 'structured-transcript' },
+      lifecycle: 'unchanged',
+    });
+    // The aborted turn is retained (empty final + ambiguous status) so the FIFO
+    // drain still emits its exact terminal; it is not dropped as a failed mark.
+    const aborted = queue.peek().find(turn => turn.turnId === 'capacity')!;
+    expect(aborted.finalText).toBe('');
+    expect(aborted.terminalStatus).toBe('ambiguous');
+    expect(aborted.terminalErrorCode).toBe('structured_turn_aborted');
+    expect(queue.hasTerminalTurn('capacity')).toBe(true);
   });
 
   it('rechecks generation after an awaited callback and returns no stale session side effect', async () => {
@@ -358,3 +506,128 @@ describe('settleStaleWriteContinuation', () => {
     }]);
   });
 });
+
+describe('weak pty-output confirmation vs wholeInputPassing successor', () => {
+  it('allows a 1s-quantised whole-input successor to pass a weak pty-output head without synthesising codex-local', async () => {
+    let now = 50_000;
+    const queue = new CodexBridgeQueue(() => now);
+    queue.setLocalTurns(true, 10_000);
+    queue.setWholeInputPassing(true, { timestampGranularityMs: 1_000 });
+
+    // Turn 1 ("继续？") failed in-band confirmation, then deferred recheck saw
+    // only weak pty-output activity (e.g. agy dismissing its feedback banner).
+    queue.mark('turn-dropped', '继续？', 16_657, 1);
+    queue.beginSubmitVerification('turn-dropped', 16_657, 1);
+    now = 39_883;
+    const weakSettlement = await settleDeferredSubmitConfirmation(queue, {
+      turnId: 'turn-dropped',
+      dispatchAttempt: 1,
+      structuredTarget: true,
+      recheck: async () => false,
+      usageLimitDetected: () => false,
+      activityEvidence: () => 'pty-output',
+      isCurrent: () => true,
+    });
+    expect(weakSettlement).toMatchObject({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      lifecycle: 'confirmed',
+    });
+    expect(queue.peek()[0]?.weakSubmitConfirmation).toBe(true);
+
+    // Turn 2 ("继续") is marked at 50_977ms and strongly confirmed via history.
+    now = 50_977;
+    queue.mark('turn-follow', '继续', 50_977, 1);
+    queue.confirmPendingTurn('turn-follow', 50_977, 1);
+
+    // Historical record strictly before the 1s floor (49_000 < 50_000) is NOT attributed to Turn 2.
+    queue.ingest([{ kind: 'user', uuid: 'u-old', text: '继续', timestampMs: 49_000 }]);
+    expect(queue.peek().find(turn => turn.turnId === 'turn-follow')?.started).toBe(false);
+
+    // Antigravity's RFC3339 created_at truncates 50_977ms to 50_000ms.
+    // Turn 2 must still pass Turn 1 cleanly rather than synthesising codex-local.
+    queue.ingest([
+      { kind: 'user', uuid: 'u-follow', text: '继续', timestampMs: 50_000 },
+      { kind: 'assistant_final', uuid: 'a-follow', text: '已完成', timestampMs: 51_000 },
+    ]);
+
+    expect(queue.isPassedBySuccessor('turn-dropped', 1)).toBe(true);
+    expect(queue.peek().some(turn => turn.isLocal === true)).toBe(false);
+    expect(queue.peek().find(turn => turn.turnId === 'turn-follow')).toMatchObject({
+      started: true,
+      exactUserInputMatch: true,
+    });
+    expect(queue.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'turn-follow', finalText: '已完成' }),
+    ]);
+
+    // Weak pty-output must never revive an already-passed head.
+    expect(queue.confirmPendingTurn('turn-dropped', 52_000, 1, { weak: true })).toBe(false);
+    expect(queue.isPassedBySuccessor('turn-dropped', 1)).toBe(true);
+
+    // Strongly confirmed heads still block wholeInputPassing.
+    const strongQueue = new CodexBridgeQueue(() => 60_000);
+    strongQueue.setLocalTurns(true, 10_000);
+    strongQueue.setWholeInputPassing(true, { timestampGranularityMs: 1_000 });
+    strongQueue.mark('t-strong', '继续？', 20_000);
+    strongQueue.confirmPendingTurn('t-strong', 20_500);
+    strongQueue.mark('t-next', '继续', 30_900);
+    strongQueue.ingest([{ kind: 'user', uuid: 'u-next', text: '继续', timestampMs: 30_000 }]);
+    expect(strongQueue.isPassedBySuccessor('t-strong')).toBe(false);
+    expect(strongQueue.peek().find(turn => turn.turnId === 't-next')?.started).toBe(false);
+  });
+
+  it('stops a passed turn deferred recheck from borrowing successor busy/pty activity', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    const busyScreen = '⠋ Working...\n─────────────\n>\n─────────────\nesc to cancel';
+    try {
+      h.queue.setLocalTurns(true, 0);
+      h.queue.setWholeInputPassing(true, { timestampGranularityMs: 1_000 });
+      Object.assign(h.scope, {
+        cliAdapter: { ...h.scope.cliAdapter, busyPattern: /esc to cancel/ },
+        effectiveBackendType: 'tmux',
+        captureBackendScreen: () => busyScreen,
+        busyProbeRegion: (screen: string) => screen,
+        lastPtyActivityAtMs: 19_000,
+        dropFailedBridgeMark: vi.fn((turnId?: string, dispatchAttempt?: number) => {
+          if (turnId) h.queue.dropPendingTurn(turnId, dispatchAttempt);
+        }),
+        diagnoseBackendSubmitFailure,
+        shouldWaitThroughBusyTurn,
+        SUBMIT_DIAG_BUSY_SILENCE_MAX_EXTRA: 12,
+        SUBMIT_DIAG_ACTIVE_SILENCE_MAX_EXTRA: 1,
+      });
+
+      await h.flush();
+      h.scope.lastInitConfig = { cliId: 'antigravity' };
+      expect(h.queue.hasPendingTurn('delivery', 1)).toBe(true);
+
+      // A later turn arrives in transcript and passes 'delivery'.
+      h.queue.mark('turn-2', '继续', 5_000, 1);
+      h.queue.ingest([{ kind: 'user', uuid: 'u-2', text: '继续', timestampMs: 5_000 }]);
+      expect(queueIsPassed(h.queue, 'delivery', 1)).toBe(true);
+
+      // On the single 20s recheck, passed 'delivery' must not suppress via
+      // session-global pty-output / busyPattern / still_active.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.settlements[0]).toMatchObject({
+        action: { kind: 'notify-stuck' },
+      });
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith(
+        'delivery',
+        'failed',
+        'submit_unconfirmed',
+        1,
+      );
+      expect(h.submitFailureChains.size()).toBe(0);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+});
+
+function queueIsPassed(queue: CodexBridgeQueue, turnId: string, dispatchAttempt?: number): boolean {
+  return queue.isPassedBySuccessor(turnId, dispatchAttempt);
+}

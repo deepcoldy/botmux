@@ -77,7 +77,8 @@ describe('local-cli-opener', () => {
   it('resume mode supports every adapter with a portable local resume command', () => {
     for (const cliId of LOCAL_CLI_IDS) {
       const result = buildLocalCliOpenCommand(ds({
-        session: { ...ds().session, cliId, cliSessionId: 'ses_nativeid' },
+        // Kimi only resumes its own session_<uuid> ids; Doubao only its numeric ids.
+        session: { ...ds().session, cliId, cliSessionId: cliId === 'kimi' ? 'session_nativeid' : cliId === 'doubao' ? '38450922917357570' : 'ses_nativeid' },
       }), {
         mode: 'resume',
         adapterFactory: (id) => id === 'oh-my-pi'
@@ -91,9 +92,19 @@ describe('local-cli-opener', () => {
         expect(result.command).not.toContain('attach-session');
       }
     }
-    for (const cliId of ['codex-app', 'gemini', 'mira', 'mir']) {
+    for (const cliId of ['codex-app', 'dsh', 'mira', 'mir']) {
       expect(supportsLocalCliOpen(cliId)).toBe(false);
     }
+  });
+
+  it('opens a Kimi session with the flag Kimi 0.31 actually has', () => {
+    const result = buildLocalCliOpenCommand(ds({
+      session: { ...ds().session, cliId: 'kimi', cliSessionId: 'session_0a1b2c3d-0000-4000-8000-000000000000' },
+    }), { mode: 'resume', adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo') });
+    expect(result).toEqual({
+      ok: true,
+      command: "cd '/tmp/project'\\''s dir' && kimi --session 'session_0a1b2c3d-0000-4000-8000-000000000000'",
+    });
   });
 
   it('quotes shell arguments for cwd and resume id', () => {
@@ -110,6 +121,26 @@ describe('local-cli-opener', () => {
       ok: true,
       command: "cd '/tmp/project'\\''s dir' && codex resume 'native'\\''id'",
     });
+  });
+
+  it('keeps a Pi resume command that points at the session\'s own dir, and nothing looser', () => {
+    const session = ds({ session: { ...ds().session, cliId: 'pi', cliSessionId: undefined } });
+    const open = (raw: string) => buildLocalCliOpenCommand(session, {
+      mode: 'resume',
+      adapterFactory: () => ({ buildResumeCommand: () => raw }),
+    });
+    const valid = "pi --session-id 'bm-1' --session-dir '/home/u/.pi/agent/sessions/botmux/bm-1'";
+    expect(open(valid)).toEqual({ ok: true, command: `cd '/tmp/project'\\''s dir' && ${valid}` });
+    // The plain form still gets its id quoted as before.
+    expect(open('pi --session-id bm-1')).toEqual({ ok: true, command: "cd '/tmp/project'\\''s dir' && pi --session-id 'bm-1'" });
+    for (const raw of [
+      "pi --session-id 'bm-1' --session-dir '/home/u/x'; touch /tmp/pwn",
+      "pi --session-id 'bm-1' --session-dir 'relative/dir'",
+      "pi --session-id bm-1 --session-dir '/home/u/x'",
+      "pi --session-id 'bm-1' --session-dir '/home/u/x' --model extra",
+    ]) {
+      expect(open(raw)).toMatchObject({ ok: false, error: 'missing_resume_id' });
+    }
   });
 
   it('accepts only the exact shell-quoted OMP resume command shape', () => {
@@ -229,6 +260,23 @@ describe('local-cli-opener', () => {
     expect(result.ok && result.command).not.toContain('/opt/legacy/custom-traex');
   });
 
+  it('attach mode addresses the dedicated tmux server a session was created on', () => {
+    const result = buildLocalCliOpenCommand(ds({
+      session: {
+        ...ds().session,
+        sessionId: 'abcdef123456',
+        backendType: 'tmux',
+        cliSessionId: undefined,
+        persistentBackendTarget: { backendType: 'tmux', sessionName: 'bmx-abcdef12', socketName: 'botmux' },
+      },
+    }), { mode: 'attach' });
+
+    expect(result).toEqual({
+      ok: true,
+      command: "tmux -L 'botmux' attach-session -t '=bmx-abcdef12'",
+    });
+  });
+
   it('attach mode opens a managed tmux session with exact target syntax', () => {
     const adapterFactory = vi.fn(() => ({ buildResumeCommand: () => 'codex resume should-not-run' }));
     const result = buildLocalCliOpenCommand(ds({
@@ -280,6 +328,26 @@ describe('local-cli-opener', () => {
     });
   });
 
+  it('opens the persisted ZMX directory even when the caller selects another namespace', () => {
+    vi.stubEnv('ZMX_DIR', '/tmp/caller-zmx');
+    vi.stubEnv('TMPDIR', '/tmp/caller-tmp');
+    try {
+      const result = buildLocalCliOpenCommand(ds({
+        session: {
+          ...ds().session,
+          sessionId: 'abcdef123456',
+          backendType: 'zmx',
+          persistentBackendTarget: { backendType: 'zmx', sessionName: 'bmx-owned', socketDir: "/tmp/owner's zmx" },
+        },
+      }), { mode: 'attach' });
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.command).toContain("'__zmx-attach-managed' 'bmx-owned' 'abcdef123456' '/tmp/owner'\\''s zmx'");
+        expect(result.command).not.toContain('/tmp/caller');
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('attach mode delegates ZMX to the identity-verifying CLI helper with the complete session id', () => {
     vi.stubEnv('ZMX_DIR', '/tmp/zmx socket');
     vi.stubEnv('ZMX_SESSION', 'outer');
@@ -302,13 +370,123 @@ describe('local-cli-opener', () => {
       expect(result.command).toContain('unset ZMX_SESSION ZMX_SESSION_PREFIX');
       expect(result.command).toContain("export ZMX_DIR='/tmp/zmx socket'");
       expect(result.command).toContain('/dist/cli.js');
-      expect(result.command).toContain("__zmx-attach-managed 'managed-zmx-target' 'abcdef123456'");
+      expect(result.command).toContain("'__zmx-attach-managed' 'managed-zmx-target' 'abcdef123456'");
       expect(result.command).not.toContain('bmx-abcdef12');
       expect(result.command).not.toContain('grep ');
       expect(result.command).not.toContain('exec zmx attach');
     }
     expect(adapterFactory).not.toHaveBeenCalled();
     vi.unstubAllEnvs();
+  });
+
+  it('compiled binary attaches ZMX with the subcommand first, never a script path', () => {
+    // A single-file binary IS the CLI: `<binary> <cli.js> __zmx-attach-managed …`
+    // prints help and exits 0, so the terminal reported success without attaching.
+    const realArgv1 = process.argv[1];
+    process.argv[1] = '/$bunfs/root/cli.js';
+    try {
+      const result = buildLocalCliOpenCommand(ds({
+        session: {
+          ...ds().session,
+          sessionId: 'abcdef123456',
+          backendType: 'zmx',
+          persistentBackendTarget: { backendType: 'zmx', sessionName: 'managed-zmx-target', socketDir: '/tmp/zmx' },
+        },
+      }), { mode: 'attach' });
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.command.split('; exec ')[1])
+          .toBe(`${shellQuote(process.execPath)} '__zmx-attach-managed' 'managed-zmx-target' 'abcdef123456' '/tmp/zmx'`);
+        expect(result.command).not.toContain('cli.js');
+        expect(result.command).not.toContain('$bunfs');
+      }
+    } finally {
+      process.argv[1] = realArgv1;
+    }
+  });
+
+  describe('hc', () => {
+    const hcSession = (target: Record<string, unknown>) => ds({
+      session: {
+        ...ds().session,
+        sessionId: 'abcdef123456',
+        backendType: 'hc',
+        persistentBackendTarget: target as any,
+        cliSessionId: undefined,
+      },
+    });
+    const recorded = { backendType: 'hc', sessionName: 'bmx-abcdef12', hcSession: 'botmux', socket: "/tmp/owner's hc/herdr-core/botmux.sock" };
+
+    function withFakeHc<T>(run: (bin: string) => T): T {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-opener-hc-'));
+      const bin = join(dir, 'herdr-core');
+      writeFileSync(bin, "#!/bin/sh\necho 'hc 0.1.19'\n", { mode: 0o755 });
+      vi.stubEnv('BOTMUX_HC_BIN', bin);
+      try {
+        return run(bin);
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    it('attach mode delegates hc to the label-verifying helper on the recorded core, pinning the discovered binary', () => {
+      withFakeHc((bin) => {
+        const adapterFactory = vi.fn(() => ({ buildResumeCommand: () => 'codex resume should-not-run' }));
+        const result = buildLocalCliOpenCommand(hcSession(recorded), { mode: 'attach', adapterFactory });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        const [prelude, helper] = result.command.split('; exec ');
+        expect(prelude).toBe(`export BOTMUX_HC_BIN=${shellQuote(bin)}`);
+        expect(helper.startsWith(`${shellQuote(process.execPath)} `)).toBe(true);
+        expect(helper.endsWith(
+          "'__hc-attach-managed' 'bmx-abcdef12' 'abcdef123456' 'botmux' '/tmp/owner'\\''s hc/herdr-core/botmux.sock'",
+        )).toBe(true);
+        expect(result.command).not.toMatch(/\battach '?bmx-/);
+        expect(adapterFactory).not.toHaveBeenCalled();
+      });
+    });
+
+    it('still hands hc to the helper when this process finds no usable hc, without pinning a binary', () => {
+      vi.stubEnv('BOTMUX_HC_BIN', '/nonexistent/botmux-opener-hc');
+      try {
+        const result = buildLocalCliOpenCommand(hcSession(recorded), { mode: 'attach' });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.command.startsWith('exec ')).toBe(true);
+        expect(result.command).not.toContain('BOTMUX_HC_BIN');
+        expect(result.command).toContain("'__hc-attach-managed' 'bmx-abcdef12' 'abcdef123456' 'botmux'");
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('refuses an hc row whose core socket cannot be resolved', () => {
+      vi.stubEnv('XDG_RUNTIME_DIR', `/tmp/${'x'.repeat(120)}`);
+      try {
+        const result = buildLocalCliOpenCommand(
+          hcSession({ backendType: 'hc', sessionName: 'bmx-abcdef12', hcSession: 'botmux', socket: '' }),
+          { mode: 'attach' },
+        );
+        expect(result).toMatchObject({ ok: false, error: 'missing_attach_target' });
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('compiled binary attaches hc with the subcommand first, never a script path', () => {
+      const realArgv1 = process.argv[1];
+      process.argv[1] = '/$bunfs/root/cli.js';
+      try {
+        withFakeHc(() => {
+          const result = buildLocalCliOpenCommand(hcSession(recorded), { mode: 'attach' });
+          expect(result.ok).toBe(true);
+          if (!result.ok) return;
+          expect(result.command.split('; exec ')[1]).toBe(
+            `${shellQuote(process.execPath)} '__hc-attach-managed' 'bmx-abcdef12' 'abcdef123456' 'botmux' '/tmp/owner'\\''s hc/herdr-core/botmux.sock'`,
+          );
+          expect(result.command).not.toContain('$bunfs');
+        });
+      } finally {
+        process.argv[1] = realArgv1;
+      }
+    });
   });
 
   it('attach mode opens adopted Herdr by exact scoped terminal id when available', () => {
@@ -736,5 +914,223 @@ describe('local-cli-opener', () => {
     expect(script).toContain('tell application "/Applications/iTerm.app"');
     expect(script).toContain("traex resume 'trae-native'");
     expect(script).not.toMatch(/\b(?:trae|traex):\/\//);
+  });
+
+  describe('qodercli', () => {
+    it('supports qodercli in LOCAL_CLI_IDS and builds quoted --resume commands', () => {
+      expect(LOCAL_CLI_IDS).toContain('qodercli');
+      expect(supportsLocalCliOpen('qodercli')).toBe(true);
+
+      const canonical = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'qodercli', cliSessionId: "--help'bad" },
+      }), {
+        mode: 'resume',
+        adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+      });
+      expect(canonical).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && qodercli --resume='--help'\\''bad'",
+      });
+
+      const spaceForm = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'qodercli', cliSessionId: "native'id" },
+      }), {
+        mode: 'resume',
+        adapterFactory: () => ({ buildResumeCommand: () => "qodercli --resume native'id" }),
+      });
+      expect(spaceForm).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && qodercli --resume 'native'\\''id'",
+      });
+
+      const spaceQuotedForm = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'uuid-123' },
+      }), {
+        mode: 'resume',
+        adapterFactory: () => ({ buildResumeCommand: () => "qodercli --resume 'uuid-123'" }),
+      });
+      expect(spaceQuotedForm).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && qodercli --resume 'uuid-123'",
+      });
+    });
+
+    it('rejects malformed or shell-injected qodercli resume commands', () => {
+      const session = ds({ session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'uuid-123' } });
+      for (const raw of [
+        "qodercli --resume='uuid-123'; touch /tmp/pwn",
+        "qodercli --resume='uuid-123'\ntouch /tmp/pwn",
+        "qodercli --resume 'uuid-123'; touch /tmp/pwn",
+        "qodercli --resume=''",
+        "qodercli --resume ''",
+        'qodercli --resume=unquoted',
+        'qodercli --session uuid-123',
+        'qodercli://resume/uuid-123',
+      ]) {
+        const result = buildLocalCliOpenCommand(session, {
+          mode: 'resume',
+          adapterFactory: () => ({ buildResumeCommand: () => raw }),
+        });
+        expect(result).toMatchObject({ ok: false, error: 'missing_resume_id' });
+      }
+    });
+
+    it('injects QODER_CONFIG_DIR and honours envUnset without leaking secrets', () => {
+      vi.stubEnv('QODER_CONFIG_DIR', '/srv/ambient-qoder');
+      try {
+        const explicit = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'qoder-sess-1' },
+          initConfig: {
+            cliId: 'qodercli',
+            env: {
+              QODER_CONFIG_DIR: "/srv/qoder bot's",
+              QODER_PERSONAL_ACCESS_TOKEN: 'pat-do-not-leak',
+              SECRET_TOKEN: 'secret-do-not-leak',
+            },
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(explicit).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && QODER_CONFIG_DIR='/srv/qoder bot'\\''s' qodercli --resume='qoder-sess-1'",
+        });
+        if (explicit.ok) {
+          expect(explicit.command).not.toContain('pat-do-not-leak');
+          expect(explicit.command).not.toContain('secret-do-not-leak');
+        }
+
+        const unset = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'qodercli', cliSessionId: 'qoder-sess-1' },
+          initConfig: {
+            cliId: 'qodercli',
+            env: {},
+            envUnset: ['QODER_CONFIG_DIR'],
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(unset).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && env -u QODER_CONFIG_DIR qodercli --resume='qoder-sess-1'",
+        });
+        if (unset.ok) {
+          expect(unset.command).not.toContain('/srv/ambient-qoder');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
+  describe('atomcode', () => {
+    it('supports atomcode in LOCAL_CLI_IDS and builds quoted resume commands without acp- prefix', () => {
+      expect(LOCAL_CLI_IDS).toContain('atomcode');
+      expect(supportsLocalCliOpen('atomcode')).toBe(true);
+
+      const canonical = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'atomcode', cliSessionId: "acp---help'bad" },
+      }), {
+        mode: 'resume',
+        adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+      });
+      expect(canonical).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && atomcode resume '--help'\\''bad'",
+      });
+
+      const spaceForm = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'atomcode', cliSessionId: "native'id" },
+      }), {
+        mode: 'resume',
+        adapterFactory: () => ({ buildResumeCommand: () => "atomcode resume native'id" }),
+      });
+      expect(spaceForm).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && atomcode resume 'native'\\''id'",
+      });
+
+      const bareQuoted = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'uuid-123' },
+      }), {
+        mode: 'resume',
+        adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+      });
+      expect(bareQuoted).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && atomcode resume 'uuid-123'",
+      });
+    });
+
+    it('rejects malformed or shell-injected atomcode resume commands', () => {
+      const session = ds({ session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'acp-uuid-123' } });
+      for (const raw of [
+        "atomcode resume 'uuid-123'; touch /tmp/pwn",
+        "atomcode resume 'uuid-123'\ntouch /tmp/pwn",
+        "atomcode resume 'uuid-123' --extra",
+        "atomcode resume ''",
+        "atomcode resume 'a''b'",
+        'atomcode --resume uuid-123',
+        "atomcode --resume 'uuid-123'",
+        'atomcode://resume/uuid-123',
+      ]) {
+        const result = buildLocalCliOpenCommand(session, {
+          mode: 'resume',
+          adapterFactory: () => ({ buildResumeCommand: () => raw }),
+        });
+        expect(result).toMatchObject({ ok: false, error: 'missing_resume_id' });
+      }
+    });
+
+    it('injects ATOMCODE_HOME and honours envUnset without leaking secrets', () => {
+      vi.stubEnv('ATOMCODE_HOME', '/srv/ambient-atomcode');
+      try {
+        const explicit = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'acp-atom-sess-1' },
+          initConfig: {
+            cliId: 'atomcode',
+            env: {
+              ATOMCODE_HOME: "/srv/atomcode bot's",
+              ATOMCODE_API_KEY: 'key-do-not-leak',
+              SECRET_TOKEN: 'secret-do-not-leak',
+            },
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(explicit).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && ATOMCODE_HOME='/srv/atomcode bot'\\''s' atomcode resume 'atom-sess-1'",
+        });
+        if (explicit.ok) {
+          expect(explicit.command).not.toContain('key-do-not-leak');
+          expect(explicit.command).not.toContain('secret-do-not-leak');
+        }
+
+        const unset = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'acp-atom-sess-1' },
+          initConfig: {
+            cliId: 'atomcode',
+            env: {},
+            envUnset: ['ATOMCODE_HOME'],
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(unset).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && env -u ATOMCODE_HOME atomcode resume 'atom-sess-1'",
+        });
+        if (unset.ok) {
+          expect(unset.command).not.toContain('/srv/ambient-atomcode');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
   });
 });

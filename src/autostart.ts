@@ -18,10 +18,11 @@
  * starts us with a minimal environment.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join, dirname } from 'node:path';
+import { basename, join, dirname } from 'node:path';
 import { isStandaloneBinary } from './core/self-spawn.js';
+import { isCliIdentityPath } from './utils/child-env.js';
 
 export interface AutostartOpts {
   /** Absolute path to the botmux package root (one level up from dist/). */
@@ -42,6 +43,12 @@ export interface AutostartOpts {
   execPath?: string;
   /** PATH to persist in the boot hook, for tests. Defaults to `process.env.PATH`. */
   environmentPath?: string;
+  /**
+   * PATH of the user's login shell, for tests. Production leaves this unset
+   * and the caller resolves it with {@link resolveLoginShellPath}; it is the
+   * authoritative "what the user expects to find" tier of {@link bootHookPath}.
+   */
+  loginShellPath?: string;
 }
 
 /** Minimal registration state used by the Dashboard toggle. */
@@ -52,6 +59,16 @@ export interface AutostartState {
 
 const LABEL = 'com.botmux.daemon';
 const SERVICE_NAME = 'botmux.service';
+// Companion crash watchdog (Linux user systemd only). The boot unit below is
+// Type=oneshot + RemainAfterExit: it launches the daemon once at login and
+// never restarts it. If the detached built-in supervisor dies (or is
+// stopped) the fleet stays down until someone manually re-runs `start`. This
+// timer runs a lightweight local liveness check every 30s, so a dead fleet
+// self-heals without doing full startup work while it is healthy.
+const WATCHDOG_SERVICE_NAME = 'botmux-watchdog.service';
+const WATCHDOG_TIMER_NAME = 'botmux-watchdog.timer';
+const WATCHDOG_INTERVAL_SEC = 30;
+const WATCHDOG_STOP_INTENT_FILE = 'watchdog-stopped';
 const WINDOWS_FALLBACK_PATH = '%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem';
 
 /**
@@ -87,7 +104,6 @@ export function consumeAutostartUnitMarker(env: NodeJS.ProcessEnv = process.env)
   delete env[AUTOSTART_UNIT_ENV];
   return raw === '1';
 }
-
 const WINDOWS_TASK_NAME = 'botmux-daemon';
 
 function platform(): 'macos' | 'linux' | 'windows' | 'unsupported' {
@@ -107,6 +123,48 @@ function plistPath(): string {
 
 function unitPath(): string {
   return join(homedir(), '.config', 'systemd', 'user', SERVICE_NAME);
+}
+
+function watchdogServicePath(): string {
+  return join(homedir(), '.config', 'systemd', 'user', WATCHDOG_SERVICE_NAME);
+}
+
+function watchdogTimerPath(): string {
+  return join(homedir(), '.config', 'systemd', 'user', WATCHDOG_TIMER_NAME);
+}
+
+function watchdogStopIntentPath(configDir: string): string {
+  return join(configDir, WATCHDOG_STOP_INTENT_FILE);
+}
+
+export function watchdogStopRequested(configDir: string): boolean {
+  return existsSync(watchdogStopIntentPath(configDir));
+}
+
+/**
+ * Stop-intent marker contract (watchdog suppression):
+ *
+ * - WRITERS: every intentional-shutdown entry must write the marker BEFORE
+ *   mutating the fleet. Today that is CLI `botmux stop` (cmdStop). Any future
+ *   shutdown entry — including external callers of the trusted supervisor
+ *   shutdown IPC route (SUPERVISOR_SHUTDOWN_ROUTE, handled in
+ *   core/dashboard-ipc-server.ts) — must write it too; otherwise the watchdog
+ *   will mistake the outage for a crash and resurrect the fleet.
+ * - READERS: the `__watchdog` tick checks the marker first and returns quietly
+ *   while it exists.
+ * - CLEARERS: an explicit `start`/`restart`/boot start always clears it (a
+ *   newer start intent overrides a previous stop intent). `stop` itself clears
+ *   it again when the stop demonstrably did NOT happen (fleet-mutation lock
+ *   timeout, supervisor stop timeout) so a half-stopped fleet keeps healing.
+ */
+export function markWatchdogStopped(configDir: string): void {
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(watchdogStopIntentPath(configDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
+}
+
+export function clearWatchdogStopped(configDir: string): void {
+  const path = watchdogStopIntentPath(configDir);
+  if (existsSync(path)) unlinkSync(path);
 }
 
 /**
@@ -154,6 +212,370 @@ export function launchCommand(opts: AutostartOpts, sub: string, quote = false): 
   return (quote ? parts.map((p) => `"${p}"`) : parts).join(' ');
 }
 
+/**
+ * Merge two PATH strings: `preferred` keeps its own order, `fallback` only
+ * contributes entries `preferred` does not already contain.
+ *
+ * Used to keep a boot hook's PATH from SHRINKING when the hook is re-rendered
+ * from a narrower environment than the one it was written from — see
+ * {@link bootHookPath}.
+ */
+export function mergePathEntries(preferred: string, fallback: string, separator = ':'): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [...preferred.split(separator), ...fallback.split(separator)]) {
+    const entry = raw.trim();
+    if (!entry || seen.has(entry)) continue;
+    seen.add(entry);
+    out.push(entry);
+  }
+  return out.join(separator);
+}
+
+/**
+ * Merge PATH strings collected across login and interactive shell probes while
+ * preserving user-prepended directory precedence.
+ *
+ * Why {@link mergePathEntries} is wrong across `-lc` and `-ic`: on Debian and
+ * Ubuntu, `~/.bashrc` starts with `case $- in *i*) ;; *) return;; esac`, and on
+ * hosts with a standalone `~/.bash_profile` that does not source `~/.bashrc`,
+ * login probes (`-lic` / `-lc`) emit `/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin`
+ * while `-ic` runs `conda init` / `nvm` / `pyenv` and prepends user tool dirs
+ * AHEAD of `/usr/local/bin:/usr/bin`. Appending unseen `-ic` entries at the
+ * tail of `-lc` inverted that order, placing `/usr/bin/tmux` ahead of
+ * `~/miniconda3/bin/tmux` in the rendered systemd unit.
+ *
+ * Each contiguous run of unseen entries in a later probe is inserted right
+ * before the first subsequent entry from that probe that already exists in
+ * `out` (or appended at the end when no subsequent entry is in `out`).
+ */
+export function mergeShellProbePaths(paths: readonly string[], separator = ':'): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPath of paths) {
+    const entries: string[] = [];
+    const localSeen = new Set<string>();
+    for (const raw of rawPath.split(separator)) {
+      const entry = raw.trim();
+      if (!entry || localSeen.has(entry)) continue;
+      localSeen.add(entry);
+      entries.push(entry);
+    }
+    if (out.length === 0) {
+      for (const entry of entries) {
+        seen.add(entry);
+        out.push(entry);
+      }
+      continue;
+    }
+    let i = 0;
+    while (i < entries.length) {
+      if (seen.has(entries[i]!)) {
+        i++;
+        continue;
+      }
+      const run: string[] = [];
+      while (i < entries.length && !seen.has(entries[i]!)) {
+        run.push(entries[i]!);
+        i++;
+      }
+      const anchor = i < entries.length ? entries[i] : undefined;
+      const anchorIdx = anchor !== undefined ? out.indexOf(anchor) : -1;
+      const insertAt = anchorIdx >= 0 ? anchorIdx : out.length;
+      out.splice(insertAt, 0, ...run);
+      for (const item of run) seen.add(item);
+    }
+  }
+  return out.join(separator);
+}
+
+/**
+ * The PATH the boot hook must run with.
+ *
+ * WHY A MERGE AND NOT "THE CALLER'S PATH": the hook was historically rendered
+ * from `process.env.PATH` alone, so re-rendering it from a NARROWER
+ * environment silently deleted every directory the user had there but the
+ * caller did not. Observed in production: a `botmux restart` issued from inside
+ * a botmux CLI session re-rendered the systemd unit with the daemon's sanitized
+ * PATH (no `~/.local/bin`), and from that moment the fleet booted without
+ * `node` on PATH — every Node-based CLI (codex is a `#!/usr/bin/env node`
+ * script) died with `env: 'node': No such file or directory` (exit 127),
+ * while native-binary CLIs kept working. The unit looked fine, so the cause was
+ * invisible from the outside.
+ *
+ * Priority, highest first:
+ *   1. the user's login-shell PATH — what the user actually expects to find;
+ *   2. the PATH already persisted in the boot hook — never shrink it;
+ *   3. the PATH of whoever is writing the hook right now;
+ *   4. the tool dirs botmux's installer manages ({@link managedToolDirs}).
+ *
+ * A missing login PATH (no shell, probe failed) simply drops that tier. Tier 4
+ * is the only one that does not depend on anybody's environment: a unit that
+ * already lost a managed dir cannot get it back from tiers 1–3 when none of
+ * them ever had it.
+ *
+ * Tier 4 is laid out from disk on EVERY render, as one group: the dirs the
+ * login shell lists in its own order, then the rest newest first. Once written
+ * it comes back as tier 2, so deriving it from the persisted PATH would pin
+ * the first runtime ever written ahead of every later one and keep a removed
+ * runtime forever. Only without a login PATH (probe failed) does the persisted
+ * order stand in for the login shell's, and only once it lists every runtime
+ * on disk; otherwise a flaky probe would flip the order on every render.
+ * Where tiers 1–3 already list one of these dirs the group takes that place
+ * (a healthy unit keeps finding `node` where it did); otherwise it goes last
+ * and only fills gaps. Entries of installer runtimes that no longer exist drop
+ * out, but only while some runtime is still visible: an empty, unreadable or
+ * missing root (re-install, a share not mounted yet) proves nothing, and
+ * dropping then would push the dirs to the end for good.
+ */
+export function bootHookPath(input: {
+  callerPath?: string;
+  existingPath?: string;
+  loginPath?: string;
+  /** Tier 4, for tests. Defaults to {@link managedToolDirs}. */
+  managedDirs?: readonly string[];
+  targetPlatform: NodeJS.Platform;
+}): string {
+  const separator = input.targetPlatform === 'win32' ? ';' : ':';
+  const caller = input.callerPath ?? process.env.PATH ?? '';
+  const merged = mergePathEntries(
+    mergePathEntries(input.loginPath ?? '', input.existingPath ?? '', separator),
+    caller,
+    separator,
+  );
+  const managed = input.managedDirs ?? managedToolDirs(homedir(), input.targetPlatform);
+  const current = new Set(managed);
+  const root = installerRoot(homedir());
+  const owned = (entry: string) =>
+    current.has(entry) || (current.size > 0 && isInstallerNodeBin(entry, root) && !isDirectory(entry));
+  const listed = (path: string) => [...new Set(path.split(separator).filter(entry => current.has(entry)))];
+  const persisted = listed(input.existingPath ?? '');
+  const preferred = input.loginPath !== undefined
+    ? listed(input.loginPath)
+    : persisted.length === current.size ? persisted : [];
+  const group = [...new Set([...preferred, ...managed])];
+  const entries = autostartPath(merged, input.targetPlatform).split(separator);
+  const kept = entries.filter(entry => !owned(entry));
+  // Placed after autostartPath so empty tiers 1–3 still fall back to the
+  // system default dirs instead of a PATH holding only the managed ones.
+  const base = kept.length > 0 ? kept : autostartPath('', input.targetPlatform).split(separator);
+  const first = entries.findIndex(owned);
+  const at = first === -1 ? base.length : first;
+  return [...base.slice(0, at), ...group, ...base.slice(at)].join(separator);
+}
+
+const INSTALLER_NODE_DIR = /^node-v(\d+)\.(\d+)\.(\d+)-([a-z]+)-([a-z0-9]+)$/;
+
+function installerRoot(home: string): string {
+  return join(home, '.local', 'share', 'botmux');
+}
+
+/** `<installer root>/node-v<x.y.z>-<os>-<arch>/bin`, existing or not. */
+function isInstallerNodeBin(entry: string, root: string): boolean {
+  return basename(entry) === 'bin' && dirname(dirname(entry)) === root
+    && INSTALLER_NODE_DIR.test(basename(dirname(entry)));
+}
+
+/**
+ * Tool directories botmux's installer manages on this machine, newest first.
+ *
+ * Today that is the Node runtime the one-click installer unpacks to
+ * `~/.local/share/botmux/node-<version>-<os>-<arch>` on a machine without a
+ * usable Node. `npm i -g` run with that Node installs lark-cli, agentbuddy and
+ * the like into its `bin`, yet the installer only puts `~/.local/bin` (links
+ * to node/npm) in the shell profile — the login shell never has this dir, and
+ * without it new sessions bind lark-cli to the not-installed placeholder.
+ *
+ * Only dirs that exist and match this OS/CPU are returned (`os` and `arch` in
+ * the installer's naming are Node's `process.platform` / `process.arch`).
+ */
+export function managedToolDirs(
+  home: string = homedir(),
+  targetPlatform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string[] {
+  const root = installerRoot(home);
+  let names: string[];
+  try { names = readdirSync(root); } catch { return []; }
+  const version = (m: RegExpExecArray) => [Number(m[1]), Number(m[2]), Number(m[3])];
+  return names
+    .map(name => ({ name, match: INSTALLER_NODE_DIR.exec(name) }))
+    .filter((e): e is { name: string; match: RegExpExecArray } =>
+      !!e.match && e.match[4] === targetPlatform && e.match[5] === arch)
+    .sort((a, b) => {
+      const [x, y] = [version(a.match), version(b.match)];
+      // Names break ties so the order never depends on the directory listing.
+      return y[0] - x[0] || y[1] - x[1] || y[2] - x[2] || (a.name < b.name ? -1 : 1);
+    })
+    .map(({ name }) => join(root, name, 'bin'))
+    .filter(isDirectory);
+}
+
+function isDirectory(path: string): boolean {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+/** The PATH already persisted in a systemd unit, if the unit has one. */
+export function unitPathFromContent(content: string): string | undefined {
+  const match = content.match(/^\s*Environment=PATH=(.*)$/m);
+  const value = match?.[1]?.trim();
+  return value || undefined;
+}
+
+/** The PATH already persisted in a launchd plist, if the plist has one. */
+export function plistPathFromContent(content: string): string | undefined {
+  const match = content.match(/<key>PATH<\/key>\s*<string>([^<]*)<\/string>/);
+  const value = match?.[1]?.trim();
+  return value || undefined;
+}
+
+const LOGIN_PATH_MARKER = 'BOTMUX_LOGIN_PATH=';
+
+/**
+ * The PATH the user's LOGIN shell produces — the authoritative answer to
+ * "which binaries does this user expect to find". A login shell sources
+ * `~/.profile` / `~/.zprofile`, which is where installers put their tool dirs
+ * (`~/.local/bin`, nvm/fnm shims, …); a botmux CLI session's PATH is NOT that
+ * shell's PATH, so the boot hook must not be rendered from it alone.
+ *
+ * Both the login and the interactive flavour are probed and MERGED: some
+ * installers only add their directory in `~/.bashrc` / `~/.zshrc` (interactive
+ * only), others only in `~/.profile`.
+ *
+ * Best-effort: returns undefined when no shell answers (Windows, a broken
+ * profile, a hung shell), and the caller then keeps whatever PATH it had.
+ * The probe is a plain argv exec (no shell interpolation of user input), with
+ * a timeout and stdin closed so a profile cannot block it.
+ */
+export function resolveLoginShellPath(
+  timeoutMs = 5_000,
+  totalBudgetMs?: number,
+): string | undefined {
+  if (process.platform === 'win32') return undefined;
+  let passwdShell = '';
+  if (!process.env.SHELL) {
+    try { passwdShell = userInfo().shell ?? ''; } catch { passwdShell = ''; }
+  }
+  // Probe full user shells before `/bin/sh`: on Debian/Ubuntu `/bin/sh` is dash,
+  // which ignores `~/.bashrc` / `~/.zshrc` and would otherwise seed system dirs
+  // ahead of user toolchains when $SHELL is unset (e.g. inside systemd).
+  const shells = [process.env.SHELL ?? '', passwdShell, '/bin/bash', '/bin/zsh', '/bin/sh']
+    .filter((sh, i, all) => sh && all.indexOf(sh) === i);
+  const separator = ':';
+  // Start from a clean system baseline PATH rather than inheriting a potentially
+  // inverted daemon/unit PATH (`...:/usr/bin:/bin:~/miniconda3/bin`), which would
+  // cause idempotency guards (`case ":$PATH:"`) and seen-sets to retain the
+  // inverted order instead of letting the user's rc files prepend cleanly.
+  const probeEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: process.platform === 'darwin'
+      ? '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+      : '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+  };
+  delete probeEnv.BOTMUX_IDENTITY_BIN;
+  if (isCliIdentityPath(probeEnv.ZDOTDIR)) delete probeEnv.ZDOTDIR;
+  if (isCliIdentityPath(probeEnv.BASH_ENV)) delete probeEnv.BASH_ENV;
+
+  const deadline = totalBudgetMs !== undefined ? Date.now() + Math.max(0, totalBudgetMs) : undefined;
+  const perShellPaths: string[] = [];
+  for (const sh of shells) {
+    const flagSets = basename(sh) === 'sh' ? ['-lc', '-ic'] : ['-lic', '-lc', '-ic'];
+    const shellCollected: string[] = [];
+    let loginTimedOut = false;
+    for (let idx = 0; idx < flagSets.length; idx++) {
+      const flags = flagSets[idx]!;
+      // If `-lic` already hung in the login profile, `-lc` will hang in the
+      // exact same login profile and starve `-ic`: skip straight to `-ic`.
+      if (flags === '-lc' && loginTimedOut) continue;
+      let callTimeout = timeoutMs;
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        // Reserve half of the remaining budget when `-ic` is still ahead so a
+        // slow `.bash_profile` cannot starve `.bashrc`.
+        const reserveForInteractive = flags !== '-ic' && flagSets.includes('-ic');
+        const cap = reserveForInteractive ? Math.max(1, Math.floor(remaining / 2)) : remaining;
+        callTimeout = Math.min(timeoutMs, cap);
+      }
+      let result: ReturnType<typeof spawnSync>;
+      try {
+        result = spawnSync(
+          sh,
+          [flags, `printf '%s%s\\n' '${LOGIN_PATH_MARKER}' "$PATH"`],
+          { encoding: 'utf-8', timeout: callTimeout, stdio: ['ignore', 'pipe', 'ignore'], env: probeEnv },
+        );
+      } catch {
+        continue;
+      }
+      const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+      if (errCode === 'ETIMEDOUT' || result.signal) {
+        if (flags === '-lic' || flags === '-lc') loginTimedOut = true;
+        continue;
+      }
+      if (result.status !== 0) continue;
+      // rc files may print banners before the marker line; take only the
+      // marked line so a banner can never end up inside the boot PATH.
+      const line = String(result.stdout ?? '')
+        .split(/\r?\n/)
+        .find((l) => l.startsWith(LOGIN_PATH_MARKER));
+      const value = line?.slice(LOGIN_PATH_MARKER.length).trim();
+      if (value) shellCollected.push(value);
+    }
+    if (shellCollected.length > 0) {
+      // Within ONE shell, preserve interactive-prepended order ahead of system
+      // dirs; across DIFFERENT shells, fallback shells only fill missing entries
+      // and never jump ahead of the user's primary $SHELL.
+      perShellPaths.push(mergeShellProbePaths(shellCollected, separator));
+    }
+    if (deadline !== undefined && Date.now() >= deadline) break;
+  }
+  if (perShellPaths.length === 0) return undefined;
+  return perShellPaths.reduce((acc, value) => mergePathEntries(acc, value, separator), '');
+}
+
+const FNM_MULTISHELL_SEGMENT = '/fnm_multishells/';
+
+/** Rewrite an fnm per-shell shim to the durable directory it resolves to, or
+ *  drop it when it names no such directory. Non-shim entries pass through
+ *  unchanged. See {@link autostartPath} for why the entries cannot simply be
+ *  filtered out. */
+function durableFnmPath(entry: string): string | undefined {
+  if (!entry.replace(/\\/g, '/').includes(FNM_MULTISHELL_SEGMENT)) return entry;
+  try {
+    // fnm's shim is a symlink to `<installation>` (or, on Windows, a directory
+    // of copies — that resolves to itself and is dropped below).
+    const resolved = realpathSync(entry).replace(/\\/g, '/');
+    if (!resolved.includes(FNM_MULTISHELL_SEGMENT)) return resolved;
+  } catch { /* dead shim: no durable directory behind it */ }
+  return undefined;
+}
+
+/**
+ * Strip transient / session-scoped entries (`cli-identity/*.bin`, `/tmp/arg0/`,
+ * `.botmux-server-bin/<pid>`, dead `fnm_multishells` shims) and rewrite live
+ * `fnm_multishells` shims to their durable installation dir, without injecting
+ * a fallback when empty.
+ */
+export function sanitizeDurablePathEntries(
+  pathValue: string,
+  targetPlatform: NodeJS.Platform = process.platform,
+): string {
+  const separator = targetPlatform === 'win32' ? ';' : ':';
+  const entries = pathValue
+    .split(separator)
+    .map(entry => entry.trim())
+    .filter(Boolean)
+    .filter(entry => !isCliIdentityPath(entry))
+    .filter(entry => !entry.replace(/\\/g, '/').includes('/tmp/arg0/'))
+    .filter(entry => {
+      const norm = entry.replace(/\\/g, '/').replace(/\/+$/, '');
+      return !norm.includes('/.botmux-server-bin/') && !norm.endsWith('/.botmux-server-bin');
+    })
+    .map(durableFnmPath)
+    .filter((entry): entry is string => !!entry);
+  return [...new Set(entries)].join(separator);
+}
+
 export function autostartPath(
   pathValue: string = process.env.PATH || '',
   targetPlatform: NodeJS.Platform = process.platform,
@@ -163,12 +585,27 @@ export function autostartPath(
   // tmux, etc.). Session-scoped argv[0] shims from TRAE, Codex, and other AI
   // CLIs live under a `tmp/arg0` path segment and must not be made durable in
   // a boot hook.
-  const separator = targetPlatform === 'win32' ? ';' : ':';
-  const entries = pathValue
-    .split(separator)
-    .filter(Boolean)
-    .filter(entry => !entry.replace(/\\/g, '/').includes('/tmp/arg0/'));
-  const stable = [...new Set(entries)].join(separator);
+  //
+  // fnm's per-shell shims (`/run/user/<uid>/fnm_multishells/<pid>_<ts>/bin`,
+  // and under `~/.local/state/...` on systems without XDG_RUNTIME_DIR) are
+  // ephemeral for two reasons: the directory is gone before the next boot
+  // (tmpfs) or abandoned when the shell that created it exits, and the
+  // pid/timestamp suffix is unique per shell invocation — so persisting the
+  // shim path verbatim would both write dead entries and make every render
+  // differ, defeating refreshAutostart's content comparison (a rewrite plus
+  // daemon-reload / launchctl reload on every single start).
+  //
+  // DROPPING THEM IS NOT AN OPTION, though: on a stock fnm install (`eval
+  // "$(fnm env)"` in the rc file) that shim is the ONLY directory providing
+  // `node` on the login-shell PATH — the durable install dir appears there only
+  // if the user separately exported it. Deleting the entry would recreate
+  // exactly the failure this whole change is about: a boot unit without
+  // `node`, every `#!/usr/bin/env node` CLI dead at 127. So each shim is
+  // REWRITTEN to the durable directory it points at
+  // (`…/fnm/node-versions/<ver>/installation/bin`), and only dropped when it no
+  // longer resolves. Resolution is stable across runs (the alias target does
+  // not carry the pid/timestamp), so renders stay idempotent.
+  const stable = sanitizeDurablePathEntries(pathValue, targetPlatform);
   if (stable) return stable;
   if (targetPlatform === 'win32') {
     return WINDOWS_FALLBACK_PATH;
@@ -252,7 +689,17 @@ function enableMac(opts: AutostartOpts): void {
   const path = plistPath();
   mkdirSync(dirname(path), { recursive: true });
   mkdirSync(opts.logDir, { recursive: true });
-  writeFileSync(path, plistContent(opts));
+  // Re-enabling must not shrink the PATH an existing plist already carries.
+  const existing = existsSync(path) ? plistPathFromContent(readFileSync(path, 'utf-8')) : undefined;
+  writeFileSync(path, plistContent({
+    ...opts,
+    environmentPath: bootHookPath({
+      callerPath: opts.environmentPath,
+      existingPath: existing,
+      loginPath: opts.loginShellPath,
+      targetPlatform: 'darwin',
+    }),
+  }));
   console.log(`✅ 已写入 LaunchAgent: ${path}`);
   // We deliberately do NOT bootstrap here — bootstrap on a RunAtLoad=true plist
   // would immediately fire `botmux start`, which surprises users who just
@@ -328,6 +775,41 @@ WantedBy=default.target
 `;
 }
 
+/**
+ * Companion watchdog service + timer.
+ *
+ * The service invokes a lightweight local liveness command. `KillMode=process`
+ * is load-bearing: the command launches the supervisor detached, but that child
+ * remains in the unit cgroup. The default `control-group` would kill the newly
+ * recovered supervisor as soon as this oneshot becomes inactive.
+ */
+function watchdogServiceContent(opts: AutostartOpts): string {
+  return `[Unit]
+Description=Ensure the botmux fleet is running (crash watchdog)
+
+[Service]
+Type=oneshot
+WorkingDirectory=${opts.configDir}
+Environment=PATH=${autostartPath(opts.environmentPath, 'linux')}
+Environment=${AUTOSTART_UNIT_ENV}=1
+KillMode=process
+ExecStart=${launchCommand(opts, '__watchdog')}
+`;
+}
+
+function watchdogTimerContent(): string {
+  return `[Unit]
+Description=Restart the botmux fleet if it is not running
+
+[Timer]
+OnActiveSec=${WATCHDOG_INTERVAL_SEC}s
+OnUnitActiveSec=${WATCHDOG_INTERVAL_SEC}s
+
+[Install]
+WantedBy=timers.target
+`;
+}
+
 function userSystemdAvailable(): boolean {
   // Check the user manager is reachable. In containers / sshd-without-DBus
   // sessions `systemctl --user` will fail with "Failed to connect to bus".
@@ -355,7 +837,18 @@ function enableLinux(opts: AutostartOpts): void {
 
   const path = unitPath();
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, unitContent(opts));
+  // Re-enabling must not shrink the PATH an existing unit already carries.
+  const existing = existsSync(path) ? unitPathFromContent(readFileSync(path, 'utf-8')) : undefined;
+  writeFileSync(path, unitContent({
+    ...opts,
+    environmentPath: bootHookPath({
+      callerPath: opts.environmentPath,
+      existingPath: existing,
+      loginPath: opts.loginShellPath,
+      targetPlatform: 'linux',
+    }),
+  }));
+  writeWatchdogUnits(opts);
   console.log(`✅ 已写入 systemd unit: ${path}`);
 
   const reload = spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
@@ -378,6 +871,10 @@ function enableLinux(opts: AutostartOpts): void {
   console.log(`✅ 已启用 ${SERVICE_NAME}`);
   console.log(`   下次开机自动启动。立即启动: botmux start`);
 
+  // Enable only after all unit files have been written and daemon-reload has
+  // made their latest contents visible to the user manager.
+  enableWatchdogTimer();
+
   if (!lingerEnabled()) {
     const username = userInfo().username;
     console.log(``);
@@ -393,6 +890,11 @@ function disableLinux(): void {
     console.error(`   如曾手工创建过 unit，请手动 rm: ${unitPath()}`);
     process.exit(1);
   }
+
+  // Remove the crash watchdog first so it does not resurrect the fleet while
+  // (or right after) we disable the boot hook.
+  removeWatchdogUnits();
+
   const path = unitPath();
   // No `--now`: only undo the boot hook. Without --now systemd skips ExecStop,
   // so the running pm2 daemon is left untouched. To stop it, the user runs
@@ -405,11 +907,13 @@ function disableLinux(): void {
   if (existsSync(path)) {
     unlinkSync(path);
     console.log(`✅ 已删除 ${path}`);
-    spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
   } else {
     console.log(`ℹ️  ${path} 不存在`);
   }
-  console.log(`   pm2 daemon 仍在运行；要停止请跑 botmux stop`);
+  // Always reload: watchdog files may have existed even if the main unit did
+  // not (for example after an interrupted older install).
+  spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
+  console.log(`   supervisor 仍在运行；要停止请跑 botmux stop`);
 }
 
 function statusLinux(): void {
@@ -423,9 +927,55 @@ function statusLinux(): void {
   }
   const isEnabled = spawnSync('systemctl', ['--user', 'is-enabled', SERVICE_NAME], { stdio: 'pipe' });
   const isActive = spawnSync('systemctl', ['--user', 'is-active', SERVICE_NAME], { stdio: 'pipe' });
+  const watchdogActive = spawnSync('systemctl', ['--user', 'is-active', WATCHDOG_TIMER_NAME], { stdio: 'pipe' });
   console.log(`enabled: ${isEnabled.stdout.toString().trim() || isEnabled.stderr.toString().trim()}`);
   console.log(`active: ${isActive.stdout.toString().trim() || isActive.stderr.toString().trim()}`);
+  console.log(`watchdog enabled: ${watchdogEnabled() ? 'yes' : 'no'}`);
+  console.log(`watchdog active: ${watchdogActive.stdout.toString().trim() || watchdogActive.stderr.toString().trim()}`);
   console.log(`Linger: ${lingerEnabled() ? 'yes' : 'no（登出后服务会停）'}`);
+}
+
+function watchdogEnabled(): boolean {
+  return spawnSync('systemctl', ['--user', 'is-enabled', WATCHDOG_TIMER_NAME], { stdio: 'pipe' }).status === 0;
+}
+
+function writeWatchdogUnits(opts: AutostartOpts): void {
+  // The watchdog service carries its own PATH; keep the one it already has
+  // (same no-shrink rule as the main unit).
+  const servicePath = watchdogServicePath();
+  const existing = existsSync(servicePath)
+    ? unitPathFromContent(readFileSync(servicePath, 'utf-8'))
+    : undefined;
+  writeFileSync(servicePath, watchdogServiceContent({
+    ...opts,
+    environmentPath: bootHookPath({
+      callerPath: opts.environmentPath,
+      existingPath: existing,
+      loginPath: opts.loginShellPath,
+      targetPlatform: 'linux',
+    }),
+  }));
+  writeFileSync(watchdogTimerPath(), watchdogTimerContent());
+}
+
+function enableWatchdogTimer(): boolean {
+  const en = spawnSync('systemctl', ['--user', 'enable', '--now', WATCHDOG_TIMER_NAME], { stdio: 'pipe' });
+  if (en.status !== 0) {
+    // Watchdog is best-effort: the boot unit still works without it. Warn but
+    // do not fail the whole `autostart enable`.
+    console.warn(`⚠️  崩溃守护 timer 启用失败（不影响开机自启）:`);
+    console.warn(en.stderr.toString().trim());
+    return false;
+  }
+  console.log(`✅ 已启用崩溃守护 ${WATCHDOG_TIMER_NAME}（每 ${WATCHDOG_INTERVAL_SEC}s 检查，fleet 挂了自动拉起）`);
+  return true;
+}
+
+function removeWatchdogUnits(): void {
+  const stop = spawnSync('systemctl', ['--user', 'disable', '--now', WATCHDOG_TIMER_NAME], { stdio: 'pipe' });
+  void stop; // Non-zero (already disabled) is expected on older installs.
+  if (existsSync(watchdogTimerPath())) unlinkSync(watchdogTimerPath());
+  if (existsSync(watchdogServicePath())) unlinkSync(watchdogServicePath());
 }
 
 // ─── Windows (Task Scheduler / Startup folder) ─────────────────────────────
@@ -644,6 +1194,34 @@ export function autostartStatus(_opts: AutostartOpts): void {
   }
 }
 
+/**
+ * Whether a boot hook FILE currently exists, using file checks only (no
+ * spawn). Callers use it to decide whether the login-shell probe is worth its
+ * cost before `refreshAutostart`: refresh itself is a no-op when none of these
+ * files exist, so probing eight shell flavours on every `start`/`restart` for
+ * users who never enabled autostart would be pure latency.
+ *
+ * A systemd user that is `enabled` against a since-deleted unit file is
+ * intentionally treated as "not installed" — that is exactly the state
+ * refreshAutostart returns false for.
+ */
+export function autostartHookFileExists(): boolean {
+  switch (platform()) {
+    case 'macos':
+      return existsSync(plistPath());
+    case 'linux':
+      return existsSync(unitPath());
+    case 'windows':
+      // The login-shell PATH never feeds the Windows hook (Windows shells are
+      // not probed); checking the script is only for the cheap "nothing to do"
+      // answer. Task-only registration without a script still works — the
+      // probe result is unused on Windows.
+      return existsSync(windowsScriptPath()) || existsSync(windowsStartupLauncherPath());
+    default:
+      return false;
+  }
+}
+
 /** Re-render the unit/plist file from the current paths without touching enable/disable state. */
 export function refreshAutostart(opts: AutostartOpts): boolean {
   switch (platform()) {
@@ -651,24 +1229,75 @@ export function refreshAutostart(opts: AutostartOpts): boolean {
       const path = plistPath();
       if (!existsSync(path)) return false;
       // Only rewrite if content changed, to avoid unnecessary launchctl reload.
-      const next = plistContent(opts);
       const prev = readFileSync(path, 'utf-8');
+      const next = plistContent({
+        ...opts,
+        environmentPath: bootHookPath({
+          callerPath: opts.environmentPath,
+          existingPath: plistPathFromContent(prev),
+          loginPath: opts.loginShellPath,
+          targetPlatform: 'darwin',
+        }),
+      });
       if (prev === next) return false;
       writeFileSync(path, next);
       if (launchctlIsLoaded()) { launchctlBootout(); launchctlBootstrap(path); }
       return true;
     }
     case 'linux': {
+      let changed = false;
       const path = unitPath();
-      if (!existsSync(path)) return false;
-      const next = unitContent(opts);
-      const prev = readFileSync(path, 'utf-8');
-      if (prev === next) return false;
-      writeFileSync(path, next);
-      if (userSystemdAvailable()) {
+      if (existsSync(path)) {
+        const prev = readFileSync(path, 'utf-8');
+        // NEVER SHRINK: the unit keeps the PATH it already has, and gains the
+        // login-shell PATH plus whatever the current process sees. Re-rendering
+        // from a narrow environment (a CLI session) used to delete the user's
+        // tool dirs from the boot unit — see {@link bootHookPath}.
+        const next = unitContent({
+          ...opts,
+          environmentPath: bootHookPath({
+            callerPath: opts.environmentPath,
+            existingPath: unitPathFromContent(prev),
+            loginPath: opts.loginShellPath,
+            targetPlatform: 'linux',
+          }),
+        });
+        if (prev !== next) {
+          writeFileSync(path, next);
+          changed = true;
+        }
+        // Existing users already opted into autostart. Install the watchdog
+        // during their next manual start instead of requiring another explicit
+        // `autostart enable` after upgrade.
+        const prevService = existsSync(watchdogServicePath()) ? readFileSync(watchdogServicePath(), 'utf-8') : '';
+        const wdService = watchdogServiceContent({
+          ...opts,
+          environmentPath: bootHookPath({
+            callerPath: opts.environmentPath,
+            existingPath: unitPathFromContent(prevService),
+            loginPath: opts.loginShellPath,
+            targetPlatform: 'linux',
+          }),
+        });
+        const wdTimer = watchdogTimerContent();
+        const prevTimer = existsSync(watchdogTimerPath()) ? readFileSync(watchdogTimerPath(), 'utf-8') : '';
+        if (prevService !== wdService) {
+          writeFileSync(watchdogServicePath(), wdService);
+          changed = true;
+        }
+        if (prevTimer !== wdTimer) {
+          writeFileSync(watchdogTimerPath(), wdTimer);
+          changed = true;
+        }
+      }
+      const systemdAvailable = userSystemdAvailable();
+      if (changed && systemdAvailable) {
         spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
       }
-      return true;
+      if (existsSync(path) && systemdAvailable && !watchdogEnabled()) {
+        changed = enableWatchdogTimer() || changed;
+      }
+      return changed;
     }
     case 'windows': {
       const script = windowsScriptPath();

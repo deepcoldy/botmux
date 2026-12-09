@@ -656,6 +656,22 @@ describe('dashboard secret persistence', () => {
   }, 20_000);
 });
 
+describe('buildSetCookie', () => {
+  it('issues a persistent owner cookie that survives browser restarts', () => {
+    const header = buildSetCookie('tk_abc');
+    // 持久 cookie：必须有正的 Max-Age。会话 cookie 会在关浏览器后丢失，
+    // 这正是 owner 每次都要重新用 ?t= 登录的根因。
+    const maxAge = /Max-Age=(\d+)/.exec(header)?.[1];
+    expect(maxAge).toBeDefined();
+    expect(Number(maxAge)).toBeGreaterThan(0);
+    // 安全属性不能被顺带丢掉。
+    expect(header).toContain('HttpOnly');
+    expect(header).toContain('SameSite=Lax');
+    // 仍可被 parseCookie 还原为同一个 token。
+    expect(parseCookie(header)).toBe('tk_abc');
+  });
+});
+
 describe('parseCookie', () => {
   it('extracts botmux_dashboard_token value', () => {
     const v = parseCookie('foo=bar; botmux_dashboard_token=tk_abc; x=1');
@@ -772,28 +788,6 @@ describe('decideDashboardAuth — public surface', () => {
     expect(d.kind).toBe('deny401');
   });
 
-  it('GET /game/index.html — HD2D office shell allow without any token', () => {
-    const d = decideDashboardAuth({
-      method: 'GET',
-      pathname: '/game/index.html',
-      hasTokenParam: false,
-      presentedToken: undefined,
-      activeToken: TOK,
-    });
-    expect(d.kind).toBe('allow');
-  });
-
-  it('POST /api/game/download without token → deny401 (gated: triggers a ~74MB fetch)', () => {
-    const d = decideDashboardAuth({
-      method: 'POST',
-      pathname: '/api/game/download',
-      hasTokenParam: false,
-      presentedToken: undefined,
-      activeToken: TOK,
-    });
-    expect(d.kind).toBe('deny401');
-  });
-
   // ─── P2-1：/workbench-ticket/<ticket> 兑换端点 ─────────────────────────
   // 飞书卡片的工作台入口改带短时票据；票据本身就是凭证，处理器自行验票，所以
   // 这条 GET 必须在 token 门禁之外可达。其它方法与残缺路径保持 fail closed。
@@ -875,14 +869,11 @@ describe('decideDashboardAuth — protected surface', () => {
   });
 
   it('GET /api/schedules/:id/logs without token → deny401', () => {
-    const d = decideDashboardAuth({
-      method: 'GET',
-      pathname: '/api/schedules/sched-1/logs',
-      hasTokenParam: false,
-      presentedToken: undefined,
-      activeToken: TOK,
-    });
-    expect(d.kind).toBe('deny401');
+    for (const pathname of ['/api/schedules/sched-1/logs', '/api/schedules/calendars']) {
+      const d = decideDashboardAuth({ method: 'GET', pathname, hasTokenParam: false,
+        presentedToken: undefined, activeToken: TOK });
+      expect(d.kind).toBe('deny401');
+    }
   });
 
   it('GET /api/v3 run list/detail without token → deny401', () => {
@@ -969,6 +960,33 @@ describe('decideDashboardAuth — ?t=<token> cookie set redirect', () => {
       kind: 'allow+set-cookie',
       token: TOK,
       redirectTo: '/api/workflows/run-99/snapshot',
+    });
+  });
+
+  it('?t=<correct> on the fragment-free Workbench entries → set-cookie + one-hop redirect into the immersive workbench', () => {
+    // `/workbench` 与 `/workbench/dock` 自己就是跳板，登录跳转直接落到真实目的地；
+    // 直达入口落沉浸式壳（hash 带 botmuxWorkbenchShell=immersive），不带侧栏。
+    expect(decideDashboardAuth({
+      method: 'GET',
+      pathname: '/workbench',
+      hasTokenParam: true,
+      presentedToken: TOK,
+      activeToken: TOK,
+    })).toEqual({
+      kind: 'allow+set-cookie',
+      token: TOK,
+      redirectTo: '/#/agent-workbench?botmuxWorkbenchShell=immersive',
+    });
+    expect(decideDashboardAuth({
+      method: 'GET',
+      pathname: '/workbench/dock',
+      hasTokenParam: true,
+      presentedToken: TOK,
+      activeToken: TOK,
+    })).toEqual({
+      kind: 'allow+set-cookie',
+      token: TOK,
+      redirectTo: '/#/agent-workbench-dock?botmuxWorkbenchShell=immersive',
     });
   });
 
@@ -1118,6 +1136,7 @@ describe('decideDashboardAuth — publicReadOnly mode', () => {
       '/api/bots',
       '/api/skills',
       '/api/cli-options',
+      '/api/cli-options/availability',
       '/api/schedules/sched-1/logs',
       // Workflow projections contain user-authored goals and identifiers.
       '/api/v3/runs',
@@ -1285,8 +1304,8 @@ describe('Workbench H5 capability boundary', () => {
 //      dashboard.ts 的真实组合复算：路由级 decide*（workbench-only 走
 //      decideWorkbenchH5Auth，legacy 走 decideDashboardAuth）+ 处理器级
 //      `terminalCapability === 'readonly'` / `previewCapability === 'readonly'`
-//      403 判据（agent-workbench-route.test.ts 以源码断言钉住 dashboard.ts 里
-//      的这两行）；
+//      403 判据（终端那条由 test/terminal-control-route.test.ts 按行为验证；预览写
+//      门禁先于 unlock / activity / lock 由 agent-workbench-route.test.ts 的结构护栏钉住）；
 //   3) 各身份在三条真实路由上的 401/403 行为与改动前逐条一致——隐藏按钮的同时
 //      API 权限既没放大也没缩小。
 describe('P1-4 workbench operation-capability projection', () => {

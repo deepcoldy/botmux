@@ -1,13 +1,37 @@
+// 第一个 import：测试围栏（unit-setup / bun-test-fence）没生效时整个文件直接拒跑。
+import './helpers/require-fenced-data-dir.js';
 import { describe, expect, it, vi } from 'vitest';
+import { accessSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Tests run as root here, where a real permission check always passes.
+// `require` inside the factory, not the vitest-only `importOriginal` argument:
+// bun passes none, so taking it would drop this whole file from the bun leg.
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
+  return { ...actual, accessSync: vi.fn(actual.accessSync) };
+});
 
 import type {
   DashboardGlobalConfig,
   GlobalConfig,
   MaintenanceConfig,
 } from '../src/global-config.js';
-import { GROUP_NAME_PREFIX_MAX_LENGTH } from '../src/global-config.js';
+import {
+  GROUP_NAME_PREFIX_MAX_LENGTH,
+  invalidateGlobalConfigCache,
+  mergeGlobalConfig as realMergeGlobalConfig,
+  readGlobalConfig as realReadGlobalConfig,
+  writeGlobalTaskRoutingConfig as realWriteGlobalTaskRoutingConfig,
+  patchGlobalTaskRoutingConfig as realPatchGlobalTaskRoutingConfig,
+} from '../src/global-config.js';
+import { config } from '../src/config.js';
+import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
+import { normalizeOpenApiBaseUrl } from '../src/im/lark/open-api-base-url.js';
 import {
   applySettingsWrite,
+  resolveGroupCreationSettings,
   hasResolvedCodexNotifierRecipient,
   resolveCodexNotifierRecipientView,
   type ResolvedDashboardSettingsView,
@@ -20,14 +44,18 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
   const storedGlobal: GlobalConfig = {};
   const settingsView: ResolvedDashboardSettingsView = {
     groupNamePrefix: '',
+    worktreeRoot: '',
     publicReadOnly: false,
+    trustLocalPeer: false,
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
     chatBotDiscovery: true,
+    cardBrandLabel: true,
     herdrTraexPlugin: { enabled: false, source: '', ref: '', recommendedSource: '', recommendedRef: '' },
     codexRpcInput: false,
     autoUpgradeCodexSessions: true,
+    reapOrphanTmuxServers: false,
     codexNotifier: {
       enabled: false,
       targetBotAppId: null,
@@ -43,6 +71,12 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     },
     vcMeetingAgent: { enabled: true },
     workflow: { enabled: true },
+    sessionCleanup: { enabled: false, olderThanHours: 168, intervalMinutes: 60 },
+    executionConcurrency: null,
+    promptCache: null,
+    providerRecovery: null,
+    multiTopic: { enabled: true },
+    taskRouting: { enabled: false },
     maintenance: {},
     localDevInstall: false,
   };
@@ -60,6 +94,33 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     }),
     writeHostOverloadAlertConfig: vi.fn((config) => {
       storedGlobal.hostOverloadAlert = config;
+    }),
+    writeScheduleBotGrantConfig: vi.fn(),
+    patchGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
+      const merged = raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? { ...storedGlobal.taskRouting, ...raw as Record<string, unknown> }
+        : raw;
+      const validated = validateGlobalTaskRoutingConfig(merged);
+      if (!validated.ok) return validated;
+      storedGlobal.taskRouting = validated.value ?? undefined;
+      return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
+    writeGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
+      const validated = validateGlobalTaskRoutingConfig(raw);
+      if (!validated.ok) return validated;
+      storedGlobal.taskRouting = validated.value ?? undefined;
+      return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
+    writeGlobalLarkOpenApiBaseUrls: vi.fn((patch) => {
+      const next = { ...(storedGlobal.larkOpenApiBaseUrls ?? {}) } as Record<string, unknown>;
+      for (const brand of ['feishu', 'lark'] as const) {
+        if (!Object.hasOwn(patch, brand)) continue;
+        const value = patch[brand];
+        if (value === null || value === '') delete next[brand];
+        else next[brand] = value;
+      }
+      storedGlobal.larkOpenApiBaseUrls = next;
+      return next;
     }),
     mergeMaintenanceConfig: vi.fn((patch) => {
       Object.assign(storedMaintenance, patch);
@@ -120,6 +181,16 @@ describe('resolveCodexNotifierRecipientView', () => {
 });
 
 describe('applySettingsWrite happy paths', () => {
+  it('runs the complete settings write inside one injected config transaction', async () => {
+    const runConfigMutation = vi.fn(async <T>(mutation: () => Promise<T>) => mutation());
+    const deps = makeDeps({ runConfigMutation });
+    const result = await applySettingsWrite({ publicReadOnly: true, repoPickerMode: 'repos' }, deps);
+    expect(result.ok).toBe(true);
+    expect(runConfigMutation).toHaveBeenCalledOnce();
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ publicReadOnly: true });
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ repoPickerMode: 'repos' });
+  });
+
   it('preserves separator whitespace in groupNamePrefix', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ groupNamePrefix: '[AI] ' }, deps);
@@ -134,6 +205,25 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ groupNamePrefix: null });
   });
 
+  it('writes a trimmed worktreeRoot that names an existing directory', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worktree-root-'));
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ worktreeRoot: ` ${dir} ` }, deps);
+      expect(r.ok).toBe(true);
+      expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ worktreeRoot: dir });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears worktreeRoot when the dashboard saves an empty value', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ worktreeRoot: '  ' }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ worktreeRoot: null });
+  });
+
   it('writes publicReadOnly toggle and echoes the resolved snapshot', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ publicReadOnly: true }, deps);
@@ -141,6 +231,20 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ publicReadOnly: true });
     expect(deps.mergeMaintenanceConfig).not.toHaveBeenCalled();
     expect(deps.resolveDashboardSettings).toHaveBeenCalledOnce();
+  });
+
+  it('writes trustLocalPeer toggle and rejects non-boolean values', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ trustLocalPeer: true }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ trustLocalPeer: true });
+
+    const badString = await applySettingsWrite({ trustLocalPeer: 'true' }, makeDeps());
+    expect(badString.ok).toBe(false);
+    if (!badString.ok) expect(badString.error).toBe('invalid_trustLocalPeer');
+
+    const badNumber = await applySettingsWrite({ trustLocalPeer: 1 }, makeDeps());
+    expect(badNumber.ok).toBe(false);
   });
 
   it('writes openTerminalInFeishu toggle', async () => {
@@ -171,6 +275,27 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ chatBotDiscovery: false });
   });
 
+  it.each([false, true])('writes cardBrandLabel=%s through the dashboard segment', async (enabled) => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ cardBrandLabel: enabled }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ cardBrandLabel: enabled });
+  });
+
+  it.each([false, true])('persists modelQueueNotify=%s without replacing unrelated settings', async enabled => {
+    const deps = makeDeps();
+    const result = await applySettingsWrite({ modelQueueNotify: enabled }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ modelQueueNotify: enabled });
+  });
+
+  it.each(['true', 1, null, {}])('rejects malformed model queue notification without writing: %s', async modelQueueNotify => {
+    const deps = makeDeps();
+    const result = await applySettingsWrite({ modelQueueNotify }, deps);
+    expect(result).toMatchObject({ ok: false, error: 'invalid_modelQueueNotify' });
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+
   it('writes noVisibleOutputHint toggle (on) through the dashboard segment', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ noVisibleOutputHint: true }, deps);
@@ -178,11 +303,32 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ noVisibleOutputHint: true });
   });
 
+  it.each([false, true])('writes terminalEffortWriteback=%s without touching other settings', async enabled => {
+    const deps = makeDeps();
+    const result = await applySettingsWrite({ terminalEffortWriteback: enabled }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ terminalEffortWriteback: enabled });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(['true', 1, null])('refuses invalid terminal effort writeback value %s', async value => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ terminalEffortWriteback: value }, deps)).toEqual({ ok: false, error: 'invalid_terminalEffortWriteback' });
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('writes autoUpgradeCodexSessions=%s through the dashboard segment', async (enabled) => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ autoUpgradeCodexSessions: enabled }, deps);
     expect(r.ok).toBe(true);
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ autoUpgradeCodexSessions: enabled });
+  });
+
+  it.each([false, true])('writes reapOrphanTmuxServers=%s through the dashboard segment', async (enabled) => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ reapOrphanTmuxServers: enabled }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ reapOrphanTmuxServers: enabled });
   });
 
   it('writes bypassCodexHookTrust=false (the disable path — the whole point of a default-ON toggle)', async () => {
@@ -205,6 +351,47 @@ describe('applySettingsWrite happy paths', () => {
     const result = await applySettingsWrite({ hideCodexRateLimitModelNudge: enabled }, deps);
     expect(result.ok).toBe(true);
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ hideCodexRateLimitModelNudge: enabled });
+  });
+
+  it('terminalises daemon queues only after persisting XPI=false', async () => {
+    const calls: string[] = [];
+    const deps = makeDeps({
+      mergeDashboardConfig: vi.fn((patch) => {
+        calls.push(`persist:${String(patch.crossPrincipalInterruption)}`);
+        return patch;
+      }),
+      disableCrossPrincipalInterruptionOnAllDaemons: vi.fn(async () => {
+        calls.push('disable-runtime');
+      }),
+    });
+    const r = await applySettingsWrite({ crossPrincipalInterruption: false }, deps);
+    expect(r.ok).toBe(true);
+    expect(calls).toEqual(['persist:false', 'disable-runtime']);
+  });
+
+  it('does not run disable cleanup when XPI is enabled or unrelated settings change', async () => {
+    const disable = vi.fn(async () => undefined);
+    const deps = makeDeps({ disableCrossPrincipalInterruptionOnAllDaemons: disable });
+    expect((await applySettingsWrite({ crossPrincipalInterruption: true }, deps)).ok).toBe(true);
+    expect((await applySettingsWrite({ publicReadOnly: true }, deps)).ok).toBe(true);
+    expect(disable).not.toHaveBeenCalled();
+  });
+
+  it('does not claim success when runtime XPI cleanup fails after persistence', async () => {
+    const calls: string[] = [];
+    const deps = makeDeps({
+      mergeDashboardConfig: vi.fn((patch) => {
+        calls.push(`persist:${String(patch.crossPrincipalInterruption)}`);
+        return patch;
+      }),
+      disableCrossPrincipalInterruptionOnAllDaemons: vi.fn(async () => {
+        calls.push('disable-runtime');
+        throw new Error('daemon cleanup incomplete');
+      }),
+    });
+    await expect(applySettingsWrite({ crossPrincipalInterruption: false }, deps))
+      .rejects.toThrow('daemon cleanup incomplete');
+    expect(calls).toEqual(['persist:false', 'disable-runtime']);
   });
 
   it('rejects malformed model-nudge settings without writing', async () => {
@@ -278,6 +465,71 @@ describe('applySettingsWrite happy paths', () => {
     const r = await applySettingsWrite({ workflow: { enabled: 'yes' } }, deps);
     expect(r).toEqual({ ok: false, error: 'invalid_workflow_enabled' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('writes multiTopic.enabled toggle while preserving sibling keys', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ multiTopic: { enabled: true, futureFlag: 1 } as any })),
+    });
+    const r = await applySettingsWrite({ multiTopic: { enabled: false } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ multiTopic: { enabled: false, futureFlag: 1 } });
+  });
+
+  it('writes the nested taskTreeCard switch while preserving enabled and other siblings', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ multiTopic: { enabled: true, futureFlag: 1 } as any })),
+    });
+    const r = await applySettingsWrite({ multiTopic: { enabled: true, taskTreeCard: true } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith(
+      { multiTopic: { enabled: true, futureFlag: 1, taskTreeCard: true } },
+    );
+  });
+
+  it('rejects a non-boolean nested taskTreeCard', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ multiTopic: { enabled: true } })),
+    });
+    expect(await applySettingsWrite({ multiTopic: { enabled: true, taskTreeCard: 'yes' } }, deps))
+      .toEqual({ ok: false, error: 'invalid_multiTopic_taskTreeCard' });
+  });
+
+  it('rejects invalid multiTopic patches', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ multiTopic: 'off' }, deps))
+      .toEqual({ ok: false, error: 'invalid_multiTopic' });
+    expect(await applySettingsWrite({ multiTopic: { enabled: 'no' } }, deps))
+      .toEqual({ ok: false, error: 'invalid_multiTopic_enabled' });
+  });
+
+  it('sends taskRouting.enabled as an atomic patch rather than a stale whole-block snapshot', async () => {
+    const current = {
+      enabled: true,
+      policy: '优先低成本且空闲的 Bot',
+      matcher: { mode: 'bot' as const, botAppId: 'cli_judge', timeoutMs: 5_000 },
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ taskRouting: current })) });
+    const r = await applySettingsWrite({ taskRouting: { enabled: false } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.patchGlobalTaskRoutingConfig).toHaveBeenCalledWith({ enabled: false });
+    expect(deps.writeGlobalTaskRoutingConfig).not.toHaveBeenCalled();
+  });
+
+  it('clears taskRouting only on an explicit null and rejects invalid matcher patches', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ taskRouting: null }, deps)).ok).toBe(true);
+    expect(deps.writeGlobalTaskRoutingConfig).toHaveBeenCalledWith(null);
+
+    const invalid = await applySettingsWrite({ taskRouting: { matcher: { mode: 'http' } } }, deps);
+    expect(invalid).toMatchObject({ ok: false, error: expect.stringContaining('invalid_taskRouting') });
+  });
+
+  it('rejects an empty taskRouting object instead of clearing saved configuration', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ taskRouting: {} }, deps)).toEqual({ ok: false, error: 'invalid_taskRouting' });
+    expect(deps.writeGlobalTaskRoutingConfig).not.toHaveBeenCalled();
+    expect(deps.patchGlobalTaskRoutingConfig).not.toHaveBeenCalled();
   });
 
   it('writes vcMeetingAgent.enabled toggle via mergeGlobalConfig', async () => {
@@ -436,6 +688,41 @@ describe('applySettingsWrite — validation errors', () => {
     }
   });
 
+  it('rejects a worktreeRoot that is not an existing absolute directory without writing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worktree-root-'));
+    const file = join(dir, 'not-a-dir');
+    writeFileSync(file, '');
+    try {
+      for (const worktreeRoot of [42, null, 'relative/dir', '~other/wts', join(dir, 'missing'), file]) {
+        const deps = makeDeps();
+        const r = await applySettingsWrite({ worktreeRoot }, deps);
+        expect(r.ok).toBe(false);
+        if (r.ok) throw new Error('expected failure');
+        expect(r.error).toBe('invalid_worktreeRoot');
+        expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a worktreeRoot directory that is not writable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worktree-root-'));
+    vi.mocked(accessSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    });
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ worktreeRoot: dir }, deps);
+      expect(r.ok).toBe(false);
+      if (r.ok) throw new Error('expected failure');
+      expect(r.error).toBe('invalid_worktreeRoot');
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not persist a valid prefix when another dashboard field is invalid', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ groupNamePrefix: 'AI讨论·', publicReadOnly: 'yes' }, deps);
@@ -469,6 +756,15 @@ describe('applySettingsWrite — validation errors', () => {
     expect(r.error).toBe('invalid_chatBotDiscovery');
   });
 
+  it('rejects non-boolean cardBrandLabel → invalid_cardBrandLabel (no merge)', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ cardBrandLabel: 'off' }, deps);
+    expect(r.ok).toBe(false);
+    if (r.ok) throw new Error('expected failure');
+    expect(r.error).toBe('invalid_cardBrandLabel');
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+
   it('rejects non-boolean noVisibleOutputHint → invalid_noVisibleOutputHint', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ noVisibleOutputHint: 'yes' }, deps);
@@ -482,6 +778,13 @@ describe('applySettingsWrite — validation errors', () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ autoUpgradeCodexSessions: value }, deps);
     expect(r).toEqual({ ok: false, error: 'invalid_autoUpgradeCodexSessions' });
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(['true', 1, null])('rejects invalid reapOrphanTmuxServers=%s without writing settings', async (value) => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ reapOrphanTmuxServers: value }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_reapOrphanTmuxServers' });
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
   });
 
@@ -948,6 +1251,83 @@ describe('applySettingsWrite — oauthRedirectBase', () => {
   }
 });
 
+describe('applySettingsWrite — larkOpenApiBaseUrls', () => {
+  it('writes and clears brand-scoped origins through the locked writer', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com/' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenCalledWith({ feishu: 'https://open-api.example.com/' });
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { lark: '' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenLastCalledWith({ lark: '' });
+  });
+
+  it.each(['feishu', 'lark'] as const)('rejects an invalid %s origin without writing', async brand => {
+    const write = vi.fn((patch: { feishu?: unknown; lark?: unknown }) => {
+      try { normalizeOpenApiBaseUrl(patch[brand]); }
+      catch { throw new Error(`invalid_larkOpenApiBaseUrls_${brand}`); }
+      return {};
+    });
+    const deps = makeDeps({ writeGlobalLarkOpenApiBaseUrls: write });
+    const result = await applySettingsWrite({ larkOpenApiBaseUrls: { [brand]: 'https://open-api.example.com/path' } }, deps);
+    expect(result).toEqual({ ok: false, error: `invalid_larkOpenApiBaseUrls_${brand}` });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-object settings block', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: 'https://open-api.example.com' }, deps))
+      .toEqual({ ok: false, error: 'invalid_larkOpenApiBaseUrls' });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).not.toHaveBeenCalled();
+  });
+});
+
+// httpProxy 是二进制自更新从 GitHub Releases 下载时的出站代理（release-download 用它建
+// CONNECT 隧道，且总是以明文 HTTP 连代理）。只收 http://[user:pass@]host[:port]，凭证允许，
+// https:// / 路径 / query 拒。
+describe('applySettingsWrite — httpProxy', () => {
+  for (const [label, value, stored] of [
+    ['a plain http proxy', 'http://127.0.0.1:7890', 'http://127.0.0.1:7890'],
+    ['a bracketed IPv6 proxy', 'http://[2001:db8::1]:3128', 'http://[2001:db8::1]:3128'],
+    ['a bracketed IPv6 proxy with credentials', 'http://user:p%40ss@[::1]:3128/', 'http://user:p%40ss@[::1]:3128'],
+    ['embedded credentials', 'http://user:p%40ss@proxy.example.com:8080', 'http://user:p%40ss@proxy.example.com:8080'],
+    ['surrounding whitespace and trailing slashes', '  http://127.0.0.1:7890//  ', 'http://127.0.0.1:7890'],
+  ] as Array<[string, string, string]>) {
+    it(`persists ${label}`, async () => {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ httpProxy: value }, deps);
+      expect(r.ok).toBe(true);
+      expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ httpProxy: stored });
+    });
+  }
+
+  for (const value of ['', '   ', null]) {
+    it(`clears the setting on ${JSON.stringify(value)}`, async () => {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ httpProxy: value }, deps);
+      expect(r.ok).toBe(true);
+      expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ httpProxy: null });
+    });
+  }
+
+  for (const [label, value] of [
+    ['a bare host without a scheme', '127.0.0.1:7890'],
+    ['a socks scheme (release-download only tunnels over HTTP CONNECT)', 'socks5://127.0.0.1:1080'],
+    ['an https:// proxy (the CONNECT tunnel dials the proxy over plain HTTP)', 'https://proxy.example.com:8443'],
+    ['a path', 'http://127.0.0.1:7890/proxy'],
+    ['a query string', 'http://127.0.0.1:7890?x=1'],
+    ['a scheme with no host', 'http://'],
+    ['a non-string value', 7890],
+  ] as Array<[string, unknown]>) {
+    it(`rejects ${label} → invalid_httpProxy (no write)`, async () => {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ httpProxy: value }, deps);
+      expect(r.ok).toBe(false);
+      if (r.ok) throw new Error('unreachable');
+      expect(r.error).toBe('invalid_httpProxy');
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+    });
+  }
+});
+
 describe('applySettingsWrite — IO surface', () => {
   it('does not touch maintenance merge when only dashboard fields are present', async () => {
     const deps = makeDeps();
@@ -981,6 +1361,76 @@ describe('applySettingsWrite — IO surface', () => {
     const deps = makeDeps();
     await applySettingsWrite({ publicReadOnly: true }, deps);
     expect(deps.readGlobalConfig).not.toHaveBeenCalled(); // only called for autoUpdate cross-check
+  });
+});
+
+describe('applySettingsWrite — scheduleBotGrants', () => {
+  const grant = { id: 'team', sourceAppId: 'cli_source', targetAppIds: ['cli_a', 'cli_b'],
+    chatIds: ['oc_team'], controllerUnionId: 'on_admin' };
+
+  it('writes the switches and the whole grant list through the bot-grant writer', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ scheduleBotGrants: {
+      createEnabled: true, selfManageEnabled: false, childOneShotEnabled: true,
+      grants: [grant], baseGrants: [] } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.writeScheduleBotGrantConfig).toHaveBeenCalledWith({
+      createEnabled: true, selfManageEnabled: false, childOneShotEnabled: true,
+      botGrants: [grant] });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('clears the list with an empty array', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ scheduleBotGrants: { grants: [], baseGrants: [] } }, deps)).ok).toBe(true);
+    expect(deps.writeScheduleBotGrantConfig).toHaveBeenCalledWith({ botGrants: [] });
+  });
+
+  it.each([
+    [{ createEnabled: 'yes' }, 'invalid_scheduleBotGrants_createEnabled'],
+    [{ selfManageEnabled: 1 }, 'invalid_scheduleBotGrants_selfManageEnabled'],
+    [{ childOneShotEnabled: 'yes' }, 'invalid_scheduleBotGrants_childOneShotEnabled'],
+    [{}, 'invalid_scheduleBotGrants'],
+    [{ grants: 'team' }, 'invalid_scheduleBotGrants_grant'],
+    // An app-scoped open_id is never a cross-app controller identity.
+    [{ grants: [{ ...grant, controllerUnionId: 'ou_admin' }] }, 'invalid_scheduleBotGrants_grant'],
+    [{ grants: [grant, { ...grant, sourceAppId: 'cli_other' }] }, 'scheduleBotGrants_duplicate_id'],
+    // Shares source, chat and target cli_b with `team`: matching would be ambiguous.
+    [{ grants: [grant, { ...grant, id: 'other', targetAppIds: ['cli_b', 'cli_c'] }] }, 'scheduleBotGrants_overlap'],
+  ])('refuses %j without writing anything', async (scheduleBotGrants, error) => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ scheduleBotGrants }, deps)).toEqual({ ok: false, error });
+    expect(deps.writeScheduleBotGrantConfig).not.toHaveBeenCalled();
+  });
+
+  it('accepts grants that share a source but differ in chat or target', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ scheduleBotGrants: { baseGrants: [], grants: [grant,
+      { ...grant, id: 'other-chat', chatIds: ['oc_other'] },
+      { ...grant, id: 'other-target', targetAppIds: ['cli_c'] }] } }, deps);
+    expect(r.ok).toBe(true);
+  });
+
+  // A page that loaded before another tab (or a hand edit) revoked a grant
+  // must not write that grant back with its stale copy of the list.
+  it('refuses a list edited from a copy that is no longer what is on disk', async () => {
+    const other = { ...grant, id: 'other', chatIds: ['oc_other'] };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ scheduleDelegation: { botGrants: [grant] } })) });
+    for (const baseGrants of [[grant, other], [], undefined, ['team']]) {
+      expect(await applySettingsWrite({ scheduleBotGrants: { grants: [grant, other], baseGrants } }, deps))
+        .toEqual({ ok: false, error: 'scheduleBotGrants_stale' });
+    }
+    expect(deps.writeScheduleBotGrantConfig).not.toHaveBeenCalled();
+    // The same edit made on the current list goes through; the switches need no base.
+    expect((await applySettingsWrite({ scheduleBotGrants: { grants: [grant, other], baseGrants: [grant] } }, deps)).ok).toBe(true);
+    expect((await applySettingsWrite({ scheduleBotGrants: { createEnabled: false } }, deps)).ok).toBe(true);
+  });
+
+  it('does not write the grants when another field of the same request is invalid', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ scheduleBotGrants: { grants: [grant], baseGrants: [] }, repoPickerMode: 'bad' }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_repoPickerMode' });
+    expect(deps.writeScheduleBotGrantConfig).not.toHaveBeenCalled();
   });
 });
 
@@ -1080,5 +1530,249 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     }, deps);
     expect(r.ok).toBe(true);
     expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({ enabled: false });
+  });
+});
+
+describe('applySettingsWrite providerRecovery', () => {
+  it('writes a normalized block and clears it with null', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ providerRecovery: { enabled: true, maxWaitMinutes: 30 } }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ providerRecovery: { enabled: true, maxWaitMinutes: 30 } });
+    expect((await applySettingsWrite({ providerRecovery: null }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenLastCalledWith({ providerRecovery: null });
+  });
+
+  it('rejects out-of-range values instead of silently falling back to defaults', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ providerRecovery: { enabled: true, maxWaitMinutes: 999 } }, deps))
+      .toEqual({ ok: false, error: 'invalid_providerRecovery' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite executionConcurrency', () => {
+  it('validates and replaces the global layer, and clears it with null', async () => {
+    const deps = makeDeps();
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 4,
+      perInitiator: { ou_example: 1 }, maxQueuedSessions: 20, maxWaitMs: 30_000 };
+    expect((await applySettingsWrite({ executionConcurrency: value }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ executionConcurrency: value });
+    expect((await applySettingsWrite({ executionConcurrency: null }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenLastCalledWith({ executionConcurrency: null });
+  });
+
+  it('rejects invalid limits instead of writing an unlimited fallback', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ executionConcurrency: { enabled: true, totalPerBot: -1 } }, deps))
+      .toEqual({ ok: false, error: 'invalid_executionConcurrency' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite promptCache', () => {
+  it('writes a normalized block and clears it with null', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({
+      promptCache: { ttl: '1h', keepalive: { enabled: true, activeHours: '10:00-23:00' } },
+    }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      promptCache: { ttl: '1h', keepalive: { enabled: true, activeHours: '10:00-23:00' } },
+    });
+    const cleared = await applySettingsWrite({ promptCache: null }, deps);
+    expect(cleared.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenLastCalledWith({ promptCache: null });
+  });
+
+  it('rejects typos instead of silently falling back to defaults', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ promptCache: { keepalive: { idleMinutes: 90 } } }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_promptCache' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite sessionCleanup', () => {
+  it('writes a full sessionCleanup block', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({
+      sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
+    }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
+    });
+  });
+
+  it('merges a partial patch over the stored block (toggle only keeps threshold)', async () => {
+    const deps = makeDeps();
+    // Seed stored config with an existing block.
+    deps.mergeGlobalConfig({ sessionCleanup: { enabled: false, olderThanHours: 24, intervalMinutes: 15 } });
+    (deps.mergeGlobalConfig as ReturnType<typeof vi.fn>).mockClear();
+    const r = await applySettingsWrite({ sessionCleanup: { enabled: true } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      sessionCleanup: { enabled: true, olderThanHours: 24, intervalMinutes: 15 },
+    });
+  });
+
+  it('rejects an unsupported olderThanHours', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: 12 } }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup_olderThanHours' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('rejects a sub-floor intervalMinutes', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { intervalMinutes: 1 } }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup_intervalMinutes' });
+  });
+
+  it('rejects a non-boolean enabled', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { enabled: 'yes' } as never }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup_enabled' });
+  });
+
+  it('rejects a non-object sessionCleanup', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: 'nope' as never }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup' });
+  });
+
+  it('rejects an empty sessionCleanup patch', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: {} }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup' });
+  });
+
+  it('floors a fractional intervalMinutes', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { intervalMinutes: 90.7 } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      sessionCleanup: { intervalMinutes: 90 },
+    });
+  });
+});
+
+
+describe('Codex idle cleanup setting', () => {
+  it('accepts a standalone opt-in patch and preserves scheduled cleanup fields', async () => {
+    const deps = makeDeps({ readGlobalConfig: () => ({ sessionCleanup: { enabled: true, olderThanHours: 72 } }) });
+    const r = await applySettingsWrite({ sessionCleanup: { archiveCodex: true } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionCleanup: { enabled: true, olderThanHours: 72, archiveCodex: true } });
+  });
+  it('rejects nonboolean values', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ sessionCleanup: { archiveCodex: 'true' } }, deps)).toEqual({ ok: false, error: 'invalid_sessionCleanup_archiveCodex' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite — atomic taskRouting patch', () => {
+  it('preserves a concurrent advanced edit instead of writing back an older Dashboard snapshot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-task-routing-settings-'));
+    const configFile = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configFile);
+    invalidateGlobalConfigCache();
+    try {
+      expect(realWriteGlobalTaskRoutingConfig({
+        enabled: true,
+        policy: 'OLD_POLICY',
+        matcher: { mode: 'bot', botAppId: 'cli_old', timeoutMs: 5_000 },
+      }).ok).toBe(true);
+      invalidateGlobalConfigCache();
+
+      let interleaved = false;
+      const deps = makeDeps({
+        readGlobalConfig: realReadGlobalConfig,
+        writeGlobalTaskRoutingConfig: realWriteGlobalTaskRoutingConfig,
+        patchGlobalTaskRoutingConfig: (raw: unknown) => {
+          if (!interleaved) {
+            interleaved = true;
+            // A different entry point commits before the switch's atomic PATCH.
+            expect(realWriteGlobalTaskRoutingConfig({
+              enabled: true,
+              policy: 'NEW_POLICY',
+              matcher: { mode: 'bot', botAppId: 'cli_new', timeoutMs: 9_000 },
+            }).ok).toBe(true);
+          }
+          return realPatchGlobalTaskRoutingConfig(raw);
+        },
+      });
+      expect((await applySettingsWrite({ taskRouting: { enabled: false } }, deps)).ok).toBe(true);
+      invalidateGlobalConfigCache();
+      expect(realReadGlobalConfig().taskRouting).toEqual({
+        enabled: false,
+        policy: 'NEW_POLICY',
+        matcher: { mode: 'bot', botAppId: 'cli_new', timeoutMs: 9_000 },
+      });
+      expect(JSON.parse(readFileSync(configFile, 'utf-8')).taskRouting.policy).toBe('NEW_POLICY');
+    } finally {
+      vi.unstubAllEnvs();
+      invalidateGlobalConfigCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('applySettingsWrite — groupOwnerNotice', () => {
+  it('a Dashboard flip lands in config.json and is what the next group creation reads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-owner-notice-'));
+    const configFile = join(dir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configFile);
+    invalidateGlobalConfigCache();
+    try {
+      writeFileSync(configFile, JSON.stringify({ groupNamePrefix: 'AI·' }));
+      const deps = makeDeps({ mergeGlobalConfig: realMergeGlobalConfig, readGlobalConfig: realReadGlobalConfig });
+      expect(config.groupOwnerNotice).toBe(true);
+
+      // The page reloads its snapshot from the same file it just wrote.
+      const snapshot = () => resolveGroupCreationSettings(realReadGlobalConfig());
+      expect(snapshot()).toEqual({ groupNamePrefix: 'AI·', groupOwnerNotice: true });
+
+      expect((await applySettingsWrite({ groupOwnerNotice: false }, deps)).ok).toBe(true);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8'))).toEqual({ groupNamePrefix: 'AI·', groupOwnerNotice: false });
+      expect(config.groupOwnerNotice).toBe(false);
+      expect(snapshot().groupOwnerNotice).toBe(false);
+
+      // Back on removes the key rather than pinning the default.
+      expect((await applySettingsWrite({ groupOwnerNotice: true }, deps)).ok).toBe(true);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8'))).toEqual({ groupNamePrefix: 'AI·' });
+      expect(config.groupOwnerNotice).toBe(true);
+      expect(snapshot().groupOwnerNotice).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      invalidateGlobalConfigCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a non-boolean without writing', async () => {
+    for (const groupOwnerNotice of ['false', 0, null, {}]) {
+      const deps = makeDeps();
+      expect(await applySettingsWrite({ groupOwnerNotice }, deps)).toEqual({ ok: false, error: 'invalid_groupOwnerNotice' });
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not persist the switch when another field in the same save is invalid', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ groupOwnerNotice: false, publicReadOnly: 'yes' }, deps)).ok).toBe(false);
+    expect((await applySettingsWrite({ groupOwnerNotice: false, repoPickerMode: 'invalid' }, deps)).ok).toBe(false);
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('new version notification settings writes', () => {
+  it('allows reminders on source installs with automatic updates disabled', async () => {
+    const deps = makeDeps({ isLocalDevInstall: () => true, isAutoUpdateSupportedInstall: () => false });
+    const result = await applySettingsWrite({ maintenance: { notifyOnNewVersion: true } }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.mergeMaintenanceConfig).toHaveBeenCalledWith({ notifyOnNewVersion: true });
   });
 });

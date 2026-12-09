@@ -2,18 +2,30 @@
  * Session Discovery — scans tmux panes for running CLI processes that can be adopted.
  *
  * Discovers non-botmux tmux sessions running known CLI binaries (Claude Code,
- * Codex, Aiden, CoCo, Cursor, Gemini, OpenCode, MTR, Hermes, TRAE, Pi) and collects metadata needed to adopt them.
+ * Codex, Aiden, CoCo, Cursor, OpenCode, MTR, Hermes, TRAE, Pi) and collects metadata needed to adopt them.
  */
 import { execFileSync, execSync } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { basename, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
-import { executableBasename } from '../adapters/cli/runtime.js';
+import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
+import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
+import { readClaudeSessionMeta } from '../services/claude-transcript.js';
 import { findCodexRolloutByPid } from '../services/codex-transcript.js';
+import { isZombieProcess } from './session-scope.js';
 import { findCocoSessionByPid } from '../services/coco-transcript.js';
-import { findTraexRolloutByPid } from '../services/traex-transcript.js';
+import { findTraexRolloutByPid, readTraexThreadTitle } from '../services/traex-transcript.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
+import { herdrExecutable } from '../utils/herdr-executable.js';
+import { defaultWrapperFsIo } from './sandbox-wrapper-launch.js';
+import { herdrPaneGrid } from '../utils/herdr-pane-grid.js';
+import { cleanLiveAdoptTitle } from '../utils/live-title.js';
+import { LSOF_EXEC_OPTIONS } from '../utils/process-open-files.js';
+import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
+import { PROC_STAT_STARTTIME_INDEX, procStatFieldsAfterComm } from '../utils/proc-stat.js';
+import { isElectronHelperProcessArgv } from '../utils/electron-process.js';
+import { validateOrcaAdoptTarget, type OrcaAdoptableSession } from './orca-adopt-discovery.js';
 
 // macOS 没有 /proc，所以走 ps/lsof/pgrep 兜底。Linux 仍优先走 /proc 快路径。
 const IS_LINUX = platform() === 'linux';
@@ -36,12 +48,45 @@ export interface AdoptableSession {
   startedAt?: number;        // epoch ms
   paneCols: number;          // current pane width
   paneRows: number;          // current pane height
+  /** Display name. Herdr: pane label (any CLI) > Claude terminal title
+   *  (generic / path-like titles dropped), cleaned to one line of at most 80
+   *  code points. TraeX (tmux / herdr without a label): the native thread
+   *  title from its state DB, same cleaning, unless the thread is botmux-origin
+   *  (see traexLiveTitle). Absent → callers show the cwd basename. */
+  title?: string;
+  /** Herdr workspace / tab holding the pane, copied from the `agent list` /
+   *  `pane list` records discovery already reads (no extra herdr call). */
+  herdrWorkspaceId?: string;
+  herdrTabId?: string;
+  /** Herdr: the manual pane label alone, cleaned like `title`. */
+  herdrPaneLabel?: string;
+  /** Herdr: the CLI's own title alone — the filtered Claude terminal title (it
+   *  already carries a `/rename` name or Claude's auto title) or the TraeX
+   *  thread title — cleaned like `title`. `title` = herdrPaneLabel ?? this. */
+  herdrNativeTitle?: string;
+  /** Herdr names resolved by the /adopt picker's live enrichment
+   *  (services/adopt-live-enrich), never by discovery. The tab pair is set
+   *  together, only when the tab was found. */
+  herdrWorkspaceLabel?: string;
+  herdrTabLabel?: string;
+  /** The tab label is herdr's position number, not a name the user gave it. */
+  herdrTabAutoNamed?: boolean;
+  /** Claude: the first real user prompt of the transcript, cleaned like `title`. */
+  herdrFirstPrompt?: string;
 }
 
 // ─── CLI process name → CliId mapping ────────────────────────────────────────
 
+/** Agent Local's separately distributed executable. Linux TASK_COMM_LEN also
+ *  exposes its 18-byte basename as the 15-byte `cursor-agent-lo`; argv retains
+ *  the full name. Keep both spellings narrow and explicit until upstream's
+ *  verified process shape adds another alias. */
+const CURSOR_AGENT_LOCAL_EXECUTABLES = new Set(['cursor-agent-local', 'cursor-agent-lo']);
+
 const CLI_COMM_MAP: Record<string, CliId> = {
   claude: 'claude-code',
+  // Claude Code's npm package runs its native `bin/claude.exe`; that is the comm.
+  'claude.exe': 'claude-code',
   // Seed / Relay are Claude Code forks (Relay is Seed's new release
   // name). Both rebrand process.title to their product name, so a running
   // session's `/proc/<pid>/comm` is literally `seed` / `relay` (verified on a
@@ -54,17 +99,19 @@ const CLI_COMM_MAP: Record<string, CliId> = {
   aiden: 'aiden',
   coco: 'coco',
   'cursor-agent': 'cursor',
+  'cursor-agent-local': 'cursor',
+  'cursor-agent-lo': 'cursor',
   // CoCo 的别名 traecli：某些发行版（如 trae）安装的可执行实际叫
   // `traecli`，tmux pane_current_command 仍显示 "coco" 是因为进程标题被
   // 改写过；macOS 下 `ps -o comm=` 拿到的是真实 argv[0]，因此这里需要
   // 把别名 traecli 也识别成 coco，否则 /adopt 扫不到这种会话。
   traecli: 'coco',
-  // TRAE（traex）是另一套 Codex 系 CLI，可执行就叫 `traex`，与上面 CoCo 的
-  // traecli 别名是两个不同的二进制（traecli 是 coco 的软链）。
+  // 新 TRAE 也可能把进程标题改成 traecli。readComm 会用已加载的可执行文件
+  // 消解这个别名；没有可验证身份时仍保留上面的旧 CoCo 映射。
   traex: 'traex',
-  gemini: 'gemini',
   opencode: 'opencode',
   opencode2: 'opencode2',
+  mimo: 'mimocode',
   mtr: 'mtr',
   hermes: 'hermes',
   pi: 'pi',
@@ -77,6 +124,8 @@ const CLI_COMM_MAP: Record<string, CliId> = {
   // The npm launcher appears as node/reasonix.js before its native child starts.
   reasonix: 'reasonix',
   'reasonix.js': 'reasonix',
+  agy: 'antigravity',
+  antigravity: 'antigravity',
 };
 
 /** Interpreters and native launchers that may hide the CLI identity in argv.
@@ -159,6 +208,33 @@ export function bareShellLaunchGuidance(leafComm: string, expectedShell: string)
   };
 }
 
+/** Node launch scripts can own a native Codex leaf with a different name.
+ * Adopt discovery and renamed native binaries keep their exact filters. */
+export function managedCodexLeafExecutable(
+  runtime?: Pick<CliRuntimeSnapshot, 'source' | 'executable'>,
+  readHead = defaultWrapperFsIo(() => undefined).readHead,
+): string | undefined {
+  if (runtime?.source !== 'configured') return undefined;
+  const head = readHead(runtime.executable);
+  const argv = head?.startsWith('#!') ? head.slice(2).split('\n', 1)[0]!.trim().split(/\s+/) : [];
+  const interpreter = basename(argv[0] ?? '');
+  const command = basename((interpreter === 'env' ? argv[argv[1] === '-S' ? 2 : 1] : interpreter) ?? '');
+  if (command === 'node' || command === 'nodejs') return undefined;
+  return runtime.executable;
+}
+
+export function captureConfiguredCodexExecutable(
+  runtime: Pick<CliRuntimeSnapshot, 'source' | 'executable'> | undefined,
+  resolvedExecutable: string,
+): import('../services/session-contract.js').RuntimeIdentity['configuredExecutable'] {
+  if (runtime?.source !== 'configured') return undefined;
+  try {
+    const resolved = realpathSync(resolvedExecutable);
+    if (managedCodexLeafExecutable({ ...runtime, executable: resolved }) !== undefined) return undefined;
+    return { entry: runtime.executable, resolved };
+  } catch { return undefined; }
+}
+
 /** A configured Codex-compatible runtime opts discovery into an exact binary
  * identity. Without one, callers stay on the legacy static comm map. */
 function customCodexExecutableName(filterCliId?: CliId, filterExecutable?: string): string | undefined {
@@ -185,7 +261,7 @@ function customCodexExecutableName(filterCliId?: CliId, filterExecutable?: strin
  * Options that take a separate value may make the script slot ambiguous. In
  * that case this conservative parser can produce a false negative, which is the
  * required fail-closed direction for adopt discovery. */
-function launcherExecutableSlots(argv: string[]): string[] {
+function launcherExecutableSlots(argv: string[], node = false): string[] {
   if (argv.length === 0) return [];
   const slots = [argv[0]!];
   for (let index = 1; index < argv.length; index++) {
@@ -200,13 +276,31 @@ function launcherExecutableSlots(argv: string[]): string[] {
       // value as the script would recreate the arbitrary-argv false positive.
       // `--foo=value` carries its own value. Keep this allow-list deliberately
       // tiny and grow it only with a verified launcher shape.
-      if (arg.includes('=') || arg === '--enable-source-maps') continue;
+      if (arg.includes('=') || arg === '--enable-source-maps' || (node && arg === '--no-warnings')) continue;
       break;
     }
     slots.push(arg);
     break;
   }
   return slots;
+}
+
+export function isGenericLauncherComm(comm: string | undefined): boolean {
+  const normalizedComm = comm?.startsWith('.') ? comm.slice(1) : comm;
+  return normalizedComm ? COMM_ARGV_LAUNCHERS.has(normalizedComm) : false;
+}
+
+/** Canonical launcher name for worker wrapper-identity parsing. Unlike adopt
+ * discovery, a configured wrapper may use a versioned interpreter filename;
+ * normalize that name so only its script can establish wrapper identity. */
+export function wrapperGenericLauncherComm(comm: string | undefined): string | undefined {
+  const normalizedComm = comm?.startsWith('.') ? comm.slice(1) : comm;
+  if (!normalizedComm) return undefined;
+  if (COMM_ARGV_LAUNCHERS.has(normalizedComm)) return normalizedComm;
+  const match = /^(node|nodejs|bun|deno|python|ruby)(?:[-_.]?v?\d+(?:\.\d+)*)(?:\.exe)?$/.exec(normalizedComm);
+  if (!match) return undefined;
+  const launcher = match[1]!;
+  return launcher === 'nodejs' ? 'node' : launcher;
 }
 
 /** Return only argv positions that can establish executable identity for this
@@ -219,10 +313,21 @@ export function processExecutableArgvSlots(
   comm: string | undefined,
   argv: string[],
 ): string[] {
-  const normalizedComm = comm?.startsWith('.') ? comm.slice(1) : comm;
-  return normalizedComm && COMM_ARGV_LAUNCHERS.has(normalizedComm)
-    ? launcherExecutableSlots(argv)
+  return isGenericLauncherComm(comm)
+    ? launcherExecutableSlots(argv, comm === 'node' || comm === 'nodejs' || comm === 'node.exe')
     : argv.slice(0, 1);
+}
+
+/** Cursor's descendant BFS normally trusts comm only, because a wrapper's
+ *  arbitrary arguments can name its payload. Agent Local may instead run as
+ *  MainThread, so admit its exact executable names only from argv[0] or the
+ *  constrained launcher-script slot — never from later program arguments. */
+function isCursorAgentLocalExecutable(arg: string): boolean {
+  return CURSOR_AGENT_LOCAL_EXECUTABLES.has(executableBasename(arg));
+}
+
+function hasCursorAgentLocalExecutableArgv(comm: string, argv: string[]): boolean {
+  return processExecutableArgvSlots(comm, argv).some(isCursorAgentLocalExecutable);
 }
 
 export function cliIdForComm(
@@ -252,15 +357,128 @@ export function cliIdForComm(
 }
 
 /** /proc/<pid>/cmdline → argv (Linux fast path; ps fallback for macOS). */
-export function readCmdline(pid: number): string[] {
+export function readCmdline(pid: number, options: { exact?: boolean } = {}): string[] {
   try {
     return readFileSync(`/proc/${pid}/cmdline`, 'utf-8').split('\0').filter(Boolean);
   } catch {
+    // `ps args` loses argv boundaries. It remains useful for executable
+    // discovery, but cannot distinguish a command from words inside a prompt
+    // or an option value (macOS and procfs-denied Linux).
+    if (options.exact) return [];
     try {
-      const out = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const out = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], {
+        encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: PROCESS_TABLE_MAX_BUFFER,
+      });
       return out.trim().split(/\s+/).filter(Boolean);
     } catch { return []; }
   }
+}
+
+const CODEX_VALUE_OPTIONS = new Set([
+  '-c', '--config', '-m', '--model', '-p', '--profile', '-s', '--sandbox',
+  '-a', '--ask-for-approval', '-C', '--cd', '-i', '--image', '--add-dir',
+  '--enable', '--disable', '--local-provider', '--remote', '--remote-auth-token-env',
+]);
+const CODEX_NONINTERACTIVE_COMMANDS = new Set([
+  'debug', 'completion', 'exec', 'e', 'review', 'login', 'logout', 'mcp',
+  'mcp-server', 'app-server', 'exec-server', 'app', 'sandbox', 'apply', 'a',
+  'cloud', 'features', 'help', 'update', 'doctor', 'plugin', 'remote-control',
+  'queue', 'archive', 'unarchive', 'delete', 'migrate-rollouts', 'migrate-nfs-db',
+]);
+
+/** A wrapper may run a Codex metadata command before starting the actual TUI.
+ *  Inspect only the root command, skipping known option values: a model/profile
+ *  called "debug", or a prompt after `--`, must not look like a probe. Missing
+ *  argv retains the comm-based contract used when process inspection is denied. */
+export function isNonInteractiveCodexArgv(argv: string[]): boolean {
+  let interactiveSubcommand = false;
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (arg === '--') return false;
+    if (CODEX_VALUE_OPTIONS.has(arg)) { index++; continue; }
+    if (arg === '--help' || arg === '-h' || arg === '--version' || arg === '-V') return true;
+    if (arg.startsWith('-')) continue;
+    if (interactiveSubcommand) continue;
+    if (arg === 'resume' || arg === 'fork') { interactiveSubcommand = true; continue; }
+    return CODEX_NONINTERACTIVE_COMMANDS.has(arg);
+  }
+  return false;
+}
+
+const TRAEX_NONINTERACTIVE_COMMANDS = new Set([
+  'mcp', 'mcp-server', 'app-server', 'exec', 'e', 'review', 'login', 'logout',
+  'completion', 'features', 'help', 'update', 'doctor', 'plugin', 'plugins', 'channel',
+  'worktree-apply', 'backend', 'dashboard', 'release-notes', 'connector', 'acp',
+  'remote-control', 'sandbox', 'debug', 'models', 'apply', 'a', 'archive', 'queue',
+  'delete', 'unarchive', 'exec-server', 'migrate', 'migrate-rollouts',
+]);
+
+// TRAE's root options are not identical to Codex's. Keep their actual arity so
+// an option value such as `--worktree-base mcp` cannot become a root command.
+const TRAEX_VALUE_OPTIONS = new Set([
+  '-c', '--config', '--enable', '--disable', '--remote', '--remote-auth-token-env',
+  '--disabled-tool', '--worktree-base', '--worktree-mode', '--session-id',
+  '--shell-tool-timeout', '-m', '--model', '--local-provider', '-p', '--profile',
+  '--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd',
+  '--add-dir', '--allowed-tool', '--disallowed-tool',
+]);
+const TRAEX_OPTIONAL_VALUE_OPTIONS = new Set(['-w', '--worktree', '--resume']);
+const TRAEX_VARIADIC_VALUE_OPTIONS = new Set(['-i', '--image']);
+const TRAEX_BOOLEAN_OPTIONS = new Set([
+  '--oss', '--strict-config', '--no-daemon', '-y',
+  '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust',
+  '--search', '--no-alt-screen',
+]);
+const TRAEX_NONINTERACTIVE_FLAGS = new Set(['--acp', '--help', '-h', '--version', '-V', '-v']);
+
+/** Startup probes share the interactive executable's comm. Inspect only the
+ * root command after applying TRAE's own option arities. Ambiguous optional or
+ * variadic values switch to an interactive tail; an unknown option also keeps
+ * the candidate because its following token may be a value, not a command.
+ * Missing exact argv is handled by the launcher's post-selection monitor. */
+export function isNonInteractiveTraexArgv(argv: string[]): boolean {
+  let interactiveSubcommand = false;
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (arg === '--') return false;
+    if (TRAEX_NONINTERACTIVE_FLAGS.has(arg)) return true;
+    if (TRAEX_VALUE_OPTIONS.has(arg)) { index++; continue; }
+    if (TRAEX_VARIADIC_VALUE_OPTIONS.has(arg)) {
+      interactiveSubcommand = true;
+      while (index + 1 < argv.length && argv[index + 1] !== '--' && !argv[index + 1]!.startsWith('-')) index++;
+      continue;
+    }
+    if (TRAEX_OPTIONAL_VALUE_OPTIONS.has(arg)) {
+      interactiveSubcommand = true;
+      const next = argv[index + 1];
+      if (next && next !== '--' && !next.startsWith('-')) index++;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      const equals = arg.indexOf('=');
+      if (equals >= 0) {
+        const option = arg.slice(0, equals);
+        if (TRAEX_OPTIONAL_VALUE_OPTIONS.has(option) || TRAEX_VARIADIC_VALUE_OPTIONS.has(option)) {
+          interactiveSubcommand = true;
+        }
+        continue;
+      }
+      if (TRAEX_BOOLEAN_OPTIONS.has(arg)) continue;
+      return false;
+    }
+    if (interactiveSubcommand) continue;
+    if (arg === 'resume' || arg === 'fork') { interactiveSubcommand = true; continue; }
+    return TRAEX_NONINTERACTIVE_COMMANDS.has(arg);
+  }
+  return false;
+}
+
+/** Claude's bare help/version commands are metadata probes, not the resident
+ * interactive CLI. Keep this deliberately narrow: other short-lived helpers
+ * are handled by the startup liveness monitor rather than an argv blacklist. */
+export function isClaudeMetadataProbeArgv(argv: string[]): boolean {
+  return argv.length === 2 && ['--help', '-h', '--version', '-v'].includes(argv[1]!);
 }
 
 /**
@@ -287,13 +505,25 @@ export function cliIdFromCommArgv(
       detected = 'codex';
     }
   } else if (!detected && COMM_ARGV_LAUNCHERS.has(comm)) {
-    for (const arg of argv) {
-      if (arg.startsWith('-')) continue;
-      const id = cliIdForComm(basename(arg), filterCliId);
-      if (id) { detected = id; break; }
+    // MainThread and interpreter names are shared with unrelated programs.
+    // Agent Local therefore requires an explicit Cursor filter AND a
+    // constrained executable argv slot; never accept its name from a later
+    // program argument. Other long-standing launcher identities are unchanged.
+    if (filterCliId === 'cursor' && hasCursorAgentLocalExecutableArgv(comm, argv)) {
+      detected = 'cursor';
+    } else {
+      for (const arg of argv) {
+        if (arg.startsWith('-') || isCursorAgentLocalExecutable(arg)) continue;
+        const id = cliIdForComm(basename(arg), filterCliId);
+        if (id) { detected = id; break; }
+      }
     }
   }
   if (!detected) return undefined;
+  // Every classifier consumer (tmux, Zellij, Herdr and validation) gets the
+  // same Cursor helper boundary. Comm-only BFS and Orca's independent process
+  // table apply the same predicate at their own match points.
+  if (detected === 'cursor' && isElectronHelperProcessArgv(argv)) return undefined;
   if (filterCliId && detected !== filterCliId) return undefined;
   return detected;
 }
@@ -311,13 +541,15 @@ function shellescape(s: string): string {
  *
  * 注意 macOS 的 `ps -o comm=` 返回完整可执行路径（如 `/usr/local/bin/claude`），
  * 所以这里统一做一次 basename，让上层匹配 CLI_COMM_MAP 的逻辑保持不变。
+ * `traecli` 名称有歧义时，用进程已加载的文件核验为 traex / coco；读不到身份
+ * 或文件名未知则保持原名，不凭调用方的 CLI 筛选猜测。
  *
  * 返回 undefined 表示进程不存在或读不到。
  */
 export function readComm(pid: number): string | undefined {
   if (IS_LINUX) {
     try {
-      return readFileSync(`/proc/${pid}/comm`, 'utf-8').trim();
+      return resolveTraeAliasComm(pid, readFileSync(`/proc/${pid}/comm`, 'utf-8').trim());
     } catch {
       // 落到下面的 ps 兜底
     }
@@ -328,10 +560,57 @@ export function readComm(pid: number): string | undefined {
       stdio: ['pipe', 'pipe', 'pipe'],
     }).trim();
     if (!out) return undefined;
-    return out.includes('/') ? basename(out) : out;
+    return resolveTraeAliasComm(pid, out.includes('/') ? basename(out) : out);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Basename of the executable the pid has LOADED (the kernel image behind the
+ * process), distinct from its comm and argv[0]. Linux reads `/proc/<pid>/exe`;
+ * when that is unavailable (or on macOS/other Unix) falls back to the first
+ * `lsof -d txt` record. Returns undefined when the process is gone or
+ * inspection is denied.
+ *
+ * This is the deterministic identity signal for alias/launcher shapes: a shell
+ * wrapper script whose FILE is named `traex` gets comm `traex` on Linux (the
+ * shebang process is named after the script basename — measured on 5.15),
+ * while its loaded executable is the interpreter (`dash`/`bash`/`node`); the
+ * native TRAE binary's loaded image is `traex`. No cache: a pid may be reused.
+ */
+export function readLoadedExecutableBasename(pid: number): string | undefined {
+  let executable: string | undefined;
+  if (IS_LINUX) {
+    try { executable = readlinkSync(`/proc/${pid}/exe`); } catch { /* fall back to lsof */ }
+  }
+  if (!executable) {
+    try {
+      // -F fn: bare -Fn omits the structural `ftxt` field on real lsof
+      // (4.95.0 measured; upstream gates every field except `p` behind the
+      // selector), so f must be requested explicitly or the strict record
+      // check below can never match.
+      const out = execFileSync('lsof', ['-n', '-P', '-a', '-p', String(pid), '-d', 'txt', '-F', 'fn'], LSOF_EXEC_OPTIONS);
+      // The first text record is the executable, followed by mapped libraries.
+      // Never scan later mappings for a familiar basename or another pid.
+      const lines = out.split('\n');
+      if (lines[0] === `p${pid}` && lines[1] === 'ftxt' && lines[2]?.startsWith('n/')) {
+        executable = lines[2].slice(1);
+      }
+    } catch { /* inspection denied / process exited */ }
+  }
+  return executable ? basename(executable.replace(/ \(deleted\)$/, '')) : undefined;
+}
+
+/** `traecli` is a legacy CoCo alias AND a modern TRAE process title. Only the
+ * loaded executable can disambiguate them: argv[0] / the installation symlink
+ * can still carry the alias, or can have been retargeted since this pid started.
+ * Keep unknown identities on the legacy mapping; never choose a CLI merely
+ * because that is what the caller wants. No cache: a pid may be reused. */
+function resolveTraeAliasComm(pid: number, comm: string): string {
+  if ((comm.startsWith('.') ? comm.slice(1) : comm) !== 'traecli') return comm;
+  const name = readLoadedExecutableBasename(pid);
+  return name === 'traex' || name === 'coco' ? name : comm;
 }
 
 /**
@@ -355,10 +634,7 @@ export function readCwd(pid: number): string | undefined {
     }
   }
   try {
-    const out = execSync(`lsof -a -d cwd -p ${pid} -Fn`, {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const out = execFileSync('lsof', ['-n', '-P', '-a', '-d', 'cwd', '-p', String(pid), '-Fn'], LSOF_EXEC_OPTIONS);
     for (const line of out.split('\n')) {
       if (line.startsWith('n')) return line.slice(1);
     }
@@ -402,7 +678,7 @@ function clockTicksPerSecond(): number {
 /**
  * 进程启动时间（epoch ms），best-effort。让 /adopt 选择卡片能为**任意** CLI 显示
  * 真实运行时长，而不是只有 Claude（Claude 另有 ~/.claude/sessions/<pid>.json 带
- * startedAt）。其它 CLI（cursor/codex/coco/gemini…）之前一律落 "未知" 就是因为
+ * startedAt）。其它 CLI（cursor/codex/coco…）之前一律落 "未知" 就是因为
  * 这里没有兜底。
  *
  * Linux 走 /proc/<pid>/stat（字段 22 = starttime，单位时钟滴答，自开机起算）+
@@ -412,11 +688,10 @@ export function readProcessStartTime(pid: number): number | undefined {
   if (IS_LINUX) {
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
-      // comm（字段 2）用括号包裹且可能含空格/括号，slice 到最后一个 ')' 之后，
-      // 让后续字段偏移稳定。')' 之后第一个字段是 state（字段 3），所以 starttime
-      // （字段 22）对应这里的下标 19。
-      const afterComm = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
-      const starttimeTicks = Number(afterComm[19]);
+      // comm（字段 2）用括号包裹且可能含空格/括号，procStatFieldsAfterComm 在最后一个
+      // ')' 之后切分，让后续字段偏移稳定；starttime（字段 22）对应下标 19。
+      const afterComm = procStatFieldsAfterComm(stat) ?? [];
+      const starttimeTicks = Number(afterComm[PROC_STAT_STARTTIME_INDEX]);
       const btime = readBootTimeSeconds();
       if (Number.isFinite(starttimeTicks) && btime !== undefined) {
         return Math.round((btime + starttimeTicks / clockTicksPerSecond()) * 1000);
@@ -428,6 +703,7 @@ export function readProcessStartTime(pid: number): number | undefined {
   try {
     const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
       encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: PROCESS_TABLE_MAX_BUFFER,
     }).trim();
     if (out) {
       const ms = Date.parse(out);
@@ -451,12 +727,24 @@ export function readProcessStartTime(pid: number): number | undefined {
  * 低频操作（只在用户 /adopt 时跑一遍）。
  */
 export function getChildPids(pid: number): number[] {
+  return snapshotChildPids()(pid);
+}
+
+/**
+ * Read the process table ONCE and answer "children of pid" from that copy.
+ * A BFS over a deep launch chain (sandbox launchers stack 7+ levels) calling
+ * {@link getChildPids} per node would fork `ps` once per visited process on
+ * every retry tick; a snapshot keeps it at one fork per walk. An unreadable
+ * table yields no children (same as getChildPids' failure mode).
+ */
+export function snapshotChildPids(): (pid: number) => number[] {
+  const byParent = new Map<number, number[]>();
   try {
     const out = execSync('ps -A -o pid= -o ppid=', {
       encoding: 'utf-8',
+      maxBuffer: PROCESS_TABLE_MAX_BUFFER,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const children: number[] = [];
     for (const line of out.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -464,21 +752,22 @@ export function getChildPids(pid: number): number[] {
       if (parts.length < 2) continue;
       const childPid = Number(parts[0]);
       const parentPid = Number(parts[1]);
-      if (!isNaN(childPid) && !isNaN(parentPid) && parentPid === pid) {
-        children.push(childPid);
-      }
+      if (isNaN(childPid) || isNaN(parentPid)) continue;
+      const siblings = byParent.get(parentPid);
+      if (siblings) siblings.push(childPid);
+      else byParent.set(parentPid, [childPid]);
     }
-    return children;
   } catch {
-    return [];
+    // ps unavailable: every lookup answers "no children".
   }
+  return pid => [...(byParent.get(pid) ?? [])];
 }
 
 /**
  * Recursively search the process tree (up to `maxDepth` levels) for a known CLI binary.
  * Returns { pid, cliId } of the first match, or undefined.
  */
-function findCliProcess(
+export function findCliProcess(
   rootPid: number,
   maxDepth: number,
   filterCliId?: CliId,
@@ -537,6 +826,14 @@ function hasCliProcess(
 }
 
 /**
+ * How deep the Codex ownership search descends below its launch root. Under the
+ * network-policy sandbox the CLI sits 7 levels below the session-scope sh (8
+ * below an OSC relay); see the measured chain in traex-leaf-pid.ts. An npm
+ * install adds its Node launcher on top of that.
+ */
+export const CODEX_LEAF_SEARCH_DEPTH = 16;
+
+/**
  * Resolve the REAL CLI pid spawned underneath a wrapperCli launcher
  * (e.g. `aiden x claude`, where the launcher forks real Claude Code as a child).
  *
@@ -546,11 +843,14 @@ function hasCliProcess(
  * session-id discovery and leaves the JSONL bridge watching a path the real CLI
  * never writes. This walks the launcher's DESCENDANTS to find the actual CLI.
  *
- * Matching is by process `comm` ONLY — deliberately NOT argv. The launcher's own
- * argv carries the target name as a literal token (`aiden x claude` → "claude"
- * is in argv), so argv-scanning (cliIdFromCommArgv) would misidentify the
- * launcher itself as the CLI. The real CLI process has the binary as its comm
- * (`claude`, `codex`, …); the launcher's comm is its own (`node`/`aiden`).
+ * Executable matching is normally by process `comm`, not by searching argv: the
+ * launcher's own argv carries the target name as a literal token
+ * (`aiden x claude` → "claude" is in argv), so unrestricted argv-scanning could
+ * misidentify a wrapper as the CLI. The one narrow exception is Cursor Agent
+ * Local under MainThread, matched only against constrained executable argv
+ * slots. Other real CLI processes have the binary as their comm
+ * (`claude`, `codex`, …); the launcher's comm is its own (`node`/`aiden`). Codex
+ * additionally excludes noninteractive commands such as `debug models`.
  *
  * BFS starts at the launcher's children (never the launcher node) and returns
  * the shallowest descendant recognized as `targetCliId`, or null if none exists
@@ -561,21 +861,86 @@ export function findLaunchedCliPid(
   targetCliId: CliId,
   maxDepth = 6,
   // Injectable process probes (defaults hit the real OS); tests pass fakes.
-  probes: { childrenOf?: (pid: number) => number[]; commOf?: (pid: number) => string | undefined } = {},
+  probes: {
+    childrenOf?: (pid: number) => number[];
+    commOf?: (pid: number) => string | undefined;
+    cmdlineOf?: (pid: number) => string[];
+    isZombie?: (pid: number) => boolean;
+    /** A matching process to traverse rather than return as the CLI leaf. */
+    isPersistentWrapper?: (pid: number, comm: string) => boolean;
+    /** A matching candidate whose executable identity is unknown: prune its
+     * subtree instead of trusting it or a same-comm descendant. */
+    isUnknownWrapper?: (pid: number, comm: string) => boolean;
+  } = {},
   filterExecutable?: string,
+): number | null {
+  return findLaunchedCliPidWithUnknownState(
+    launcherPid, targetCliId, maxDepth, probes, filterExecutable, { sawUnknownMatch: false },
+  );
+}
+
+function findLaunchedCliPidWithUnknownState(
+  launcherPid: number,
+  targetCliId: CliId,
+  maxDepth: number,
+  probes: NonNullable<Parameters<typeof findLaunchedCliPid>[3]>,
+  filterExecutable: string | undefined,
+  unknownState: { sawUnknownMatch: boolean },
 ): number | null {
   const childrenOf = probes.childrenOf ?? getChildPids;
   const commOf = probes.commOf ?? readComm;
+  const cmdlineOf = probes.cmdlineOf ?? (pid => readCmdline(pid, { exact: true }));
+  const isZombie = probes.isZombie ?? isZombieProcess;
   let frontier = childrenOf(launcherPid);
   const seen = new Set<number>([launcherPid]);
   for (let depth = 0; depth < maxDepth && frontier.length > 0; depth++) {
     const next: number[] = [];
+    let deferredMatch: number | null = null;
+    let nestedMatch: number | null = null;
     for (const pid of frontier) {
       if (seen.has(pid)) continue;
       seen.add(pid);
       const comm = commOf(pid);
-      if (comm && cliIdForComm(comm, targetCliId, filterExecutable) === targetCliId) return pid;
+      const cursorArgv = targetCliId === 'cursor' && comm ? cmdlineOf(pid) : undefined;
+      const matchesByComm = !!comm && cliIdForComm(comm, targetCliId, filterExecutable) === targetCliId;
+      const matchesCursorLocalArgv = targetCliId === 'cursor' && comm === 'MainThread'
+        && cursorArgv !== undefined && hasCursorAgentLocalExecutableArgv(comm, cursorArgv);
+      if (comm && (matchesByComm || matchesCursorLocalArgv)
+        && !(cursorArgv && isElectronHelperProcessArgv(cursorArgv))) {
+        if (targetCliId === 'codex'
+          && (isZombie(pid) || isNonInteractiveCodexArgv(cmdlineOf(pid)))) continue;
+        if (targetCliId === 'traex'
+          && (isZombie(pid) || isNonInteractiveTraexArgv(cmdlineOf(pid)))) continue;
+        if (probes.isUnknownWrapper?.(pid, comm)) {
+          // An unidentified wrapper may hide the real CLI in its pruned subtree.
+          // Do not let a same-level helper become the fallback merely because
+          // wrapper evidence is temporarily unreadable; retry the whole search.
+          unknownState.sawUnknownMatch = true;
+          continue;
+        }
+        if (probes.isPersistentWrapper?.(pid, comm)) {
+          // Exhaust a proven wrapper's subtree before accepting a same-level
+          // helper sibling. Keep the global depth budget; a null result lets the
+          // deferred sibling serve as fallback without scanning this tree twice.
+          const nested = findLaunchedCliPidWithUnknownState(
+            pid, targetCliId, maxDepth - depth - 1, probes, filterExecutable, unknownState,
+          );
+          // A nested result is only usable after the whole level was scanned:
+          // a later unknown sibling invalidates it just like an earlier one.
+          if (nestedMatch === null && nested) nestedMatch = nested;
+          continue;
+        }
+        // Do not let sibling order decide whether a later wrapper at this depth
+        // gets to produce its real CLI first. Without a wrapper, the first match
+        // is returned after this level exactly as before.
+        if (deferredMatch === null) deferredMatch = pid;
+        continue;
+      }
       next.push(...childrenOf(pid));
+    }
+    if (!unknownState.sawUnknownMatch) {
+      if (nestedMatch !== null) return nestedMatch;
+      if (deferredMatch !== null) return deferredMatch;
     }
     frontier = next;
   }
@@ -614,12 +979,42 @@ export interface WrapperRealPidResolveDeps {
   getBackend: () => unknown;
   /** Backend's current child pid (the launcher while unchanged). */
   getChildPid: () => number | null | undefined;
-  /** Apply the resolved real pid: rewire backend.cliPid + bridgeCliPid. */
-  applyRealPid: (realPid: number) => void;
+  /** Apply the resolved real pid. Return false when publication failed and
+   * should be retried; void preserves the legacy stop-after-success behavior. */
+  applyRealPid: (realPid: number) => unknown;
   /** Timer scheduler (injectable for tests). */
   schedule: (fn: () => void, ms: number) => void;
+  /** Optional startup-window liveness check after a successful apply. While it
+   * returns true, keep the bounded timer alive without rescanning; when it
+   * returns false, discard that choice and resolve again. This recovers from a
+   * short-lived helper that matched the CLI comm before the interactive leaf. */
+  isAppliedPidValid?: (realPid: number) => boolean;
+  /** When the launcher pid is itself the CLI leaf (e.g. a direct native
+   *  install, not a wrapper), descendant discovery can never find anything
+   *  realer: stop polling immediately instead of rescanning the tree on every
+   *  tick. */
+  isDirectLeaf?: (launcherPid: number) => boolean;
+  /** Classify the launcher once per tick. Unknown skips only this tick, direct
+   *  stops discovery, and wrapper permits descendant resolution. */
+  classifyLauncher?: (launcherPid: number) => 'direct' | 'unknown' | 'wrapper' | undefined;
   intervalMs?: number;
   maxAttempts?: number;
+  /** Optional wall-clock budget measured from scheduling, including time spent
+   * inside synchronous probes and discovery. Undefined preserves attempt-only
+   * retries. An in-flight synchronous callback may finish, but once the budget
+   * is exceeded no further discovery, publication or timer is started. */
+  maxElapsedMs?: number;
+  /** Clock paired with maxElapsedMs; injectable alongside the timer scheduler. */
+  now?: () => number;
+}
+
+/** Create an opt-in elapsed-time fence shared by PID retry loops. The budget
+ * starts at creation and uses `>` so a fast tick exactly at the deadline can
+ * finish. Undefined disables time-based expiry and preserves attempt-only
+ * behavior. An in-flight synchronous callback is never interrupted. */
+export function createElapsedDeadline(maxElapsedMs: number | undefined, now: () => number = Date.now): () => boolean {
+  const startedAt = now();
+  return () => maxElapsedMs !== undefined && now() - startedAt > maxElapsedMs;
 }
 
 /**
@@ -638,37 +1033,40 @@ export function scheduleWrapperRealCliPid(launcherPid: number, deps: WrapperReal
   const backendAtSpawn = deps.getBackend();
   const intervalMs = deps.intervalMs ?? 200;
   const maxAttempts = deps.maxAttempts ?? 30;
+  const expired = createElapsedDeadline(deps.maxElapsedMs, deps.now);
   let attempts = 0;
+  let appliedPid: number | undefined;
+  const retry = () => {
+    attempts++;
+    if (attempts < maxAttempts && !expired()) deps.schedule(tick, intervalMs);
+  };
   const tick = () => {
+    if (expired()) return;
     if (!launcherRetryStillValid(deps.getBackend(), backendAtSpawn, deps.getChildPid(), launcherPid)) return;
+    const role = deps.classifyLauncher?.(launcherPid);
+    if (role === 'unknown') { retry(); return; }
+    if (role === 'direct' || (role === undefined && deps.isDirectLeaf?.(launcherPid))) return;
+    if (appliedPid !== undefined) {
+      if (deps.isAppliedPidValid?.(appliedPid)) { retry(); return; }
+      appliedPid = undefined;
+    }
+    // A synchronous stable-pane probe can consume most of the budget. Do not
+    // start (or publish) discovery after it returns past the deadline.
+    if (expired()) return;
     const realPid = deps.findRealPid(launcherPid);
+    if (expired()) return;
     if (realPid && realPid !== launcherPid) {
-      deps.applyRealPid(realPid);
+      const applied = deps.applyRealPid(realPid);
+      if (applied !== false && deps.isAppliedPidValid) appliedPid = realPid;
+      if (applied === false || appliedPid !== undefined) retry();
       return;
     }
-    if (++attempts < maxAttempts) deps.schedule(tick, intervalMs);
+    retry();
   };
   deps.schedule(tick, intervalMs);
 }
 
-/**
- * Try to read Claude Code session metadata from ~/.claude/sessions/<PID>.json.
- * Returns { sessionId, cwd, startedAt } or undefined.
- */
-export function readClaudeSessionMeta(pid: number): { sessionId?: string; cwd?: string; startedAt?: number } | undefined {
-  try {
-    const metaPath = join(homedir(), '.claude', 'sessions', `${pid}.json`);
-    const raw = readFileSync(metaPath, 'utf-8');
-    const data = JSON.parse(raw) as Record<string, unknown>;
-    return {
-      sessionId: typeof data.sessionId === 'string' ? data.sessionId : undefined,
-      cwd: typeof data.cwd === 'string' ? data.cwd : undefined,
-      startedAt: typeof data.startedAt === 'number' ? data.startedAt : undefined,
-    };
-  } catch {
-    return undefined;
-  }
-}
+export { readClaudeSessionMeta } from '../services/claude-transcript.js';
 
 
 function realpathMaybe(path: string): string {
@@ -730,7 +1128,7 @@ type HerdrJsonResult = { ok: true; value: any | undefined } | { ok: false };
 
 function tryHerdrJson(args: string[], opts?: { timeout?: number }): HerdrJsonResult {
   try {
-    const out = execFileSync('herdr', args, {
+    const out = execFileSync(herdrExecutable(), args, {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: opts?.timeout ?? 5000,
@@ -826,6 +1224,53 @@ function herdrAgentSessionId(agent: any): string | undefined {
   return HERDR_SESSION_UUID_RE.exec(value)?.[1];
 }
 
+/** Live display name for a TraeX pane: its native thread title from the state
+ * DB — already origin-filtered by readTraexThreadTitle, so a botmux-spawned
+ * thread yields undefined (cwd basename) instead of its Lark envelope — cleaned
+ * with the same one-line / no-tag policy as herdr titles. Exported for the
+ * zellij discovery path. */
+export function traexLiveTitle(sessionId: string | undefined): string | undefined {
+  return sessionId ? cleanLiveAdoptTitle(readTraexThreadTitle(sessionId)) : undefined;
+}
+
+/** The Claude terminal title unless it is generic (`Claude Code`, the CLI
+ * display name, the herdr agent kind) or path-like. Other CLIs' terminal titles
+ * have no known shape, so they never contribute. */
+function claudeTerminalTitle(terminalTitle: unknown, cliId: CliId, agentKind: unknown): string | undefined {
+  if (cliId !== 'claude-code') return undefined;
+  const title = cleanLiveAdoptTitle(terminalTitle);
+  if (!title || title.startsWith('/') || title.startsWith('~')) return undefined;
+  const generic = ['claude code', CLI_DISPLAY_NAMES[cliId].toLowerCase()];
+  if (typeof agentKind === 'string') generic.push(agentKind.toLowerCase());
+  return generic.includes(title.toLowerCase()) ? undefined : title;
+}
+
+/** Display fields for a herdr pane: the manual pane label (any CLI), the native
+ * title (Claude terminal title; TraeX thread title, only looked up when no label
+ * would win over it) and `title` = label ?? native title. Missing fields (older
+ * herdr) → no keys, and callers fall back to the cwd basename. */
+function herdrLiveTitleFields(
+  label: unknown,
+  terminalTitle: unknown,
+  cliId: CliId,
+  agentKind: unknown,
+  sessionId: string | undefined,
+): Pick<AdoptableSession, 'title' | 'herdrPaneLabel' | 'herdrNativeTitle'> {
+  const paneLabel = cleanLiveAdoptTitle(label);
+  const nativeTitle = claudeTerminalTitle(terminalTitle, cliId, agentKind)
+    ?? (!paneLabel && cliId === 'traex' ? traexLiveTitle(sessionId) : undefined);
+  const title = paneLabel ?? nativeTitle;
+  return {
+    ...(title ? { title } : {}),
+    ...(paneLabel ? { herdrPaneLabel: paneLabel } : {}),
+    ...(nativeTitle ? { herdrNativeTitle: nativeTitle } : {}),
+  };
+}
+
+function herdrIdField(value: unknown): string | undefined {
+  return typeof value === 'string' && value ? value : undefined;
+}
+
 function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: string): AdoptableSession[] {
   const rawSessions = herdrJson(['session', 'list', '--json']);
   const sessions = extractHerdrSessions(rawSessions).filter((s: any) => {
@@ -836,6 +1281,13 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
   for (const session of sessions) {
     const sessionName = session.name as string;
     const rawAgents = herdrJson(['--session', sessionName, 'agent', 'list']);
+    // `agent list` carries no pane label, so list panes up front: the same
+    // single call feeds agent-row titles and the supplement pass below.
+    const panes = extractHerdrPanes(herdrJson(['--session', sessionName, 'pane', 'list']));
+    const paneById = new Map<string, any>();
+    for (const pane of panes) {
+      if (typeof pane?.pane_id === 'string') paneById.set(pane.pane_id, pane);
+    }
     const discoveredPaneIds = new Set<string>();
     for (const agent of extractHerdrAgents(rawAgents)) {
       const cliId = herdrAgentCliId(agent, filterCliId, filterExecutable);
@@ -865,6 +1317,17 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
       const claudeMeta = cliId === 'claude-code'
         ? (cliPid ? readClaudeSessionMeta(cliPid) : undefined) ?? findUniqueClaudeSessionByCwd(cwd)
         : undefined;
+      const grid = herdrPaneGrid(rawInfo);
+      const pane = paneById.get(paneId);
+      const workspaceId = herdrIdField(agent?.workspace_id) ?? herdrIdField(pane?.workspace_id);
+      const tabId = herdrIdField(agent?.tab_id) ?? herdrIdField(pane?.tab_id);
+      const titleFields = herdrLiveTitleFields(
+        pane?.label,
+        typeof agent?.terminal_title_stripped === 'string' ? agent.terminal_title_stripped : pane?.terminal_title_stripped,
+        cliId,
+        agent?.agent,
+        sessionId,
+      );
       discoveredPaneIds.add(paneId);
       results.push({
         source: 'herdr',
@@ -878,8 +1341,12 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
         sessionId: sessionId ?? claudeMeta?.sessionId,
         cwd,
         startedAt: claudeMeta?.startedAt ?? (cliPid ? readProcessStartTime(cliPid) : undefined),
-        paneCols: 200,
-        paneRows: 50,
+        // Herdr's CLI reports no terminal width; the pane PTY is the source.
+        paneCols: grid?.cols ?? 200,
+        paneRows: grid?.rows ?? 50,
+        ...(workspaceId ? { herdrWorkspaceId: workspaceId } : {}),
+        ...(tabId ? { herdrTabId: tabId } : {}),
+        ...titleFields,
       });
     }
 
@@ -887,8 +1354,7 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
     // agent_status=unknown (its hook integration has not emitted state yet).
     // Supplement agent-list discovery from pane process-info so such live CLIs
     // remain adoptable; plain shell panes naturally fail cliId detection.
-    const rawPanes = herdrJson(['--session', sessionName, 'pane', 'list']);
-    for (const pane of extractHerdrPanes(rawPanes)) {
+    for (const pane of panes) {
       const paneId = typeof pane?.pane_id === 'string' ? pane.pane_id : undefined;
       if (!paneId || discoveredPaneIds.has(paneId)) continue;
       const rawInfo = herdrJson(['--session', sessionName, 'pane', 'process-info', '--pane', paneId]);
@@ -903,6 +1369,10 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
       else if (process.cliId === 'codex') sessionId = findCodexRolloutByPid(process.pid)?.cliSessionId;
       else if (process.cliId === 'coco') sessionId = findCocoSessionByPid(process.pid)?.sessionId;
       const claudeMeta = process.cliId === 'claude-code' ? readClaudeSessionMeta(process.pid) : undefined;
+      const grid = herdrPaneGrid(rawInfo);
+      const workspaceId = herdrIdField(pane?.workspace_id);
+      const tabId = herdrIdField(pane?.tab_id);
+      const titleFields = herdrLiveTitleFields(pane?.label, pane?.terminal_title_stripped, process.cliId, pane?.agent, sessionId);
       results.push({
         source: 'herdr',
         herdrSessionName: sessionName,
@@ -915,15 +1385,21 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
         sessionId: sessionId ?? claudeMeta?.sessionId,
         cwd,
         startedAt: claudeMeta?.startedAt ?? readProcessStartTime(process.pid),
-        paneCols: 200,
-        paneRows: 50,
+        paneCols: grid?.cols ?? 200,
+        paneRows: grid?.rows ?? 50,
+        ...(workspaceId ? { herdrWorkspaceId: workspaceId } : {}),
+        ...(tabId ? { herdrTabId: tabId } : {}),
+        ...titleFields,
       });
     }
   }
   return results;
 }
 
-export function adoptTargetLabel(target: AdoptableSession | NonNullable<import('./types.js').DaemonSession['adoptedFrom']>): string {
+export function adoptTargetLabel(target: AdoptableSession | OrcaAdoptableSession | NonNullable<import('./types.js').DaemonSession['adoptedFrom']>): string {
+  if (target.source === 'orca') {
+    return `orca:${target.orcaTerminalTitle || target.orcaTerminalHandle || '?'}`;
+  }
   if (target.source === 'herdr') {
     const sessionName = target.herdrSessionName ?? 'herdr';
     const pane = target.herdrPaneId ?? target.herdrTarget ?? target.herdrAgentName ?? 'agent';
@@ -987,8 +1463,8 @@ function resolveAdoptableSessionForPane(
   // ~/.claude/sessions/<pid>.json to the child, not the wrapper), so
   // reading meta off the launcher pid misses it and leaves sessionId
   // undefined → no bridgeJsonlPath → adopted claude's replies never reach
-  // Lark. findLaunchedCliPid does a comm-only BFS from the launcher's
-  // children to find the actual CLI binary. When none exists yet (or this
+  // Lark. findLaunchedCliPid searches the launcher's descendants for the actual
+  // CLI binary, excluding Electron helpers. When none exists yet (or this
   // process legitimately IS the CLI running under a launcher comm, e.g. a
   // node-based CLI with no renamed process title), fall back to match.pid.
   //
@@ -1005,6 +1481,7 @@ function resolveAdoptableSessionForPane(
 
   // 5. Try to read CLI session metadata
   let sessionId: string | undefined;
+  let title: string | undefined;
   let startedAt: number | undefined;
   if (match.cliId === 'claude-code') {
     const meta = readClaudeSessionMeta(cliPid);
@@ -1030,12 +1507,15 @@ function resolveAdoptableSessionForPane(
     // path matcher (~/.trae/cli/sessions/...). Worker-side re-probes by
     // pid as a fallback, so undefined here is acceptable.
     const rollout = findTraexRolloutByPid(cliPid);
-    if (rollout) sessionId = rollout.cliSessionId;
+    if (rollout) {
+      sessionId = rollout.cliSessionId;
+      title = traexLiveTitle(sessionId);
+    }
   }
 
   // 5b. Fall back to the CLI process's own start time for uptime. Without
   // this only Claude (which has a session JSON with startedAt) shows a real
-  // uptime; every other CLI — cursor/codex/coco/gemini… — rendered "未知".
+  // uptime; every other CLI — cursor/codex/coco… — rendered "未知".
   if (startedAt === undefined) {
     startedAt = readProcessStartTime(cliPid);
   }
@@ -1055,6 +1535,7 @@ function resolveAdoptableSessionForPane(
     startedAt,
     paneCols: dims.cols,
     paneRows: dims.rows,
+    ...(title ? { title } : {}),
   };
 }
 
@@ -1234,16 +1715,32 @@ export function validateHerdrAdoptTarget(
 }
 
 export function validateAdoptTarget(
-  target: AdoptableSession | NonNullable<import('./types.js').DaemonSession['adoptedFrom']>,
+  target: AdoptableSession | OrcaAdoptableSession | NonNullable<import('./types.js').DaemonSession['adoptedFrom']>,
   filterExecutable?: string,
 ): boolean {
   return validateAdoptTargetState(target, filterExecutable) === 'alive';
 }
 
 export function validateAdoptTargetState(
-  target: AdoptableSession | NonNullable<import('./types.js').DaemonSession['adoptedFrom']>,
+  target: AdoptableSession | OrcaAdoptableSession | NonNullable<import('./types.js').DaemonSession['adoptedFrom']>,
   filterExecutable?: string,
 ): AdoptValidationResult {
+  if (target.source === 'orca') {
+    // Orca reports only an agent kind, so it cannot prove that a terminal is
+    // running the configured custom distribution. Keep restore as strict as
+    // initial discovery instead of silently widening the match after restart.
+    if (filterExecutable) return 'missing';
+    if (!target.orcaTerminalHandle || !target.orcaWorktreeId || !target.orcaAgentIdentity) return 'missing';
+    return validateOrcaAdoptTarget({
+      orcaTerminalHandle: target.orcaTerminalHandle,
+      orcaPtyId: target.orcaPtyId,
+      orcaIncarnationId: target.orcaIncarnationId,
+      orcaExecutionHostId: target.orcaExecutionHostId,
+      orcaWorktreeId: target.orcaWorktreeId,
+      orcaAgentIdentity: target.orcaAgentIdentity,
+      orcaInstance: target.orcaInstance ?? 'relay',
+    });
+  }
   if (target.source === 'herdr') {
     const pid = 'originalCliPid' in target
       ? target.originalCliPid

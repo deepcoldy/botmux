@@ -24,10 +24,14 @@ import { withFileLockSync } from '../utils/file-lock.js';
 export const MAX_SCHEDULE_RUN_LOG_ENTRIES = 100;
 export const MAX_SCHEDULE_RUN_LOG_ERROR_BYTES = 2 * 1024;
 
-export type ScheduleRunTrigger = 'scheduler' | 'dashboard';
-export type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'error';
-export type ScheduleRunPrecondition = 'none' | 'disabled' | 'passed' | 'skipped' | 'error';
-export type ScheduleRunTargetOutcome = 'model_dispatched' | 'error';
+/** `message`: fired by a bot message matching the task's messageTrigger. */
+export type ScheduleRunTrigger = 'scheduler' | 'dashboard' | 'message';
+export type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
+export type ScheduleRunPrecondition = 'not_checked' | 'none' | 'disabled' | 'passed' | 'skipped' | 'error';
+/** Per-target dispatch fact. `deferred` means this target's input was held
+ *  behind a managed-runtime handoff; it is not a run-log terminal state and
+ *  the run's own outcome stays unset until every target settles. */
+export type ScheduleRunTargetOutcome = 'model_dispatched' | 'deferred' | 'error';
 
 export interface ScheduleRunTargetResult {
   chatId: string;
@@ -46,10 +50,20 @@ export interface ScheduleRunLogEntry {
   durationMs: number;
   /** Whether the Bash gate supplied extra prompt content; never stores it. */
   additionalPrompt: boolean;
+  calendarCheck?: import('./work-calendar.js').CalendarCheck;
   errorCode?: string;
   error?: string;
   /** Per-chat dispatch results for multi-chat tasks. Absent on legacy records. */
   targetResults?: ScheduleRunTargetResult[];
+  /** `trigger: 'message'` only: the Lark message id that fired this run. */
+  triggerMessageId?: string;
+  /** Preserve dispatch facts while late delivery observations correct the row. */
+  deliveryFailureBaseline?: {
+    outcome: ScheduleRunOutcome;
+    errorCode?: string;
+    error?: string;
+    targetResults?: ScheduleRunTargetResult[];
+  };
 }
 
 export interface ScheduleRunLogQueryOptions {
@@ -65,20 +79,22 @@ export interface ScheduleRunLogPage {
   hasMore: boolean;
 }
 
-const TRIGGERS = new Set<ScheduleRunTrigger>(['scheduler', 'dashboard']);
+const TRIGGERS = new Set<ScheduleRunTrigger>(['scheduler', 'dashboard', 'message']);
 const OUTCOMES = new Set<ScheduleRunOutcome>([
   'model_dispatched',
   'precondition_skipped',
+  'calendar_skipped',
   'error',
 ]);
 const PRECONDITIONS = new Set<ScheduleRunPrecondition>([
+  'not_checked',
   'none',
   'disabled',
   'passed',
   'skipped',
   'error',
 ]);
-const TARGET_OUTCOMES = new Set<ScheduleRunTargetOutcome>(['model_dispatched', 'error']);
+const TARGET_OUTCOMES = new Set<ScheduleRunTargetOutcome>(['model_dispatched', 'deferred', 'error']);
 
 function assertNonEmpty(value: unknown, label: string): asserts value is string {
   if (typeof value !== 'string' || value.length === 0) {
@@ -188,10 +204,26 @@ function assertRegularFile(path: string): boolean {
   return true;
 }
 
+function projectCalendarCheck(value: unknown): ScheduleRunLogEntry['calendarCheck'] {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.calendar !== 'string' || typeof raw.reason !== 'string'
+    || !['working', 'rest', 'error', 'bypassed'].includes(String(raw.status))) return undefined;
+  return { calendar: raw.calendar, status: raw.status as 'working' | 'rest' | 'error' | 'bypassed',
+    ...(raw.dayType === 'workday' || raw.dayType === 'restday' ? { dayType: raw.dayType } : {}),
+    ...(typeof raw.matches === 'boolean' ? { matches: raw.matches } : {}),
+    ...(raw.displayNames && typeof raw.displayNames === 'object' ? { displayNames: Object.fromEntries(Object.entries(raw.displayNames).filter(([key, value]) => ['zh', 'en'].includes(key) && typeof value === 'string' && value.length <= 120)) } : {}),
+    reason: raw.reason as NonNullable<ScheduleRunLogEntry['calendarCheck']>['reason'],
+    ...(typeof raw.date === 'string' ? { date: raw.date } : {}),
+    ...(typeof raw.timeZone === 'string' ? { timeZone: raw.timeZone } : {}) };
+}
+
 function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEntry | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
   const targetResults = projectTargetResults(raw.targetResults);
+  const baseline = raw.deliveryFailureBaseline as ScheduleRunLogEntry['deliveryFailureBaseline'];
+  const baselineTargets = baseline ? projectTargetResults(baseline.targetResults) : undefined;
   if (
     typeof raw.id !== 'string' || raw.id.length === 0 ||
     typeof raw.taskId !== 'string' || raw.taskId.length === 0 ||
@@ -205,7 +237,11 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
     typeof raw.additionalPrompt !== 'boolean' ||
     (raw.errorCode !== undefined && typeof raw.errorCode !== 'string') ||
     (raw.error !== undefined && typeof raw.error !== 'string') ||
-    targetResults === null
+    (raw.triggerMessageId !== undefined
+      && (typeof raw.triggerMessageId !== 'string' || !/^om_[A-Za-z0-9_-]{1,128}$/.test(raw.triggerMessageId))) ||
+    targetResults === null || (baseline && (!OUTCOMES.has(baseline.outcome)
+      || (baseline.errorCode !== undefined && typeof baseline.errorCode !== 'string')
+      || (baseline.error !== undefined && typeof baseline.error !== 'string') || baselineTargets === null))
   ) {
     return undefined;
   }
@@ -220,11 +256,17 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
     finishedAt: raw.finishedAt,
     durationMs: raw.durationMs,
     additionalPrompt: raw.additionalPrompt,
+    ...(projectCalendarCheck(raw.calendarCheck) ? { calendarCheck: projectCalendarCheck(raw.calendarCheck)! } : {}),
     ...(raw.errorCode !== undefined ? { errorCode: raw.errorCode } : {}),
     ...(raw.error !== undefined
       ? { error: truncateUtf8(raw.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) }
       : {}),
     ...(targetResults !== undefined ? { targetResults } : {}),
+    ...(typeof raw.triggerMessageId === 'string' ? { triggerMessageId: raw.triggerMessageId } : {}),
+    ...(baseline ? { deliveryFailureBaseline: { outcome: baseline.outcome,
+      ...(baseline.errorCode !== undefined ? { errorCode: baseline.errorCode } : {}),
+      ...(baseline.error !== undefined ? { error: truncateUtf8(baseline.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) } : {}),
+      ...(baselineTargets != null ? { targetResults: baselineTargets } : {}) } } : {}),
   };
 }
 
@@ -278,6 +320,79 @@ export function appendScheduleRunLog(
   });
 }
 
+/**
+ * Turn one recorded run into an error after the fact. A run is logged when its
+ * model turn is dispatched, before the CLI has taken the prompt; a hidden
+ * schedule run that later proves undelivered must not keep reading as
+ * dispatched. Multi-chat runs mark only `chatId`'s result. Returns false when
+ * the record is gone (trimmed history, deleted task).
+ */
+export function markScheduleRunLogFailed(
+  taskId: string,
+  runId: string,
+  failure: { errorCode: string; error: string; chatId?: string },
+  appId: string,
+  dataDir: string = config.session.dataDir,
+): boolean {
+  const path = scheduleRunLogPath(taskId, appId, dataDir);
+  if (!existsSync(dirname(path))) return false;
+  return withFileLockSync(path, () => {
+    const entries = readEntries(path, taskId);
+    const index = entries.findIndex(entry => entry.id === runId);
+    if (index < 0) return false;
+    const entry = entries[index]!;
+    const targetResults = entry.targetResults && failure.chatId
+      ? entry.targetResults.map(result => (result.chatId === failure.chatId
+        ? { chatId: result.chatId, outcome: 'error' as const, error: failure.error }
+        : result))
+      : entry.targetResults;
+    entries[index] = normalizeEntry({
+      ...entry,
+      ...(failure.errorCode.startsWith('schedule_send_') ? { deliveryFailureBaseline:
+        entry.deliveryFailureBaseline ?? { outcome: entry.outcome, errorCode: entry.errorCode,
+          error: entry.error, targetResults: entry.targetResults } } : {}),
+      outcome: 'error',
+      errorCode: failure.errorCode,
+      error: failure.error,
+      ...(targetResults ? { targetResults } : {}),
+    });
+    atomicWriteFileSync(path, serialize(entries), {
+      mode: 0o600,
+      followTargetSymlink: false,
+    });
+    return true;
+  });
+}
+
+/** Reconcile a real receipt without erasing another target's delivery failure. */
+export function markScheduleRunLogDelivered(
+  taskId: string, runId: string, chatId: string, appId: string,
+  dataDir: string = config.session.dataDir,
+): boolean {
+  const path = scheduleRunLogPath(taskId, appId, dataDir);
+  if (!existsSync(dirname(path))) return false;
+  return withFileLockSync(path, () => {
+    const entries = readEntries(path, taskId);
+    const index = entries.findIndex(entry => entry.id === runId);
+    if (index < 0) return false;
+    const entry = entries[index]!;
+    const baseline = entry.deliveryFailureBaseline;
+    if (!baseline) return true;
+    const targets = entry.targetResults?.map(target => target.chatId === chatId
+      ? baseline.targetResults?.find(original => original.chatId === chatId) ?? target : target);
+    const remaining = targets?.find(target => {
+      const original = baseline.targetResults?.find(candidate => candidate.chatId === target.chatId);
+      return target.outcome === 'error' && (original?.outcome !== 'error' || original.error !== target.error);
+    });
+    entries[index] = normalizeEntry(remaining
+      ? { ...entry, targetResults: targets, error: remaining.error }
+      : { ...entry, ...baseline, targetResults: targets,
+          error: baseline.error, errorCode: baseline.errorCode, deliveryFailureBaseline: undefined });
+    atomicWriteFileSync(path, serialize(entries), { mode: 0o600, followTargetSymlink: false });
+    return true;
+  });
+}
+
 /** Query one task's retained history, newest append first. */
 export function queryScheduleRunLogs(
   taskId: string,
@@ -296,6 +411,19 @@ export function queryScheduleRunLogs(
     offset,
     hasMore: offset + limit < logs.length,
   };
+}
+
+/** Host-side provenance for pre-trigger scheduledRun rows. Missing history is
+ * different from a read failure: callers may retain on the latter, but must not
+ * guess scheduler/dashboard semantics on the former. */
+export function findScheduleRunTrigger(
+  taskId: string,
+  runId: string,
+  appId: string,
+  dataDir: string = config.session.dataDir,
+): ScheduleRunTrigger | undefined {
+  return queryScheduleRunLogs(taskId, { limit: MAX_SCHEDULE_RUN_LOG_ENTRIES }, appId, dataDir)
+    .logs.find(entry => entry.id === runId)?.trigger;
 }
 
 /** Delete only the selected task's history. Returns whether a file existed. */

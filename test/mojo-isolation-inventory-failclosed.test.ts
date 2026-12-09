@@ -27,8 +27,12 @@ vi.mock('../src/services/session-store.js', () => ({
   applySessionCommandUnowned: () => ({ outcome: 'missing' }),
   readSessionRowUnowned: () => ({ outcome: 'missing' }),
   occupancyLeaseIsActive: () => false,
+  hostOccupancyLeaseHeld: () => false,
   readOccupancyLease: () => undefined,
-  readSessionRowCopiesAcrossStores: () => [],
+  readSessionRowCopiesAcrossStores: () => ({ matches: [], unreadableStores: 0 }),
+  SessionStoreSqliteUnavailableError: class SessionStoreSqliteUnavailableError extends Error {
+    override readonly name = 'SessionStoreSqliteUnavailableError';
+  },
   listSessionsStrict: () => {
     const err = new Error('session store unreadable');
     err.name = 'SessionStoreUnavailableError';
@@ -38,6 +42,7 @@ vi.mock('../src/services/session-store.js', () => ({
 
 // Keep the runtime side empty so the store read is the only source of truth.
 vi.mock('../src/core/worker-pool.js', () => ({
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   // `killWorker` MUST be listed even though no assertion touches it: the module
   // under test (`device-isolation-daemon.ts`) does
   // `import { killWorker, listActiveSessions } from './worker-pool.js'`, and bun

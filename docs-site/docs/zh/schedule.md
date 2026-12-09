@@ -1,70 +1,306 @@
 # 定时任务
 
-支持三种调度类型 + 中文自然语言，到点按任务配置的执行位置运行。**群内默认在群消息顶层执行，即使从话题内创建也不会自动继承原话题。** 要在当前话题继续，请在 CLI 创建时显式传 `--topic`，或在 Dashboard 将「执行位置」设为原话题。
+<video src="img/video-v5-automation.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
 
-## 两种创建方式
+让 Bot 到点自动干活：每天早上出日报、每 30 分钟巡检一次服务、PR 合入后再去清理分支……到点时，Bot 会把你写好的提示词（prompt）交给 AI CLI 执行，结果发回飞书群。
 
-- **斜杠命令**（快捷）：`/schedule 每日17:50 帮我看看AI圈有什么新闻`
-- **对话触发**（灵活）：直接跟 agent 说「帮我加个每天 18:00 检查部署的定时任务」，自动触发 `botmux-schedule` Skill。
+## 一分钟上手
 
-在话题会话中创建一个留在当前话题的任务：
-
-```bash
-botmux schedule add "每日18:00" "检查部署状态" --topic
-```
-
-`--topic` 可从当前话题会话推断锚点，也可用 `--root-msg-id <om_...>` 指定目标话题。
-
-## 支持的格式
-
-```bash
-# 中文自然语言
-/schedule 每日17:50 帮我看看AI圈有什么新闻
-/schedule 工作日每天9:00 检查服务状态
-/schedule 每周一10:00 生成周报
-
-# 一次性任务
-/schedule 30分钟后 检查部署状态
-/schedule 明天9:00 发早会提醒
-
-# 英文 duration / interval / cron
-/schedule every 2h 巡检服务
-/schedule 30m 提醒我喝水
-/schedule 0 9 * * * 早安问候
-
-# ISO 时间戳
-/schedule 2026-05-01T10:00 ...
-```
-
-## Bash 前置条件（Dashboard）
-
-需要先检查外部状态、仅在满足条件时调用模型，可以在 Dashboard 新建或编辑定时任务时启用「Bash 前置条件」。关闭开关会停用前置条件，但定时任务仍按原计划执行，已填写的脚本也会保留；清空脚本或文件路径并保存，才会移除配置。
-
-可选择两种配置方式：
-
-- **直接填写 Bash**：脚本内容保存在任务配置中。
-- **Bash 文件路径**：文件必须是 daemon 主机上可读的普通 UTF-8 Bash 文件，并位于 Dashboard 为当前 Bot 显示的 `<dataDir>/schedule-preconditions/trusted-files/` 目录中。页面同时显示可直接填写的完整绝对路径示例。相对路径、使用 `~` 展开的路径、目录本身、目录外文件和任一路径段中的符号链接均会被拒绝。
-
-### 文件路径配置 Demo
-
-假设 Dashboard 为当前 Bot 显示以下内容：
+最快的方式是直接在群里或话题里发：
 
 ```text
-受信目录：/home/alice/.botmux/data/schedule-preconditions/trusted-files/
-完整示例：/home/alice/.botmux/data/schedule-preconditions/trusted-files/check-ready.sh
+/schedule 每日17:50 帮我看看AI圈有什么新闻
 ```
 
-这是 Linux 示例；实际 `dataDir` 可能不同，请使用 Dashboard 显示的值，不要照抄示例用户名。然后：
+Bot 会回一条确认，里面有任务 ID、下次执行时间和执行位置。之后可以用 `/schedule list` 查看、`/schedule remove <id>` 删除。
 
-1. 在**运行 daemon 的同一台主机**上，将普通 UTF-8 Bash 文件创建或复制到 Dashboard 显示的目录中。该目录由 daemon 创建。
-2. 将完整绝对路径粘贴到「Bash 文件路径」。本例应填写 `/home/alice/.botmux/data/schedule-preconditions/trusted-files/check-ready.sh`，不能写成 `~/...`。
-3. 点击「测试前置条件」。测试通过后再保存任务。
+也可以直接跟 Agent 说「帮我加个每天 18:00 检查部署的定时任务」，它会调用内置的 `botmux-schedule` 技能帮你建好。
 
-`check-ready.sh` 可以从这个最小内容开始：
+## 四种创建方式
+
+| 方式 | 适合 | 示例 |
+| --- | --- | --- |
+| 跟 Agent 对话 | 不想记语法 | 「每个工作日 9 点帮我汇总告警」 |
+| 斜杠命令 `/schedule` | 群里快速建一个 | `/schedule 工作日每天9:00 检查服务状态` |
+| CLI `botmux schedule add` | 需要更多选项（话题、模型、直到完成等） | `botmux schedule add "every 2h" "检查构建"` |
+| Dashboard「定时任务」页 | 图形界面编辑、看执行日志、配前置条件和日历 | 点「新建定时任务」 |
+
+在 Bot 的会话里运行 `botmux schedule add` 时，所在群会自动推断；在会话外运行要加 `--chat-id <群 ID>`。
+
+<img src="/img/schedule-dashboard-list.png" alt="Dashboard 定时任务列表：每个任务显示类型、目标群、执行位置、下次执行时间，以及立即运行、启用、编辑、删除按钮" />
+
+## 时间怎么写
+
+**斜杠命令 `/schedule` 只认中文写法**（时间写在最前，后面跟提示词）：
+
+| 写法 | 含义 |
+| --- | --- |
+| `每日17:50` / `每天9点` / `每天9点30分` | 每天定点 |
+| `工作日每天9:00` / `每个工作日9:00` | 周一到周五（不看法定节假日，要看节假日请用[工作日历](#工作日历)） |
+| `每周一10:00` | 每周某天 |
+| `每月1号9:00` | 每月某天 |
+| `每小时` / `每2小时` | 整点对齐 |
+| `每30分钟` | 按分钟对齐 |
+| `30分钟后` / `2小时后` / `明天9:00` | 一次性 |
+
+**CLI 和 Dashboard 还支持更多格式**：
+
+```bash
+botmux schedule add "每日9:00" "早安"            # 上面的中文写法都能用
+botmux schedule add "every 2h" "巡检服务"         # 固定间隔
+botmux schedule add "30m" "提醒我喝水"            # 30 分钟后执行一次
+botmux schedule add "0 9 * * *" "早安问候"        # 5 段 cron 表达式
+botmux schedule add "2026-12-01T10:00" "发版提醒" # 指定时间执行一次
+```
+
+### 时区
+
+cron 和「每天 9 点」这类写法的触发时间、「明天 9:00」怎么解析、卡片和 Dashboard 上显示的时间，都按同一个时区算。默认跟随主机时区。
+
+服务器和你不在同一个时区时（比如主机在海外、人在北京），在 Dashboard「通用设置 → 定时任务 → 时区」里选 `Asia/Shanghai`（对应 `config.json` 的 `scheduleTimeZone`），或者设环境变量 `BOTMUX_SCHEDULE_TIMEZONE`。环境变量优先，详见[全局设置：定时任务时区](/global-settings#定时任务时区)。
+
+例外是直接写日期时间：不带偏移的 `2026-12-01T10:00` 按主机时区理解，不跟这个设置。想固定时区就带上偏移，比如 `2026-12-01T10:00+08:00`。
+
+## 结果发到哪：执行位置
+
+**默认在群消息顶层执行**，即使你是在某个话题里建的任务，也不会自动回到这个话题。想换位置，选下面这几种：
+
+| 执行位置 | 效果 | 怎么设置 |
+| --- | --- | --- |
+| 群消息顶层（默认） | 按 Bot / 群的会话模式执行；一个群里的顶层任务共用群级会话 | 默认；CLI `--top-level` |
+| 指定话题 | 每次都投到同一个已有话题，接着那里的上下文 | CLI `--topic`（在话题会话里自动取当前话题，或用 `--root-msg-id <om_...>` 指定） |
+| 每次新话题 | 每次触发都开一个全新话题、独立会话，适合日报 | prompt 前加「新话题」；CLI `--new-topic` |
+| 任务独立话题 | 这个任务专属一个话题，每次都在里面续上；不同任务互不串 | prompt 前加「独立话题」或「专属话题」 |
+
+Dashboard 的「执行位置」下拉框可以直接改。管理员发 `/dashboard schedules` 会收到一张私信卡片，在任务详情里也能暂停、恢复或切换执行位置。
+
+### 每次新话题
+
+```bash
+# 斜杠命令：prompt 前加「新话题」
+/schedule 每日17:30 新话题 生成今天的群讨论日报
+
+# CLI
+botmux schedule add "每日17:30" "生成日报" --new-topic
+```
+
+新话题的首条消息默认是「任务开始」提示。想自定义标题用 `--topic-title`（最多 200 字），非静默任务还能用模板：
+
+| 占位符 | 替换为 |
+| --- | --- |
+| `{{date}}` | 触发当天的日期（按定时任务时区），如 `2026-11-05` |
+| `{{date:-1d}}` / `{{date:+2d}}` | 往前 / 往后若干天的日期 |
+| `{{owner}}` | @ 任务创建人（任务要记录了创建人才能用） |
+
+```bash
+botmux schedule add "每日9:00" "汇总昨天的告警" --new-topic --topic-title "{{date:-1d}} 告警日报 {{owner}}"
+```
+
+静默任务只支持固定标题，用模板会在保存时被拒绝。
+
+### 任务独立话题
+
+- 同一任务每次触发都在**同一个话题**里，上下文连续；
+- 同一个群的不同任务各用各的话题，巡检和日报不会混进同一段会话；
+- 话题在**第一次触发时才创建**：非静默任务先发一条「任务开始」消息当话题开头；静默任务等 Bot 第一次 `botmux send` 发言时才建。
+- 只支持单个群的任务。
+
+```text
+/schedule 每日18:00 独立话题 汇总今天的服务巡检结果
+/schedule 每个工作日9:00 静默 专属话题 生成晨报，有异常才说话
+```
+
+「静默」和「独立话题」等关键字可以组合，先后顺序随意。
+
+### 跟随活跃话题
+
+固定话题的任务有个问题：话题关了、大家搬到别的话题聊了，提醒就落在没人看的地方。加 `--follow-active`，任务每次触发都会重新挑地方：
+
+```bash
+# 在话题会话里建：起点就是当前话题
+botmux schedule add "every 30m" "检查服务状态，异常才报警" --follow-active
+
+# 或者指定起点
+botmux schedule add "每日9:00" "晨会提醒" --follow-active --root-msg-id om_xxx
+```
+
+每次触发按顺序判断：
+
+1. 上次投的话题还开着，而且有真人在里面说过话 → 继续投那里。
+2. 否则 → 投到本群里**真人最近说话**的话题，并记成新落点（Bot 自己的回复不算）。这时任务在别人的会话里执行，任务自己的 `--workdir` 不生效。
+3. 群里没有任何有真人发言的开着的话题，但上次落点还开着 → 留在原地。
+4. 什么都没开着 → 新开一个顶层话题，记成新落点。
+
+读不到会话记录时（比如数据库暂时不可用）不移动。`--follow-active` 不能和 `--top-level` / `--new-topic` 一起用，`schedule list` 里带 `↷跟随活跃话题` 标记。
+
+## 静默执行
+
+适合「没事别说话，有事才报警」的巡检：
+
+```text
+/schedule 每30分钟 静默 检查服务，挂了才报警
+```
+
+CLI 用 `--silent`。静默任务不发「任务开始」提示，由模型判断要不要用 `botmux send` 发消息；配合新话题时，只有真的要发言才会建话题。
+
+## 管理任务
+
+群里：
+
+```text
+/schedule list               # 查看任务（也可以写「列表」）
+/schedule remove <id>        # 删除（删除）
+/schedule disable <id>       # 暂停（禁用）
+/schedule enable <id>        # 恢复（启用）
+/schedule run <id>           # 立即执行一次（执行）
+```
+
+CLI：
+
+```bash
+botmux schedule list
+botmux schedule pause <id>
+botmux schedule resume <id>
+botmux schedule run <id>
+botmux schedule remove <id>
+```
+
+群里的 `/schedule list` 会显示每个任务的执行身份（`runAs`），没有可用身份的任务会提示「按身份鉴权的工具会 fail-closed」，见[执行身份](#执行身份与权限)。
+
+### 原地修改频率、提示词或日历
+
+不用删了重建，用 `update` 原地改：
+
+```bash
+botmux schedule update <id> --schedule "every 4h"         # 改执行频率，写法同 schedule add
+botmux schedule update <id> --prompt-file report-prompt.md
+# 短提示词也可以直接传（--prompt 与 --prompt-file 二选一）
+botmux schedule update <id> --prompt "新的完整提示词"
+# 不用删任务就能开关静默执行
+botmux schedule update <id> --silent
+botmux schedule update <id> --no-silent
+# 可以一起改
+botmux schedule update <id> --schedule "0 9 * * 1-5" --prompt-file report-prompt.md
+```
+
+`--schedule` 接受和 `schedule add` 一样的写法（`每日17:50`、`every 2h`、5 段 cron 等），写错了会直接报错并给出示例，任务不受影响。改频率后按新规则从现在起重新计算下次执行时间，不补跑、也不立即触发，命令输出会显示新规则和下次执行时间；暂停中的任务改完仍是暂停。任务正在执行的那几分钟里不能改频率（会提示等这次执行完），一次性时间也不能设成已经过去的时间。
+
+任务 ID、执行位置、Bash 前置条件、工作日历、创建人身份、启停状态和运行记录都保留；静默设置可用 `--silent` / `--no-silent` 切换。正在跑的那次继续用旧配置，下一次用新的。权限与 Dashboard 编辑一致：能改提示词的人就能改频率；委托创建的任务需要重新授权。完整字段见 `botmux schedule update --help`。
+
+### 由其他机器人的群消息触发 {#message-trigger}
+
+有些机器人（比如邮件转发、CI 通知）会在群里 @本 bot 请它干活，但这类消息开出的普通会话是**那个机器人的身份**，只信任真人身份或「定时任务创建人」的工具（例如按人鉴权的取数工具）会拒绝。这种场景可以由真人先建一个定时任务，再挂上消息触发：
+
+```bash
+# 列出的机器人在本任务的群里 @本 bot 时触发一次，每小时最多 10 次
+botmux schedule update <id> --on-message-from ou_xxx,cli_xxx --max-per-hour 10
+# 只认带「取数」的消息、带「测试」的不触发，24 小时最多 30 次
+botmux schedule update <id> --on-message-from cli_xxx --trigger-include 取数 --trigger-exclude 测试 --max-per-day 30
+# 只想靠消息触发、不要定时跑：再把它暂停
+botmux schedule pause <id>
+# 关掉消息触发
+botmux schedule update <id> --no-message-trigger
+```
+
+`schedule add` 也接受同样的 `--on-message-from` 及下面这些参数，建完任务后立即挂上。重复设置 `--on-message-from` 是整体替换：没写的参数（限频、关键词、触发群）回到默认值。
+
+- **只支持长期重复执行的任务**：一次性任务、限定执行次数的任务和「直到完成」（`--until-done`）任务不能设置消息触发——每次执行都会计入它们的定时次数或计划，消息触发的一次额外执行会把定时的那次吃掉。需要「只靠消息跑」时，用一个重复任务（如 `每天9点`）再暂停它。已设消息触发的任务也不能改成一次性时间，要先 `--no-message-trigger`。
+- **以创建人身份执行**：触发后和 Dashboard「立即运行」一样跑一次任务，执行身份是任务的创建人（`runAs`），绝不会退回成发消息的机器人。没有创建人身份的任务不能设置；身份后来失效的任务收到消息时也不会执行，而是回一句提示。
+- **只认被列出的机器人**：发送方是机器人、在任务所在的群、@了本 bot、且平台标注的 ID（`ou_` / `on_` / `cli_`）在名单里才算匹配。真人消息、名单外的机器人、其他群的消息都按原来的方式处理。
+- **按正文过滤（可选）**：`--trigger-include 关键词,...` 要求正文至少包含其中一个，`--trigger-exclude 关键词,...` 包含任一个就不触发（不区分大小写，逗号分隔，关键词里可以有空格）。没通过过滤的消息不触发任务，按普通 bot 消息处理——比如对方发的测试消息可以用 `--trigger-exclude 测试` 放过。触发群默认就是任务的群；任务绑定了多个群时可用 `--trigger-chat-id oc_xxx` 指定其中一个。
+- **消息内容当数据**：任务提示词后面会附上触发消息的 ID、正文（最多 4000 字）和附件清单，用 JSON 编码放在单独的「不可信数据」块里，并明确告诉执行会话这些只是待处理的数据、要做什么以任务提示词为准；下载附件或看完整原文用 `botmux quoted <om_...>`。执行日志里这类记录的触发方式显示为「群消息触发」，并记下消息 ID。
+- **暂停与关闭**：暂停只停定时执行，消息仍可触发（便于「只按消息跑」）；要停掉消息触发用 `--no-message-trigger`；删除任务则全部停止。消息触发不改变下次定时执行的时间，也不受工作日历限制（同「立即运行」）。
+- **限频与排队**：默认每任务每小时 6 次（`--max-per-hour`，最多 60）；可再加 `--max-per-day N` 限制滚动 24 小时内的次数（最多 500，默认不另设）。超出任一限制都会在群里回提示，本条不触发。上一次还在执行时（以模型那一轮真正结束为准，不是消息转交给会话就算完；同一轮最长按 30 分钟计），新消息排进唯一的一个等待位，执行结束后约 30 秒内自动接着跑；等待期间首个到点的定时执行仍可照常开始，若已有更晚的执行越过等待消息，后续定时执行会先等这条消息补跑；等待位已被占用时再来的消息会收到「已有一条在排队」的提示，不会静默丢弃。补跑前会按最新的任务状态再检查一遍（创建人身份、触发配置、群、任务状态），不满足就丢弃这条排队消息并记日志；修改触发配置也会清掉已排队的消息。同一条消息 24 小时内重复投递只算一次。
+- **权限**：和修改提示词相同——bot 管理员，或开了「普通成员可建任务」时任务的创建人本人。委托创建的任务暂不支持。
+
+## 执行日志与多群绑定（Dashboard） {#logs-and-multi-chat}
+
+这两项和 [Bash 前置条件](#bash-前置条件)一样，只在 Dashboard「定时任务」页里操作。
+
+**看执行日志**：任务列表每一行都有「执行日志」按钮，点开能看到最近的执行记录：每次是「已提交模型」「前置条件未通过」还是「调度失败」，触发方式（调度器 / Dashboard 立即运行）、开始和结束时间、前置条件的结果。日志只记录前置检查和提交模型这一段，不包含模型生成的内容、终端输出和消息投递结果；只展示升级后产生的记录，查看日志不会触发或修改任务。
+
+**一个任务绑多个群**：新建或编辑任务时，「绑定群聊」可以多选，最多 5 个群。
+
+- 每个群各自独立调用一次模型，一个群失败不影响其他群；模型调用量会随群数增加。
+- Bash 前置条件每次调度只跑一次，结果对所有群共用。
+- 执行位置选「本任务专属话题」或指定某个已有话题时，只能绑一个群。
+
+## 按任务指定模型
+
+高频哨兵用便宜模型就够，每天一次的深度审查才需要最强的。`--model` / `--reasoning-effort` 只影响这一个任务，不改 Bot 配置：
+
+```bash
+# 高频哨兵：便宜模型 + 低思考强度
+botmux schedule add "every 30m" "检查服务状态，异常才报警" \
+  --silent --model gpt-5.2 --reasoning-effort low
+
+# 每天一次的深度任务
+botmux schedule add "每日9:00" "审查昨天合入 master 的所有 PR" \
+  --new-topic --model gpt-5.6-sol --reasoning-effort ultra
+```
+
+Dashboard 表单里也有「模型」和「思考强度」，留空就跟随 Bot 配置。
+
+**注意：只有新建会话的那次执行能换模型。** 模型是 CLI 进程的启动参数，进程起来后改不了：
+
+| 执行位置 | 效果 |
+| --- | --- |
+| 每次新话题 | 每次都新起会话，模型**每次生效** |
+| 任务独立话题 / 指定话题 / 群消息顶层 | 只有创建会话那次生效，之后沿用会话启动时的模型 |
+
+思考强度可选 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`，具体能用哪几档看模型。支持按任务换模型的 CLI 有 Codex、Codex App、Claude Code、Grok、TRAE（TraeX）、Kimi、ZCode 和 Remote Runner。到点时如果 Bot 已换成不支持的 CLI，或模型不再支持该档位，会丢掉这一项照常执行并记一条警告，不会因此跳过。
+
+## 直到完成：有状态的跟进任务
+
+「等 PR 合入后切回主干」「10 月 30 日之后删掉备份」这类事，用 `--until-done`：没做完就按计划继续，执行它的会话确认做完后标记完成，任务才结束。
+
+```bash
+# 每天 10:07 检查一次，最晚到 11 月 20 日
+botmux schedule add "7 10 * * *" "PR #123 合入后，把集群切回 upstream 并清理临时 worktree" \
+  --until-done --deadline 2026-11-20 --silent
+
+# 某天之后去做；没做成每 6 小时再试（一次性任务默认隔 1 天）
+botmux schedule add "2026-10-30T10:00" "删除升级前的备份目录" --until-done --retry-every 6h
+
+# 执行会话确认做完后标记（先标记，再发最终答复）
+botmux schedule done self --note "已切回 upstream，worktree 已清理"
+```
+
+`--deadline` 可以写日期、`7d`、`明天18:00` 等。
+
+| 情况 | 普通任务 | `--until-done` 任务 |
+| --- | --- | --- |
+| 执行成功 | 一次性任务随即停用 | 不停用；一次性任务隔 `--retry-every` 再执行 |
+| 执行出错 / daemon 重启打断 | 一次性任务随即停用 | 不停用；一次性任务最迟 1 小时后重试，循环任务等下一次 |
+| 错过准点（daemon 停机等） | 跳到下一次 | 立即补跑一次，再接上正常节奏 |
+| 到达 `--deadline` | — | 做最后一次收尾执行，之后关闭为「已到期」；收尾失败每 60 分钟重试，最多 3 次 |
+| `botmux schedule done` | 不适用 | 关闭为「已完成」，记下结果说明 |
+
+每次执行时，prompt 末尾会自动附上第几次执行、截止时间和标记完成的方法，你只需写清「等什么、做什么」。已完成或已到期的任务不能恢复，要继续就新建。跨 Bot 委托创建的任务暂不支持 `--until-done`。
+
+**执行账本**：所有任务都会记执行、跳过、失败、错过的次数，`botmux schedule list` 里每个任务多两行：
+
+```text
+   状态: 直到完成 · 进行中 · 已执行 3 次 · 截止 2026/11/20 00:00:00
+   账本: 执行 3 · 跳过 0 · 失败 1 · 错过 1（最近 2026/10/26 10:07:00）
+```
+
+**失败通知**：
+
+- `--notify failing,expired`：在创建任务的话题（没有就在执行群）@ 创建人。`failing` 是连续失败 3 次时（每轮连败只通知一次），`expired` 是到期关闭时。默认不通知。
+- 管理员兜底：不管有没有配 `--notify`，任一任务连续失败 3 次都会私信一位管理员一次，恢复成功后解除。
+
+## Bash 前置条件
+
+想先检查外部状态、满足条件才调用模型（省钱、少打扰），在 Dashboard 新建或编辑任务时打开「启用 Bash 前置条件」。
+
+<img src="/img/schedule-bash-precondition.jpg" alt="Dashboard 任务表单中的 Bash 前置条件区域：启用开关、配置方式（直接填写 Bash / Bash 文件路径）和脚本输入框" width="520" />
+
+**规则只有一条**：脚本退出码为 `0`，且标准输出去掉首尾空白后**正好是 `1`**，才继续调用模型。输出 `0`、别的内容、空输出或报错，都会跳过这一次。
 
 ```bash
 #!/usr/bin/env bash
-# 请替换为 daemon 主机上实际要检查的状态路径
+# 换成 daemon 主机上你要检查的东西
 if test -f /srv/my-service/ready.flag; then
   printf '1\n'
 else
@@ -72,11 +308,7 @@ else
 fi
 ```
 
-Botmux 会在每次测试和每次定时触发时重新校验并读取该文件；修改文件后无需重新保存任务。
-
-两种配置方式使用同一个执行协议：脚本退出码必须为 `0`，且标准输出去除首尾空白后必须严格等于 `1`，任务才会继续调用模型。输出 `0`、其他内容、空输出或脚本报错都会停止本次任务。
-
-如需给本次模型调用追加 Prompt，将内容写入文件描述符 3（FD 3）：
+想给这次模型调用补充信息，写到文件描述符 3（FD 3），内容会追加到 prompt：
 
 ```bash
 printf '1\n'
@@ -85,84 +317,203 @@ cat >&3 <<'PROMPT'
 PROMPT
 ```
 
-点击「测试前置条件」会在 daemon 主机真实执行当前表单中**尚未保存**的内容，并显示通过、未通过，或完整错误码与退出码。测试不会保存配置、调用模型、写入任务执行日志或计入重复次数；但脚本产生的文件、网络等副作用仍会真实发生。
+FD 3 的内容会发给模型、可能进入会话记录，不要输出密钥或令牌。
 
-> **存量配置迁移**：升级前保存在受信目录外的文件路径会继续保留，但启用该前置条件时，测试和定时执行都会 fail closed，不会调用模型。Botmux 不会自动复制文件或修改任务；请手动把文件移入当前 Bot 的受信目录，更新为新的完整绝对路径，测试通过后保存。FD 3 的内容会发送给模型并可能进入会话记录，不要输出密钥或令牌。
+**两种配置方式**：
 
-## 每次开新话题
+- **直接填写 Bash**：脚本存在任务配置里。
+- **Bash 文件路径**：文件必须放在 Dashboard 显示的受信目录 `<dataDir>/schedule-preconditions/trusted-files/` 下（daemon 主机上），填**完整绝对路径**。相对路径、`~`、目录本身、目录外文件、路径中带符号链接都会被拒绝。每次测试和触发都会重新读文件，改了文件不用重新保存任务。
 
-群顶层执行时，消息如何组织由 Bot / 群的会话模式决定。若要明确让每次执行都落在同群的一个**全新话题**、起一个独立会话（适合日报这类"每天一篇、各自独立"的任务），有三种写法：
+配好后点「测试前置条件」：它会在 daemon 主机上真实运行当前表单里（还没保存的）内容，显示通过、未通过或错误码。测试不会保存配置、不调用模型、不计入执行次数，但脚本本身的副作用（写文件、发请求）会真实发生。
 
-```bash
-# 斜杠命令：prompt 前加"新话题"关键字
-/schedule 每日17:30 新话题 生成今天的群讨论日报
+开关关掉时只是暂停前置条件，任务照常执行，脚本保留；清空脚本或路径再保存才会删掉。
 
-# CLI：--new-topic 旗标
-botmux schedule add "每日17:30" "生成日报" --new-topic
+> 升级前保存在受信目录外的旧文件路径会保留，但启用时测试和执行都会拒绝（不调用模型）。请手动把文件移进受信目录，改成新的完整路径，测试通过后保存。
 
-# CLI：等价的 --deliver 写法
-botmux schedule add "每日17:30" "生成日报" --deliver new-topic
-```
+## 工作日历
 
-也可以在 Dashboard 的「定时任务」页编辑任务，通过「执行位置」切换原话题、群消息顶层或每次新话题。
-
-## 跟随活跃话题
-
-显式设置 `--topic` 的固定话题任务会一直投到指定的话题里；如果那个话题已经关了、讨论搬到了别的话题，提醒就落在没人看的地方——而且一个已关的话题被重新点亮，等于又多开了一个话题会话。`--follow-active` 让任务在**每次触发时**按三级回退重新选目标。
+「工作日 9 点」按周一到周五算，遇到法定节假日和调休补班就不准了。给任务绑定工作日历，调度器会按日历过滤：
 
 ```bash
-# 从话题会话里创建：起点就是当前话题
-botmux schedule add "every 30m" "检查服务状态，异常才报警" --follow-active
-
-# 也可以显式给起点
-botmux schedule add "每日9:00" "晨会提醒" --follow-active --root-msg-id om_xxx
+botmux schedule add "0 9 * * *" "生成日报" --calendar cn    # 仅法定工作日执行
+botmux schedule calendars                                  # 查看可用日历
 ```
 
-每次触发依次判：
+> 想按中国法定工作日跑，用 **每天的 cron + 日历**（如 `0 9 * * *`）。`0 9 * * 1-5` 本身没有周末触发，绑定日历也变不出周末补班那天。
 
-1. **上次落点的话题没关，且有真人在里面说过话**（任一 bot 在那个话题下还有活的会话，且该会话见过真人消息）⇒ 投那里，哪怕人最近在别的话题说了话。第一次触发前，上次落点就是创建时的话题。
-2. **否则**（关了；或还开着但只有 bot 在里面写）⇒ 投本群里**人最近说话**的那个话题，并把它记成新的落点。只按真人消息判，bot 自己的回复和定时任务的输出不算——否则一个每 30 分钟开火的任务会把自己所在的话题一直刷成「最活跃」，从此跟着自己走；且跨 bot 判定，人在哪个话题是人的属性，不是某个 bot 的属性。注意这时任务是投进人正在用的那个会话里执行的，任务自己的 `--workdir` 在那里不生效，沿用那个会话的工作目录。
-3. **本群里一个有真人发言的开着的话题都没有，但上次落点还开着**（比如第 4 条新开的那个话题，只有任务自己在写）⇒ 留在原地，不再开新话题。
-4. **什么都没开着** ⇒ 这次触发像 `--new-topic` 一样新开一个顶层话题，并把它记成新的落点——下一次触发按第 3 条留在这个话题；人一旦在里面回话，就按第 1 条固定在这里。
+### 内置中国法定工作日历
 
-第 1 条要求「有真人说过话」是故意的：任务自己开的话题不能把任务钉死在里面，所以只有 bot 在写的落点会让位给任何有人在的话题。会话记录读不到（比如 sqlite 暂不可用）时不移动，沿用上次落点。静默任务走到第 4 条时话题是延迟创建的（首次 `botmux send` 才建），那次不记落点，下次触发重新判。
+ID 为 `cn`，显示为「中国法定工作日历」，时区 `Asia/Shanghai`，包含放假和周末补班。**目前已核实覆盖 2026-01-01 至 2027-12-31**，依据是[国务院办公厅关于2026年部分节假日安排的通知](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm)和[2027 年通知](https://www.gov.cn/zhengce/content/202611/content_7085101.htm)。`schedule calendars` 会显示来源信息。
 
-跨话题提醒：普通固定话题的任务如果投到了不是创建它的那个话题，会往创建话题回一条「已投到 xx」的提示。跟随活跃话题的任务落点本来就会变，所以只在投到**别的群**时才回这条提示；在同一个群里移动，直接在落点话题里发「任务开始」横幅。
+它表示全国统一的放假调休，不代表每个单位的实际排班；地方节日、企业排班、港澳台及其他国家不在内置范围。超出覆盖范围的日期不会推算，任务会停止自动执行并记录 `calendar_out_of_coverage`，跨年前请升级到包含下一年数据的版本。
 
-`--follow-active` 只对「话题下执行」有意义，不能和 `--top-level` / `--new-topic` 同时用。`schedule list` 里带 `↷跟随活跃话题` 标记的就是这类任务。
+### 自定义日历
 
-## 按任务指定模型
+公司排班等情况，可以给 Bot 加自己的日历。默认路径是 `~/.botmux/bots/<appId>/work-calendars.json`（和该 Bot 的 `schedules.json` 同目录），各 Bot 互相独立。改完文件无需重启，下次检查就会读到新内容。
 
-同一个 Bot 下，不同任务往往值得用不同等级的模型：每 30 分钟一次的哨兵用便宜模型就够，每天一次的代码审查才需要最强的。`--model` / `--reasoning-effort` 让任务带上自己的模型，不动 Bot 配置、不影响别的任务。
+下面是**虚构的演示数据**：
 
-```bash
-# 高频哨兵：便宜模型 + 低思考强度
-botmux schedule add "every 30m" "检查服务状态，异常才报警" \
-  --silent --model gpt-5.2 --reasoning-effort low
-
-# 每天一次的深度任务：换最强的模型和最高强度
-botmux schedule add "每日9:00" "审查昨天合入 master 的所有 PR" \
-  --new-topic --model gpt-5.6-sol --reasoning-effort ultra
+```json
+{
+  "version": 1,
+  "calendars": {
+    "demo": {
+      "timeZone": "Asia/Shanghai",
+      "displayNames": { "zh": "演示工作日历", "en": "Demo Work Calendar" },
+      "coverage": { "start": "2027-12-30", "end": "2028-12-31" },
+      "workWeek": [1, 2, 3, 4, 5],
+      "restDates": ["2028-01-04"],
+      "workDates": ["2028-01-01", "2028-01-08"]
+    }
+  }
+}
 ```
 
-Dashboard 的「定时任务」页也有这两个字段，留空即跟随 Bot 配置。
-
-**只有新建会话的那次执行能应用模型。** 模型和思考强度是 CLI 的**进程启动参数**（`codex --model X -c model_reasoning_effort=Y`），进程起来之后改不了。所以：
-
-| 执行位置 | 效果 |
+| 字段 | 含义 |
 | --- | --- |
-| `--new-topic` | 每次触发都新起会话，模型**每次生效** |
-| `--topic` / `--top-level` | 只有创建该会话的那次触发生效；之后复用同一会话时，沿用它启动时的模型 |
+| `version` | 文件格式版本，目前为 `1` |
+| `calendars` | 日历名 → 定义；名称 1–64 位字母、数字、`_` 或 `-`，首字符须为字母或数字 |
+| `displayNames` | 可选，中英文显示名；不填就显示日历 ID |
+| `timeZone` | 判断「当天是哪天」用的 IANA 时区 |
+| `coverage.start/end` | 数据已确认覆盖的日期区间（含首尾），`YYYY-MM-DD` |
+| `workWeek` | 默认工作星期，`0` 是周日、`1` 是周一…… |
+| `restDates` | 额外的休息日 |
+| `workDates` | 额外的工作日（如周末补班） |
 
-需要每次都生效就用 `--new-topic`。CLI 和 Dashboard 在保存时都会按执行位置提示这一点。
+除 `displayNames` 外都必填。日期重复、同一天既休息又上班、时区非法、区间反了，都会让这份定义无效；文件最大 1 MiB。一份定义坏了不影响其它定义，但整个文件格式损坏时，绑定它的任务都不会自动执行。`cn` 是保留名，本地文件不能覆盖。
 
-支持的 CLI 是 Codex、Claude Code、Grok、TraeX（与 Trigger API `options.model` 同一套门禁）；其它 CLI 的任务会在触发时忽略这两个字段并记一条 warn。思考强度的可选等级取决于模型（如 `gpt-5.6-sol` 六档到 `ultra`，`gpt-5.5` 只到 `xhigh`），Dashboard 保存时会直接拒绝不支持的组合；如果任务存好之后 Bot 换了 CLI、或模型不再支持该等级，触发时会**丢掉这一项照常执行**并记 warn——不会因为配置过期就跳过一次执行。
-
-## 管理
+### 绑定、修改与解绑
 
 ```bash
-/schedule list
-/schedule remove|enable|disable|run <id>
+botmux schedule add "0 9 * * *" "生成日报" --calendar cn
+botmux schedule update <task-id> --calendar cn                # 改绑
+botmux schedule update <task-id> --calendar-day-type restday  # 改为仅休息日执行（默认 workday）
+botmux schedule update <task-id> --calendar none              # 解绑
 ```
 
-> 执行行为：任务先按执行位置确定目标。显式设置 `--topic` 时，若目标话题的会话还活着，prompt 直接注入现有会话（不另起 worker）；否则新拉一个 worker，使用任务保存的工作目录。群顶层任务按 Bot / 群的会话模式选择会话。`--new-topic` 每次使用全新会话；配合 `--silent` 时，仅在首次 `botmux send` 需要发送内容时创建话题。
+Dashboard 表单的「自定义工作日历」下拉框选日历，「执行日期」选「仅工作日」或「仅休息日」，选「不使用工作日历」即解绑。任务行会显示「日历允许的下次触发」和判断原因。
+
+### 日历怎么影响执行
+
+| 触发方式 | 行为 |
+| --- | --- |
+| 自动 cron / interval | 到点先查日历，不符合所选日期类型就跳过，等下一次；不补跑 |
+| 一次性任务 | 不支持绑定日历 |
+| Dashboard「立即运行」/ `schedule run` | 手动执行绕过日历（前置条件照常检查） |
+
+- 日历判断在前置条件、模型调用、建话题之前。被跳过记为「跳过」，不算失败，也不消耗重复次数。
+- 日历缺失、损坏或超出覆盖范围时不执行，记录原因，但不会自动停用任务；修好数据后后续触发恢复正常。日历读取失败按一次失败记账，连续 3 次会触发失败通知。
+- 暂停的任务不能 `schedule run`，先恢复。暂停会取消还没执行的手动执行请求。
+
+常见原因码：`work_date` / `work_week` 允许执行，`rest_date` / `rest_week` 跳过；`calendar_missing`（日历不存在）、`calendar_invalid`（格式错误）、`calendar_out_of_coverage`（超出覆盖范围）。
+
+如果你的业务脚本里自己也写了「周一到周五才干活」，记得去掉，否则日历放行的周末补班仍会被脚本跳过。
+
+## 执行身份与权限
+
+任务到点运行时，以谁的身份调用 `lark-cli --as user`、`bytedcli` 这类按用户鉴权的工具？规则是：
+
+1. 有人认领过 → 认领人；
+2. 否则 → 创建人（真人在飞书里建任务时自动记录）。
+
+每次触发都会重新确认这个人还能操作本 Bot。
+
+| 在哪建的任务 | 记录的创建人 |
+| --- | --- |
+| 飞书里真人发 `/schedule` 或让 Agent 建 | 发消息的人 |
+| Dashboard 经平台飞书登录 | 登录的人（此人须能操作本 Bot，否则按 Bot 主人记录） |
+| Dashboard 本地令牌链接 | Bot 主人（Owner） |
+| 宿主终端 `botmux schedule add` | 不记个人；可用 `--run-as <ou_... 或飞书邮箱>` 指定执行身份，此人必须能操作本 Bot |
+
+`--run-as` 只能在宿主终端用；在会话里建的任务一律以当前发起人身份运行。
+
+### 认领卡片
+
+如果 Bot 开启了用户身份鉴权（`bots.json` 的 `triggerUserAuth`），而任务没有可用身份（没记录创建人，或创建人/认领人已无权限），到点时 Bot 会在任务所在群（或话题）发一张认领卡片，不会让任务一直悄悄失败：
+
+<img src="/img/schedule-identity-claim-card.jpg" alt="定时任务认领卡片的四种状态：待认领（没有创建人）、待认领（创建人已无权限）、已认领、已不需要认领" />
+
+- 点「认领，以我的身份执行」：之后每次到点都以你的身份运行。身份取自飞书回传的点击人，不能伪造。
+- 已认领后可以「改为我认领」或「重新执行」。
+- 只有能操作本 Bot 的成员能点；每个任务只有一张卡，之后到点会原地刷新。
+
+### 谁能管理任务
+
+- 新建、运行、暂停、恢复、删除、更新任务，都按**本轮真人发送者**是否是本 Bot 的操作者来判断。机器人消息、历史消息、自动续跑都不能代替真人授权。
+- 任务的执行回合可以用 `botmux schedule pause self` / `remove self` 停掉自己（每次会复核创建人仍是管理员、仍在群里；宿主终端建的无创建人任务同样可以）。它只能管当前这一个任务，不能改 prompt、恢复或强制运行。
+- 想「发完最终结果再删掉自己」，用一条命令完成，不要拆成两步：
+
+```bash
+botmux send --response-kind final --schedule-remove-self --no-mention "任务已完成"
+```
+
+BotMux 会先确认结果发出去了，再删除当前任务。如果返回里 `scheduleSelfCleanup.removed` 为 `false`，原样重试即可，不会重复发消息。
+
+任务的权威记录保存在宿主侧的 SQLite 数据库里，`schedules.json` 只是可重建的副本，手动往里加记录不会让任务生效。所以所有写操作都要送到所属 Bot 的 daemon；daemon 不可用时命令会直接报错，而不是只改 JSON 留下一个永远不跑的任务。
+
+## 高级：定时任务创建一次性子任务
+
+有些两阶段流程需要前一轮在当天稍后回查，例如凌晨汇总后在 18:00 再检查未完成项。管理员可在 Dashboard「全局设置 → 实验性配置」开启「定时任务创建一次性子任务」，或配置：
+
+```json
+{
+  "scheduleDelegation": {
+    "childOneShotEnabled": true,
+    "childOneShotMaxDelayMinutes": 1440,
+    "childOneShotMaxTasksPerTurn": 1
+  }
+}
+```
+
+开启后，已认证的定时轮可以执行普通的 `botmux schedule add <将来时间> <prompt> --topic`。权限只覆盖当前 Bot、当前群、当前话题和完全相同的工作目录；只接受 `once`，默认最远 24 小时、每轮 1 个。`childOneShotMaxDelayMinutes` 最多 7 天，`childOneShotMaxTasksPerTurn` 最多 16。
+
+父任务必须由真人直接创建（或是升级时迁移的同类任务），创建者仍须是 Bot 管理员和群成员。子任务只会在当前精确回合把这个已验证控制人作为 `lark-cli` / `bytedcli` 工具身份及 `botmux actor current` 的执行人；持久化任务仍没有 owner，因此 workflow 和 schedule 变更继续被拒绝。子任务不能自管理，也不能继续创建孙任务；调用方不能另行指定 owner。普通跨 Bot 委托任务仍保持匿名。目标 Bot 必须对 `lark-cli` 和 `bytedcli` 开启 `triggerUserAuth` 身份隔离，避免复用话题会话时继承旧凭据。同一请求重试返回原任务，不重复占用额度；删除任务不会退回当轮额度。
+
+## 高级：跨 Bot 委托创建
+
+当真人在 Bot A 的当前回合里明确要 Bot B 建定时任务，A 需要在受管派发里显式申请：
+
+```bash
+botmux dispatch --bot-app cli_target --title "轮询任务" --brief "创建并维护状态轮询" \
+  --delegate schedule:create
+```
+
+宿主还要在 `~/.botmux/config.json` 打开（默认关闭）：
+
+```json
+{
+  "scheduleDelegation": {
+    "createEnabled": true,
+    "runEnabled": true,
+    "maxTasksPerTurn": 64,
+    "runScopes": ["bytedcli"],
+    "selfManageEnabled": true
+  }
+}
+```
+
+| 配置 | 作用 |
+| --- | --- |
+| `createEnabled` | 允许签发新委托，默认关；关掉后不再签发，靠 `botGrants` 建的任务也会停止后续执行 |
+| `runEnabled` | 已委托的任务能否继续运行，不写即开；急停开关 |
+| `maxTasksPerTurn` | 一个派发回合最多建几个任务，默认 64，上限 1024 |
+| `runScopes` | 委托任务以后每次运行可沿用原真人的哪些个人凭据，目前只有 `bytedcli`，默认空 |
+| `selfManageEnabled` | 委托任务能否在自己的回合里暂停/删除自己，默认关 |
+| `childOneShotEnabled` | 允许定时轮在当前话题创建限域一次性子任务，默认关 |
+| `childOneShotMaxDelayMinutes` | 子任务最远执行时间，默认 1440 分钟，上限 10080 |
+| `childOneShotMaxTasksPerTurn` | 每个定时轮最多创建几个不同子任务，默认 1，上限 16 |
+| `defaultOnDispatchFromBotAppIds` | 这些来源 Bot 的受管派发默认带上 `schedule:create`；单次可用 `--no-delegate schedule:create` 取消 |
+| `botGrants` | 机器人调度授权：按「来源 Bot + 目标 Bot + 群」预先授权，非管理员触发的派单也能以「控制管理员」名义建任务；需同时打开 `createEnabled` |
+
+开关也可以在 Dashboard 的「全局设置 → 实验性配置」里改；高级数值上限通过 `config.json` 设置。
+
+使用 `runScopes` 时，来源和目标 Bot 都要开启 `triggerUserAuth`，并让目标 Bot 的 `lark-cli`、`bytedcli` 都走身份隔离：
+
+```json
+"triggerUserAuth": {
+  "enabled": true,
+  "tools": ["lark-cli", "bytedcli"]
+}
+```
+
+限制：委托只能一跳，绑定目标 Bot 当前这次派发回合，回合结束即失效；任务只能落在原派发群的顶层或当前话题，不支持 `--new-topic`、`--follow-active`、多群或再转委托。相同请求重试会返回原任务，不会重复创建。

@@ -1,8 +1,12 @@
-# 5-minute quick setup
+# Quickstart
 
-> 💡 **TL;DR**: `curl -fsSL .../install.sh | sh` → `botmux setup` (**a single Lark QR scan** creates the app + configures all permissions + publishes) → `botmux start` → `botmux autostart enable` → add the bot to a group and start chatting.
+<video src="../img/video-v1-quickstart-en.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
 
-**Before you start**: confirm the [Prerequisites](/en/prerequisites) (target CLI installed and logged in, tmux) — a missing prerequisite here is the most common cause of "installed but won't connect."
+Follow these 3 steps to add your first AI bot to Lark. If you only use a bot in a group someone else has already set up, you don't need to install anything.
+
+## Before you start
+
+You'll need a Linux / macOS machine, a Lark account, and an AI CLI such as Claude Code or Codex that is **installed, signed in, and working in a terminal**. See [Prerequisites](/en/prerequisites) for tmux and the other requirements.
 
 ## Step 1 · Install
 
@@ -10,75 +14,72 @@
 curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | sh
 ```
 
-botmux is a **self-contained single-file binary** with its runtime embedded — **neither installing nor running it needs Node**. It installs to `~/.botmux/bin/botmux` (override with `BOTMUX_INSTALL_DIR`), picks the binary for your OS/arch, verifies its SHA-256, and adds `~/.botmux/bin` to the startup file your shell actually reads (zsh / bash / fish each get the correct one), so **a new terminal has the command**. Supported: linux / macOS × x64 / arm64, with musl builds selected automatically on Alpine and similar. **On Windows, install inside WSL2.**
+**Open a new terminal** afterwards so the `botmux` command becomes available. The self-contained program doesn't need Node to run; on Windows, use WSL2.
 
-> 🔁 **Upgrading**: `botmux upgrade` (replaces the binary in place), or just re-run the curl command — also an in-place upgrade, and it won't append a second PATH line. To install a specific version: `BOTMUX_VERSION=v3.18.8 curl … | sh`.
+You can also run `npm install -g botmux` (Node ≥ 22 is required for installation). Both installation methods provide the same program.
 
-> 📦 **npm works too** (`npm install -g botmux`, needs Node ≥ 22 to run the install itself): the npm package carries **the same self-contained binary** (verified byte-identical to the GitHub Release asset by SHA-256; only the one matching your os/arch is installed), and its postinstall points `~/.botmux/bin/botmux` at it and writes PATH the same way. The only difference is **who installs it and who upgrades it later**: the npm path needs Node and hands upgrades back to `npm i -g botmux@latest`; the curl path never touches Node. Once running, the two are identical.
+> **Mac desktop app**: [GitHub Releases](https://github.com/deepcoldy/botmux/releases) provides a signed and notarized DMG. In the current version, if you've never configured a bot, you still need to complete one command-line initialization with steps 1 and 2 on this page before clicking “Start” in the app. An existing `~/.botmux` configuration opens directly. See [macOS Desktop App](/en/desktop).
 
-Running botmux itself needs no Node, but you do need **at least one AI coding CLI installed and signed in locally** (`claude` / `codex` / `cursor-agent` / `gemini` / `opencode` / `coco` / `agy`, etc. — each with its own runtime requirements). **The default session backend is tmux (≥3.x), so install it** — when it's unavailable botmux hard-gates with a card instead of silently downgrading to pty; only pick an explicit backend (`BACKEND_TYPE=pty` or per-bot `backendType`: `pty`/`herdr`/`zellij`) if you truly need a tmux-free environment (riff is a cloud agent and doesn't occupy a local backend).
-
-## Step 2 · Configure (`botmux setup`)
+## Step 2 · Scan to configure the bot
 
 ```bash
 botmux setup
 ```
 
-An interactive wizard; just follow the prompts:
+Use the arrow keys and Enter to complete these choices:
 
-1. **New config**: type `1` and press Enter. (If you already have a config, type `2` to add a bot.)
-2. **Create a bot**:
-   - Type `1` → **Create by QR code** (recommended): scan with Lark, and a PersonalAgent app is created automatically with the AppID/AppSecret saved to disk; event subscriptions and bot capabilities are pre-configured by default.
-   - Type `2` → **Create manually**: go to the [Lark Open Platform](https://open.larkoffice.com/app) to create a custom enterprise app, then paste the AppID/AppSecret.
-3. **Pick a CLI**: choose the CLI to onboard this time (e.g. choose `1` for Claude Code).
-4. **Default working directory**: usually fill in the **parent directory** of your git projects (e.g. `~/projects`); it searches up to 3 levels down. Try not to use `~` (it would have to traverse too many folders).
+1. **Create a Lark app**: choose “One-scan create new app,” name the bot, then scan with Lark. botmux configures permissions and publishes the app for you; the person who scans becomes the admin.
+2. **Choose a CLI**: pick the AI CLI this bot will use. You can type to search.
+3. **Choose a working directory**: for your first bot, choose the pinned default directory and enter an existing project directory such as `~/projects/my-app`. New topics will start there directly.
 
-> ✅ **Both Feishu (feishu.cn) and Lark (international, larksuite.com) are supported**: when creating the app by QR code, the tenant type is detected automatically; when pasting manually, you can choose it. You can mix both on the same machine.
+If you already have an app, enter its App ID and secret manually. Selecting an existing app to fetch its credentials automatically is available for Feishu tenants only; on Lark international, enter the App ID and secret manually instead. If automatic configuration doesn't finish, follow the wizard's instructions and see [FAQ · Finish Open Platform setup manually](/en/faq#manual-open-platform-setup).
 
-> 🔧 **Creating by QR code auto-configures all permissions and publishes a version** — no manual steps needed. Only if you add `botmux setup --no-open-platform-auto` (skip auto-config) or create the app manually do you need to import the permission JSON yourself in the Open Platform (setup writes the full set to `~/.botmux/lark-scopes.json` and prints a one-click copy command) and create/publish a version; choosing availability "Visible to me only" gets auto-approved.
+> Press `Esc` to cancel setup without writing any configuration. Your scan login is remembered on this machine, so adding another bot usually only requires confirming the account.
 
-## Step 3 · Start
+## Step 3 · Start and chat
 
 ```bash
-botmux start            # Start the daemon
-botmux autostart enable # Start on boot (recommended; survives machine restarts, no sudo needed)
+botmux start
 ```
 
-## Step 4 · Create a group and start chatting
+If the first run asks about “feedback storage,” **press Enter to use the default SQLite option**. Then in Lark:
 
-1. Create a **topic group** in Lark (regular groups are also supported).
-2. Group settings → Group bots → add the bot you just created.
-3. Send a message directly in the group, and the bot responds automatically — it pops up a repository selection card, and once you pick a project the CLI launches in that directory.
+1. Create a topic group (a regular group works too), and add your new bot under “Group settings → Group bots.”
+2. **@ the bot** with a message such as “@bot How do I build this project? Please run the tests too.”
+3. Watch its card update as it works, then continue the conversation in the same session.
 
-You can also **DM the bot** to start chatting directly, or use `botmux dashboard` and switch to the Group Tab to create a group with one click.
+![Reply card: in progress and finished](/img/unified-reply-card-preview.png)
 
-## Not receiving messages? Self-check
+- **Do I always need to @ it?** Groups require an @ by default; follow-ups can work without one in an eligible active topic. See [Mention policy](/en/mention-mode).
+- **Don't want a group?** Just DM the bot.
+- **Want it to start after a reboot?** Once everything works, run `botmux autostart enable`. See [Start on boot](/en/cli-commands#autostart).
 
-Most "no messages" cases are **local config or network issues**, not a botmux bug. botmux already wires up an AI agent — so **run a one-shot headless self-check with your CLI** and let it read the logs, check the config, and give you a verdict.
+## What to try next
 
-First save the diagnostic task into a variable (single line, so you don't have to paste it repeatedly):
+Give it a few everyday tasks:
+
+- “Fix this error and add a test for it.”
+- “Summarize the changes made to this project over the past week.”
+- “Every weekday morning, report this group's open tasks and risks.” ([Scheduled tasks](/en/schedule))
+
+See [Everyday uses on the documentation home](/en/#everyday-uses) for more ideas.
+
+## No response? Check these two commands
 
 ```bash
-DIAG='botmux is not receiving messages in the Lark group. Diagnose read-only (do NOT change anything), run these in order and give the most likely cause + fix: botmux status (is the daemon running); botmux logs --lines 150 (look for WebSocket connection failures, token/auth errors, permission errors 401/403/411/400, CLI spawn failures); cat ~/.botmux/bots.json (check AppID/Secret/CLI config); judge whether the long-lived WebSocket is blocked by a corporate network/proxy/firewall. Conclude at the end.'
+botmux status   # Is the service running?
+botmux logs     # Connection, permission, and CLI startup errors
 ```
 
-Pick one line for the CLI you have installed (all non-interactive; they print the verdict and exit):
+Remember to @ the bot in a group, and run `botmux restart` after changing configuration. For the full guide, see [FAQ · The bot doesn't reply](/en/faq#the-bot-doesnt-reply) and [Common Pitfalls](/en/pitfalls).
 
-```bash
-claude -p "$DIAG" --allowedTools "Bash"   # Claude Code
-codex exec "$DIAG"                         # Codex
-gemini -p "$DIAG" --yolo                   # Gemini
-coco  -p "$DIAG" --yolo                    # Trae / CoCo (aliases trae-agent / ta)
-cursor-agent -p "$DIAG"                    # Cursor
-```
+## Advanced configuration, when you need it
 
-> The trailing flags (`--allowedTools` / `--yolo`, etc.) just let the agent actually run commands and read logs — it's a read-only check. `botmux logs` can pinpoint almost any problem; it's the gold standard.
-
-Still stuck? Check manually (usually local-side):
-
-- **Daemon not running / config changed without restart** → `botmux status`, then `botmux restart`.
-- **Incomplete bot permissions / reusing a bot created from an old app** (most common) → see [Common Pitfalls](/en/pitfalls); recreate via the latest `botmux setup` QR flow.
-- **Event subscriptions / bot capability** (only needed for manually-created apps): in the Open Platform, subscribe to `im.message.receive_v1` + `card.action.trigger` (long-lived WebSocket), and enable App features → Bot.
-- **Network**: the long-lived WebSocket can't get out (corporate network / proxy / firewall) → the agent will see the connection errors in the logs.
-
-After confirming, run `botmux restart`. See [FAQ / Troubleshooting](/en/faq) for more.
+| I want to… | Reference |
+|---|---|
+| Add bots from scripts or use botmux locally only | [CLI Commands · Scripted setup](/en/cli-commands#scripted-setup) |
+| Add permissions beyond the built-in list | [CLI Commands · Extra scopes](/en/cli-commands#extra-scopes) |
+| Set a first-launch welcome message | [bots.json · Welcome message](/en/bots-json#welcome-message) |
+| Finish app setup manually or configure optional events | [FAQ · Manual setup](/en/faq#manual-open-platform-setup) · [Optional events](/en/faq#optional-events) |
+| Upgrade, install a specific version, or update a source install | [CLI Commands · Upgrade](/en/cli-commands#upgrade) |
+| Change feedback storage | [Feedback storage and migration](/en/feedback-storage) |

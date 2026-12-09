@@ -1,25 +1,23 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-async function freshStore() {
-  vi.resetModules();
-  return import('../src/services/substitute-chat-toggle-store.js');
-}
+import * as store from '../src/services/substitute-chat-toggle-store.js';
 
 describe('substitute chat toggle store', () => {
+  let dir: string;
+
   beforeEach(() => {
-    process.env.SESSION_DATA_DIR = mkdtempSync(join(tmpdir(), 'botmux-sub-chat-toggle-'));
+    dir = mkdtempSync(join(tmpdir(), 'botmux-sub-chat-toggle-'));
+    vi.stubEnv('SESSION_DATA_DIR', dir);
   });
 
   afterEach(() => {
-    delete process.env.SESSION_DATA_DIR;
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
   });
 
-  it('defaults to enabled, can disable, and can re-enable per chat', async () => {
-    const store = await freshStore();
-
+  it('defaults to enabled, can disable, and can re-enable per chat', () => {
     expect(store.isSubstituteEnabledForChat('app_a', 'oc_1')).toBe(true);
 
     store.setSubstituteEnabledForChat('app_a', 'oc_1', false);

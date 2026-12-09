@@ -13,7 +13,7 @@
  *
  * Run: pnpm vitest run test/card-handler-stop-compact.test.ts
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // ─── Mocks (before importing the module under test) ───────────────────────
 
@@ -67,9 +67,40 @@ vi.mock('../src/services/session-store.js', () => ({
 }));
 
 const sendWorkerSessionInputMock = vi.fn();
+const sendKimiCacheExpiryAutoCompactSettingMock = vi.fn(() => true);
 const isSessionTransferringMock = vi.fn(() => false);
+const sessionAcceptsDirectCommandMock = vi.fn(() => true);
+const liveSessionAtTurnBoundaryMock = vi.fn(() => true);
+const interruptCodexAppTurnMock = vi.fn(async (): Promise<'delivered' | 'stale_turn' | 'delivery_failed'> => 'stale_turn');
 
-vi.mock('../src/core/worker-pool.js', () => ({
+vi.mock('../src/core/worker-pool.js', async () => {
+  const { supportsIdleAutoCompact } = await vi.importActual<typeof import('../src/core/idle-auto-compact.js')>('../src/core/idle-auto-compact.js');
+  const { supportsKimiCacheExpiryAutoCompact } = await vi.importActual<typeof import('../src/core/kimi-cache-expiry.js')>('../src/core/kimi-cache-expiry.js');
+  return {
+  // Same projection as the real helper, over the pure support predicate.
+  sessionSupportsKimiCacheExpiryAutoCompact: (ds: any) => supportsKimiCacheExpiryAutoCompact({
+    cliId: ds.session.cliId ?? 'claude-code',
+    backendType: ds.initConfig?.backendType ?? ds.session.backendType,
+    adopted: !!ds.adoptedFrom || !!ds.session.adoptedFrom,
+    headless: !!ds.session.headless,
+    vcMeetingReceiver: !!ds.session.vcMeetingReceiver,
+  }),
+  sendKimiCacheExpiryAutoCompactSetting: (...args: any[]) => sendKimiCacheExpiryAutoCompactSettingMock(...(args as [])),
+  // Same projection as the real helper, over the pure support predicate.
+  sessionSupportsIdleAutoCompact: (ds: any) => supportsIdleAutoCompact({
+    cliId: ds.session.cliId ?? 'claude-code',
+    backendType: ds.initConfig?.backendType ?? ds.session.backendType,
+    codexRpcInput: ds.initConfig?.codexRpcInput === true,
+    adopted: !!ds.adoptedFrom || !!ds.session.adoptedFrom,
+    headless: !!ds.session.headless,
+    vcMeetingReceiver: !!ds.session.vcMeetingReceiver,
+  }),
+  setSessionReasoningEffort: vi.fn(() => 'saved'),
+  sessionReasoningControl: vi.fn(() => ({ choices: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] })),
+  updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
+  codexAppStopCardTarget: vi.fn(() => undefined),
+  interruptCodexAppTurn: (...args: any[]) => interruptCodexAppTurnMock(...(args as [])),
+  cancelQueuedWorkerTurn: vi.fn(async () => 'queued_removed'),
   forkWorker: vi.fn(),
   sendWorkerInput: vi.fn(),
   sendWorkerSessionInput: (...args: any[]) => sendWorkerSessionInputMock(...args),
@@ -80,22 +111,36 @@ vi.mock('../src/core/worker-pool.js', () => ({
   parkStreamCard: vi.fn(),
   clearUsageLimitState: vi.fn(),
   cardUsageLimit: vi.fn(() => undefined),
+  cachedStreamingCardStatus: vi.fn(() => 'idle'),
+  cachedStreamCardLabel: vi.fn(() => undefined),
+  streamingCardPresentationImageKey: vi.fn(() => undefined),
   writableTerminalLinkFor: vi.fn(() => undefined),
   workerHasInitialized: vi.fn(() => true),
   sessionSupportsWebTerminal: vi.fn(() => true),
   readableTerminalUrlFor: vi.fn(() => 'https://example.com/term'),
+  liveReadableTerminalUrlFor: vi.fn(() => 'https://example.com/term'),
   resolvePrivateCardAudience: vi.fn(() => []),
   deliverWriteLinkCard: vi.fn(),
   deliverEphemeralOrReply: vi.fn(),
   CARD_POSTING_SENTINEL: '__posting__',
   requestSessionRestart: vi.fn(),
+  isSessionRestartInFlight: vi.fn(() => false),
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
+  sessionAcceptsDirectCommand: (...args: any[]) => sessionAcceptsDirectCommandMock(...args),
+  liveSessionAtTurnBoundary: (...args: any[]) => liveSessionAtTurnBoundaryMock(...args),
+  isSessionRestartInFlight: vi.fn(() => false),
+  streamingCardCommandButtonsFor: vi.fn(() => undefined),
+  scheduleClaudeAdvisorNoteRefresh: vi.fn(),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
   withActiveSessionKeyLock: vi.fn(async (_map: any, _key: string, action: () => any) => action()),
-  buildStreamingCardJson: vi.fn(),
+  buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
+  substituteCardControlFor: vi.fn(() => undefined),
   silentIdleCardFlag: vi.fn(() => false),
+  idleCardLabel: vi.fn(() => undefined),
+  streamCardLabel: vi.fn(() => undefined),
   dshRuntimeForSession: vi.fn(() => undefined),
-}));
+  };
+});
 
 vi.mock('../src/core/session-manager.js', () => ({
   getSessionWorkingDir: vi.fn(() => '/tmp'),
@@ -133,19 +178,24 @@ vi.mock('../src/services/local-cli-opener.js', () => ({
   preflightLocalCliOpen: vi.fn(() => ({ ok: false })),
 }));
 
-vi.mock('../src/global-config.js', () => ({
+vi.mock('../src/global-config.js', () => {
+  const mock = {
   readGlobalConfig: vi.fn(() => ({})),
-}));
+  };
+  return { ...mock, readGlobalConfigBestEffort: () => mock.readGlobalConfig() };
+});
 
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
+import { persistStreamCardState } from '../src/core/session-manager.js';
 import { sessionKey, sessionAnchorId, type DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { sensitiveCardActionMeta } from '../src/im/lark/card-action-routes.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { codexAppStopCardTarget, forkWorker, cancelQueuedWorkerTurn } from '../src/core/worker-pool.js';
 
 const LARK_APP_ID = 'cli_app_1';
 const OWNER = 'ou_owner_user';
@@ -209,9 +259,17 @@ function depsWith(ds: DaemonSession | undefined, deliver?: any) {
 }
 
 beforeEach(() => {
+  vi.mocked(forkWorker).mockReset();
+  vi.mocked(cancelQueuedWorkerTurn).mockReset().mockResolvedValue('queued_removed');
   sendWorkerSessionInputMock.mockReset();
   isSessionTransferringMock.mockReset();
   isSessionTransferringMock.mockReturnValue(false);
+  sessionAcceptsDirectCommandMock.mockReset().mockReturnValue(true);
+  liveSessionAtTurnBoundaryMock.mockReset().mockReturnValue(true);
+  interruptCodexAppTurnMock.mockReset();
+  interruptCodexAppTurnMock.mockResolvedValue('stale_turn');
+  vi.mocked(codexAppStopCardTarget).mockReset();
+  vi.mocked(codexAppStopCardTarget).mockReturnValue(undefined);
   vi.mocked(canOperate).mockReset();
   vi.mocked(canOperate).mockReturnValue(true);
 });
@@ -219,6 +277,44 @@ beforeEach(() => {
 // ─── stop_turn ────────────────────────────────────────────────────────────
 
 describe('stop_turn card action', () => {
+  it('cancels the exact unsubmitted compact turn before sending Ctrl+C', async () => {
+    const ds = makeDs({ currentTurnTitle: '/compact', currentTurnId: 'compact-turn' });
+    const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(cancelQueuedWorkerTurn).toHaveBeenCalledWith(ds, 'compact-turn', 1_000);
+    expect(sendWorkerSessionInputMock).toHaveBeenCalledWith(ds, { type: 'term_action', key: 'ctrlc' });
+    expect(vi.mocked(cancelQueuedWorkerTurn).mock.invocationCallOrder[0]).toBeLessThan(sendWorkerSessionInputMock.mock.invocationCallOrder[0]);
+  });
+
+  it('does not interrupt a newer turn that starts while compact cancellation is acknowledged', async () => {
+    const ds = makeDs({ currentTurnTitle: '/compact', currentTurnId: 'compact-turn' });
+    vi.mocked(cancelQueuedWorkerTurn).mockImplementationOnce(async () => {
+      ds.currentTurnId = 'newer-turn';
+      return 'queued_removed';
+    });
+    const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
+  it('reports an unconfirmed compact cancellation instead of claiming Stop succeeded', async () => {
+    const ds = makeDs({ currentTurnTitle: '/compact', currentTurnId: 'compact-turn' });
+    vi.mocked(cancelQueuedWorkerTurn).mockResolvedValueOnce('timeout');
+    const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    // This cancel path is shared by every raw-passthrough CLI; the failure
+    // wording must not name Codex (the reused codex-app delivery key did).
+    expect(result.toast.content).not.toContain('Codex');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['stop_turn', 'term_action'])('refuses %s while a native Antigravity fork is pending', async action => {
+    const ds = makeDs({ sessionOverrides: { cliId: 'antigravity', pendingForkSession: true } });
+    const result = await handleCardAction(actionData(action), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(result.toast.content).toContain('/close');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
   it('stops the verified reply-card turn without replacing its answer with a terminal card', async () => {
     const { TurnReplyCardStore } = await import('../src/services/turn-reply-card.js');
     const replyCards = await import('../src/core/turn-reply-card.js');
@@ -279,11 +375,28 @@ describe('stop_turn card action', () => {
     expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
   });
 
-  it('refuses codex-app (App Runner has no PTY input channel)', async () => {
+  it('returns a stale-turn toast for codex-app when no interrupt target is captured', async () => {
     const ds = makeDs({ sessionOverrides: { cliId: 'codex-app' } });
     const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
-    expect(result.toast.content).toContain('不支持卡片停止');
+    expect(result.toast.content).toContain('当前没有可中断的这一轮');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+    expect(interruptCodexAppTurnMock).not.toHaveBeenCalled();
+  });
+
+  it('routes codex-app stop through the native interrupt path for the captured target', async () => {
+    interruptCodexAppTurnMock.mockResolvedValue('delivered');
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex-app' } });
+    ds.codexAppInterruptTarget = { generation: 'gen', turnEpoch: 7, replyTurnId: 'om_running' };
+    ds.streamCardNonce = 'nonce-7';
+    vi.mocked(codexAppStopCardTarget).mockReturnValue('gen:7');
+    const data = actionData('stop_turn');
+    data.context.open_message_id = ds.streamCardId;
+    data.action.value.card_nonce = 'nonce-7';
+    data.action.value.codex_app_stop_target = 'gen:7';
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(interruptCodexAppTurnMock).toHaveBeenCalledWith(ds, ds.codexAppInterruptTarget);
     expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
   });
 
@@ -317,6 +430,173 @@ describe('stop_turn card action', () => {
 // ─── compact_session ──────────────────────────────────────────────────────
 
 describe('compact_session card action', () => {
+  it.each(['traex', 'claude-code', 'codex'] as const)('wakes a deliberately parked %s with native history before delivering compact', async cliId => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId, backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    vi.mocked(forkWorker).mockImplementationOnce((target) => {
+      expect(target).toBe(ds);
+      ds.worker = { killed: false } as any;
+      return true;
+    });
+    const deliver = vi.fn((target: DaemonSession, command: string) => {
+      expect(target.worker).not.toBeNull();
+      expect(command).toBe('/compact');
+      return true;
+    });
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a parked session when its wake is refused and never submits compact', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.session.suspendedColdResume = undefined;
+      return false;
+    });
+    const deliver = vi.fn();
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ds.session.suspendedColdResume).toBe(true);
+    expect(ds.session.cliSessionId).toBe('native-history');
+  });
+
+  it('restores the parked history after a synchronous spawn failure so the next click can retry', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.session.suspendedColdResume = undefined;
+      throw new Error('spawn unavailable');
+    });
+    const deliver = vi.fn(() => true);
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(ds.session.suspendedColdResume).toBe(true);
+    expect(deliver).not.toHaveBeenCalled();
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.worker = { killed: false } as any;
+      return true;
+    });
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restore the parked marker if a human closes the session during a failed wake', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.session.suspendedColdResume = undefined;
+      target.session.status = 'closed';
+      throw new Error('wake cancelled');
+    });
+    const deliver = vi.fn();
+    expect((await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(ds.session.status).toBe('closed');
+    expect(ds.session.suspendedColdResume).toBeUndefined();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { backendType: 'mojo' },
+    { adoptedFrom: 'observed-pane' },
+    { cliSessionId: undefined },
+    { suspendedColdResume: false },
+    { queuedActivationPending: true },
+  ] as const)('does not wake a parked session across an unsupported or owned boundary: %j', async sessionOverrides => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+      ...sessionOverrides,
+    } as any });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    const deliver = vi.fn();
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('does not wake a parked session when compact delivery is unavailable', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('keeps the MiniMax click fence when bookkeeping throws after the delivery receipt', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
+    const deliver = vi.fn((_ds: DaemonSession, _cmd: string, opts: { onDelivered(): void }) => {
+      opts.onDelivered(); throw new Error('post-enqueue save failed');
+    });
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(ds.cliReady).toBe(false);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('fences AtomCode compact clicks and issues a compact turnId', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'atomcode' } });
+    const deliver = vi.fn((_ds: DaemonSession, _cmd: string, opts: { turnId?: string; onDelivered(): void }) => {
+      opts.onDelivered();
+      return true;
+    });
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(ds.cliReady).toBe(false);
+    expect(deliver.mock.calls[0]?.[2]?.turnId).toMatch(/^compact-/);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves MiniMax ready when delivery throws before acceptance', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
+    const deliver = vi.fn(() => { throw new Error('not enqueued'); });
+    expect((await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(ds.cliReady).toBe(true);
+  });
+  it('delivers MiniMax compact as a distinct turn and holds repeat clicks until the next prompt', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
+    const deliver = vi.fn((_ds: DaemonSession, _command: string, _turn: { turnId: string }) => true);
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(deliver).toHaveBeenCalledWith(ds, '/compact', expect.objectContaining({ messageId: 'om_clicked', turnId: expect.any(String) }));
+    const firstTurn = deliver.mock.calls[0][2].turnId;
+    expect(ds.cliReady).toBe(false);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    ds.cliReady = true;
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(deliver.mock.calls[1][2].turnId).not.toBe(firstTurn);
+  });
+
+  it('refuses MiniMax compact while the ordinary input boundary is busy', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
+    const deliver = vi.fn(() => true);
+    sessionAcceptsDirectCommandMock.mockReturnValue(false);
+    expect((await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ds.cliReady).toBe(true);
+  });
+
+  it('keeps MiniMax ready and reports failure when compact was not accepted', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
+    const deliver = vi.fn(() => false);
+    expect((await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(ds.cliReady).toBe(true);
+  });
   it('delivers /compact via the wired passthrough dep with the session anchor', async () => {
     const ds = makeDs();
     const deliver = vi.fn();
@@ -331,6 +611,47 @@ describe('compact_session card action', () => {
     expect(typeof opts.messageId).toBe('string');
     expect(result.toast.type).toBe('success');
     expect(result.toast.content).toContain('/compact');
+  });
+
+  it('gives repeated non-ACP compact clicks distinct turn IDs on the same stable card', async () => {
+    const ds = makeDs();
+    const deliver = vi.fn();
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+
+    const first = deliver.mock.calls[0][2];
+    const second = deliver.mock.calls[1][2];
+    expect(first.messageId).toBe('om_clicked');
+    expect(second.messageId).toBe('om_clicked');
+    expect(first.turnId).toMatch(/^compact-/);
+    expect(second.turnId).toMatch(/^compact-/);
+    expect(second.turnId).not.toBe(first.turnId);
+  });
+
+  it('keeps the thread root as the reply root for a thread-scope session', async () => {
+    const ds = makeDs();
+    const deliver = vi.fn();
+    await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver.mock.calls[0][2].replyRootId).toBe(ROOT);
+  });
+
+  it('does not pass the chat id as a reply root for a chat-scope session', async () => {
+    // Chat-scope cards carry the chat id as root_id; treating it as a thread
+    // root froze an unreplyable target for every later rootless post.
+    const ds = makeDs({ scope: 'chat', sessionOverrides: { scope: 'chat', rootMessageId: 'om_first' } });
+    const deliver = vi.fn();
+    const deps = depsWith(undefined, deliver);
+    deps.activeSessions.set(sessionKey('oc_chat', LARK_APP_ID), ds);
+    const data = actionData('compact_session');
+    data.action.value.root_id = 'oc_chat';
+    const result = await handleCardAction(data, deps, LARK_APP_ID);
+
+    expect(result.toast.type).toBe('success');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const opts = deliver.mock.calls[0][2];
+    expect(opts.anchor).toBe('oc_chat');
+    expect(opts.replyRootId).toBeUndefined();
   });
 
   it('falls back to an unsupported toast when the daemon did not wire the dep', async () => {
@@ -400,15 +721,1053 @@ describe('compact_session card action', () => {
   });
 });
 
-// ─── isSensitive source lock ──────────────────────────────────────────────
+// ─── sensitive-action table lock ───────────────────────────────────────────
 
-describe('stop_turn / compact_session permission gate (source lock)', () => {
-  it('both actions are registered in the isSensitive canOperate gate', () => {
+describe('stop_turn / compact_session permission gate (table lock)', () => {
+  it('both actions are registered in the canOperate gate table', () => {
     // 防止后续重构把两个新 action 误移出权限闸（与 term_action/close 同档）。
-    const source = readFileSync(resolve('src/im/lark/card-handler.ts'), 'utf8');
-    const line = source.split('\n').find(l => l.includes('const isSensitive ='));
-    expect(line).toBeTruthy();
-    expect(line!).toContain('stop_turn');
-    expect(line!).toContain('compact_session');
+    // 清单原先是 card-handler.ts 里 `const isSensitive = …` 的手写数组、靠 grep 源码行锁住；
+    // 现在登记在 SENSITIVE_CARD_ACTIONS，直接断言表本身（行为侧的拒绝用例在上面各 describe 里）。
+    expect(sensitiveCardActionMeta('stop_turn')).toBeDefined();
+    expect(sensitiveCardActionMeta('compact_session')).toBeDefined();
+  });
+});
+
+
+describe('reasoning selector card callback', () => {
+  function setup() {
+    const ds = makeDs({ streamCardId: 'om_clicked', streamCardNonce: 'nonce', lastScreenStatus: 'working',
+      sessionOverrides: { cliId: 'codex', reasoningEffort: 'ultra' } });
+    const data = actionData('set_reasoning_effort');
+    Object.assign(data.action.value, { card_nonce: 'nonce', expected_effort: 'ultra' });
+    data.action.option = 'high';
+    return { ds, data };
+  }
+
+  beforeEach(async () => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.sessionReasoningControl).mockReset().mockReturnValue({ choices: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], pending: false });
+    vi.mocked(pool.updateCodexCliEffort).mockReset();
+    vi.mocked(pool.updateCodexCliEffort).mockResolvedValue({ status: 'future_only', reason: 'cli_next_turn' });
+    vi.mocked(pool.setSessionReasoningEffort).mockClear();
+    vi.mocked(pool.deliverEphemeralOrReply).mockClear();
+    vi.mocked(pool.scheduleCardPatch).mockClear();
+  });
+
+  it('keeps the cold-start preference path for suspended sessions', async () => {
+    const { setSessionReasoningEffort } = await import('../src/core/worker-pool.js');
+    vi.mocked(setSessionReasoningEffort).mockClear();
+    const { ds, data } = setup();
+    ds.worker = null;
+    ds.session.suspendedColdResume = true;
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(setSessionReasoningEffort).toHaveBeenCalledWith(ds, 'high', expect.objectContaining({ source: 'card' }));
+    expect(result).toMatchObject({ toast: { type: 'success' }, card: { type: 'raw' } });
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges a running-session selection before the native receipt, releasing the mutation gate', async () => {
+    const pool = await import('../src/core/worker-pool.js');
+    const { withBotTurnAdmission } = await import('../src/core/bot-turn-mutation-gate.js');
+    let confirm!: (result: import('../src/types.js').CodexAppEffortResult) => void;
+    vi.mocked(pool.updateCodexCliEffort).mockImplementationOnce(() => new Promise(resolve => { confirm = resolve; }));
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('info');
+    expect(pool.updateCodexCliEffort).toHaveBeenCalledWith(ds, 'high', undefined, expect.any(Function), expect.objectContaining({ source: 'card' }));
+    expect(pool.setSessionReasoningEffort).not.toHaveBeenCalled();
+    expect(pool.deliverEphemeralOrReply).not.toHaveBeenCalled();
+    expect(ds.session.reasoningEffort).toBe('ultra');
+    expect(await withBotTurnAdmission(LARK_APP_ID, () => 'admitted')).toBe('admitted');
+    confirm({ status: 'future_only', reason: 'cli_next_turn' });
+    await vi.waitFor(() => expect(pool.deliverEphemeralOrReply).toHaveBeenCalledOnce());
+    expect(pool.scheduleCardPatch).toHaveBeenCalledWith(ds, expect.any(String), undefined, { userInitiated: true });
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['unavailable', 'error', 'invalid'] as const)('reports native %s without falling back to a saved preference', async status => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.updateCodexCliEffort).mockResolvedValueOnce({ status });
+    const { ds, data } = setup();
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    await vi.waitFor(() => expect(pool.deliverEphemeralOrReply).toHaveBeenCalledOnce());
+    expect(pool.setSessionReasoningEffort).not.toHaveBeenCalled();
+    expect(ds.session.reasoningEffort).toBe('ultra');
+  });
+
+  it('does not publish a delayed receipt onto a replacement worker', async () => {
+    const pool = await import('../src/core/worker-pool.js');
+    let confirm!: (result: import('../src/types.js').CodexAppEffortResult) => void;
+    vi.mocked(pool.updateCodexCliEffort).mockImplementationOnce(() => new Promise(resolve => { confirm = resolve; }));
+    const { ds, data } = setup();
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    ds.worker = { killed: false } as any;
+    confirm({ status: 'future_only', reason: 'cli_next_turn' });
+    await Promise.resolve();
+    expect(pool.deliverEphemeralOrReply).not.toHaveBeenCalled();
+    expect(pool.scheduleCardPatch).not.toHaveBeenCalled();
+  });
+
+  function setupClaude() {
+    const { ds, data } = setup();
+    ds.session.cliId = 'claude-code';
+    data.action.value.expected_effort = 'high';
+    data.action.value.expected_model = 'opus';
+    data.action.option = 'medium';
+    return { ds, data };
+  }
+
+  it('saves a Claude card preference for restart without starting a Codex operation', async () => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.sessionReasoningControl).mockReturnValueOnce({
+      choices: ['high', 'medium'], selected: 'high', pending: false, claude: { model: 'opus' },
+    });
+    const { ds, data } = setupClaude();
+    const deliver = vi.fn();
+    const result = await handleCardAction(data, depsWith(ds, deliver), LARK_APP_ID);
+    expect(result).toMatchObject({ toast: { type: 'success' }, card: { type: 'raw' } });
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalledWith(ds, 'medium', expect.objectContaining({ source: 'card' }));
+    expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each(['model', 'nonce', 'override', 'permission'])('rejects Claude changes after a %s change', async change => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.sessionReasoningControl).mockReturnValueOnce({
+      choices: ['high', 'medium'], selected: 'high', pending: false,
+      claude: { model: change === 'model' ? 'sonnet' : 'opus', disabledBy: change === 'override' ? 'env' : undefined },
+    });
+    const { ds, data } = setupClaude();
+    if (change === 'nonce') data.action.value.card_nonce = 'old';
+    if (change === 'permission') vi.mocked(canOperate).mockReturnValue(false);
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionReasoningEffort).not.toHaveBeenCalled();
+    expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
+  });
+
+  it('repairs the clicked Claude card when the preference write fails', async () => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.sessionReasoningControl).mockReturnValueOnce({
+      choices: ['high', 'medium'], selected: 'high', pending: false, claude: { model: 'opus' },
+    });
+    vi.mocked(pool.setSessionReasoningEffort).mockImplementationOnce(() => { throw new Error('storage unavailable'); });
+    const { ds, data } = setupClaude();
+    expect(await handleCardAction(data, depsWith(ds), LARK_APP_ID))
+      .toMatchObject({ toast: { type: 'warning' }, card: { type: 'raw' } });
+    expect(ds.session.reasoningEffort).toBe('ultra');
+    expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
+  });
+
+  it('rechecks Claude card authority after waiting for a bot admission to drain', async () => {
+    const pool = await import('../src/core/worker-pool.js');
+    const { withBotTurnAdmission } = await import('../src/core/bot-turn-mutation-gate.js');
+    const { ds, data } = setupClaude();
+    vi.mocked(pool.sessionReasoningControl).mockReturnValueOnce({
+      choices: ['high', 'medium'], selected: 'high', pending: false, claude: { model: 'opus' },
+    });
+    const admitted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const admission = withBotTurnAdmission(LARK_APP_ID, () => {
+      admitted.resolve();
+      return release.promise;
+    });
+    await admitted.promise;
+    const authorityChecked = Promise.withResolvers<void>();
+    vi.mocked(canOperate).mockImplementation(() => {
+      authorityChecked.resolve();
+      return true;
+    });
+    const action = handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    await authorityChecked.promise;
+    vi.mocked(canOperate).mockReturnValue(false);
+    release.resolve();
+    await admission;
+    expect(await action).toMatchObject({ toast: { type: 'warning' } });
+    expect(pool.setSessionReasoningEffort).not.toHaveBeenCalled();
+  });
+
+  it.each(['nonce', 'session', 'message', 'selection', 'operator'])('rejects stale or unauthorized %s without mutation', async field => {
+    const { setSessionReasoningEffort, updateCodexCliEffort } = await import('../src/core/worker-pool.js');
+    vi.mocked(setSessionReasoningEffort).mockClear();
+    const { ds, data } = setup();
+    if (field === 'nonce') data.action.value.card_nonce = 'old';
+    if (field === 'session') data.action.value.session_id = 'other';
+    if (field === 'message') data.context.open_message_id = 'old';
+    if (field === 'selection') data.action.value.expected_effort = 'low';
+    if (field === 'operator') vi.mocked(canOperate).mockReturnValue(false);
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(setSessionReasoningEffort).not.toHaveBeenCalled();
+    expect(updateCodexCliEffort).not.toHaveBeenCalled();
+  });
+});
+
+// ─── toggle_idle_compact ──────────────────────────────────────────────────
+
+describe('toggle_idle_compact card action', () => {
+  function toggle(desired?: 'on' | 'off', clicked = 'om_clicked'): any {
+    const data = actionData('toggle_idle_compact');
+    if (desired) data.action.value.desired = desired;
+    data.context.open_message_id = clicked;
+    return data;
+  }
+
+  it('turns the session on, persists it, and re-renders the clicked live card', async () => {
+    const store = await import('../src/services/session-store.js');
+    vi.mocked(store.updateSession).mockClear();
+    const ds = makeDs({ streamCardId: 'om_clicked' });
+    const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(ds.session.idleAutoCompact).toEqual({ enabled: true });
+    expect(store.updateSession).toHaveBeenCalledWith(ds.session);
+    expect(result.toast.type).toBe('success');
+    expect(result.toast.content).toContain('55');
+    expect(result.card.type).toBe('raw');
+  });
+
+  it('turns it off; desired state makes stale-card double clicks idempotent', async () => {
+    const ds = makeDs();
+    await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(ds.session.idleAutoCompact?.enabled).toBe(true);
+    const result = await handleCardAction(toggle('off'), depsWith(ds), LARK_APP_ID);
+    expect(ds.session.idleAutoCompact?.enabled).toBe(false);
+    expect(result.toast.type).toBe('success');
+    // A frozen (non-live) card only gets a toast.
+    expect(result.card).toBeUndefined();
+  });
+
+  it('only changes the clicked session', async () => {
+    const ds = makeDs();
+    const other = makeDs({ sessionOverrides: { sessionId: 'sess-other' } });
+    await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(other.session.idleAutoCompact).toBeUndefined();
+  });
+
+  it('refuses unsupported CLIs without touching the session', async () => {
+    for (const cliId of ['gemini', 'codex-app']) {
+      const ds = makeDs({ sessionOverrides: { cliId } as any });
+      const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+      expect(result.toast.type, cliId).toBe('warning');
+      expect(ds.session.idleAutoCompact, cliId).toBeUndefined();
+    }
+  });
+
+  it('refuses adopted sessions', async () => {
+    const ds = makeDs({ adoptedFrom: { cliId: 'claude-code' } as any });
+    const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.idleAutoCompact).toBeUndefined();
+  });
+
+  it('rolls back the in-memory setting when the save fails', async () => {
+    const store = await import('../src/services/session-store.js');
+    vi.mocked(store.updateSession).mockImplementationOnce(() => { throw new Error('disk full'); });
+    const ds = makeDs();
+    const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.idleAutoCompact).toBeUndefined();
+  });
+
+  it('non-operators are refused with a toast and nothing changes', async () => {
+    vi.mocked(canOperate).mockReturnValue(false);
+    const ds = makeDs();
+    const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.idleAutoCompact).toBeUndefined();
+    expect(sensitiveCardActionMeta('toggle_idle_compact')).toBeDefined();
+  });
+});
+
+// ─── toggle_kimi_expiry_compact ───────────────────────────────────────────
+
+describe('toggle_kimi_expiry_compact card action', () => {
+  function toggle(desired?: 'on' | 'off', clicked = 'om_clicked'): any {
+    const data = actionData('toggle_kimi_expiry_compact');
+    if (desired) data.action.value.desired = desired;
+    data.context.open_message_id = clicked;
+    return data;
+  }
+  const kimiDs = (overrides: Parameters<typeof makeDs>[0] = {}) =>
+    makeDs({ ...overrides, sessionOverrides: { cliId: 'kimi', ...overrides.sessionOverrides } as any });
+
+  beforeEach(() => { sendKimiCacheExpiryAutoCompactSettingMock.mockClear(); });
+
+  it('turns the session on, persists it, tells the live worker and re-renders the clicked live card', async () => {
+    const store = await import('../src/services/session-store.js');
+    vi.mocked(store.updateSession).mockClear();
+    const ds = kimiDs({ streamCardId: 'om_clicked' });
+    const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(ds.session.kimiCacheExpiryAutoCompact).toEqual({ enabled: true });
+    expect(store.updateSession).toHaveBeenCalledWith(ds.session);
+    expect(sendKimiCacheExpiryAutoCompactSettingMock).toHaveBeenCalledWith(ds, true);
+    expect(result.toast.type).toBe('success');
+    expect(result.card.type).toBe('raw');
+  });
+
+  it('turns it off; desired state makes stale-card double clicks idempotent', async () => {
+    const ds = kimiDs();
+    await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(ds.session.kimiCacheExpiryAutoCompact).toEqual({ enabled: true });
+    const result = await handleCardAction(toggle('off'), depsWith(ds), LARK_APP_ID);
+    expect(ds.session.kimiCacheExpiryAutoCompact).toEqual({ enabled: false });
+    expect(sendKimiCacheExpiryAutoCompactSettingMock).toHaveBeenLastCalledWith(ds, false);
+    expect(result.toast.type).toBe('success');
+    expect(result.card).toBeUndefined();
+  });
+
+  it('refuses every other CLI, adopted sessions and non-local backends without touching the session', async () => {
+    for (const ds of [
+      makeDs(),
+      makeDs({ sessionOverrides: { cliId: 'codex' } as any }),
+      kimiDs({ adoptedFrom: { cliId: 'kimi' } as any }),
+      kimiDs({ sessionOverrides: { backendType: 'zmx' } as any }),
+    ]) {
+      const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+      expect(result.toast.type).toBe('warning');
+      expect(ds.session.kimiCacheExpiryAutoCompact).toBeUndefined();
+    }
+    expect(sendKimiCacheExpiryAutoCompactSettingMock).not.toHaveBeenCalled();
+  });
+
+  it('rolls back the in-memory setting and tells the worker nothing when the save fails', async () => {
+    const store = await import('../src/services/session-store.js');
+    const ds = kimiDs();
+    await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    sendKimiCacheExpiryAutoCompactSettingMock.mockClear();
+    vi.mocked(store.updateSession).mockImplementationOnce(() => { throw new Error('disk full'); });
+    const result = await handleCardAction(toggle('off'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.kimiCacheExpiryAutoCompact).toEqual({ enabled: true });
+    expect(sendKimiCacheExpiryAutoCompactSettingMock).not.toHaveBeenCalled();
+  });
+
+  it('non-operators are refused with a toast and nothing changes', async () => {
+    vi.mocked(canOperate).mockReturnValue(false);
+    const ds = kimiDs();
+    const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.kimiCacheExpiryAutoCompact).toBeUndefined();
+    expect(sendKimiCacheExpiryAutoCompactSettingMock).not.toHaveBeenCalled();
+  });
+});
+
+// ─── toggle_keys_panel ───────────────────────────────────────────────────
+
+describe('toggle_keys_panel card action', () => {
+  beforeEach(() => {
+    vi.mocked(persistStreamCardState).mockClear();
+  });
+
+  function toggleAction(messageId = 'om_stream_card', nonce = 'nonce_live') {
+    const data = actionData('toggle_keys_panel');
+    data.context.open_message_id = messageId;
+    data.action.value.card_nonce = nonce;
+    return data;
+  }
+
+  /** The toggle button exactly as the real builder draws it, clicked on the live card. */
+  function clickRenderedToggle(drawnOpen: boolean) {
+    const card = JSON.parse(buildStreamingCard(
+      SID, ROOT, '', 'title', '', 'idle' as never, 'claude-code', 'screenshot', 'nonce_live',
+      undefined, false, false, undefined, undefined, undefined, false,
+      undefined, undefined, undefined, undefined, undefined, [], false, undefined, drawnOpen,
+    ));
+    const toggle = card.elements
+      .flatMap((element: any) => element.actions ?? [])
+      .find((button: any) => button.value?.action === 'toggle_keys_panel');
+    return {
+      operator: { open_id: OWNER },
+      action: { value: { ...toggle.value } },
+      context: { open_message_id: 'om_stream_card' },
+    };
+  }
+
+  function termKeysIn(node: any): string[] {
+    if (!node || typeof node !== 'object') return [];
+    const own = node.tag === 'button' && node.value?.action === 'term_action' ? [node.value.key] : [];
+    return [...own, ...Object.values(node).flatMap(termKeysIn)];
+  }
+
+  it('flips the session flag, persists it, and rebuilds the card', async () => {
+    const ds = makeDs({ streamCardNonce: 'nonce_live' });
+    expect(ds.keysPanelOpen).toBeFalsy();
+    const result = await handleCardAction(toggleAction(), depsWith(ds), LARK_APP_ID);
+    expect(ds.keysPanelOpen).toBe(true);
+    expect(persistStreamCardState).toHaveBeenCalledWith(ds);
+    // scheduleCardPatch mock returns falsy → the rebuilt card rides the callback.
+    expect(result).toBeDefined();
+  });
+
+  it('a double tap on the collapsed card leaves the grid open', async () => {
+    const ds = makeDs({ streamCardNonce: 'nonce_live' });
+    await handleCardAction(clickRenderedToggle(false), depsWith(ds), LARK_APP_ID);
+    await handleCardAction(clickRenderedToggle(false), depsWith(ds), LARK_APP_ID);
+    expect(ds.keysPanelOpen).toBe(true);
+  });
+
+  it('opens on the first click when the card was drawn collapsed while the session was open', async () => {
+    const ds = makeDs({ keysPanelOpen: true, streamCardNonce: 'nonce_live' });
+    await handleCardAction(clickRenderedToggle(false), depsWith(ds), LARK_APP_ID);
+    expect(ds.keysPanelOpen).toBe(true);
+    expect(persistStreamCardState).toHaveBeenCalledWith(ds);
+  });
+
+  it('collapses from the expanded card', async () => {
+    const ds = makeDs({ keysPanelOpen: true, streamCardNonce: 'nonce_live' });
+    await handleCardAction(clickRenderedToggle(true), depsWith(ds), LARK_APP_ID);
+    expect(ds.keysPanelOpen).toBe(false);
+  });
+
+  it('keeps an open grid on the card re-rendered after a key press', async () => {
+    const ds = makeDs({ keysPanelOpen: true, displayMode: 'screenshot', streamCardNonce: 'nonce_live' });
+    const data = actionData('term_action');
+    data.action.value.key = 'down';
+    const card = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(sendWorkerSessionInputMock).toHaveBeenCalledWith(ds, { type: 'term_action', key: 'down' });
+    expect(termKeysIn(card)).toHaveLength(11);
+  });
+
+  it('flips back on a second click', async () => {
+    const ds = makeDs({ keysPanelOpen: true, streamCardNonce: 'nonce_live' });
+    await handleCardAction(toggleAction(), depsWith(ds), LARK_APP_ID);
+    expect(ds.keysPanelOpen).toBe(false);
+  });
+
+  it('refuses on a closed session without mutating state', async () => {
+    const ds = makeDs({ sessionOverrides: { status: 'closed' } });
+    const result = await handleCardAction(actionData('toggle_keys_panel'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(ds.keysPanelOpen).toBeFalsy();
+  });
+
+  it('rejects panel toggles in primary mode without changing local state', async () => {
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    try {
+      const ds = makeDs({ streamCardNonce: 'nonce_live' });
+      const result = await handleCardAction(toggleAction(), depsWith(ds), LARK_APP_ID);
+      expect(result?.toast?.type).toBe('warning');
+      expect(ds.keysPanelOpen).toBeFalsy();
+      expect(persistStreamCardState).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('rejects panel toggles from a non-operator', async () => {
+    vi.mocked(canOperate).mockReturnValue(false);
+    const ds = makeDs({ streamCardNonce: 'nonce_live' });
+    await handleCardAction(toggleAction(), depsWith(ds), LARK_APP_ID);
+    expect(ds.keysPanelOpen).toBeFalsy();
+    expect(persistStreamCardState).not.toHaveBeenCalled();
+  });
+
+  it('is registered behind the canOperate gate', () => {
+    expect(sensitiveCardActionMeta('toggle_keys_panel')).toBeDefined();
+  });
+
+  it('reports a session that is no longer active', async () => {
+    const result = await handleCardAction(toggleAction(), depsWith(undefined), LARK_APP_ID);
+    expect(result?.toast.type).toBe('warning');
+    expect(persistStreamCardState).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['om_old_card', 'nonce_live'],
+    ['om_stream_card', 'nonce_old'],
+  ])('keeps live state unchanged for stale card identity %s / %s', async (messageId, nonce) => {
+    const ds = makeDs({ streamCardNonce: 'nonce_live' });
+    const result = await handleCardAction(toggleAction(messageId, nonce), depsWith(ds), LARK_APP_ID);
+    // Nothing will happen on this card, so the toast must not claim the click is being processed.
+    expect(result?.toast?.type).toBe('warning');
+    expect(ds.keysPanelOpen).toBeFalsy();
+    expect(persistStreamCardState).not.toHaveBeenCalled();
+  });
+});
+
+// ─── live-card command buttons (bots.json streamingCardCommandButtons) ───────
+
+import {
+  MAX_STREAMING_CARD_COMMAND_BUTTONS,
+  claudeAdvisorCommandButton,
+  normalizeClaudeAdvisorButtonModel,
+  normalizeStreamingCardCommandButtons,
+  parseStreamingCardCommandButtonsConfig,
+  resolveStreamingCardCommandButtons,
+  streamingCardCommandDigest,
+} from '../src/im/lark/streaming-card-buttons.js';
+import { getSessionWorkingDir } from '../src/core/session-manager.js';
+import { isLocalCliCommand } from '../src/core/passthrough-commands.js';
+import { cancelQueuedCardCommand, drainQueuedCardCommand, hasQueuedCardCommand } from '../src/core/card-command-queue.js';
+import { t, localeForBot } from '../src/i18n/index.js';
+import * as pool from '../src/core/worker-pool.js';
+
+const ADVISOR = { label: '🧠 Advisor', command: '/advisor fable' };
+function botWith(config: Record<string, unknown>) {
+  return {
+    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', ...config },
+    resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+  } as any;
+}
+
+describe('streamingCardCommandButtons config', () => {
+  it('bots.json keeps well-formed entries in order and caps the list', () => {
+    const many = Array.from({ length: MAX_STREAMING_CARD_COMMAND_BUTTONS + 2 }, (_, i) => ({ label: `B${i}`, command: `/cmd${i}` }));
+    const out = normalizeStreamingCardCommandButtons(many)!;
+    expect(out).toEqual(many.slice(0, MAX_STREAMING_CARD_COMMAND_BUTTONS));
+    expect(normalizeStreamingCardCommandButtons([{ label: ' 🧠 Advisor ', command: ' /advisor fable ' }])).toEqual([ADVISOR]);
+  });
+
+  it.each([
+    ['not an array', 'x'],
+    ['no label', [{ command: '/advisor fable' }]],
+    ['label too long', [{ label: 'x'.repeat(25), command: '/advisor' }]],
+    ['label with a newline', [{ label: 'a\nb', command: '/advisor' }]],
+    ['not a slash command', [{ label: 'a', command: 'advisor fable' }]],
+    ['upper-case command name', [{ label: 'a', command: '/Advisor fable' }]],
+    ['multi-line command', [{ label: 'a', command: '/advisor fable\n/clear' }]],
+    ['carriage return', [{ label: 'a', command: '/advisor fable\rx' }]],
+    ['terminal control characters', [{ label: 'a', command: '/advisor fable\u001b[2J\u0003' }]],
+    ['overlong command', [{ label: 'a', command: '/advisor ' + 'x'.repeat(200) }]],
+  ])('bots.json drops %s; /botconfig refuses it', (_name, value) => {
+    expect(normalizeStreamingCardCommandButtons(value)).toBeUndefined();
+    expect(parseStreamingCardCommandButtonsConfig(value).ok).toBe(false);
+  });
+
+  it('/botconfig refuses a list with any bad entry instead of keeping the rest', () => {
+    expect(parseStreamingCardCommandButtonsConfig([ADVISOR, { label: 'x', command: 'rm -rf /' }]).ok).toBe(false);
+    const many = Array.from({ length: MAX_STREAMING_CARD_COMMAND_BUTTONS + 1 }, (_, i) => ({ label: `B${i}`, command: `/cmd${i}` }));
+    expect(parseStreamingCardCommandButtonsConfig(many).ok).toBe(false);
+    expect(parseStreamingCardCommandButtonsConfig([ADVISOR])).toEqual({ ok: true, value: [ADVISOR] });
+  });
+
+  it('fingerprints label and command together', () => {
+    const d = streamingCardCommandDigest(ADVISOR);
+    expect(streamingCardCommandDigest({ ...ADVISOR, command: '/advisor opus' })).not.toBe(d);
+    expect(streamingCardCommandDigest({ ...ADVISOR, label: 'Advisor' })).not.toBe(d);
+    expect(streamingCardCommandDigest({ ...ADVISOR })).toBe(d);
+  });
+
+  it('treats /advisor as a local CLI command (no model request)', () => {
+    expect(isLocalCliCommand('/advisor fable')).toBe(true);
+    expect(isLocalCliCommand('/advisor')).toBe(true);
+  });
+});
+
+describe('Advisor button switch (bots.json claudeAdvisorButton)', () => {
+  it('is off unless the switch is exactly true', () => {
+    for (const claudeAdvisorButton of [undefined, false, 'true', 1]) {
+      expect(claudeAdvisorCommandButton({ claudeAdvisorButton, claudeAdvisorButtonModel: 'fable' })).toBeUndefined();
+      expect(resolveStreamingCardCommandButtons({ claudeAdvisorButton, streamingCardCommandButtons: [ADVISOR] })).toEqual([ADVISOR]);
+    }
+    expect(resolveStreamingCardCommandButtons({})).toEqual([]);
+  });
+
+  it('types /advisor with the named model, opus when none or a malformed one is named', () => {
+    const command = (model?: unknown) => claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: model })?.command;
+    expect(command()).toBe('/advisor opus');
+    expect(command('fable')).toBe('/advisor fable');
+    expect(command(' sonnet ')).toBe('/advisor sonnet');
+    expect(command('claude-opus-5-5')).toBe('/advisor claude-opus-5-5');
+    expect(command('opus[1m]')).toBe('/advisor opus[1m]');
+    for (const bad of ['fable; /clear', 'fable opus', '/advisor', '', 'x'.repeat(65), 'fable\n/clear', 42]) {
+      expect(normalizeClaudeAdvisorButtonModel(bad)).toBeUndefined();
+      expect(command(bad)).toBe('/advisor opus');
+    }
+  });
+
+  it('the label names the model, aliases capitalized', () => {
+    const label = (model?: string) => claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: model })!.label;
+    expect(label('fable')).toContain('Fable');
+    expect(label('FABLE')).toContain('Fable');
+    expect(label()).toContain('Opus');
+    expect(label('sonnet-5-5')).toContain('sonnet-5-5');
+    expect(label('claude-opus-5-5-20261101')).toMatch(/^🧠 Advisor · claude-opus.*…$/);
+    // Every synthesized button passes the same entry rules as a configured one.
+    for (const model of ['fable', 'claude-opus-5-5', 'opus[1m]', 'x'.repeat(64)]) {
+      const button = claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: model })!;
+      expect(parseStreamingCardCommandButtonsConfig([button])).toEqual({ ok: true, value: [button] });
+    }
+  });
+
+  it('comes after the configured buttons, outside their cap', () => {
+    const configured = Array.from({ length: MAX_STREAMING_CARD_COMMAND_BUTTONS }, (_, i) => ({ label: `B${i}`, command: `/cmd${i}` }));
+    const all = resolveStreamingCardCommandButtons({
+      streamingCardCommandButtons: configured, claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable',
+    });
+    expect(all.slice(0, -1)).toEqual(configured);
+    expect(all.at(-1)!.command).toBe('/advisor fable');
+    expect(resolveStreamingCardCommandButtons({ claudeAdvisorButton: true }).map(b => b.command)).toEqual(['/advisor opus']);
+  });
+});
+
+describe('run_card_command card action', () => {
+  beforeEach(() => {
+    vi.mocked(pool.streamingCardCommandButtonsFor).mockReset()
+      .mockReturnValue([{ label: ADVISOR.label, digest: streamingCardCommandDigest(ADVISOR) }]);
+    vi.mocked(getBot).mockReturnValue(botWith({ streamingCardCommandButtons: [ADVISOR] }));
+  });
+  afterEach(() => { vi.mocked(getBot).mockReturnValue(botWith({})); });
+
+  function click(index: string = '0', digest: string = streamingCardCommandDigest(ADVISOR)) {
+    const data = actionData('run_card_command');
+    Object.assign(data.action.value, { command_index: index, command_digest: digest });
+    return data;
+  }
+  const delivering = () => vi.fn((_ds: any, _cmd: string, opts: any) => { opts.onDelivered?.(); return true; });
+  const text = (key: string, vars?: Record<string, string>) => t(key, vars, localeForBot(LARK_APP_ID));
+
+  it('types the configured command through the passthrough path at a turn boundary', async () => {
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const result = await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0]![0]).toBe(ds);
+    expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
+    expect(deliver.mock.calls[0]![2]).toMatchObject({
+      anchor: sessionAnchorId(ds), senderOpenId: OWNER, senderIsBot: false, messageId: 'om_clicked', replyRootId: ROOT,
+    });
+    expect(deliver.mock.calls[0]![2].turnId).toMatch(/^card-command-/);
+    expect(result.toast).toEqual({ type: 'success', content: text('card.action.command_button_sent', { command: '/advisor fable' }) });
+  });
+
+  it('reads the command from live config, never from the card value', async () => {
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const data = click();
+    data.action.value.command = '/clear';
+    await handleCardAction(data, depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
+  });
+
+  it.each([
+    ['fingerprint changed', '0', 'deadbeef'],
+    ['index out of range', '1', undefined],
+    ['negative index', '-1', undefined],
+    ['index not a number', 'x', undefined],
+  ])('refuses a stale card (%s) without typing or queuing anything', async (_name, index, digest) => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const result = await handleCardAction(click(index, digest), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(hasQueuedCardCommand(ds)).toBe(false);
+    expect(result.toast).toEqual({ type: 'warning', content: text('card.action.command_button_stale') });
+  });
+
+  it('refuses when this session no longer offers the button', async () => {
+    vi.mocked(pool.streamingCardCommandButtonsFor).mockReturnValue(undefined);
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const result = await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'warning', content: text('card.action.command_button_stale') });
+  });
+
+  it('queues a click made mid-turn and types nothing into the running turn', async () => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const result = await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(hasQueuedCardCommand(ds)).toBe(true);
+    expect(result.toast).toEqual({ type: 'info', content: text('card.action.command_button_queued', { command: '/advisor fable' }) });
+
+    // Once the session is free the click is typed for the same person and card.
+    liveSessionAtTurnBoundaryMock.mockReturnValue(true);
+    const canOperateAtDrain = vi.fn(() => true);
+    expect(drainQueuedCardCommand(ds, { isCurrent: () => true, canOperate: canOperateAtDrain, deliver, notifyDropped: vi.fn() }))
+      .toBe('delivered');
+    expect(canOperateAtDrain).toHaveBeenCalledWith(expect.objectContaining({ operatorOpenId: OWNER }));
+    expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
+    expect(deliver.mock.calls[0]![2]).toMatchObject({ senderOpenId: OWNER, messageId: 'om_clicked', replyRootId: ROOT });
+  });
+
+  it('a queued click belongs to the conversation it was made in', async () => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliSessionId: 'native-1' } });
+    const deliver = delivering();
+    await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    ds.session.cliSessionId = 'native-2';
+    const notifyDropped = vi.fn();
+    expect(drainQueuedCardCommand(ds, { isCurrent: () => true, canOperate: () => true, deliver, notifyDropped })).toBe('dropped');
+    expect(notifyDropped).toHaveBeenCalledWith(expect.objectContaining({ label: ADVISOR.label }), 'session_changed');
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('a click at a turn boundary wins over one still queued', async () => {
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    expect(hasQueuedCardCommand(ds)).toBe(true);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(true);
+    await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(hasQueuedCardCommand(ds)).toBe(false);
+  });
+
+  const COMPACT_BUTTON = { label: '🗜 压缩', command: '/compact' };
+  function mockTwoButtons() {
+    vi.mocked(pool.streamingCardCommandButtonsFor).mockReturnValue([
+      { label: ADVISOR.label, digest: streamingCardCommandDigest(ADVISOR) },
+      { label: COMPACT_BUTTON.label, digest: streamingCardCommandDigest(COMPACT_BUTTON) },
+    ]);
+    vi.mocked(getBot).mockReturnValue(botWith({ streamingCardCommandButtons: [ADVISOR, COMPACT_BUTTON] }));
+  }
+  const supersededText = (label: string) => text('card.action.command_button_queue_superseded', { label });
+
+  it('notices the displaced clicker when a different queued button is replaced while busy', async () => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    mockTwoButtons();
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const deps = depsWith(ds, deliver);
+    await handleCardAction(click('0', streamingCardCommandDigest(ADVISOR)), deps, LARK_APP_ID);
+    expect(hasQueuedCardCommand(ds)).toBe(true);
+    await handleCardAction(click('1', streamingCardCommandDigest(COMPACT_BUTTON)), deps, LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(hasQueuedCardCommand(ds)).toBe(true);
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT, supersededText(ADVISOR.label), 'text', LARK_APP_ID);
+  });
+
+  it('notices the displaced queued click when a different button is delivered at the boundary', async () => {
+    mockTwoButtons();
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const deps = depsWith(ds, deliver);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    await handleCardAction(click('0', streamingCardCommandDigest(ADVISOR)), deps, LARK_APP_ID);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(true);
+    await handleCardAction(click('1', streamingCardCommandDigest(COMPACT_BUTTON)), deps, LARK_APP_ID);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0]![1]).toBe('/compact');
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT, supersededText(ADVISOR.label), 'text', LARK_APP_ID);
+  });
+
+  it('stays silent when the same button re-click replaces or supersedes the queued intent', async () => {
+    const ds = makeDs({ cliReady: true });
+    const deliver = delivering();
+    const deps = depsWith(ds, deliver);
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    await handleCardAction(click(), deps, LARK_APP_ID);
+    await handleCardAction(click(), deps, LARK_APP_ID);
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+    liveSessionAtTurnBoundaryMock.mockReturnValue(true);
+    await handleCardAction(click(), deps, LARK_APP_ID);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('refuses without a live worker instead of queuing', async () => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    const ds = makeDs({ cliReady: true, worker: null as any });
+    const deliver = delivering();
+    const result = await handleCardAction(click(), depsWith(ds, deliver), LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(hasQueuedCardCommand(ds)).toBe(false);
+    expect(result.toast).toEqual({ type: 'warning', content: text('card.action.command_button_no_worker') });
+  });
+
+  it('refuses during a transfer and for a gone session', async () => {
+    isSessionTransferringMock.mockReturnValue(true);
+    const deliver = delivering();
+    expect((await handleCardAction(click(), depsWith(makeDs({ cliReady: true }), deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    isSessionTransferringMock.mockReturnValue(false);
+    expect((await handleCardAction(click(), depsWith(undefined, deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('reports a refused or throwing delivery', async () => {
+    const ds = makeDs({ cliReady: true });
+    const failed = { type: 'warning', content: text('card.action.command_button_failed') };
+    expect((await handleCardAction(click(), depsWith(ds, vi.fn(() => false)), LARK_APP_ID)).toast).toEqual(failed);
+    const throwing = vi.fn(() => { throw new Error('ipc closed'); });
+    expect((await handleCardAction(click(), depsWith(ds, throwing), LARK_APP_ID)).toast).toEqual(failed);
+  });
+
+  it('reports a delivery that throws after the CLI took the command as sent', async () => {
+    const ds = makeDs({ cliReady: true });
+    const tookThenThrew = vi.fn((_ds: any, _cmd: string, opts: any) => {
+      opts.onDelivered?.();
+      throw new Error('session store write failed');
+    });
+    expect((await handleCardAction(click(), depsWith(ds, tookThenThrew), LARK_APP_ID)).toast)
+      .toEqual({ type: 'success', content: text('card.action.command_button_sent', { command: '/advisor fable' }) });
+  });
+
+  it('sits behind the canOperate gate', async () => {
+    expect(sensitiveCardActionMeta('run_card_command')).toBeDefined();
+    vi.mocked(canOperate).mockReturnValue(false);
+    const deliver = delivering();
+    await handleCardAction(click(), depsWith(makeDs({ cliReady: true }), deliver), LARK_APP_ID);
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  describe('the Advisor button', () => {
+    const COMPACT = { label: 'Compact', command: '/compact' };
+    const ADVISOR_ON = { claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable' };
+    const advisorButton = claudeAdvisorCommandButton(ADVISOR_ON)!;
+    function offer(buttons: Array<{ label: string; command: string }>, config: Record<string, unknown>) {
+      vi.mocked(getBot).mockReturnValue(botWith(config));
+      vi.mocked(pool.streamingCardCommandButtonsFor)
+        .mockReturnValue(buttons.map(button => ({ label: button.label, digest: streamingCardCommandDigest(button) })));
+    }
+    beforeEach(() => { vi.mocked(pool.scheduleClaudeAdvisorNoteRefresh).mockClear(); });
+
+    it('types /advisor <model> from its position after the configured buttons and has the card pick up the result', async () => {
+      offer([COMPACT, advisorButton], { ...ADVISOR_ON, streamingCardCommandButtons: [COMPACT] });
+      const ds = makeDs({ cliReady: true });
+      const deliver = delivering();
+      const result = await handleCardAction(click('1', streamingCardCommandDigest(advisorButton)), depsWith(ds, deliver), LARK_APP_ID);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
+      expect(result.toast).toEqual({ type: 'success', content: text('card.action.command_button_sent', { command: '/advisor fable' }) });
+      expect(pool.scheduleClaudeAdvisorNoteRefresh).toHaveBeenCalledWith(ds);
+    });
+
+    it('a card from before the model changed is refused', async () => {
+      offer([advisorButton], ADVISOR_ON);
+      const old = claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: 'opus' })!;
+      const deliver = delivering();
+      const result = await handleCardAction(click('0', streamingCardCommandDigest(old)), depsWith(makeDs({ cliReady: true }), deliver), LARK_APP_ID);
+      expect(deliver).not.toHaveBeenCalled();
+      expect(result.toast).toEqual({ type: 'warning', content: text('card.action.command_button_stale') });
+    });
+
+    it('no result pickup for another command, a refused write, or with the switch off', async () => {
+      offer([COMPACT, advisorButton], { ...ADVISOR_ON, streamingCardCommandButtons: [COMPACT] });
+      await handleCardAction(click('0', streamingCardCommandDigest(COMPACT)), depsWith(makeDs({ cliReady: true }), delivering()), LARK_APP_ID);
+      await handleCardAction(click('1', streamingCardCommandDigest(advisorButton)), depsWith(makeDs({ cliReady: true }), vi.fn(() => false)), LARK_APP_ID);
+      // Switch off: a configured `/advisor fable` is an ordinary command button.
+      offer([ADVISOR], { streamingCardCommandButtons: [ADVISOR] });
+      const deliver = delivering();
+      await handleCardAction(click(), depsWith(makeDs({ cliReady: true }), deliver), LARK_APP_ID);
+      expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
+      expect(pool.scheduleClaudeAdvisorNoteRefresh).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('Claude card effort with claudeEffortApplyNow', () => {
+  const control = (pending: boolean, applyNow = true) => ({
+    choices: ['high', 'medium'], selected: pending ? 'medium' : 'high', pending,
+    claude: { model: 'opus', ...(applyNow ? { applyNow: true as const } : {}) },
+  });
+  const text = (key: string) => t(key, undefined, localeForBot(LARK_APP_ID));
+
+  function setup(overrides: Partial<DaemonSession> & { sessionOverrides?: Partial<Session> } = {}) {
+    const ds = makeDs({
+      streamCardId: 'om_clicked', streamCardNonce: 'nonce', lastScreenStatus: 'idle', cliReady: true,
+      sessionOverrides: { cliId: 'claude-code', reasoningEffort: 'high', cliSessionId: 'native-1' },
+      ...overrides,
+    } as any);
+    const data = actionData('set_reasoning_effort');
+    Object.assign(data.action.value, { card_nonce: 'nonce', expected_effort: 'high', expected_model: 'opus' });
+    data.action.option = 'medium';
+    return { ds, data };
+  }
+
+  beforeEach(() => {
+    vi.mocked(pool.sessionReasoningControl).mockReset()
+      .mockReturnValueOnce(control(false) as any)   // callback gate, before the save
+      .mockReturnValue(control(true) as any);       // after the save: the pick is pending
+    vi.mocked(pool.setSessionReasoningEffort).mockReset().mockReturnValue('saved');
+    vi.mocked(pool.requestSessionRestart).mockReset().mockReturnValue({ attemptId: 'a1', joined: false } as any);
+    vi.mocked(pool.isSessionRestartInFlight).mockReset().mockReturnValue(false);
+    vi.mocked(pool.updateCodexCliEffort).mockClear();
+  });
+  afterEach(() => {
+    vi.mocked(pool.sessionReasoningControl).mockReset()
+      .mockReturnValue({ choices: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] } as any);
+  });
+
+  it('saves for this session, then reloads the idle session in place', async () => {
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalledWith(ds, 'medium', expect.objectContaining({ source: 'card' }));
+    expect(pool.requestSessionRestart).toHaveBeenCalledTimes(1);
+    const [target, observer, opts] = vi.mocked(pool.requestSessionRestart).mock.calls[0]!;
+    expect(target).toBe(ds);
+    expect(observer).toMatchObject({ source: 'card', notify: expect.any(Function) });
+    // An effort reload must never replay unconfirmed input.
+    expect(opts?.allowUnconfirmedActivationReplay).toBeUndefined();
+    expect(result).toMatchObject({ toast: { type: 'success', content: text('card.effort.claude_restarting') }, card: { type: 'raw' } });
+    expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
+  });
+
+  it('keeps the save-only behaviour when the bot has not opted in', async () => {
+    vi.mocked(pool.sessionReasoningControl).mockReset().mockReturnValue(control(false, false) as any);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalled();
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_saved'));
+  });
+
+  it('does not reload while background tasks are running', async () => {
+    const { ds, data } = setup({ backgroundTaskCount: 2 } as any);
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_saved_background'));
+  });
+
+  it('leaves a suspended session for its next cold resume', async () => {
+    const { ds, data } = setup({ worker: null as any });
+    ds.session.suspendedColdResume = true;
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalled();
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_saved'));
+  });
+
+  it('does not reload when the session already runs at that effort', async () => {
+    vi.mocked(pool.sessionReasoningControl).mockReset().mockReturnValue(control(false) as any);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_unchanged'));
+  });
+
+  it.each([
+    ['no native session to resume', () => setup({ sessionOverrides: { cliId: 'claude-code', reasoningEffort: 'high' } })],
+    ['a restart already in flight', () => { vi.mocked(pool.isSessionRestartInFlight).mockReturnValue(true); return setup(); }],
+  ])('falls back to save-only with %s', async (_name, make) => {
+    const { ds, data } = make();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_saved'));
+  });
+
+  it('falls back to save-only when the working directory is gone', async () => {
+    vi.mocked(getSessionWorkingDir).mockReturnValue('/nonexistent-botmux-test-dir/xyz');
+    try {
+      const { ds, data } = setup();
+      const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+      expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+      expect(result.toast.content).toBe(text('card.effort.claude_saved'));
+    } finally { vi.mocked(getSessionWorkingDir).mockReturnValue('/tmp'); }
+  });
+
+  it.each([
+    ['joined an in-flight attempt', { attemptId: 'a0', joined: true }],
+    ['could not start', { attemptId: 'a2', joined: false, startFailure: { error: new Error('ipc') } }],
+    ['was refused', undefined],
+  ])('reports saved-for-later when the reload %s', async (_name, restart) => {
+    vi.mocked(pool.requestSessionRestart).mockReturnValue(restart as any);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).toHaveBeenCalledTimes(1);
+    expect(result.toast.content).toBe(text('card.effort.claude_saved'));
+  });
+
+  it('does not reload over a command that has not settled yet', async () => {
+    liveSessionAtTurnBoundaryMock.mockReturnValue(false);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalled();
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_saved'));
+  });
+
+  it('does not reload when the save is refused', async () => {
+    vi.mocked(pool.setSessionReasoningEffort).mockReturnValue('busy');
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.type).toBe('warning');
+  });
+});
+
+describe('live card rendering of command buttons and the apply-now effort note', () => {
+  function build(options: { folded?: boolean; adopt?: boolean; usage?: any; hidden?: any[]; cli?: string } = {}) {
+    return JSON.parse(buildStreamingCard(
+      SID, ROOT, 'https://terminal.example.test/s/session', 'Task', '', 'idle', (options.cli ?? 'claude-code') as any,
+      'hidden', 'nonce', undefined, options.adopt, true, 'zh', undefined, undefined, false, options.usage,
+      undefined, undefined, undefined, undefined, options.hidden ?? [], false, undefined, false, undefined, options.folded,
+    ));
+  }
+  function buttons(node: any): any[] {
+    if (!node || typeof node !== 'object') return [];
+    if (node.tag === 'button') return [node];
+    return Object.values(node).flatMap(value => Array.isArray(value) ? value.flatMap(buttons) : buttons(value));
+  }
+  const usage = (extra: Record<string, unknown> = {}) => ({
+    context: null, tokens: null,
+    commandButtons: [{ label: ADVISOR.label, digest: streamingCardCommandDigest(ADVISOR) }],
+    ...extra,
+  });
+  const HIDDEN = ['output', 'compact', 'stop', 'substitute'];
+
+  it('classic layout: the command button sits before close and carries no command text', () => {
+    const card = build({ folded: false, usage: usage(), hidden: HIDDEN });
+    const row = card.elements.find((e: any) => e.tag === 'action' && e.actions?.some((a: any) => a.value?.action === 'close'));
+    expect(row.actions.map((b: any) => b.value?.action ?? 'terminal'))
+      .toEqual(['terminal', 'get_write_link', 'run_card_command', 'restart', 'close']);
+    const button = row.actions[2];
+    expect(button.text.content).toBe(ADVISOR.label);
+    expect(button.value).toMatchObject({ action: 'run_card_command', command_index: '0',
+      command_digest: streamingCardCommandDigest(ADVISOR), session_id: SID, root_id: ROOT, card_nonce: 'nonce' });
+    expect(JSON.stringify(button.value)).not.toContain('/advisor');
+  });
+
+  it('folded layout: the command button sits in the primary row before close', () => {
+    const card = build({ folded: true, usage: usage(), hidden: HIDDEN });
+    const primary = card.elements.find((e: any) => e.tag === 'action' && e.layout === 'flow');
+    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['terminal', 'run_card_command', 'restart', 'close']);
+  });
+
+  it('renders no command button without configured buttons or for an adopted pane', () => {
+    const extra = (card: any) => buttons(card).filter(b => b.value?.action === 'run_card_command');
+    for (const folded of [false, true]) {
+      expect(extra(build({ folded, usage: { context: null, tokens: null } }))).toHaveLength(0);
+      expect(extra(build({ folded, usage: usage({ commandButtons: [] }) }))).toHaveLength(0);
+    }
+    expect(extra(build({ folded: false, usage: usage(), adopt: true }))).toHaveLength(0);
+    // A remote CLI has no terminal to type into, whatever the snapshot says.
+    for (const cli of ['riff', 'mojo', 'remote-runner']) {
+      expect(extra(build({ folded: false, usage: usage(), cli }))).toHaveLength(0);
+    }
+  });
+
+  it('shows the latest Advisor result right under the row holding the buttons, as plain text', () => {
+    const on = usage({ advisorNote: { kind: 'on', name: 'Fable 5.2' } });
+    const onNote = { tag: 'note', elements: [{ tag: 'plain_text', content: t('card.advisor.on', { name: 'Fable 5.2' }, 'zh') }] };
+    const folded = build({ folded: true, usage: on, hidden: HIDDEN });
+    const primaryAt = folded.elements.findIndex((e: any) => e.tag === 'action' && e.layout === 'flow');
+    expect(folded.elements[primaryAt + 1]).toEqual(onNote);
+    const classic = build({ folded: false, usage: on, hidden: HIDDEN });
+    const rowAt = classic.elements.findIndex((e: any) => e.tag === 'action' && e.actions?.some((a: any) => a.value?.action === 'close'));
+    expect(classic.elements[rowAt + 1]).toEqual(onNote);
+
+    // The CLI's own words stay literal: no markdown, no mentions.
+    const words = 'Advisor set to Fable 5.2 Note: **not** used yet <at id=all></at>';
+    for (const layout of [true, false]) {
+      const card = build({ folded: layout, usage: usage({ advisorNote: { kind: 'text', text: words } }), hidden: HIDDEN });
+      expect(card.elements).toContainEqual({ tag: 'note', elements: [{ tag: 'plain_text', content: t('card.advisor.result', { text: words }, 'zh') }] });
+    }
+  });
+
+  it('no Advisor line without a result, for an adopted pane or a remote CLI', () => {
+    const line = t('card.advisor.on', { name: 'Fable 5.2' }, 'zh');
+    const shows = (card: any) => JSON.stringify(card).includes(line);
+    const on = usage({ advisorNote: { kind: 'on', name: 'Fable 5.2' } });
+    for (const folded of [false, true]) {
+      expect(shows(build({ folded, usage: usage() }))).toBe(false);
+      expect(shows(build({ folded, usage: on, adopt: true }))).toBe(false);
+      expect(shows(build({ folded, usage: on, cli: 'riff' }))).toBe(false);
+      expect(shows(build({ folded, usage: on }))).toBe(true);
+    }
+  });
+
+  it('says a pick applies now only when the bot opted in', () => {
+    const effort = (claude: Record<string, unknown>, pending = false) => usage({
+      reasoningEffort: 'high',
+      reasoningControl: { choices: ['high', 'medium'], selected: 'high', pending, claude: { model: 'opus', ...claude } },
+    });
+    const json = (card: any) => JSON.stringify(card);
+    expect(json(build({ folded: false, usage: effort({ applyNow: true }) }))).toContain(t('card.effort.claude_scope_apply_now', undefined, 'zh'));
+    expect(json(build({ folded: false, usage: effort({}) }))).toContain(t('card.effort.claude_scope', undefined, 'zh'));
+    expect(json(build({ folded: false, usage: effort({}) }))).not.toContain(t('card.effort.claude_scope_apply_now', undefined, 'zh'));
+    expect(json(build({ folded: false, usage: effort({ applyNow: true }, true) }))).toContain(t('card.effort.claude_pending', undefined, 'zh'));
   });
 });

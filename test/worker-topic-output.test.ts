@@ -1,0 +1,1091 @@
+import { durableLarkOutboxMessage, deliverDurableLarkOutbox } from '../src/services/durable-lark-outbox.js';
+import { sendMessage, replyMessage } from '../src/im/lark/client.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { FrozenSessionReplyTarget } from '../src/types.js';
+
+const mocks = vi.hoisted(() => ({ request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), upload: vi.fn() }));
+vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
+  request = mocks.request;
+  im = { v1: {
+    message: { create: mocks.create, reply: mocks.reply, patch: mocks.patch }, file: { create: mocks.upload },
+    chat: { get: async () => ({ code: 0, data: { chat_mode: 'group' } }) },
+  } };
+} }));
+import {
+  initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry,
+  __testOnly_deliverFinalOutput as deliverFinalOutput,
+  __testOnly_setupWorkerHandlers,
+  recordTurnExplicitMention,
+} from '../src/core/worker-pool.js';
+import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
+import { registerBot } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { __testOnly_activeSessions as activeSessions, __testOnly_sessionReply as sessionReply, useOrdinaryOutputDelivery } from '../src/daemon.js';
+import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
+import { createTurnResultRuntime, getTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-result-runtime.js';
+import { TurnResultStore } from '../src/services/turn-result-store.js';
+import { observeTurnResultTerminal } from '../src/core/turn-result-session.js';
+import { TopicSendError } from '../src/cli/topic-send-guard.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { PluginResultArtifactStore } from '../src/core/plugins/mcp/result-artifact-store.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { parseTrustedResultDelivery } from '../src/core/plugins/mcp/trusted-result-delivery.js';
+import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-outcomes.js';
+import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+
+const APP = 'cli_worker_topic_output';
+const oldDataDir = config.session.dataDir;
+const originalRegistry = getActiveSessionsRegistry();
+let home: string;
+let ds: DaemonSession;
+let unavailable: boolean;
+
+beforeEach(() => {
+  vi.clearAllMocks(); __testOnly_resetLarkGate();
+  vi.stubEnv('BOTMUX_LARK_QPS', '100000');
+  vi.stubEnv('BOTMUX_LARK_GATE_RETRY_BASE_MS', '1');
+  home = mkdtempSync(join(tmpdir(), 'worker-topic-output-'));
+  const data = join(home, 'data'); mkdirSync(data, { mode: 0o700 });
+  config.session.dataDir = data;
+  unavailable = false;
+  activeSessions.clear(); setActiveSessionsRegistry(activeSessions);
+  registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+    topicUnavailablePolicy: 'stop', replyCardMode: 'legacy' });
+  ds = { larkAppId: APP, chatId: 'oc_source', scope: 'chat', chatType: 'group',
+    workerGeneration: 1,
+    currentReplyTarget: { turnId: 'turn-new', rootMessageId: 'om_new' },
+    session: { sessionId: 'sid_worker_output', larkAppId: APP, chatId: 'oc_source', scope: 'chat',
+      rootMessageId: 'om_source', cliId: 'claude-code', status: 'active', title: 'source', workingDir: data, workerGeneration: 1,
+      turnReplyContexts: { om_turn_old: { target: { mode: 'thread', rootMessageId: 'om_source' }, sourceMessageId: 'om_turn_old' } } },
+  } as unknown as DaemonSession;
+  activeSessions.set(activeSessionKey(ds), ds);
+  initWorkerPool({ sessionReply, getSessionWorkingDir: () => data, getActiveCount: () => 1, closeSession: vi.fn() });
+  mocks.request.mockReset().mockImplementation(async ({ method, url }) => {
+    if (method === 'GET' && url.includes('/im/v1/chats/')) return { code: 0, data: { chat_mode: 'group' } };
+    if (method !== 'GET' || !url.includes('/im/v1/messages/')) throw new Error('Unexpected provider request');
+    const id = url.split('/').at(-1);
+    return { code: 0, data: { items: [{ message_id: id, chat_id: 'oc_source',
+      ...(id === 'om_sent' ? { root_id: 'om_source' } : {}), deleted: id === 'om_source' && unavailable }] } };
+  });
+  mocks.create.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_sent' } });
+  mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_sent' } });
+  mocks.patch.mockReset().mockResolvedValue({ code: 0 });
+});
+afterEach(() => {
+  setTurnResultRuntime(undefined);
+  __testOnly_setRecoveryOutcomeStore();
+  activeSessions.clear(); setActiveSessionsRegistry(originalRegistry);
+  config.session.dataDir = oldDataDir;
+  rmSync(home, { recursive: true, force: true });
+  vi.unstubAllEnvs(); __testOnly_resetLarkGate();
+});
+
+function final(target?: FrozenSessionReplyTarget, owns: () => boolean = () => true, content = 'answer'): Promise<{ owned: boolean; messageId?: string }> {
+  return new Promise(resolve => deliverFinalOutput(ds, {
+    type: 'final_output', turnId: 'om_turn_old', content, lastUuid: 'output-1',
+  }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), owns, target));
+}
+
+async function waitFor(check: () => boolean): Promise<void> {
+  for (let index = 0; index < 100; index += 1) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  throw new Error('timed out waiting for worker result delivery');
+}
+
+describe('worker final-output topic transport', () => {
+  it.each(['pending', 'unknown'] as const)('does not auto-receipt an explicitly mentioned silent turn after %s protected delivery', async status => {
+    vi.useFakeTimers();
+    try {
+      const store = new ProtectedResultStore(config.session.dataDir);
+      const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+      store.begin(context, 'silent_uncertain_fixture', 'a'.repeat(64)); store.update(context, 'silent_uncertain_fixture', { status });
+      const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+        send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+      ds.worker = worker as never; recordTurnExplicitMention(ds, 'om_turn_old', true);
+      __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+      worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old',
+        status: 'completed', outputDisposition: 'nothing_to_send' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['pending', 'unknown'] as const)('withholds a queued automatic final when protected delivery becomes %s before drain', async status => {
+    vi.useFakeTimers();
+    try {
+      const pending = final(undefined, () => true, 'SYNTHETIC_DUPLICATE_AFTER_ACK_LOSS');
+      const store = new ProtectedResultStore(config.session.dataDir);
+      const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+        turnId: 'om_original_uncertain', ownerUnionId: 'on_owner', chatId: ds.chatId };
+      store.begin(context, 'uncertain_queue_fixture', 'a'.repeat(64));
+      store.update(context, 'uncertain_queue_fixture', { status });
+      // The retry gets the same opaque host ID in a later turn while the
+      // automatic final is already queued. Its fence must move atomically.
+      expect(store.begin({ ...context, turnId: 'om_turn_old' }, 'uncertain_queue_fixture', 'a'.repeat(64)).created).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pending).toEqual({ owned: false, messageId: undefined });
+      expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['final', 'auxiliary', 'other-app', 'other-session', 'other-turn', 'aborted', 'delivered'] as const)('scopes uncertain final lookup across restart (%s)', mode => {
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = { appId: mode === 'other-app' ? 'cli_another' : APP, pluginId: 'reference-reporter',
+      sessionId: mode === 'other-session' ? 'session_another' : ds.session.sessionId,
+      turnId: mode === 'other-turn' ? 'om_another' : 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId,
+      ...(mode === 'auxiliary' ? { responseKind: 'auxiliary' as const } : {}) };
+    store.begin(context, 'scope_uncertain_fixture', 'a'.repeat(64));
+    if (mode === 'delivered') store.update(context, 'scope_uncertain_fixture', { message: { messageId: 'om_completed', kind: 'primary' } });
+    store.update(context, 'scope_uncertain_fixture', { status: mode === 'aborted' || mode === 'delivered' ? mode : 'unknown' });
+    expect(new ProtectedResultStore(config.session.dataDir).hasUncertainFinal(APP, ds.session.sessionId, 'om_turn_old')).toBe(mode === 'final');
+  });
+
+  it.each(['pending', 'unknown'] as const)(
+    'withholds the completed terminal receipt route when a protected final is uncertain (%s)',
+    async status => {
+      vi.useFakeTimers();
+      try {
+        const store = new ProtectedResultStore(config.session.dataDir);
+        const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+          turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+        store.begin(context, 'terminal_route_uncertain_fixture', 'a'.repeat(64));
+        store.update(context, 'terminal_route_uncertain_fixture', { status });
+        const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+          send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+        ds.worker = worker as never;
+        __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+        worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+          turnId: 'om_turn_old', status: 'completed' });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(mocks.patch).not.toHaveBeenCalled();
+        expect(mocks.create).not.toHaveBeenCalled();
+      } finally { vi.useRealTimers(); }
+    },
+  );
+
+  it('posts the completed terminal receipt strip on the same route when protection is settled', async () => {
+    vi.useFakeTimers();
+    try {
+      const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+        send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+      ds.worker = worker as never;
+      __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+      worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', status: 'completed' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.reply).toHaveBeenCalled();
+      const request = mocks.reply.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+      expect(request?.data?.msg_type).toBe('interactive');
+      expect(mocks.create).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['send', 'reply'] as const)('durable automatic %s reuses a protected receipt at provider boundary', async method => {
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+    store.begin(context, 'durable_fixture', 'a'.repeat(64));
+    const complete = () => {
+      store.update(context, 'durable_fixture', { message: { messageId: 'om_completed_durable', kind: 'primary' } });
+      store.update(context, 'durable_fixture', { status: 'delivered' });
+    };
+    const hookContext = { sessionId: ds.session.sessionId, turnId: 'om_turn_old', protectedFinal: true };
+    // Completion happens inside the last awaited authority hook, after the
+    // durable job was formed but before the provider effect.
+    const options = { beforeWrite: async () => { await Promise.resolve(); complete(); } };
+    const id = method === 'send'
+      ? await sendMessage(APP, ds.chatId, 'SYNTHETIC_DUPLICATE', 'text', 'durable_uuid', hookContext, options)
+      : await replyMessage(APP, 'om_source', 'SYNTHETIC_DUPLICATE', 'text', true, 'durable_uuid', hookContext, options);
+    expect(id).toBe('om_completed_durable');
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('rechecks completion after a queued final waits, without replaying its body', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = final(undefined, () => true, 'SYNTHETIC_LATE_DUPLICATE');
+      const store = new ProtectedResultStore(config.session.dataDir);
+      const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+      store.begin(context, 'late_fixture', 'a'.repeat(64));
+      store.update(context, 'late_fixture', { message: { messageId: 'om_protected_late', kind: 'primary' } });
+      store.update(context, 'late_fixture', { status: 'delivered' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pending).toEqual({ owned: true, messageId: 'om_protected_late' });
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['pending', 'unknown'] as const)('blocks an automatic final after an uncertain delivery ID is retried in a new turn (%s)', async status => {
+    const first = { appId: APP, pluginId: 'data-mcp', sessionId: ds.session.sessionId,
+      turnId: 'om_first_uncertain', ownerUnionId: 'on_owner', chatId: ds.chatId };
+    const store = new ProtectedResultStore(config.session.dataDir);
+    store.begin(first, 'cross_turn_uncertain', 'a'.repeat(64));
+    store.update(first, 'cross_turn_uncertain', { status });
+    const restarted = new ProtectedResultStore(config.session.dataDir);
+    expect(restarted.begin({ ...first, turnId: 'om_turn_old' }, 'cross_turn_uncertain', 'a'.repeat(64)).created).toBe(false);
+    expect(restarted.hasUncertainFinal(APP, ds.session.sessionId, 'om_turn_old')).toBe(true);
+    const result = await final(undefined, () => true, 'SYNTHETIC_DUPLICATE_AFTER_CROSS_TURN_RETRY');
+    expect(result.owned).toBe(false);
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it.each(['delivered', 'pending', 'unknown', 'auxiliary', 'other-turn'] as const)('automatic final checks exact protected completion (%s)', async mode => {
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+      turnId: mode === 'other-turn' ? 'om_another' : 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId,
+      ...(mode === 'auxiliary' ? { responseKind: 'auxiliary' as const } : {}) };
+    store.begin(context, 'automatic_fixture', 'a'.repeat(64));
+    store.update(context, 'automatic_fixture', { message: { messageId: 'om_protected_primary', kind: 'primary' } });
+    store.update(context, 'automatic_fixture', { status: mode === 'unknown' ? 'unknown' : mode === 'pending' ? 'pending' : 'delivered' });
+    const result = await final(undefined, () => true, 'SYNTHETIC_DUPLICATE_BODY');
+    expect(result.owned).toBe(!['pending', 'unknown'].includes(mode));
+    expect(mocks.reply).toHaveBeenCalledTimes(['delivered', 'pending', 'unknown'].includes(mode) ? 0 : 1);
+    if (mode === 'delivered') expect(result.messageId).toBe('om_protected_primary');
+  });
+
+  it.each([
+    ['minimax', 'turn_budget_exhausted', false], ['minimax', 'execution_failed', false],
+    ['minimax', 'turn_budget_exhausted', true], ['minimax', 'execution_failed', true],
+    ['atomcode', 'turn_budget_exhausted', false], ['atomcode', 'execution_failed', false],
+  ] as const)(
+    'renders %s %s on the actual reply card and retains it in the result (snapshot: %s)', async (runnerCli, errorCode, snapshot) => {
+      const liveCliId = snapshot ? 'codex' : runnerCli;
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: liveCliId,
+        turnResults: { enabled: true }, replyCardMode: 'legacy' });
+      ds.session.cliId = liveCliId;
+      if (snapshot) ds.session.cliLaunchSnapshot = { cliId: runnerCli } as any;
+      observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', status: 'failed', errorCode }, 1);
+      await new Promise<void>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: 'om_turn_old', content: 'native diagnostic', lastUuid: 'output-failure',
+        turnFailed: true, turnFailureCode: errorCode,
+      }, 'fixture', 0, () => resolve(), () => true, { mode: 'thread', rootMessageId: 'om_source' }));
+      const sent = JSON.parse(mocks.reply.mock.calls.at(-1)![0].data.content);
+      expect(sent.body.elements.find((element: any) => element.element_id === 'botmux_turn_error')?.content).toContain(errorCode);
+      const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+      expect(lookup).toMatchObject({ status: 'ready', result: {
+        execution: { status: 'failed', errorCode }, output: { status: 'unavailable' },
+      } });
+    },
+  );
+  it.each([
+    ['stale_worker', 'stale'],
+    ['delivery_suppressed_for_turn', 'suppressed'],
+    ['trusted_caller_mismatch', 'caller'],
+  ] as const)('rejects trusted delivery with %s before any Lark side effect', async (expected, mode) => {
+    ds.session.turnReplyContexts!.om_turn_old = {
+      target: { mode: 'thread', rootMessageId: 'om_source' },
+      sourceMessageId: 'om_turn_old', senderOpenId: 'ou_requester',
+    };
+    ds.session.replyTargets = { om_turn_old: {
+      rootMessageId: 'om_source', senderOpenId: 'ou_requester', updatedAt: new Date().toISOString(),
+    } };
+    if (mode === 'suppressed') {
+      ds.suppressedFinalOutputTurns = new Map([['om_turn_old', 1]]);
+    }
+    const sent: unknown[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: unknown) => { sent.push(message); return true; },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', {
+      type: 'plugin_result_delivery', requestId: `req_${mode}`,
+      sessionId: mode === 'stale' ? 'sid_stale' : ds.session.sessionId,
+      pluginId: 'reference-reporter', turnId: 'om_turn_old', dispatchAttempt: 1,
+      callerOpenId: mode === 'caller' ? 'ou_other' : 'ou_requester', callerUnionId: 'on_requester',
+      deliveryId: `delivery_${mode}_20261015`, viewToken: 'view_token_abcdefghijklmnopqrstuvwxyz',
+      expiresAt: '2099-10-16T00:00:00.000Z', fileCount: 1, responseKind: 'final',
+    });
+    await waitFor(() => sent.some(message => (message as any)?.type === 'plugin_result_delivery_result'));
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'plugin_result_delivery_result', ok: false, error: expected,
+    }));
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.upload).not.toHaveBeenCalled();
+  });
+
+  it.each([[true, false], [false, false], [true, true]])('requires matching policy and retains partial message kinds (matching=%s, partial=%s)', async (matching, partial) => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.protectedResults = true;
+    ds.workingDir = home;
+    ds.session.turnReplyContexts!.om_turn_old.senderOpenId = 'ou_requester';
+    ds.session.replyTargets = { om_turn_old: {
+      rootMessageId: 'om_source', senderOpenId: 'ou_requester', updatedAt: new Date().toISOString(),
+    } };
+    const store = new PluginResultArtifactStore({ dataDir: config.session.dataDir });
+    mkdirSync(join(home, 'outbound'));
+    if (partial) {
+      writeFileSync(join(home, 'outbound', 'synthetic.xlsx'), 'synthetic');
+      mocks.upload.mockReset().mockResolvedValue({ file_key: 'file_trusted' });
+      mocks.reply.mockImplementation(async input => input.data.msg_type === 'file'
+        ? { code: 0, data: { message_id: 'om_attachment' } }
+        : { code: 230028, msg: 'content rejected' });
+    }
+    const delivery = parseTrustedResultDelivery({ schemaVersion: 1, deliveryId: 'protected_fixture_001',
+      markdown: 'SYNTHETIC_PRIVATE_BODY', ...(partial ? { files: [{ path: 'synthetic.xlsx', name: 'synthetic.xlsx' }] } : {}), ...(matching ? { readPolicy: 'receipt-only' } : {}) }, home);
+    const artifact = store.create({ pluginId: 'reference-reporter', delivery, ownerUnionId: 'on_requester',
+      ownerOpenId: 'ou_requester', larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_old' });
+    const sent: any[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: unknown) => {
+        sent.push(message);
+        // The real worker answers the R12 cross-process call-currentness check.
+        // This EventEmitter mock must emulate that IPC reply; otherwise the
+        // daemon's async authority recheck waits 5s and the delivery result
+        // never reaches the test's short waitFor window.
+        const check = message as { type?: string; requestId?: string };
+        if (check.type === 'plugin_result_delivery_check' && check.requestId) {
+          setImmediate(() => worker.emit('message', {
+            type: 'plugin_result_delivery_check_result', requestId: check.requestId, current: true,
+          }));
+        }
+        return true;
+      },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'plugin_result_delivery', requestId: 'protected_req', sessionId: ds.session.sessionId,
+      pluginId: 'reference-reporter', turnId: 'om_turn_old', callerOpenId: 'ou_requester', callerUnionId: 'on_requester',
+      deliveryId: delivery.deliveryId, viewToken: artifact.viewToken, expiresAt: artifact.expiresAt,
+      fileCount: partial ? 1 : 0, responseKind: 'final', readPolicy: 'receipt-only' });
+    await waitFor(() => sent.some(message => message.type === 'plugin_result_delivery_result'));
+    expect(sent.find(message => message.type === 'plugin_result_delivery_result').ok).toBe(matching && !partial);
+    expect(JSON.stringify(sent)).not.toContain('SYNTHETIC_PRIVATE_BODY');
+    expect(mocks.reply).toHaveBeenCalledTimes(matching ? (partial ? 2 : 1) : 0);
+    if (partial) {
+      worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old', status: 'failed' });
+      await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status === 'ready');
+      const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+      if (lookup?.status !== 'ready') throw new Error('Missing partial receipt');
+      expect(lookup.result.deliveries[0]).toMatchObject({ status: 'partial', messages: [{ kind: 'attachment', messageId: 'om_attachment' }] });
+    }
+    if (matching && !partial) {
+      const body = mocks.reply.mock.calls[0][0].data.content;
+      expect(body).toContain('SYNTHETIC_PRIVATE_BODY');
+      expect(body).not.toContain('/plugin-result-access/');
+      expect(new ProtectedResultStore(config.session.dataDir).isProtected('om_sent')).toBe(true);
+    }
+  });
+
+  it.each([
+    ['sentinel terminal', 'nothing_to_send' as const],
+    ['ordinary terminal', undefined],
+  ])('records trusted plugin delivery before the %s result terminal', async (_label, outputDisposition) => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', brand: 'lark',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.turnReplyContexts!.om_turn_old = {
+      target: { mode: 'thread', rootMessageId: 'om_source' },
+      sourceMessageId: 'om_turn_old', senderOpenId: 'ou_requester',
+    };
+    ds.session.replyTargets = { om_turn_old: {
+      rootMessageId: 'om_source', senderOpenId: 'ou_requester', updatedAt: new Date().toISOString(),
+    } };
+    const sent: unknown[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: unknown) => { sent.push(message); return true; },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    mocks.upload.mockReset().mockResolvedValue({ file_key: 'file_trusted' });
+    mocks.reply.mockImplementation(async input => ({ code: 0, data: {
+      message_id: input.data.msg_type === 'file' ? 'om_attachment' : 'om_primary',
+    } }));
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', {
+      type: 'plugin_result_delivery', requestId: 'req_trusted', sessionId: ds.session.sessionId,
+      pluginId: 'reference-reporter', turnId: 'om_turn_old', callerOpenId: 'ou_requester', callerUnionId: 'on_requester',
+      deliveryId: 'delivery_20261014', viewToken: 'view_token_abcdefghijklmnopqrstuvwxyz',
+      expiresAt: '2099-10-16T00:00:00.000Z', fileCount: 1, responseKind: 'final',
+    });
+    await waitFor(() => sent.some(message => (message as any)?.type === 'plugin_result_delivery_result'));
+    const entryReply = mocks.reply.mock.calls.find(([input]) => input.data.msg_type === 'interactive');
+    const entryCard = JSON.parse(entryReply?.[0].data.content ?? '{}');
+    const entryLinks = entryCard.elements?.[1]?.actions?.[0]?.multi_url;
+    expect(entryLinks?.url).toMatch(/^https:\/\/applink\.larksuite\.com\/client\/web_url\/open\?/);
+    expect(entryLinks?.pc_url).toBe(entryLinks?.url);
+    expect(entryLinks?.android_url).toContain('/plugin-result-access/view_token_abcdefghijklmnopqrstuvwxyz');
+    expect(entryLinks?.ios_url).toBe(entryLinks?.android_url);
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', ...(outputDisposition ? { outputDisposition } : {}) });
+    await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status === 'ready');
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status).toBe('ready');
+    if (lookup?.status !== 'ready') throw new Error('Expected trusted delivery result');
+    expect(lookup.result.output).toEqual({ status: 'unavailable', reason: 'trusted_plugin_delivery' });
+    expect(lookup.result.deliveries).toEqual([{
+      channel: 'im', status: 'delivered', platform: 'lark', chatId: 'oc_source', parentMessageId: 'om_source',
+      messages: [{ kind: 'primary', messageId: 'om_primary' }],
+    }]);
+    expect(JSON.stringify(lookup)).not.toContain('CONFIDENTIAL_BUSINESS_SENTINEL');
+    expect(JSON.stringify(lookup)).not.toContain('result.xlsx');
+  });
+
+  it.each([
+    ['delivered', true],
+    ['failed', false],
+  ])('records a non-leaking %s trusted plugin delivery terminal', async (expectedStatus, primarySucceeds) => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.turnReplyContexts!.om_turn_old = {
+      target: { mode: 'thread', rootMessageId: 'om_source' },
+      sourceMessageId: 'om_turn_old', senderOpenId: 'ou_requester',
+    };
+    ds.session.replyTargets = { om_turn_old: {
+      rootMessageId: 'om_source', senderOpenId: 'ou_requester', updatedAt: new Date().toISOString(),
+    } };
+    const sent: unknown[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: unknown) => { sent.push(message); return true; },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    mocks.reply.mockImplementation(async () => {
+      if (!primarySucceeds) throw new Error('CONFIDENTIAL_PROVIDER_SENTINEL');
+      return { code: 0, data: { message_id: 'om_primary' } };
+    });
+    mocks.upload.mockReset().mockRejectedValue(new Error('/private/CONFIDENTIAL_FILE_SENTINEL.xlsx'));
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', {
+      type: 'plugin_result_delivery', requestId: 'req_failed', sessionId: ds.session.sessionId,
+      pluginId: 'reference-reporter', turnId: 'om_turn_old', callerOpenId: 'ou_requester', callerUnionId: 'on_requester',
+      deliveryId: 'delivery_20261015', viewToken: 'view_token_abcdefghijklmnopqrstuvwxyz',
+      expiresAt: '2099-10-16T00:00:00.000Z', fileCount: 1, responseKind: 'final',
+    });
+    await waitFor(() => sent.some(message => (message as any)?.type === 'plugin_result_delivery_result'));
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'failed' });
+    await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status === 'ready');
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status).toBe('ready');
+    if (lookup?.status !== 'ready') throw new Error('Expected failed trusted delivery result');
+    expect(lookup.result.output.status).toBe('unavailable');
+    expect(lookup.result.deliveries[0]).toEqual({
+      channel: 'im', status: expectedStatus, platform: 'lark', chatId: 'oc_source', parentMessageId: 'om_source',
+      messages: primarySucceeds ? [{ kind: 'primary', messageId: 'om_primary' }] : [],
+      ...(!primarySucceeds ? { reason: 'trusted_plugin_delivery_failed' } : {}),
+    });
+    expect(JSON.stringify(lookup)).not.toMatch(/CONFIDENTIAL|secret\.xlsx|private/);
+    expect(JSON.stringify(sent)).not.toMatch(/CONFIDENTIAL|secret\.xlsx|private/);
+  });
+
+  it.each([
+    ['failed', false],
+  ])('lets a normal successful final replace a %s trusted plugin attempt', async (_status, primarySucceeds) => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.turnReplyContexts!.om_turn_old = {
+      target: { mode: 'thread', rootMessageId: 'om_source' },
+      sourceMessageId: 'om_turn_old', senderOpenId: 'ou_requester',
+    };
+    ds.session.replyTargets = { om_turn_old: {
+      rootMessageId: 'om_source', senderOpenId: 'ou_requester', updatedAt: new Date().toISOString(),
+    } };
+    const sent: unknown[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: unknown) => { sent.push(message); return true; },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    mocks.reply.mockImplementation(async () => {
+      if (!primarySucceeds) throw new Error('CONFIDENTIAL_PROVIDER_SENTINEL');
+      return { code: 0, data: { message_id: 'om_plugin_partial' } };
+    });
+    mocks.upload.mockReset().mockRejectedValue(new Error('/private/CONFIDENTIAL_FILE_SENTINEL.xlsx'));
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', {
+      type: 'plugin_result_delivery', requestId: 'req_recover', sessionId: ds.session.sessionId,
+      pluginId: 'reference-reporter', turnId: 'om_turn_old', callerOpenId: 'ou_requester', callerUnionId: 'on_requester',
+      deliveryId: 'delivery_20261016', viewToken: 'view_token_abcdefghijklmnopqrstuvwxyz',
+      expiresAt: '2099-10-16T00:00:00.000Z', fileCount: 1, responseKind: 'final',
+    });
+    await waitFor(() => sent.some(message => (message as any)?.type === 'plugin_result_delivery_result'));
+
+    mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_fallback_final' } });
+    mocks.upload.mockReset().mockResolvedValue({ file_key: 'unused' });
+    await final({ mode: 'thread', rootMessageId: 'om_source' }, () => true, 'safe fallback answer');
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' });
+    await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status === 'ready');
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'available', content: 'safe fallback answer', source: 'transcript' },
+        deliveries: [{ status: 'delivered', messages: [{ kind: 'primary', messageId: 'om_fallback_final' }] }],
+      },
+    });
+    expect(JSON.stringify(lookup)).not.toMatch(/CONFIDENTIAL|secret\.xlsx|private|om_plugin_partial/);
+  });
+
+  it('keeps ordinary result collection alive when durable delivery is disabled', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', turnResults: { enabled: true } });
+    useOrdinaryOutputDelivery();
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status).toBe('ready');
+  });
+
+  it('clears retained results when the actual terminal adapter sees revoked mode', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', turnResults: { enabled: true } });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    ds.session.vcMeetingReceiver = {} as never;
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    delete ds.session.vcMeetingReceiver;
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+  });
+
+  it('rejects unrelated unsupported turns without clearing an admitted result', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', turnResults: { enabled: true } });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_synthetic', status: 'completed', outputDisposition: 'nothing_to_send' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_synthetic')).toEqual({ status: 'not_found' });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status).toBe('ready');
+  });
+
+  it.each(['vc', 'headless'])('preserves ordinary results after an unadmitted %s session terminates', async mode => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', turnResults: { enabled: true } });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    const other = {
+      ...ds, chatId: 'oc_unsupported', session: { ...ds.session, sessionId: 'sid_unsupported', chatId: 'oc_unsupported',
+        ...(mode === 'vc' ? { vcMeetingReceiver: {} as never } : { headless: true }) },
+    } as DaemonSession;
+    activeSessions.set(activeSessionKey(other), other);
+    observeTurnResultTerminal(other, { type: 'turn_terminal', sessionId: other.session.sessionId,
+      turnId: 'om_never_admitted', status: 'completed', outputDisposition: 'nothing_to_send' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({
+      status: 'ready', result: { output: { content: 'answer' } },
+    });
+    expect(getTurnResultRuntime()?.read(APP, other.session.sessionId, 'om_never_admitted')).toEqual({ status: 'not_found' });
+  });
+
+  it('preserves an earlier ready turn when a new generation terminates an unsupported turn', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', turnResults: { enabled: true } });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    ds.workerGeneration = 2;
+    ds.session.workerGeneration = 2;
+    ds.session.headless = true;
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_new_headless', dispatchAttempt: 1, status: 'completed', outputDisposition: 'nothing_to_send' }, 2);
+    delete ds.session.headless;
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status).toBe('ready');
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_new_headless', 1)).toEqual({ status: 'not_found' });
+  });
+
+  it('rejects terminal facts when daemon and persisted worker generations disagree', () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', turnResults: { enabled: true } });
+    ds.workerGeneration = 2;
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', outputDisposition: 'nothing_to_send' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+    ds.workerGeneration = 1;
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', outputDisposition: 'nothing_to_send' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status).toBe('ready');
+  });
+
+  it('retains the acknowledged final attachment after primary content audit rejection', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    mocks.upload.mockResolvedValue({ file_key: 'file_result' });
+    mocks.reply.mockImplementation(async input => input.data.msg_type === 'file'
+      ? { code: 0, data: { message_id: 'om_overflow' } }
+      : { code: 230028, msg: 'content audit rejected' });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' }, () => true, '完整内容'.repeat(20000));
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.output.status).toBe('unavailable');
+    expect(lookup?.status === 'ready' && lookup.result.deliveries[0]).toMatchObject({
+      status: 'partial', messages: [{ kind: 'attachment', messageId: 'om_overflow' }],
+    });
+  });
+  it('uses the actual worker terminal handler only for an admitted IM input', async () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'traex',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, send: () => true,
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    ds.session.cliId = 'traex';
+    ds.session.status = 'active';
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_synthetic',
+      status: 'completed', outputDisposition: 'nothing_to_send' });
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old',
+      status: 'completed', outputDisposition: 'nothing_to_send' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_synthetic')).toEqual({ status: 'not_found' });
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.source.messageId).toBe('om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.output).toEqual({ status: 'empty' });
+  });
+  it('preserves the original explicit final instead of the subsequent transcript', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    const target = { mode: 'thread' as const, rootMessageId: 'om_source' };
+    await updateTurnReplyCard(ds, 'om_turn_old', {
+      kind: 'final', text: 'already delivered final', card: '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"already delivered final"}]}}', source: 'explicit',
+    }, (body, type, uuid) => sessionReply('oc_source', body, type, APP, 'om_turn_old', { uuid, sourceSessionId: ds.session.sessionId, replyTarget: target }));
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old', status: 'completed' }, 1);
+    const beforeFallback = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(beforeFallback?.status).toBe('not_ready');
+    await final(target, () => true, 'different transcript');
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.output).toEqual({ status: 'unavailable', reason: 'explicit_publication_unproven' });
+    expect(lookup?.status === 'ready' && lookup.result.deliveries[0].status).toBe('unknown');
+  });
+
+  it('collects an acknowledged explicit record from another sender only after the native terminal', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    const store = new TurnReplyCardStore(config.session.dataDir);
+    const key = { larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_old' };
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ds.chatId });
+    await store.update(key, { kind: 'final', text: 'explicit sender final', source: 'explicit',
+      card: '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"explicit sender final"}]}}' }, {
+      beforeEffect: () => {}, render: record => record.finalCard!, send: async () => 'om_explicit',
+      patch: async () => {}, isWithdrawn: () => false,
+    });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old').status).toBe('not_found');
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old', status: 'completed' }, 1);
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status).toBe('not_ready');
+  });
+
+  it.each(['local-headless-example', 'trg_http', 'om_settled_http'])('does not classify %s as an ordinary IM input', turnId => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.turnReplyContexts = { [turnId]: { target: { mode: 'thread', rootMessageId: 'om_source' } } };
+    if (turnId === 'om_settled_http') ds.settledHttpTerminalTurns = new Set([turnId]);
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId,
+      status: 'completed', outputDisposition: 'nothing_to_send' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, turnId)).toEqual({ status: 'not_found' });
+  });
+
+  it('does not treat a synthetic message-shaped turn with a reply context as IM admission', () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.turnReplyContexts = { om_synthetic: { target: { mode: 'thread', rootMessageId: 'om_source' } } };
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_synthetic', status: 'completed', outputDisposition: 'nothing_to_send' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_synthetic')).toEqual({ status: 'not_found' });
+  });
+
+  it('does not import an earlier explicit publication under a newer worker generation', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    const store = new TurnReplyCardStore(config.session.dataDir);
+    const key = { larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_old' };
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: 'om_source' });
+    await store.update(key, { kind: 'final', text: 'previous generation result', source: 'explicit',
+      card: '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"previous generation result"}]}}' }, {
+      beforeEffect: () => {}, render: record => record.finalCard!, send: async () => 'om_previous',
+      patch: async () => {}, isWithdrawn: () => false,
+    });
+    ds.workerGeneration = 2;
+    ds.session.workerGeneration = 2;
+    delete ds.session.turnReplyContexts;
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 2);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+  });
+
+  it('does not export a cached bridge publication as newly acknowledged by the current generation', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    const store = new TurnReplyCardStore(config.session.dataDir);
+    const key = { larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_old' };
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ds.chatId });
+    await store.update(key, { kind: 'final', text: 'answer', source: 'bridge',
+      card: '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"answer"}]}}' }, {
+      beforeEffect: () => {}, render: record => record.finalCard!, send: async () => 'om_cached',
+      patch: async () => {}, isWithdrawn: () => false,
+    });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.output.status).toBe('unavailable');
+    expect(lookup?.status === 'ready' && lookup.result.deliveries[0].status).toBe('unknown');
+  });
+
+  it('retains the acknowledged overflow when the final primary write remains unknown', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    mocks.upload.mockResolvedValue({ file_key: 'file_result' });
+    mocks.reply.mockImplementation(async input => {
+      if (input.data.msg_type === 'file') return { code: 0, data: { message_id: 'om_overflow' } };
+      throw new TopicSendError('TOPIC_SEND_BLOCKED', 'unknown primary response');
+    });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old', status: 'completed' }, 1);
+    {
+      await final({ mode: 'thread', rootMessageId: 'om_source' }, () => true, '完整答复'.repeat(20000));
+      const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+      expect(lookup?.status === 'ready' && lookup.result.output.status).toBe('unavailable');
+      expect(lookup?.status === 'ready' && lookup.result.deliveries[0]).toMatchObject({
+        status: 'partial', messages: [{ kind: 'attachment', messageId: 'om_overflow' }],
+      });
+    }
+  });
+
+  it('returns the complete long answer and the actual independent overflow attachment', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'unified' });
+    mocks.upload.mockResolvedValue({ file_key: 'file_result' });
+    mocks.reply.mockImplementation(async input => ({ code: 0, data: { message_id: input.data.msg_type === 'file' ? 'om_overflow' : 'om_sent' } }));
+    const answer = '完整结果与证据'.repeat(6000);
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old', status: 'completed' }, 1);
+    await final({ mode: 'thread', rootMessageId: 'om_source' }, () => true, answer);
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.output.content).toBe(answer);
+    expect(lookup?.status === 'ready' && lookup.result.deliveries[0].messages).toEqual([
+      { kind: 'primary', messageId: 'om_sent' }, { kind: 'attachment', messageId: 'om_overflow' },
+    ]);
+  });
+
+  it.each(['vc', 'isolated', 'adopted'])('does not collect a final for %s mode', async mode => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy', ...(mode === 'isolated' ? { readIsolation: true } : {}) });
+    if (mode === 'vc') ds.session.vcMeetingReceiver = {} as never;
+    if (mode === 'adopted') ds.adoptedFrom = 'fixture';
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old', status: 'completed' }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+  });
+  it.each(['terminal', 'delivery'])('returns exact ordinary final facts with %s first', async first => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    const terminal = () => observeTurnResultTerminal(ds, {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old',
+      status: 'completed', completedAtMs: 1791849600000, durationMs: 1200,
+    }, 1);
+    if (first === 'terminal') terminal();
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    if (first === 'delivery') terminal();
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status).toBe('ready');
+    if (lookup?.status !== 'ready') throw new Error('Expected ready result');
+    expect(lookup.result.output).toEqual({ status: 'available', format: 'markdown', source: 'transcript', content: 'answer' });
+    expect(lookup.result.deliveries).toEqual([{
+      channel: 'im', status: 'delivered', platform: 'lark', chatId: 'oc_source', parentMessageId: 'om_source',
+      messages: [{ kind: 'primary', messageId: 'om_sent' }],
+    }]);
+  });
+
+  it('does not reinterpret an unavailable target as successful delivery', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, topicUnavailablePolicy: 'stop', replyCardMode: 'legacy' });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed' }, 1);
+    unavailable = true;
+    await final({ mode: 'thread', rootMessageId: 'om_source' });
+    const lookup = getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old');
+    expect(lookup?.status === 'ready' && lookup.result.deliveries[0].status).toBe('failed');
+    expect(lookup?.status === 'ready' && lookup.result.deliveries[0].messages).toEqual([]);
+  });
+  it.each(['thread', 'quote'] as const)('blocks the withdrawn frozen %s target without changing destination', async mode => {
+    unavailable = true;
+    const result = await final({ mode, rootMessageId: 'om_source' });
+    expect(result).toEqual({ owned: false, messageId: undefined });
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(ds.lastBridgeEmittedUuid).toBeUndefined();
+    expect(ds.session.status).toBe('active');
+  }, 30000);
+
+  it.each(['thread', 'quote'] as const)('preserves an available frozen %s target despite a newer live turn', async mode => {
+    expect(await final({ mode, rootMessageId: 'om_source' })).toMatchObject({ owned: true, messageId: 'om_sent' });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.reply.mock.calls[0][0]).toMatchObject({
+      path: { message_id: 'om_source' },
+      data: mode === 'thread' ? { reply_in_thread: true } : {},
+    });
+    if (mode === 'quote') expect(mocks.reply.mock.calls[0][0].data.reply_in_thread).toBeUndefined();
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the original target after provider throttling instead of using the new live target', async () => {
+    mocks.reply.mockImplementationOnce(async () => {
+      unavailable = true;
+      ds.currentReplyTarget = { turnId: 'turn-newer', rootMessageId: 'om_newer' };
+      throw { isAxiosError: true, response: { status: 429 } };
+    });
+    expect(await final({ mode: 'thread', rootMessageId: 'om_source' })).toMatchObject({ owned: false });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.request.mock.calls.every(([r]) => r.url.endsWith('/om_source'))).toBe(true);
+  }, 30000);
+
+  it('freezes the ordinary final target before a daemon retry outlives its turn record', async () => {
+    ds.currentReplyTarget = { turnId: 'om_turn_old', rootMessageId: 'om_source' };
+    mocks.reply.mockImplementationOnce(async () => {
+      unavailable = true;
+      ds.currentReplyTarget = { turnId: 'turn-new', rootMessageId: 'om_new' };
+      throw new Error('temporary connection failure');
+    });
+    expect(await final()).toMatchObject({ owned: false });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.create).not.toHaveBeenCalled();
+  }, 30000);
+
+
+  it.each(['lookup', 'retry'])('rechecks worker ownership before the final reply after %s', async timing => {
+    let owns = true;
+    const read = mocks.request.getMockImplementation()!;
+    if (timing === 'lookup') {
+      mocks.request.mockImplementationOnce(async input => { const result = await read(input); owns = false; return result; });
+    } else {
+      mocks.reply.mockImplementationOnce(async () => {
+        owns = false;
+        throw { isAxiosError: true, response: { status: 429 } };
+      });
+    }
+    await final({ mode: 'thread', rootMessageId: 'om_source' }, () => owns);
+    expect(mocks.reply).toHaveBeenCalledTimes(timing === 'retry' ? 1 : 0);
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(ds.lastBridgeEmittedUuid).toBeUndefined();
+  });
+
+  it.each(['lookup', 'retry'])('rechecks worker ownership before patching an existing reply after %s', async timing => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'unified' });
+    let owns = true;
+    const target = { mode: 'thread' as const, rootMessageId: 'om_source' };
+    await updateTurnReplyCard(ds, 'om_turn_old', { kind: 'progress', text: 'Working' }, (body, type, uuid) =>
+      sessionReply('oc_source', body, type, APP, 'om_turn_old', {
+        uuid, sourceSessionId: ds.session.sessionId, replyTarget: target,
+      }), { owns: () => owns, forceVisible: true });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    mocks.reply.mockClear(); mocks.patch.mockClear(); mocks.request.mockClear();
+    const read = mocks.request.getMockImplementation()!;
+    if (timing === 'lookup') {
+      mocks.request.mockImplementationOnce(async input => { const result = await read(input); owns = false; return result; });
+    } else {
+      mocks.patch.mockImplementationOnce(async () => {
+        owns = false;
+        throw { isAxiosError: true, response: { status: 429 } };
+      });
+    }
+    await final(target, () => owns);
+    expect(mocks.patch).toHaveBeenCalledTimes(timing === 'retry' ? 1 : 0);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps an explicitly unthreaded final at the chat level', async () => {
+    unavailable = true;
+    expect(await final({ mode: 'plain', chatId: 'oc_source' })).toMatchObject({ owned: true });
+    expect(mocks.create).toHaveBeenCalledOnce();
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.request.mock.calls.filter(([r]) => r.url.includes('/im/v1/messages/'))).toHaveLength(0);
+  });
+});
+
+it.each([1, 2])('completion during topic lookup %s prevents an automatic duplicate', async lookupNumber => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  let entered!: () => void;
+  let release!: () => void;
+  const seen = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const previous = mocks.request.getMockImplementation()!;
+  let lookups = 0;
+  mocks.request.mockImplementation(async request => {
+    if (request.method === 'GET' && request.url.includes('/im/v1/messages/') && ++lookups === lookupNumber) {
+      entered(); await gate;
+    }
+    return previous(request);
+  });
+  try {
+    const pending = final(undefined, () => true, 'SYNTHETIC_RACE_DUPLICATE');
+    await seen;
+    vi.setSystemTime(new Date(Date.now() + 30_000));
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+    store.begin(context, 'lookup_race', 'a'.repeat(64));
+    store.update(context, 'lookup_race', { message: { messageId: 'om_already_completed', kind: 'primary' } });
+    store.update(context, 'lookup_race', { status: 'delivered' });
+    release();
+    expect(await pending).toEqual({ owned: true, messageId: 'om_already_completed' });
+    expect(mocks.reply).not.toHaveBeenCalled();
+  } finally { release(); vi.useRealTimers(); }
+}, 15_000);
+
+it.each(['send', 'reply'] as const)('restored durable %s checks exact protected scope at provider boundary', async method => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (const mode of ['completed', 'ordinary', 'auxiliary', 'pending', 'unknown', 'other-session', 'other-turn'] as const) {
+      mocks.create.mockClear(); mocks.reply.mockClear();
+      const store = new ProtectedResultStore(config.session.dataDir);
+      const turn = `om_restore_${method}_${mode}`;
+      const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+        turnId: turn, ownerUnionId: 'on_owner', chatId: ds.chatId,
+        ...(mode === 'auxiliary' ? { responseKind: 'auxiliary' as const } : {}) };
+      store.begin(context, `restore_${mode}`, 'b'.repeat(64));
+      store.update(context, `restore_${mode}`, { message: { messageId: 'om_restored_protected', kind: 'primary' } });
+      const hookContext = { sessionId: mode === 'other-session' ? 'different_session' : ds.session.sessionId,
+        turnId: mode === 'other-turn' ? 'om_different_turn' : turn, ...(mode !== 'ordinary' ? { protectedFinal: true } : {}) };
+      const wire = durableLarkOutboxMessage({ messageId: `outbox_${method}_${mode}`, sessionKey: ds.session.sessionId,
+        larkAppId: APP, target: method === 'send' ? { kind: 'send', chatId: ds.chatId }
+          : { kind: 'reply', messageId: 'om_source', replyInThread: true }, content: 'SYNTHETIC_RESTORED_BODY',
+        providerUuid: `restore_${method}_${mode}`, hookContext });
+      const restored = { ...JSON.parse(JSON.stringify(wire)), state: 'attempting', originEpoch: 1, attempts: 2, updatedAt: Date.now() };
+      const attempt = { record: restored, workerId: 'fixture_worker', claimEpoch: 2, claimUntil: Date.now() + 60_000, attempt: 2 };
+      const result = await deliverDurableLarkOutbox(restored, { attempt, signal: new AbortController().signal },
+        { sendMessage, replyMessage }, { beforeEffect: async () => {
+          await Promise.resolve(); vi.setSystemTime(new Date(Date.now() + 1000));
+          store.update(context, `restore_${mode}`, { status: mode === 'pending' ? 'pending' : mode === 'unknown' ? 'unknown' : 'delivered' });
+        } });
+      if (mode === 'pending' || mode === 'unknown') {
+        expect(result).toEqual({ kind: 'ambiguous', error: 'protected_final_delivery_uncertain' });
+        expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.reply).not.toHaveBeenCalled();
+        continue;
+      }
+      expect(result.kind).toBe('delivered');
+      if (result.kind !== 'delivered') throw new Error('Expected durable receipt');
+      expect(result.receipt.providerMessageId).toBe(mode === 'completed' ? 'om_restored_protected' : 'om_sent');
+      expect(mocks.create.mock.calls.length + mocks.reply.mock.calls.length).toBe(mode === 'completed' ? 0 : 1);
+    }
+  } finally { vi.useRealTimers(); }
+}, 20_000);
+
+it.each(['pending', 'unknown'] as const)('durable outbox rechecks a cross-turn uncertain retry at the provider boundary (%s)', async status => {
+  const store = new ProtectedResultStore(config.session.dataDir);
+  const original = { appId: APP, pluginId: 'data-mcp', sessionId: ds.session.sessionId,
+    turnId: 'om_durable_original', ownerUnionId: 'on_owner', chatId: ds.chatId };
+  store.begin(original, `durable_cross_turn_${status}`, 'c'.repeat(64));
+  store.update(original, `durable_cross_turn_${status}`, { status });
+  const turnId = `om_durable_retry_${status}`;
+  const wire = durableLarkOutboxMessage({ messageId: `outbox_cross_${status}`, sessionKey: ds.session.sessionId,
+    larkAppId: APP, target: { kind: 'send', chatId: ds.chatId }, content: 'SYNTHETIC_DURABLE_CROSS_TURN',
+    providerUuid: `durable_cross_${status}`, hookContext: { sessionId: ds.session.sessionId, turnId, protectedFinal: true } });
+  const restored = { ...JSON.parse(JSON.stringify(wire)), state: 'attempting', originEpoch: 1, attempts: 2, updatedAt: Date.now() };
+  const attempt = { record: restored, workerId: 'fixture_worker', claimEpoch: 2, claimUntil: Date.now() + 60_000, attempt: 2 };
+  const result = await deliverDurableLarkOutbox(restored, { attempt, signal: new AbortController().signal },
+    { sendMessage, replyMessage }, { beforeEffect: async () => {
+      expect(store.begin({ ...original, turnId }, `durable_cross_turn_${status}`, 'c'.repeat(64)).created).toBe(false);
+    } });
+  expect(result).toEqual({ kind: 'ambiguous', error: 'protected_final_delivery_uncertain' });
+  expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.reply).not.toHaveBeenCalled();
+});
+
+describe('explicit reply evidence at the real worker handler', () => {
+  function recoveryHandler(turnId: string) {
+    const store = new RecoveryOutcomeStore(join(home, 'recovery-outcomes'));
+    const record = store.prepare({ appId: APP, sourceSessionId: ds.session.sessionId,
+      failedTurnId: 'om_failed', failedAt: '2026-12-01T00:00:00Z', originalTurnId: 'om_failed',
+      requestId: `request-${turnId}`, turnId, silent: false });
+    store.target(record.id, ds.session.sessionId);
+    ds.session.failedTurnRecovery = { resultId: record.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
+      originalTurnId: 'om_failed', turnId,
+      caller: { requestLarkAppId: APP, requestUserOpenId: 'ou_requester', senderType: 'user' } };
+    __testOnly_setRecoveryOutcomeStore(store);
+    const ref = store.find(APP, ds.session.sessionId, turnId, 1)!;
+    store.terminal(ref, { status: 'completed' });
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    return { worker, store, record, ref, stage: () => recoveryStage(store.read(record.id)!) };
+  }
+
+  it('does not settle the source recovery for a detoured final, but accepts an own-thread final', () => {
+    const h = recoveryHandler('bmx-recovery-detour');
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-detour', messageId: 'om_detoured',
+      responseKind: 'final', terminalCarrier: 'standard_reply_card', attachmentsExpected: 0,
+      deliveryKind: 'detoured_send', targetChatId: 'oc_other', targetRootMessageId: 'om_other',
+      targetSessionId: ds.session.sessionId,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_detoured', kind: 'primary' }] },
+    });
+    expect(h.stage()).toBe('delivery_pending');
+    expect(h.store.read(h.record.id)?.fullyDelivered).not.toBe(true);
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-detour', messageId: 'om_own',
+      responseKind: 'final', terminalCarrier: 'standard_reply_card', attachmentsExpected: 0,
+      deliveryKind: 'current_session_send', targetChatId: ds.chatId,
+      targetRootMessageId: ds.session.rootMessageId, targetSessionId: ds.session.sessionId,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_own', kind: 'primary' }] },
+    });
+    expect(h.stage()).toBe('delivered');
+  });
+
+  it('fails closed for replay markers without attachment evidence and accepts later partial facts', () => {
+    const h = recoveryHandler('bmx-recovery-replay');
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-replay', messageId: 'om_replayed',
+      responseKind: 'final', terminalCarrier: 'standard_reply_card',
+    });
+    expect(h.stage()).toBe('needs_review');
+    expect(h.store.read(h.record.id)?.fullyDelivered).not.toBe(true);
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-replay', messageId: 'om_replayed',
+      responseKind: 'final', attachmentsExpected: 1,
+      deliveryReceipt: { status: 'partial', messages: [
+        { messageId: 'om_replayed', kind: 'primary' }, { messageId: 'om_file', kind: 'attachment' },
+      ] },
+    });
+    expect(h.stage()).toBe('delivery_pending');
+    expect(h.store.read(h.record.id)?.fullyDelivered).not.toBe(true);
+    expect(h.store.read(h.record.id)).toMatchObject({
+      reply: { status: 'delivered', messageIds: ['om_replayed'] },
+      attachments: { status: 'partial', messageIds: ['om_file'] },
+    });
+    h.worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'bmx-recovery-replay', messageId: 'om_replayed',
+      responseKind: 'final', attachmentsExpected: 1,
+      deliveryReceipt: { status: 'delivered', messages: [
+        { messageId: 'om_replayed', kind: 'primary' }, { messageId: 'om_file', kind: 'attachment' },
+      ] },
+    });
+    expect(h.stage()).toBe('delivered');
+  });
+
+  it.each([undefined, 1])('joins explicit delivery and terminal under the same result identity (attempt=%s)', dispatchAttempt => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    const store = new TurnResultStore();
+    setTurnResultRuntime(createTurnResultRuntime({ store, enabled: () => true, eligible: () => true, owns: () => true }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'om_turn_old',
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      messageId: 'om_attempt_reply', responseKind: 'final', attachmentsExpected: 0,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_attempt_reply', kind: 'primary' }] },
+    });
+    observeTurnResultTerminal(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) }, 1);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', dispatchAttempt)).toMatchObject({
+      status: 'ready', result: { execution: { status: 'completed' }, deliveries: [
+        { status: 'delivered', messages: [{ messageId: 'om_attempt_reply', kind: 'primary' }] },
+      ] },
+    });
+  });
+});

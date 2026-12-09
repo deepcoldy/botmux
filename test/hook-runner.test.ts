@@ -17,6 +17,7 @@ import {
   parseHookCommand,
   prepareHookPayload,
   runHookCommandForTest,
+  runGroupJoinCommand,
   type HookConfig,
 } from '../src/services/hook-runner.js';
 
@@ -220,7 +221,7 @@ describe('prepareHookPayload', () => {
   });
 
   it('truncates long text/label in the real optionsPreview field too', () => {
-    // Mirror the path actually emitted by worker-pool.ts tui_prompt
+    // Mirror the shape the retired worker-pool.ts tui_prompt path emitted
     // (`optionsPreview: ...`) — the previous fix only covered the synthetic
     // `options` alias, leaving the production emit shape unredacted.
     const longText = 'p'.repeat(700);
@@ -279,6 +280,45 @@ describe('filterMatches', () => {
 
   it('treats absent filters as a match', () => {
     expect(filterMatches(undefined, { event: 'schedule.fired', chatId: 'oc_1' })).toBe(true);
+  });
+});
+
+describe('runGroupJoinCommand', () => {
+  it('passes the join payload on stdin and BOTMUX_JOIN_* env without leaking secrets', async () => {
+    const script = join(tmpDir, 'join-writer.js');
+    const output = join(tmpDir, 'join.json');
+    writeFileSync(script, `
+      import { writeFileSync } from 'node:fs';
+      let input = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', chunk => { input += chunk; });
+      process.stdin.on('end', () => writeFileSync(process.argv[2], JSON.stringify({ input: JSON.parse(input), env: process.env })));
+    `);
+    process.env.LARK_APP_SECRET = 'super-secret';
+    try {
+      runGroupJoinCommand(`${process.execPath} ${script} ${output}`, {
+        larkAppId: 'cli_app', chatId: 'oc_join', operatorOpenId: 'ou_op',
+      });
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(output) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+      await new Promise(r => setTimeout(r, 50));
+      const got = JSON.parse(readFileSync(output, 'utf-8'));
+      expect(got.input).toMatchObject({ event: 'chat.bot_added', larkAppId: 'cli_app', chatId: 'oc_join', operatorOpenId: 'ou_op' });
+      expect(got.env).toMatchObject({
+        BOTMUX_HOOK_EVENT: 'chat.bot_added',
+        BOTMUX_JOIN_CHAT_ID: 'oc_join',
+        BOTMUX_JOIN_LARK_APP_ID: 'cli_app',
+        BOTMUX_JOIN_OPERATOR_OPEN_ID: 'ou_op',
+      });
+      expect(got.env.LARK_APP_SECRET).toBeUndefined();
+      expect(got.env.BOTMUX_SESSION_ID).toBeUndefined();
+    } finally {
+      delete process.env.LARK_APP_SECRET;
+    }
+  });
+
+  it('never throws on an unparsable command', () => {
+    expect(() => runGroupJoinCommand('bash "unterminated', { larkAppId: 'a', chatId: 'oc_x' })).not.toThrow();
   });
 });
 
@@ -480,7 +520,7 @@ describe('runHookCommandForTest', () => {
 
 // ─── 同步前置校验闸（sync gate hooks） ──────────────────────────────────────
 
-describe('sync gate hooks (prompt.submit)', () => {
+describe('sync gate hooks', () => {
   /** 写一个按参数决定行为的 hook 脚本，返回可直接放进 command 的路径。 */
   function writeHook(name: string, body: string, dir = tmpDir): string {
     const script = join(dir, name);
@@ -525,6 +565,32 @@ describe('sync gate hooks (prompt.submit)', () => {
     gateHooks([{ event: 'prompt.submit', command: '/bin/false', mode: 'async' }]);
     const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
     expect(decision.allowed).toBe(true);
+  });
+
+  it('reports whether a matching sync hook actually adjudicated the event', async () => {
+    gateHooks([{
+      event: 'chat.bot_added',
+      mode: 'sync',
+      command: writeHook('allow-join.js', `console.log(JSON.stringify({ decision: 'allow' }));`),
+      filter: { larkAppId: 'cli_target' },
+    }]);
+    const unmatched = await evaluatePromptGate('chat.bot_added', { larkAppId: 'cli_other' });
+    expect(unmatched).toMatchObject({ allowed: true });
+    expect(unmatched.matched).not.toBe(true);
+
+    const matched = await evaluatePromptGate('chat.bot_added', { larkAppId: 'cli_target' });
+    expect(matched).toMatchObject({ allowed: true, matched: true });
+  });
+
+  it('honours larkAppId compatibility filters for per-bot lifecycle gates', async () => {
+    gateHooks([{
+      event: 'chat.bot_added',
+      mode: 'sync',
+      command: writeHook('deny-target-join.js', `console.log(JSON.stringify({ decision: 'deny' }));`),
+      filter: { lark_app_id: 'cli_target' },
+    }]);
+    expect((await evaluatePromptGate('chat.bot_added', { larkAppId: 'cli_other' })).allowed).toBe(true);
+    expect((await evaluatePromptGate('chat.bot_added', { larkAppId: 'cli_target' })).allowed).toBe(false);
   });
 
   it('denies on a JSON verdict and surfaces the reason to the caller', async () => {
@@ -770,11 +836,13 @@ describe('sync gate hooks (prompt.submit)', () => {
         BOTMUX_HOOKS_JSON: JSON.stringify([
           { event: 'session.start', command: '/bin/true', mode: 'sync' },
           { event: 'prompt.submit', command: '/bin/true', mode: 'sync' },
+          { event: 'chat.bot_added', command: '/bin/true', mode: 'sync' },
         ]),
       },
     });
     expect(hooks.find(h => h.event === 'session.start')?.mode).toBe('async');
     expect(hooks.find(h => h.event === 'prompt.submit')?.mode).toBe('sync');
+    expect(hooks.find(h => h.event === 'chat.bot_added')?.mode).toBe('sync');
   });
 
   it('never runs a sync gate hook a second time as a fire-and-forget notification', async () => {
@@ -856,11 +924,16 @@ describe('sync gate hooks (prompt.submit)', () => {
     gateHooks([{
       event: 'prompt.submit',
       command: writeHook('observer-payload.js', `
-        import { writeFileSync } from 'node:fs';
+        import { writeFileSync, renameSync } from 'node:fs';
         let input = '';
         process.stdin.setEncoding('utf8');
         process.stdin.on('data', c => { input += c; });
-        process.stdin.on('end', () => { writeFileSync(${JSON.stringify(seen)}, input); });
+        process.stdin.on('end', () => {
+          // Existence is the completion signal read by the parent. Publish only
+          // after the entire payload is written, not at open/truncate time.
+          writeFileSync(${JSON.stringify(seen + '.tmp')}, input);
+          renameSync(${JSON.stringify(seen + '.tmp')}, ${JSON.stringify(seen)});
+        });
       `, dir),
     }]);
     await evaluatePromptGate('prompt.submit', { content: 'Z'.repeat(900) });
@@ -950,5 +1023,134 @@ describe('sync gate hooks (prompt.submit)', () => {
 
     const ignored = await runHookCommandForTest(talker, { event: 'prompt.submit' });
     expect(ignored.stdout ?? '').toBe('');
+  });
+});
+
+describe('timed-out hooks that ignore SIGTERM', () => {
+  let dir = '';
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'botmux-hook-sigterm-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  /** 忽略 SIGTERM（`trap ''` 会被 sleep 继承）、睡 1.5s 后写文件的 hook；pid 先落盘。 */
+  function stubbornHook(): { command: string; pidFile: string; doneFile: string } {
+    const script = join(dir, 'stubborn.sh');
+    const pidFile = join(dir, 'pid');
+    const doneFile = join(dir, 'done');
+    writeFileSync(script, `echo $$ > '${pidFile}'\ntrap '' TERM\nsleep 1.5\necho late > '${doneFile}'\n`);
+    return { command: `sh ${script}`, pidFile, doneFile };
+  }
+
+  function alive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  it('SIGKILLs the process group after the grace period, so it never finishes its work', async () => {
+    const hook = stubbornHook();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 200 },
+      { event: 'schedule.fired' },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 2_000));
+    expect(existsSync(hook.doneFile)).toBe(false);
+  });
+
+  /** 外层 sh 不 trap（SIGTERM 即死），里层 sh `trap '' TERM` 后睡 1.5s 再写文件；里层 stdio 全部重定向，
+   *  不占着外层的管道，所以外层一死 'close' 就会来。 */
+  function wrappedHook(): { command: string; innerPidFile: string; doneFile: string } {
+    const inner = join(dir, 'inner.sh');
+    const outer = join(dir, 'outer.sh');
+    const innerPidFile = join(dir, 'inner-pid');
+    const doneFile = join(dir, 'inner-done');
+    writeFileSync(inner, `echo $$ > '${innerPidFile}'\ntrap '' TERM\nsleep 1.5\necho late > '${doneFile}'\n`);
+    writeFileSync(outer, `sh '${inner}' </dev/null >/dev/null 2>&1 &\nwait\n`);
+    return { command: `sh ${outer}`, innerPidFile, doneFile };
+  }
+
+  it('SIGKILLs a SIGTERM-trapping child even when the wrapper shell already died', async () => {
+    const hook = wrappedHook();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 300 },
+      { event: 'schedule.fired' },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 2_000));
+    expect(existsSync(hook.innerPidFile)).toBe(true);
+    expect(existsSync(hook.doneFile)).toBe(false);
+  });
+
+  it('settleAfterExit waits for the whole process group, not just the wrapper', async () => {
+    const hook = wrappedHook();
+    const started = Date.now();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 300 },
+      { event: 'schedule.fired' },
+      { settleAfterExit: true },
+    );
+    expect(result.timedOut).toBe(true);
+    expect(alive(Number(readFileSync(hook.innerPidFile, 'utf8').trim()))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_400);
+  });
+
+  it('settleAfterExit resolves only once the timed-out process is gone', async () => {
+    const hook = stubbornHook();
+    const started = Date.now();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 200 },
+      { event: 'schedule.fired' },
+      { settleAfterExit: true },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.timedOut).toBe(true);
+    expect(alive(Number(readFileSync(hook.pidFile, 'utf8').trim()))).toBe(false);
+    // 超时 + SIGKILL 宽限，远早于 hook 自己睡醒的 1.5s。
+    expect(Date.now() - started).toBeLessThan(1_400);
+  });
+});
+
+describe('timed-out hook whose group is already gone', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('sends no later SIGKILL once SIGTERM emptied the process group (pgid may be reused)', async () => {
+    const kill = vi.spyOn(process, 'kill');
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: '/bin/sleep 5', timeoutMs: 100 },
+      { event: 'schedule.fired' },
+      { settleAfterExit: true },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 600));
+    const sigkills = kill.mock.calls.filter(([, sig]) => sig === 'SIGKILL');
+    expect(kill.mock.calls.some(([, sig]) => sig === 'SIGTERM')).toBe(true);
+    expect(sigkills).toEqual([]);
+  });
+});
+
+describe('group-gone latch against pgid reuse', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('once the group was seen empty at exit, a later "alive" probe (reused pgid) gets no SIGKILL', async () => {
+    const realKill = process.kill.bind(process);
+    let pgid: number | undefined;
+    let reused = false;
+    const sigkills: number[] = [];
+    vi.spyOn(process, 'kill').mockImplementation(((pid: number, sig?: string | number) => {
+      if (sig === 'SIGTERM' && pid < 0 && pgid === undefined) pgid = -pid;
+      if (pgid !== undefined && pid === -pgid && reused) {
+        if (sig === 'SIGKILL') sigkills.push(pid);
+        return true; // 模拟：这个 pgid 已被别的进程组复用，探测会显示「还活着」
+      }
+      return realKill(pid, sig as any);
+    }) as typeof process.kill);
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: '/bin/sleep 5', timeoutMs: 100 },
+      { event: 'schedule.fired' },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 120)); // SIGTERM 已杀掉 sleep、'exit' 已到
+    reused = true;
+    await new Promise(r => setTimeout(r, 400)); // 越过 250ms 的 SIGKILL 宽限
+    expect(pgid).toBeDefined();
+    expect(sigkills).toEqual([]);
   });
 });

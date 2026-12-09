@@ -2,14 +2,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readPluginProcesses, changePluginService } from '../src/core/plugins/supervisor-client.js';
+import { readPluginProcesses, changePluginService, shouldLaunchPluginSupervisor } from '../src/core/plugins/supervisor-client.js';
+import { assertPluginServiceStopped } from '../src/core/plugins/service-manager.js';
+import { readDurableProcessIdentity } from '../src/utils/process-identity.js';
 import {
   pluginSupervisorDir, pluginSupervisorDesiredPath, pluginSupervisorResultPath,
-  pluginSupervisorStatePath, readPluginSupervisorDesired,
+  pluginSupervisorStatePath, readPluginSupervisorDesired, readPluginSupervisorResult,
 } from '../src/core/plugins/supervisor-store.js';
 
 const legacy = vi.hoisted(() => ({ alive: false }));
+const zombiePids = vi.hoisted(() => new Set<number>());
+const identityOverride = vi.hoisted(() => ({ value: undefined as string | undefined | null }));
 vi.mock('../src/core/legacy-pm2-reaper.js', () => ({ liveGodAt: () => legacy.alive }));
+vi.mock('../src/utils/process-identity.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/utils/process-identity.js')>();
+  return {
+    ...actual,
+    isLinuxZombie: (pid: number) => zombiePids.has(pid) || actual.isLinuxZombie(pid),
+    readDurableProcessIdentity: (pid: number) =>
+      identityOverride.value === null ? actual.readDurableProcessIdentity(pid) : identityOverride.value,
+    readFleetDurableProcessIdentity: (pid: number) =>
+      identityOverride.value === null ? actual.readFleetDurableProcessIdentity(pid) : identityOverride.value,
+  };
+});
 
 describe('plugin supervisor lifecycle evidence', () => {
   let home: string;
@@ -17,6 +32,8 @@ describe('plugin supervisor lifecycle evidence', () => {
     home = mkdtempSync(join(tmpdir(), 'plugin-supervisor-state-'));
     vi.stubEnv('HOME', home);
     legacy.alive = false;
+    zombiePids.clear();
+    identityOverride.value = null;
     mkdirSync(pluginSupervisorDir(), { recursive: true });
   });
   afterEach(() => {
@@ -32,6 +49,27 @@ describe('plugin supervisor lifecycle evidence', () => {
       expect(() => readPluginSupervisorDesired()).toThrow();
     },
   );
+
+  it('rejects an unknown persisted environment policy without treating it as legacy inheritance', () => {
+    write(pluginSupervisorDesiredPath(), { revision: 'start', target: 'demo', services: {
+      demo: { running: true, spec: { name: stopped.name, external: { command: '/synthetic/service', envInheritance: 'system-typo' } } },
+    } });
+    expect(() => readPluginSupervisorDesired()).toThrow('plugin_service_env_inheritance_invalid');
+  });
+
+  it('accepts a legacy result without capabilities but rejects a malformed capability list', () => {
+    write(pluginSupervisorResultPath(), { revision: '', pid: process.pid });
+    expect(readPluginSupervisorResult()?.capabilities).toBeUndefined();
+    write(pluginSupervisorResultPath(), { revision: '', pid: process.pid, capabilities: 'external-env-inheritance-v1' });
+    expect(() => readPluginSupervisorResult()).toThrow('plugin_supervisor_invalid_result');
+  });
+
+  it('launches a new host only when no current or proven-live owner exists', () => {
+    expect(shouldLaunchPluginSupervisor(false, false, false)).toBe(true);
+    expect(shouldLaunchPluginSupervisor(false, false, true)).toBe(false);
+    expect(shouldLaunchPluginSupervisor(false, true, false)).toBe(false);
+    expect(shouldLaunchPluginSupervisor(true, false, false)).toBe(false);
+  });
 
   it.each([
     { procs: [{ ...stopped, pid: '123' }] },
@@ -71,5 +109,71 @@ describe('plugin supervisor lifecycle evidence', () => {
     await expect(changePluginService('demo', 'stop')).rejects.toThrow('plugin_legacy_pm2_running');
     expect(existsSync(pluginSupervisorDesiredPath())).toBe(false);
     expect(existsSync(pluginSupervisorStatePath())).toBe(false);
+  });
+
+  it('verifies processStart identity and rejects recycled or zombie PIDs in readPluginProcesses', () => {
+    const selfStart = readDurableProcessIdentity(process.pid);
+    expect(selfStart).toBeTruthy();
+
+    write(pluginSupervisorStatePath(), {
+      procs: [{ name: stopped.name, appId: '', pid: process.pid, processStart: selfStart, status: 'online' }],
+    });
+    expect(readPluginProcesses()).toEqual([expect.objectContaining({
+      name: stopped.name,
+      pid: process.pid,
+      processStart: selfStart,
+      status: 'online',
+    })]);
+
+    // Recycled PID (mismatched processStart): the pid is live but cannot be
+    // proven to be the supervised process, so it is 'unknown' with the pid
+    // retained — never 'stopped', which would let uninstall/update proceed.
+    write(pluginSupervisorStatePath(), {
+      procs: [{ name: stopped.name, appId: '', pid: process.pid, processStart: 'recycled-boot:999', status: 'online' }],
+    });
+    const recycled = readPluginProcesses()[0];
+    expect(recycled.status).toBe('unknown');
+    expect(recycled.pid).toBe(process.pid);
+    expect(recycled.processStart).toBeUndefined();
+    // Fail-closed: uninstall/update must refuse while the live pid is unverified.
+    expect(() => assertPluginServiceStopped('demo', 'update')).toThrow();
+
+    // Zombie PID with matching processStart is treated as stopped
+    zombiePids.add(process.pid);
+    write(pluginSupervisorStatePath(), {
+      procs: [{ name: stopped.name, appId: '', pid: process.pid, processStart: selfStart, status: 'online' }],
+    });
+    const zombie = readPluginProcesses()[0];
+    expect(zombie.status).toBe('stopped');
+    expect(zombie.pid).toBeUndefined();
+    expect(zombie.processStart).toBeUndefined();
+  });
+
+  it('keeps a live PID as unknown (not stopped) when birth identity is temporarily unreadable', () => {
+    const selfStart = readDurableProcessIdentity(process.pid);
+    expect(selfStart).toBeTruthy();
+    write(pluginSupervisorStatePath(), {
+      procs: [{ name: stopped.name, appId: '', pid: process.pid, processStart: selfStart, status: 'online' }],
+    });
+
+    // /proc hiccup, permission blip, unreadable boot id: kill(0) still succeeds
+    // but the durable birth identity cannot be read right now.
+    identityOverride.value = undefined;
+    const unreadable = readPluginProcesses()[0];
+    expect(unreadable.status).toBe('unknown');
+    expect(unreadable.pid).toBe(process.pid);
+    expect(unreadable.processStart).toBeUndefined();
+
+    // Lifecycle protection must stay fail-closed: an unknown-but-live process
+    // cannot be treated as stopped for uninstall/update.
+
+    expect(() => assertPluginServiceStopped('demo', 'uninstall')).toThrow();
+
+    // Recovery: once the identity is readable again and matches, online returns.
+    identityOverride.value = null;
+    const recovered = readPluginProcesses()[0];
+    expect(recovered.status).toBe('online');
+    expect(recovered.pid).toBe(process.pid);
+    expect(recovered.processStart).toBe(selfStart);
   });
 });

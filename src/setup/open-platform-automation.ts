@@ -1,16 +1,9 @@
-/**
- * Feishu Open Platform automation used by `botmux setup`.
- *
- * The primary Feishu path now uses one reusable Web session for the whole flow:
- * create app -> read AppID/AppSecret -> configure scopes/events/redirect ->
- * create and publish a version. The official SDK registerApp device flow stays
- * available as a fallback (notably for Lark international tenants).
- */
+/** Developer-console fallback for setup, platform configuration and permission recovery. */
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { fileURLToPath } from 'node:url';
 import qrcode from 'qrcode-terminal';
 import bundledScopeManifest from './lark-scopes.json' with { type: 'json' };
 // Plain ESM import, deliberately: `--compile` traces it into the binary, while tsc /
@@ -19,6 +12,7 @@ import bundledScopeManifest from './lark-scopes.json' with { type: 'json' };
 import { BOTMUX_APP_ICON_BASE64, BOTMUX_APP_ICON_BYTES } from './app-icon-data.js';
 import { registerBotmuxRedirectUrlCollector, VC_MEETING_BOT_EVENTS } from './verify-permissions.js';
 import { readGlobalConfig } from '../global-config.js';
+import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { platformMachineBaseUrl, publicReverseProxyBaseUrl } from '../platform/binding.js';
 import {
@@ -26,6 +20,28 @@ import {
   VisibilityParseError,
   type VisibilitySuggest,
 } from './open-platform-visibility.js';
+import {
+  resolveAutoApprovedScopes,
+  type ApprovalCandidateScope,
+  type ApprovalCompatibilityOutcome,
+  type ApprovalDeferredScopeBuckets,
+  type DeferredApprovalScope,
+} from './approval-scope-resolver.js';
+
+export type {
+  ApprovalCandidateScope,
+  ApprovalCompatibilityOutcome,
+  ApprovalDeferredScopeBuckets,
+  DeferredApprovalScope,
+} from './approval-scope-resolver.js';
+export {
+  buildApprovalConsoleUrl,
+  deferredScopesToBuckets,
+  describeDeferredScopeGroup,
+  mergeDeferredApprovalScopes,
+  normalizeApprovalDeferredScopes,
+  resolveNextPersistedApprovalDeferredScopes,
+} from './approval-scope-resolver.js';
 
 /**
  * All non-VC events (application identity) that the botmux dispatcher consumes.
@@ -42,6 +58,15 @@ export const BOT_BASELINE_APP_EVENTS = [
   'im.message.reaction.deleted_v1',
 ] as const;
 
+/** 消息编辑事件名（用户「修改」已发送消息时推送）。 */
+export const MESSAGE_UPDATED_EVENT = 'im.message.updated_v1';
+
+/** 消息撤回事件名（撤回已发送消息时推送）。群聊上下文共享据此给记录写 tombstone。 */
+export const MESSAGE_RECALLED_EVENT = 'im.message.recalled_v1';
+
+/** 群解散事件名（群被解散时推给群内每个订阅了它的 bot）。 */
+export const CHAT_DISBANDED_EVENT = 'im.chat.disbanded_v1';
+
 /**
  * Best-effort app events: subscribed alongside the baseline but NEVER part of
  * the fail-closed verification (missingBaselineEvents / MANAGED_VERIFIED_EVENT_COUNT).
@@ -53,6 +78,19 @@ export const BOT_BASELINE_APP_EVENTS = [
 export const BOT_OPTIONAL_APP_EVENTS = [
   'im.chat.member.user.added_v1',
   'im.chat.member.user.deleted_v1',
+  // 消息编辑（修改已发送消息，典型场景：发出时没 @ bot，编辑补 @ 后期望触发任务）。
+  // 放 OPTIONAL 而非 BASELINE：① dispatcher 对缺订阅天然静默降级（只是编辑补 @ 不生效，
+  // 不影响收消息主链路）；② 不增加 MANAGED_VERIFIED_EVENT_COUNT，避免把存量 bot 已落账
+  // 的 managed activation 校验打回。新建 bot 会随清单一起订阅；存量 bot 由启动时的
+  // ensureMessageUpdatedEventSubscribed 经缓存开放平台登录态增量补订阅。
+  MESSAGE_UPDATED_EVENT,
+  // 消息撤回：只服务群聊上下文共享的 tombstone，缺订阅时记录里撤回的消息会一直保留
+  //（dispatcher 对缺订阅同样静默降级）。存量 bot 由启动时的
+  // ensureMessageRecalledEventSubscribed 增量补订阅，并返回是否覆盖的状态。
+  MESSAGE_RECALLED_EVENT,
+  // 群解散：结束本 bot 在该群的会话。缺订阅时会话一直挂着，直到 daemon 重启时对账关闭。
+  // 存量 bot 由启动时的 ensureChatDisbandedEventSubscribed 增量补订阅。
+  CHAT_DISBANDED_EVENT,
 ] as const;
 
 /** 缺了它 daemon 完全收不到消息——回读确认失败时整个自动配置 fail-closed。 */
@@ -122,6 +160,16 @@ export interface OpenPlatformScopeEntry {
   id: string;
   name: string;
   bucket?: 'tenant' | 'user';
+  /** Per-bucket sensitivity level from `scopeType2ScopeLevel` (`'2'`=tenant, `'1'`=user; 3=免审, 4=需审). */
+  tenantLevel?: number;
+  userLevel?: number;
+  /** Fallback top-level sensitivity level from `levels[0]`. */
+  level?: number;
+  /** Per-bucket grant/draft status from `scopeType2ScopeStatus` (0=unapplied, 1=draft, 3=auditing, 5=online, 6=auto-draft). */
+  tenantStatus?: number;
+  userStatus?: number;
+  status?: number;
+  desc?: string;
 }
 
 export interface MappedScopeIds {
@@ -169,11 +217,13 @@ export interface OpenPlatformPrivilegeState {
 export type OpenPlatformAutomationResult =
   | {
       ok: true;
-      sessionFile: string;
-      sessionSource: FeishuWebSessionSource;
-      cookieCount: number;
+      sessionFile?: string;
+      sessionSource?: FeishuWebSessionSource;
+      cookieCount?: number;
       scopeCount: number;
       skippedScopeCount: number;
+      /** 清单里有、但当前租户开放平台目录中不存在而被跳过的权限名（按 token 类型分桶）。 */
+      skippedScopes?: { tenant: string[]; user: string[] };
       scopeWarning?: string;
       /**
        * 自动填好的「权限可访问的数据范围」条数（填成「与应用的可用范围一致」）。
@@ -185,9 +235,15 @@ export type OpenPlatformAutomationResult =
       privilegeRangeWarning?: string;
       subscribedEventCount: number;
       eventWarning?: string;
-      /** 回读后仍缺失的 VC 会议事件。普通建 bot 不阻断,VC listener 保存前必须为空。 */
+      /**
+       * 回读后仍缺失的 VC 会议事件。普通建 bot 不阻断,VC listener 保存前必须为空。
+       * Lark 注册路径的应用信息接口不返回 event 字段,此时为空并由 eventWarning 说明未能回读。
+       */
       missingVcEvents: string[];
-      /** 回读确认事件接收方式已是长连接(ok:true 时恒为 true,显式带回供门函数统一判定)。 */
+      /**
+       * 回读确认事件接收方式已是长连接(ok:true 时恒为 true,显式带回供门函数统一判定)。
+       * 例外同上:Lark 注册路径回读不到 event 时为 true,以 eventWarning 标明未确认。
+       */
       eventModeReady: boolean;
       /**
        * redirect 白名单是否写成功。白名单缺失 = authorize 直接 20029 硬失败
@@ -226,6 +282,23 @@ export type OpenPlatformAutomationResult =
       approvalAutoPassed?: boolean;
       /** 需要真人审批时，那些审批人的姓名（抄送人不算——抄送只知会、不阻塞）。 */
       approvalHumanApprovers?: string[];
+      /**
+       * 提交后回读，这一版**停在「审核中」**（等企业管理员审批；已留出免审自动通过的几秒）。
+       * 这是**事实**，优先于 {@link approvalAutoPassed} 那个**预判**：实测审批预览写着
+       * 「仅协作者免审策略 · 自动通过」的版本照样卡在审核中几个小时。审核通过前新权限
+       * 不生效，调用方必须如实说「在等企业管理员审核」，不能报「已发布 / 已生效」。
+       */
+      versionPendingReview?: boolean;
+      /** 停在审核中的那一版的版本号（console `appVersion`，形如 1.0.11；读不到时缺省）。 */
+      pendingReviewAppVersion?: string;
+      /** 因触发企业审批而被草稿态自动跳过、留待用户按需手动开通的权限清单。 */
+      approvalDeferredScopes?: DeferredApprovalScope[];
+      /** 为避开企业审批而自动关闭了应用的「刷新 user_access_token」开关。 */
+      approvalDisabledRefreshToken?: boolean;
+      /** 审批兼容自动排查的结构化诊断结果（仅在初始预判需人工审批时有值）。 */
+      approvalCompatibility?: ApprovalCompatibilityOutcome;
+      /** 平台处理完成，但本地 approvalDeferredScopes 持久化失败；--json 必须显式暴露。 */
+      approvalDeferredPersistWarning?: string;
     }
   | {
       ok: false;
@@ -234,6 +307,7 @@ export type OpenPlatformAutomationResult =
         | 'missing_session'
         | 'invalid_session'
         | 'login_failed'
+        | 'aborted'
         | 'qr_expired'
         | 'timeout'
         | 'missing_csrf'
@@ -270,6 +344,15 @@ export type OpenPlatformAutomationResult =
       verifiedEventCount?: number;
       /** Exact published version ACK, preserved across later scope propagation failure. */
       versionId?: string;
+      /** 提交结果未知/失败时仍需保留的审批兼容结果，供调用方防止回灌已删减权限。 */
+      approvalDeferredScopes?: DeferredApprovalScope[];
+      approvalDisabledRefreshToken?: boolean;
+      approvalCompatibility?: ApprovalCompatibilityOutcome;
+      /** 审批预判状态（成功解析并已见证时可能为 true；失败不等于 false）。 */
+      approvalAutoPassed?: boolean;
+      approvalHumanApprovers?: string[];
+      /** 平台处理完成或结果未知时，本地暂缓记录仍落盘失败。 */
+      approvalDeferredPersistWarning?: string;
       /**
        * `app_under_review` 专用：当前那个**待审版本**的 id（读不到时 undefined）。
        * 只用于上层「同一个待审版本别重复打扰管理员」的节流 key —— undefined 时上层
@@ -294,14 +377,16 @@ export interface OpenPlatformAutomationOptions {
    * 「这个 app 是本次流程刚刚创建出来的」。**只有** setup / onboarding 的建应用链路
    * 能传 true。
    *
-   * 唯一作用：允许 redirect 白名单在**读不到线上现值时**退化成覆盖写。刚建的应用
-   * 白名单必然为空，覆盖不掉任何用户条目；对存量应用盲写则会静默清掉用户手配的
-   * 回调地址（见 {@link WriteRedirectWhitelistOptions.allowBlindWrite}）。
+   * 用于首次发版。网页直接创建的新应用默认允许在白名单不可读时写入初始地址。
+   * 已经过官方确认页或 OpenAPI 写入的应用应禁用这项默认授权。
    * 权限自愈 / VC 事件补订阅 / 批量修复这些跑在存量应用上的链路一律不传。
    */
   appJustCreated?: boolean;
+  allowBlindRedirectWrite?: false;
   fetchImpl?: typeof fetch;
   scopeManifest?: ScopeManifest;
+  redirectAlreadyConfigured?: boolean;
+  redirectOnly?: boolean;
   /**
    * 调用方已经确知**当前已授权**的 scope 名字集合，**按 token 类型分桶**（来自
    * tenant-token `application/v6` 的 scope 列表，见 event-dispatcher 的
@@ -320,17 +405,40 @@ export interface OpenPlatformAutomationOptions {
    * 与 name 不可直接比，故差集只能在 mapped 之前的 name 空间做。
    */
   grantedScopeNames?: { tenant: string[]; user: string[] };
+  /**
+   * 明确排除不申请的权限（例如在 `1.0.0` 建应用阶段已确认会触发审批并跳过的权限，
+   * `1.0.1` 不应把它们再加回来重撞一遍审批）。按 tenant / user 分桶。
+   */
+  excludeScopes?: ApprovalDeferredScopeBuckets;
+  /**
+   * 提交前若审批预判命中真人审批，是否在草稿态自动分组/二分排查并避开需审权限，
+   * 以免阻断新 bot 注册。缺省在 `appJustCreated === true` 时开启。
+   */
+  autoAvoidApproval?: boolean;
+  /** 草稿态审批排查的最大 `approval_nodes/get` 探测次数上限（测试可调小）。 */
+  approvalMaxProbes?: number;
   pollIntervalMs?: number;
   maxWaitMs?: number;
+  /**
+   * 回调白名单恢复流程的总截止时间（毫秒），缺省仍为 15 秒。
+   * 调用方可传更紧的预算；测试也用它验证在飞请求的取消。
+   */
+  redirectWriteTimeoutMs?: number;
+  /**
+   * 提交版本后回读到「审核中」时，再隔多久各复查一次（毫秒），用来等免审版本的自动通过
+   * （实测提交到上线约 2 秒）。缺省 {@link DEFAULT_REVIEW_SETTLE_DELAYS_MS}；测试传 `[]`。
+   */
+  reviewSettleDelaysMs?: readonly number[];
   onQrCode?: (info: { qrText: string; qrPayload: string }) => void | Promise<void>;
   /** Emitted once only after Feishu reports this exact QR as scanned. */
   onQrScanConfirmed?: (info: { confirmedAt: number }) => void | Promise<void>;
   onStatus?: (message: string) => void | Promise<void>;
+  signal?: AbortSignal;
 }
 
 
 export type FeishuWebSessionSource = 'botmux_cache' | 'qr_login' | 'bytedcli_fallback';
-export type FeishuWebSessionFailureReason = 'login_failed' | 'qr_expired' | 'timeout' | 'network' | 'invalid_session';
+export type FeishuWebSessionFailureReason = 'login_failed' | 'aborted' | 'qr_expired' | 'timeout' | 'network' | 'invalid_session';
 
 export type FeishuWebSessionPrepareResult =
   | {
@@ -367,6 +475,7 @@ export interface FeishuWebSessionOptions {
   /** Emitted once only after polling observes Feishu status=2 for this QR. */
   onQrScanConfirmed?: (info: { confirmedAt: number }) => void | Promise<void>;
   onStatus?: (message: string) => void | Promise<void>;
+  signal?: AbortSignal;
 }
 
 export type FeishuOpenPlatformSessionInspectionResult =
@@ -512,13 +621,13 @@ export function mapManifestScopesToOpenPlatformIds(
   manifest: ScopeManifest,
   catalog: OpenPlatformScopeEntry[],
 ): MappedScopeIds {
-  const tenant = uniqueStrings(manifest.scopes?.tenant ?? []);
-  const user = uniqueStrings(manifest.scopes?.user ?? []);
+  const tenant = mapScopeIds(uniqueStrings(manifest.scopes?.tenant ?? []), catalog, 'tenant');
+  const user = mapScopeIds(uniqueStrings(manifest.scopes?.user ?? []), catalog, 'user');
   return {
-    tenantScopeIds: mapScopeIds(tenant, catalog, 'tenant').ids,
-    userScopeIds: mapScopeIds(user, catalog, 'user').ids,
-    missingTenantScopes: mapScopeIds(tenant, catalog, 'tenant').missing,
-    missingUserScopes: mapScopeIds(user, catalog, 'user').missing,
+    tenantScopeIds: tenant.ids,
+    userScopeIds: user.ids,
+    missingTenantScopes: tenant.missing,
+    missingUserScopes: user.missing,
   };
 }
 
@@ -793,15 +902,237 @@ async function narrowRequiredPrivilegeRanges(
   return needFill.length;
 }
 
-export function buildScopeUpdatePayload(appId: string, mapped: Pick<MappedScopeIds, 'tenantScopeIds' | 'userScopeIds'>) {
+export function buildScopeUpdatePayload(
+  appId: string,
+  mapped: Pick<MappedScopeIds, 'tenantScopeIds' | 'userScopeIds'>,
+  operation: 'add' | 'del' = 'add',
+) {
   return {
     clientId: appId,
     appScopeIDs: mapped.tenantScopeIds,
     userScopeIDs: mapped.userScopeIds,
     scopeIds: [],
-    operation: 'add',
+    operation,
     isDeveloperPanel: true,
   };
+}
+
+function candidatesToMappedScopeIds(
+  scopes: readonly ApprovalCandidateScope[],
+): Pick<MappedScopeIds, 'tenantScopeIds' | 'userScopeIds'> {
+  return {
+    tenantScopeIds: uniqueStrings(scopes.filter(s => s.bucket === 'tenant').map(s => s.id)),
+    userScopeIds: uniqueStrings(scopes.filter(s => s.bucket === 'user').map(s => s.id)),
+  };
+}
+
+function findCatalogEntry(
+  catalog: readonly OpenPlatformScopeEntry[],
+  scopeName: string,
+  bucket: 'tenant' | 'user',
+): OpenPlatformScopeEntry | undefined {
+  return (
+    catalog.find(entry => entry.name === scopeName && entry.bucket === bucket) ??
+    catalog.find(entry => entry.name === scopeName && entry.bucket === undefined)
+  );
+}
+
+function catalogEntryLevel(entry: OpenPlatformScopeEntry, bucket: 'tenant' | 'user'): number | undefined {
+  const bucketLevel = bucket === 'tenant' ? entry.tenantLevel : entry.userLevel;
+  return bucketLevel ?? entry.level;
+}
+
+function catalogEntryStatus(entry: OpenPlatformScopeEntry, bucket: 'tenant' | 'user'): number | undefined {
+  // 服务端返回了分桶状态 map（scopeType2ScopeStatus）时，map 里缺另一桶键即表示该桶
+  // 尚未申请，绝不回落读顶层聚合 status（否则 tenant=5 的双桶权限会误判成 user=5）。
+  if (entry.tenantStatus !== undefined || entry.userStatus !== undefined) {
+    return bucket === 'tenant' ? entry.tenantStatus : entry.userStatus;
+  }
+  return entry.status;
+}
+
+/** Collect scopes currently staged in an uncommitted draft (status 1=draft or 6=auto-draft, excluding online status 5). */
+function buildDraftStagedApprovalCandidates(
+  catalog: readonly OpenPlatformScopeEntry[],
+): ApprovalCandidateScope[] {
+  const out: ApprovalCandidateScope[] = [];
+  const seen = new Set<string>();
+  const isDraft = (st: number | undefined): boolean => st === 1 || st === 6;
+  const push = (bucket: 'tenant' | 'user', entry: OpenPlatformScopeEntry): void => {
+    const key = `${bucket}:${entry.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      bucket,
+      name: entry.name,
+      id: entry.id,
+      level: catalogEntryLevel(entry, bucket),
+      ...(entry.desc ? { desc: entry.desc } : {}),
+    });
+  };
+  for (const entry of catalog) {
+    if (entry.bucket === 'tenant' || entry.bucket === 'user') {
+      if (isDraft(catalogEntryStatus(entry, entry.bucket))) push(entry.bucket, entry);
+      continue;
+    }
+    if (entry.tenantStatus !== undefined || entry.userStatus !== undefined) {
+      if (isDraft(entry.tenantStatus)) push('tenant', entry);
+      if (isDraft(entry.userStatus)) push('user', entry);
+    } else if (isDraft(entry.status)) {
+      if (entry.tenantLevel !== undefined) push('tenant', entry);
+      if (entry.userLevel !== undefined) push('user', entry);
+      if (entry.tenantLevel === undefined && entry.userLevel === undefined) push('tenant', entry);
+    }
+  }
+  return out;
+}
+
+/** Merge two candidate lists by (bucket, id), preserving first occurrence. */
+function mergeApprovalCandidates(
+  primary: readonly ApprovalCandidateScope[],
+  extra: readonly ApprovalCandidateScope[],
+): ApprovalCandidateScope[] {
+  const out: ApprovalCandidateScope[] = [];
+  const seen = new Set<string>();
+  for (const item of [...primary, ...extra]) {
+    const key = `${item.bucket}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Per-appId mutual exclusion across both same-process callers (e.g. startup
+ * checkRequiredScopes + ensureVcMeetingEventsSubscribed) and cross-process
+ * callers (CLI / Dashboard / daemon) so concurrent writes cannot pollute an
+ * uncommitted Feishu console draft mid-bisection before `publish/commit`.
+ */
+const openPlatformAppQueues = new Map<string, Promise<void>>();
+const openPlatformAppLockContext = new AsyncLocalStorage<string>();
+
+/**
+ * Serialize one app's draft mutation AND its approvalDeferredScopes persistence.
+ * The async-context reentrant fast path lets callers wrap `automateOpenPlatformSetup`
+ * together with result persistence without deadlocking on the lock it takes internally.
+ */
+export async function withOpenPlatformAppLock<T>(appId: string, fn: () => Promise<T>): Promise<T> {
+  if (openPlatformAppLockContext.getStore() === appId) return fn();
+  const prev = openPlatformAppQueues.get(appId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(resolve => { release = resolve; });
+  const tail = prev.then(() => next);
+  openPlatformAppQueues.set(appId, tail);
+  await prev;
+  try {
+    return await openPlatformAppLockContext.run(appId, async () => {
+      const safeId = appId.replace(/[^A-Za-z0-9_-]/g, '_');
+      const lockDir = join(homedir(), '.botmux', 'data', 'locks');
+      let canFileLock = false;
+      try {
+        mkdirSync(lockDir, { recursive: true });
+        canFileLock = true;
+      } catch {
+        // Read-only / restricted filesystem: retain in-process FIFO exclusion.
+      }
+      if (!canFileLock) return await fn();
+      return await withFileLock(join(lockDir, `open-platform-${safeId}`), fn, { maxWaitMs: 120_000 });
+    });
+  } finally {
+    release();
+    if (openPlatformAppQueues.get(appId) === tail) {
+      openPlatformAppQueues.delete(appId);
+    }
+  }
+}
+
+/** Collect newly staged candidate scopes for draft-time approval resolution (skipping already-online status=5 scopes). */
+function buildApprovalCandidatesForManifest(
+  manifest: ScopeManifest,
+  catalog: readonly OpenPlatformScopeEntry[],
+): ApprovalCandidateScope[] {
+  const out: ApprovalCandidateScope[] = [];
+  const pushBucket = (names: readonly string[], bucket: 'tenant' | 'user'): void => {
+    for (const name of uniqueStrings([...names])) {
+      const entry = findCatalogEntry(catalog, name, bucket);
+      if (!entry) continue;
+      // Do not touch scopes that were already granted & online (status=5) before this run.
+      if (catalogEntryStatus(entry, bucket) === 5) continue;
+      out.push({
+        bucket,
+        name,
+        id: entry.id,
+        level: catalogEntryLevel(entry, bucket),
+        ...(entry.desc ? { desc: entry.desc } : {}),
+      });
+    }
+  };
+  pushBucket(manifest.scopes?.tenant ?? [], 'tenant');
+  pushBucket(manifest.scopes?.user ?? [], 'user');
+  return out;
+}
+
+/** Extract currently staged (non-zero status) template scopes from `scope/all` for `1.0.0` approval resolution. */
+function buildApprovalCandidatesFromActiveCatalog(
+  catalog: readonly OpenPlatformScopeEntry[],
+): ApprovalCandidateScope[] {
+  const out: ApprovalCandidateScope[] = [];
+  const seen = new Set<string>();
+  const add = (bucket: 'tenant' | 'user', entry: OpenPlatformScopeEntry): void => {
+    const key = `${bucket}:${entry.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      bucket,
+      name: entry.name,
+      id: entry.id,
+      level: catalogEntryLevel(entry, bucket),
+      ...(entry.desc ? { desc: entry.desc } : {}),
+    });
+  };
+  for (const entry of catalog) {
+    if (entry.bucket === 'tenant' || entry.bucket === 'user') {
+      const st = catalogEntryStatus(entry, entry.bucket);
+      if (st === undefined || st !== 0) add(entry.bucket, entry);
+      continue;
+    }
+    if (entry.tenantStatus !== undefined || entry.userStatus !== undefined) {
+      if (entry.tenantStatus !== undefined && entry.tenantStatus !== 0) add('tenant', entry);
+      if (entry.userStatus !== undefined && entry.userStatus !== 0) add('user', entry);
+    } else if (entry.status !== undefined && entry.status !== 0) {
+      if (entry.tenantLevel !== undefined) add('tenant', entry);
+      if (entry.userLevel !== undefined) add('user', entry);
+      if (entry.tenantLevel === undefined && entry.userLevel === undefined) add('tenant', entry);
+    }
+  }
+  return out;
+}
+
+async function readAllowRefreshTokenBestEffort(
+  postJson: OpenPlatformPostJson,
+  appId: string,
+): Promise<boolean | undefined> {
+  try {
+    const payload = await postJson(`/developers/v1/safe_setting/${appId}`, {});
+    const root = asRecord(payload);
+    const wrapped = asRecord(root.data);
+    const data = Object.keys(wrapped).length > 0 ? wrapped : root;
+    return typeof data.allowRefreshToken === 'boolean' ? data.allowRefreshToken : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeAllowRefreshToken(
+  postJson: OpenPlatformPostJson,
+  appId: string,
+  allowRefreshToken: boolean,
+): Promise<void> {
+  await postJson(`/developers/v1/safe_setting/update/${appId}`, {
+    clientId: appId,
+    allowRefreshToken,
+  });
 }
 
 export function buildSafeSettingPayload(appId: string, extraRedirectUrls: string[] = []) {
@@ -884,14 +1215,18 @@ export function extractOpenPlatformRedirectUrls(payload: unknown): string[] | nu
 }
 
 /** `automateOpenPlatformSetup` 内联 postJson / `OpenPlatformApiClient.postJson` 的公共形状。 */
-export type OpenPlatformPostJson = (path: string, body?: unknown) => Promise<unknown>;
+export interface OpenPlatformPostOptions {
+  signal?: AbortSignal;
+}
+
+export type OpenPlatformPostJson = (path: string, body?: unknown, options?: OpenPlatformPostOptions) => Promise<unknown>;
 
 export interface RedirectWhitelistWriteResult {
   /**
    * • `unchanged`          — 幂等短路没发写请求
    * • `updated`            — 写了全集
    * • `updated_fallback`   — 全集被拒、退到最小集
-   * • `skipped_unreadable` — 读不到线上现值且未获盲写授权 → **一次写请求都没发**
+   * • `skipped_unreadable` — 本轮读不到现值，未继续写入；早前可能已提交，见 mutationSubmitted
    */
   status: 'unchanged' | 'updated' | 'updated_fallback' | 'skipped_unreadable';
   /** 线上现有白名单（读不出来时为 null）。 */
@@ -900,6 +1235,8 @@ export interface RedirectWhitelistWriteResult {
   redirectUrls: string[];
   /** `skipped_unreadable` 时的人话说明，由调用方记成 warning。 */
   warning?: string;
+  /** 已有写入 ACK，或写入结果未知；不能据此走「无变更」发版短路。 */
+  mutationSubmitted?: boolean;
 }
 
 /**
@@ -916,9 +1253,9 @@ export interface RedirectWhitelistWriteResult {
  * `updated_fallback` 会漏条（最小集 = 线上现值 ∪ 本机回调，超出这个范围的 wanted 都被
  * 丢了），但兜底集的构成一旦调整，只有「拿 wanted 对一遍实际结果」这条判据不会跟着错。
  *
- * ⚠️ `skipped_unreadable`（读不到线上现值 → 一次写请求都没发）**不走这条路**：它是
- * 「没写」而不是「写漏了」，两者的下一步完全不同（前者要先修登录态/权限，后者去后台
- * 补地址），由两个调用方各自单独特判并给出区分开的措辞。
+ * ⚠️ `skipped_unreadable`（本轮读不到线上现值）**不走这条路**：不能从空数组推断
+ * 地址缺失。它可能来自零写入，也可能是先前已提交却无法确认；调用方以
+ * `mutationSubmitted` 保留发版判断，并用 warning 区分下一步。
  */
 export function missingRedirectUrls(wanted: string[], written: string[]): string[] {
   const live = new Set(written);
@@ -926,6 +1263,8 @@ export function missingRedirectUrls(wanted: string[], written: string[]): string
 }
 
 export interface WriteRedirectWhitelistOptions {
+  /** 整个读→合并→写→回读及恢复流程的截止时间，默认 15 秒。 */
+  timeoutMs?: number;
   /**
    * 允许「读不出线上现值时直接全量覆盖写」。
    *
@@ -957,10 +1296,13 @@ export interface WriteRedirectWhitelistOptions {
  * `<origin>/app`，可对任意 appId 调用），而不是 `automateOpenPlatformSetup` 里那份
  * referer 绑死单个 appId 的内联 postJson。
  *
- * 写失败时**只在「URL 被 console 判非法」这一类错误上**兜底重试一次「线上现值 ∪
+ * 瞬态写入失败会在总截止时间内恢复至多两轮，每轮先重新读取现值再合并写；
+ * 写成功后必须读回确认。尚未提交写入时，读现值遇到网络抖动、HTTP 5xx 或 10008 也按同一退避重读；
+ * 截止时间内始终读不回就保持零写入。权限/登录拒绝不重试，创建/发布等其它 POST 不受影响。
+ * **只在「URL 被 console 判非法」这一类错误上**兜底写一次「线上现值 ∪
  * 127.0.0.1 那条」：`wanted` 里某条 URL 的格式被拒时整批会一起失败，最小集能保住
- * 最核心的粘贴回调链路。网络抖动 / 403 鉴权失败不做第二次改写（见
- * {@link isRedirectUrlRejectedError}）。两次都失败才抛出，由调用方记成 warning
+ * 最核心的粘贴回调链路。网络抖动 / 403 鉴权失败不触发最小集兜底（见
+ * {@link isRedirectUrlRejectedError}）；瞬态恢复由外层重读后合并完成。兜底仍失败则抛出，由调用方记成 warning
  * （不阻断建 bot）。
  */
 export async function writeRedirectWhitelist(
@@ -969,8 +1311,150 @@ export async function writeRedirectWhitelist(
   wanted: string[] = collectBotmuxRedirectUrls(),
   options: WriteRedirectWhitelistOptions = {},
 ): Promise<RedirectWhitelistWriteResult> {
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const deadline = setTimeout(() => controller.abort(new Error('回调白名单配置超时')), timeoutMs);
+  deadline.unref?.();
+  const wantedSet = new Set(uniqueStrings(wanted));
+  const preserved = new Set<string>();
+  let mutationSubmitted = false;
+  const boundedPostJson: OpenPlatformPostJson = async (path, body) => {
+    controller.signal.throwIfAborted();
+    const update = path === `/developers/v1/safe_setting/update/${appId}`;
+    if (update) {
+      const urls = asRecord(body).redirectURL;
+      for (const url of uniqueStrings(Array.isArray(urls) ? urls.filter((item): item is string => typeof item === 'string') : [])) {
+        if (!wantedSet.has(url)) preserved.add(url);
+      }
+    }
+    let result: unknown;
+    try {
+      result = await postJson(path, body, { signal: controller.signal });
+      if (update) mutationSubmitted = true;
+    } catch (err) {
+      // ACK 丢失或请求在途被取消时可能已经落地；明确的审核/权限/URL 拒绝不算变更。
+      if (update && (controller.signal.aborted || isRetryableRedirectWriteError(err))) mutationSubmitted = true;
+      throw err;
+    }
+    controller.signal.throwIfAborted();
+    if (path === `/developers/v1/safe_setting/${appId}`) {
+      const live = extractOpenPlatformRedirectUrls(result);
+      if (live !== null && missingRedirectUrls([...preserved], live).length > 0) {
+        throw new RedirectWhitelistPreservationError('回调白名单回读缺少原有自定义地址，可能存在并发修改；本次不继续覆盖写入');
+      }
+    }
+    return result;
+  };
+  let unreadable: RedirectWhitelistWriteResult | undefined;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // 每一轮都重读现值；结果未知时可能已写入，也可能有人新增了自定义地址。
+        const { readFailure, ...result } = await writeRedirectWhitelistOnce(boundedPostJson, appId, wanted, {
+          ...options,
+          // 新应用允许的初始盲写不能延伸到恢复阶段：前一轮可能已经落地。
+          allowBlindWrite: attempt === 0 && options.allowBlindWrite === true,
+        });
+        controller.signal.throwIfAborted();
+        const mutation = mutationSubmitted ? { mutationSubmitted: true } : {};
+        if (result.status === 'skipped_unreadable') {
+          if (!mutationSubmitted && attempt < TRANSIENT_FETCH_RETRY_DELAYS_MS.length
+            && isTransientRedirectRequestError(readFailure)) {
+            unreadable = result;
+            await waitForRedirectRetry(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt], controller.signal);
+            continue;
+          }
+          return mutationSubmitted
+            ? { ...result, ...mutation, warning: '白名单写入已提交或结果未知，但恢复时无法读回现值；为避免覆盖自定义地址，未继续写入' }
+            : result;
+        }
+        if (result.status === 'unchanged') {
+          return mutationSubmitted ? { ...result, ...mutation, status: 'updated' } : result;
+        }
+        const live = extractOpenPlatformRedirectUrls(
+          await boundedPostJson(`/developers/v1/safe_setting/${appId}`, {}),
+        );
+        if (live === null) throw new Error('回调白名单写入已提交，但无法读回确认');
+        if (missingRedirectUrls(result.redirectUrls, live).length > 0) {
+          throw new RedirectWhitelistNotConfirmedError('回调白名单写入已提交，但回读仍缺少地址');
+        }
+        return { ...result, ...mutation, redirectUrls: live };
+      } catch (err) {
+        if (controller.signal.aborted) {
+          // 只在重读、从未提交写入时耗尽预算：结果仍是零写入的「读不到现值」。
+          if (unreadable && !mutationSubmitted) return unreadable;
+          throw controller.signal.reason;
+        }
+        if (attempt >= TRANSIENT_FETCH_RETRY_DELAYS_MS.length || !isRetryableRedirectWriteError(err)) throw err;
+        await waitForRedirectRetry(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt], controller.signal);
+      }
+    }
+  } catch (err) {
+    if (mutationSubmitted) {
+      const tracked = err instanceof Error ? err : new Error(safeErrorMessage(err), { cause: err });
+      submittedRedirectMutationErrors.add(tracked);
+      throw tracked;
+    }
+    throw err;
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+const submittedRedirectMutationErrors = new WeakSet<Error>();
+class RedirectWhitelistNotConfirmedError extends Error {}
+class RedirectWhitelistPreservationError extends Error {}
+class RedirectWhitelistFallbackError extends Error {
+  constructor(originalError: unknown, latestError: unknown) {
+    super(`全集与最小集兜底两次写入均失败（最小集: ${safeErrorMessage(latestError)}）`, { cause: latestError });
+    this.originalError = originalError;
+  }
+  readonly originalError: unknown;
+}
+
+function latestRedirectWriteError(error: unknown): unknown {
+  for (let depth = 0; depth < 4 && error instanceof RedirectWhitelistFallbackError; depth++) error = error.cause;
+  return error;
+}
+
+function isRetryableRedirectWriteError(err: unknown): boolean {
+  err = latestRedirectWriteError(err);
+  return err instanceof RedirectWhitelistNotConfirmedError || isTransientRedirectRequestError(err);
+}
+
+function isTransientRedirectRequestError(err: unknown): boolean {
+  if (openPlatformWebSessionExpired(err) || openPlatformOwnerAccessDenied(err)) return false;
+  if (err instanceof OpenPlatformApiError) {
+    if (err.status === 401 || err.status === 403) return false;
+    return err.status >= 500 || asRecord(err.payload).code === 10008;
+  }
+  return isLikelyTransientNetworkError(err);
+}
+
+function waitForRedirectRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+}
+
+async function writeRedirectWhitelistOnce(
+  postJson: OpenPlatformPostJson,
+  appId: string,
+  wanted: string[],
+  options: WriteRedirectWhitelistOptions,
+): Promise<RedirectWhitelistWriteResult & { readFailure?: unknown }> {
   let existing: string[] | null = null;
   let readError: string | undefined;
+  let readFailure: unknown;
   try {
     const payload = await postJson(`/developers/v1/safe_setting/${appId}`, {});
     existing = extractOpenPlatformRedirectUrls(payload);
@@ -979,10 +1463,11 @@ export async function writeRedirectWhitelist(
     // 开放平台首页仍可能返回 csrf，但具体 console 接口才报
     // Code=4101 / "please log in again"。这不是「白名单读不出」，而是
     // 「需要重新扫码」；保留结构化错误给调用方分流，不要压成 warning。
-    if (openPlatformWebSessionExpired(err)) throw err;
+    if (err instanceof RedirectWhitelistPreservationError || openPlatformWebSessionExpired(err)) throw err;
     // 端点不存在 / 网络抖动 / 403 → 当作读不出来。
     existing = null;
     readError = safeErrorMessage(err);
+    readFailure = err;
   }
 
   if (existing === null && !options.allowBlindWrite) {
@@ -992,6 +1477,7 @@ export async function writeRedirectWhitelist(
       existing: null,
       redirectUrls: [],
       warning: `读不到开放平台现有 redirect 白名单（${readError ?? '未知原因'}），为避免覆盖用户自定义回调地址，本次未写入`,
+      readFailure,
     };
   }
 
@@ -1019,14 +1505,8 @@ export async function writeRedirectWhitelist(
     try {
       await postJson(`/developers/v1/safe_setting/update/${appId}`, minimalPayload);
     } catch (fallbackErr: any) {
-      // `cause` 挂首次失败的**原始错误对象**（而不是只把它拼进字符串）：批量修复
-      // 要靠 `OpenPlatformApiError` 的 status/code 把「这个 app 不属于当前登录账号」
-      // （403 / code=10003）与普通写失败分开，字符串里拿不到状态码。首次失败的文案
-      // 不重复拼进 message，交给 safeErrorMessage 顺 cause 链取——否则同一句会出现两遍。
-      throw new Error(
-        `全集与最小集兜底两次写入均失败（最小集: ${safeErrorMessage(fallbackErr)}）`,
-        { cause: err },
-      );
+      // 最新失败决定恢复、登录和审核状态；首次 URL 拒绝另存，不能遮住兜底的真实错误。
+      throw new RedirectWhitelistFallbackError(err, fallbackErr);
     }
     return { status: 'updated_fallback', existing, redirectUrls: minimalPayload.redirectURL };
   }
@@ -1269,9 +1749,15 @@ export async function prepareFeishuWebSession(
 ): Promise<FeishuWebSessionPrepareResult> {
   const fetcher = options.fetchImpl ?? fetch;
   const sessionFile = options.sessionFilePath ?? botmuxFeishuSessionFilePath();
+  if (options.signal?.aborted) {
+    return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
+  }
   if (!options.forceQrLogin) {
     const cached = readStoredCookiesFromSessionFile(sessionFile);
     if (cached && cached.length > 0 && await validateFeishuWebSession(cached, fetcher)) {
+      if (options.signal?.aborted) {
+        return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
+      }
       return {
         ok: true,
         sessionFile,
@@ -1294,6 +1780,9 @@ export async function prepareFeishuWebSession(
   let loginError: unknown;
   try {
     const loggedIn = await loginFeishuWebSession(fetcher, options);
+    if (options.signal?.aborted) {
+      return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
+    }
     writeStoredCookiesToSessionFile(sessionFile, loggedIn);
     return {
       ok: true,
@@ -1304,6 +1793,14 @@ export async function prepareFeishuWebSession(
     };
   } catch (err) {
     loginError = err;
+    if (options.signal?.aborted || classifyFeishuLoginError(err, options.signal) === 'aborted') {
+      return {
+        ok: false,
+        reason: 'aborted',
+        message: '用户已取消操作',
+        sessionFile,
+      };
+    }
   }
 
   const fallbackSessionFile = options.bytedcliFallbackSessionFilePath ?? bytedcliFeishuSessionFilePath();
@@ -1323,7 +1820,7 @@ export async function prepareFeishuWebSession(
 
   return {
     ok: false,
-    reason: classifyFeishuLoginError(loginError),
+    reason: classifyFeishuLoginError(loginError, options.signal),
     message: safeErrorMessage(loginError),
     sessionFile,
     fallbackSessionFile: options.disableBytedcliFallback || options.forceQrLogin ? undefined : fallbackSessionFile,
@@ -1333,6 +1830,14 @@ export async function prepareFeishuWebSession(
 export async function automateOpenPlatformSetup(
   options: OpenPlatformAutomationOptions,
 ): Promise<OpenPlatformAutomationResult> {
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      reason: 'aborted',
+      message: '用户已取消操作',
+      redirectConfigured: false,
+    };
+  }
   const brand = options.brand ?? 'feishu';
   if (brand !== 'feishu') {
     return {
@@ -1355,6 +1860,7 @@ export async function automateOpenPlatformSetup(
     maxWaitMs: options.maxWaitMs,
     onQrCode: options.onQrCode,
     onQrScanConfirmed: options.onQrScanConfirmed,
+    signal: options.signal,
     onStatus: options.onStatus,
   });
   if (!preparedSession.ok) {
@@ -1369,6 +1875,7 @@ export async function automateOpenPlatformSetup(
 
   const sessionFile = preparedSession.sessionFile;
   const session = new MutableCookieJar(preparedSession.cookies);
+  return withOpenPlatformAppLock(options.appId, async () => {
   const defaultOrigin = 'https://open.feishu.cn';
   const defaultAppHome = `${defaultOrigin}/app/${options.appId}`;
   // The botmux-managed Feishu Web login yields reusable cookies, not Open
@@ -1379,6 +1886,10 @@ export async function automateOpenPlatformSetup(
   let csrfToken: string | null = null;
   let apiOrigin = defaultOrigin;
   let appHome = defaultAppHome;
+  // Approval diagnostics must survive every later commit/readback failure path.
+  let approvalDeferredScopes: DeferredApprovalScope[] | undefined;
+  let approvalDisabledRefreshToken: boolean | undefined;
+  let approvalCompatibility: ApprovalCompatibilityOutcome | undefined;
   try {
     const authPage = await session.fetchTextWithUrl(fetcher, `${defaultAppHome}/auth`);
     apiOrigin = new URL(authPage.finalUrl).origin;
@@ -1410,7 +1921,11 @@ export async function automateOpenPlatformSetup(
     };
   }
 
-  const postJson = async (path: string, body?: unknown): Promise<unknown> => {
+  const postJson = async (path: string, body?: unknown, requestOptions: OpenPlatformPostOptions = {}): Promise<unknown> => {
+    const signal = requestOptions.signal && options.signal && requestOptions.signal !== options.signal
+      ? AbortSignal.any([requestOptions.signal, options.signal])
+      : requestOptions.signal ?? options.signal;
+    throwIfAborted(signal);
     const url = `${apiOrigin}${path}`;
     const response = await session.fetchRaw(fetcher, url, {
       method: 'POST',
@@ -1422,6 +1937,7 @@ export async function automateOpenPlatformSetup(
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
     let data: any;
     try {
@@ -1443,8 +1959,10 @@ export async function automateOpenPlatformSetup(
   // return,把白名单一起拖死;而白名单缺失是 authorize 的**硬失败**(20029,用户
   // 连飞书授权页都进不去,群聊模式 p2pMode=group、会话群标签、`/login` 全部授权
   // 不了)。这一步独立 try/catch:失败只记 redirectWarning,不 return、不阻断后续。
-  let redirectConfigured = false;
+  let redirectConfigured = options.redirectAlreadyConfigured === true;
   let redirectWarning: string | undefined;
+  let retryRedirectAfterReview = false;
+  let wantedRedirectUrls: string[] = [];
   // 「本次自动化到底改没改过线上配置」。只有确实落地过写操作（redirect 白名单、
   // scope、事件、回调、接收模式）才置 true。用来在流程末尾判断是否值得再
   // create+publish 一个新版本——权限/事件全都本就齐全时，历史实现仍会无条件
@@ -1454,23 +1972,22 @@ export async function automateOpenPlatformSetup(
   // 所以这里以「本次 scope/update 是否真的发出且成功」作为保守近似：宁可偶尔
   // 多发一版，也不少发导致新权限不生效。
   let mutated = false;
-  try {
+  if (!redirectConfigured) try {
     // wanted 显式算一次并原样传下去：`redirectConfigured` 要靠「wanted 是否全部落盘」
     // 判定（见 {@link missingRedirectUrls}），拿不到这份 wanted 就只能退回按 status
     // 猜——那正是 `updated_fallback` 被假报成成功的原因。
-    const wantedRedirectUrls = collectBotmuxRedirectUrls();
+    wantedRedirectUrls = collectBotmuxRedirectUrls();
     const written = await writeRedirectWhitelist(postJson, options.appId, wantedRedirectUrls, {
       // 只有「本次刚建出来的 app」才允许在读失败时盲写覆盖；存量 app 读不到就零写入。
-      allowBlindWrite: options.appJustCreated === true,
+      allowBlindWrite: options.appJustCreated === true && options.allowBlindRedirectWrite !== false,
+      timeoutMs: options.redirectWriteTimeoutMs,
     });
-    // 只有真的发了写请求（updated / updated_fallback）才算改过；unchanged（幂等
-    // 短路）与 skipped_unreadable（一次都没写）都不置位。
-    if (written.status === 'updated' || written.status === 'updated_fallback') {
+    // 写入 ACK 或结果未知都计作变更；只有未提交写请求的幂等/不可读短路不置位。
+    if (written.mutationSubmitted || written.status === 'updated' || written.status === 'updated_fallback') {
       mutated = true;
     }
     if (written.status === 'skipped_unreadable') {
-      // 「读不到线上现值 → 一次写请求都没发」。与下面的「写了但没写全」是两回事：
-      // 这里连线上有什么都不知道，谈不上缺哪几条，措辞也要分开。
+      // 本轮读不到现值，不猜缺哪几条；先前的写入 ACK 由 mutationSubmitted 保留。
       redirectWarning = written.warning;
     } else {
       const missing = missingRedirectUrls(wantedRedirectUrls, written.redirectUrls);
@@ -1485,11 +2002,32 @@ export async function automateOpenPlatformSetup(
       }
     }
   } catch (err: any) {
+    if (err instanceof Error && submittedRedirectMutationErrors.has(err)) mutated = true;
     redirectWarning = `写入 redirect 白名单失败: ${safeErrorMessage(err)}`;
+    retryRedirectAfterReview = openPlatformUnderReview(err);
   }
 
+  if (options.redirectOnly) {
+    return {
+      ok: true,
+      sessionFile,
+      sessionSource: preparedSession.source,
+      cookieCount: preparedSession.cookieCount,
+      scopeCount: 0,
+      skippedScopeCount: 0,
+      privilegeRangeCount: 0,
+      subscribedEventCount: 0,
+      missingVcEvents: [],
+      eventModeReady: false,
+      redirectConfigured,
+      redirectWarning,
+      publishSkipped: true,
+    };
+  }
+
+  const manifest = options.scopeManifest ?? readDefaultScopeManifest();
   let allScopesPayload: unknown;
-  try {
+  if (manifest.scopes?.tenant?.length || manifest.scopes?.user?.length) try {
     allScopesPayload = await postJson(`/developers/v1/scope/all/${options.appId}`);
   } catch (err: any) {
     return {
@@ -1502,7 +2040,6 @@ export async function automateOpenPlatformSetup(
     };
   }
 
-  const manifest = options.scopeManifest ?? readDefaultScopeManifest();
   // 调用方给了「已授权」名字集合时，在**映射成 ID 之前**做 name 差集，把 manifest
   // 收窄成「本次真正还缺的」——只有它非空才需要发 scope/update、也才算一次变更。
   // 这正是「无变更短路」在走默认全量 manifest 的生产链路里能真正生效的关键：否则
@@ -1517,19 +2054,50 @@ export async function automateOpenPlatformSetup(
   const grantedUser = options.grantedScopeNames
     ? new Set(options.grantedScopeNames.user)
     : undefined;
-  const hasGrantedSignal = !!(grantedTenant || grantedUser);
-  const effectiveManifest: ScopeManifest = hasGrantedSignal
+  const excludedTenant = options.excludeScopes?.tenant?.length
+    ? new Set(options.excludeScopes.tenant)
+    : undefined;
+  const excludedUser = options.excludeScopes?.user?.length
+    ? new Set(options.excludeScopes.user)
+    : undefined;
+  const hasFilterSignal = !!(grantedTenant || grantedUser || excludedTenant || excludedUser);
+  const effectiveManifest: ScopeManifest = hasFilterSignal
     ? {
         scopes: {
-          tenant: (manifest.scopes?.tenant ?? []).filter(name => !grantedTenant?.has(name)),
-          user: (manifest.scopes?.user ?? []).filter(name => !grantedUser?.has(name)),
+          tenant: (manifest.scopes?.tenant ?? []).filter(
+            name => !grantedTenant?.has(name) && !excludedTenant?.has(name),
+          ),
+          user: (manifest.scopes?.user ?? []).filter(
+            name => !grantedUser?.has(name) && !excludedUser?.has(name),
+          ),
         },
       }
     : manifest;
   const catalog = extractOpenPlatformScopeEntries(allScopesPayload);
   const mapped = mapManifestScopesToOpenPlatformIds(effectiveManifest, catalog);
+  const appliedCandidates = buildApprovalCandidatesForManifest(effectiveManifest, catalog);
+  const draftStagedAll = buildDraftStagedApprovalCandidates(catalog);
+  // 若上一次异常中断留下了未提交草稿，且其中残留着本次明确 excludeScopes 的权限，先清理掉。
+  const staleExcludedDraftScopes = draftStagedAll.filter(s =>
+    s.bucket === 'tenant' ? excludedTenant?.has(s.name) === true : excludedUser?.has(s.name) === true,
+  );
+  const deletedStaleKeys = new Set<string>();
+  if (staleExcludedDraftScopes.length > 0) {
+    try {
+      await postJson(
+        `/developers/v1/scope/update/${options.appId}`,
+        buildScopeUpdatePayload(options.appId, candidatesToMappedScopeIds(staleExcludedDraftScopes), 'del'),
+      );
+      for (const s of staleExcludedDraftScopes) deletedStaleKeys.add(`${s.bucket}:${s.id}`);
+      mutated = true;
+    } catch {
+      // Best-effort cleanup; remaining draft-staged scopes are still merged into candidates below.
+    }
+  }
+  const remainingDraftStaged = draftStagedAll.filter(s => !deletedStaleKeys.has(`${s.bucket}:${s.id}`));
   const missing = [...mapped.missingTenantScopes, ...mapped.missingUserScopes];
   const skippedScopeCount = missing.length;
+  const skippedScopes = { tenant: mapped.missingTenantScopes, user: mapped.missingUserScopes };
   if (missing.length > 0) {
     console.warn(`Warning: ${missing.length} scopes are not present in the Open Platform catalog and will be skipped: ${missing.slice(0, 8).join(', ')}`);
   }
@@ -1621,10 +2189,11 @@ export async function automateOpenPlatformSetup(
         ok: false,
         reason: 'app_under_review',
         message:
-          '应用正在飞书审核中，开放平台暂时锁定了它的配置写入（权限申请、机器人能力、回调白名单都改不了）。'
-          + '**审批被触发通常意味着有配置不合规**（最常见：权限的「数据范围」没配，默认成「全部/全员」，'
-          + '撞上租户「非必要不申请全员数据」的加签规则）。需要人工处理：到开放平台看审批详情 → 修掉不合规项 '
-          + '→ 撤回该待审版本 → 重新提交。注意：撤回后直接重提**不会**自动通过，规则会再拦一次。',
+          '应用有版本在企业管理员审核中，开放平台暂时锁定了它的配置写入（权限申请、机器人能力、回调白名单都改不了）。'
+          + '长时间没有进展或被驳回时，通常是版本里有**需要企业管理员审批的权限**（例如用户身份的 im:resource），'
+          + '或有**配置不合规**（最常见：权限的「数据范围」没配，默认成「全部/全员」，撞上租户「非必要不申请全员数据」的加签规则）。'
+          + '需要人工处理：到开放平台看这一版的版本详情 → 用不到的敏感权限直接取消该项；配置不合规则修掉后撤回该待审版本、'
+          + '再重新提交。注意：不改配置直接撤回重提**不会**自动通过，规则会再拦一次。',
         sessionFile,
         redirectConfigured,
         redirectWarning,
@@ -1639,6 +2208,29 @@ export async function automateOpenPlatformSetup(
       redirectConfigured,
       redirectWarning,
     };
+  }
+
+  // 首次白名单写入被审核锁拒绝、但机器人能力写入已经成功，说明锁已解除。
+  // 在发版前补一次；恢复阶段始终读回现值，不能沿用新应用的盲写权限。
+  if (retryRedirectAfterReview) {
+    try {
+      const written = await writeRedirectWhitelist(postJson, options.appId, wantedRedirectUrls, {
+        timeoutMs: options.redirectWriteTimeoutMs,
+      });
+      if (written.mutationSubmitted || written.status === 'updated' || written.status === 'updated_fallback') mutated = true;
+      if (written.status === 'skipped_unreadable') {
+        redirectWarning = written.warning;
+      } else {
+        const missing = missingRedirectUrls(wantedRedirectUrls, written.redirectUrls);
+        redirectConfigured = missing.length === 0;
+        redirectWarning = redirectConfigured
+          ? undefined
+          : `审核锁解除后回调白名单仍缺少地址: ${missing.join('、')}`;
+      }
+    } catch (err: any) {
+      if (err instanceof Error && submittedRedirectMutationErrors.has(err)) mutated = true;
+      redirectWarning = `审核锁解除后补写 redirect 白名单失败: ${safeErrorMessage(err)}`;
+    }
   }
 
   // 事件与回调都走 console 前端同款「增量」契约:先读现状 → operation:add 只补
@@ -1825,6 +2417,7 @@ export async function automateOpenPlatformSetup(
       cookieCount: preparedSession.cookieCount,
       scopeCount: importedScopeCount,
       skippedScopeCount,
+      skippedScopes,
       scopeWarning,
       privilegeRangeCount,
       privilegeRangeWarning,
@@ -1927,17 +2520,15 @@ export async function automateOpenPlatformSetup(
     let versionWarning: string | undefined;
     let approvalAutoPassed: boolean | undefined;
     let approvalHumanApprovers: string[] | undefined;
+    let versionPendingReview: boolean | undefined;
+    let pendingReviewAppVersion: string | undefined;
     if (versionId) {
       // 提交前先问一句「这一版提交后会不会秒过」。判据见 {@link predictApprovalFlow}：
       // 全自动通过 + 零真人审批人 ⟹ 提交不打扰任何人、立即生效，尽管提。
       //
-      // 反过来，有真人审批人时**仍然照常提交**——这是既有行为，不改：botmux 建 bot /
-      // 补权限本来就需要发版才生效，替用户提审是本来的分工。这里查流程的作用是**把
-      // 「秒过」与「要人审」分开告知**：秒过的一声不吭办完；要人审的明确说「已提交，
-      // 需要 X 审批」，让用户知道在等谁、以及别再重复点。
-      //
-      // 判不出来（known:false，接口报错 / 没有可判定的关卡）时不猜：既不宣称秒过，
-      // 也不宣称要人审，只在日志里留原因。
+      // 当开启审批兼容排查（新应用创建缺省开启，或调用方显式 autoAvoidApproval:true）且
+      // 预判命中真人审批时，在草稿态通过分组/有界二分自动避开触发审批的权限，再提交可自动
+      // 发布的版本，并把跳过的权限带回提示用户。
       const prediction = await fetchApprovalFlowPrediction(postJson, options.appId, versionId, visibility);
       if (prediction.known) {
         approvalAutoPassed = prediction.autoApproved;
@@ -1945,6 +2536,77 @@ export async function automateOpenPlatformSetup(
       } else if (prediction.reason) {
         await options.onStatus?.(`审批流程预判不可用（${prediction.reason}），按常规提交`);
       }
+
+      const shouldAutoAvoidApproval =
+        options.autoAvoidApproval ?? options.appJustCreated === true;
+      const approvalCandidates = importedScopeCount > 0
+        ? mergeApprovalCandidates(appliedCandidates, remainingDraftStaged)
+        : remainingDraftStaged;
+      if (
+        shouldAutoAvoidApproval
+        && prediction.known
+        && !prediction.autoApproved
+      ) {
+        const initialAllowRefreshToken = await readAllowRefreshTokenBestEffort(postJson, options.appId);
+        const compat = await resolveAutoApprovedScopes({
+          initialPrediction: prediction,
+          candidates: approvalCandidates,
+          initialAllowRefreshToken,
+          maxProbes: options.approvalMaxProbes,
+          removeScopes: async scopes => {
+            await postJson(
+              `/developers/v1/scope/update/${options.appId}`,
+              buildScopeUpdatePayload(options.appId, candidatesToMappedScopeIds(scopes), 'del'),
+            );
+          },
+          addScopes: async scopes => {
+            await postJson(
+              `/developers/v1/scope/update/${options.appId}`,
+              buildScopeUpdatePayload(options.appId, candidatesToMappedScopeIds(scopes), 'add'),
+            );
+          },
+          onScopesAdded: async scopes => {
+            if (scopes.some(s => s.name.startsWith('vc:') || s.name.startsWith('task:'))) {
+              await narrowRequiredPrivilegeRanges({ postJson }, options.appId).catch(() => {});
+            }
+          },
+          setAllowRefreshToken: async enabled => {
+            await writeAllowRefreshToken(postJson, options.appId, enabled);
+          },
+          probeApproval: () => fetchApprovalFlowPrediction(postJson, options.appId, versionId, visibility),
+          onStatus: options.onStatus,
+        });
+        approvalCompatibility = compat;
+        if (compat.deferredScopes.length > 0) approvalDeferredScopes = compat.deferredScopes;
+        if (!compat.resolvedAutoApproved && compat.restored === false) {
+          return {
+            ok: false,
+            reason: 'api_error',
+            message: '草稿态审批兼容排查中断且未能确认完整还原草稿，已中止发版以免发布残缺权限；请到开放平台核对草稿后重试。',
+            sessionFile,
+            subscribedEventCount,
+            eventWarning,
+            missingVcEvents,
+            eventModeReady,
+            redirectConfigured,
+            redirectWarning,
+            approvalCompatibility,
+            ...(approvalDeferredScopes?.length ? { approvalDeferredScopes } : {}),
+            ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+          };
+        }
+        if (compat.resolvedAutoApproved) {
+          approvalAutoPassed = true;
+          approvalHumanApprovers = undefined;
+          if (compat.deferredScopes.length > 0) {
+            importedScopeCount = Math.max(0, importedScopeCount - compat.deferredScopes.length);
+          }
+          if (compat.disabledRefreshToken) {
+            approvalDisabledRefreshToken = true;
+          }
+        }
+      }
+
       await postJson(`/developers/v1/publish/commit/${options.appId}/${versionId}`, { clientId: options.appId });
       // commit 返回 code=0 ≠ 版本真的提交了：线上实测过 commit 回 `{code:0,isOk:true}`
       // 而版本仍停在草稿态，于是日志谎报「published」，留下的草稿正是卡死后续自愈的
@@ -1955,6 +2617,32 @@ export async function automateOpenPlatformSetup(
         if (!isVersionCommitted(after, versionId)) {
           versionWarning =
             `版本 ${versionId} 提交后回读仍是「未提交审核」草稿：请到开放平台「版本管理」手动点「申请发布」`;
+        } else {
+          // 提交了 ≠ 生效了：这一版可能停在「审核中」等企业管理员审批（审批预判说「自动通过」
+          // 也一样会卡，见 versionPendingReview 的注释）。不说清楚，用户看到「已提交发布」会
+          // 以为 botmux 卡住了。只读回读，不撤回、不重提、不绕过审核。
+          const review = await settleCommittedVersionReview(
+            postJson, options.appId, versionId, after, options.reviewSettleDelaysMs ?? DEFAULT_REVIEW_SETTLE_DELAYS_MS,
+          );
+          if (review.versionStatus === CONSOLE_VERSION_STATUS_DRAFT) {
+            // 人工可能在复查窗口内撤回。最终已回到草稿时不能沿用首读的 committed 结论，
+            // 更不能保留提交前的「自动通过」预判，否则又会变成纯 ready 的假绿灯。
+            versionWarning =
+              `版本 ${review.appVersion ?? versionId} 提交后复查又回到「未提交审核」草稿（可能刚被撤回）：`
+              + '请到开放平台「版本管理」确认并重新申请发布';
+            approvalAutoPassed = false;
+            approvalHumanApprovers = undefined;
+          } else if (review.versionStatus === CONSOLE_VERSION_STATUS_IN_REVIEW) {
+            versionPendingReview = true;
+            pendingReviewAppVersion = review.appVersion;
+            approvalAutoPassed = false;
+            // 进度回调只是展示；它出错不能把「审核中」这个回读事实改判成「回读失败」。
+            try {
+              await options.onStatus?.(
+                `版本 ${review.appVersion ?? versionId} 已提交，正在等待企业管理员审核（审核通过前新权限不生效，进度可在飞书「审批」里查看）`,
+              );
+            } catch { /* 进度展示失败不影响结论 */ }
+          }
         }
       } catch (err: any) {
         versionWarning = `版本 ${versionId} 提交状态回读失败（无法确认是否已提交）: ${safeErrorMessage(err)}`;
@@ -1967,6 +2655,7 @@ export async function automateOpenPlatformSetup(
       cookieCount: preparedSession.cookieCount,
       scopeCount: importedScopeCount,
       skippedScopeCount,
+      skippedScopes,
       scopeWarning,
       privilegeRangeCount,
       privilegeRangeWarning,
@@ -1980,6 +2669,10 @@ export async function automateOpenPlatformSetup(
       versionWarning,
       approvalAutoPassed,
       approvalHumanApprovers,
+      ...(versionPendingReview ? { versionPendingReview, pendingReviewAppVersion } : {}),
+      ...(approvalDeferredScopes?.length ? { approvalDeferredScopes } : {}),
+      ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+      ...(approvalCompatibility ? { approvalCompatibility } : {}),
       ...(options.requireVerifiedEvents
         ? {
             eventMode: eventState?.eventMode,
@@ -2000,8 +2693,12 @@ export async function automateOpenPlatformSetup(
       eventModeReady,
       redirectConfigured,
       redirectWarning,
+      ...(approvalCompatibility ? { approvalCompatibility } : {}),
+      ...(approvalDeferredScopes?.length ? { approvalDeferredScopes } : {}),
+      ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
     };
   }
+  });
 }
 
 /**
@@ -2047,14 +2744,14 @@ export interface OpenPlatformAppSummary {
 
 export interface OpenPlatformApiClient {
   apiOrigin: string;
-  postJson(path: string, body?: unknown): Promise<unknown>;
+  postJson: OpenPlatformPostJson;
   /**
    * 语义幂等的 console POST（重复调用无副作用：设值型 switch、只读拉取）。
    * 与 GET/HEAD 同权享受完整的瞬态错误退避重试，且**预算只在 fetchRaw 这一层**
    * —— 调用方不要再在外面套第二轮 retry，那会与内层相乘（实测 3×3=9 次）。
    */
-  postJsonIdempotent(path: string, body?: unknown): Promise<unknown>;
-  postForm(path: string, body: FormData): Promise<unknown>;
+  postJsonIdempotent(path: string, body?: unknown, options?: OpenPlatformPostOptions): Promise<unknown>;
+  postForm(path: string, body: FormData, options?: OpenPlatformPostOptions): Promise<unknown>;
 }
 
 export type OpenPlatformClientResult =
@@ -2068,9 +2765,10 @@ export type OpenPlatformClientResult =
  */
 export async function createOpenPlatformApiClient(
   cookies: StoredCookie[],
-  opts: { fetchImpl?: typeof fetch } = {},
+  opts: { fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<OpenPlatformClientResult> {
   const fetcher = opts.fetchImpl ?? fetch;
+  const defaultSignal = opts.signal;
   const session = new MutableCookieJar(cookies);
   let csrfToken: string | null = null;
   let apiOrigin = 'https://open.feishu.cn';
@@ -2094,8 +2792,12 @@ export async function createOpenPlatformApiClient(
   }
 
   const request = async (
-    path: string, body?: BodyInit, contentType?: string, opts: { idempotent?: boolean } = {},
+    path: string, body?: BodyInit, contentType?: string, opts: { idempotent?: boolean; signal?: AbortSignal } = {},
   ): Promise<unknown> => {
+    const signal = opts.signal && defaultSignal && opts.signal !== defaultSignal
+      ? AbortSignal.any([opts.signal, defaultSignal])
+      : opts.signal ?? defaultSignal;
+    throwIfAborted(signal);
     const url = `${apiOrigin}${path}`;
     const response = await session.fetchRaw(fetcher, url, {
       method: 'POST',
@@ -2107,7 +2809,8 @@ export async function createOpenPlatformApiClient(
         ...(contentType ? { 'content-type': contentType } : {}),
       },
       body,
-    }, 10, opts);
+      ...(signal ? { signal } : {}),
+    }, 10, { ...opts, ...(signal ? { signal } : {}) });
     let data: any;
     try {
       data = await response.json();
@@ -2123,16 +2826,17 @@ export async function createOpenPlatformApiClient(
     return data;
   };
 
-  const postJson = async (path: string, body?: unknown): Promise<unknown> =>
-    request(path, body === undefined ? undefined : JSON.stringify(body), body === undefined ? undefined : 'application/json');
-  const postJsonIdempotent = async (path: string, body?: unknown): Promise<unknown> =>
+  const postJson: OpenPlatformPostJson = async (path, body, opts = {}) =>
+    request(path, body === undefined ? undefined : JSON.stringify(body), body === undefined ? undefined : 'application/json', opts);
+  const postJsonIdempotent: OpenPlatformApiClient['postJsonIdempotent'] = async (path, body, options = {}) =>
     request(
       path,
       body === undefined ? undefined : JSON.stringify(body),
       body === undefined ? undefined : 'application/json',
-      { idempotent: true },
+      { ...options, idempotent: true },
     );
-  const postForm = async (path: string, body: FormData): Promise<unknown> => request(path, body);
+  const postForm: OpenPlatformApiClient['postForm'] = async (path, body, options = {}) =>
+    request(path, body, undefined, options);
 
   return { ok: true, client: { apiOrigin, postJson, postJsonIdempotent, postForm }, identity };
 }
@@ -2184,6 +2888,12 @@ export type CreateFeishuOpenPlatformAppResult =
       sessionFile: string;
       sessionSource: FeishuWebSessionSource;
       sessionIdentity: FeishuWebSessionIdentity;
+      /** `1.0.0` 模板初始版提交前因命中企业审批而自动跳过的权限（`1.0.1` 需排除以免重加）。 */
+      approvalDeferredScopes?: DeferredApprovalScope[];
+      /** `1.0.0` 阶段为避开企业审批而关闭了刷新 user_access_token。 */
+      approvalDisabledRefreshToken?: boolean;
+      /** `1.0.0` 阶段审批兼容自动排查的诊断结果（仅在初始预判需人工审批时有值）。 */
+      approvalCompatibility?: ApprovalCompatibilityOutcome;
     }
   | {
       ok: false;
@@ -2198,15 +2908,23 @@ export type CreateFeishuOpenPlatformAppResult =
       /** 应用已经建成但读取 Secret 失败时返回，调用方不得再创建一个重复应用。 */
       appId?: string;
       sessionFile?: string;
+      /** 创建后步骤失败/提交结果未知时，仍需传递给续跑调用方的审批诊断。 */
+      approvalDeferredScopes?: DeferredApprovalScope[];
+      approvalDisabledRefreshToken?: boolean;
+      approvalCompatibility?: ApprovalCompatibilityOutcome;
     };
 
 export interface CreateFeishuOpenPlatformAppOptions extends FeishuWebSessionOptions {
   name: string;
   description?: string;
-  /** 测试/定制图标；默认复用 botmux dashboard 的 512x512 favicon。 */
+  /** 测试/定制图标；默认随机一种会话群同款渐变底色 + botmux logo（512x512，见 defaultAppIcon）。 */
   iconFilePath?: string;
   /** Dashboard 表单打开时显示过的缓存身份；创建前必须仍是同一人、同一企业。 */
   expectedIdentity?: Pick<FeishuWebSessionIdentity, 'userId' | 'tenantId'>;
+  /** `1.0.0` 提交前若预判命中真人审批，是否自动排查并避开模板自带的需审权限（默认开启）。 */
+  autoAvoidApproval?: boolean;
+  /** `1.0.0` 审批排查最大探测次数上限。 */
+  approvalMaxProbes?: number;
   /** 已拿到并验证账号/企业、但尚未创建应用时触发。 */
   onSessionReady?: (info: {
     source: FeishuWebSessionSource;
@@ -2215,13 +2933,22 @@ export interface CreateFeishuOpenPlatformAppOptions extends FeishuWebSessionOpti
 }
 
 class CreatedOpenPlatformAppError extends Error {
-  constructor(readonly appId: string, cause: unknown) {
+  constructor(
+    readonly appId: string,
+    readonly diagnostics: {
+      approvalDeferredScopes?: DeferredApprovalScope[];
+      approvalDisabledRefreshToken?: boolean;
+      approvalCompatibility?: ApprovalCompatibilityOutcome;
+    },
+    cause: unknown,
+  ) {
     super(`应用 ${appId} 已创建，但启用机器人能力或读取 AppSecret 失败: ${safeErrorMessage(cause)}`);
   }
 }
 
 /**
- * The default Feishu app icon bytes (512×512 PNG).
+ * The plain botmux favicon (512×512 PNG): the fallback app icon when the random
+ * gradient icon cannot be rendered (see defaultAppIcon).
  *
  * ⚠️ THIS USED TO BE A DISK PATH AND THAT BROKE THE COMPILED BINARY. The old
  * implementation derived candidates from `import.meta.url`:
@@ -2258,11 +2985,36 @@ function defaultBotmuxAppIcon() {
   return icon;
 }
 
+/**
+ * 新应用的默认图标：沿用会话群/`/g` 建群的头像——botmux logo + 十色渐变底色随机挑一种，
+ * 按开放平台上传要求渲染成 512×512。图标只是装饰，渲染异常时退回纯 favicon，
+ * 不能因此把建 bot 判死。
+ */
+async function defaultAppIcon(): Promise<Uint8Array> {
+  try {
+    const { renderBotAppIconPng } = await import('../services/bot-app-icon.js');
+    return renderBotAppIconPng();
+  } catch (err) {
+    console.warn(`随机渐变应用图标渲染失败，改用 botmux 默认图标: ${safeErrorMessage(err)}`);
+    return defaultBotmuxAppIcon();
+  }
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** 上传时按 image/png 提交：不是 PNG 的文件在本地就拒绝，别等开放平台接口报一个看不懂的错。 */
+export function assertPngIcon(data: Buffer, iconFilePath: string): Buffer {
+  if (data.length < PNG_SIGNATURE.length || !data.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    throw new Error(`应用图标必须是 PNG 文件: ${iconFilePath}`);
+  }
+  return data;
+}
+
 /** The custom/test icon override, read off disk. Fails with the path in the message
  *  so a caller that passed a bad path can see which one. */
 function readIconFile(iconFilePath: string) {
   if (!existsSync(iconFilePath)) throw new Error(`找不到指定的应用图标: ${iconFilePath}`);
-  return readFileSync(iconFilePath);
+  return assertPngIcon(readFileSync(iconFilePath), iconFilePath);
 }
 
 function pickPayloadString(payload: unknown, keys: string[]): string | undefined {
@@ -2311,6 +3063,31 @@ function isDefiniteTemplateRejection(err: unknown): boolean {
   return /^HTTP 404\b/.test(err.message);
 }
 
+function withOpenPlatformClientSignal(
+  client: OpenPlatformApiClient,
+  signal: AbortSignal | undefined,
+): OpenPlatformApiClient {
+  if (!signal) return client;
+  // Bind once at the client boundary so helper functions receiving postJson cannot
+  // accidentally drop cancellation. Check before every call: an abort received while
+  // an earlier request was in flight must prevent the next remote side effect.
+  return {
+    ...client,
+    postJson: (path, body, options = {}) => {
+      throwIfAborted(signal);
+      return client.postJson(path, body, { ...options, signal: options.signal ?? signal });
+    },
+    postJsonIdempotent: (path, body, options = {}) => {
+      throwIfAborted(signal);
+      return client.postJsonIdempotent(path, body, { ...options, signal: options.signal ?? signal });
+    },
+    postForm: (path, body, options = {}) => {
+      throwIfAborted(signal);
+      return client.postForm(path, body, { ...options, signal: options.signal ?? signal });
+    },
+  };
+}
+
 /**
  * 用已经登录的开放平台 Web session 创建一个企业自建应用并读取凭证。
  *
@@ -2327,24 +3104,39 @@ export async function createOpenPlatformAppWithClient(
   // creatorUserId 必填:首次「启用发布」的版本可见范围必须含创建者,否则发布后
   // 应用不会自动上架启用。调用方(createFeishuOpenPlatformApp)已保证 session
   // identity 可用才会走到这里。
-  options: { name: string; description?: string; iconFilePath?: string; creatorUserId: string },
-): Promise<{ appId: string; appSecret: string }> {
+  options: {
+    name: string;
+    description?: string;
+    iconFilePath?: string;
+    creatorUserId: string;
+    autoAvoidApproval?: boolean;
+    approvalMaxProbes?: number;
+    signal?: AbortSignal;
+    onStatus?: (message: string) => void | Promise<void>;
+  },
+): Promise<{
+  appId: string;
+  appSecret: string;
+  approvalDeferredScopes?: DeferredApprovalScope[];
+  approvalDisabledRefreshToken?: boolean;
+  approvalCompatibility?: ApprovalCompatibilityOutcome;
+}> {
+  client = withOpenPlatformClientSignal(client, options.signal);
+  throwIfAborted(options.signal);
   const name = options.name.trim();
   if (!name) throw new Error('应用名称不能为空');
   if (!options.creatorUserId) throw new Error('创建应用缺少创建者 userId,无法完成上架启用');
   // `iconFilePath` stays a DISK path: it is the test/custom-icon override, always
   // supplied by a caller that knows the file exists. Only the DEFAULT moved into the
   // module graph — that is the one that has to work inside the compiled binary.
-  //
-  // No explicit `Buffer` annotation on purpose: it widens to `Buffer<ArrayBufferLike>`,
-  // which tsc rejects as a `BlobPart` (SharedArrayBuffer is in that union). Inference
-  // keeps the narrower `Buffer<ArrayBuffer>` both branches actually produce.
   const icon = options.iconFilePath
     ? readIconFile(options.iconFilePath)
-    : defaultBotmuxAppIcon();
+    : await defaultAppIcon();
 
   const form = new FormData();
-  form.append('file', new Blob([icon], { type: 'image/png' }), 'botmux.png');
+  // Copy into a fresh Uint8Array: tsc rejects `Uint8Array<ArrayBufferLike>` as a
+  // `BlobPart` (SharedArrayBuffer is in that union).
+  form.append('file', new Blob([new Uint8Array(icon)], { type: 'image/png' }), 'botmux.png');
   form.append('uploadType', '4'); // Open Platform console enum: Icon
   form.append('isIsv', 'false'); // 企业自建应用
   form.append('scale', JSON.stringify({ width: 512, height: 512 }));
@@ -2354,6 +3146,9 @@ export async function createOpenPlatformAppWithClient(
 
   const description = options.description?.trim() || 'AI coding assistant powered by botmux';
   let appId: string | undefined;
+  let approvalDeferredScopes: DeferredApprovalScope[] | undefined;
+  let approvalDisabledRefreshToken: boolean | undefined;
+  let approvalCompatibility: ApprovalCompatibilityOutcome | undefined;
   try {
     const created = await client.postJson(
       '/developers/v1/manifest/upsert_by_template',
@@ -2427,34 +3222,131 @@ export async function createOpenPlatformAppWithClient(
     if (!enableVersionId) {
       throw new Error('上架启用版本创建返回成功但没有 versionId(可能已留下未发布草稿);请到开放平台确认后重试');
     }
+
+    // 模板应用（developer_console）出生自带 8 项 level-4 权限及 allowRefreshToken=true；
+    // 对未命中「仅协作者免审」的账号/部门，1.0.0 本身就会被企业审批拦住并锁死整个应用。
+    // 提交前先做一次审批流预判：免审账号零额外写入直接 commit；命中真人审批时在草稿态
+    // 自动二分避开触发项，确保 1.0.0 自动上架后再进入 1.0.1。
+    if (options.autoAvoidApproval !== false) {
+      const initialVisibility = {
+        visibleSuggest: {
+          isAll: 0,
+          departments: [] as string[],
+          members: [options.creatorUserId],
+          groups: [] as string[],
+        },
+        blackVisibleSuggest: {
+          isAll: 0,
+          departments: [] as string[],
+          members: [] as string[],
+          groups: [] as string[],
+        },
+      };
+      const initialPrediction = await fetchApprovalFlowPrediction(
+        client.postJson,
+        appId,
+        enableVersionId,
+        initialVisibility,
+      );
+      if (initialPrediction.known && !initialPrediction.autoApproved) {
+        try {
+          const allScopesPayload = await client.postJsonIdempotent(`/developers/v1/scope/all/${appId}`, {});
+          const activeCandidates = buildApprovalCandidatesFromActiveCatalog(
+            extractOpenPlatformScopeEntries(allScopesPayload),
+          );
+          const initialAllowRefreshToken = await readAllowRefreshTokenBestEffort(client.postJson, appId);
+          const compat = await resolveAutoApprovedScopes({
+            initialPrediction,
+            candidates: activeCandidates,
+            initialAllowRefreshToken,
+            maxProbes: options.approvalMaxProbes,
+            removeScopes: async scopes => {
+              await client.postJson(
+                `/developers/v1/scope/update/${appId}`,
+                buildScopeUpdatePayload(appId, candidatesToMappedScopeIds(scopes), 'del'),
+              );
+            },
+            addScopes: async scopes => {
+              await client.postJson(
+                `/developers/v1/scope/update/${appId}`,
+                buildScopeUpdatePayload(appId, candidatesToMappedScopeIds(scopes), 'add'),
+              );
+            },
+            onScopesAdded: async scopes => {
+              if (scopes.some(s => s.name.startsWith('vc:') || s.name.startsWith('task:'))) {
+                await narrowRequiredPrivilegeRanges(client, appId).catch(() => {});
+              }
+            },
+            setAllowRefreshToken: async enabled => {
+              await writeAllowRefreshToken(client.postJson, appId, enabled);
+            },
+            probeApproval: () =>
+              fetchApprovalFlowPrediction(client.postJson, appId, enableVersionId, initialVisibility),
+            onStatus: options.onStatus,
+          });
+          approvalCompatibility = compat;
+          if (compat.deferredScopes.length > 0) approvalDeferredScopes = compat.deferredScopes;
+          if (compat.resolvedAutoApproved) {
+            if (compat.disabledRefreshToken) approvalDisabledRefreshToken = true;
+          }
+        } catch {
+          // Best-effort: never fail app creation if scope inspection fails before 1.0.0 commit.
+        }
+        if (approvalCompatibility && !approvalCompatibility.resolvedAutoApproved && approvalCompatibility.restored === false) {
+          throw new Error(
+            '1.0.0 草稿态审批兼容排查中断且未能确认完整还原草稿，已中止发版以免发布残缺权限；请到开放平台核对草稿后重试。',
+          );
+        }
+      }
+    }
+
     await client.postJson(`/developers/v1/publish/commit/${appId}/${enableVersionId}`, { clientId: appId });
 
     // 读 Secret 是纯只读 POST(getAppSecret 同款,不触碰 reset),幂等可重试:
     // 应用已建成、已发布,唯独最后一步读 Secret 撞网络抖动而失败最可惜——
     // 重试让它自愈,而不是把整条链路判死。
     const appSecret = await fetchOpenPlatformAppSecret(client, appId!, { idempotentRetry: true });
-    return { appId, appSecret };
+    return {
+      appId,
+      appSecret,
+      ...(approvalDeferredScopes?.length ? { approvalDeferredScopes } : {}),
+      ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+      ...(approvalCompatibility ? { approvalCompatibility } : {}),
+    };
   } catch (err) {
-    throw new CreatedOpenPlatformAppError(appId, err);
+    throw new CreatedOpenPlatformAppError(appId, {
+      ...(approvalDeferredScopes?.length ? { approvalDeferredScopes } : {}),
+      ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
+      ...(approvalCompatibility ? { approvalCompatibility } : {}),
+    }, err);
   }
 }
 
-/**
- * Read-only probe: are this app's VC meeting events (vc.bot.meeting_* +
- * participant_meeting_joined) subscribed, and is event mode the long connection?
- * Uses ONLY the cached Feishu Web session (disableQrLogin) and never publishes a
- * version — so it is safe to call at daemon startup. The caller decides whether
- * to run the full (publishing) automateOpenPlatformSetup based on the result:
- * only when events are actually missing / mode is wrong.
- */
 export type VcMeetingEventProbeResult =
   | { ok: true; missingVcEvents: string[]; eventModeReady: boolean; sessionFile?: string }
   | { ok: false; reason: string; message: string; sessionFile?: string };
 
-export async function probeVcMeetingEventSubscription(
+/**
+ * Read-only probe: which of `eventNames` are missing from this app's event
+ * subscription, and is event mode the long connection? Uses ONLY the cached
+ * Feishu Web session (disableQrLogin) and never publishes a version — safe to
+ * call at daemon startup. The caller decides whether to run the full
+ * (publishing) automateOpenPlatformSetup based on the result.
+ */
+export type AppEventSubscriptionProbeResult =
+  | { ok: true; missingEvents: string[]; eventModeReady: boolean; sessionFile?: string }
+  | { ok: false; reason: string; message: string; sessionFile?: string };
+
+export type AppEventSubscriptionEnsureResult = AppEventSubscriptionProbeResult & {
+  /** Whether event/update returned success, not whether it persisted or was published. */
+  updateSubmitted: boolean;
+};
+
+export async function probeAppEventSubscriptions(
   appId: string,
+  eventNames: readonly string[],
   options: Pick<FeishuWebSessionOptions, 'sessionFilePath' | 'fetchImpl'> = {},
-): Promise<VcMeetingEventProbeResult> {
+): Promise<AppEventSubscriptionProbeResult> {
   const prepared = await prepareFeishuWebSession({
     ...options,
     disableQrLogin: true,
@@ -2474,7 +3366,7 @@ export async function probeVcMeetingEventSubscription(
     const has = (name: string) => eventState.events.includes(name);
     return {
       ok: true,
-      missingVcEvents: VC_MEETING_BOT_EVENTS.filter(name => !has(name)),
+      missingEvents: eventNames.filter(name => !has(name)),
       eventModeReady: eventState.eventMode === LONG_CONNECTION_EVENT_MODE,
       sessionFile: prepared.sessionFile,
     };
@@ -2484,23 +3376,101 @@ export async function probeVcMeetingEventSubscription(
 }
 
 /**
+ * Add only the requested missing app events using the cached Web session.
+ * Startup repair must not switch transport modes or publish an existing draft:
+ * the event subscription endpoint is the only write allowed here.
+ * Readback describes configuration only; it does not verify publication or delivery.
+ */
+export async function ensureAppEventSubscriptions(
+  appId: string,
+  eventNames: readonly string[],
+  options: Pick<FeishuWebSessionOptions, 'sessionFilePath' | 'fetchImpl'> = {},
+): Promise<AppEventSubscriptionEnsureResult> {
+  const prepared = await prepareFeishuWebSession({
+    ...options,
+    disableQrLogin: true,
+    disableBytedcliFallback: true,
+  });
+  if (!prepared.ok) {
+    return { ok: false, reason: prepared.reason, message: prepared.message, sessionFile: prepared.sessionFile, updateSubmitted: false };
+  }
+  const clientResult = await createOpenPlatformApiClient(prepared.cookies, { fetchImpl: options.fetchImpl });
+  if (!clientResult.ok) {
+    return { ok: false, reason: clientResult.reason, message: clientResult.message, sessionFile: prepared.sessionFile, updateSubmitted: false };
+  }
+  const readEventState = async () => extractOpenPlatformEventState(
+    await clientResult.client.postJson(`/developers/v1/event/${appId}`, { needEventDetail: true }),
+  );
+  const missingEvents = (state: OpenPlatformEventState) => eventNames.filter(name => !state.events.includes(name));
+  let updateSubmitted = false;
+  try {
+    let eventState = await readEventState();
+    const missing = missingEvents(eventState);
+    if (eventState.eventMode === LONG_CONNECTION_EVENT_MODE && missing.length > 0) {
+      await clientResult.client.postJson(
+        `/developers/v1/event/update/${appId}`,
+        buildEventSubscriptionPayload(appId, eventState.eventMode, missing, []),
+      );
+      updateSubmitted = true;
+      // A successful update may not persist; read back the configured events and mode.
+      eventState = await readEventState();
+    }
+    return {
+      ok: true,
+      missingEvents: missingEvents(eventState),
+      eventModeReady: eventState.eventMode === LONG_CONNECTION_EVENT_MODE,
+      sessionFile: prepared.sessionFile,
+      updateSubmitted,
+    };
+  } catch (err) {
+    return { ok: false, reason: 'api_error', message: `补齐事件订阅失败: ${safeErrorMessage(err)}`, sessionFile: prepared.sessionFile, updateSubmitted };
+  }
+}
+
+export async function probeVcMeetingEventSubscription(
+  appId: string,
+  options: Pick<FeishuWebSessionOptions, 'sessionFilePath' | 'fetchImpl'> = {},
+): Promise<VcMeetingEventProbeResult> {
+  const probed = await probeAppEventSubscriptions(appId, VC_MEETING_BOT_EVENTS, options);
+  if (!probed.ok) return probed;
+  return {
+    ok: true,
+    missingVcEvents: probed.missingEvents,
+    eventModeReady: probed.eventModeReady,
+    sessionFile: probed.sessionFile,
+  };
+}
+
+/**
  * 单次飞书 Web 扫码完成应用创建。session 会写入 ~/.botmux，后续
  * automateOpenPlatformSetup 会直接复用，因此权限/redirect/发版不再二次扫码。
  */
 export async function createFeishuOpenPlatformApp(
   options: CreateFeishuOpenPlatformAppOptions,
 ): Promise<CreateFeishuOpenPlatformAppResult> {
+  if (options.signal?.aborted) {
+    return { ok: false, reason: 'aborted', message: '用户已取消操作' };
+  }
   const prepared = await prepareFeishuWebSession(options);
   if (!prepared.ok) {
     return {
       ok: false,
       reason: prepared.reason,
-      message: `获取 Feishu Web session 失败: ${prepared.message}`,
+      message: prepared.reason === 'aborted' ? prepared.message : `获取 Feishu Web session 失败: ${prepared.message}`,
       sessionFile: prepared.sessionFile,
     };
   }
+  if (options.signal?.aborted) {
+    return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile: prepared.sessionFile };
+  }
 
-  const clientResult = await createOpenPlatformApiClient(prepared.cookies, { fetchImpl: options.fetchImpl });
+  const clientResult = await createOpenPlatformApiClient(prepared.cookies, {
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  });
+  if (options.signal?.aborted) {
+    return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile: prepared.sessionFile };
+  }
   if (!clientResult.ok) {
     return {
       ok: false,
@@ -2529,7 +3499,9 @@ export async function createFeishuOpenPlatformApp(
   }
 
   try {
+    throwIfAborted(options.signal);
     await options.onSessionReady?.({ source: prepared.source, identity: clientResult.identity });
+    throwIfAborted(options.signal);
     const credentials = await createOpenPlatformAppWithClient(clientResult.client, {
       ...options,
       creatorUserId: clientResult.identity.userId,
@@ -2543,12 +3515,23 @@ export async function createFeishuOpenPlatformApp(
       sessionIdentity: clientResult.identity,
     };
   } catch (err) {
+    if (
+      (err instanceof FeishuWebSessionError && err.reason === 'aborted')
+      || (options.signal?.aborted && !(err instanceof CreatedOpenPlatformAppError))
+    ) {
+      return {
+        ok: false,
+        reason: 'aborted',
+        message: '用户已取消操作',
+        sessionFile: prepared.sessionFile,
+      };
+    }
     const message = safeErrorMessage(err);
     return {
       ok: false,
       reason: /默认应用图标/.test(message) ? 'missing_icon' : 'api_error',
       message,
-      ...(err instanceof CreatedOpenPlatformAppError ? { appId: err.appId } : {}),
+      ...(err instanceof CreatedOpenPlatformAppError ? { appId: err.appId, ...err.diagnostics } : {}),
       sessionFile: prepared.sessionFile,
     };
   }
@@ -2627,14 +3610,17 @@ async function validateFeishuWebSession(cookies: StoredCookie[], fetcher: typeof
 }
 
 async function loginFeishuWebSession(fetcher: typeof fetch, options: FeishuWebSessionOptions): Promise<StoredCookie[]> {
+  throwIfAborted(options.signal);
   const session = new MutableCookieJar([]);
   const redirectUrl = `${ASK_FEISHU_ORIGIN}/`;
   // Implements Feishu Web QR session login directly: initialize
   // `/accounts/qrlogin/init`, poll `/accounts/qrlogin/polling`, follow the
   // returned cross-login URI, then persist the resulting cookie jar privately.
-  const qrInit = await initFeishuQrLogin(session, fetcher, redirectUrl);
+  const qrInit = await initFeishuQrLogin(session, fetcher, redirectUrl, options.signal);
+  throwIfAborted(options.signal);
   const qrPayload = buildFeishuQrPayload(qrInit.token);
   const qrText = await renderTerminalQr(qrPayload);
+  throwIfAborted(options.signal);
   const onQrCode = options.onQrCode ?? defaultPrintFeishuQrCode;
   await onQrCode({ qrText, qrPayload });
 
@@ -2644,24 +3630,28 @@ async function loginFeishuWebSession(fetcher: typeof fetch, options: FeishuWebSe
   let lastStatusMessage = '';
   let scanConfirmationEmitted = false;
   for (;;) {
+    throwIfAborted(options.signal);
     if (Date.now() - start > maxWaitMs) {
       throw new FeishuWebSessionError('等待飞书扫码超时', 'timeout');
     }
 
-    const poll = await pollFeishuQrLogin(session, fetcher, qrInit.flowKey);
+    const poll = await pollFeishuQrLogin(session, fetcher, qrInit.flowKey, options.signal);
+    throwIfAborted(options.signal);
     if (poll.status === 2 && !scanConfirmationEmitted) {
       scanConfirmationEmitted = true;
       await options.onQrScanConfirmed?.({ confirmedAt: Date.now() });
     }
     if (poll.nextStep === 'enter_app') {
       if (poll.crossLoginUri) {
-        await session.fetchRaw(fetcher, poll.crossLoginUri, { method: 'GET' });
+        await session.fetchRaw(fetcher, poll.crossLoginUri, { method: 'GET', ...(options.signal ? { signal: options.signal } : {}) });
       }
-      await session.fetchRaw(fetcher, redirectUrl, { method: 'GET' });
+      await session.fetchRaw(fetcher, redirectUrl, { method: 'GET', ...(options.signal ? { signal: options.signal } : {}) });
+      throwIfAborted(options.signal);
       const cookies = session.toJSON();
       if (!await validateFeishuWebSession(cookies, fetcher)) {
         throw new FeishuWebSessionError('飞书扫码已完成，但没有拿到可复用的 Web session', 'invalid_session');
       }
+      throwIfAborted(options.signal);
       return cookies;
     }
 
@@ -2673,7 +3663,7 @@ async function loginFeishuWebSession(fetcher: typeof fetch, options: FeishuWebSe
     if (poll.status === 5) {
       throw new FeishuWebSessionError('二维码已过期', 'qr_expired');
     }
-    await sleep(pollIntervalMs);
+    await sleep(pollIntervalMs, options.signal);
   }
 }
 
@@ -2681,6 +3671,7 @@ async function initFeishuQrLogin(
   session: MutableCookieJar,
   fetcher: typeof fetch,
   authorizeUrl: string,
+  signal?: AbortSignal,
 ): Promise<{ flowKey: string; token: string }> {
   const endpoint = `${FEISHU_ACCOUNTS_ORIGIN}/accounts/qrlogin/init?_r${10000 + Math.floor(Math.random() * 80000)}=${Date.now()}`;
   const response = await session.fetchRaw(fetcher, endpoint, {
@@ -2695,6 +3686,7 @@ async function initFeishuQrLogin(
       biz_type: null,
       redirect_uri: authorizeUrl,
     }),
+    ...(signal ? { signal } : {}),
   });
   const data = await response.json();
   assertFeishuApiOk(data, 'Feishu QR init failed');
@@ -2712,6 +3704,7 @@ async function pollFeishuQrLogin(
   session: MutableCookieJar,
   fetcher: typeof fetch,
   flowKey: string,
+  signal?: AbortSignal,
 ): Promise<{ nextStep: string | null; status: number | null; crossLoginUri: string | null }> {
   const endpoint = `${FEISHU_ACCOUNTS_ORIGIN}/accounts/qrlogin/polling?_r${10000 + Math.floor(Math.random() * 80000)}=${Date.now()}`;
   const response = await session.fetchRaw(fetcher, endpoint, {
@@ -2724,6 +3717,7 @@ async function pollFeishuQrLogin(
       'content-type': 'application/json',
     },
     body: JSON.stringify({ biz_type: null }),
+    ...(signal ? { signal } : {}),
   });
   const data = await response.json();
   assertFeishuApiOk(data, 'Feishu QR polling failed');
@@ -2907,9 +3901,11 @@ class MutableCookieJar {
       let response: Response;
       for (let attempt = 0; ; attempt += 1) {
         try {
+          init.signal?.throwIfAborted();
           response = await fetcher(current, { ...init, headers, redirect: 'manual' });
           break;
         } catch (err) {
+          if (init.signal?.aborted) throw init.signal.reason;
           // 可重试 = 幂等方法遇任意瞬态错误，或任意方法遇「可证明未送达」的
           // pre-TLS 断连。后者对写操作也安全（零字节送达 ⟹ 无副作用）。
           const mayRetry = retryable
@@ -2918,7 +3914,8 @@ class MutableCookieJar {
           if (attempt >= TRANSIENT_FETCH_RETRY_DELAYS_MS.length || !mayRetry) {
             throw err;
           }
-          await sleep(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt]);
+          if (init.signal) await waitForRedirectRetry(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt], init.signal);
+          else await sleep(TRANSIENT_FETCH_RETRY_DELAYS_MS[attempt]);
         }
       }
       this.loadFromResponse(current, response.headers);
@@ -2991,6 +3988,7 @@ export function openPlatformWebSessionExpired(error: unknown): boolean {
 }
 
 function openPlatformOwnerAccessDenied(error: unknown): boolean {
+  error = latestRedirectWriteError(error);
   if (!(error instanceof OpenPlatformApiError)) return false;
   const payload = asRecord(error.payload);
   return error.status === 403 && payload.code === 10003;
@@ -3010,6 +4008,7 @@ function openPlatformOwnerAccessDenied(error: unknown): boolean {
  * 真实原因。识别出来单独给个 reason，让调用方能说人话、并且**不必反复重试**。
  */
 export function openPlatformUnderReview(error: unknown): boolean {
+  error = latestRedirectWriteError(error);
   if (!(error instanceof OpenPlatformApiError)) return false;
   return asRecord(error.payload).code === 10046;
 }
@@ -3033,8 +4032,27 @@ async function renderTerminalQr(payload: string): Promise<string> {
   return await new Promise((resolve) => qrcode.generate(payload, { small: true }, qr => resolve(qr)));
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new FeishuWebSessionError('用户已取消扫码登录', 'aborted');
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new FeishuWebSessionError('用户已取消扫码登录', 'aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new FeishuWebSessionError('用户已取消扫码登录', 'aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function assertFeishuApiOk(payload: unknown, message: string): void {
@@ -3049,13 +4067,24 @@ function isFeishuLoginLikeValue(value: string): boolean {
   return normalized.includes('/accounts/') || normalized.includes('/login') || normalized.includes('qrlogin');
 }
 
-function classifyFeishuLoginError(err: unknown): FeishuWebSessionFailureReason {
+function classifyFeishuLoginError(err: unknown, signal?: AbortSignal): FeishuWebSessionFailureReason {
   if (err instanceof FeishuWebSessionError) return err.reason;
+  if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) return 'aborted';
   const message = err instanceof Error ? err.message : String(err);
   if (/timeout|timed out|超时/i.test(message)) return 'timeout';
   if (/expired|过期/i.test(message)) return 'qr_expired';
   if (/ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|network/i.test(message)) return 'network';
   return 'login_failed';
+}
+
+function firstNumericValue(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (typeof item === 'number' && Number.isFinite(item)) return item;
+    }
+  }
+  return undefined;
 }
 
 function collectScopeEntries(value: unknown, bucket: 'tenant' | 'user' | undefined, out: OpenPlatformScopeEntry[]): void {
@@ -3067,7 +4096,29 @@ function collectScopeEntries(value: unknown, bucket: 'tenant' | 'user' | undefin
   const record = value as Record<string, unknown>;
   const name = pickString(record, ['scope_name', 'scopeName', 'name', 'key', 'scopeKey']);
   const id = pickString(record, ['id', 'scope_id', 'scopeId', 'scopeID']);
-  if (name && id) out.push({ name, id, bucket });
+  if (name && id) {
+    const levelMap = asRecord(record.scopeType2ScopeLevel);
+    const statusMap = asRecord(record.scopeType2ScopeStatus);
+    const tenantLevel = firstNumericValue(levelMap['2']);
+    const userLevel = firstNumericValue(levelMap['1']);
+    const level = firstNumericValue(record.levels) ?? firstNumericValue(record.level);
+    const tenantStatus = firstNumericValue(statusMap['2']);
+    const userStatus = firstNumericValue(statusMap['1']);
+    const status = firstNumericValue(record.status);
+    const desc = pickString(record, ['desc', 'description'])?.trim() || undefined;
+    out.push({
+      name,
+      id,
+      bucket,
+      ...(tenantLevel !== undefined ? { tenantLevel } : {}),
+      ...(userLevel !== undefined ? { userLevel } : {}),
+      ...(level !== undefined ? { level } : {}),
+      ...(tenantStatus !== undefined ? { tenantStatus } : {}),
+      ...(userStatus !== undefined ? { userStatus } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(desc ? { desc } : {}),
+    });
+  }
   for (const [key, child] of Object.entries(record)) {
     const nextBucket = /user/i.test(key)
       ? 'user'
@@ -3122,10 +4173,10 @@ function mapScopeIds(scopeNames: string[], catalog: OpenPlatformScopeEntry[], bu
   const ids: string[] = [];
   const missing: string[] = [];
   for (const scopeName of scopeNames) {
+    // 不跨桶借 ID：tenant / user 是两份授权，只在对侧目录出现的名字算本桶缺失。
     const matched =
       catalog.find(entry => entry.name === scopeName && entry.bucket === bucket) ??
-      catalog.find(entry => entry.name === scopeName && entry.bucket === undefined) ??
-      catalog.find(entry => entry.name === scopeName);
+      catalog.find(entry => entry.name === scopeName && entry.bucket === undefined);
     if (matched) ids.push(matched.id);
     else missing.push(scopeName);
   }
@@ -3221,6 +4272,57 @@ export function isVersionCommitted(payload: unknown, versionId: string): boolean
   // 版本号在列表里找不到 → 无法证明它已提交，保守判 false（宁可多报一句 warning，
   // 也不要重复上一次「拿 code=0 当已发布」的错）。
   return false;
+}
+
+/** 免审版本从提交到上线实测约 2 秒；回读到「审核中」后按这个节奏复查，合计约 4 秒。 */
+export const DEFAULT_REVIEW_SETTLE_DELAYS_MS: readonly number[] = [1_500, 2_500];
+
+/**
+ * `app_version/list` 里某个 versionId 的状态与版本号。找不到返回 undefined。
+ */
+function findConsoleVersion(
+  payload: unknown,
+  versionId: string,
+): { versionStatus: unknown; appVersion?: string } | undefined {
+  const data = asRecord(asRecord(payload).data);
+  const versions = Array.isArray(data.versions) ? data.versions : [];
+  for (const item of versions) {
+    const record = asRecord(item);
+    if (pickString(record, ['versionId', 'version_id', 'id']) !== versionId) continue;
+    const appVersion = pickString(record, ['appVersion']);
+    return { versionStatus: record.versionStatus, ...(appVersion ? { appVersion } : {}) };
+  }
+  return undefined;
+}
+
+/**
+ * 刚提交的版本在复查窗口结束时的状态。首读是审核中时按 `delaysMs` 再复查，免审版本会在
+ * 这几秒里自己上线；复查读失败就以最后一次观察为准（那次就是审核中）。
+ *
+ * 必须带回最终的 `versionStatus`，不能只回 `inReview`：人工在窗口内撤回后版本会回到
+ * 草稿（0），调用方要据此保留「未提交」告警，而不是把首读的 committed 当成最终事实。
+ */
+async function settleCommittedVersionReview(
+  postJson: OpenPlatformPostJson,
+  appId: string,
+  versionId: string,
+  firstReadback: unknown,
+  delaysMs: readonly number[],
+): Promise<{ versionStatus: unknown; appVersion?: string }> {
+  let record = findConsoleVersion(firstReadback, versionId);
+  for (const delay of delaysMs) {
+    if (record?.versionStatus !== CONSOLE_VERSION_STATUS_IN_REVIEW) break;
+    await sleep(delay);
+    try {
+      record = findConsoleVersion(await postJson(`/developers/v1/app_version/list/${appId}`, {}), versionId) ?? record;
+    } catch {
+      break;
+    }
+  }
+  return {
+    versionStatus: record?.versionStatus,
+    ...(record?.appVersion ? { appVersion: record.appVersion } : {}),
+  };
 }
 
 /**

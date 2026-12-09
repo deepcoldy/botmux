@@ -10,6 +10,7 @@ import { readManagedOriginCapability } from '../core/managed-origin-capability.j
 import { loopbackFetch } from '../core/loopback-fetch.js';
 
 export const HOOK_EVENTS = [
+  'chat.bot_added',
   'topic.new',
   'thread.reply',
   'prompt.submit',
@@ -20,6 +21,7 @@ export const HOOK_EVENTS = [
   'session.exit',
   'session.idle',
   'session.requires_attention',
+  'turn.finished',
 ] as const;
 
 export type HookEvent = typeof HOOK_EVENTS[number];
@@ -33,7 +35,7 @@ export type HookEvent = typeof HOOK_EVENTS[number];
  * "this hook can block" to the operator. Those degrade to async with a warning
  * rather than silently pretending to gate — see `loadHookConfigs`.
  */
-export const GATE_EVENTS: readonly HookEvent[] = ['prompt.submit'] as const;
+export const GATE_EVENTS: readonly HookEvent[] = ['prompt.submit', 'chat.bot_added'] as const;
 
 export function isGateEvent(event: HookEvent): boolean {
   return GATE_EVENTS.includes(event);
@@ -45,6 +47,8 @@ function isSyncGateHook(hook: { event: HookEvent; mode?: 'sync' | 'async' }): bo
 }
 
 export type HookFilter = {
+  larkAppId?: string | string[];
+  lark_app_id?: string | string[];
   chatId?: string | string[];
   senderOpenId?: string | string[];
   sender_open_id?: string | string[];
@@ -104,12 +108,66 @@ export type HookRunResult = {
    *  Async hooks keep stdio[1]='ignore' so a chatty hook cannot fill a pipe
    *  nobody drains and wedge itself. */
   stdout?: string;
+  /** `settleAfterExit` only: the process group was still alive after the SIGKILL
+   *  grace and the safety cap, so the timed-out command may still be writing.
+   *  Callers that rely on strict serialization must not automatically retry. */
+  processGroupStillAlive?: boolean;
+  /** `settleAfterExit` cap branch only: pgid of the group that survived. */
+  processGroupId?: number;
 };
 
 type RunHookCommandOptions = {
   fireAndForget?: boolean;
   captureStdout?: boolean;
+  /** Extra non-secret env merged over the allowlist (never overrides BOTMUX_HOOK_EVENT). */
+  extraEnv?: Record<string, string>;
+  /** On timeout, resolve only once the hook's whole process group is gone —
+   *  not just the direct child, which may be a wrapper shell that dies on
+   *  SIGTERM while what it launched keeps running. The group SIGKILL after the
+   *  grace period usually bounds this to ~250ms past the timeout, but a group
+   *  that survives SIGKILL (e.g. uninterruptible sleep) is capped at 5s and then
+   *  reported with `processGroupStillAlive: true`; callers must treat that as a
+   *  degraded guarantee and not retry as if the old command had stopped writing.
+   *  Default: resolve at the timeout. */
+  settleAfterExit?: boolean;
+  /** Max characters of stdout buffered for a captureStdout caller. Defaults to
+   *  STDOUT_CAPTURE_LIMIT (small sync verdicts). Callers whose stdout is a
+   *  bounded-but-large protocol document (e.g. session-tag options JSON covering
+   *  the declared option maxima) pass a larger explicit bound so a legal
+   *  document is not truncated depending on pipe chunk boundaries. */
+  stdoutLimit?: number;
 };
+
+/** SIGTERM → SIGKILL grace for a timed-out hook's process group. */
+const HOOK_KILL_GRACE_MS = 250;
+/** `settleAfterExit` safety cap: never wait forever for a group that does not
+ *  go away (e.g. a process stuck in uninterruptible sleep after SIGKILL). */
+const SETTLE_AFTER_EXIT_CAP_MS = 5_000;
+const GROUP_GONE_POLL_MS = 25;
+
+/** True once no process is left in process group `pgid` (kill(-pgid, 0) → ESRCH). */
+function processGroupGone(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (err: any) {
+    return err?.code === 'ESRCH';
+  }
+}
+
+/** Poll until the process group `pgid` is observed gone; resolves false on timeout. */
+export async function waitForProcessGroupGone(
+  pgid: number,
+  timeoutMs = 20_000,
+  intervalMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processGroupGone(pgid)) return true;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  return processGroupGone(pgid);
+}
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 /** Sync gate hooks answer with a small JSON verdict; anything past this is
@@ -182,11 +240,13 @@ function normalizeHookConfig(raw: unknown): HookConfig | null {
   if (rec.filter && typeof rec.filter === 'object') {
     const filterRec = rec.filter as Record<string, unknown>;
     const filter: HookFilter = {};
+    const larkAppId = normalizeStringList(filterRec.larkAppId ?? filterRec.lark_app_id);
     const chatId = normalizeStringList(filterRec.chatId);
     const senderOpenId = normalizeStringList(filterRec.senderOpenId ?? filterRec.sender_open_id);
+    if (larkAppId) filter.larkAppId = larkAppId;
     if (chatId) filter.chatId = chatId;
     if (senderOpenId) filter.senderOpenId = senderOpenId;
-    if (filter.chatId || filter.senderOpenId) hook.filter = filter;
+    if (filter.larkAppId || filter.chatId || filter.senderOpenId) hook.filter = filter;
   }
   if (rec.redact && typeof rec.redact === 'object') {
     const redactRec = rec.redact as Record<string, unknown>;
@@ -267,9 +327,9 @@ export function prepareHookPayload(hook: HookConfig, rawPayload: HookPayload): H
     payload[truncatedKey] = true;
   }
 
-  // Redact nested option text/label. session.requires_attention emits this
-  // as `optionsPreview` (see worker-pool.ts tui_prompt case); keep `options`
-  // as an alias so callers using either name get the same treatment.
+  // Redact nested option text/label. session.requires_attention used to emit
+  // this as `optionsPreview` (the retired TUI-prompt card path); keep both
+  // names redacted so any payload carrying option text gets the same treatment.
   for (const arrayField of ['optionsPreview', 'options'] as const) {
     const arrayValue = payload[arrayField];
     if (!Array.isArray(arrayValue)) continue;
@@ -341,8 +401,10 @@ function valueMatchesFilter(allowed: string | string[] | undefined, actual: stri
 
 export function filterMatches(filter: HookFilter | undefined, payload: HookPayload): boolean {
   if (!filter) return true;
+  const larkAppId = typeof payload.larkAppId === 'string' ? payload.larkAppId : undefined;
   const senderOpenId = payload.senderOpenId ?? payload.sender_open_id;
-  return valueMatchesFilter(filter.chatId, payload.chatId)
+  return valueMatchesFilter(filter.larkAppId ?? filter.lark_app_id, larkAppId)
+    && valueMatchesFilter(filter.chatId, payload.chatId)
     && valueMatchesFilter(filter.senderOpenId ?? filter.sender_open_id, senderOpenId);
 }
 
@@ -366,6 +428,13 @@ async function runHookCommand(
   return new Promise<HookRunResult>((resolve) => {
     let settled = false;
     let timedOut = false;
+    // Latched once the child's process group is observed empty. After that the
+    // pgid is free for the kernel to reuse, so no later kill/poll may touch it.
+    // Numeric IDs alone cannot close the smaller pre-observation reuse window:
+    // an exit event can arrive after the kernel has already recycled the pgid.
+    // Eliminating that residual race needs an OS lifecycle handle/supervisor,
+    // not another kill(-pgid, 0) check against the same reusable number.
+    let groupGone = false;
     let stderr = '';
     let stdout = '';
     const child = spawn(parsed.file, parsed.args, {
@@ -388,6 +457,7 @@ async function runHookCommand(
         LOGNAME: process.env.LOGNAME,
         LANG: process.env.LANG,
         LC_ALL: process.env.LC_ALL,
+        ...options.extraEnv,
         BOTMUX_HOOK_EVENT: payload.event,
       },
     });
@@ -411,18 +481,47 @@ async function runHookCommand(
       try {
         if (child.pid !== undefined) {
           try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+          // Unconditional, and aimed at the group: neither `settled` (flips at the
+          // timeout) nor the direct child's exit says anything about what it
+          // spawned — a wrapper shell dies on SIGTERM while a child that traps
+          // it keeps running. ESRCH (group already gone) is the normal case.
+          const pgid = child.pid;
           setTimeout(() => {
-            if (!settled && child.pid !== undefined) {
-              try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
-            }
-          }, 250).unref();
+            if (groupGone || processGroupGone(pgid)) { groupGone = true; return; }
+            try { process.kill(-pgid, 'SIGKILL'); } catch { /* ESRCH: nothing left */ }
+          }, HOOK_KILL_GRACE_MS).unref();
         } else {
           child.kill('SIGTERM');
         }
       } catch { /* process may already be gone */ }
       // Actively settle — don't wait for 'close' which may never fire if a
-      // grandchild process holds the stderr pipe open.
-      settle({ ok: false, timedOut: true, code: null, signal: null, error: 'hook timed out', stdout });
+      // grandchild process holds the stderr pipe open. With settleAfterExit,
+      // wait until the whole process group is gone instead.
+      const timeoutResult: HookRunResult = { ok: false, timedOut: true, code: null, signal: null, error: 'hook timed out' };
+      const pgid = child.pid;
+      if (!options.settleAfterExit || pgid === undefined) {
+        settle({ ...timeoutResult, stdout });
+        return;
+      }
+      // Wait for the whole group, not the 'exit' of the direct child.
+      const deadline = Date.now() + SETTLE_AFTER_EXIT_CAP_MS;
+      const poll = setInterval(() => {
+        if (groupGone || processGroupGone(pgid)) {
+          groupGone = true;
+          clearInterval(poll);
+          settle({ ...timeoutResult, stdout });
+        } else if (Date.now() >= deadline) {
+          clearInterval(poll);
+          settle({
+            ...timeoutResult,
+            stdout,
+            error: 'hook timed out; process group still alive after SIGKILL',
+            processGroupStillAlive: true,
+            processGroupId: pgid,
+          });
+        }
+      }, GROUP_GONE_POLL_MS);
+      if (options.fireAndForget) poll.unref();
     }, timeoutFor(hook));
     if (options.fireAndForget) timer.unref();
 
@@ -440,14 +539,24 @@ async function runHookCommand(
     // there the last error is what matters.)
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', chunk => {
-      if (stdout.length < STDOUT_CAPTURE_LIMIT) stdout += String(chunk);
+      if (stdout.length < (options.stdoutLimit ?? STDOUT_CAPTURE_LIMIT)) stdout += String(chunk);
     });
 
     child.on('error', (err) => {
       settle({ ok: false, timedOut, error: err.message, stdout });
     });
 
+
+    // Probe right away when the direct child exits: if that emptied the group,
+    // latch it so the pending SIGKILL / poll never signal a recycled pgid.
+    child.on('exit', () => {
+      if (child.pid !== undefined && processGroupGone(child.pid)) groupGone = true;
+    });
+
     child.on('close', (code, signal) => {
+      // After a timeout with settleAfterExit, only the group poll decides: the
+      // direct child's pipes can close while a detached-stdio grandchild lives.
+      if (timedOut && options.settleAfterExit) return;
       settle({
         ok: code === 0 && !timedOut,
         code,
@@ -572,6 +681,65 @@ function runHooksLocally(payload: HookPayload): void {
   runHooksFireAndForget(event, payload, hooks);
 }
 
+/** 入群命令（bots.json `groupJoinCommand`）的超时上限。它不是通知型 hook：
+ *  典型用法是「读群消息 → 查数据 → 发结果」这类要跑几十秒的脚本。 */
+export const GROUP_JOIN_COMMAND_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * 主动开工 — 入群执行命令：bot 被拉进群时直接跑 bot 配置的命令，不经 CLI/LLM。
+ *
+ * 与 hooks.json 的 `chat.bot_added` 同一套执行契约（无 shell、按参数切分、最小 env
+ * 白名单、payload JSON 走 stdin、超时杀整个进程组），区别只在配置入口是按 bot 的
+ * bots.json 字段（Dashboard 可编辑），以及超时放宽到 {@link GROUP_JOIN_COMMAND_TIMEOUT_MS}。
+ * 群 id 等再以 BOTMUX_JOIN_* 环境变量给一份，方便 shell 脚本直接取用；不注入
+ * BOTMUX_SESSION_ID / 应用密钥，命令里的 `botmux` 调用不会被误认成会话上下文。
+ * fire-and-forget，绝不抛。
+ */
+export function runGroupJoinCommand(
+  command: string,
+  body: { larkAppId: string; chatId: string; operatorOpenId?: string },
+): void {
+  const payload: HookPayload = { ...body, event: 'chat.bot_added', emittedAt: new Date().toISOString() };
+  const tag = `[group-join-command:${body.larkAppId}] chat=${body.chatId.substring(0, 12)}`;
+  const hook: HookConfig = { event: 'chat.bot_added', command, timeoutMs: GROUP_JOIN_COMMAND_TIMEOUT_MS };
+  const extraEnv: Record<string, string> = {
+    BOTMUX_JOIN_LARK_APP_ID: body.larkAppId,
+    BOTMUX_JOIN_CHAT_ID: body.chatId,
+    ...(body.operatorOpenId ? { BOTMUX_JOIN_OPERATOR_OPEN_ID: body.operatorOpenId } : {}),
+  };
+  try {
+    logger.info(`${tag} running (${command.slice(0, 80)})`);
+    void runHookCommand(hook, payload, { fireAndForget: true, extraEnv }).then(result => {
+      if (result.ok) logger.info(`${tag} completed`);
+      else logger.warn(`${tag} failed: ${result.error ?? `code=${result.code} signal=${result.signal ?? 'none'}`}`);
+    }).catch((err: any) => {
+      logger.warn(`${tag} crashed: ${err?.message ?? String(err)}`);
+    });
+  } catch (err: any) {
+    logger.warn(`${tag} failed to start: ${err?.message ?? String(err)}`);
+  }
+}
+
+/**
+ * 用 hook 同一套执行契约（无 shell、最小 env 白名单、payload JSON 走 stdin、
+ * 超时杀整个进程组）跑一条 bot 配置的命令。给不属于 hooks.json 事件、但要同款
+ * 隔离的调用方用（会话归属卡 services/session-tag.ts）。`event` 只进 stdin
+ * payload 与 BOTMUX_HOOK_EVENT。不抛：失败折进返回值。
+ */
+export function runJsonStdinCommand(
+  command: string,
+  payload: Record<string, unknown> & { event: string },
+  options: { timeoutMs?: number; captureStdout?: boolean; fireAndForget?: boolean; settleAfterExit?: boolean; stdoutLimit?: number } = {},
+): Promise<HookRunResult> {
+  const hook = { event: payload.event, command, timeoutMs: options.timeoutMs } as unknown as HookConfig;
+  return runHookCommand(hook, payload as unknown as HookPayload, {
+    captureStdout: options.captureStdout,
+    fireAndForget: options.fireAndForget,
+    settleAfterExit: options.settleAfterExit,
+    stdoutLimit: options.stdoutLimit,
+  });
+}
+
 export function runHookCommandForTest(
   hook: HookConfig,
   payload: HookPayload,
@@ -605,6 +773,10 @@ export function runHookCommandForTest(
 
 export type PromptGateDecision = {
   allowed: boolean;
+  /** At least one matching sync hook actually adjudicated this event. A caller
+   *  that explicitly requires a gate can fail closed when config is missing or
+   *  invalid instead of mistaking the zero-hook fast path for approval. */
+  matched?: boolean;
   /** 拒绝原因（回给用户）。allow 时通常为空。 */
   reason?: string;
   /** 做出该裁决的 hook 命令（日志用，已截断）。 */
@@ -698,6 +870,7 @@ async function evaluateOneGateHook(hook: HookConfig, payload: HookPayload): Prom
 export async function evaluatePromptGate(
   event: HookEvent,
   body: Record<string, unknown> = {},
+  options: { emitObservers?: boolean } = {},
 ): Promise<PromptGateDecision> {
   try {
     if (!isGateEvent(event)) return GATE_ALLOW;
@@ -719,7 +892,9 @@ export async function evaluatePromptGate(
     const observers = matching.filter(hook => hook.mode !== 'sync');
     // 通知先发：它不参与裁决，不该被 deny 的短路吞掉——「这条消息被拦了」本身
     // 也是通知类 hook 想知道的事实。fireAndForget，绝不 await。
-    if (observers.length > 0) runHooksFireAndForget(event, payload, observers);
+    if (options.emitObservers !== false && observers.length > 0) {
+      runHooksFireAndForget(event, payload, observers);
+    }
     if (hooks.length === 0) return GATE_ALLOW;
 
     // 记住「有 hook 是坏掉后被兜过去的」。全允许时也要把这一位带出去：
@@ -735,11 +910,13 @@ export async function evaluatePromptGate(
           `[hooks] gate ${event} DENIED by ${decision.source}`
           + `${decision.reason ? `: ${decision.reason}` : ''}`,
         );
-        return decision;
+        return { ...decision, matched: true };
       }
       if (decision.fromError) sawFailOpen = true;
     }
-    return sawFailOpen ? { allowed: true, fromError: true } : GATE_ALLOW;
+    return sawFailOpen
+      ? { allowed: true, fromError: true, matched: true }
+      : { allowed: true, matched: true };
   } catch (err: any) {
     // 这条链路在收信主路上：任何未预期的异常都必须变成放行，不能把消息吞掉。
     logger.warn(`[hooks] gate ${event} evaluation crashed, allowing: ${err?.message ?? String(err)}`);

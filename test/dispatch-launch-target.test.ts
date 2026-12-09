@@ -1,0 +1,618 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  DISPATCH_LAUNCH_SCHEMA_VERSION,
+  DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
+  canonicalizeDispatchLaunchKickoff,
+  dispatchLaunchIdentityDigest,
+  dispatchLaunchPolicyDigest,
+  type DispatchLaunchIdentityV1,
+  type DispatchLaunchPolicyV1,
+  type DispatchLaunchPrepareRequestV1,
+} from '../src/core/dispatch-launch-contract.js';
+import { createDispatchLaunchAdmissionStore } from '../src/core/dispatch-launch-admission-store.js';
+import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
+import { createDispatchLaunchSourceCoordinator } from '../src/core/dispatch-launch-source.js';
+import { createDispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
+import { resolveDispatchLaunchIdentity } from '../src/core/dispatch-launch-identity.js';
+import type { BotConfig } from '../src/bot-registry.js';
+
+const DISPATCH_ID = `dl_${'1'.repeat(32)}`;
+const SHA = `sha256:${'a'.repeat(64)}`;
+const policy = {
+  schemaVersion: 1 as const, enabled: true, allowedSourceAppIds: ['cli_source'],
+  allowedModels: ['gpt-5.6-sol'], allowedReasoningEfforts: ['high' as const],
+};
+const identity: DispatchLaunchIdentityV1 = {
+  cliId: 'codex', cliRuntimeDigest: SHA, executable: 'codex', backendType: 'pty',
+  codexRpcInput: false, existingAppServer: false, botConfigDigest: SHA,
+  policyDigest: dispatchLaunchPolicyDigest(policy),
+};
+
+function request(expiresAt = '2026-09-03T11:00:00.000Z'): DispatchLaunchPrepareRequestV1 {
+  return {
+    schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION, protocol: 'v1', dispatchId: DISPATCH_ID,
+    source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+    targetLarkAppId: 'cli_target', chatId: 'oc_chat',
+    kickoff: canonicalizeDispatchLaunchKickoff({
+      title: 'Task', brief: 'Implement it', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+    }),
+    requestedOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' }, expiresAt,
+  };
+}
+
+function setup(
+  resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart'],
+  defaults = false,
+  defaultsPolicy?: Pick<DispatchLaunchPolicyV1, 'enabled' | 'allowedSourceAppIds'>,
+  identityOverride?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveIdentity'],
+) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-target-'));
+  const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+  const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
+  const effects = {
+    quota: vi.fn(async () => ({ allow: true })),
+    root: vi.fn(async () => 'om_root'),
+    session: vi.fn(async () => ({ sessionId: 'target-session' })),
+    worker: vi.fn(async () => ({ kickoffTurnId: 'source-turn', workerGeneration: 1 })),
+    authorizeTalk: vi.fn(() => ({ allowed: true, reason: 'chatGrant', quotaKey: 'chat:oc_chat:ou_source', grantChatId: 'oc_chat' })),
+  };
+  const now = vi.fn(() => new Date('2026-09-03T10:00:00.000Z'));
+  const isLaunchSessionActive = vi.fn(() => true);
+  const defaultsPolicyConfig: DispatchLaunchPolicyV1 | undefined = defaultsPolicy
+    ? {
+        schemaVersion: DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
+        allowedModels: [],
+        allowedReasoningEfforts: [],
+        ...defaultsPolicy,
+      }
+    : undefined;
+  const coordinator = createDispatchLaunchTargetCoordinator({
+    target: defaults
+      ? { larkAppId: 'cli_target', cliId: 'claude-code', ...(defaultsPolicyConfig ? { policy: defaultsPolicyConfig } : {}) }
+      : { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
+    resolveTopicStart, operationStore, admissionStore, now,
+    resolveIdentity: identityOverride ?? (() => defaults ? { ...identity, cliId: 'claude-code' } : identity),
+    resolveWorkingDir: () => '/repo', resolveChatType: async () => 'group', capacityAvailable: () => true,
+    resolveSourceOpenId: async () => 'ou_source',
+    authorizeTalk: effects.authorizeTalk,
+    consumeQuotaOnce: effects.quota, ensureRoot: effects.root, ensureSession: effects.session, ensureWorker: effects.worker,
+    isLaunchSessionActive,
+  });
+  return { coordinator, operationStore, admissionStore, effects, now, isLaunchSessionActive };
+}
+
+describe('dispatch launch target coordinator', () => {
+  it('prepares and starts idempotently through durable side-effect checkpoints', async () => {
+    const { coordinator, admissionStore, effects } = setup();
+    const prepared = await coordinator.prepare(request());
+    expect(prepared).toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    expect(await coordinator.prepare(request())).toEqual(prepared);
+    const operation = prepared.ok ? prepared.operation : undefined;
+    expect(operation && 'launchIdentity' in operation).toBe(true);
+    const started = await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: DISPATCH_ID,
+      kickoffDigest: request().kickoff.digest, policyDigest: identity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+    });
+    expect(started).toMatchObject({
+      ok: true, operation: { state: 'awaiting_proof', rootMessageId: 'om_root', targetSessionId: 'target-session', workerGeneration: 1 },
+    });
+    expect(admissionStore.get(DISPATCH_ID)?.state).toBe('committed');
+    expect(await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: DISPATCH_ID,
+      kickoffDigest: request().kickoff.digest, policyDigest: identity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+    })).toEqual(started);
+    expect(effects.quota).toHaveBeenCalledTimes(1);
+    expect(effects.root).toHaveBeenCalledTimes(1);
+    expect(effects.session).toHaveBeenCalledTimes(1);
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  function topicRequest() {
+    const req = request();
+    req.kickoff = canonicalizeDispatchLaunchKickoff({
+      ...req.kickoff.payload, topicStart: { rootMessageId: 'om_existing', workingDir: '/workspace/project b' },
+    });
+    const start = {
+      schemaVersion: 1 as const, protocol: 'v1' as const, dispatchId: req.dispatchId,
+      kickoffDigest: req.kickoff.digest, policyDigest: identity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+    };
+    return { req, start };
+  }
+
+  it('refuses a topic prepare that has no verified source app proof', async () => {
+    const { req } = topicRequest();
+    const { coordinator, admissionStore, effects } = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
+    expect(await coordinator.prepare(req)).toMatchObject({ ok: false, errorCode: 'UNAUTHORIZED_SOURCE' });
+    expect(admissionStore.get(DISPATCH_ID)).toBeUndefined();
+    expect(effects.root).not.toHaveBeenCalled();
+    expect(effects.session).not.toHaveBeenCalled();
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('requires explicit target policy for a shared run even when ordinary directory starts are allowed', async () => {
+    const { req } = topicRequest();
+    req.requestedOverride = null;
+    req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload,
+      topicStart: { ...req.kickoff.payload.topicStart!, shared: true } });
+    const { coordinator, effects } = setup(async () => ({ ok: true as const, workingDir: '/canonical/b' }), true);
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('starts Claude with target defaults and no launch policy, retaining repo checks and replay protection', async () => {
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(check, true);
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({
+      ok: true, operation: { effectiveOverride: null, launchIdentity: { cliId: 'claude-code' } },
+    });
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest({ ...identity, cliId: 'claude-code' });
+    const result = await coordinator.start(start);
+    expect(result).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(await coordinator.start(start)).toEqual(result);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies target-default launches when a configured policy is off or excludes the source', async () => {
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+
+    const disabled = setup(check, true, { enabled: false, allowedSourceAppIds: ['cli_source'] });
+    const disabledReq = topicRequest().req;
+    disabledReq.requestedOverride = null;
+    expect(await disabled.coordinator.prepare(disabledReq, { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(disabled.effects.worker).not.toHaveBeenCalled();
+
+    const excluded = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_other'] });
+    const excludedReq = topicRequest().req;
+    excludedReq.requestedOverride = null;
+    expect(await excluded.coordinator.prepare(excludedReq, { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(excluded.effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('allows target-default launches when the configured policy is enabled and lists the source', async () => {
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_source'] });
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({
+      ok: true, operation: { effectiveOverride: null },
+    });
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest({ ...identity, cliId: 'claude-code' });
+    const result = await coordinator.start(start);
+    expect(result).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      label: 'Claude config profile',
+      before: { cliId: 'claude-code', cliConfigDir: '/profile/a' },
+      after: { cliConfigDir: '/profile/b' },
+    },
+    {
+      label: 'DSH runtime variant',
+      before: { cliId: 'dsh', dshRuntime: 'official' },
+      after: { dshRuntime: 'tui' },
+    },
+  ])('rejects a $label change between prepare and start', async ({ before, after }) => {
+    let liveBot = { larkAppId: 'cli_target', backendType: 'pty', ...before } as BotConfig;
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(
+      check, true, undefined,
+      targetDefaults => resolveDispatchLaunchIdentity(liveBot, targetDefaults),
+    );
+    const prepared = await coordinator.prepare(req, { sourceProofVerified: true });
+    if (!prepared.ok || prepared.operation.state !== 'prepared') {
+      throw new Error(`prepare failed: ${JSON.stringify(prepared)}`);
+    }
+    start.policyDigest = prepared.operation.launchIdentity.policyDigest;
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest(prepared.operation.launchIdentity);
+
+    liveBot = { ...liveBot, ...after } as BotConfig;
+    await expect(coordinator.start(start)).resolves.toMatchObject({
+      ok: true,
+      operation: { state: 'failed', errorCode: 'LAUNCH_IDENTITY_CHANGED' },
+    });
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('pins an existing topic and the verified directory through duplicate deliveries', async () => {
+    const { req, start } = topicRequest();
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, admissionStore, effects } = setup(check);
+    expect((await coordinator.prepare(req, { sourceProofVerified: true })).ok).toBe(true);
+    expect(admissionStore.get(DISPATCH_ID)?.workingDir).toBe('/canonical/b');
+    const started = await coordinator.start(start);
+    expect(started).toMatchObject({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: 'om_existing' } });
+    expect(await coordinator.start(start)).toEqual(started);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(effects.root).not.toHaveBeenCalled();
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['POLICY_DENIED', 'WORKDIR_REQUIRED', 'ROOT_CONFLICT'] as const)(
+    'refuses a topic start when the target returns %s after preparation', async errorCode => {
+      const { req, start } = topicRequest();
+      const check = vi.fn().mockResolvedValueOnce({ ok: true, workingDir: '/canonical/b' })
+        .mockResolvedValueOnce({ ok: false, errorCode, message: 'refused' });
+      const { coordinator, effects } = setup(check);
+      expect((await coordinator.prepare(req, { sourceProofVerified: true })).ok).toBe(true);
+      expect(await coordinator.start(start)).toMatchObject({ ok: false, errorCode });
+      expect(effects.root).not.toHaveBeenCalled();
+      expect(effects.session).not.toHaveBeenCalled();
+      expect(effects.worker).not.toHaveBeenCalled();
+    });
+
+  it('does not replay a topic kickoff whose worker acknowledgement was lost', async () => {
+    const { req, start } = topicRequest();
+    const { coordinator, effects } = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
+    effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    await coordinator.prepare(req, { sourceProofVerified: true });
+    await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
+    expect(await coordinator.start(start)).toMatchObject({
+      ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
+    });
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['start', 'recover'] as const)(
+    'settles an expired topic attempt as delivery unknown through %s without revalidation', async mode => {
+      const { req, start } = topicRequest();
+      const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+      const { coordinator, operationStore, effects, now } = setup(check);
+      effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
+      await coordinator.prepare(req, { sourceProofVerified: true });
+      await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting', kickoffTurnId: 'source-turn' });
+
+      now.mockReturnValue(new Date('2026-09-03T11:00:01.000Z'));
+      check.mockResolvedValue({ ok: false, errorCode: 'POLICY_DENIED', message: 'revoked' });
+      if (mode === 'start') await coordinator.start(start);
+      else await coordinator.recover();
+
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN', kickoffTurnId: 'source-turn',
+      });
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(effects.worker).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['start', 'recover'] as const)(
+    'finishes a durable worker generation through %s even after expiry and directory revocation', async mode => {
+      const { req, start } = topicRequest();
+      const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+      const { coordinator, operationStore, effects, now } = setup(check);
+      const transition = operationStore.transition.bind(operationStore);
+      let crash = true;
+      vi.spyOn(operationStore, 'transition').mockImplementation(input => {
+        if (crash && input.next.state === 'awaiting_proof') {
+          crash = false;
+          throw new Error('crash after worker generation checkpoint');
+        }
+        return transition(input);
+      });
+      await coordinator.prepare(req, { sourceProofVerified: true });
+      await expect(coordinator.start(start)).rejects.toThrow('crash after worker generation checkpoint');
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: 'starting', kickoffTurnId: 'source-turn', workerGeneration: 1,
+      });
+
+      now.mockReturnValue(new Date('2026-09-03T11:00:01.000Z'));
+      check.mockResolvedValue({ ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'range removed' });
+      if (mode === 'start') await coordinator.start(start);
+      else await coordinator.recover();
+
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: 'awaiting_proof', kickoffTurnId: 'source-turn', workerGeneration: 1,
+      });
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(effects.worker).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('persists delivery unknown through both source and target stores on the first reconciled retry', async () => {
+    const { req } = topicRequest();
+    const target = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
+    target.effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    const sourceStore = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const source = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store: sourceStore,
+      sourceCredential: { larkAppId: 'cli_source', secret: 'source-app-secret' },
+      targetDaemon: {
+        larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43),
+        dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1',
+      },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async input => {
+        const result = input.action === 'prepare'
+          ? await target.coordinator.prepare(
+              input.body as DispatchLaunchPrepareRequestV1,
+              { sourceProofVerified: !!(input.body as DispatchLaunchPrepareRequestV1).kickoff.payload.topicStart },
+            )
+          : await target.coordinator.start(input.body as Parameters<typeof target.coordinator.start>[0]);
+        return { ok: true, status: 200, bodyRaw: JSON.stringify(result) };
+      },
+    });
+    expect((await source.prepare(req)).ok).toBe(true);
+    await expect(source.start(DISPATCH_ID)).rejects.toThrow('lost acknowledgement');
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('starting');
+
+    expect(await source.start(DISPATCH_ID)).toMatchObject({
+      ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
+    });
+    expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown' });
+    expect(sourceStore.get(DISPATCH_ID)?.sourceProofVerified).toBeUndefined();
+    expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown', sourceProofVerified: true });
+    expect(target.effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['prepared', 'attempted', 'confirmed'] as const)(
+    'quarantines a pre-proof topic %s recovery record without replaying worker effects', async checkpoint => {
+      const { req } = topicRequest();
+      const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+      const { coordinator, operationStore, admissionStore, effects } = setup(check);
+      const base = {
+        schemaVersion: 1 as const, dispatchId: DISPATCH_ID, owner: 'target' as const,
+        sourceLarkAppId: 'cli_source', sourceSessionId: 'source-session', sourceTurnId: 'source-turn',
+        targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff: req.kickoff,
+        requestedOverride: req.requestedOverride,
+        createdAt: '2026-09-03T10:00:00.000Z', updatedAt: '2026-09-03T10:00:00.000Z', expiresAt: req.expiresAt,
+        effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' as const }, launchIdentity: identity,
+      };
+      if (checkpoint === 'prepared') operationStore.create({ ...base, state: 'prepared' });
+      else operationStore.create({
+        ...base, state: 'starting', rootMessageId: 'om_existing', targetSessionId: 'target-session',
+        kickoffTurnId: 'source-turn', ...(checkpoint === 'confirmed' ? { workerGeneration: 1 } : {}),
+      });
+      if (checkpoint === 'prepared') admissionStore.authorize({
+        schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+        sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+        chatType: 'group', talkReason: 'sameOwnerBot', chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+        policyDigest: identity.policyDigest, effectiveOverride: base.effectiveOverride, launchIdentity: identity,
+        talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+        workingDir: '/canonical/b', capacityReservationId: 'capacity-receipt', createdAt: base.createdAt,
+      });
+
+      await coordinator.recover();
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: checkpoint === 'prepared' ? 'failed' : checkpoint === 'attempted' ? 'delivery_unknown' : 'awaiting_proof',
+        ...(checkpoint === 'prepared' ? { errorCode: 'UNAUTHORIZED_SOURCE' } : {}),
+      });
+      expect(check).not.toHaveBeenCalled();
+      expect(effects.worker).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { checkpoint: 'preparing', talkReason: 'sameOwnerBot', expectedState: 'failed', workerCalls: 0 },
+    { checkpoint: 'prepared', talkReason: 'sameOwnerBot', expectedState: 'failed', workerCalls: 0 },
+    { checkpoint: 'prepared', talkReason: 'peer', expectedState: 'awaiting_proof', workerCalls: 1 },
+    { checkpoint: 'confirmed', talkReason: 'sameOwnerBot', expectedState: 'awaiting_proof', workerCalls: 0 },
+  ] as const)(
+    'validates an unproven ordinary $checkpoint admission with reason $talkReason before new effects', async scenario => {
+      const req = request();
+      const { coordinator, operationStore, admissionStore, effects } = setup();
+      const base = {
+        schemaVersion: 1 as const, dispatchId: DISPATCH_ID, owner: 'target' as const,
+        sourceLarkAppId: 'cli_source', sourceSessionId: 'source-session', sourceTurnId: 'source-turn',
+        targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff: req.kickoff,
+        requestedOverride: req.requestedOverride,
+        createdAt: '2026-09-03T10:00:00.000Z', updatedAt: '2026-09-03T10:00:00.000Z', expiresAt: req.expiresAt,
+      };
+      const admitted = {
+        ...base, effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' as const }, launchIdentity: identity,
+      };
+      if (scenario.checkpoint === 'preparing') operationStore.create({ ...base, state: 'preparing' });
+      else if (scenario.checkpoint === 'prepared') operationStore.create({ ...admitted, state: 'prepared' });
+      else operationStore.create({
+        ...admitted, state: 'starting', rootMessageId: 'om_root', targetSessionId: 'target-session',
+        kickoffTurnId: 'source-turn', workerGeneration: 1,
+      });
+      admissionStore.authorize({
+        schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+        sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+        chatType: 'group', talkReason: scenario.talkReason, chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+        policyDigest: identity.policyDigest, effectiveOverride: admitted.effectiveOverride, launchIdentity: identity,
+        talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+        workingDir: '/repo', capacityReservationId: 'capacity-receipt', createdAt: base.createdAt,
+      });
+
+      await coordinator.recover();
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: scenario.expectedState,
+        ...(scenario.expectedState === 'failed' ? { errorCode: 'UNAUTHORIZED_SOURCE' } : {}),
+      });
+      expect(operationStore.get(DISPATCH_ID)?.sourceProofVerified).toBeUndefined();
+      expect(effects.authorizeTalk).not.toHaveBeenCalled();
+      expect(effects.worker).toHaveBeenCalledTimes(scenario.workerCalls);
+    },
+  );
+
+  it('reconciles an ordinary launch after a target 500 instead of freezing a false source failure', async () => {
+    const target = setup();
+    const transition = target.operationStore.transition.bind(target.operationStore);
+    let crash = true;
+    vi.spyOn(target.operationStore, 'transition').mockImplementation(input => {
+      if (crash && input.next.state === 'awaiting_proof') {
+        crash = false;
+        throw new Error('awaiting checkpoint write failed');
+      }
+      return transition(input);
+    });
+    const sourceStore = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const source = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store: sourceStore,
+      targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchLaunchIpcProtocol: 'v1' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async input => {
+        try {
+          const result = input.action === 'prepare'
+            ? await target.coordinator.prepare(
+              input.body as DispatchLaunchPrepareRequestV1,
+              { sourceProofVerified: !!(input.body as DispatchLaunchPrepareRequestV1).kickoff.payload.topicStart },
+            )
+            : await target.coordinator.start(input.body as Parameters<typeof target.coordinator.start>[0]);
+          return { ok: true, status: 200, bodyRaw: JSON.stringify(result) };
+        } catch {
+          return { ok: false, status: 500, bodyRaw: JSON.stringify({ ok: false, errorCode: 'INTERNAL_ERROR' }) };
+        }
+      },
+    });
+    const req = request();
+    expect((await source.prepare(req)).ok).toBe(true);
+    expect(await source.start(DISPATCH_ID)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('starting');
+    expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting', workerGeneration: 1 });
+
+    await target.coordinator.recover();
+    expect(target.operationStore.get(DISPATCH_ID)?.state).toBe('awaiting_proof');
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('starting');
+    expect(await source.start(DISPATCH_ID)).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('awaiting_proof');
+    expect(target.effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed before admission when target policy denies the source', async () => {
+    const { coordinator, admissionStore, operationStore } = setup();
+    const denied = request();
+    denied.source.larkAppId = 'cli_other';
+    expect(await coordinator.prepare(denied)).toMatchObject({ ok: false, errorCode: 'UNAUTHORIZED_SOURCE' });
+    expect(operationStore.get(DISPATCH_ID)?.state).toBe('failed');
+    expect(admissionStore.get(DISPATCH_ID)).toBeUndefined();
+  });
+
+  it('never uses source-attested caller union id as the bot-talk trust identity', async () => {
+    const { coordinator, effects } = setup();
+    const withCaller = request();
+    withCaller.source.callerUnionId = 'on_human';
+    expect(await coordinator.prepare(withCaller)).toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    expect(effects.authorizeTalk).toHaveBeenCalledWith('oc_chat', 'ou_source', 'cli_source', false);
+    expect(effects.authorizeTalk.mock.calls[0]).toHaveLength(4);
+  });
+
+  it('persists verified source proof and passes it to talk authorization without caller testimony', async () => {
+    const { coordinator, operationStore, effects } = setup();
+    const unproven = request();
+    await coordinator.prepare(unproven);
+    expect(effects.authorizeTalk).toHaveBeenLastCalledWith('oc_chat', 'ou_source', 'cli_source', false);
+
+    const proven = { ...request(), dispatchId: `dl_${'3'.repeat(32)}` };
+    await coordinator.prepare(proven, { sourceProofVerified: true });
+    expect(effects.authorizeTalk).toHaveBeenLastCalledWith('oc_chat', 'ou_source', 'cli_source', true);
+    expect(operationStore.get(proven.dispatchId)).toMatchObject({ sourceProofVerified: true });
+    expect(effects.authorizeTalk.mock.calls.every(call => call.length === 4)).toBe(true);
+  });
+
+  it('expires a prepared operation without running side effects', async () => {
+    const { coordinator, admissionStore, effects, now } = setup();
+    const prepared = await coordinator.prepare(request('2026-09-03T10:01:00.000Z'));
+    expect(prepared.ok).toBe(true);
+    now.mockReturnValue(new Date('2026-09-03T10:02:00.000Z'));
+    const started = await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: DISPATCH_ID, kickoffDigest: request().kickoff.digest,
+      policyDigest: identity.policyDigest, launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+    });
+    expect(started).toMatchObject({ ok: true, operation: { state: 'failed', errorCode: 'OPERATION_EXPIRED' } });
+    expect(effects.root).not.toHaveBeenCalled();
+    expect(admissionStore.get(DISPATCH_ID)).toMatchObject({ state: 'released' });
+  });
+
+  it('recovers a crash between durable admission and prepared transition', async () => {
+    const { coordinator, admissionStore, operationStore } = setup();
+    const base = request();
+    operationStore.create({
+      schemaVersion: 1, dispatchId: DISPATCH_ID, owner: 'target', sourceLarkAppId: 'cli_source',
+      sourceSessionId: 'source-session', sourceTurnId: 'source-turn', targetLarkAppId: 'cli_target',
+      chatId: 'oc_chat', kickoff: base.kickoff, requestedOverride: base.requestedOverride,
+      createdAt: '2026-09-03T10:00:00.000Z', updatedAt: '2026-09-03T10:00:00.000Z',
+      expiresAt: base.expiresAt, state: 'preparing',
+    });
+    admissionStore.authorize({
+      schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+      sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+      chatType: 'group', talkReason: 'chatGrant', chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+      policyDigest: identity.policyDigest, effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
+      launchIdentity: identity, talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+      workingDir: '/repo', capacityReservationId: 'capacity-receipt', createdAt: '2026-09-03T10:00:00.000Z',
+    });
+    expect(await coordinator.prepare(base)).toMatchObject({ ok: true, operation: { state: 'prepared' } });
+  });
+
+  it('fails closed when a recovery receipt does not match the current frozen launch identity', async () => {
+    const { coordinator, admissionStore, operationStore } = setup();
+    const base = request();
+    operationStore.create({
+      schemaVersion: 1, dispatchId: DISPATCH_ID, owner: 'target', sourceLarkAppId: 'cli_source',
+      sourceSessionId: 'source-session', sourceTurnId: 'source-turn', targetLarkAppId: 'cli_target',
+      chatId: 'oc_chat', kickoff: base.kickoff, requestedOverride: base.requestedOverride,
+      createdAt: '2026-09-03T10:00:00.000Z', updatedAt: '2026-09-03T10:00:00.000Z',
+      expiresAt: base.expiresAt, state: 'preparing',
+    });
+    admissionStore.authorize({
+      schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+      sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+      chatType: 'group', talkReason: 'chatGrant', chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+      policyDigest: identity.policyDigest, effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
+      launchIdentity: { ...identity, executable: '/stale/codex' },
+      talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+      workingDir: '/repo', capacityReservationId: 'capacity-receipt', createdAt: '2026-09-03T10:00:00.000Z',
+    });
+    expect(await coordinator.prepare(base)).toMatchObject({ ok: false, errorCode: 'OPERATION_CONFLICT' });
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'failed', errorCode: 'OPERATION_CONFLICT' });
+  });
+
+  it('retires only stale launched operations whose session is no longer active', async () => {
+    const { coordinator, operationStore, admissionStore, now, isLaunchSessionActive } = setup();
+    const base = request('2026-09-03T10:01:00.000Z');
+    const launched = {
+      schemaVersion: 1 as const, dispatchId: DISPATCH_ID, owner: 'target' as const,
+      sourceLarkAppId: 'cli_source', sourceSessionId: 'source-session', sourceTurnId: 'source-turn',
+      targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff: base.kickoff,
+      requestedOverride: base.requestedOverride, createdAt: '2026-09-03T10:00:00.000Z',
+      updatedAt: '2026-09-03T10:00:10.000Z', expiresAt: base.expiresAt,
+      state: 'awaiting_proof' as const,
+      effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' as const },
+      launchIdentity: identity, rootMessageId: 'om_root', targetSessionId: 'target-session',
+      kickoffTurnId: 'source-turn', workerGeneration: 1,
+    };
+    operationStore.create(launched);
+    admissionStore.authorize({
+      schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+      sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+      chatType: 'group', talkReason: 'chatGrant', chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+      policyDigest: identity.policyDigest, effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
+      launchIdentity: identity, talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+      workingDir: '/repo', capacityReservationId: 'capacity-receipt', createdAt: '2026-09-03T10:00:00.000Z',
+    });
+
+    now.mockReturnValue(new Date('2026-09-03T10:02:00.000Z'));
+    isLaunchSessionActive.mockReturnValueOnce(true);
+    await coordinator.recover();
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'awaiting_proof' });
+    expect(admissionStore.get(DISPATCH_ID)).toMatchObject({ state: 'authorized' });
+
+    isLaunchSessionActive.mockReturnValue(false);
+    await coordinator.recover();
+    expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' });
+    expect(admissionStore.get(DISPATCH_ID)).toMatchObject({ state: 'released' });
+  });
+});

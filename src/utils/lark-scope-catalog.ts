@@ -7,21 +7,146 @@
  * indication that one word in it was wrong. That has already happened here once
  * (commit 487e297d: a bare `docs:document.comment`, which is not a real scope).
  *
- * Names come from the same generated catalog `botmux setup` uses, so this stays
- * in step with the console rather than drifting as a hand-kept list.
+ * The generated `botmux setup` catalog supplies the default names. Additional
+ * names below are accepted at runtime without adding them to app setup.
  */
 // Import attribute rather than a runtime read: this is how cli.ts already
 // bundles the same file, so the catalog travels with the build (including the
 // compiled binary) instead of depending on a path that exists only in a source
 // checkout.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import scopeManifest from '../setup/lark-scopes.json' with { type: 'json' };
+import type { Brand } from '../im/lark/lark-hosts.js';
 
 const USER_SCOPES: ReadonlySet<string> = new Set(
   (scopeManifest as { scopes?: { user?: string[] } }).scopes?.user ?? [],
 );
 
+/** 用 User Token 下载消息里的图片/文件需要的权限。 */
+export const RESOURCE_DOWNLOAD_OAUTH_SCOPES: readonly string[] = ['im:resource'];
+
+/**
+ * 按需授权的用户权限：不进 /login 默认集；旧 token 里随默认集带来的不随后续授权延续，
+ * 只有本人显式申请并拿到过的才延续（见 user-token.ts 的 authorizationScopes）。
+ *
+ * 用户身份的 `im:resource` 要企业管理员审批。一次授权只要包含应用尚未开通的用户权限，
+ * 飞书会在授权页自动生成「Scope Authorization」版本并把本次申请里的这类权限一起放进去，
+ * 带上它整个版本就卡在企业管理员审核（实测取消这一项后版本随即通过）。botmux 的权限清单
+ * 本来也只给它开应用身份（lark-scopes.json 的 user 桶里没有它）。
+ */
+export const ON_DEMAND_USER_SCOPES: readonly string[] = RESOURCE_DOWNLOAD_OAUTH_SCOPES;
+
+/**
+ * 飞书确有用户身份、但 botmux 的默认权限清单（user 桶）没有的 scope。
+ * 清单里不放是为了建 bot 时不申请，但老应用、extra-scopes 或按需授权仍须通过名称校验。
+ *
+ * 这里只放行名称校验；是否影响旧 token 续权由 ON_DEMAND_USER_SCOPES 单独决定。
+ * 从默认 user 清单移除的历史合法项可以留在这里，切勿因此加入 ON_DEMAND_USER_SCOPES。
+ */
+const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
+  'im:chat',
+  'im:chat:readonly',
+  'im:message.group_msg:get_as_user',
+  'docs:document.comment:update',
+  'docx:document.block:convert',
+  'minutes:minutes.artifacts:read',
+  'minutes:minutes.basic:read',
+  'minutes:minutes.media:export',
+  'minutes:minutes.search:read',
+  'minutes:minutes.transcript:export',
+  'minutes:minutes:readonly',
+  'vc:meeting.search:read',
+  'vc:note:read',
+  'vc:record:readonly',
+  ...ON_DEMAND_USER_SCOPES,
+]);
+
+/**
+ * 默认清单里，国际版 Lark 开发者后台「批量导入/导出权限」不接受的权限项（逐个粘贴实测）。
+ * 混进任何一个，「下一步」就一直置灰、也不提示是哪一个，整份清单都导不进去。
+ */
+export const LARK_UNSUPPORTED_IMPORT_SCOPES: Readonly<Record<'tenant' | 'user', readonly string[]>> = {
+  tenant: [
+    'ai:llpp:task_execute',
+    'audio_video_ai:meeting_assistance',
+    'auth:user_access_token:read',
+    'comment_sdk:comment_sdk',
+    'component:url_preview',
+    'docs:event.document_deleted:read',
+    'docs:event.document_edited:read',
+    'docs:event.document_opened:read',
+    'docs_tool:docs_tool',
+    'document_ai:kie:llm',
+    'drive:file.like:readonly',
+    'event:failed_event:readonly',
+    'im:chat.access_event.bot_p2p_chat:read',
+    'space:document:create',
+    'vc:meeting.bot.realtime:write',
+  ],
+  user: [
+    'comment_sdk:comment_sdk',
+    'docs:component',
+    'docs:event.document_deleted:read',
+    'docs:event.document_edited:read',
+    'docs:event.document_opened:read',
+    'docs_tool:docs_tool',
+    'drive:file.like:readonly',
+    'im:chat.access_event.bot_p2p_chat:read',
+    'im:message.urgent.status:write',
+    'space:document:create',
+  ],
+};
+
+/** 给用户粘贴到开发者后台批量导入的默认清单：飞书原样，Lark 去掉 {@link LARK_UNSUPPORTED_IMPORT_SCOPES}。 */
+export function importScopeManifestForBrand(brand: Brand): typeof scopeManifest {
+  if (brand !== 'lark') return scopeManifest;
+  const keep = (bucket: 'tenant' | 'user') => {
+    const rejected = new Set(LARK_UNSUPPORTED_IMPORT_SCOPES[bucket]);
+    return scopeManifest.scopes[bucket].filter(name => !rejected.has(name));
+  };
+  return { ...scopeManifest, scopes: { ...scopeManifest.scopes, tenant: keep('tenant'), user: keep('user') } };
+}
+
+/**
+ * 手动导入清单写到用户配置目录（`~/.botmux/`）时的文件名。
+ *
+ * 飞书沿用历史路径 `lark-scopes.json`（`__selfcheck`、fs-policy 白名单、既有文档
+ * 与用户习惯都认它）；Lark 国际版的清单内容不同（剔除后台不接受的项），必须用
+ * 独立文件。同一台机器可以同时挂飞书和 Lark 两个品牌的 bot，顺序跑 setup 时
+ * 共写一个路径会让后一次写出的清单覆盖前一次打印给用户的那份。
+ */
+export function scopeImportFileNameForBrand(brand: Brand): string {
+  return brand === 'lark' ? 'lark-scopes.lark.json' : 'lark-scopes.json';
+}
+
+/**
+ * 把手动导入清单写到 `configDir` 下按品牌命名的文件，返回写出的路径。
+ * CLI setup 和 Dashboard 的「剩余步骤」都让用户去粘贴 `~/.botmux/<这个文件>`，
+ * 两边共用这一个写法，写出的内容一致。
+ */
+export function writeScopeImportFile(brand: Brand, configDir: string): string {
+  const destPath = join(configDir, scopeImportFileNameForBrand(brand));
+  writeFileSync(destPath, `${JSON.stringify(importScopeManifestForBrand(brand), null, 2)}\n`);
+  return destPath;
+}
+
+export function isValidLarkScopeSyntax(scope: string): boolean {
+  return /^[a-z0-9_]+(:[a-z0-9_.-]+)+$/i.test(scope) || scope === 'offline_access';
+}
+
 /** Whether `scope` is a real Lark user scope. An empty catalog accepts
- *  everything, so a packaging problem cannot lock people out of /login. */
-export function isKnownLarkUserScope(scope: string): boolean {
-  return USER_SCOPES.size === 0 || USER_SCOPES.has(scope);
+ *  everything, so a packaging problem cannot lock people out of /login.
+ *  When `options.allowUnknown` is true (or BOTMUX_ALLOW_UNKNOWN_SCOPES=1),
+ *  syntactically valid Lark scopes are accepted as an escape hatch. */
+export function isKnownLarkUserScope(
+  scope: string,
+  options?: { allowUnknown?: boolean },
+): boolean {
+  if (USER_SCOPES.size === 0) return true;
+  if (USER_SCOPES.has(scope) || EXTRA_USER_SCOPES.has(scope)) return true;
+  if (options?.allowUnknown || process.env.BOTMUX_ALLOW_UNKNOWN_SCOPES === '1') {
+    return isValidLarkScopeSyntax(scope);
+  }
+  return false;
 }

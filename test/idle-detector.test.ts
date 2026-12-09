@@ -7,13 +7,16 @@
  * Run:  pnpm vitest run test/idle-detector.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import type { CliAdapter } from '../src/adapters/cli/types.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
 import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
 import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
+import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
+import { createOhMyPiAdapter } from '../src/adapters/cli/oh-my-pi.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -26,6 +29,8 @@ function makeCli(opts: {
   staticBusyPattern?: RegExp;
   staticBusyClearPattern?: RegExp;
   readyPattern?: RegExp;
+  readyPatternStrong?: RegExp;
+  firstPromptQuiescenceMs?: number;
 } = {}): CliAdapter {
   return {
     id: 'test-cli',
@@ -38,6 +43,8 @@ function makeCli(opts: {
     staticBusyPattern: opts.staticBusyPattern,
     staticBusyClearPattern: opts.staticBusyClearPattern,
     readyPattern: opts.readyPattern,
+    readyPatternStrong: opts.readyPatternStrong,
+    firstPromptQuiescenceMs: opts.firstPromptQuiescenceMs,
     systemHints: [],
     altScreen: false,
   };
@@ -64,6 +71,118 @@ describe('IdleDetector: constructor', () => {
     const cli = makeCli({ readyPattern: />\s*$/ });
     const detector = new IdleDetector(cli);
     expect(detector).toBeInstanceOf(IdleDetector);
+    detector.dispose();
+  });
+});
+
+// ─── Weak rule-joined ready evidence ──────────────────────────────────────
+
+describe('IdleDetector: isReadyEvidenceWeak()', () => {
+  const withRuleArm = /(?:^|[\n\r]|(?<![─━])[─━]{3,})\s*[›❯](?!\s*\d+\.)|\d+% left/;
+  const withoutRuleArm = /(?:^|[\n\r])\s*[›❯](?!\s*\d+\.)|\d+% left/;
+  const makeTraexish = () => new IdleDetector(makeCli({
+    readyPattern: withRuleArm,
+    readyPatternStrong: withoutRuleArm,
+  }));
+
+  it('republishes viewport-verified readiness after an earlier idle edge was not admitted', () => {
+    vi.useFakeTimers();
+    const detector = makeTraexish();
+    const idle = vi.fn();
+    try {
+      detector.onIdle(idle);
+      detector.feed('──────\x1b[2;1H❯ Ask TRAE CLI to do anything');
+      vi.advanceTimersByTime(4_000);
+      expect(detector.isIdleNow()).toBe(true);
+      expect(detector.isReadyEvidenceWeak()).toBe(true);
+      expect(idle).toHaveBeenCalledTimes(1);
+      expect(detector.seedReadyEvidence()).toBe(false);
+      expect(idle).toHaveBeenCalledTimes(1);
+      expect(detector.seedReadyEvidence(true)).toBe(true);
+      expect(detector.isReadyEvidenceWeak()).toBe(false);
+      expect(idle).toHaveBeenCalledTimes(2);
+    } finally {
+      detector.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps static capacity-queue evidence gated when rechecking an old idle edge', () => {
+    vi.useFakeTimers();
+    const detector = new IdleDetector(makeCli({
+      readyPattern: /❯/,
+      staticBusyPattern: /Queued for capacity/,
+      staticBusyClearPattern: /❯/,
+    }));
+    const idle = vi.fn();
+    try {
+      detector.onIdle(idle);
+      detector.feed('❯');
+      vi.advanceTimersByTime(4_000);
+      expect(idle).toHaveBeenCalledTimes(1);
+      detector.feed('Queued for capacity');
+      detector.seedReadyEvidence(true);
+      vi.advanceTimersByTime(4_000);
+      expect(idle).toHaveBeenCalledTimes(1);
+      expect(detector.isIdleNow()).toBe(false);
+    } finally {
+      detector.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('tags a prompt joined to a horizontal rule (cursor-addressed redraw) as weak', () => {
+    const detector = makeTraexish();
+    detector.feed('──────────────────────────❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(true);
+    detector.dispose();
+  });
+
+  it('treats a line-anchored prompt as strong', () => {
+    const detector = makeTraexish();
+    detector.feed('banner line\n❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(false);
+    detector.dispose();
+  });
+
+  it('treats a numeric Context status bar as strong', () => {
+    const detector = makeTraexish();
+    detector.feed('GPT-6 xhigh · ~ · Context 99% left');
+    expect(detector.isReadyEvidenceWeak()).toBe(false);
+    detector.dispose();
+  });
+
+  it('upgrades to strong when a later chunk carries line-anchored evidence', () => {
+    const detector = makeTraexish();
+    detector.feed('──────❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(true);
+    detector.feed('repaint\n❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(false);
+    detector.dispose();
+  });
+
+  it('clears the weak tag on reset', () => {
+    const detector = makeTraexish();
+    detector.feed('──────❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(true);
+    detector.reset();
+    expect(detector.isReadyEvidenceWeak()).toBe(false);
+    detector.dispose();
+  });
+
+  it('treats viewport-verified seeding as strong', () => {
+    const detector = makeTraexish();
+    detector.feed('──────❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(true);
+    detector.seedReadyEvidence(true);
+    expect(detector.isReadyEvidenceWeak()).toBe(false);
+    detector.dispose();
+  });
+
+  it('never tags evidence weak when the adapter declares no strong sibling', () => {
+    const detector = new IdleDetector(makeCli({ readyPattern: withRuleArm }));
+    detector.feed('──────❯ Ask TraeCode CLI to do anything');
+    expect(detector.isReadyEvidenceWeak()).toBe(false);
     detector.dispose();
   });
 });
@@ -103,6 +222,62 @@ describe('IdleDetector: onIdle()', () => {
 
 describe('IdleDetector: onBusy()', () => {
   const idleToBusyPattern = /Working[^\r\n]{0,160}esc to interrupt/i;
+
+  it('recovers OMP local input from a split ANSI footer once per idle cycle', () => {
+    const detector = new IdleDetector(createOhMyPiAdapter('/bin/omp'));
+    const cb = vi.fn();
+    detector.onBusy(cb);
+    try {
+      detector.fireIdle();
+      detector.feed('Working... was printed in the previous reply.\n○ 🐴 ponytail: ⚡ FULL\n');
+      expect(cb).not.toHaveBeenCalled();
+      detector.feed('\x1b[2K\x1b[32m⠇ 1h │ model │ ');
+      expect(cb).not.toHaveBeenCalled();
+      detector.feed('67%┃─272K─\x1b[0m');
+      detector.feed('\r● 🐴 ponytail: ⚡ FULL');
+      expect(cb).toHaveBeenCalledTimes(1);
+      detector.fireIdle();
+      detector.feed('\x1b[2K○ 🐴 ponytail: ⚡ FULL');
+      expect(cb).toHaveBeenCalledTimes(1);
+      detector.feed('\r\x1b[32m● 🐴 ponytail: ⚡ FULL\x1b[0m');
+      expect(cb).toHaveBeenCalledTimes(2);
+    } finally {
+      detector.dispose();
+    }
+  });
+
+  it('recovers OMP local input from the real omp 18.10.1 band footer', () => {
+    const fx = JSON.parse(readFileSync(new URL('./fixtures/omp-band-footer-v18.10.1.json', import.meta.url), 'utf8'));
+    // Whole synchronized frames, and the same frames split at every escape
+    // sequence (omp moves the cursor with CSI H, so no newline precedes the
+    // footer once ANSI is stripped).
+    const splits: Array<(s: string) => string[]> = [(s) => [s], (s) => s.split(/(?=\x1b)/)];
+    for (const split of splits) {
+      for (const working of [fx.workingFrame, fx.workingFrameWithStatusRow]) {
+        const detector = new IdleDetector(createOhMyPiAdapter('/bin/omp'));
+        const cb = vi.fn();
+        detector.onBusy(cb);
+        try {
+          detector.fireIdle();
+          for (const chunk of split(fx.idleFrame)) detector.feed(chunk);
+          expect(cb).not.toHaveBeenCalled();
+          for (const chunk of split(working)) detector.feed(chunk);
+          expect(cb).toHaveBeenCalledTimes(1);
+          // Further spinner ticks in the same cycle do not re-fire.
+          for (const chunk of split(fx.workingFrame)) detector.feed(chunk);
+          expect(cb).toHaveBeenCalledTimes(1);
+          // After the turn ends, the next active footer revives busy again.
+          detector.fireIdle();
+          for (const chunk of split(fx.idleFrame)) detector.feed(chunk);
+          expect(cb).toHaveBeenCalledTimes(1);
+          for (const chunk of split(working)) detector.feed(chunk);
+          expect(cb).toHaveBeenCalledTimes(2);
+        } finally {
+          detector.dispose();
+        }
+      }
+    }
+  });
 
   it('fires once when an explicit busy marker follows idle, but ignores an ordinary redraw', () => {
     const detector = new IdleDetector(makeCli({ idleToBusyPattern }));
@@ -150,6 +325,106 @@ describe('IdleDetector: onBusy()', () => {
       detector.dispose();
     },
   );
+
+  describe('after a prompt-ready the worker published itself (first-prompt timeout probe)', () => {
+    const startupScreen = '\x1b[2J Claude Code\r\n❯ \r\n  ⏵⏵ bypass permissions on';
+
+    it('reports the next busy marker once the ready is adopted', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      const cb = vi.fn();
+      detector.onBusy(cb);
+      detector.feed(startupScreen);
+
+      detector.adoptPromptReady();
+      detector.feed('\x1b[2K• Working (1s • esc to interrupt)');
+      expect(cb).toHaveBeenCalledTimes(1);
+      detector.dispose();
+    });
+
+    it('without the adoption the whole next turn stays invisible', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      const cb = vi.fn();
+      detector.onBusy(cb);
+      detector.feed(startupScreen);
+
+      detector.feed('\x1b[2K• Working (1s • esc to interrupt)');
+      expect(cb).not.toHaveBeenCalled();
+      detector.dispose();
+    });
+
+    it('busy text streamed before the adoption does not count as the next turn', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      const cb = vi.fn();
+      detector.onBusy(cb);
+      detector.feed('• Working (1s • esc to interrupt)');
+      detector.feed(startupScreen);
+
+      detector.adoptPromptReady();
+      detector.feed('\x1b[2K❯ ');
+      expect(cb).not.toHaveBeenCalled();
+      detector.dispose();
+    });
+
+    it('a submit reset() after the adoption still disarms the edge', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      const cb = vi.fn();
+      detector.onBusy(cb);
+      detector.feed(startupScreen);
+
+      detector.adoptPromptReady();
+      detector.reset();
+      detector.feed('• Working (1s • esc to interrupt)');
+      expect(cb).not.toHaveBeenCalled();
+      detector.dispose();
+    });
+
+    it('an OSC 7501 working report after the adoption is reported as busy too', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      const cb = vi.fn();
+      detector.onBusy(cb);
+      detector.feed(startupScreen);
+
+      detector.adoptPromptReady();
+      detector.observeProgramStatus({ state: 'working' });
+      expect(cb).toHaveBeenCalledTimes(1);
+      detector.dispose();
+    });
+
+    it('is not adopted over an OSC 7501 working turn: its stale-working release stays available', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      detector.observeProgramStatus({ state: 'working' });
+
+      detector.adoptPromptReady();
+      expect(detector.isIdleNow()).toBe(false);
+      expect(detector.programStatusHeldWorking()).toBe(true);
+      expect(detector.releaseStaleProgramStatus()).toBe(true);
+      detector.dispose();
+    });
+
+    it('is not adopted over an OSC 7501 blocked turn (a pending permission prompt)', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      detector.observeProgramStatus({ state: 'blocked', kind: 'permission' });
+
+      detector.adoptPromptReady();
+      expect(detector.isIdleNow()).toBe(false);
+      detector.dispose();
+    });
+
+    it('is a no-op after the detector reported idle itself: no extra idle, one busy', () => {
+      const detector = new IdleDetector(makeCli({ idleToBusyPattern, readyPattern: /❯/ }));
+      const idle = vi.fn();
+      const busy = vi.fn();
+      detector.onIdle(idle);
+      detector.onBusy(busy);
+
+      detector.fireIdle();
+      detector.adoptPromptReady();
+      detector.feed('• Working (1s • esc to interrupt)');
+      expect(idle).toHaveBeenCalledTimes(1);
+      expect(busy).toHaveBeenCalledTimes(1);
+      detector.dispose();
+    });
+  });
 
   it.each([
     {
@@ -223,8 +498,8 @@ describe('IdleDetector: TraeX capacity-queue busy pattern', () => {
   //   queue strings:   "Queued for capacity",
   //                    "Too many requests right now. You're in the queue."
   //   idle composer:   "Ask TraeCode CLI to do anything" + "100% context left"
-  // TraeX forked from Codex and DELETED the "esc to interrupt" footer hint
-  // (0 hits across all releases + the 94MB TUI logs).
+  // Live 0.201.6 captures verified seven activity glyphs and hook-runner rows
+  // using the same elapsed-time / `esc to interrupt` footer.
   const traexAdapter = createTraexAdapter('/bin/true');
 
   it('flips a queued session back to busy when the capacity-queue string renders after a false idle', () => {
@@ -279,6 +554,64 @@ describe('IdleDetector: TraeX capacity-queue busy pattern', () => {
     detector.fireIdle();
     detector.feed('\x1b[2K⠹ Pondering…');
     expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it('flips busy on live hook-runner and activity rows across rotating glyphs', () => {
+    const detector = new IdleDetector(traexAdapter);
+    const cb = vi.fn();
+    detector.onBusy(cb);
+
+    detector.fireIdle();
+    detector.feed('\x1b[2K\x1b[38;5;2m⋄\x1b[0m Running 4 PreToolUse hooks (7s • esc to interrupt)');
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    detector.fireIdle();
+    detector.feed('\x1b[2K❖ Running 2 PostToolUse hooks (13s • esc to interrupt)');
+    expect(cb).toHaveBeenCalledTimes(2);
+    detector.dispose();
+  });
+
+  it('flips busy on TraeX 0.209.1 working and glyph-queue rows after a false idle', () => {
+    // Live 0.209.1 tmux captures: trailing shell-status segments follow the
+    // footer, and the capacity queue renders as a glyph activity row.
+    const detector = new IdleDetector(traexAdapter);
+    const cb = vi.fn();
+    detector.onBusy(cb);
+
+    detector.fireIdle();
+    detector.feed('\x1b[2K✦ Working… (3s • esc to interrupt) · 1 shell running… · /ps to manage');
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    detector.fireIdle();
+    detector.feed("\x1b[2K◆ Queued for capacity (1s • esc to interrupt)\n  └ Too many requests right now. You're in the queue at position 432.");
+    expect(cb).toHaveBeenCalledTimes(2);
+    detector.dispose();
+  });
+
+  it('does not promote a completed TraeX 0.209.1 reply or turn summary', () => {
+    const detector = new IdleDetector(traexAdapter);
+    const cb = vi.fn();
+    detector.onBusy(cb);
+
+    detector.fireIdle();
+    detector.feed('◆ Ran sleep 12\n  └ (no output)\n◆ OK\n  Worked for 17s • 12:03 PM\n❯ Improve documentation in @filename');
+    expect(cb).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  it('does not promote transcript prose, commands, or diff history quoting activity text', () => {
+    const detector = new IdleDetector(traexAdapter);
+    const cb = vi.fn();
+    detector.onBusy(cb);
+
+    detector.fireIdle();
+    detector.feed('The previous status was ✦ Running 2 PreToolUse hooks');
+    detector.feed('\n◆ Ran rg for esc to interrupt');
+    detector.feed('\n◆ Ran echo "(36m 20s • ↑ 68.7K tokens • esc to interrupt)"');
+    detector.feed('\n◆ Ran grep (2m 3s) for "esc to interrupt" in logs');
+    detector.feed('\n◇ diff (12s): -◈ old (1m 1s • esc to interrupt)');
+    expect(cb).not.toHaveBeenCalled();
     detector.dispose();
   });
 
@@ -380,6 +713,21 @@ describe('IdleDetector: static capacity-queue pre-idle latch', () => {
     expect(idleCb).not.toHaveBeenCalled();
 
     detector.feed('\x1b[2K› Ask TraeCode CLI to do anything\nContext 100% left');
+    vi.advanceTimersByTime(2_500);
+    expect(idleCb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it('holds the TraeX 0.207 queued-next-turn screen until the composer redraws', () => {
+    const detector = new IdleDetector(traexAdapter);
+    const idleCb = vi.fn();
+    detector.onIdle(idleCb);
+
+    detector.feed('\x1b[2K⠋ Any second now…\nQueued for next turn\nesc to interrupt\nContext 65% left');
+    vi.advanceTimersByTime(10_000);
+    expect(idleCb).not.toHaveBeenCalled();
+
+    detector.feed('\x1b[2K› Ask TraeCode CLI to do anything\nContext 65% left');
     vi.advanceTimersByTime(2_500);
     expect(idleCb).toHaveBeenCalledTimes(1);
     detector.dispose();
@@ -584,6 +932,30 @@ describe('IdleDetector: static capacity-queue pre-idle latch', () => {
     detector.dispose();
   });
 
+  it('checks the clear match start rather than rule characters elsewhere in the match', () => {
+    const detector = new IdleDetector(makeCli({
+      staticBusyPattern: /QUEUED/,
+      staticBusyClearPattern: /PROMPT>[^\n]*/,
+      readyPattern: /PROMPT>/,
+    }));
+    const idleCb = vi.fn();
+    detector.onIdle(idleCb);
+    detector.feed('QUEUED\nPROMPT> ───');
+    vi.advanceTimersByTime(5_500);
+    expect(idleCb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it('preserves MiniMax line-start clearing when a running marker precedes its prompt', () => {
+    const detector = new IdleDetector(createMinimaxAdapter('/bin/true'));
+    const idleCb = vi.fn();
+    detector.onIdle(idleCb);
+    detector.feed('[MiniMax Code] running…\n›');
+    vi.advanceTimersByTime(5_500);
+    expect(idleCb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
   it('stale-tail: composer clear followed by status-only redraw does not re-latch', () => {
     // After a composer redraw clears the latch, a subsequent status-bar-only
     // chunk (no composer, no fresh queue) must NOT re-set the latch from
@@ -782,6 +1154,22 @@ describe('IdleDetector: quiescence detection', () => {
     detector.dispose();
   });
 
+  it('delays idle for 8-dot braille spinner frames (Ink / Antigravity ⣷)', () => {
+    const detector = new IdleDetector(makeCli());
+    const cb = vi.fn();
+    detector.onIdle(cb);
+
+    // Feed 8-dot braille spinner character (⣷ = U+28F7)
+    detector.feed('⣷ Running command...');
+
+    vi.advanceTimersByTime(2000);
+    expect(cb).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(3500);
+    expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
   it('still reports quiescence after static busy output', () => {
     const detector = new IdleDetector(makeCli({ busyPattern: /Working\.\.\./ }));
     const cb = vi.fn();
@@ -860,6 +1248,33 @@ describe('IdleDetector: quiescence detection', () => {
     detector.feed('  → Add a follow-up');
     vi.advanceTimersByTime(2000);
     expect(cb, 'turn-2 idle must fire on the post-turn "Add a follow-up" placeholder').toHaveBeenCalledTimes(2);
+    detector.dispose();
+  });
+
+  it('cursor: auto-dequeued follow-up flips external idle back to busy via idleToBusyPattern', () => {
+    const detector = new IdleDetector(createCursorAdapter('/bin/cursor-agent'));
+    const onIdle = vi.fn();
+    const onBusy = vi.fn();
+    detector.onIdle(onIdle);
+    detector.onBusy(onBusy);
+
+    // Predecessor turn ends via transcript assistant_final -> fireIdle().
+    detector.fireIdle();
+    expect(onIdle).toHaveBeenCalledTimes(1);
+    expect(onBusy).toHaveBeenCalledTimes(0);
+
+    // Prose mentioning ctrl+c to stop without the composer prompt does not trip busy.
+    detector.feed('  Tip: press ctrl+c to stop a shell tool\n');
+    expect(onBusy).toHaveBeenCalledTimes(0);
+
+    // Cursor auto-dequeues a follow-up from its queue and renders ctrl+c to stop on the composer row.
+    detector.feed('  → Add a follow-up                                      ctrl+c to stop\n');
+    expect(onBusy).toHaveBeenCalledTimes(1);
+
+    // Once that follow-up finishes and the idle composer redraws, idle fires again.
+    detector.feed('  → Add a follow-up\n');
+    vi.advanceTimersByTime(3500);
+    expect(onIdle).toHaveBeenCalledTimes(2);
     detector.dispose();
   });
 });
@@ -1405,6 +1820,135 @@ describe('IdleDetector: CoCo readyPattern compatibility', () => {
     detector.feed('█ ◆ ◆ █  Try Codebase Copilot');
     vi.advanceTimersByTime(2500);
     expect(cb).toHaveBeenCalledTimes(0);
+    detector.dispose();
+  });
+});
+
+// ─── first-prompt extended quiescence (OpenCode-style adapters) ───────────
+
+describe('IdleDetector: first-prompt extended quiescence', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('uses the longer window only before this process has ever gone idle', () => {
+    const detector = new IdleDetector(makeCli({ firstPromptQuiescenceMs: 4_000 }));
+    const cb = vi.fn();
+    detector.onIdle(cb);
+
+    detector.feed('hello world');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    // Later cycles use the normal 2s quiescence. reset() synthesizes a recent
+    // spinner timestamp, so the spinner guard adds 1.2s on top; idle landing at
+    // 3.2s (< the 4s extended window) proves the long window did not recur.
+    detector.reset();
+    detector.feed('second output');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1_200);
+    expect(cb).toHaveBeenCalledTimes(2);
+    detector.dispose();
+  });
+
+  it('a prompt-ready the worker published itself counts as that first idle', () => {
+    const detector = new IdleDetector(makeCli({ firstPromptQuiescenceMs: 4_000 }));
+    const cb = vi.fn();
+    detector.onIdle(cb);
+    detector.feed('booting');
+    detector.adoptPromptReady();
+    expect(cb).not.toHaveBeenCalled();
+
+    // Same 3.2s landing as above: the extended window does not apply again.
+    detector.reset();
+    detector.feed('first turn output');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1_200);
+    expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it('defaults to the normal 2s window when the field is absent', () => {
+    const detector = new IdleDetector(makeCli());
+    const cb = vi.fn();
+    detector.onIdle(cb);
+
+    detector.feed('hello world');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it('does not change adapters that define readyPattern', () => {
+    const detector = new IdleDetector(makeCli({
+      readyPattern: /READY>/,
+      firstPromptQuiescenceMs: 4_000,
+    }));
+    const cb = vi.fn();
+    detector.onIdle(cb);
+
+    // Strategy 2 still early-returns until readyPattern is seen.
+    detector.feed('still booting...');
+    vi.advanceTimersByTime(10_000);
+    expect(cb).not.toHaveBeenCalled();
+
+    detector.feed('READY>');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it.each([1_000, 2_000])('falls back to 2s when the field is %s (not greater than the default)', (value) => {
+    const detector = new IdleDetector(makeCli({ firstPromptQuiescenceMs: value }));
+    const cb = vi.fn();
+    detector.onIdle(cb);
+
+    detector.feed('hello world');
+    vi.advanceTimersByTime(2_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
+  it('still honors the spinner guard inside the extended first window', () => {
+    // 2.5s is long enough to select the extended window but short enough that
+    // the 3s spinner guard is still live when the quiescence check runs.
+    const detector = new IdleDetector(makeCli({ firstPromptQuiescenceMs: 2_500 }));
+    const cb = vi.fn();
+    detector.onIdle(cb);
+
+    detector.feed('loading ⠋');
+    vi.advanceTimersByTime(2_500);
+    expect(cb).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(699);
+    expect(cb).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(cb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+});
+
+describe('IdleDetector: screenShowsPrompt()', () => {
+  it('reflects whether the input prompt is currently rendered, independent of the idle edge', () => {
+    const detector = new IdleDetector(makeCli({ readyPattern: /❯/ }));
+    expect(detector.screenShowsPrompt()).toBe(false);
+    // Prompt drawn, but no quiescence window elapsed yet: isIdleNow is still
+    // false while screenShowsPrompt is already true.
+    detector.feed('some streaming text\r\n❯ ');
+    expect(detector.screenShowsPrompt()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+    // A busy redraw pushes the prompt out of the tail.
+    detector.feed('• Working (3s • esc to interrupt) ' + 'x'.repeat(600));
+    expect(detector.screenShowsPrompt()).toBe(false);
+    detector.dispose();
+  });
+
+  it('is false for an adapter without a readyPattern', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.feed('❯ ');
+    expect(detector.screenShowsPrompt()).toBe(false);
     detector.dispose();
   });
 });

@@ -3,7 +3,7 @@
  *
  * Feishu renders `message_cot` messages as the NATIVE thinking bubble
  * (fixed-height, scrolling, collapsible — the same UI Feishu's own AI uses),
- * driven by AG-UI protocol events. This is the ONLY thinking channel; if the
+ * driven by AG-UI protocol events. Unified replies may also show in-card activity. If the
  * API fails (client < PC 7.70 / mobile 7.74 renders a plain post fallback,
  * tenants where the API is unavailable get errors), thinking is simply not
  * displayed for that turn — logged, never retried mid-turn.
@@ -27,30 +27,38 @@
  *      none render identically), so the command line / file path travels in
  *      TOOL_CALL_START.title — see {@link toolTitleSubject}. Single
  *      in-flight PUT per session, latest-wins.
- *   3. `turn_terminal` → final PUT: REASONING_END / RUN_FINISHED.
- *      RUN_FINISHED auto-completes the CoT server-side (verified: later
- *      appends fail with "COT already in terminal state"), so no separate
- *      complete call is needed; the explicit complete endpoint is kept as the
- *      error-path fallback so a failed terminal batch can't leave the bubble
- *      spinning forever.
+ *   3. Successful `turn_terminal` → final PUT: REASONING_END / RUN_FINISHED.
+ *      RUN_FINISHED auto-completes as Completed, including status=interrupted
+ *      with matching thread/run IDs (verified against the live endpoint).
+ *      Failed, cancelled, ambiguous and non-resumable disconnected streams use
+ *      explicit error completion. A surviving plain agy/tmux task checkpoints
+ *      its entity across observer replacement; its actual terminal settles it.
  *
  * Strictly cosmetic: every network call catches its own errors and never
  * touches turn settlement.
  *
- * Per-bot master switch `thinkingCard` (default ON — only an explicit false
- * disables; per-chat opt-out via `/cot off`). `thinkingCardToolResult: false`
- * additionally drops the TOOL_CALL_RESULT code blocks, see
- * {@link cotToolResultEnabled}.
+ * Legacy native switch `cotEnabled` defaults ON; unified native switch
+ * `replyCardNativeCot` defaults OFF and is independent of in-card activity.
+ * Both honor the per-chat `/cot off` opt-out.
  */
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
 import { boundSubjectForTitle, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
+import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
+import { pendingStartingCardPublication } from '../../core/starting-card-publication.js';
+import { TopicSendError } from '../../cli/topic-send-guard.js';
+import { privateReplyEnabled } from '../../core/private-reply.js';
 import { config } from '../../config.js';
 import { logger } from '../../utils/logger.js';
+import { withFileLockSync } from '../../utils/file-lock.js';
 import { localeForBot, t } from '../../i18n/index.js';
+import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
+import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
+import { localAddressContextForBot } from './local-address-context.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
 import type { DaemonSession } from '../../core/types.js';
 
@@ -63,7 +71,27 @@ interface CotEvent {
   timestamp: number;
 }
 
+/** CoT is a separate provider surface. Its entries are complete text nodes;
+ * only displayed fields are prose, while TOOL_CALL_ARGS and IDs are opaque. */
+function prepareCotEvents(events: CotEvent[], appId: string, workingDir?: string): CotEvent[] {
+  const context = localAddressContextForBot(appId, workingDir);
+  return events.map(event => {
+    const field = event.event_type === 'REASONING_MESSAGE_CONTENT' ? 'delta'
+      : event.event_type === 'TOOL_CALL_START' ? 'title'
+        : event.event_type === 'TOOL_CALL_RESULT' ? 'content' : undefined;
+    if (!field) return event;
+    const content = JSON.parse(event.content);
+    if (typeof content[field] !== 'string') return event;
+    const clean = field === 'content' ? prepareLocalAddressContent(content[field], 'post', context)
+      : sanitizeLocalAddressText(content[field], context);
+    return clean === content[field] ? event
+      : { ...event, content: JSON.stringify({ ...content, [field]: clean }) };
+  });
+}
+
 interface CotState {
+  /** A policy pause is not delivery proof; retain the existing restart marker. */
+  retainOrphanMarker?: boolean;
   turnKey: string;
   turnId: string;
   /** create failed / a push failed → thinking display off for the turn. */
@@ -81,8 +109,79 @@ interface CotState {
    *  tool_result entry has no tool name) and consumed by its result. */
   resultLanguages?: Map<string, string>;
   pumping: boolean;
+  /** Unified replies publish this bubble before their answer card. */
+  beforeReply?: boolean;
+  /** Frozen publisher authority; a later runtime cannot inherit this stream. */
+  owns?: () => boolean;
+  publication?: Promise<void>;
+  releasePublication?: () => void;
   /** Set when turn_terminal arrives; consumed by the pump's final flush. */
   finishStatus?: 'done' | 'interrupted';
+  /** Worker loss is not evidence that an external adopted CLI stopped. */
+  workerDisconnected?: boolean;
+  /** A surviving native CLI owns the task; transport loss is not its terminal. */
+  pausedForRestore?: boolean;
+  /** Reasoning-node namespace already reserved by preceding worker segments. */
+  nodeOffset?: number;
+  reservedCount?: number;
+  prologueStarted?: boolean;
+  recovery?: CotRecoveryIdentity;
+  resumeRequested?: boolean;
+  createSuperseded?: boolean;
+  terminalCheckpointRetry?: ReturnType<typeof setTimeout>;
+  /** A confirmed steer merged this turn's work into a newer turn: its display
+   * ended without leaving any progress of its own to hand back. */
+  mergedIntoNewerTurn?: boolean;
+}
+
+interface CotRecoveryIdentity {
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  nativeSessionId: string;
+  targetKey: string;
+}
+
+interface CotRecoveryBinding extends CotRecoveryIdentity { turnId: string }
+
+/** Persistent, non-isolated Antigravity and Codex sessions retain their native
+ * task across worker replacement. Other CLI/backend lifecycles stay unchanged. */
+export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkAppId'> & Partial<Pick<DaemonSession, 'initConfig'>>): boolean {
+  if (isSilentMessageListenerSession(ds.session)) return false;
+  try {
+    const cfg = getBot(ds.larkAppId).config;
+    const sandbox = ds.session.sandbox ?? ds.initConfig?.sandbox ?? cfg.sandbox;
+    return ds.session.status === 'active'
+      && ['antigravity', 'codex'].includes(ds.session.cliId ?? cfg.cliId)
+      && (ds.session.backendType === 'tmux' || ds.session.backendType === 'hc')
+      && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+      && typeof ds.session.cliSessionId === 'string' && !!ds.session.cliSessionId
+      && (!sandbox || sandbox === 'off')
+      && !(ds.initConfig?.readIsolation ?? cfg.readIsolation) && !ds.session.suspendedColdResume;
+  } catch { return false; }
+}
+
+export function cotRecoveryMatches(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'> & Partial<Pick<DaemonSession, 'initConfig' | 'chatId'>>,
+  binding: CotRecoveryIdentity,
+): boolean {
+  return canResumeCotMessage(ds) && recoveryIdentityMatches(ds, binding);
+}
+
+function recoveryIdentityMatches(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'> & Partial<Pick<DaemonSession, 'chatId'>>,
+  binding: CotRecoveryIdentity,
+): boolean {
+  return ds.larkAppId === binding.larkAppId && ds.session.sessionId === binding.sessionId
+    && (ds.chatId ?? ds.session.chatId) === binding.chatId && ds.session.cliSessionId === binding.nativeSessionId
+    && cotTargetKey(ds.session) === binding.targetKey;
+}
+
+function cotTargetKey(session: DaemonSession['session']): string {
+  const target = session.persistentBackendTarget;
+  if (target?.backendType === 'tmux') return JSON.stringify([target.sessionName, target.socketName ?? '']);
+  if (target?.backendType === 'hc') return JSON.stringify([target.sessionName, target.hcSession, target.socket]);
+  return JSON.stringify([`bmx-${session.sessionId.slice(0, 8)}`, '']);
 }
 
 const states = new WeakMap<DaemonSession, CotState>();
@@ -91,12 +190,20 @@ const states = new WeakMap<DaemonSession, CotState>();
  *  而不是因 turnId 不匹配被忽略、让旧气泡永远转圈。有界（RECENT_COT_STATES_MAX）。 */
 const recentStates = new WeakMap<DaemonSession, Map<string, CotState>>();
 const RECENT_COT_STATES_MAX = 8;
+const earlyTerminals = new WeakMap<DaemonSession, Map<string, 'done' | 'interrupted'>>();
+const retiredKeys = new WeakMap<DaemonSession, string[]>();
+
+function retireKey(ds: DaemonSession, key: string): void {
+  const keys = retiredKeys.get(ds) ?? [];
+  if (!keys.includes(key)) keys.push(key);
+  retiredKeys.set(ds, keys.slice(-RECENT_COT_STATES_MAX));
+}
 
 function rememberRecentState(ds: DaemonSession, state: CotState): void {
   let m = recentStates.get(ds);
   if (!m) { m = new Map(); recentStates.set(ds, m); }
-  m.delete(state.turnId);
-  m.set(state.turnId, state);
+  m.delete(state.turnKey);
+  m.set(state.turnKey, state);
   while (m.size > RECENT_COT_STATES_MAX) {
     const oldest = m.keys().next().value;
     if (oldest === undefined) break;
@@ -105,28 +212,30 @@ function rememberRecentState(ds: DaemonSession, state: CotState): void {
 }
 
 /**
- * 新 turn 的 thinking 到来时，上一轮的气泡若还活着（已创建、未收尾），必须在这里
+ * 新 turn 的 thinking 到来，或队列确认 steer 替换旧 turn 时，旧气泡若还活着，必须在这里
  * 主动收尾，而不是把 state 一丢了之：丢掉之后没有任何路径会再给它 RUN_FINISHED——
  * 它自己的 turn_terminal 已经（或将要）因 state 被替换而找不到对象，气泡就永远停在
  * 「执行中」。实测触发场景：上一轮跑得久，用户 type-ahead 发了下一条，Claude 无缝
  * 接着跑，两轮之间没有 idle 边沿。
  *
- * 下一轮的 thinking 已经出现，本身就证明上一轮结束了，所以按 done 收尾；若上一轮
- * 曾经推送失败（disabled），走显式 complete 让它停止转圈。
+ * done 只表示旧时间线的展示结束，不证明旧任务执行成功；steer 会把工作合入新回合。
+ * 若上一轮曾经推送失败（disabled），走显式 complete 让它停止转圈。
  */
 function settleSupersededState(ds: DaemonSession, state: CotState): void {
   if (state.settled) return;
   if (state.disabled) {
     if (state.cotId) {
+      state.finishStatus = state.recovery ? 'done' : 'interrupted';
+      recordCotOrphanMarker(ds, state);
       state.settled = true;
-      apiComplete(ds, state, 'error')
-        .catch(() => { /* best-effort */ })
-        .finally(() => clearCotOrphanMarker(state));
+      void completeAndClear(ds, state, state.recovery ? 'done' : 'error');
     }
     return;
   }
   if (!state.finishStatus) {
     state.finishStatus = 'done';
+    state.pausedForRestore = false;
+    recordCotOrphanMarker(ds, state);
     logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as done`);
     void pump(ds, state);
   }
@@ -138,27 +247,270 @@ function settleSupersededState(ds: DaemonSession, state: CotState): void {
 // created by the previous generation would spin on「执行中」forever (its
 // turn_terminal lands in a process that no longer knows the cot_id). So every
 // created bubble leaves a tiny marker file until it settles; the next daemon
-// generation sweeps leftovers and closes them via the explicit complete
-// endpoint. Strictly best-effort — marker IO must never break the pump.
+// generation resumes v2 markers for the exact persistent native task, and closes
+// other leftovers. UI delivery failures never settle the business turn.
 
 function cotOrphanDir(): string {
   return join(config.session.dataDir, 'cot-orphans');
 }
 
-function recordCotOrphanMarker(ds: DaemonSession, state: CotState): void {
+function recordCotOrphanMarker(ds: DaemonSession, state: CotState): boolean {
+  if (!state.cotId || !state.messageId) return false;
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
   try {
     mkdirSync(cotOrphanDir(), { recursive: true });
-    writeFileSync(join(cotOrphanDir(), `${state.cotId}.json`), JSON.stringify({
+    const path = join(cotOrphanDir(), `${state.cotId}.json`);
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({
+      version: 2,
       larkAppId: ds.larkAppId,
       cotId: state.cotId,
       messageId: state.messageId,
-    }));
-  } catch { /* cosmetic */ }
+      sessionId: ds.session.sessionId,
+      chatId: ds.chatId,
+      turnId: state.turnId,
+      turnKey: state.turnKey,
+      nextNodeIndex: (state.nodeOffset ?? 0) + Math.max(1, state.sentCount, state.reservedCount ?? 0),
+      resumable: !!state.recovery && !state.finishStatus,
+      ...(state.recovery ? { nativeSessionId: state.recovery.nativeSessionId, targetKey: state.recovery.targetKey } : {}),
+      prologueStarted: state.prologueStarted === true,
+      lastReasoningId: state.lastReasoningId,
+      resultLanguages: [...(state.resultLanguages ?? [])],
+      retiredKeys: retiredKeys.get(ds) ?? [],
+      ...(state.finishStatus ? { finishStatus: state.finishStatus } : {}),
+    }), { mode: 0o600 });
+    renameSync(tmp, path);
+    clearCreateIntent(ds, state);
+    return true;
+  } catch { return false; /* cosmetic */ }
+}
+
+/** The API has no create idempotency key. Keep an unresolved intent instead of
+ * creating a duplicate after losing the response containing the remote IDs. */
+function createIntentPath(ds: DaemonSession, state: CotState): string {
+  const hash = createHash('sha256').update(JSON.stringify([
+    ds.larkAppId, ds.session.sessionId, ds.chatId, state.turnKey, state.recovery,
+  ])).digest('hex');
+  return join(cotOrphanDir(), `create-${hash}.json`);
+}
+
+function reserveCreateIntent(ds: DaemonSession, state: CotState): void {
+  if (!state.recovery) return;
+  mkdirSync(cotOrphanDir(), { recursive: true });
+  writeFileSync(createIntentPath(ds, state), JSON.stringify({
+    version: 2, createPending: true,
+    ...state.recovery, turnKey: state.turnKey,
+  }), { flag: 'wx', mode: 0o600 });
+}
+
+function clearCreateIntent(ds: DaemonSession, state: CotState): void {
+  if (!state.recovery) return;
+  try { unlinkSync(createIntentPath(ds, state)); } catch { /* not pending */ }
+}
+
+/** Serialize the create ACK's checkpoint with a successor's display handoff.
+ * No network operation runs under the lock. Unknown IDs keep their intent. */
+function recordCreatedCot(ds: DaemonSession, state: CotState): boolean {
+  if (!state.recovery) return recordCotOrphanMarker(ds, state);
+  return withFileLockSync(createIntentPath(ds, state), () => {
+    try {
+      const intent = JSON.parse(readFileSync(createIntentPath(ds, state), 'utf8'));
+      if (typeof intent.supersededBy === 'string' && intent.supersededBy !== state.turnKey) {
+        state.createSuperseded = true;
+        if (!state.finishStatus) state.finishStatus = 'done';
+        state.pausedForRestore = false;
+        state.pendingEntries = undefined;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    return recordCotOrphanMarker(ds, state);
+  }, { maxWaitMs: 1000 });
+}
+
+function cotCreateIntents(ds: DaemonSession): Array<{ path: string; rec: any }> {
+  const intents: Array<{ path: string; rec: any }> = [];
+  try {
+    for (const file of readdirSync(cotOrphanDir())) {
+      if (!/^create-[a-f0-9]{64}\.json$/.test(file)) continue;
+      try {
+        const path = join(cotOrphanDir(), file);
+        const rec = JSON.parse(readFileSync(path, 'utf8'));
+        if (rec.version !== 2 || !rec.createPending || !cotRecoveryMatches(ds, rec)
+          || typeof rec.turnKey !== 'string' || rec.turnKey.lastIndexOf('|') <= 0) continue;
+        intents.push({ path, rec: { ...rec, turnId: rec.turnKey.slice(0, rec.turnKey.lastIndexOf('|')) } });
+      } catch { /* never consume an uncertain intent */ }
+    }
+  } catch { /* missing directory */ }
+  return intents;
+}
+
+function cotKeyPrecedes(priorKey: string, binding: { turnId: string; dispatchAttempt?: number }): boolean {
+  const separator = priorKey.lastIndexOf('|');
+  if (separator <= 0 || priorKey === turnKeyOf(binding)) return false;
+  if (priorKey.slice(0, separator) !== binding.turnId) return true;
+  const suffix = priorKey.slice(separator + 1);
+  return /^\d+$/.test(suffix) && binding.dispatchAttempt !== undefined
+    && Number.isSafeInteger(Number(suffix)) && binding.dispatchAttempt > Number(suffix);
+}
+
+/** Read only exact host-owned recovery records; callers choose whether they
+ * resume a binding or retire its display after a proven successor starts. */
+function cotRecoveryMarkers(ds: DaemonSession): any[] {
+  const candidates: any[] = [];
+  try {
+    for (const file of readdirSync(cotOrphanDir())) {
+      if (!file.endsWith('.json') || file.startsWith('create-')) continue;
+      try {
+        const rec = JSON.parse(readFileSync(join(cotOrphanDir(), file), 'utf8'));
+        if (rec.version !== 2 || !rec.resumable || rec.finishStatus
+          || rec.larkAppId !== ds.larkAppId || rec.sessionId !== ds.session.sessionId || rec.chatId !== ds.chatId
+          || !cotRecoveryMatches(ds, rec)
+          || typeof rec.cotId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(rec.cotId)
+          || typeof rec.messageId !== 'string' || !rec.messageId
+          || typeof rec.turnId !== 'string' || !rec.turnId || typeof rec.turnKey !== 'string'
+          || !rec.turnKey.startsWith(`${rec.turnId}|`)
+          || !Number.isSafeInteger(rec.nextNodeIndex) || rec.nextNodeIndex < 0) continue;
+        candidates.push(rec);
+      } catch { /* incomplete unrelated marker */ }
+    }
+  } catch { return []; }
+  return candidates;
+}
+
+/** A new worker-confirmed current turn is display-supersession evidence. Merely
+ * losing a PID marker or waiting a long time does not prove task failure. */
+function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string; dispatchAttempt?: number }): void {
+  if (!canResumeCotMessage(ds) || ds.currentTurnId !== binding.turnId) return;
+  const key = turnKeyOf(binding);
+  const intents = cotCreateIntents(ds);
+  const records = [...cotRecoveryMarkers(ds), ...intents.map(item => item.rec)];
+  if (records.some(rec => Array.isArray(rec.retiredKeys) && rec.retiredKeys.includes(key))) {
+    retireKey(ds, key);
+    return;
+  }
+  for (const rec of records) {
+    if (rec.turnKey === key) continue;
+    if (rec.turnId === binding.turnId) {
+      const suffix = rec.turnKey.slice(rec.turnId.length + 1);
+      const priorAttempt = /^\d+$/.test(suffix) ? Number(suffix) : undefined;
+      if (priorAttempt !== undefined && Number.isSafeInteger(priorAttempt)
+        && (binding.dispatchAttempt === undefined || binding.dispatchAttempt < priorAttempt)) {
+        retireKey(ds, key);
+        return;
+      }
+      if (binding.dispatchAttempt === undefined || priorAttempt === undefined
+        || !Number.isSafeInteger(priorAttempt) || binding.dispatchAttempt <= priorAttempt) continue;
+    }
+  }
+  // Mark unresolved POSTs before scanning known entities. If an ACK wins the
+  // lock it publishes a known marker first; otherwise it observes this flag.
+  // Thus an ACK arriving after the successor ended cannot resurrect old UI.
+  for (const { path, rec } of intents) {
+    if (!cotKeyPrecedes(rec.turnKey, binding)) continue;
+    try {
+      withFileLockSync(path, () => {
+        let current: any;
+        try { current = JSON.parse(readFileSync(path, 'utf8')); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({ ...current, supersededBy: key }), { mode: 0o600 });
+        renameSync(tmp, path);
+      }, { maxWaitMs: 1000 });
+      retireKey(ds, rec.turnKey);
+    } catch (error) {
+      logger.warn(`[cot] create handoff retained for retry: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  for (const rec of cotRecoveryMarkers(ds)) {
+    if (rec.turnKey === key) continue;
+    if (rec.turnId === binding.turnId) {
+      const suffix = rec.turnKey.slice(rec.turnId.length + 1);
+      if (!/^\d+$/.test(suffix) || binding.dispatchAttempt === undefined
+        || binding.dispatchAttempt <= Number(suffix)) continue;
+    }
+    if (states.get(ds)?.cotId === rec.cotId) continue;
+    const state: CotState = {
+      turnId: rec.turnId, turnKey: rec.turnKey, cotId: rec.cotId, messageId: rec.messageId,
+      disabled: true, settled: true, pumping: false, sentCount: 0,
+      nodeOffset: rec.nextNodeIndex, finishStatus: 'done',
+      recovery: { larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
+        nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey },
+    };
+    // Persist terminal intent before touching the provider. On a failed request
+    // the next sweep retries this same display result, never a new entity.
+    if (!recordCotOrphanMarker(ds, state)) continue;
+    retireKey(ds, rec.turnKey);
+    rememberRecentState(ds, state);
+    void completeAndClear(ds, state, 'done');
+  }
+}
+
+function recoveredCotState(rec: any): CotState {
+  return {
+    turnKey: rec.turnKey, turnId: rec.turnId, cotId: rec.cotId, messageId: rec.messageId,
+    disabled: false, settled: false, sentCount: 0, pumping: false, nodeOffset: rec.nextNodeIndex,
+    prologueStarted: rec.prologueStarted === true,
+    lastReasoningId: typeof rec.lastReasoningId === 'string' ? rec.lastReasoningId : undefined,
+    resultLanguages: new Map(Array.isArray(rec.resultLanguages) ? rec.resultLanguages : []),
+    recovery: { larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
+      nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey },
+  };
+}
+
+/** Adopt only the exact native session and persistent target. A replacement
+ * reader starts at EOF; its fresh segment reserves new reasoning node IDs.
+ * An unacknowledged old batch may leave a display gap, but must not be replayed. */
+export function resumeCotMessage(ds: DaemonSession, binding?: { turnId: string; dispatchAttempt?: number }): boolean {
+  if (isSilentMessageListenerSession(ds.session)) return false;
+  const current = states.get(ds);
+  if (current && !current.pausedForRestore && (current.cotId || !current.disabled)) return !current.settled;
+  if (!canResumeCotMessage(ds)) return false;
+  if (current?.pumping) { current.resumeRequested = true; return false; }
+  const candidates = cotRecoveryMarkers(ds).filter(rec =>
+    (!binding || rec.turnKey === turnKeyOf(binding))
+    && (!ds.currentTurnId || rec.turnId === ds.currentTurnId));
+  if (candidates.length !== 1) return false;
+  const rec = candidates[0];
+  const state = recoveredCotState(rec);
+  if (current) current.pausedForRestore = true;
+  states.set(ds, state);
+  retiredKeys.set(ds, Array.isArray(rec.retiredKeys) ? rec.retiredKeys.filter((k: unknown) => typeof k === 'string').slice(-RECENT_COT_STATES_MAX) : []);
+  rememberRecentState(ds, state);
+  recordCotOrphanMarker(ds, state);
+  return true;
 }
 
 function clearCotOrphanMarker(state: CotState): void {
-  if (!state.cotId) return;
+  if (!state.cotId || state.retainOrphanMarker) return;
   try { unlinkSync(join(cotOrphanDir(), `${state.cotId}.json`)); } catch { /* already gone */ }
+}
+
+/** Do not publish a terminal that recovery would later mistake for live work.
+ * A transient disk error keeps one retry while the owning process survives. */
+function checkpointCotTerminal(ds: DaemonSession, state: CotState): boolean {
+  if (recordCotOrphanMarker(ds, state) || !state.recovery || !state.cotId) {
+    if (state.terminalCheckpointRetry) clearTimeout(state.terminalCheckpointRetry);
+    state.terminalCheckpointRetry = undefined;
+    return true;
+  }
+  if (!recoveryIdentityMatches(ds, state.recovery)) return false;
+  if (!state.terminalCheckpointRetry) {
+    state.terminalCheckpointRetry = setTimeout(() => {
+      state.terminalCheckpointRetry = undefined;
+      if (state.settled) return;
+      if (!checkpointCotTerminal(ds, state)) return;
+      state.pausedForRestore = false;
+      if (state.disabled) {
+        // The retry can fire a second after the checkpoint failure; the
+        // publisher may have retired in that window, so the shared disabled
+        // closer re-runs the ownership guard instead of trusting finishStatus.
+        closeDisabledCot(ds, state);
+      } else void pump(ds, state);
+    }, 1000);
+    state.terminalCheckpointRetry.unref?.();
+  }
+  return false;
 }
 
 /**
@@ -173,56 +525,94 @@ function clearCotOrphanMarker(state: CotState): void {
  * this mechanism exists to prevent. Unreadable/incomplete markers are the one
  * exception: no daemon could ever act on them, so they're swept as garbage.
  */
-export async function sweepOrphanCotMessages(selfLarkAppId: string): Promise<void> {
+export async function sweepOrphanCotMessages(
+  selfLarkAppId: string,
+  canResume?: (binding: CotRecoveryBinding) => boolean,
+): Promise<void> {
   let files: string[];
   try { files = readdirSync(cotOrphanDir()); } catch { return; } // no dir → nothing pending
   for (const f of files) {
     const p = join(cotOrphanDir(), f);
+    let parsedMarker = false;
     try {
-      const rec = JSON.parse(readFileSync(p, 'utf8')) as { larkAppId?: string; cotId?: string; messageId?: string };
+      if (!f.endsWith('.json')) continue;
+      const rec = JSON.parse(readFileSync(p, 'utf8')) as {
+        larkAppId?: string; cotId?: string; messageId?: string; version?: number;
+        resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; finishStatus?: string;
+        createPending?: boolean; nativeSessionId?: string; targetKey?: string;
+      };
+      parsedMarker = true;
+      if (rec.createPending) continue; // unresolved POST: never create/complete speculatively
       if (rec.larkAppId && rec.cotId && rec.messageId) {
         if (rec.larkAppId !== selfLarkAppId) continue; // sibling daemon's marker — leave it
+        if (rec.version === 2 && rec.resumable && !rec.finishStatus && rec.sessionId && rec.chatId && rec.turnId
+          && rec.nativeSessionId && rec.targetKey
+          && canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
+            turnId: rec.turnId, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey })) continue;
         const c = getBotClient(rec.larkAppId);
-        // Annotate BEFORE terminating. Order is forced by the API, not a
-        // preference: once a CoT is completed every later append is rejected
-        // with "COT already in terminal state" (verified against the live
-        // endpoint), so a note added after the complete would silently never
-        // render. Best-effort — a failed note must still fall through to the
-        // complete below, since an un-terminated bubble spins on「执行中」
-        // forever, which is strictly worse than an unannotated one.
-        //
-        // The note ends in RUN_FINISHED, which already auto-completes the CoT
-        // server-side (verified: a later append is refused as terminal), so
-        // the complete below is redundant on the happy path. It is kept
-        // deliberately: it is idempotent, it is the ONLY terminator when the
-        // note fails, and dropping it would rewrite pre-existing assertions
-        // for a saving on a fire-and-forget startup path that blocks nothing.
-        try {
-          await c.request({
-            method: 'PUT',
-            url: '/open-apis/im/v1/message_cot',
-            data: {
-              cot_id: rec.cotId,
-              message_id: rec.messageId,
-              events: interruptedNoticeEvents(rec.larkAppId),
-            },
-            timeout: COT_REQUEST_TIMEOUT_MS,
-          } as any);
-        } catch (err) {
-          logger.warn(`[cot] orphan notice ${rec.cotId}: ${err instanceof Error ? err.message : String(err)}`);
+        if (rec.finishStatus !== 'done') {
+          // Annotate BEFORE terminating. Order is forced by the API, not a
+          // preference: once a CoT is completed every later append is rejected
+          // with "COT already in terminal state" (verified against the live
+          // endpoint), so a note added after the complete would silently never
+          // render. Best-effort — a failed note must still fall through to the
+          // complete below, since an un-terminated bubble spins on「执行中」
+          // forever, which is strictly worse than an unannotated one.
+          //
+          // Use the error completion endpoint after the notice. RUN_FINISHED
+          // would label this abandoned progress stream as completed even though
+          // the external CLI can still be executing the original task.
+          try {
+            if (getBot(rec.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+              const { assertMessageWriteAllowed } = await import('./client.js');
+              await assertMessageWriteAllowed(rec.larkAppId, rec.messageId);
+            }
+            const noticeResponse = await c.request({
+              method: 'PUT',
+              url: '/open-apis/im/v1/message_cot',
+              data: {
+                cot_id: rec.cotId,
+                message_id: rec.messageId,
+                events: prepareCotEvents(interruptedNoticeEvents(rec.larkAppId), rec.larkAppId),
+              },
+              timeout: COT_REQUEST_TIMEOUT_MS,
+            } as any);
+            if (cotAlreadyTerminal(noticeResponse)) {
+              try { unlinkSync(p); } catch { /* retry on the next sweep */ }
+              continue;
+            }
+            assertCotResponse(rec.larkAppId, noticeResponse);
+          } catch (err) {
+            if (err instanceof TopicSendError) throw err;
+            logger.warn(`[cot] orphan notice ${rec.cotId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
-        await c.request({
+        if (getBot(rec.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+          const { assertMessageWriteAllowed } = await import('./client.js');
+          await assertMessageWriteAllowed(rec.larkAppId, rec.messageId);
+        }
+        const completeResponse = await c.request({
           method: 'POST',
           url: `/open-apis/im/v1/message_cot/complete/${encodeURIComponent(rec.cotId)}`,
-          params: { message_id: rec.messageId, reason: 'done' },
+          params: { message_id: rec.messageId, reason: rec.finishStatus === 'done' ? 'done' : 'error' },
           timeout: COT_REQUEST_TIMEOUT_MS,
         } as any);
+        if (!cotAlreadyTerminal(completeResponse)) {
+          assertCotResponse(rec.larkAppId, completeResponse);
+          if (rec.version === 2 && completeResponse?.code != null && completeResponse.code !== 0) {
+            throw new Error(`CoT completion rejected: ${completeResponse.code}`);
+          }
+        }
         logger.info(`[cot] orphan closed cot=${rec.cotId}`);
       }
     } catch (err) {
-      // Already terminal / bot gone / transient — the marker is still consumed;
-      // a bubble we can't close now won't become closable later.
+      if (err instanceof TopicSendError) {
+        logger.warn(`[cot] orphan retained while its topic is unavailable: ${err.message}`);
+        continue;
+      }
       logger.warn(`[cot] orphan sweep ${f}: ${err instanceof Error ? err.message : String(err)}`);
+      // Invalid JSON has no usable identity; transport failures must retain it.
+      if (parsedMarker || !(err instanceof SyntaxError)) continue;
     }
     try { unlinkSync(p); } catch { /* best-effort */ }
   }
@@ -232,18 +622,60 @@ function turnKeyOf(msg: { turnId: string; dispatchAttempt?: number }): string {
   return `${msg.turnId}|${msg.dispatchAttempt ?? ''}`;
 }
 
-/** Effective per-session gate: bot-level master switch (`thinkingCard`,
- *  default ON — only explicit false disables) AND the chat not opted out via
+/** Numeric dispatch attempt encoded in a CoT turn key (`<turnId>|<attempt>`).
+ *  A key with the empty suffix (an update without dispatchAttempt) is the
+ *  legacy first-dispatch identity and yields undefined. */
+function dispatchAttemptFromTurnKey(turnId: string, turnKey: string): number | undefined {
+  const prefix = `${turnId}|`;
+  if (!turnKey.startsWith(prefix)) return undefined;
+  const suffix = turnKey.slice(prefix.length);
+  return /^\d+$/.test(suffix) && Number.isSafeInteger(Number(suffix)) ? Number(suffix) : undefined;
+}
+
+/**
+ * Whether an early-terminal late `msg` is an OLDER timeline than the live CoT
+ * `state` it would replace. The unified-mode guard uses this to swallow stale
+ * events while letting the current turn's / a newer attempt's terminal-injected
+ * 补建 path run:
+ * - Different turnId: direction follows the daemon's current-turn authority
+ *   (`ds.currentTurnId`). A non-current incoming turn is stale; when
+ *   currentTurnId is unknown the predicate stays conservative (block).
+ * - Same turnId: direction follows dispatchAttempt ordering. An unmarked
+ *   update is the legacy first dispatch (older than a numeric retry); a
+ *   numeric attempt is newer than an unmarked live state. Equal attempts
+ *   produce equal keys and never reach this predicate (outer key mismatch).
+ */
+function isStaleEarlyTerminalKey(
+  ds: DaemonSession,
+  msg: { turnId: string; dispatchAttempt?: number },
+  state: CotState,
+): boolean {
+  if (msg.turnId !== state.turnId) {
+    return !ds.currentTurnId || ds.currentTurnId !== msg.turnId;
+  }
+  const incomingAttempt = msg.dispatchAttempt;
+  const liveAttempt = dispatchAttemptFromTurnKey(state.turnId, state.turnKey);
+  if (incomingAttempt === undefined || liveAttempt === undefined) {
+    return incomingAttempt === undefined && liveAttempt !== undefined;
+  }
+  return incomingAttempt < liveAttempt;
+}
+
+/** Effective per-session gate: the native switch for the accepted display mode
+ *  (legacy cotEnabled defaults ON; unified replyCardNativeCot defaults OFF),
+ *  AND the chat not opted out via
  *  `/cot off` (`noCotChats`). Read fresh from the in-memory registry so
  *  `/cot` toggles apply from the next update without a daemon restart.
  *  `/cot show` (`ds.cotForced`) overrides both switches for one turn —
- *  apiOnly stays a hard block (such bots must not emit IM messages). */
-export function cotEnabled(ds: DaemonSession): boolean {
+ *  apiOnly and private replies stay hard blocks for this public channel. */
+export function cotEnabled(ds: DaemonSession, mode: TurnReplyCardMode = 'legacy'): boolean {
+  if (isSilentMessageListenerSession(ds.session)) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
     if (cfg.apiOnly === true) return false;
+    if (privateReplyEnabled(ds.session)) return false;
     if (ds.cotForced) return true;
-    return cfg.thinkingCard !== false
+    return (mode === 'legacy' ? cfg.cotEnabled !== false : cfg.replyCardNativeCot === true)
       && !(ds.chatId && cfg.noCotChats?.includes(ds.chatId));
   } catch {
     return false;
@@ -266,25 +698,30 @@ function ev(eventType: string, content: unknown): CotEvent {
 }
 
 /**
- * Terminal batch for a bubble the daemon is abandoning mid-turn: a visible
- *「因重启中断」node followed by RUN_FINISHED(interrupted).
+ * Visible notice for a progress stream abandoned during restart or worker loss.
+ * RUN_FINISHED is deliberately omitted: even with matching thread/run IDs,
+ * status=interrupted rendered as Completed in a live probe. Callers append this
+ * notice before closing through the explicit error-completion endpoint.
  *
- * Shared by both abandonment paths so they render identically:
- *   - graceful shutdown (still holds the in-memory state), and
- *   - the next generation's orphan sweep (only has the marker file).
+ * Shared by abandonment paths, with cause-specific copy:
+ *   - graceful shutdown (still holds the in-memory state),
+ *   - the next generation's orphan sweep (only has the marker file),
+ *   - worker loss while the daemon stays alive.
  *
  * Callers MUST send this BEFORE terminating the CoT. Completing first is
  * irreversible: a later append is rejected with "COT already in terminal
  * state" (verified against the live endpoint), so the note would silently
  * never appear.
  */
-function interruptedNoticeEvents(larkAppId: string, lastReasoningId?: string): CotEvent[] {
+function interruptedNoticeEvents(
+  larkAppId: string, lastReasoningId?: string,
+  noticeKey: 'cot.interrupted' | 'cot.worker_disconnected' = 'cot.interrupted',
+): CotEvent[] {
   const mid = `reasoning-interrupted-${lastReasoningId ?? 'orphan'}`;
   return [
     ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
-    ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: t('cot.interrupted', {}, localeForBot(larkAppId)) }),
+    ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: t(noticeKey, {}, localeForBot(larkAppId)) }),
     ev('REASONING_MESSAGE_END', { messageId: mid }),
-    ev('RUN_FINISHED', { threadId: 'cot-interrupted', runId: mid, status: 'interrupted' }),
   ];
 }
 
@@ -337,18 +774,58 @@ function cotPlacement(ds: DaemonSession, state: CotState): { origin_message_id?:
   return state.turnId.startsWith('om_') ? { origin_message_id: state.turnId } : {};
 }
 
+async function assertCotWriteAllowed(ds: DaemonSession, state: CotState, messageId?: string): Promise<void> {
+  try {
+    const { assertMessageWriteAllowed } = await import('./client.js');
+    await assertMessageWriteAllowed(ds.larkAppId, messageId);
+    state.retainOrphanMarker = false;
+  } catch (error) {
+    if (error instanceof TopicSendError) state.retainOrphanMarker = true;
+    throw error;
+  }
+}
+
+function assertCotResponse(larkAppId: string, response: any, state?: CotState): void {
+  if (response?.code == null || response.code === 0) return;
+  if (getBot(larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+    if (state) state.retainOrphanMarker = true;
+    throw new TopicSendError(response.code === 230011 ? 'TOPIC_SEND_BLOCKED' : 'TOPIC_SEND_CHECK_FAILED',
+      'CoT 写入未成功，保留恢复记录；不要更换目标。');
+  }
+  if (state?.recovery) throw new Error(`CoT request rejected: ${response.code}`);
+  // Legacy keeps its existing response handling; strict business-code checks are opt-in.
+}
+
+/** Only the provider's explicit terminal-state receipt confirms an unknown
+ * completion outcome. Do not guess undocumented numeric codes or accept a
+ * transport exception merely because its message mentions terminal state. */
+function cotAlreadyTerminal(response: any): boolean {
+  return typeof response?.code === 'number' && response.code !== 0
+    && typeof response.msg === 'string'
+    && /^COT already in terminal state\.?$/i.test(response.msg.trim());
+}
+
 async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
+  const placement = cotPlacement(ds, state);
+  if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+    const target = frozenReplyContextForTurn(ds, fallbackTurnId(ds, state.turnId)).target;
+    if (placement.origin_message_id || target.mode === 'thread' || target.mode === 'quote') {
+      await assertCotWriteAllowed(ds, state, placement.origin_message_id);
+    }
+  }
   const c = getBotClient(ds.larkAppId);
+  if (state.owns?.() === false) { clearCreateIntent(ds, state); return; }
   const res = await c.request({
     method: 'POST',
     url: '/open-apis/im/v1/message_cot',
     params: { receive_id_type: 'chat_id' },
     data: {
       receive_id: ds.chatId,
-      ...cotPlacement(ds, state),
+      ...placement,
     },
     timeout: COT_REQUEST_TIMEOUT_MS,
   } as any);
+  assertCotResponse(ds.larkAppId, res, state);
   const cotId = res?.data?.cot_id;
   const messageId = res?.data?.message_id;
   if (typeof cotId !== 'string' || typeof messageId !== 'string' || !cotId || !messageId) {
@@ -360,32 +837,62 @@ async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
 
 async function apiAppend(ds: DaemonSession, state: CotState, events: CotEvent[]): Promise<void> {
   if (events.length === 0) return;
+  events = prepareCotEvents(events, ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
   const c = getBotClient(ds.larkAppId);
   // PUT body caps events at 50 per call.
   for (let i = 0; i < events.length; i += 50) {
-    await c.request({
+    if (state.owns?.() === false) return;
+    if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+      await assertCotWriteAllowed(ds, state, state.messageId);
+    }
+    if (state.pausedForRestore || state.owns?.() === false) return;
+    const response = await c.request({
       method: 'PUT',
       url: '/open-apis/im/v1/message_cot',
       data: { cot_id: state.cotId, message_id: state.messageId, events: events.slice(i, i + 50) },
       timeout: COT_REQUEST_TIMEOUT_MS,
     } as any);
+    assertCotResponse(ds.larkAppId, response, state);
   }
 }
 
-/** Best-effort error-path completion (normal completion rides RUN_FINISHED). */
+/** Explicit completion when the normal event stream cannot close the bubble. */
 async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
+  if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+    await assertCotWriteAllowed(ds, state, state.messageId);
+  }
   const c = getBotClient(ds.larkAppId);
-  await c.request({
+  const response = await c.request({
     method: 'POST',
     url: `/open-apis/im/v1/message_cot/complete/${encodeURIComponent(state.cotId!)}`,
     params: { message_id: state.messageId!, reason },
     timeout: COT_REQUEST_TIMEOUT_MS,
   } as any);
+  if (cotAlreadyTerminal(response)) return;
+  assertCotResponse(ds.larkAppId, response, state);
+  // Keep a successful terminal pending until Feishu accepts it, including in legacy mode.
+  if (reason === 'done' && response?.code != null && response.code !== 0) {
+    throw new Error(`CoT completion rejected: ${response.code}`);
+  }
+}
+
+/** Remove a recovery marker only after a confirmed completion response. */
+async function completeAndClear(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
+  if (state.finishStatus && !checkpointCotTerminal(ds, state)) {
+    state.settled = false;
+    return;
+  }
+  try {
+    await apiComplete(ds, state, reason);
+    clearCotOrphanMarker(state);
+  } catch (error) {
+    logger.warn(`[cot] completion retained for retry: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** One reasoning message (= one rendered node) per thinking entry. */
 function reasoningId(state: CotState, index: number): string {
-  return `reasoning-${state.turnId}-${index + 1}`;
+  return `reasoning-${state.turnId}-${(state.nodeOffset ?? 0) + index + 1}`;
 }
 
 /** Built-in Feishu CoT icon + i18n label key for a CLI tool name. The label
@@ -396,7 +903,7 @@ function reasoningId(state: CotState, index: number): string {
  *  MCP-style names without a per-CLI table. */
 function toolMeta(name: string): { icon: string; labelKey: string } {
   const n = name.toLowerCase();
-  if (n.includes('bash') || n.includes('shell') || n.includes('command')) return { icon: 'bash', labelKey: 'cot.tool.bash' };
+  if (n.includes('bash') || n.includes('shell') || n.includes('command') || /(^|[^a-z])exec([^a-z]|$)/.test(n)) return { icon: 'bash', labelKey: 'cot.tool.bash' };
   if (n.includes('write') || n.includes('edit') || n.includes('patch')) return { icon: 'write', labelKey: 'cot.tool.write' };
   if (n.includes('read') || n.includes('notebook')) return { icon: 'read', labelKey: 'cot.tool.read' };
   if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) return { icon: 'search', labelKey: 'cot.tool.search' };
@@ -530,9 +1037,8 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     // in hand, and remembered for the matching result. Detection uses the
     // UNTRUNCATED subject: a path longer than the title cap still ends in its
     // extension, which the display string has already lost to the ellipsis.
-    // 工具输出关闭时结果不会发出，语言也无需记。
     const lang = resultLanguage(entry.name, subject.full);
-    if (lang && cotToolResultEnabled(ds)) {
+    if (lang) {
       if (!state.resultLanguages) state.resultLanguages = new Map();
       state.resultLanguages.set(entry.id, lang);
     }
@@ -549,11 +1055,8 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       ev('TOOL_CALL_END', { toolCallId: entry.id }),
     ];
   }
-  // 工具节点在 TOOL_CALL_END 之后处于「执行中」状态（官方 COT 事件文档对 22 的定义），
-  // 只有 TOOL_CALL_RESULT 才让它落定。所以「关掉工具输出」不能简单地不发 RESULT——
-  // 那会让每个工具节点永远转圈；结果串本身为空时同理。两种情况都改发一条极简 text
-  // 结果收尾：气泡里只留「工具名 · 命令/路径」加一个完成标记，与 Claude Code 自身
-  // 界面一致，又不会留下未落定的节点。
+  // TOOL_CALL_RESULT settles the tool node. Empty results still need a compact
+  // completion marker so the Feishu renderer does not leave the node spinning.
   const omitResult = !cotToolResultEnabled(ds) || entry.result.length === 0;
   const language = omitResult ? undefined : state.resultLanguages?.get(entry.id);
   return [
@@ -568,31 +1071,91 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
   ];
 }
 
+/** A retired publisher may close its own entity but never resume its stream. */
+function stopUnownedCot(ds: DaemonSession, state: CotState): Promise<true> | undefined {
+  if (state.owns?.() !== false) return undefined;
+  state.disabled = true;
+  state.pendingEntries = undefined;
+  state.finishStatus = 'interrupted';
+  if (state.cotId && !state.settled) {
+    state.settled = true;
+    return completeAndClear(ds, state, 'error').then(() => true);
+  }
+  return Promise.resolve(true);
+}
+
 /**
- * Single-in-flight pump: creates the CoT entity on first run, then drains
- * pendingEntries — each unseen entry becomes its own node; when finishStatus
- * is set and all entries are drained, sends the terminal event batch
- * (RUN_FINISHED auto-completes).
+ * Settle a turn whose pump already exited after a mid-turn write failure
+ * (`state.disabled`). Both `finalizeCotMessage` and the terminal-checkpoint
+ * retry reach this branch without the pump's catch-time ownership recheck, so
+ * the retirement guard must run here too: a publisher that lost authority while
+ * the checkpoint retry was pending must close its stale bubble as interrupted
+ * rather than inherit the turn's recorded success outcome.
  */
+function closeDisabledCot(ds: DaemonSession, state: CotState): void {
+  if (!state.cotId || state.settled) return;
+  const abandoned = stopUnownedCot(ds, state);
+  if (abandoned) {
+    void abandoned;
+    return;
+  }
+  state.settled = true;
+  void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+}
+
+/** Single publisher for creation, ordered process events and terminal cleanup. */
 async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   if (state.pumping) return;
   state.pumping = true;
+  state.publication ??= new Promise<void>(resolve => { state.releasePublication = resolve; });
   try {
-    while (!state.disabled) {
+    while (!state.disabled && !state.pausedForRestore) {
+      const abandoned = stopUnownedCot(ds, state);
+      if (abandoned) { await abandoned; break; }
       if (!state.cotId) {
+        if (state.beforeReply && state.finishStatus === 'interrupted') { state.disabled = true; break; }
+        const startingCard = state.beforeReply ? undefined : pendingStartingCardPublication(ds);
+        if (startingCard) {
+          await startingCard;
+          // A newer turn/stop can arrive during the POST. Never resurrect its
+          // predecessor's not-yet-visible bubble below the current work card.
+          if (state.disabled || state.settled || states.get(ds) !== state
+            || state.finishStatus === 'interrupted'
+            || (ds.currentTurnId && ds.currentTurnId !== state.turnId)) {
+            state.disabled = true;
+            break;
+          }
+        }
+        reserveCreateIntent(ds, state);
         await apiCreate(ds, state);
         // Record the orphan marker the moment the bubble exists — before the
         // prologue append. If the prologue fails (or the daemon restarts
         // before the turn settles), the next generation can still close it;
         // recording it after the append would leave a markerless window where
         // a created-but-never-settled bubble spins forever.
-        recordCotOrphanMarker(ds, state);
+        if (!recordCreatedCot(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
+        const abandoned = stopUnownedCot(ds, state);
+        if (abandoned) { await abandoned; break; }
+        if (state.createSuperseded && !state.settled) {
+          state.settled = true;
+          await completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+          break;
+        }
+        if (state.pausedForRestore) break;
+      }
+      if (!state.prologueStarted) {
+        state.prologueStarted = true;
+        if (!recordCotOrphanMarker(ds, state) && state.recovery) throw new Error('CoT recovery checkpoint unavailable');
         await apiAppend(ds, state, [
           ev('RUN_STARTED', { threadId: ds.session.sessionId, runId: state.turnId }),
           ev('REASONING_START', { messageId: reasoningId(state, 0) }),
         ]);
+        const abandoned = stopUnownedCot(ds, state);
+        if (abandoned) { await abandoned; break; }
+        if (state.pausedForRestore) break;
         logger.info(`[cot] created cot=${state.cotId} msg=${state.messageId} turn=${state.turnId.substring(0, 24)}`);
       }
+      state.releasePublication?.();
       const pending = state.pendingEntries;
       state.pendingEntries = undefined;
       if (pending && pending.length > state.sentCount) {
@@ -602,15 +1165,29 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         for (let i = state.sentCount; i < pending.length; i++) {
           batch.push(...entryEvents(ds, state, pending[i], i));
         }
+        state.reservedCount = pending.length;
+        if (!recordCotOrphanMarker(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
         await apiAppend(ds, state, batch);
+        const abandoned = stopUnownedCot(ds, state);
+        if (abandoned) { await abandoned; break; }
+        if (state.pausedForRestore) break;
         state.sentCount = pending.length;
         continue; // re-check for newer entries queued during the push
       }
       if (state.finishStatus && !state.settled) {
-        await apiAppend(ds, state, [
+        if (!checkpointCotTerminal(ds, state)) break;
+        const terminalEvents = [
+          ...(state.workerDisconnected
+            ? interruptedNoticeEvents(ds.larkAppId, state.lastReasoningId, 'cot.worker_disconnected') : []),
           ev('REASONING_END', { messageId: state.lastReasoningId ?? reasoningId(state, 0) }),
-          ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: state.finishStatus }),
-        ]);
+        ];
+        if (state.finishStatus === 'done') {
+          terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }));
+        }
+        await apiAppend(ds, state, terminalEvents);
+        const abandoned = stopUnownedCot(ds, state);
+        if (abandoned) { await abandoned; break; }
+        if (state.finishStatus === 'interrupted') await apiComplete(ds, state, 'error');
         state.settled = true;
         clearCotOrphanMarker(state);
         logger.info(`[cot] finished cot=${state.cotId} turn=${state.turnId.substring(0, 24)} status=${state.finishStatus}`);
@@ -620,44 +1197,81 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   } catch (err) {
     state.disabled = true;
     logger.warn(`[cot] disabled for turn ${state.turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
-    // If the entity exists but the terminal batch failed, the bubble would
-    // spin forever — close it out via the explicit complete endpoint.
+    const abandoned = stopUnownedCot(ds, state);
+    if (abandoned) { await abandoned; return; }
+    // If the terminal batch fails, close the existing bubble explicitly.
+    // The recorded turn outcome also applies to bubbles without recovery bindings.
     if (state.cotId && state.finishStatus && !state.settled) {
       state.settled = true;
-      apiComplete(ds, state, 'error')
-        .catch(() => { /* best-effort */ })
-        .finally(() => clearCotOrphanMarker(state));
+      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
     }
   } finally {
+    state.releasePublication?.();
     state.pumping = false;
+    if (state.resumeRequested && state.pausedForRestore && !state.finishStatus) {
+      state.resumeRequested = false;
+      resumeCotMessage(ds);
+    }
     // Work queued while we were failing/finishing a batch above.
-    if (!state.disabled && (state.pendingEntries !== undefined || (state.finishStatus && !state.settled))) {
+    if (!state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || (state.finishStatus && !state.settled))) {
       void pump(ds, state);
     }
   }
 }
 
 /**
- * Entry point for the worker's `thinking_update` IPC. Returns true while the
+ * Entry point for the worker's `thinking_update` IPC. The caller supplies the
+ * accepted turn's effective reply mode, including legacy fallbacks. Returns true while the
  * native CoT message owns this turn's thinking channel; false when CoT is
  * off or disabled for the turn (thinking is then simply not displayed).
  */
 export function handleCotThinkingUpdate(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'thinking_update' }>,
+  mode: TurnReplyCardMode = 'legacy',
+  owns?: () => boolean,
 ): boolean {
   // Thinking bubbles are outbound messages too. Keep silent fires quiet even
   // when /cot show is armed, without suppressing another turn in this session.
-  if (isSilentScheduledTurn(ds, msg.turnId)) return false;
-  if (!cotEnabled(ds)) return false;
+  if (isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
+  retireSupersededCotMarkers(ds, msg);
+  if (!cotEnabled(ds, mode)) return false;
   const key = turnKeyOf(msg);
   let state = states.get(ds);
+  if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
+  // A turn/attempt that already finalized before ever emitting thinking must
+  // not spawn an uncloseable zombie bubble in legacy mode, nor replace a live
+  // newer timeline. Legacy never injects a terminal status into a freshly
+  // created state, so every early-terminal late update is suppressed there.
+  // In unified mode the terminal-injected create path can safely 补建-and-close
+  // the current turn's / a newer attempt's late update; the guard only swallows
+  // updates that are older than the live state (cross-turn authority via
+  // ds.currentTurnId, same-turn ordering via dispatchAttempt).
+  if (state?.turnKey !== key && earlyTerminals.get(ds)?.has(key)
+    && (mode === 'legacy'
+      || (state && !state.settled && !state.finishStatus && isStaleEarlyTerminalKey(ds, msg, state)))) return false;
+  if (canResumeCotMessage(ds) && ds.currentTurnId && ds.currentTurnId !== msg.turnId) return false;
+  if (!state || state.pausedForRestore || (state.disabled && !state.cotId)) {
+    resumeCotMessage(ds);
+    state = states.get(ds);
+  }
+  if (state?.turnKey !== key && retiredKeys.get(ds)?.includes(key)) return true;
+  if (state?.recovery && !recoveryIdentityMatches(ds, state.recovery)) {
+    if (!state.cotId || state.turnKey === key) return false;
+    // A created stream of a native task/target this session no longer runs
+    // stays untouched for the next generation's orphan sweep (its marker keeps
+    // that identity), but it must not keep every later turn without a stream.
+    retireKey(ds, state.turnKey);
+    state = undefined;
+  }
   if (state && state.turnKey !== key) {
     // superseded turn：先把旧气泡收尾（见 settleSupersededState），再换新 state。
+    retireKey(ds, state.turnKey);
     settleSupersededState(ds, state);
     state = undefined;
   }
   if (state?.disabled) return false;
+  if (state?.pausedForRestore) return true;
   if (state?.settled) return true; // late updates after terminal: swallow
   if (!state) {
     state = {
@@ -667,18 +1281,90 @@ export function handleCotThinkingUpdate(
       settled: false,
       sentCount: 0,
       pumping: false,
+      beforeReply: mode !== 'legacy',
+      ...(mode !== 'legacy' && earlyTerminals.get(ds)?.has(key) ? { finishStatus: earlyTerminals.get(ds)!.get(key) } : {}),
+      ...(canResumeCotMessage(ds) ? { recovery: {
+        larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, chatId: ds.chatId,
+        nativeSessionId: ds.session.cliSessionId!, targetKey: cotTargetKey(ds.session),
+      } } : {}),
     };
     states.set(ds, state);
     rememberRecentState(ds, state);
   }
   state.pendingEntries = msg.entries;
+  state.owns ??= owns;
   void pump(ds, state);
   return true;
 }
 
+/** The initial answer waits for native create + prologue (or its bounded failure).
+ * Once started, keep waiting even when the operator turns the switch off.
+ * Resolves true only when this turn's native thinking display actually exists
+ * and is still accepting updates; a failed create, a disabled stream or a
+ * switched-off channel resolves false so the answer card keeps carrying progress. */
+export async function prepareCotMessageBeforeReply(
+  ds: DaemonSession, binding: { turnId: string; dispatchAttempt?: number },
+  owns?: () => boolean,
+): Promise<boolean> {
+  const key = turnKeyOf(binding);
+  let state = states.get(ds);
+  if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  if (!state) {
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', ...binding, entries: [] }, 'unified', owns);
+    state = states.get(ds);
+  }
+  if (state?.turnKey !== key) return false;
+  await state.publication;
+  return cotMessageCarriesTurn(ds, binding);
+}
+
+/** Whether this turn's native thinking display still carries its progress.
+ * False once it failed or was never created, was retired before the turn's own
+ * terminal (a newer turn's display replaced it, or the worker was lost), the
+ * channel was switched off, or no display state survived a daemon restart.
+ * Its own terminal closing the display is the normal end and stays true, as
+ * does a steer that merged the turn's remaining work into a newer turn. */
+export function cotMessageCarriesTurn(ds: DaemonSession, binding: { turnId: string; dispatchAttempt?: number }): boolean {
+  const key = turnKeyOf(binding);
+  let state = states.get(ds);
+  if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  if (state?.turnKey === key && state.mergedIntoNewerTurn) return true;
+  if (!state || state.turnKey !== key || !state.cotId || state.disabled) return false;
+  if (earlyTerminals.get(ds)?.has(key)) return true;
+  if (state.finishStatus || state.pausedForRestore || retiredKeys.get(ds)?.includes(key)) return false;
+  return cotEnabled(ds, 'unified');
+}
+
+export function hasCotMessageForTurn(ds: DaemonSession, binding: { turnId: string; dispatchAttempt?: number }): boolean {
+  const key = turnKeyOf(binding);
+  return states.get(ds)?.turnKey === key || recentStates.get(ds)?.has(key) === true;
+}
+
+/** Retire only the timeline that a confirmed steer replaced. The worker sends
+ * its final cumulative update first, so the pump drains remaining results
+ * before RUN_FINISHED. No new bubble is created and no task is settled here. */
+export function handleCotThinkingSuperseded(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'thinking_superseded' }>,
+): boolean {
+  if (msg.sessionId !== ds.session.sessionId) return false;
+  const key = turnKeyOf(msg);
+  retireKey(ds, key);
+  if (ds.lastThinkingUpdate && turnKeyOf(ds.lastThinkingUpdate) === key) {
+    ds.lastThinkingUpdate = undefined;
+  }
+  let state = states.get(ds);
+  if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  if (!state || state.turnKey !== key) return false;
+  state.mergedIntoNewerTurn = true;
+  // Still close a created bubble if /cot was turned off after its last update.
+  settleSupersededState(ds, state);
+  return true;
+}
+
 /**
- * Settle this session's live bubble as「因重启中断」during a GRACEFUL daemon
- * shutdown. Awaitable on purpose: shutdown must be able to hold its budget
+ * Checkpoint a surviving agy/tmux task; otherwise settle the disconnected
+ * display during a GRACEFUL daemon shutdown. Awaitable: shutdown holds its budget
  * open until the note is actually delivered, unlike {@link abortCotMessage}
  * (fire-and-forget, used on the worker-exit path where nothing awaits).
  *
@@ -694,53 +1380,77 @@ export function handleCotThinkingUpdate(
  */
 export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<void> {
   const state = states.get(ds);
-  if (!state || state.settled || !state.cotId) return;
+  if (!state || state.settled) return;
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
   // A turn that is already finishing owns its own terminal batch: `pump` may be
   // parked on an await with its `!state.settled` check already passed, so
   // claiming the turn here would put a SECOND RUN_FINISHED on the wire (caught
   // by the shutdown-vs-finalize race test). The pump also clears the orphan
   // marker, so nothing is left spinning — leave it alone.
   if (state.finishStatus) return;
+  if (state.recovery && cotRecoveryMatches(ds, state.recovery)) {
+    state.pausedForRestore = true;
+    recordCotOrphanMarker(ds, state);
+    return;
+  }
+  if (!state.cotId) return;
+  state.finishStatus = 'interrupted';
+  recordCotOrphanMarker(ds, state);
   state.settled = true; // claim it: a concurrent abort/finalize must not double-send
   try {
     if (!state.disabled) {
       await apiAppend(ds, state, interruptedNoticeEvents(ds.larkAppId, state.lastReasoningId));
-    } else {
-      // A mid-turn failure already disabled pushes for this turn; appending
-      // would fail too. Just terminate so it stops spinning.
-      await apiComplete(ds, state, 'error');
     }
+    await apiComplete(ds, state, 'error');
+    clearCotOrphanMarker(state);
   } catch {
     // Notice failed — still terminate, for the same reason the sweep does:
     // an unannotated closed bubble beats one that spins forever.
-    try { await apiComplete(ds, state, 'error'); } catch { /* best-effort */ }
-  } finally {
-    clearCotOrphanMarker(state);
+    await completeAndClear(ds, state, 'error');
   }
 }
 
 /**
- * Best-effort close of the session's live bubble when its worker dies WITHOUT
- * a turn_terminal (crash / kill — the only path that calls finalize). Without
- * this the bubble spins until the next daemon restart's orphan sweep, and the
- * daemon may not restart for days. Idempotent; no-op when nothing is live.
+ * Worker loss pauses a surviving native/tmux stream for adoption. Other backends
+ * keep their legacy best-effort close when no turn_terminal was delivered.
+ * Idempotent; no-op when nothing is live.
  */
 export function abortCotMessage(ds: DaemonSession): void {
   const state = states.get(ds);
   if (!state || state.settled) return;
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
+  if (!state.finishStatus && state.recovery && cotRecoveryMatches(ds, state.recovery)) {
+    state.pausedForRestore = true;
+    recordCotOrphanMarker(ds, state);
+    return;
+  }
   if (state.disabled) {
     if (state.cotId) {
       state.settled = true;
-      apiComplete(ds, state, 'error')
-        .catch(() => { /* best-effort */ })
-        .finally(() => clearCotOrphanMarker(state));
+      void completeAndClear(ds, state, state.recovery && state.finishStatus === 'done' ? 'done' : 'error');
     }
     return;
   }
   if (!state.finishStatus) {
     state.finishStatus = 'interrupted';
+    state.workerDisconnected = true;
     void pump(ds, state);
   }
+}
+
+/** Terminal status already recorded for this exact turn/attempt, if any.
+ *  Callers holding UI open for background work must not re-open a turn whose
+ *  terminal was already finalized (especially after an interrupted CLI exit). */
+export function cotMessageFinishStatus(
+  ds: DaemonSession,
+  binding: { turnId: string; dispatchAttempt?: number },
+): 'done' | 'interrupted' | undefined {
+  const key = turnKeyOf(binding);
+  const early = earlyTerminals.get(ds)?.get(key);
+  if (early) return early;
+  let state = states.get(ds);
+  if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  return state?.finishStatus;
 }
 
 /**
@@ -751,28 +1461,47 @@ export function finalizeCotMessage(
   ds: DaemonSession,
   turnId: string,
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous',
+  dispatchAttempt?: number,
 ): boolean {
+  if (isSilentMessageListenerSession(ds.session)) return false;
+  if (!isSilentScheduledTurn(ds, turnId) && !ds.session.hiddenThinkingTurns?.includes(turnId)) {
+    retireSupersededCotMarkers(ds, { turnId, dispatchAttempt });
+  }
   let state = states.get(ds);
   // 当前 state 不是这一轮（已被新 turn 替换）时，按 turnId 找最近几轮的 state：
   // 迟到的 terminal 仍要收尾它自己的气泡（通常 settleSupersededState 已先按 done
   // 收过，这里靠 finishStatus / settled 幂等）。
-  if (!state || state.turnId !== turnId) state = recentStates.get(ds)?.get(turnId);
-  if (!state || state.turnId !== turnId) return false;
+  const key = turnKeyOf({ turnId, dispatchAttempt });
+  const terminals = earlyTerminals.get(ds) ?? new Map<string, 'done' | 'interrupted'>();
+  if (!terminals.has(key)) terminals.set(key, status === 'completed' ? 'done' : 'interrupted');
+  while (terminals.size > RECENT_COT_STATES_MAX) terminals.delete(terminals.keys().next().value!);
+  earlyTerminals.set(ds, terminals);
+  if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  if (!state && canResumeCotMessage(ds)) {
+    const candidates = cotRecoveryMarkers(ds).filter(rec => rec.turnKey === key);
+    if (candidates.length === 1) {
+      // A matching old terminal may arrive after a new current turn, without
+      // any same-turn thinking. Close its own entity without replacing the
+      // current display state or granting the old turn execution authority.
+      state = recoveredCotState(candidates[0]);
+      rememberRecentState(ds, state);
+      retireKey(ds, key);
+    }
+  }
+  if (!state || state.turnKey !== key) return false;
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
+  if (state.settled) return true;
+  if (!state.finishStatus) state.finishStatus = status === 'completed' ? 'done' : 'interrupted';
+  state.pausedForRestore = false;
+  if (!checkpointCotTerminal(ds, state)) return true;
   if (state.disabled) {
     // A mid-turn push failure left the bubble unfinished (disabled before
     // finishStatus was set). Close it here rather than letting it spin until
-    // the next daemon restart's orphan sweep.
-    if (state.cotId && !state.settled) {
-      state.settled = true;
-      apiComplete(ds, state, 'error')
-        .catch(() => { /* best-effort */ })
-        .finally(() => clearCotOrphanMarker(state));
-    }
+    // the next daemon restart's orphan sweep. The shared helper also runs the
+    // publisher-retirement guard that the pump's catch path would have run.
+    closeDisabledCot(ds, state);
     return false;
   }
-  if (!state.finishStatus) {
-    state.finishStatus = status === 'completed' ? 'done' : 'interrupted';
-    void pump(ds, state);
-  }
+  if (!state.settled) void pump(ds, state);
   return true;
 }

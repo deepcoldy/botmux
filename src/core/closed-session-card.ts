@@ -1,12 +1,21 @@
 import { getBot } from '../bot-registry.js';
+import { config } from '../config.js';
+import { atomcodeLocalResumeHomeForSession } from '../services/atomcode-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from '../services/qoder-launch-home.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
 import { decorateResumeForWrapper } from '../setup/cli-selection.js';
+import { decorateResumeForCliLaunchMode } from './cli-launch-mode.js';
 import { buildSessionClosedCard } from '../im/lark/card-builder.js';
-import { sessionAnchorId, type DaemonSession } from './types.js';
+import type { Session } from '../types.js';
+import { sessionAnchorId, storedSessionAnchorId, type DaemonSession } from './types.js';
 import { resumeStartsFresh } from '../services/resume-fresh-policy.js';
+import { remoteContextRetentionSeconds } from './remote-runner-reopen.js';
 import { resolveSessionLaunchModel } from './session-model.js';
 import type { Locale } from '../i18n/index.js';
+import { sessionWorktreeOffer } from './session-worktree-cleanup.js';
+import { closedCardWorktreeSection, type ClosedCardCleanupState } from '../im/lark/session-worktree-cleanup-card.js';
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -25,23 +34,35 @@ function replaceResumeExecutable(command: string, executable: string): string {
  * anchor — so the card keeps it visible and carries the terminal
  * `claude --resume` command as the real recovery path.
  *
- * MUST be called BEFORE killWorker/closeSession: it reads the live session's
- * identity (sessionId, cliSessionId, title, workingDir, anchor) straight off
- * `ds`. Returns the card JSON; the caller decides how to deliver it.
+ * A live DaemonSession should still be captured before displacement so its
+ * runtime-only launch override can be reflected. Lifecycle reconciliation may
+ * also pass the persisted closed Session after a failed resume; every field
+ * required for the Resume button and durable routing anchor lives on that row.
+ * Returns the card JSON; the caller decides how to deliver it.
  */
-export function buildClosedSessionCard(ds: DaemonSession, locale: Locale): string {
-  const botCfg = getBot(ds.larkAppId).config;
-  const closedSessionId = ds.session.sessionId;
-  const closedCliId = ds.session.cliId ?? botCfg.cliId;
-  const mayInheritLiveRuntime = !ds.session.agentFrozen && closedCliId === botCfg.cliId;
+export function buildClosedSessionCard(
+  source: DaemonSession | Session,
+  locale: Locale,
+  // 「清理 worktree」section state (#698): omitted → offer it when the working
+  // dir is a worktree botmux created; the click flow passes running / result.
+  worktreeCleanupState?: ClosedCardCleanupState,
+): string {
+  const live = 'session' in source ? source : undefined;
+  const session = live?.session ?? (source as Session);
+  const larkAppId = live?.larkAppId ?? session.larkAppId;
+  if (!larkAppId) throw new Error('closed session card requires a Lark application id');
+  const botCfg = getBot(larkAppId).config;
+  const closedSessionId = session.sessionId;
+  const closedCliId = session.cliId ?? botCfg.cliId;
+  const mayInheritLiveRuntime = !session.agentFrozen && closedCliId === botCfg.cliId;
   // Prefer the session snapshot on every closed/resume surface. A session
   // frozen by an older botmux may only carry cliPathOverride; migrate that
   // descriptor from the SESSION'S path here instead of borrowing today's bot
   // runtime (which may be another Codex distribution after a hot switch).
-  const frozenRuntime = ds.session.cliRuntime ?? resolveCliRuntime({
+  const frozenRuntime = session.cliRuntime ?? resolveCliRuntime({
     cliId: closedCliId,
-    ...(ds.session.cliPathOverride
-      ? { cliPathOverride: ds.session.cliPathOverride }
+    ...(session.cliPathOverride
+      ? { cliPathOverride: session.cliPathOverride }
       : !mayInheritLiveRuntime
         ? {}
         : botCfg.cliRuntime
@@ -50,12 +71,14 @@ export function buildClosedSessionCard(ds: DaemonSession, locale: Locale): strin
     context: 'closed session cliRuntime',
   });
   const frozenPath = runtimePathOverride(frozenRuntime);
-  const frozenWrapper = ds.session.wrapperCli
-    ?? (ds.session.agentFrozen ? undefined : botCfg.wrapperCli);
+  const frozenWrapper = session.wrapperCli
+    ?? (session.agentFrozen ? undefined : botCfg.wrapperCli);
+  const frozenLaunchMode = session.cliLaunchMode
+    ?? (session.agentFrozen ? undefined : botCfg.cliLaunchMode);
   // The `-m` in the printed ttadk resume command must match what botmux itself
   // would launch, and the model is NOT frozen with the rest of the launch
   // posture — it follows the live bot config on every spawn.
-  const frozenModel = resolveSessionLaunchModel(ds, botCfg);
+  const frozenModel = resolveSessionLaunchModel(live ?? { session }, botCfg);
   // `cliPathOverride` historically changed only the executable, never the
   // product copy. Preserve that contract for legacy snapshots; only an
   // explicitly configured runtime opts into a distinct display identity.
@@ -64,33 +87,117 @@ export function buildClosedSessionCard(ds: DaemonSession, locale: Locale): strin
     : undefined;
   const cliResumeCommand = (() => {
     try {
-      const adapter = createCliAdapterSync(closedCliId, frozenPath);
+      const adapter = createCliAdapterSync(closedCliId, frozenPath, {
+        configDir: session.adoptedFrom ? undefined : session.cliConfigDir
+          ?? (closedCliId === 'codex' ? session.codexProfileHome : undefined),
+      });
       const raw = adapter.buildResumeCommand?.({
         sessionId: closedSessionId,
-        cliSessionId: ds.session.cliSessionId,
+        cliSessionId: session.cliSessionId,
       }) ?? null;
       // ttadk 网关：resume 命令必须带 `-m <model> --skip-check`（模型取 bot.model），
       // 否则用户复制粘贴这条命令会卡在 ttadk 的交互式选模型菜单（CoCo 不带 -m）。
       if (!raw) return null;
-      return frozenWrapper
-        ? decorateResumeForWrapper(raw, frozenWrapper, { ttadkModel: frozenModel })
-        : frozenPath
+      const decorated = frozenLaunchMode
+        ? decorateResumeForCliLaunchMode(raw, frozenLaunchMode)
+        : frozenWrapper
+          ? decorateResumeForWrapper(raw, frozenWrapper, { ttadkModel: frozenModel })
+          : frozenPath
           ? replaceResumeExecutable(raw, frozenPath)
           : raw;
+      const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
+      const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
+      const localAtomcodeHome = closedCliId === 'atomcode'
+        ? atomcodeLocalResumeHomeForSession({
+            larkAppId,
+            session,
+            initConfig: live?.initConfig,
+            cliId: closedCliId,
+            // Always pass the live bot fallback; the resolver honors an explicit
+            // initConfig.readIsolation:false precedence itself.
+            botReadIsolation: botCfg.readIsolation,
+            botWrapperCli: botCfg.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+            env: configuredEnv,
+            envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
+            // Probes must use the same id/cwd the printed resume command uses.
+            cliSessionIdOverride: session.cliSessionId,
+            workingDirOverride: live?.workingDir ?? session.workingDir,
+          })
+        : undefined;
+      const localQoderHome = closedCliId === 'qodercli'
+        ? qoderLocalResumeConfigDirForSession({
+            larkAppId,
+            session,
+            initConfig: live?.initConfig,
+            cliId: closedCliId,
+            // Always pass the live bot fallback; the resolver honors an explicit
+            // initConfig.readIsolation:false precedence itself.
+            botReadIsolation: botCfg.readIsolation,
+            botWrapperCli: botCfg.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+            env: configuredEnv,
+            envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
+            // Probes must use the same id/cwd the printed resume command uses.
+            cliSessionIdOverride: session.cliSessionId,
+            workingDirOverride: live?.workingDir ?? session.workingDir,
+          })
+        : undefined;
+      // Unsafe/unconstructible isolated root or no valid target: do not claim
+      // that an exact native resume is available or fall back to host home.
+      if (localAtomcodeHome === null || localQoderHome === null) return null;
+      const envOpts = {
+        env: localAtomcodeHome
+          ? { ...configuredEnv, ATOMCODE_HOME: localAtomcodeHome }
+          : localQoderHome
+            ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
+            : configuredEnv,
+        envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
+      };
+      return withResumeCommandEnv(
+        decorated,
+        adapter.buildResumeCommandEnv?.(envOpts),
+        adapter.buildResumeCommandEnvUnset?.(envOpts),
+      );
     } catch { return null; }
   })();
   return buildSessionClosedCard(
     closedSessionId,
-    sessionAnchorId(ds),
-    ds.session.title,
+    live ? sessionAnchorId(live) : storedSessionAnchorId(session),
+    session.title,
     closedCliId,
-    ds.session.workingDir,
+    session.workingDir,
     cliResumeCommand,
     locale,
     runtimeDisplayName,
     // No precise resume command AND the adapter can only resume a precise id:
     // resuming reactivates the route but starts a FRESH session — the card
-    // must not imply history is restored.
-    !cliResumeCommand && resumeStartsFresh({ cliId: closedCliId, cliSessionId: ds.session.cliSessionId }),
+    // must not imply history is restored. The runtime toggle is the LIVE bot
+    // value: a `dsh` session runs the dsh-tui adapter when the bot has
+    // dshRuntime='tui', exactly like `dshRuntimeForSession` for the worker.
+    !cliResumeCommand && resumeStartsFresh({
+      cliId: closedCliId,
+      cliSessionId: session.cliSessionId,
+      sessionId: session.sessionId,
+      workingDir: session.workingDir,
+      dshRuntime: botCfg.dshRuntime,
+    }),
+    closedCardWorktreeSection(
+      worktreeCleanupState,
+      !worktreeCleanupState && sessionWorktreeOffer(session) !== undefined,
+      locale,
+      botCfg.hideClosedCardWorkingDir === true,
+    ),
+    closedCliId === 'remote-runner'
+      ? {
+          scope: live?.scope ?? session.scope,
+          chatType: live?.chatType ?? session.chatType,
+          retentionSeconds: remoteContextRetentionSeconds(),
+        }
+      : undefined,
+    {
+      hideWorkingDir: botCfg.hideClosedCardWorkingDir === true,
+      hideResumeCommand: botCfg.hideClosedCardResumeCommand === true,
+    },
   );
 }

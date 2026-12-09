@@ -9,6 +9,7 @@ import {
   buildDocWatchWarmupVisibleText,
 } from '../src/core/doc-comment-prompt.js';
 import { buildFollowUpCliInput, buildReforkCliInput } from '../src/core/session-manager.js';
+import { t } from '../src/i18n/index.js';
 
 function joinedContext(
   context: Record<string, { kind: 'application' | 'untrusted'; value: string }> | undefined,
@@ -40,6 +41,7 @@ describe('buildDocCommentPrompt', () => {
     expect(prompt).toContain('这个结论有什么依据');
     expect(prompt).toContain('先使用当前可用的飞书文档工具');
     expect(prompt).toContain('不要调用文档评论、回复或 reaction API');
+    expect(prompt).toContain('botmux send --response-kind final');
     expect(prompt).toContain('默认进入“仅文档”模式');
     expect(prompt).toContain('不要读取或引用本机上的其它项目');
   });
@@ -56,6 +58,7 @@ describe('buildDocCommentPrompt', () => {
 
     expect(prompt).toContain('https://larksuite.com/sheet/sheet_token');
     expect(prompt).toContain('Answer the current comment using the document as the primary context.');
+    expect(prompt).toContain('botmux send --response-kind final');
   });
 });
 
@@ -83,12 +86,72 @@ describe('clean Codex App document-comment input', () => {
     },
   } as any);
 
+  it.each(['live', 'refork'] as const)('carries the current author as the execution principal on %s input', mode => {
+    const ds = frozenCodexSession();
+    const { cliInput } = buildDocCommentTurnInput({ ds, promptInput,
+      botCliId: 'codex', sender, mode, turnId: 'comment_a' });
+    expect(cliInput.trustedCaller).toEqual({
+      requestLarkAppId: 'cli_app', requestUserOpenId: 'ou_author', senderType: 'user',
+    });
+  });
+
+  it.each(['codex', 'claude-code'] as const)('carries the comment principal for %s without changing visible content', cliId => {
+    const ds = frozenCodexSession();
+    ds.session.cliId = cliId;
+    const { cliInput } = buildDocCommentTurnInput({ ds, promptInput,
+      botCliId: cliId, sender, mode: 'live', turnId: 'comment_a' });
+    expect(cliInput.trustedCaller).toMatchObject({ requestLarkAppId: 'cli_app', requestUserOpenId: 'ou_author', senderType: 'user' });
+    expect(cliInput.content).toContain(promptInput.question);
+  });
+
+  it.each(['live', 'refork'] as const)('does not substitute the owner when %s input has no author', mode => {
+    const ds = frozenCodexSession();
+    ds.session.ownerOpenId = 'ou_owner';
+    const { cliInput } = buildDocCommentTurnInput({ ds, promptInput,
+      botCliId: 'codex', mode, turnId: 'comment_a' });
+    expect(cliInput.trustedCaller).toBeUndefined();
+  });
+
+  it('does not label a resolved bot author as a human', () => {
+    const { cliInput } = buildDocCommentTurnInput({ ds: frozenCodexSession(), promptInput,
+      botCliId: 'codex', sender: { openId: 'ou_peer', type: 'bot' }, mode: 'live', turnId: 'comment_a' });
+    expect(cliInput.trustedCaller).toEqual({ requestLarkAppId: 'cli_app', requestUserOpenId: 'ou_peer', senderType: 'bot' });
+  });
+
+  it.each(['live', 'refork'] as const)('keeps legacy adopted %s input without an execution principal', mode => {
+    const ds = frozenCodexSession();
+    ds.adoptedFrom = { session: 'adopted' };
+    const { cliInput } = buildDocCommentTurnInput({ ds, promptInput,
+      botCliId: 'codex', sender, mode, turnId: 'comment_a' });
+    expect(cliInput.trustedCaller).toBeUndefined();
+  });
+
+  it('does not manufacture a principal without an exact turn id', () => {
+    const { cliInput } = buildDocCommentTurnInput({ ds: frozenCodexSession(), promptInput,
+      botCliId: 'codex', sender, mode: 'live' });
+    expect(cliInput.trustedCaller).toBeUndefined();
+  });
+
+  it.each(['live', 'refork'] as const)('suppresses stale attention guidance on %s input before the target is persisted', mode => {
+    const ds = frozenCodexSession();
+    // Explicit binding may reuse an ordinary group session whose opening prompt
+    // contained the positive hand instruction. The first document turn must
+    // carry its own negative reminder even before docCommentTargets is written.
+    ds.session.chatId = 'oc_shared_group';
+    delete ds.session.docCommentTargets;
+    const { cliInput } = buildDocCommentTurnInput({ ds, promptInput,
+      botCliId: 'codex', sender, mode, turnId: 'comment_first' });
+    expect(cliInput.content).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
+    expect(cliInput.content).not.toContain(t('ai.routing.human_blocker', undefined, 'zh'));
+  });
+
   it('separates trusted rules from untrusted document/thread references without repeating the current comment', () => {
     const application = buildDocCommentApplicationContext(promptInput);
     const message = buildDocCommentMessageContext(promptInput);
 
     expect(application).toContain('Botmux 文档评论轮次规则');
     expect(application).toContain('原评论串投递和表情由 Botmux 统一负责');
+    expect(application).toContain('botmux send --response-kind final');
     expect(application).not.toContain(promptInput.question);
     expect(message).toContain('https://feishu.cn/docx/doc_clean_123');
     expect(message).toContain(promptInput.selectedText);
@@ -119,6 +182,7 @@ describe('clean Codex App document-comment input', () => {
       whiteboardId: ds.session.whiteboardId,
       codexAppText: promptInput.question,
       codexAppMessageContext: promptContent,
+      attentionSendSupported: false,
     });
 
     expect(promptContent).toBe(buildDocCommentPrompt(promptInput));
@@ -159,6 +223,7 @@ describe('clean Codex App document-comment input', () => {
       sender,
       codexAppText: promptInput.question,
       codexAppMessageContext: promptContent,
+      attentionSendSupported: false,
     });
 
     expect(cliInput.content).toBe(oldPath.content);

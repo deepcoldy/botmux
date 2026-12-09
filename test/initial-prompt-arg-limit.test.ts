@@ -5,8 +5,10 @@ import { describe, expect, it } from 'vitest';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
 import { createRiffAdapter } from '../src/adapters/cli/riff.js';
-import { createGeminiAdapter } from '../src/adapters/cli/gemini.js';
 import { createOpenCodeAdapter } from '../src/adapters/cli/opencode.js';
+import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
+import { createMtrAdapter } from '../src/adapters/cli/mtr.js';
+import type { CliAdapter } from '../src/adapters/cli/types.js';
 import { shouldQueueInitialPrompt } from '../src/codex-rpc-lifecycle.js';
 import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import {
@@ -21,13 +23,12 @@ import { PI_INITIAL_PROMPT_COMMAND } from '../src/adapters/cli/pi-initial-prompt
 process.env.BOTMUX_TIME_SCALE ??= '0.01';
 
 describe('shouldArmSpawnArgvInitialPromptBusy (PR #633 CR)', () => {
-  it('arms only for Grok-class argv + SessionStart + reliable terminal', () => {
+  it('arms for Grok-class argv + reliable terminal (even without injectsReadyHook)', () => {
     const grok = createGrokAdapter('/bin/grok');
     expect(shouldArmSpawnArgvInitialPromptBusy({
       passesInitialPromptViaArgs: grok.passesInitialPromptViaArgs === true,
       preparedInitialPrompt: 'review this MR',
       queuedInitialPrompt: undefined,
-      injectsReadyHook: grok.injectsReadyHook === true,
       reliableTurnTerminal: grok.reliableTurnTerminal === true,
     })).toBe(true);
   });
@@ -41,13 +42,12 @@ describe('shouldArmSpawnArgvInitialPromptBusy (PR #633 CR)', () => {
       passesInitialPromptViaArgs: riff.passesInitialPromptViaArgs === true,
       preparedInitialPrompt: 'hello from feishu',
       queuedInitialPrompt: undefined,
-      injectsReadyHook: riff.injectsReadyHook === true,
       reliableTurnTerminal: riff.reliableTurnTerminal === true,
     })).toBe(false);
   });
 
-  it('does not arm for quiescence-only argv adapters (Pi / Gemini) but still tracks argv seed', () => {
-    for (const adapter of [createPiAdapter('/bin/pi'), createGeminiAdapter('/bin/gemini')]) {
+  it('does not arm for quiescence-only argv adapters (Pi / MTR) but still tracks argv seed', () => {
+    for (const adapter of [createPiAdapter('/bin/pi'), createMtrAdapter('/bin/mtr')]) {
       expect(adapter.passesInitialPromptViaArgs).toBe(true);
       expect(adapter.injectsReadyHook).toBeFalsy();
       const base = {
@@ -60,7 +60,6 @@ describe('shouldArmSpawnArgvInitialPromptBusy (PR #633 CR)', () => {
       // Must NOT hold busy across first ready (first ready IS turn end).
       expect(shouldArmSpawnArgvInitialPromptBusy({
         ...base,
-        injectsReadyHook: adapter.injectsReadyHook === true,
         reliableTurnTerminal: adapter.reliableTurnTerminal === true,
       })).toBe(false);
     }
@@ -71,7 +70,6 @@ describe('shouldArmSpawnArgvInitialPromptBusy (PR #633 CR)', () => {
       passesInitialPromptViaArgs: true,
       preparedInitialPrompt: 'argv-form',
       queuedInitialPrompt: 'queued command',
-      injectsReadyHook: true,
       reliableTurnTerminal: true,
     })).toBe(false);
   });
@@ -158,11 +156,10 @@ describe('initial prompt argv byte-limit fallback', () => {
       expect(prepared.initialPrompt).toMatch(/^@.+\.prompt\.md$/);
       expect(readFileSync(prepared.cleanupPaths![0]!, 'utf-8')).toBe(prompt);
       expect(deferInitialPrompt).toBe(false);
-      // The turn-boundary extension leads every Pi launch line (see
-      // `pi buildArgs` in cli-adapters.test.ts); this case is about the @file
-      // prompt, so assert the rest exactly.
       expect(args.slice(0, 1)).toEqual(['--extension']);
-      expect(args.slice(2)).toEqual(['--session-id', 'sess-pi-long', prepared.initialPrompt]);
+      expect(args).toContain('--session-id');
+      expect(args[args.indexOf('--session-id') + 1]).toBe('sess-pi-long');
+      expect(args.at(-1)).toBe(prepared.initialPrompt);
       expect(args).not.toContain(prompt);
       expect(shouldQueue).toBe(false);
     } finally {
@@ -198,7 +195,7 @@ describe('initial prompt argv byte-limit fallback', () => {
   });
 });
 
-describe('OpenCode v1 initial-prompt argv byte-limit (tmux command-too-long)', () => {
+describe('OpenCode v1 retained initial-prompt argv budget', () => {
   const adapter = createOpenCodeAdapter('/usr/bin/opencode');
 
   it('declares a conservative maxInitialPromptArgBytes budget', () => {
@@ -236,8 +233,8 @@ describe('OpenCode v1 initial-prompt argv byte-limit (tmux command-too-long)', (
   });
 
   it('routes long Chinese/multi-line routing prompts to the post-start queue, not argv', () => {
-    // Simulates a long routing/role/user prompt that would blow tmux's
-    // command-string limit (~12–16 KB on Linux + tmux 3.3a).
+    // Exercises a long routing/role/user prompt past the retained 8 KB budget.
+    // Private pane-launch files mean tmux no longer limits the full CLI argv.
     const prompt = '你是一个资深的代码审查专家。\n'.repeat(500); // ~20 KB UTF-8
     expect(Buffer.byteLength(prompt, 'utf8')).toBeGreaterThan(8192);
 
@@ -249,7 +246,7 @@ describe('OpenCode v1 initial-prompt argv byte-limit (tmux command-too-long)', (
     expect(defer).toBe(true);
 
     // When deferred, the worker passes undefined to buildArgs so --prompt
-    // is never added → the long text does NOT appear in tmux new-session argv.
+    // is never added → the long text does NOT appear in the CLI launch argv.
     const args = adapter.buildArgs({
       sessionId: 'sess-oc-long',
       resume: false,
@@ -417,7 +414,7 @@ describe('OpenCode v1 real-envelope argv budget (buildNewTopicPrompt → defer)'
     expect(defer).toBe(true);
 
     // When deferred, --prompt is never added → the long text does NOT appear
-    // in tmux new-session argv.
+    // in the CLI launch argv.
     const args = adapter.buildArgs({
       sessionId: 'sess-integration-2',
       resume: false,
@@ -433,5 +430,88 @@ describe('OpenCode v1 real-envelope argv budget (buildNewTopicPrompt → defer)'
       passesInitialPromptViaArgs: true,
       deferInitialPrompt: defer,
     })).toBe(true);
+  });
+});
+
+describe('argv-baked providers share a retained initial-prompt budget', () => {
+  // Pi is intentionally absent: long prompts become a short @file path, so
+  // maxInitialPromptArgBytes stays unset (see the Pi cases above).
+  const cases: Array<[string, CliAdapter, number]> = [
+    ['mtr', createMtrAdapter('/usr/bin/mtr'), 8192],
+    ['grok', createGrokAdapter('/usr/bin/grok'), 4096],
+  ];
+
+  it.each(cases)('%s keeps a short prompt on argv and defers past its budget', (_name, adapter, budget) => {
+    expect(adapter.passesInitialPromptViaArgs).toBe(true);
+    expect(adapter.maxInitialPromptArgBytes).toBe(budget);
+
+    const shortPrompt = 'short prompt';
+    expect(shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: true,
+      prompt: shortPrompt,
+      maxInitialPromptArgBytes: adapter.maxInitialPromptArgBytes,
+    })).toBe(false);
+
+    const over = 'a'.repeat(budget + 1);
+    expect(Buffer.byteLength(over, 'utf8')).toBe(budget + 1);
+    expect(shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: true,
+      prompt: over,
+      maxInitialPromptArgBytes: adapter.maxInitialPromptArgBytes,
+    })).toBe(true);
+
+    const exact = 'a'.repeat(budget);
+    expect(shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: true,
+      prompt: exact,
+      maxInitialPromptArgBytes: adapter.maxInitialPromptArgBytes,
+    })).toBe(false);
+
+    const args = adapter.buildArgs({
+      sessionId: 'sess-arg-limit',
+      resume: false,
+      initialPrompt: undefined,
+    });
+    expect(args).not.toContain(over);
+  });
+});
+
+describe('cursor bakes Lark-sized opening prompts into argv', () => {
+  // Production 2026-11-28..30: every one of 170 typed cursor opening prompts
+  // was 9.9–19 KB of UTF-8 (CJK envelope + skill catalog), all past the old
+  // 8 KB budget, so each was typed for 26–31 s before Cursor opened its chat.
+  const cursor = createCursorAdapter('/usr/bin/cursor-agent');
+  const budget = cursor.maxInitialPromptArgBytes!;
+
+  it('keeps a ~19 KB alert-triage opening prompt on argv as one element', () => {
+    const card = '报警规则：sync_forum_es binlog 消费堆积，当前值 12345，阈值 1000。\n'.repeat(200);
+    const envelope = buildNewTopicPrompt(card, 'sess-cursor-argv', 'cursor');
+    expect(Buffer.byteLength(envelope, 'utf8')).toBeGreaterThan(19_000);
+
+    const defer = shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: cursor.passesInitialPromptViaArgs === true,
+      prompt: envelope,
+      maxInitialPromptArgBytes: budget,
+    });
+    expect(defer).toBe(false);
+    const args = cursor.buildArgs({ sessionId: 'sess-cursor-argv', resume: false, initialPrompt: envelope });
+    expect(args.at(-1)).toBe(envelope);
+    expect(args.filter(arg => arg === envelope)).toHaveLength(1);
+  });
+
+  it('still types a prompt past its budget after startup', () => {
+    const over = '中'.repeat(Math.floor(budget / 3) + 1);
+    expect(shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: true,
+      prompt: over,
+      maxInitialPromptArgBytes: budget,
+    })).toBe(true);
+  });
+
+  // Every launch layer passes the prompt on as its own argv element; Linux
+  // rejects the whole execve (E2BIG) once one element reaches MAX_ARG_STRLEN.
+  it('stays well below the per-argument kernel limit', () => {
+    const MAX_ARG_STRLEN = 32 * 4096;
+    expect(budget).toBeLessThanOrEqual(MAX_ARG_STRLEN / 2);
   });
 });

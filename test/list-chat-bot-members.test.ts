@@ -83,6 +83,7 @@ vi.mock('../src/utils/user-token.js', () => ({
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: vi.fn(() => state.botConfigs),
   getBotClient: vi.fn((appId: string) => new MockClient({ appId })),
+  formatLarkError: vi.fn(() => ''),
 }));
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
@@ -126,6 +127,29 @@ describe('listChatBotMembers', () => {
 
     expect(state.listBotsApiCalls).toBe(0);
     expect(bots.some(b => b.larkAppId === 'cli_self')).toBe(true);
+  });
+
+  it('keeps valid configured identities after malformed registry rows', async () => {
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      null,
+      42,
+      'x',
+      { larkAppId: 'cli_bad_number', botName: 42 },
+      { larkAppId: 'cli_bad_object', botName: {} },
+      { larkAppId: 'cli_bad_boolean', botName: true },
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+      { larkAppId: 'cli_peer', botOpenId: 'ou_peer', botName: 'BotPeer' },
+      { larkAppId: 'cli_peer', botOpenId: 'ou_garbled', botName: {} },
+    ]));
+
+    const { listChatBotMembers } = await import('../src/im/lark/client.js');
+    const bots = await listChatBotMembers('cli_self', 'oc_chat');
+
+    expect(bots).toEqual(expect.arrayContaining([
+      expect.objectContaining({ larkAppId: 'cli_self', openId: 'ou_self', displayName: 'BotSelf' }),
+      expect.objectContaining({ larkAppId: 'cli_peer', openId: 'ou_peer', displayName: 'BotPeer' }),
+    ]));
   });
 
   it('strict current-members helper calls live /members/bots even when discovery fallback is disabled', async () => {
@@ -310,6 +334,84 @@ describe('listChatBotMembers', () => {
       mentionable: true,
       mentionSource: 'observed',
     });
+  });
+
+  it('marks the members/bots snapshot unreliable when any raw row is malformed (R10 finding #5)', async () => {
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.listBotsApiItems = [
+      { bot_id: 'ou_good', bot_name: 'GoodBot' },
+      { bot_id: 'ou_missing_name', bot_name: '' },
+      { bot_id: '', bot_name: 'NoId' },
+    ] as Array<{ bot_id: string; bot_name: string }>;
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+    ]));
+
+    const { listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    const snap = await listChatBotMembersWithStatus('cli_self', 'oc_chat');
+
+    expect(snap.reliable).toBe(false);
+    // The well-formed rows are still returned; only the completeness flag drops.
+    expect(snap.members.map(m => m.openId)).toEqual(['ou_good']);
+  });
+
+  it('does not name-bind duplicate same-name live rows to one configured app (R10 finding #2)', async () => {
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.botConfigs = [
+      { larkAppId: 'cli_self', larkAppSecret: 's1', cliId: 'codex' },
+      { larkAppId: 'cli_nova', larkAppSecret: 's3', cliId: 'nova-cli' },
+    ];
+    state.listBotsApiItems = [
+      { bot_id: 'ou_nova_a', bot_name: 'Nova' },
+      { bot_id: 'ou_nova_b', bot_name: 'Nova' },
+    ];
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+      { larkAppId: 'cli_nova', botOpenId: 'ou_nova_self_view', botName: 'Nova' },
+    ]));
+    const { __testOnly_resetAllBotClients, listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    __testOnly_resetAllBotClients();
+
+    const snap = await listChatBotMembersWithStatus('cli_self', 'oc_chat');
+
+    expect(snap.reliable).toBe(true);
+    const novaRows = snap.members.filter(m => m.displayName === 'Nova');
+    expect(novaRows).toHaveLength(2);
+    // Both observer-scoped open_ids must NOT be attached to the single cli_nova
+    // app by the shared name; name ambiguity stays unbound.
+    expect(novaRows.map(m => m.larkAppId).sort()).toEqual(['', '']);
+  });
+
+  it('still binds a duplicate-name live row through the trusted open_id map (R10 finding #2 positive control)', async () => {
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.botConfigs = [
+      { larkAppId: 'cli_self', larkAppSecret: 's1', cliId: 'codex' },
+      { larkAppId: 'cli_nova', larkAppSecret: 's3', cliId: 'nova-cli' },
+    ];
+    state.listBotsApiItems = [
+      { bot_id: 'ou_nova_cross', bot_name: 'Nova' },
+      { bot_id: 'ou_nova_other', bot_name: 'Nova' },
+    ];
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+      { larkAppId: 'cli_nova', botOpenId: 'ou_nova_self_view', botName: 'Nova' },
+    ]));
+    // Observer-scoped cross-ref learned from mention events: the trusted handle.
+    writeFileSync(join(state.dataDir, 'bot-openids-cli_self.json'), JSON.stringify({
+      Nova: 'ou_nova_cross',
+    }));
+    const { __testOnly_resetAllBotClients, listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    __testOnly_resetAllBotClients();
+
+    const snap = await listChatBotMembersWithStatus('cli_self', 'oc_chat');
+
+    const bound = snap.members.find(m => m.openId === 'ou_nova_cross');
+    const other = snap.members.find(m => m.openId === 'ou_nova_other');
+    expect(bound).toMatchObject({ larkAppId: 'cli_nova', mentionSource: 'cross-ref' });
+    expect(other?.larkAppId ?? '').toBe('');
   });
 
   it('binds self by open_id when /members/bots display name drifts from bots-info, so self is not surfaced as a peer', async () => {

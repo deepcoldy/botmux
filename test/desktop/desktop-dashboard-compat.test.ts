@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 describe('desktop dashboard compat validation', () => {
   it('accepts the current runtime compat manifest', async () => {
     const { buildCompatManifest } = await import('../../src/dashboard/compat.js');
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(200, buildCompatManifest({
       runtimeVersion: '3.6.0',
       machineId: null,
@@ -14,7 +14,7 @@ describe('desktop dashboard compat validation', () => {
   });
 
   it('accepts the supported desktop compat manifest', async () => {
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(200, {
       schemaVersion: 1,
       product: 'botmux',
@@ -30,7 +30,7 @@ describe('desktop dashboard compat validation', () => {
   });
 
   it('preserves platform dashboard auth query params when probing compat', async () => {
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(200, {
       schemaVersion: 1,
       product: 'botmux',
@@ -50,7 +50,7 @@ describe('desktop dashboard compat validation', () => {
   });
 
   it('degrades safely when an old CLI does not expose the compat manifest', async () => {
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(404, { error: 'not found' }));
 
     const result = await validateDashboardCompat('http://127.0.0.1:7891/?token=x', { fetch });
@@ -59,11 +59,10 @@ describe('desktop dashboard compat validation', () => {
     expect(result.reason).toBe('incompatible');
     expect(result.message).toContain('/__desktop/compat');
     expect(result.message).toContain('升级或切换全局 botmux CLI');
-    expect(result.message).not.toContain('src/desktop/install-local.sh');
   });
 
   it('degrades safely when the compat manifest is malformed', async () => {
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(200, {
       schemaVersion: 1,
       product: 'botmux',
@@ -78,7 +77,7 @@ describe('desktop dashboard compat validation', () => {
   });
 
   it('treats invalid compat JSON as an incompatible manifest, not as a network outage', async () => {
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -93,7 +92,7 @@ describe('desktop dashboard compat validation', () => {
   });
 
   it('blocks embedding when the dashboard protocol is newer than this app supports', async () => {
-    const { validateDashboardCompat } = await import('../../src/desktop/main/dashboard-compat.js');
+    const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(200, {
       schemaVersion: 1,
       product: 'botmux',

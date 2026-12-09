@@ -3,7 +3,7 @@
  *
  * 背景：redirect 白名单只在建 bot / 权限自愈跑 {@link automateOpenPlatformSetup}
  * 时才写。对**已经导全 scope 的存量 bot**，今天没有任何路径会去补白名单
- * （daemon 启动时的 `tryAutoFixScopes` 只在缺 critical scope 时才触发，而
+ * （daemon 启动时的 `tryWebAutoFixScopes` 只在缺 critical scope 时才触发，而
  * `im:feed_group_v1:*` 不在 `BOTMUX_REQUIRED_SCOPES` 里），于是升级到支持群聊模式
  * 的版本后，authorize 依旧报 20029：白名单里没有那条回调地址，用户连飞书授权页
  * 都进不去。本模块把「一次扫码 → 全部存量 bot 补齐」做成一个显式动作。
@@ -200,7 +200,10 @@ export async function repairOpenPlatformRedirects(
  */
 function withDeadlineSignal(fetchImpl: typeof fetch | undefined, signal: AbortSignal): typeof fetch {
   const base = fetchImpl ?? fetch;
-  return ((input: any, init?: RequestInit) => base(input, { ...init, signal: init?.signal ?? signal })) as typeof fetch;
+  return ((input: any, init?: RequestInit) => base(input, {
+    ...init,
+    signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+  })) as typeof fetch;
 }
 
 /**
@@ -210,9 +213,9 @@ function withDeadlineSignal(fetchImpl: typeof fetch | undefined, signal: AbortSi
  * 「读不到 → 零写入」，等于双保险；而且能让超时批次的循环尽快自己停下来。
  */
 function fenceStalePostJson(postJson: OpenPlatformPostJson, isCurrent: () => boolean): OpenPlatformPostJson {
-  return async (path: string, body?: unknown) => {
+  return async (path, body, options) => {
     if (!isCurrent()) throw new Error(`redirect 白名单修复批次已中止，拒绝继续调用 ${path}`);
-    return postJson(path, body);
+    return postJson(path, body, options);
   };
 }
 

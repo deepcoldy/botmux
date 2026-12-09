@@ -141,13 +141,14 @@ describe('mid-transfer literal passthrough', () => {
     expect(replacementSend).not.toHaveBeenCalled();
 
     releaseDetach(true);
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
 
     expect(replacementFork).toHaveBeenCalledWith(ds, '', true);
     expect(replacementSend).toHaveBeenCalledWith({
       type: 'raw_input',
       content: '/model opus',
       turnId: 'om_passthrough_turn',
+      turnCallerOpenId: 'ou_owner',
       trustedController: {
         senderType: 'user',
         requestLarkAppId: 'app-transfer-passthrough',

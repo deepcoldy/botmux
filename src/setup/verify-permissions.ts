@@ -7,7 +7,8 @@
  *
  * 仅作为可选 helper, **未启用于 setup / start 主链路**:
  * - {@link checkRequiredScopes} —— 调 `application.v6.scope.list` 比对 botmux
- *   需要的 scope. 待 spike 用真实/可复现 mock 证明 grant_status 闭环后再启用.
+ *   需要的 scope. grant_status 映射已在 Lark 国际版自建应用真机闭环验证
+ *   (见该函数注释), 1 与 2 均视为已开通.
  * - {@link applyScopesUnverified} —— 调 `application.v6.scope.apply` 触发管理
  *   员审批. Lark 文档表明它只能提交"已声明但未授权"的 scope, 不能给 manifest
  *   加新 scope, 所以无法绕开"用户去开放平台勾"这步; 同样待 spike 后启用.
@@ -17,7 +18,8 @@
  * - 网络/接口错误一律返回结构化结果, 不抛
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { type Brand, larkHosts } from '../im/lark/lark-hosts.js';
+import { type Brand, larkHosts, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES, scopeImportFileNameForBrand } from '../utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
 // Brand 的单一事实源在 im/lark/lark-hosts.ts；这里 re-export 保持既有导入路径可用。
@@ -92,8 +94,52 @@ export const BOTMUX_REQUIRED_SCOPES: RequiredScope[] = [
   { name: 'im:feed_group_v1:write', desc: '创建飞书会话标签并将新群加入标签', critical: false },
   { name: 'im:chat.tabs:read', desc: '读取飞书群标签页（/tabs、botmux tabs）', critical: false },
   { name: 'im:chat.tabs:write_only', desc: '管理飞书群标签页（/tabs、botmux tabs）', critical: false },
+  // `botmux send --urgent[=app|sms|phone]`. Keep these non-critical: ordinary
+  // messaging must continue when a tenant declines disruptive/quota-bearing
+  // Buzz channels. New apps import them from the default manifest; existing
+  // apps are silently topped up from the cached Open Platform session.
+  { name: 'im:message.urgent', desc: '应用内加急消息', critical: false },
+  { name: 'im:message.urgent:sms', desc: '短信加急消息（消耗租户额度）', critical: false },
+  { name: 'im:message.urgent:phone', desc: '电话加急消息（消耗租户额度）', critical: false },
   { name: 'application:application:self_manage', desc: '应用自查 (免审批)', critical: false },
 ];
+
+/**
+ * 按邮箱 / 手机号换 open_id（`contact/v3/users/batch_get_id`）所需的 tenant 权限。
+ *
+ * **不在** {@link BOTMUX_REQUIRED_SCOPES} 里：只有 allowedUsers / blockedUsers 含邮箱或手机号
+ * 条目的 bot 才依赖它（`ou_` 原样使用，`on_` 走单条用户查询，只需 `contact:user.base:readonly`）。
+ * 无条件加进去会让只用 `ou_` / `on_` 的存量 bot 在重启时被启动自愈静默补权并发布新版本。
+ * 含邮箱/手机号的 bot 缺它时，batch_get_id 返回 99991672，运行时白名单解析为空，
+ * 所有消息都会被拒，所以对这类 bot 按 critical 处理，见 {@link requiredScopesForBotConfig}。
+ */
+export const CONTACT_USER_ID_LOOKUP_SCOPE: RequiredScope = {
+  name: 'contact:user.id:readonly',
+  desc: '通过邮箱/手机号获取用户 ID（allowedUsers 含此类条目且缺失时会解析为空、所有消息被拒；blockedUsers 含此类条目时对应否决不生效）',
+  critical: true,
+};
+
+/**
+ * 身份条目是否要靠 batch_get_id（邮箱 / 手机号）解析。与 `resolveAllowedUsersWithMap`
+ * 的分流一致：`ou_` 原样保留、`on_` 单条查询，其余条目都按邮箱或手机号批量查询。
+ */
+export function identityEntryNeedsUserIdLookup(entry: string): boolean {
+  return entry.trim() !== '' && !entry.startsWith('ou_') && !entry.startsWith('on_');
+}
+
+/**
+ * 某个 bot 启动自检实际要核对的必需权限：默认清单，加上由该 bot 身份配置推导出的条件项。
+ * allowedUsers / blockedUsers 只含 `ou_` / `on_` 时原样返回 {@link BOTMUX_REQUIRED_SCOPES}。
+ */
+export function requiredScopesForBotConfig(cfg: {
+  allowedUsers?: readonly string[];
+  blockedUsers?: readonly string[];
+}): RequiredScope[] {
+  const entries = [...(cfg.allowedUsers ?? []), ...(cfg.blockedUsers ?? [])];
+  return entries.some(identityEntryNeedsUserIdLookup)
+    ? [...BOTMUX_REQUIRED_SCOPES, CONTACT_USER_ID_LOOKUP_SCOPE]
+    : BOTMUX_REQUIRED_SCOPES;
+}
 
 /** 文档评论入口（/watch-comment / /subscribe-lark-doc）专用的 app 权限。**不在** BOTMUX_REQUIRED_SCOPES
  *  里——它是 opt-in 特性，只对「已订阅过文档」的 bot 启动自检（见
@@ -138,9 +184,93 @@ export const VC_MEETING_FEATURE_SCOPES: RequiredScope[] = [
   { name: 'vc:meeting.message:write', desc: '发送会中文本消息 / 弹幕', critical: false },
 ];
 
-/** Realtime voice is only required when vcMeetingAgent.realtimeVoice.enabled is true. */
+/**
+ * VC meeting realtime-voice scope. Whether the preflight requires it follows
+ * {@link checkVcMeetingPreflightScopes}: Feishu checks it only on explicit
+ * `realtimeVoice.enabled === true`; Lark treats unset as on (runtime default),
+ * except when the parent `vcMeetingAgent.enabled` master switch is explicitly off.
+ */
 export const VC_MEETING_REALTIME_VOICE_SCOPES: RequiredScope[] = [
   { name: 'vc:meeting.bot.realtime:write', desc: '会议智能体实时语音发言', critical: false },
+];
+
+/**
+ * Dashboard「配置权限」预检要核对的 VC 权限。`realtimeVoiceEnabled` 是 bots.json 里
+ * `vcMeetingAgent.realtimeVoice.enabled` 的原值；`vcAgentEnabled` 是父级
+ * `vcMeetingAgent.enabled` 的原值（undefined/true 表示未显式关闭）。
+ *
+ * 父级总开关显式 `false` 时整个会议智能体不运行（与 `bot-registry.ts` 的
+ * `vcMeetingAgentConfigActive` 门控一致：启动体检与运行时都在该开关关闭时跳过 VC），
+ * 实时语音 scope 不纳入核对；三项基础会议权限仍按「配置权限」的前置校验职责检查。
+ *
+ * 父开关未关时，飞书沿用原有判定：只有显式 `true` 才核对实时语音权限。Lark 国际版
+ * 按运行时的默认（未显式 `false` 即开启）判定，并把开发者后台没有的项（与批量导入
+ * 同一份 {@link LARK_UNSUPPORTED_IMPORT_SCOPES}）单独放进 `larkUnavailable`：按缺失
+ * 报错只会让用户去开一个不存在的权限，跳过又会让默认开着语音的 bot 预检报「已就绪」。
+ */
+function vcMeetingPreflightScopes(
+  brand: Brand,
+  realtimeVoiceEnabled: boolean | undefined,
+  vcAgentEnabled: boolean | undefined,
+): { required: RequiredScope[]; larkUnavailable: RequiredScope[] } {
+  // 父级 VC 总开关显式关闭：实时语音随整个能力一起停用，不能再按 realtimeVoice 默认值计入。
+  const voiceOn = vcAgentEnabled === false
+    ? false
+    : brand === 'lark' ? realtimeVoiceEnabled !== false : realtimeVoiceEnabled === true;
+  const all = voiceOn
+    ? [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES]
+    : VC_MEETING_FEATURE_SCOPES;
+  if (brand !== 'lark') return { required: all, larkUnavailable: [] };
+  const absent = new Set(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant);
+  return {
+    required: all.filter(s => !absent.has(s.name)),
+    larkUnavailable: all.filter(s => absent.has(s.name)),
+  };
+}
+
+/** 用已授予的 tenant 权限判定 Dashboard「配置权限」预检的结果。缺可开通的权限优先报缺失；
+ *  只剩 Lark 后台没有的项时仍判失败，带 `larkUnavailable` 让调用方报平台限制而非缺权。
+ *  `vcAgentEnabled` 传 `vcMeetingAgent.enabled` 原值；显式 `false`（VC 总开关关闭）时
+ *  跳过实时语音 scope 核对，与运行时父开关门控保持一致。 */
+export function checkVcMeetingPreflightScopes(
+  brand: Brand,
+  realtimeVoiceEnabled: boolean | undefined,
+  granted: ReadonlySet<string>,
+  vcAgentEnabled: boolean | undefined = undefined,
+): { ok: true } | { ok: false; error: string; larkUnavailable?: true } {
+  const { required, larkUnavailable } = vcMeetingPreflightScopes(brand, realtimeVoiceEnabled, vcAgentEnabled);
+  const missing = required.filter(s => !granted.has(s.name));
+  if (missing.length > 0) {
+    return { ok: false, error: `缺少权限: ${missing.map(s => s.name).join(', ')}` };
+  }
+  const unavailable = larkUnavailable.filter(s => !granted.has(s.name));
+  if (unavailable.length > 0) {
+    return {
+      ok: false,
+      larkUnavailable: true,
+      error: `Lark 国际版开发者后台没有 ${unavailable.map(s => `${s.name}（${s.desc}）`).join(', ')}，这项权限无法开通；`
+        + '会议其他功能所需权限已就绪。不需要实时语音时，在本页取消勾选「实时语音」并点「保存预设」，再重新「配置权限」',
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Dashboard「飞书原生命令面板」（应用级 Slash 命令注册）专用的**可选**权限。
+ *
+ * 刻意**不在** {@link BOTMUX_REQUIRED_SCOPES}、也**不在** lark-scopes.json 默认 manifest：
+ * - 该能力在飞书侧仍处于灰度（需 FG 白名单 + 7.70+ PC 端），部分租户的权限目录里可能
+ *   根本没有这两个 scope；放进 manifest 会让新建应用的导入多一个不可识别项。
+ * - 放进 BOTMUX_REQUIRED_SCOPES 时，启动自检会把 non-critical 缺失项静默补进应用并
+ *   **发布新版本**（event-dispatcher 的 optional top-up）——为一个用户可能永远不用、
+ *   且可能不可用的 Dashboard 功能去改应用版本，违背「可选」。
+ * 缺失时只有 Dashboard 的该面板降级为「不可用 + 开通深链」，不影响 daemon 启动与其它功能。
+ */
+export const APP_SLASH_COMMAND_READ_SCOPE = 'application:app_slash_command:read';
+export const APP_SLASH_COMMAND_WRITE_SCOPE = 'application:app_slash_command:write';
+export const APP_SLASH_COMMAND_FEATURE_SCOPES: RequiredScope[] = [
+  { name: APP_SLASH_COMMAND_READ_SCOPE, desc: '读取应用 Slash 命令（Dashboard 原生命令面板，可选）', critical: false },
+  { name: APP_SLASH_COMMAND_WRITE_SCOPE, desc: '注册 / 更新 / 删除应用 Slash 命令（Dashboard 原生命令面板，可选）', critical: false },
 ];
 
 /** VC bot push 事件。开放平台当前没有公开 API 可列出已订阅事件，只能给管理员检查清单。 */
@@ -158,15 +288,15 @@ export interface RemainingStep {
 }
 
 export function buildScopeDeepLink(appId: string, scopeName: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${appId}/auth?q=${encodeURIComponent(scopeName)}&op_from=openapi&token_type=tenant`;
+  return `${larkHosts(brand).console}/app/${appId}/auth?q=${encodeURIComponent(scopeName)}&op_from=openapi&token_type=tenant`;
 }
 
 export function buildEventSubDeepLink(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${appId}/dev-config/event-sub`;
+  return `${larkHosts(brand).console}/app/${appId}/dev-config/event-sub`;
 }
 
 export function buildAppHomeDeepLink(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${appId}`;
+  return `${larkHosts(brand).console}/app/${appId}`;
 }
 
 // ─── Credential validation ─────────────────────────────────────────────────
@@ -188,10 +318,10 @@ export async function validateCredentials(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; signal?: AbortSignal } = {},
+  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } = {},
 ): Promise<CredentialValidation> {
   const budgetMs = opts.budgetMs ?? 10_000;
-  const url = `${larkHosts(brand).openApi}/open-apis/auth/v3/tenant_access_token/internal`;
+  const url = `${larkHosts(brand, opts.openApiBaseUrl).openApi}/open-apis/auth/v3/tenant_access_token/internal`;
 
   // 自家 AbortController 控制总超时; 同时把上层传进来的 signal 也接上.
   const ac = new AbortController();
@@ -258,9 +388,9 @@ export async function readCriticalScopesFromApplicationInfo(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number } = {},
+  opts: { budgetMs?: number; openApiBaseUrl?: string } = {},
 ): Promise<CriticalScopeReadbackResult> {
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkHosts(brand, opts.openApiBaseUrl).openApi;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.budgetMs ?? 10_000);
   try {
@@ -340,20 +470,31 @@ export type ScopeCheckResult =
 /**
  * 列出应用的 scope grant 状态, 比对 BOTMUX_REQUIRED_SCOPES.
  *
- * **不在主路径使用** — 待 spike 用真实/可复现 mock 证明 grant_status 含义和
- * 状态闭环后再启用. 当前主路径只输出"剩余步骤 + 深链", 不做 grant_status 判定.
+ * **不在主路径使用** — 当前主路径只输出"剩余步骤 + 深链", 不做 grant_status 判定.
+ * (daemon 启动的"缺少 N 项必需权限"自检走 event-dispatcher.checkRequiredScopes,
+ * 数据源是 application/v6/applications 的**生效 scope 名列表**, 不消费 grant_status,
+ * 因此不受本映射影响。)
  *
  * scope.list 返回 shape (SDK type):
  *   `{ data: { scopes: [{ scope_name, grant_status, scope_type }] } }`
- * grant_status 含义未在官方文档明确, 但社区 SDK / 实测一般约定:
- *   1 = 已申请未生效, 2 = 已生效. 启用前 spike 务必确认这个映射.
+ * grant_status 含义未在官方文档明确. 曾按社区约定只认 2 = 已生效; Lark 国际版
+ * (larksuite.com) 自建应用真机 spike 推翻了"1 = 已申请未生效"的假设: **已开通的
+ * scope 返回 grant_status = 1, 且功能实测可用** — 用 bot tenant token 直调
+ * `im/v1/messages` (im:message.group_msg) code 0 且拿到群历史消息;
+ * `im/v1/chats/{id}/members` (im:chat.members:read) 同样 code 0. 这两个 scope
+ * 在 scope.list 里都是 status=1. 故 1 与 2 均视为 granted, 避免对已开通 scope
+ * 持续误报 missing.
+ *
+ * 边界: 该实证来自 Lark 国际版自建应用; feishu.cn 域未单独验证. 两侧 scope.list
+ * 是同一 API, 故按同一映射处理 (行为一致), 如后续发现 feishu.cn 语义不同再分域.
  */
 export async function checkRequiredScopes(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
+  openApiBaseUrl?: string,
 ): Promise<ScopeCheckResult> {
-  const domain = brand === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+  const domain = sdkDomain(brand, openApiBaseUrl);
   const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
 
   let resp: any;
@@ -381,9 +522,10 @@ export async function checkRequiredScopes(
   }
 
   const scopes = resp?.data?.scopes ?? [];
-  // grant_status === 2 → granted (待 spike 确认这是正确映射)
+  // grant_status 1 与 2 都算 granted —— Lark 国际版真机实证: 已开通 scope 返回 1
+  // 且 API 直调可用 (见函数头注释). 只认 2 会把已开通的 scope 误报成 missing.
   const grantedNames: string[] = scopes
-    .filter((s: any) => s?.grant_status === 2 && typeof s?.scope_name === 'string')
+    .filter((s: any) => (s?.grant_status === 1 || s?.grant_status === 2) && typeof s?.scope_name === 'string')
     .map((s: any) => s.scope_name);
 
   const missingCritical = BOTMUX_REQUIRED_SCOPES.filter(s => s.critical && !grantedNames.includes(s.name));
@@ -430,11 +572,11 @@ export interface ApplyScopesResult {
 export async function applyScopesUnverified(
   appId: string,
   appSecret: string,
-  opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal } = {},
+  opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } = {},
 ): Promise<ApplyScopesResult> {
   const brand = opts.brand ?? 'feishu';
   const budgetMs = opts.budgetMs ?? 15_000;
-  const domain = brand === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+  const domain = sdkDomain(brand, opts.openApiBaseUrl);
   const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
 
   const timeout = new Promise<ApplyScopesResult>((resolve) => {
@@ -485,7 +627,7 @@ export function buildRemainingSteps(appId: string, brand: Brand = 'feishu'): Rem
   return [
     {
       title:
-        '申请权限 (一次性导入完整 JSON 提交审批) — 进入「权限管理」→「批量导入/导出权限」, 粘贴 ~/.botmux/lark-scopes.json',
+        `申请权限 (一次性导入完整 JSON 提交审批) — 进入「权限管理」→「批量导入/导出权限」, 粘贴 ~/.botmux/${scopeImportFileNameForBrand(brand)}`,
       url: `${buildAppHomeDeepLink(appId, brand)}/auth`,
     },
     {

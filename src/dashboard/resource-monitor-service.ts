@@ -1,7 +1,5 @@
-import { readdirSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
-import { config } from '../config.js';
+import type { DaemonInfo } from './registry.js';
 import {
   attributeResources,
   type CliMarkerInfo,
@@ -9,7 +7,8 @@ import {
   type ResourceDaemonSeed,
   type ResourceSessionSeed,
 } from '../core/resource-monitor/attribution.js';
-import { sampleProcfs as defaultSampleProcfs } from '../core/resource-monitor/procfs.js';
+import { readCliPidMarkersAsync } from '../core/resource-monitor/cli-markers.js';
+import { sampleProcfsAsync as defaultSampleProcfs, unsupportedSample, type ProcfsSampleOptions } from '../core/resource-monitor/procfs.js';
 import { NumericRingSeries } from '../core/resource-monitor/ring-buffer.js';
 import { buildRuntimeMonitorSummary } from '../core/resource-monitor/runtime.js';
 import { selectTrackedSessions } from '../core/resource-monitor/top-selector.js';
@@ -34,15 +33,27 @@ export interface ResourceMonitorDeps {
   listSessions: () => ResourceSessionSeed[];
   listDaemons: () => ResourceDaemonSeed[];
   listBotmuxPids?: () => number[];
-  sampleProcfs?: (nowMs: number) => ProcfsSample;
-  readCliMarkers?: () => Map<number, CliMarkerInfo>;
+  /**
+   * Process-table sampler. May be synchronous (tests, one-shot tools) or return a
+   * promise (the production default, `sampleProcfsAsync`, which keeps the event
+   * loop free while /proc is swept). `opts.pssRoots` carries the pids attribution
+   * will actually sum (daemons, workers, CLI markers, adopted CLIs) so the sampler
+   * can confine the expensive PSS read to those subtrees.
+   */
+  sampleProcfs?: (nowMs: number, opts: ProcfsSampleOptions) => ProcfsSample | Promise<ProcfsSample>;
+  readCliMarkers?: () => Map<number, CliMarkerInfo> | Promise<Map<number, CliMarkerInfo>>;
   nowMs?: () => number;
 }
 
 export interface ResourceMonitorService {
   start(): void;
   stop(): void;
-  sampleOnce(): void;
+  /**
+   * Take one sample and fold it into `current()`/history. When either the marker
+   * reader or the procfs sampler is async, resolve after applying the snapshot.
+   * Overlapping ticks are skipped while seeds or a process sample are in flight.
+   */
+  sampleOnce(): void | Promise<void>;
   current(): ResourceCurrentSnapshot;
   history(range: '1h' | '3h' | '24h'): ResourceHistorySnapshot;
 }
@@ -119,6 +130,8 @@ function nonEmptyString(value: unknown): string | undefined {
 export function buildResourceMonitorDaemonSeeds(
   configs: ResourceMonitorBotConfigRow[],
   onlineRows: ResourceMonitorDashboardDaemonRow[],
+  /** Unified appId → display name (services/bot-display-name.ts); wins when it has a name. */
+  nameOf?: (larkAppId: string) => string | undefined,
 ): ResourceDaemonSeed[] {
   const onlineByAppId = new Map<string, ResourceMonitorDashboardDaemonRow>();
   for (const row of onlineRows) {
@@ -132,7 +145,8 @@ export function buildResourceMonitorDaemonSeeds(
     const online = onlineByAppId.get(larkAppId);
     return [toResourceMonitorDaemonSeed({
       larkAppId,
-      botName: nonEmptyString(online?.botName)
+      botName: nonEmptyString(nameOf?.(larkAppId))
+        ?? nonEmptyString(online?.botName)
         ?? nonEmptyString(cfg.displayName)
         ?? nonEmptyString(cfg.name)
         ?? larkAppId,
@@ -155,9 +169,15 @@ export async function handleResourceMonitorApi(
   res: ServerResponse,
   url: URL,
   service: ResourceMonitorService,
+  listOnline: () => Pick<DaemonInfo, 'larkAppId' | 'botName' | 'larkConnection'>[] = () => [],
 ): Promise<boolean> {
   if (req.method === 'GET' && url.pathname === '/api/resources/current') {
-    json(res, 200, service.current());
+    // Transport health comes from daemon heartbeats, even on hosts without a
+    // process sampler. Project only operator-visible fields from the descriptor.
+    const larkConnections = listOnline().map(({ larkAppId, botName, larkConnection }) => ({
+      larkAppId, botName, larkConnection,
+    }));
+    json(res, 200, { ...service.current(), larkConnections });
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/resources/history') {
@@ -269,41 +289,13 @@ function snapshotProcessTicks(processes: ProcessResourceSample[]): Map<number, P
   return new Map(processes.map(proc => [proc.pid, { cpuTicks: proc.cpuTicks, startTicks: proc.startTicks }]));
 }
 
-function markerFromRaw(raw: string): CliMarkerInfo | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = JSON.parse(trimmed) as { sessionId?: unknown; procStart?: unknown };
-    return typeof parsed.sessionId === 'string' && parsed.sessionId
-      ? {
-        sessionId: parsed.sessionId,
-        ...(typeof parsed.procStart === 'string' && parsed.procStart ? { procStart: parsed.procStart } : {}),
-      }
-      : null;
-  } catch {
-    return { sessionId: trimmed };
-  }
-}
-
-export function readCliPidMarkers(dataDir = config.session.dataDir): Map<number, CliMarkerInfo> {
-  const out = new Map<number, CliMarkerInfo>();
-  const dir = join(dataDir, '.botmux-cli-pids');
-  let files: string[];
-  try {
-    files = readdirSync(dir);
-  } catch {
-    return out;
-  }
-  for (const file of files) {
-    if (!/^\d+$/.test(file)) continue;
-    try {
-      const marker = markerFromRaw(readFileSync(join(dir, file), 'utf8'));
-      if (marker) out.set(Number(file), marker);
-    } catch {
-      // Ignore stale or corrupt markers; attribution remains unknown.
-    }
-  }
-  return out;
+/** Everything attribution will look at, captured once per sample (the seed
+ *  callbacks re-read registries / parse config, so call them once, not thrice). */
+interface SampleSeeds {
+  sessions: ResourceSessionSeed[];
+  daemons: ResourceDaemonSeed[];
+  botmuxPids: number[];
+  cliMarkers: Map<number, CliMarkerInfo>;
 }
 
 export function createResourceMonitorService(deps: ResourceMonitorDeps): ResourceMonitorService {
@@ -313,7 +305,7 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
   const aggregateHistoryMs = deps.aggregateHistoryMs ?? DEFAULT_AGGREGATE_HISTORY_MS;
   const topGraceMs = deps.topGraceMs ?? DEFAULT_TOP_GRACE_MS;
   const sampleProcfs = deps.sampleProcfs ?? defaultSampleProcfs;
-  const readCliMarkers = deps.readCliMarkers ?? (() => readCliPidMarkers());
+  const readCliMarkers = deps.readCliMarkers ?? readCliPidMarkersAsync;
   const listBotmuxPids = deps.listBotmuxPids ?? (() => [process.pid]);
   const nowMs = deps.nowMs ?? (() => Date.now());
   const hostSeries = new NumericRingSeries(capacityFor(aggregateHistoryMs, intervalMs), ['cpuPct', 'memUsedPct']);
@@ -389,18 +381,18 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
     }
   }
 
-  function runtimeSummaryFromSeeds(supported: boolean, sampledAt: number, now: number): RuntimeMonitorSummary {
+  function runtimeSummaryFromSeeds(supported: boolean, sampledAt: number, now: number, seeds: SampleSeeds): RuntimeMonitorSummary {
     return buildRuntimeMonitorSummary({
       supported,
       sampledAt,
       intervalMs,
       nowMs: now,
-      bots: deps.listDaemons().map(daemon => ({
+      bots: seeds.daemons.map(daemon => ({
         larkAppId: daemon.larkAppId,
         botName: daemon.botName ?? daemon.larkAppId,
         daemonStatus: daemon.status ?? (daemon.pid ? 'unknown' : 'offline'),
       })),
-      sessions: deps.listSessions().map(session => ({
+      sessions: seeds.sessions.map(session => ({
         sessionId: session.sessionId,
         larkAppId: session.larkAppId,
         botName: session.botName ?? session.larkAppId,
@@ -414,14 +406,61 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
     });
   }
 
-  function sampleOnce(): void {
-    const now = nowMs();
-    const sample = sampleProcfs(now);
+  /** Roots of every subtree attribution sums memory for — the only pids worth a
+   *  PSS read (see ProcfsSampleOptions.pssRoots). */
+  function pssRootsFrom(seeds: SampleSeeds): number[] {
+    const roots = new Set<number>(seeds.botmuxPids);
+    for (const daemon of seeds.daemons) if (daemon.pid) roots.add(daemon.pid);
+    for (const session of seeds.sessions) {
+      if (session.workerPid) roots.add(session.workerPid);
+      if (session.adoptCliPid) roots.add(session.adoptCliPid);
+    }
+    for (const pid of seeds.cliMarkers.keys()) roots.add(pid);
+    return [...roots];
+  }
+
+  let inFlight = false;
+
+  function sampleOnce(): void | Promise<void> {
+    if (inFlight) return; // previous async sweep still running — skip this tick, don't pile up
+    inFlight = true;
+    try {
+      const now = nowMs();
+      const seeds: SampleSeeds = {
+        sessions: deps.listSessions(),
+        daemons: deps.listDaemons(),
+        botmuxPids: listBotmuxPids(),
+        cliMarkers: new Map(),
+      };
+      const sampleWithMarkers = (markers: Map<number, CliMarkerInfo>) => {
+        seeds.cliMarkers = markers;
+        return sampleProcfs(now, { pssRoots: pssRootsFrom(seeds) });
+      };
+      const markers = readCliMarkers();
+      const result = markers instanceof Map ? sampleWithMarkers(markers) : Promise.resolve(markers).then(sampleWithMarkers);
+      if ('then' in result) {
+        return Promise.resolve(result)
+          .then(sample => applySample(sample, now, seeds))
+          .catch(() => {
+            // Clear an outdated snapshot if an async stage unexpectedly fails.
+            try { applySample(unsupportedSample(now), now, seeds); } catch { /* keep the loop alive */ }
+          })
+          .finally(() => { inFlight = false; });
+      }
+      applySample(result, now, seeds);
+    } catch (error) {
+      inFlight = false;
+      throw error;
+    }
+    inFlight = false;
+  }
+
+  function applySample(sample: ProcfsSample, now: number, seeds: SampleSeeds): void {
     if (!sample.supported) {
       const sampledAt = sample.sampledAt || now;
       currentSnapshot = {
         ...emptyCurrent(sampledAt, intervalMs),
-        runtime: runtimeSummaryFromSeeds(false, sampledAt, now),
+        runtime: runtimeSummaryFromSeeds(false, sampledAt, now, seeds),
       };
       previousTotalCpuTicks = undefined;
       previousIdleCpuTicks = undefined;
@@ -440,10 +479,10 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
     const attribution = attributeResources({
       processes: sample.processes,
       processCpuPct: cpuByPid,
-      sessions: deps.listSessions(),
-      daemons: deps.listDaemons(),
-      botmuxPids: listBotmuxPids(),
-      cliMarkers: readCliMarkers(),
+      sessions: seeds.sessions,
+      daemons: seeds.daemons,
+      botmuxPids: seeds.botmuxPids,
+      cliMarkers: seeds.cliMarkers,
       previousSessionStats,
       nowMs: now,
     });
@@ -538,8 +577,10 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
   return {
     start() {
       if (timer) return;
-      sampleOnce();
-      timer = setInterval(sampleOnce, intervalMs);
+      // sampleOnce() handles its own rejection (see the async branch), so the
+      // returned promise — if any — can be dropped here and in the interval.
+      void sampleOnce();
+      timer = setInterval(() => { void sampleOnce(); }, intervalMs);
       timer.unref?.();
     },
     stop() {

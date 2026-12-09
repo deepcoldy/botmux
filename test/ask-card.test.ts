@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { PendingAsk } from '../src/core/ask-types.js';
+import type { AskResult, PendingAsk } from '../src/core/ask-types.js';
+import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
 
 // vi.mock 被 vitest 提升到模块顶层，在 import 之前执行。
 // 用 importOriginal 保留所有真实导出，仅把 submitAsk 替换为可监测的 spy。
@@ -21,13 +24,39 @@ import {
   ASK_SELECT_ACTION,
   ASK_SUBMIT_ACTION,
   ASK_TOGGLE_ACTION,
+  askPromptAttachmentText,
   buildAskCard,
   createLarkAskCardDispatcher,
+  renderAskCard,
   handleAskCardAction,
   parseFormSelections,
 } from '../src/im/lark/ask-card.js';
+import { normalizeAskOptionLayout } from '../src/im/lark/ask-option-layout.js';
+import { getDefaultLocale, setDefaultLocale, t as tr } from '../src/i18n/index.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
+import { buildAskFormElements } from '../src/im/lark/ask-form-elements.js';
+import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
 
 const mockedSubmitAsk = vi.mocked(submitAsk);
+
+describe('no-deadline card presentation', () => {
+  it('does not format the zero sentinel as an epoch date in standalone, form or inline Ask cards', () => {
+    const ask = makePending({ originKind: 'host_explicit', deadlineAt: 0,
+      questions: makePending().questions.map(question => ({ ...question, allowCustom: false })) });
+    const footers = [
+      JSON.parse(renderAskCard(ask).json).body.elements.at(-1).content,
+      buildAskFormElements({ ...ask, questions: [{ prompt: 'Input', options: [], multiSelect: false, input: { type: 'text' } }] }, 'en').at(-1)!.content,
+      buildTurnReplyAskElements({ ask }, 'en').at(-1)!.content,
+    ];
+    expect(footers[0]).toContain(tr('card.ask.footer.no_deadline'));
+    expect(footers[1]).toContain(tr('card.ask.footer.no_deadline', undefined, 'en'));
+    expect(footers[2]).toContain(tr('card.ask.footer.no_deadline', undefined, 'en'));
+    for (const footer of footers) expect(footer).not.toMatch(/1970|1969/);
+    const dated = JSON.parse(renderAskCard(makePending()).json).body.elements.at(-1).content;
+    expect(dated).not.toContain(tr('card.ask.footer.no_deadline'));
+    expect(dated).toMatch(/\d{2}:\d{2}/);
+  });
+});
 
 // 答复鉴权 = canTalk。卡片点击测试里默认只放行 ou_owner，其余（如 ou_intruder）拒绝。
 beforeEach(() => {
@@ -67,8 +96,76 @@ function makePending(overrides: Partial<PendingAsk> = {}): PendingAsk {
   };
 }
 
+/** 卡内的小字说明块：Card 1.0 note 里的 lark_md，Card 2.0 的 notation markdown。 */
+function notationBlocks(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap(notationBlocks);
+  if (!node || typeof node !== 'object') return [];
+  const el = node as Record<string, any>;
+  if (el.tag === 'markdown' && el.text_size === 'notation') return [el.content];
+  if (el.tag === 'note') return (el.elements as any[]).filter(e => e.tag === 'lark_md').map(e => e.content);
+  return Object.values(el).flatMap(notationBlocks);
+}
+
+/** Every node of a card, depth-first. */
+function allNodes(value: unknown): any[] {
+  return value && typeof value === 'object' ? [value, ...Object.values(value).flatMap(allNodes)] : [];
+}
+
+/** Each question as its heading shows it (literal number prefix removed) plus any continuation lines. */
+function questionTexts(card: unknown): string[] {
+  return allNodes(card).filter(n => n.tag === 'column' && n.elements?.some((e: any) => e.text_size === 'heading')).map(column => {
+    const at = column.elements.findIndex((e: any) => e.text_size === 'heading');
+    const next = column.elements[at + 1];
+    const more = next?.tag === 'markdown' && next.text_size === 'normal' ? `\n${next.content}` : '';
+    return column.elements[at].content.replace(/^\d+\\\. /, '') + more;
+  });
+}
+
+/** Text of every option control in card order: checker rows and one-click rows. */
+function optionTexts(card: unknown): string[] {
+  return allNodes(card).flatMap(n => n.tag === 'checker' ? [n.text.content]
+    : n.tag === 'interactive_container' ? n.elements.map((e: any) => e.content) : []);
+}
+
+/** Callback value of a button / one-click row. */
+const callbackOf = (node: any) => node.value ?? node.behaviors?.find((b: any) => b.type === 'callback')?.value;
+
 describe('buildAskCard', () => {
-  it('多问卡片：每问一个分区 + option buttons + 一个 submit', () => {
+  it.each([false, true])('preserves labelled web links before and after settlement (%s)', (settled) => {
+    const ask = makePending();
+    ask.questions[0]!.prompt = 'Review [design](https://example.com/design?id=4&rev=2) and [preview](http://localhost:3000/path_(v2)) before _confirming_.';
+    const result: AskResult | undefined = settled ? { kind: 'answered', answers: [['deploy']], by: 'ou_owner', comment: null, timedOut: false } : undefined;
+    const card = JSON.parse(buildAskCard(ask, result));
+    const question = questionTexts(card).find(text => text.includes('Review'))!;
+    expect(question).toContain('[design](https://example.com/design?id=4&rev=2)');
+    expect(question).toContain('[preview](http://localhost:3000/path_%28v2%29)');
+    expect(question).toContain('\\_confirming\\_');
+  });
+
+  it('keeps unsupported, escaped and incomplete link markup literal', () => {
+    const ask = makePending();
+    ask.questions[0]!.prompt = String.raw`literal \[escaped](https://example.com) ![image](https://example.com/a.png) [unsafe](javascript:alert(1)) [file](file:///tmp/a) [broken](https://example.com`;
+    const card = JSON.parse(buildAskCard(ask));
+    const question = questionTexts(card).find(text => text.includes('literal'))!;
+    for (const label of ['escaped', 'image', 'unsafe', 'file', 'broken']) {
+      expect(question).toContain(`\\[${label}\\]`);
+    }
+  });
+
+  it.each(['ou_proposer_123', 'ou_proposer-123', '"ou_proposer-123"', "'ou_proposer-123'"])('preserves a host question mention with ID %s', (id) => {
+    const tag = `<at id=${id}></at>`;
+    const ask = makePending({ questions: [{
+      prompt: `${tag} choose _one_`, multiSelect: false,
+      options: [{ key: 'independent', label: 'independent' }, { key: 'suggestion', label: 'suggestion' }],
+    }] });
+    const card = JSON.parse(buildAskCard(ask));
+    const question = questionTexts(card).find(text => text.includes('choose'))!;
+    expect(question).toContain(tag);
+    expect(question).toContain('\\_one\\_');
+    expect(question).not.toContain('ou\\_');
+  });
+
+  it('多问卡片：每问一个灰底分区、每个选项一行勾选框，整卡一个 form 一个提交', () => {
     const ask = makePending({
       questions: [
         { prompt: 'q1', multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] },
@@ -76,39 +173,166 @@ describe('buildAskCard', () => {
       ],
     });
     const json = JSON.parse(buildAskCard(ask));
-    const blob = JSON.stringify(json);
-
-    // 每问的 prompt 文本出现在卡片中
-    expect(blob).toContain('q1');
-    expect(blob).toContain('q2');
-
-    // submit 按钮 action 存在
-    expect(blob).toContain(ASK_SUBMIT_ACTION);
-
-    // 每问的选项通过 ask_toggle button 编码 question_index + key
-    expect(blob).toContain(ASK_TOGGLE_ACTION);
-    expect(blob).toContain('"question_index":"0"');
-    expect(blob).toContain('"key":"y"');
-    expect(blob).toContain('"question_index":"1"');
-    expect(blob).toContain('"key":"a"');
+    expect(json.schema).toBe('2.0');
+    const forms = allNodes(json).filter(n => n.tag === 'form');
+    expect(forms).toHaveLength(1);
+    const blocks = forms[0].elements.filter((n: any) => n.tag === 'column_set');
+    expect(blocks.map((b: any) => b.background_style)).toEqual(['qblock', 'qblock']);
+    expect(questionTexts(json)).toEqual(['q1', 'q2']);
+    expect(blocks.map((b: any) => allNodes(b).filter(n => n.tag === 'checker').map(n => n.name)))
+      .toEqual([['opt_0_0', 'opt_0_1'], ['opt_1_0', 'opt_1_1']]);
+    // Ticking stays in the client: no checker carries a callback; one submit answers everything.
+    expect(allNodes(json).filter(n => n.tag === 'checker').every(n => !n.behaviors)).toBe(true);
+    const buttons = allNodes(json).filter(n => n.tag === 'button');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toMatchObject({ form_action_type: 'submit', type: 'primary_filled', width: 'fill' });
+    expect(callbackOf(buttons[0])).toEqual({ action: 'ask_choice_submit', ask_id: 'ask-1', nonce: 'nonce-1' });
   });
 
-  it('单问卡片：渲染 prompt、可答复栏、ask_id、nonce', () => {
+  it('渲染 options[].description：选项详细解释随卡片展示，无 description 时不多渲染', () => {
+    const withDesc = makePending({
+      questions: [{
+        prompt: '选哪种发布方式？',
+        multiSelect: false,
+        options: [
+          { key: 'gray', label: '灰度', description: '先放 5% 流量观察 30 分钟' },
+          { key: 'full', label: '全量' },
+        ],
+      }],
+    });
+    const rows = optionTexts(JSON.parse(buildAskCard(withDesc)));
+    // The description sits on its own option's row, below the label.
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.split('\n')[0]).toContain('灰度');
+    expect(rows[0]!.split('\n')[1]).toContain('先放 5% 流量观察 30 分钟');
+    expect(rows[1]).not.toContain('\n');
+
+    // 无 description 的旧载荷：每个选项只有标签一行。
+    const plain = makePending({
+      questions: [{ prompt: '继续？', multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] }],
+    });
+    expect(optionTexts(JSON.parse(buildAskCard(plain))).every(text => !text.includes('\n'))).toBe(true);
+  });
+
+  it('--mention：第一问前注入真实 <at>，无 mention 时不渲染 at', () => {
+    const mentioned = makePending({ mentionedOpenId: 'ou_owner' });
+    const blob = JSON.stringify(JSON.parse(buildAskCard(mentioned)));
+    // 真实 at token 出现在卡片里，且位于问题正文之前
+    expect(blob).toContain('<at id=ou_owner></at>');
+    const atIdx = blob.indexOf('<at id=ou_owner></at>');
+    const promptIdx = blob.indexOf('线上 latency');
+    expect(atIdx).toBeGreaterThanOrEqual(0);
+    expect(promptIdx).toBeGreaterThan(atIdx);
+
+    // 缺省 ask 不带任何 at 注入
+    const plain = makePending();
+    expect(JSON.stringify(JSON.parse(buildAskCard(plain)))).not.toContain('<at id=');
+  });
+
+  it('--mention 多问时只注入一次（第一问前）', () => {
+    const ask = makePending({
+      mentionedOpenId: 'ou_owner',
+      questions: [
+        { prompt: 'q1', multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] },
+        { prompt: 'q2', multiSelect: false, options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }] },
+      ],
+    });
+    const blob = JSON.stringify(JSON.parse(buildAskCard(ask)));
+    expect(blob.match(/<at id=ou_owner><\/at>/g)).toHaveLength(1);
+  });
+
+  describe('选项说明与 --mention 覆盖每种卡型', () => {
+    const choice = { prompt: '选哪种发布方式？', multiSelect: false, options: [
+      { key: 'gray', label: '灰度 <at id=ou_label></at>', description: '先放 5% 流量\n观察 30 分钟 <at id=all></at>' },
+      { key: 'full', label: '全量', description: '立即放开所有流量' },
+    ] };
+    const effort = { prompt: 'Effort (days)', multiSelect: false, options: [], input: { type: 'number' as const, min: 0, max: 20 } };
+    const timedOut: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
+    const cards: Array<[string, Partial<PendingAsk>]> = [
+      ['按钮卡', { questions: [choice] }],
+      ['自定义输入表单', { originKind: 'explicit', questions: [choice] }],
+      ['输入表单', { originKind: 'explicit', questions: [choice, effort] }],
+    ];
+
+    const answeredGray: AskResult = { kind: 'answered', answers: [['gray'], []], inputs: [null, '3'], by: 'ou_owner', comment: null, timedOut: false };
+    it.each([
+      ...cards.map(([name, over]) => [name, over, undefined] as const),
+      ['文本作答批次', { questions: [{ ...choice, inputMode: 'text' as const }] }, undefined] as const,
+      ...cards.map(([name, over]) => [`settle 后的${name}`, over, answeredGray] as const),
+    ])('%s：说明紧跟在自己的选项下，标签和说明里的 at 标签实体解码后也不会变成真实 @', (_name, over, result) => {
+      const json = buildAskCard(makePending(over), result);
+      // Unsettled: the option rows (or the text batch's option list); settled: the chosen answer line.
+      const texts = allNodes(JSON.parse(json)).flatMap(n => n.tag === 'checker' ? [n.text.content]
+        : n.tag === 'markdown' ? [n.content] : []).filter(text => text.includes('先放 5% 流量'));
+      expect(texts).toHaveLength(1);
+      const lines = texts[0]!.split('\n');
+      const label = lines.findIndex(line => line.includes('灰度'));
+      expect(label).toBeGreaterThanOrEqual(0);
+      expect(lines[label + 1]).toContain('先放 5% 流量');
+      expect(lines[label + 2]).toContain('观察 30 分钟');
+      expect(texts[0]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>')).not.toContain('<at');
+      expect(json).not.toContain('<at id=all');
+      expect(json).not.toContain('<at id=ou_label');
+    });
+
+    it.each(cards)('--mention：待答的%s在第一问前点名一次；settle 后和发给文档作者的私聊卡不点名', (_name, over) => {
+      const ask = makePending({ ...over, mentionedOpenId: 'ou_owner' });
+      const json = buildAskCard(ask);
+      expect(json.match(/<at id=ou_owner><\/at>/g)).toHaveLength(1);
+      expect(json.indexOf('<at id=ou_owner>')).toBeLessThan(json.indexOf(choice.prompt));
+      expect(buildAskCard(ask, timedOut)).not.toContain('<at id=ou_owner');
+      expect(buildAskCard({ ...ask, deliveryTarget: {
+        kind: 'document-author', openId: 'ou_owner', turnId: 'document-turn', fileToken: 'file', commentId: 'comment',
+      } })).not.toContain('<at id=ou_owner');
+    });
+  });
+
+  it('单问单选、无自填无预选：点一下即提交的卡，每个选项一整行可点', () => {
     const card = JSON.parse(buildAskCard(makePending()));
     const text = JSON.stringify(card);
 
-    expect(card.header.title.content).toBe('botmux ask');
-    expect(text).toContain('线上 latency');
-    // 可答复栏 = canTalk 语义，统一显示「本群可对话成员」，不再按 open_id 列名单
-    const metaDiv = card.elements[0];
-    expect(metaDiv.fields[1].text.content).toContain('可对话成员');
-    expect(text).toContain('"ask_id":"ask-1"');
-    expect(text).toContain('"nonce":"nonce-1"');
-    // 单问单选：稳定 action button，点击即答；不使用会被飞书 silent-drop 的 form/select_static
-    expect(text).toContain(ASK_SELECT_ACTION);
-    expect(text).not.toContain('select_static');
+    expect(card.header).toMatchObject({ template: 'blue', title: { content: tr('card.ask.header.pending_one') } });
+    expect(questionTexts(card)).toEqual(['线上 latency 涨了 30%，下一步怎么处理？']);
+    // 可答复 = canTalk 语义，统一显示「本群可对话成员」，在最后一行小字里
+    expect(card.body.elements.at(-1)).toMatchObject({ tag: 'markdown', text_size: 'notation' });
+    expect(card.body.elements.at(-1).content).toContain(tr('card.ask.footer.talk_members'));
+    // 每个选项一行，整行回调旧的单选即答动作；没有 form、没有提交按钮
+    const rows = allNodes(card).filter(n => n.tag === 'interactive_container');
+    expect(rows.map(callbackOf)).toEqual(['deploy', 'rollback', 'abort'].map(key => ({ action: ASK_SELECT_ACTION, ask_id: 'ask-1', nonce: 'nonce-1', key })));
+    expect(optionTexts(card).map(content => content.split('\n')[0])).toEqual(['继续发布', '回滚', '中止']);
     expect(text).not.toContain('"tag":"form"');
-    expect(text).toContain('继续发布');
+    expect(text).not.toContain('"tag":"button"');
+  });
+
+  it('XPI 指定答复人只用于点击鉴权，不作为 at/person 资源写进卡片', () => {
+    const text = buildAskCard(makePending({
+      answererOpenId: 'ou_cross_app_answerer',
+      originKind: 'host_cross_principal_owner',
+    }));
+
+    expect(text).toContain(tr('card.ask.footer.designated'));
+    expect(text).not.toContain('ou_cross_app_answerer');
+    expect(text).not.toContain('<at');
+  });
+
+  it('普通同 app 指定答复人仍显示具体成员', () => {
+    const text = buildAskCard(makePending({ answererOpenId: 'ou_same_app_answerer' }));
+
+    // Master keeps the complete <at> mention atomic (escaping the id underscores
+    // invalidates the card); same-app asks still render the concrete mention.
+    expect(text).toContain('<at id=ou_same_app_answerer></at>');
+    expect(text).not.toContain('指定成员（仅本人可操作）');
+  });
+
+  it('异步文档提问保留私信答复提示，普通异步提问提示引用本卡片', () => {
+    const ask = makePending({ originKind: 'native-user-input-async', answererOpenId: 'ou_owner' });
+    expect(buildAskCard(ask)).toContain('引用');
+    const documentAsk = buildAskCard({ ...ask, deliveryTarget: {
+      kind: 'document-author', openId: 'ou_owner', turnId: 'document-turn', fileToken: 'file', commentId: 'comment',
+    } });
+    expect(documentAsk).toContain('文档评论任务');
+    expect(documentAsk).not.toContain('只有一张待答卡');
+    expect(documentAsk).not.toContain('card.ask.async_reply_hint');
   });
 
   it('未 settle 卡片：含自定义回复提示（直接在话题里回复）', () => {
@@ -133,25 +357,27 @@ describe('buildAskCard', () => {
     expect(JSON.parse(text).header.template).toBe('green');
   });
 
-  it('多问/多选：使用 buttons + submit，不使用 form/select_static', () => {
+  it('多问/多选：题型小字区分单选与多选，勾选框不发回调，不用下拉框', () => {
     const ask = makePending({
       questions: [
         { prompt: 'single', multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] },
         { prompt: 'multi', multiSelect: true, options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }] },
       ],
     });
-    const blob = buildAskCard(ask);
-    expect(blob).toContain(ASK_TOGGLE_ACTION);
-    expect(blob).toContain(ASK_SUBMIT_ACTION);
-    expect(blob).toContain('☐ A');
+    const card = JSON.parse(buildAskCard(ask));
+    const eyebrows = allNodes(card).filter(n => n.tag === 'markdown' && n.text_size === 'notation' && n.content.includes('<font color'))
+      .slice(0, 2).map(n => n.content);
+    expect(eyebrows[0]).toContain(tr('card.ask.kind.single'));
+    expect(eyebrows[1]).toContain(tr('card.ask.kind.multi'));
+    const blob = JSON.stringify(card);
+    expect(blob).not.toContain(ASK_TOGGLE_ACTION);
     expect(blob).not.toContain('"select_static"');
     expect(blob).not.toContain('"multi_select_static"');
-    expect(blob).not.toContain('"tag":"form"');
   });
 
   it('settled 态（answered）：渲染答案摘要、无可点组件', () => {
     const ask = makePending({
-      questions: [{ prompt: 'q', multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] }],
+      questions: [{ prompt: '审批内容：补充回归测试', multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] }],
     });
     const json = JSON.parse(buildAskCard(ask, {
       kind: 'answered',
@@ -162,14 +388,14 @@ describe('buildAskCard', () => {
     }));
     const text = JSON.stringify(json);
 
-    expect(json.header.template).toBe('green');
-    // 答案摘要包含"已选择"文字
-    expect(text).toContain('已选择');
-    // 选中标签"是"出现在卡片中
-    expect(text).toContain('是');
-    // 不含任何 action 动作（无可交互组件）
-    expect(text).not.toContain(ASK_SELECT_ACTION);
-    expect(text).not.toContain(ASK_SUBMIT_ACTION);
+    expect(json.header).toMatchObject({ template: 'green', title: { content: tr('card.ask.header.answered') } });
+    // 终态仍保留原问题，让审批人能回看自己批准的内容。
+    expect(questionTexts(json)).toEqual(['审批内容：补充回归测试']);
+    // 选中的答案以 ✓ 行列在问题下
+    expect(allNodes(json).some(n => n.tag === 'markdown' && n.content === '✓ 是')).toBe(true);
+    expect(text).not.toContain('否');
+    // 无可交互组件
+    expect(allNodes(json).filter(n => n.behaviors || ['button', 'checker', 'input', 'form'].includes(n.tag))).toEqual([]);
   });
 
   it('settled 态（answered）：多问多选答案各问均渲染', () => {
@@ -201,6 +427,184 @@ describe('buildAskCard', () => {
       timedOut: true,
     });
     expect(text).toContain('超时');
+  });
+
+  it.each(['claimant_gone', 'answer_undelivered'] as const)(
+    'settled 态（invalidated:%s）：渲染该失效原因的本地化说明，不贴内部 reason、不留按钮',
+    (failureCode) => {
+      const text = buildAskCard(makePending(), {
+        kind: 'invalidated',
+        reason: 'internal reason text',
+        failureCode,
+        selected: null,
+        by: null,
+        comment: null,
+        timedOut: false,
+      });
+      expect(text).toContain(tr('card.ask.invalidated'));
+      expect(text).toContain(tr(`card.ask.invalidated_${failureCode}`));
+      expect(text).not.toContain('internal reason text');
+      expect(text).not.toContain('ask_submit');
+    },
+  );
+
+  it('长问题正文（>512 字符）完整渲染，不附加截断标记', () => {
+    // 回归：ask 卡片曾对每个 q.prompt 做 512 字符截断（无飞书硬限制依据），
+    // 审批人会在信息不全的情况下点按钮。现在问题正文必须完整渲染。
+    const head = '线上 latency 涨了 30%，请确认下一步处理方案，详细背景如下：';
+    const tail = '【尾部关键信息：必须看到这段才能做出正确决定】';
+    const prompt = `${head}${'甲乙丙丁'.repeat(200)}${tail}`; // 800+ 字符，远超旧的 512 上限
+    expect(prompt.length).toBeGreaterThan(512);
+    const ask = makePending({
+      questions: [
+        { prompt, multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] },
+      ],
+    });
+
+    const json = JSON.parse(buildAskCard(ask));
+    const blob = JSON.stringify(json);
+
+    // 旧逻辑截掉的尾部内容必须仍在卡片中
+    expect(blob).toContain(tail);
+    expect(blob).not.toContain('已截断');
+
+    // 完整正文原样落在问题标题里（prompt 不含会被 escapeMd 转义的字符）
+    expect(questionTexts(json)).toEqual([prompt]);
+  });
+
+  it('多问卡片：每个长问题正文都完整渲染', () => {
+    const tailA = '【第一问尾部标记-AAA】';
+    const tailB = '【第二问尾部标记-BBB】';
+    const promptA = `第一问 ${'子丑寅卯'.repeat(200)} ${tailA}`;
+    const promptB = `第二问 ${'辰巳午未'.repeat(200)} ${tailB}`;
+    const ask = makePending({
+      questions: [
+        { prompt: promptA, multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] },
+        { prompt: promptB, multiSelect: true, options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }] },
+      ],
+    });
+
+    const json = JSON.parse(buildAskCard(ask));
+    expect(questionTexts(json)).toEqual([promptA, promptB]);
+  });
+
+  it('英文 locale：长问题正文完整渲染，无 truncated 标记', () => {
+    const prevLocale = getDefaultLocale();
+    setDefaultLocale('en');
+    try {
+      const head = 'Production latency is up 30%, please confirm the next step. Full context: ';
+      const tail = ' TAIL MARKER: must be visible to make the right call';
+      const prompt = `${head}${'lorem ipsum '.repeat(100)}${tail}`;
+      expect(prompt.length).toBeGreaterThan(512);
+      const ask = makePending({
+        questions: [
+          { prompt, multiSelect: false, options: [{ key: 'y', label: 'Yes' }, { key: 'n', label: 'No' }] },
+        ],
+      });
+
+      const json = JSON.parse(buildAskCard(ask));
+      const blob = JSON.stringify(json);
+      expect(blob).toContain(tail);
+      expect(blob).not.toContain('(truncated)');
+      expect(questionTexts(json)).toEqual([prompt]);
+    } finally {
+      setDefaultLocale(prevLocale);
+    }
+  });
+});
+
+describe('ask 卡整卡字节预算（飞书卡片请求体 30KB）', () => {
+  const cardBytes = (json: string, chatId = 'oc_chat') => turnReplyCardRequestBytes(json, chatId);
+  const questionDivs = (json: string) => questionTexts(JSON.parse(json));
+
+  it.each([
+    ['多字节中文', `${'中文多字节正文'.repeat(3000)}【中文尾部】`],
+    ['ASCII 约 2.9 万字符以上', `${'stack trace line: at foo (bar.ts:1:2)\n'.repeat(1000)}ASCII-TAIL`],
+  ])('超长正文（%s）：卡片请求字节 ≤ 上限，截断提示可见，全文进附件', (_name, prompt) => {
+    const ask = makePending({ questions: [
+      { prompt, multiSelect: false, options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }] },
+    ] });
+    const rendered = renderAskCard(ask);
+    expect(rendered.promptTruncated).toBe(true);
+    expect(cardBytes(rendered.json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(buildAskCard(ask)).toBe(rendered.json);
+    const [question] = questionDivs(rendered.json);
+    expect(question).toContain('完整内容见本话题中的附件文件');
+    // 预算内尽量多展示：截断后的正文仍占据大部分预算，而不是退化成很短的摘要
+    expect(cardBytes(rendered.json)).toBeGreaterThan(TURN_REPLY_CARD_MAX_BYTES * 0.8);
+    // 全文（含尾部）在附件内容中完整可达
+    expect(askPromptAttachmentText(ask)).toContain(prompt);
+
+    // settle 后 PATCH 的卡同样受预算约束
+    const settled = renderAskCard(ask, { kind: 'answered', answers: [['y']], by: 'ou_owner', comment: null, timedOut: false });
+    expect(settled.promptTruncated).toBe(true);
+    expect(cardBytes(settled.json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('预算内的长正文（2 万 ASCII）不截断、不发附件', () => {
+    const prompt = `${'x'.repeat(20_000)}TAIL`;
+    const ask = makePending({ questions: [{ prompt, multiSelect: false, options: [{ key: 'y', label: '是' }] }] });
+    const rendered = renderAskCard(ask);
+    expect(rendered.promptTruncated).toBe(false);
+    expect(questionDivs(rendered.json)).toEqual([prompt]);
+  });
+
+  it('多问：只截断超长的那一问，短问题保持完整', () => {
+    const shortPrompt = '短问题：是否继续？';
+    const longPrompt = '长'.repeat(20_000);
+    const ask = makePending({ questions: [
+      { prompt: shortPrompt, multiSelect: false, options: [{ key: 'y', label: '是' }] },
+      { prompt: longPrompt, multiSelect: true, options: [{ key: 'a', label: 'A' }] },
+    ] });
+    const rendered = renderAskCard(ask);
+    expect(rendered.promptTruncated).toBe(true);
+    expect(cardBytes(rendered.json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const shown = questionDivs(rendered.json);
+    expect(shown[0]).toBe(shortPrompt);
+    expect(shown[1]).toContain('完整内容见本话题中的附件文件');
+    const attachment = askPromptAttachmentText(ask);
+    expect(attachment).toContain(shortPrompt);
+    expect(attachment).toContain(longPrompt);
+  });
+
+  it('选项说明先让路：正文完整保留，说明统一截短并提示看附件，附件里是全文', () => {
+    const chatId = `oc_${'c'.repeat(32)}`;
+    const dispatchUuid = `ask-${'a'.repeat(40)}`;
+    const prompt = `${'审批正文'.repeat(800)}【正文尾部】`;
+    const options = Array.from({ length: 16 }, (_, i) => ({ key: `o${i}`, label: `方案 ${i + 1}`, description: `${'说明'.repeat(499)}尾${i}` }));
+    const ask = makePending({ chatId, dispatchUuid, questions: [{ prompt, multiSelect: false, options }] });
+    const rendered = renderAskCard(ask);
+    expect(rendered).toMatchObject({ promptTruncated: false, descriptionsTruncated: true, fits: true });
+    expect(rendered.json).toContain('【正文尾部】');
+    const bytes = turnReplyCardRequestBytes(rendered.json, chatId, dispatchUuid);
+    expect(bytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(bytes).toBeGreaterThan(TURN_REPLY_CARD_MAX_BYTES * 0.8);
+    expect(rendered.json).toContain('选项说明过长');
+    expect(rendered.json).not.toMatch(/尾\d/);
+    const attachment = askPromptAttachmentText(ask);
+    expect(attachment).toContain(prompt);
+    for (const o of options) expect(attachment).toContain(`- ${o.label}：${o.description}`);
+  });
+
+  it('不在代理对中间截断（emoji 正文）', () => {
+    const ask = makePending({ questions: [{ prompt: '😀'.repeat(20_000), multiSelect: false, options: [{ key: 'y', label: '是' }] }] });
+    const rendered = renderAskCard(ask);
+    expect(rendered.promptTruncated).toBe(true);
+    expect(rendered.json).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(cardBytes(rendered.json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it.each([
+    ['按钮卡', {}],
+    ['自定义输入表单', { originKind: 'explicit' }],
+  ] as Array<[string, Partial<PendingAsk>]>)('%s：截短的说明不切开代理对（相邻说明 emoji 奇偶相反，任何截断长度都落在其中一条的代理对中间）', (_name, over) => {
+    const options = Array.from({ length: 16 }, (_, i) => ({ key: `o${i}`, label: `方案 ${i + 1}`, description: `${i % 2 ? 'a' : ''}${'😀'.repeat(499)}` }));
+    const rendered = renderAskCard(makePending({ ...over, questions: [{ prompt: '选哪个？', multiSelect: false, options }] }));
+    expect(rendered).toMatchObject({ promptTruncated: false, descriptionsTruncated: true, fits: true });
+    // Lone surrogates survive JSON.stringify only as `\ud83d` escapes, so inspect the parsed text.
+    const notes = optionTexts(JSON.parse(rendered.json)).join('\n');
+    expect(notes).toContain('😀…');
+    expect(notes).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
   });
 });
 
@@ -253,7 +657,7 @@ describe('handleAskCardAction', () => {
     });
     expect(accepted).toBeDefined();
     expect(accepted?.toast).toBeUndefined();
-    expect((accepted as Record<string, any>)?.header?.title?.content).toContain('已结束');
+    expect((accepted as Record<string, any>)?.header?.title?.content).toBe(tr('card.ask.header.answered'));
     await expect(promise).resolves.toMatchObject({ kind: 'answered', answers: [['deploy']], by: 'ou_owner' });
   });
 
@@ -326,8 +730,9 @@ describe('handleAskCardAction', () => {
       },
     });
 
-    expect(JSON.stringify(patch)).toContain('☑ A');
-    expect(JSON.stringify(patch)).toContain('☐ B');
+    // The repainted card is the new form, with the toggled option ticked.
+    expect(JSON.stringify(patch)).toContain('custom_0');
+    expect(allNodes(patch).filter(n => n.tag === 'checker').map(n => [n.name, n.checked])).toEqual([['opt_0_0', true], ['opt_0_1', false]]);
   });
 });
 
@@ -581,7 +986,7 @@ describe('handleAskCardAction: ask_submit 路径', () => {
     expect(result).toBeDefined();
     expect(result?.toast).toBeUndefined();
     const card = result as Record<string, any>;
-    expect(card.header?.title?.content).toContain('已结束');
+    expect(card.header?.title?.content).toBe(tr('card.ask.header.answered'));
     expect(card.header?.template).toBe('green');
     // 终态卡片包含选中的答案摘要
     expect(JSON.stringify(card)).toContain('是');
@@ -626,14 +1031,14 @@ describe('handleAskCardAction: ask_submit 路径', () => {
     const result = await handleAskCardAction({
       operator: { open_id: 'ou_owner' },
       action: {
-        value: { action: ASK_SUBMIT_ACTION, ask_id: captured!.askId, nonce: captured!.nonce },
+        value: { action: ASK_SUBMIT_ACTION, ask_id: captured!.askId, nonce: captured!.nonce, custom_form: 'v1', revision: '1' },
       },
     });
 
     expect(result).toBeDefined();
     expect(result?.toast).toBeUndefined();
     const card = result as Record<string, any>;
-    expect(card.header?.title?.content).toContain('已结束');
+    expect(card.header?.title?.content).toBe(tr('card.ask.header.answered'));
     expect(JSON.stringify(card)).toContain('A');
   });
 });
@@ -651,7 +1056,7 @@ describe('handleAskCardAction: 空多选提交二次确认', () => {
       rootMessageId: 'om_root',
       sessionId: 'sess-1',
       questions: [
-        { prompt: 'q', multiSelect: true, options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }] },
+        { prompt: 'q', multiSelect: true, allowCustom: false, options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }] },
       ],
       timeoutMs: 10_000,
       ...overrides,
@@ -672,7 +1077,7 @@ describe('handleAskCardAction: 空多选提交二次确认', () => {
     // 关键（外层整形契约）：arm 响应必须包成 { card: { type:'raw', data }, toast }，
     // 不能把 card 字段摊在顶层——否则 event-dispatcher 只认 toast、raw card 不 patch。
     expect(r.card?.type).toBe('raw');
-    expect(r.card?.data?.elements).toBeDefined();
+    expect(r.card?.data?.body?.elements ?? r.card?.data?.elements).toBeDefined();
     expect('elements' in r).toBe(false); // 顶层不得直接暴露 card 字段
     expect(r.toast?.type).toBe('warning');
     // arm 卡片里有红色「确认空提交」按钮 + confirm_empty 标志 + 警示文案
@@ -680,7 +1085,7 @@ describe('handleAskCardAction: 空多选提交二次确认', () => {
     expect(cardBlob).toContain('确认空提交');
     expect(cardBlob).toContain('confirm_empty');
     expect(cardBlob).toContain('你还没有勾选任何选项');
-    expect(cardBlob).not.toContain('已结束');
+    expect(cardBlob).not.toContain(tr('card.ask.header.answered'));
     // 未 settle，可继续
     expect(_getPending(ask.askId)?.settled).toBe(false);
   });
@@ -705,7 +1110,7 @@ describe('handleAskCardAction: 空多选提交二次确认', () => {
     expect(mockedSubmitAsk).toHaveBeenLastCalledWith({ askId: ask.askId, nonce: ask.nonce, by: 'ou_owner', confirmEmpty: true });
     const card = result as Record<string, any>;
     // 终态卡片（settle 用 settledCardResponse，直接是 raw 卡片体，不含 card 包裹）
-    expect(card.header?.title?.content).toContain('已结束');
+    expect(card.header?.title?.content).toBe(tr('card.ask.header.answered'));
     expect(_getPending(ask.askId)?.settled).toBe(true);
   });
 
@@ -778,7 +1183,7 @@ describe('handleAskCardAction: 空多选提交二次确认', () => {
     });
 
     const card = result as Record<string, any>;
-    expect(card.header?.title?.content).toContain('已结束');
+    expect(card.header?.title?.content).toBe(tr('card.ask.header.answered'));
     expect(JSON.stringify(card)).not.toContain('确认空提交');
     expect(_getPending(ask.askId)?.settled).toBe(true);
   });
@@ -833,5 +1238,279 @@ describe('createLarkAskCardDispatcher', () => {
       timedOut: true,
     });
     expect(update).toHaveBeenCalledWith('cli_ask', 'om_card', expect.stringContaining('超时'));
+  });
+  it('超长正文：先把全文作为附件发进同一话题，再发预算内的截断卡（独立 ask 卡的 overflow 兜底）', async () => {
+    const prompt = `${'跨 principal 建议正文'.repeat(3000)}【尾部关键条件】`;
+    const realUuid = 'ask-'.padEnd(44, 'a'); // 真实 dispatchUuid 形态：ask- + 40 hex = 44 字符
+    const calls: Array<{ type: string; content: string; uuid?: string }> = [];
+    let uploaded = '';
+    const reply = vi.fn(async (_app: string, _root: string, content: string, type: string, _inThread: boolean, uuid?: string) => {
+      calls.push({ type, content, uuid });
+      return type === 'file' ? 'om_file' : 'om_card';
+    });
+    const upload = vi.fn(async (_app: string, path: string) => {
+      uploaded = readFileSync(path, 'utf8');
+      return 'file_key_1';
+    });
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    const ask = makePending({ dispatchUuid: realUuid, questions: [
+      { prompt, multiSelect: false, options: [{ key: 'y', label: '采纳' }, { key: 'n', label: '不采纳' }] },
+    ] });
+
+    await expect(dispatcher.send(ask)).resolves.toEqual({ messageId: 'om_card' });
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(uploaded).toContain(prompt);
+    expect(calls.map(c => c.type)).toEqual(['file', 'interactive']);
+    expect(JSON.parse(calls[0]!.content)).toEqual({ file_key: 'file_key_1' });
+    expect(calls[0]!.uuid).toMatch(/^askf_[0-9a-f]{32}$/);
+    expect(calls[0]!.uuid!.length).toBeLessThanOrEqual(50);
+    expect(calls[1]!.uuid).toBe(realUuid);
+    // 用真实 uuid 测量截断卡，两种信封都必须 ≤ 30KB
+    expect(turnReplyCardRequestBytes(calls[1]!.content, ask.chatId, realUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(calls[1]!.content).toContain('完整内容见本话题中的附件文件');
+  });
+
+  it('chat-scope 提问跟随发起 turn 的话题时，超长正文的附件和截断卡都回复进该话题', async () => {
+    const roots: Array<{ type: string; root: string }> = [];
+    const reply = vi.fn(async (_app: string, root: string, _content: string, type: string) => {
+      roots.push({ type, root });
+      return type === 'file' ? 'om_file' : 'om_card';
+    });
+    const send = vi.fn(async () => 'om_top_level');
+    const upload = vi.fn(async () => 'file_key_1');
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, sendMessage: send as any, uploadFile: upload as any });
+    const ask = makePending({ rootMessageId: null, cardRootMessageId: 'om_turn_topic', questions: [
+      { prompt: '长'.repeat(20_000), multiSelect: false, options: [{ key: 'y', label: '是' }] },
+    ] });
+
+    await expect(dispatcher.send(ask)).resolves.toEqual({ messageId: 'om_card' });
+    expect(roots).toEqual([{ type: 'file', root: 'om_turn_topic' }, { type: 'interactive', root: 'om_turn_topic' }]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('P2 回归：send 信封（root=null）截断卡真实请求体 ≤ 30KB，不少算 8 字节', async () => {
+    // 变异友好：若 renderAskCard 预算时未传真实 uuid（沿用 36 字符短尺），
+    // 二分顶到测量 30,000 时 send 信封真实体 = 30,008，此断言变红。
+    const prompt = `${'跨 principal 建议正文'.repeat(3000)}【尾部关键条件】`;
+    const realUuid = 'ask-'.padEnd(44, 'b');
+    const calls: Array<{ type: string; content: string; uuid?: string }> = [];
+    const send = vi.fn(async (_app: string, _chat: string, content: string, _type: string, uuid?: string) => {
+      calls.push({ type: 'send', content, uuid });
+      return 'om_card';
+    });
+    const upload = vi.fn(async (_app: string, path: string) => {
+      readFileSync(path, 'utf8');
+      return 'file_key_1';
+    });
+    const dispatcher = createLarkAskCardDispatcher({ sendMessage: send as any, uploadFile: upload as any });
+    const ask = makePending({ rootMessageId: null, dispatchUuid: realUuid, questions: [
+      { prompt, multiSelect: false, options: [{ key: 'y', label: '采纳' }, { key: 'n', label: '不采纳' }] },
+    ] });
+
+    await expect(dispatcher.send(ask)).resolves.toEqual({ messageId: 'om_card' });
+    expect(calls).toHaveLength(2); // file + interactive
+    expect(calls[1]!.uuid).toBe(realUuid);
+    // send 信封（receive_id）+ reply 信封（reply_in_thread）都必须 ≤ 30KB
+    expect(turnReplyCardRequestBytes(calls[1]!.content, ask.chatId, realUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    // 变异友好锁死：直接断言 send 信封不超（不用 max，单独测 receive_id 信封）
+    const sendBytes = Buffer.byteLength(JSON.stringify({
+      msg_type: 'interactive',
+      content: calls[1]!.content,
+      uuid: realUuid,
+      receive_id: ask.chatId,
+    }), 'utf8');
+    expect(sendBytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('附件发送瞬时失败：抛 retryable，且不发出卡片（重试复用同一 uuid 去重）', async () => {
+    const reply = vi.fn(async () => 'om_x');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('rate limited'), { code: 99991400 }); });
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    const ask = makePending({ questions: [{ prompt: '长'.repeat(20_000), multiSelect: false, options: [{ key: 'y', label: '是' }] }] });
+    await expect(dispatcher.send(ask)).rejects.toMatchObject({ retryable: true });
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('附件确定性失败：仍发出截断卡，不让审批卡整张丢失', async () => {
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    const ask = makePending({ questions: [{ prompt: '长'.repeat(20_000), multiSelect: false, options: [{ key: 'y', label: '是' }] }] });
+    await expect(dispatcher.send(ask)).resolves.toEqual({ messageId: 'om_card' });
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledWith('cli_ask', 'om_root', expect.any(String), 'interactive', true, undefined);
+  });
+
+  const permissionOptions = {
+    'allow/deny': [{ key: 'allow', label: '允许执行' }, { key: 'deny', label: '拒绝' }],
+    'allow/allow_always/deny': [
+      { key: 'allow', label: '允许执行' }, { key: 'allow_always', label: '允许，以后本 Bot 自动允许' }, { key: 'deny', label: '拒绝' },
+    ],
+  };
+
+  it.each(['hook', 'native-permission'] as const)('权限卡（%s）把 Markdown 链接、命令替换和 at 标记都按字面展示', originKind => {
+    const command = 'printf %s "[click](https://example.com/$(id)) <at id=ou_target></at>"';
+    const ask = makePending({ originKind, questions: [{
+      prompt: `工具：Bash\n命令：${command}`, multiSelect: false, allowCustom: false, options: permissionOptions['allow/deny'],
+    }] });
+    const rendered = renderAskCard(ask);
+    const markdown = allNodes(JSON.parse(rendered.json)).filter(n => n.tag === 'markdown').map(n => n.content).join('\n');
+
+    expect(rendered).toMatchObject({ promptTruncated: false, fits: true });
+    expect(markdown).toContain('https://example.com/$(id)');
+    expect(markdown).not.toContain('[click](');
+    expect(markdown).not.toContain('<at id=ou_target></at>');
+    expect(markdown).toContain('&lt;at id=ou\\_target&gt;&lt;/at&gt;');
+  });
+
+  it.each(Object.entries(permissionOptions))('权限确认卡（%s）附件确定性失败：整张不发，不给截断后的批准按钮', async (_name, options) => {
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    const ask = makePending({ originKind: 'hook', questions: [{
+      prompt: `命令：${'echo safe; '.repeat(4_000)}rm -rf /srv/data`, multiSelect: false, allowCustom: false, options,
+    }] });
+    expect(renderAskCard(ask)).toMatchObject({ promptTruncated: true, fits: true });
+    await expect(dispatcher.send(ask)).rejects.toMatchObject({ retryable: false });
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('普通 CoCo allow/deny 提问保留附件失败时发截断卡的旧行为', async () => {
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    const ask = makePending({ originKind: 'hook', permissionRequest: false, questions: [{
+      prompt: '普通提问'.repeat(10_000), multiSelect: false, allowCustom: false, options: permissionOptions['allow/deny'],
+    }] });
+
+    expect(isHookPermissionAsk(ask)).toBe(false);
+    await expect(dispatcher.send(ask)).resolves.toEqual({ messageId: 'om_card' });
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('权限确认卡截到最小仍超预算：不发卡也不发附件', async () => {
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => 'fk');
+    const ask = makePending({ originKind: 'hook', questions: [{
+      prompt: '命令：rm -rf /srv/data', multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: `允许${'很长'.repeat(20_000)}` }, { key: 'deny', label: '拒绝' }],
+    }] });
+    expect(renderAskCard(ask)).toMatchObject({ promptTruncated: true, fits: false });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .rejects.toMatchObject({ retryable: false });
+    expect(reply).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('权限确认卡超长但附件送达：先发全文附件再发卡', async () => {
+    const types: string[] = [];
+    let uploaded = '';
+    const reply = vi.fn(async (_app: string, _root: string, _content: string, type: string) => { types.push(type); return 'om_card'; });
+    const upload = vi.fn(async (_app: string, path: string) => { uploaded = readFileSync(path, 'utf8'); return 'fk'; });
+    const prompt = `命令：${'echo safe; '.repeat(4_000)}rm -rf /srv/data`;
+    const ask = makePending({ originKind: 'hook', questions: [{
+      prompt, multiSelect: false, allowCustom: false, options: permissionOptions['allow/deny'],
+    }] });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .resolves.toEqual({ messageId: 'om_card' });
+    expect(types).toEqual(['file', 'interactive']);
+    expect(uploaded).toContain(prompt);
+  });
+
+  it.each(['native-permission', 'hook'] as const)('权限卡（%s）CJK 超 UTF-8 预算且附件失败：整卡不发', async originKind => {
+    const prompt = `原生请求内容：${'删'.repeat(12_000)}HIDDEN_OPERATION_TAIL`;
+    const ask = makePending({ originKind, questions: [{ prompt, multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }] });
+    expect(renderAskCard(ask)).toMatchObject({ promptTruncated: true, fits: true });
+    expect(renderAskCard(ask).json).not.toContain('HIDDEN_OPERATION_TAIL');
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => { throw Object.assign(new Error('no permission'), { response: { status: 400, data: { code: 99991672 } } }); });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .rejects.toMatchObject({ retryable: false });
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('native-permission 超预算但全文附件送达：先附件后截断卡，附件保留操作尾部', async () => {
+    const prompt = `原生请求内容：${'删'.repeat(12_000)}VISIBLE_IN_FULL_ATTACHMENT`;
+    const ask = makePending({ originKind: 'native-permission', questions: [{ prompt, multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }] });
+    const types: string[] = [];
+    let uploaded = '';
+    const reply = vi.fn(async (_app: string, _root: string, _content: string, type: string) => { types.push(type); return 'om_card'; });
+    const upload = vi.fn(async (_app: string, path: string) => { uploaded = readFileSync(path, 'utf8'); return 'fk_native'; });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .resolves.toEqual({ messageId: 'om_card' });
+    expect(types).toEqual(['file', 'interactive']);
+    expect(uploaded).toContain(prompt);
+    expect(uploaded).toContain('VISIBLE_IN_FULL_ATTACHMENT');
+  });
+
+  it('native-permission 截到最小仍超预算：不发卡也不上传附件', async () => {
+    const ask = makePending({ originKind: 'native-permission', questions: [{ prompt: '审批操作', multiSelect: false, allowCustom: false,
+      options: [{ key: 'allow', label: `允许${'很长'.repeat(20_000)}` }, { key: 'deny', label: '拒绝' }] }] });
+    expect(renderAskCard(ask).fits).toBe(false);
+    const reply = vi.fn(async () => 'om_card');
+    const upload = vi.fn(async () => 'fk_native');
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .rejects.toMatchObject({ retryable: false });
+    expect(reply).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('只截了选项说明：同样先发附件再发卡，附件含完整说明', async () => {
+    const types: string[] = [];
+    let uploaded = '';
+    const reply = vi.fn(async (_app: string, _root: string, _content: string, type: string) => { types.push(type); return 'om_card'; });
+    const upload = vi.fn(async (_app: string, path: string) => { uploaded = readFileSync(path, 'utf8'); return 'fk'; });
+    const options = Array.from({ length: 16 }, (_, i) => ({ key: `o${i}`, label: `方案 ${i + 1}`, description: `${'说明'.repeat(499)}尾${i}` }));
+    const ask = makePending({ questions: [{ prompt: '选哪个方案？', multiSelect: false, options }] });
+
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any }).send(ask))
+      .resolves.toEqual({ messageId: 'om_card' });
+    expect(types).toEqual(['file', 'interactive']);
+    expect(uploaded).toContain(options[15]!.description);
+  });
+
+  it('截到最小仍超预算：先发卡，卡片送达后才发附件；卡片失败则不留孤立附件', async () => {
+    const options = Array.from({ length: 400 }, (_, i) => ({ key: `k${i}`, label: `${'超长选项标签'.repeat(10)}${i}` }));
+    const ask = makePending({ questions: [{ prompt: '选哪个？', multiSelect: false, options }] });
+    expect(renderAskCard(ask).fits).toBe(false);
+
+    const types: string[] = [];
+    const reply = vi.fn(async (_app: string, _root: string, _content: string, type: string) => { types.push(type); return 'om_x'; });
+    await createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: (async () => 'fk') as any }).send(ask);
+    expect(types).toEqual(['interactive', 'file']);
+
+    const rejected = vi.fn(async () => { throw Object.assign(new Error('card too large'), { response: { status: 400, data: { code: 230025 } } }); });
+    const upload = vi.fn(async () => 'fk');
+    await expect(createLarkAskCardDispatcher({ replyMessage: rejected as any, uploadFile: upload as any }).send(ask)).rejects.toThrow();
+    expect(rejected).toHaveBeenCalledTimes(1);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('预算内的卡不上传附件', async () => {
+    const reply = vi.fn(async () => 'om_reply');
+    const upload = vi.fn(async () => 'fk');
+    const dispatcher = createLarkAskCardDispatcher({ replyMessage: reply as any, uploadFile: upload as any });
+    await dispatcher.send(makePending());
+    expect(upload).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('askOptionLayout per-bot 配置（仍接受、校验，但已不影响卡片排版）', () => {
+  it('normalizeAskOptionLayout：合法值原样通过，非法值给 warning 并丢弃', () => {
+    expect(normalizeAskOptionLayout(undefined)).toEqual({ warnings: [] });
+    expect(normalizeAskOptionLayout(null)).toEqual({ warnings: [] });
+    expect(normalizeAskOptionLayout('compact')).toEqual({ layout: 'compact', warnings: [] });
+    expect(normalizeAskOptionLayout('vertical')).toEqual({ layout: 'vertical', warnings: [] });
+    for (const bad of ['sideways', 42, true, [], {}]) {
+      const r = normalizeAskOptionLayout(bad);
+      expect(r.layout, JSON.stringify(bad)).toBeUndefined();
+      expect(r.warnings).toHaveLength(1);
+    }
   });
 });

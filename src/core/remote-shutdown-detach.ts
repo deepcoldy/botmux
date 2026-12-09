@@ -6,9 +6,17 @@ import { logger } from '../utils/logger.js';
 import type { DaemonSession } from './types.js';
 import { isRemoteBackendType } from './persistent-backend.js';
 import {
+  REMOTE_RUNNER_MAX_OPERATION_TIMEOUT_MS,
+  type RemoteRunnerConfig,
+} from '../adapters/backend/remote-runner-config.js';
+import { waitForFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
+import {
+  DEFAULT_REMOTE_RUNNER_SHUTDOWN_PROVIDER_TIMEOUT_MS,
   REMOTE_ADMISSION_RESTORE_TIMEOUT_MS,
+  REMOTE_RUNNER_SHUTDOWN_PROVIDER_TIMEOUT_MS,
   REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS,
   REMOTE_SHUTDOWN_DRAIN_TIMEOUT_MS,
+  REMOTE_SHUTDOWN_FINAL_OUTPUT_DRAIN_TIMEOUT_MS,
   REMOTE_SHUTDOWN_INITIAL_SNAPSHOT_TIMEOUT_MS,
 } from './shutdown-budgets.js';
 
@@ -80,6 +88,7 @@ export type RemoteShutdownPrepareResult =
 
 export type RemoteShutdownPrepareOptions = {
   drainTimeoutMs?: number;
+  finalOutputDrainTimeoutMs?: number;
   abortTimeoutMs?: number;
   /** Absolute transaction deadline. A worker is never asked to fence unless
    * phase-2 plus the configured admission-restore reserve remain after drain. */
@@ -144,6 +153,47 @@ function label(ds: DaemonSession): string {
   return ds.session.sessionId.slice(0, 8);
 }
 
+export function __testOnly_remoteRunnerShutdownOperationTimeoutMs(
+  operationTimeoutMs: number | undefined,
+): number {
+  return __testOnly_remoteRunnerShutdownProviderTimeoutMs(operationTimeoutMs) + 5_000;
+}
+
+export function __testOnly_remoteRunnerShutdownProviderTimeoutMs(
+  operationTimeoutMs: number | undefined,
+): number {
+  const normalized = typeof operationTimeoutMs === 'number'
+      && Number.isSafeInteger(operationTimeoutMs)
+      && operationTimeoutMs >= 100
+      && operationTimeoutMs <= REMOTE_RUNNER_MAX_OPERATION_TIMEOUT_MS
+    ? operationTimeoutMs
+    : 30_000;
+  const cap = REMOTE_RUNNER_SHUTDOWN_PROVIDER_TIMEOUT_MS
+    ?? DEFAULT_REMOTE_RUNNER_SHUTDOWN_PROVIDER_TIMEOUT_MS;
+  return Math.min(cap, normalized);
+}
+
+function shutdownProviderOperationTimeoutMs(ds: DaemonSession): number | undefined {
+  const backend = ds.initConfig?.backendType ?? ds.session.backendType;
+  if (backend !== 'remote-runner') return undefined;
+  // Keep default (unconfigured) shutdown aligned with the 48s DAEMON_SHUTDOWN_MAX_MS
+  // envelope: only reserve a separate provider-control timeout when the deployment
+  // explicitly widens the budget via BOTMUX_REMOTE_RUNNER_SHUTDOWN_PROVIDER_TIMEOUT_MS.
+  if (REMOTE_RUNNER_SHUTDOWN_PROVIDER_TIMEOUT_MS === undefined) return undefined;
+  return __testOnly_remoteRunnerShutdownProviderTimeoutMs(
+    (ds.initConfig?.backendConfig as RemoteRunnerConfig | undefined)?.operationTimeoutMs,
+  );
+}
+
+function shutdownOperationTimeoutMs(ds: DaemonSession): number {
+  const providerTimeoutMs = shutdownProviderOperationTimeoutMs(ds);
+  return providerTimeoutMs === undefined ? 0 : providerTimeoutMs + 5_000;
+}
+
+function admissionRestoreTimeoutMs(ds: DaemonSession): number {
+  return Math.max(REMOTE_ADMISSION_RESTORE_TIMEOUT_MS, shutdownOperationTimeoutMs(ds));
+}
+
 function workerHasExited(worker: ChildProcess): boolean {
   return (worker.exitCode !== null && worker.exitCode !== undefined)
     || (worker.signalCode !== null && worker.signalCode !== undefined);
@@ -166,6 +216,8 @@ function requestPhase(
   requestId: string,
   phase: ShutdownPhase,
   timeoutMs: number,
+  prepareDrainTimeoutMs = timeoutMs,
+  backendOperationTimeoutMs?: number,
 ): Promise<ShutdownPhaseResult> {
   return new Promise(resolve => {
     let settled = false;
@@ -206,8 +258,17 @@ function requestPhase(
     worker.on('message', onMessage);
     worker.once('exit', onExit);
     const message: DaemonToWorker = phase === 'prepare'
-      ? { type: 'remote_shutdown_prepare', requestId }
-      : { type: 'remote_shutdown_abort', requestId };
+      ? {
+          type: 'remote_shutdown_prepare',
+          requestId,
+          drainTimeoutMs: prepareDrainTimeoutMs,
+          ...(backendOperationTimeoutMs !== undefined ? { operationTimeoutMs: backendOperationTimeoutMs } : {}),
+        }
+      : {
+          type: 'remote_shutdown_abort',
+          requestId,
+          ...(backendOperationTimeoutMs !== undefined ? { operationTimeoutMs: backendOperationTimeoutMs } : {}),
+        };
     if (!send(worker, message)) {
       finish({ ok: false, taskId: null, error: `remote_shutdown_${phase}_send_failed` });
     }
@@ -220,6 +281,7 @@ function clearWorkerOwnership(ds: DaemonSession, worker: ChildProcess): void {
   ds.workerPort = null;
   ds.workerToken = null;
   ds.workerViewToken = null;
+  ds.workerCardViewToken = null;
   ds.managedTurnOrigin = undefined;
   ds.remoteShutdownState = undefined;
 }
@@ -290,7 +352,15 @@ async function abortWorkerPreparation(
       error: 'new_worker_generation',
     };
   }
-  const result = await requestPhase(ds, worker, requestId, 'abort', timeoutMs);
+  const result = await requestPhase(
+    ds,
+    worker,
+    requestId,
+    'abort',
+    timeoutMs,
+    timeoutMs,
+    shutdownProviderOperationTimeoutMs(ds),
+  );
   if (result.ok && exactTask && result.taskId !== exactTask.taskId) {
     return {
       ok: false,
@@ -377,13 +447,16 @@ export async function prepareRemoteSessionForShutdown(
   }
 
   const now = options.now ?? Date.now;
-  const abortReserveMs = options.abortTimeoutMs ?? REMOTE_ADMISSION_RESTORE_TIMEOUT_MS;
+  const operationTimeoutMs = shutdownOperationTimeoutMs(ds);
+  const providerOperationTimeoutMs = shutdownProviderOperationTimeoutMs(ds);
+  const abortReserveMs = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
   let drainTimeoutMs = options.drainTimeoutMs ?? REMOTE_SHUTDOWN_DRAIN_TIMEOUT_MS;
   if (options.deadlineMs !== undefined) {
     const availableDrainMs = options.deadlineMs
       - now()
       - REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS
-      - abortReserveMs;
+      - abortReserveMs
+      - operationTimeoutMs;
     if (availableDrainMs <= 0) {
       return unfencedRefusal(ds, 'insufficient_abort_budget_before_fence');
     }
@@ -424,7 +497,9 @@ export async function prepareRemoteSessionForShutdown(
     worker,
     requestId,
     'prepare',
+    drainTimeoutMs + operationTimeoutMs,
     drainTimeoutMs,
+    providerOperationTimeoutMs,
   );
   if (!prepared.ok) {
     // This exact response proves the worker refused before installing a backend
@@ -463,6 +538,43 @@ export async function prepareRemoteSessionForShutdown(
       taskId: prepared.taskId,
       error: 'stale_worker_generation',
       worker,
+    };
+  }
+
+  // `turnSettled` proves the provider emitted final/failure, not that the
+  // daemon finished the corresponding user-visible IM reply. The worker sends
+  // final_output before its prepare ACK on the same ordered IPC channel; wait
+  // for that daemon-owned delivery while the exact worker generation remains
+  // fenced, otherwise commit can retire it before attempt 0 even starts.
+  const configuredFinalOutputDrainMs = options.finalOutputDrainTimeoutMs
+    ?? REMOTE_SHUTDOWN_FINAL_OUTPUT_DRAIN_TIMEOUT_MS;
+  const availableFinalOutputDrainMs = options.deadlineMs === undefined
+    ? configuredFinalOutputDrainMs
+    : Math.max(
+        0,
+        options.deadlineMs
+          - now()
+          - REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS
+          - abortReserveMs,
+      );
+  const finalOutputDrainMs = Math.min(
+    configuredFinalOutputDrainMs,
+    availableFinalOutputDrainMs,
+  );
+  const finalOutputQuiesced = await waitForFinalOutputDeliveryDrain(
+    ds,
+    now() + finalOutputDrainMs,
+    now,
+  );
+  if (!finalOutputQuiesced) {
+    return {
+      ok: false,
+      fence: 'possible',
+      requestId,
+      taskId: prepared.taskId,
+      error: 'final_output_delivery_drain_timeout',
+      worker,
+      expectedAbortTaskId: prepared.taskId,
     };
   }
   ds.remoteShutdownState = { phase: 'prepared', requestId, taskId: prepared.taskId };
@@ -872,7 +984,7 @@ export async function abortPreparedRemoteShutdown(
       ds,
       prepared.worker,
       prepared.requestId,
-      options.abortTimeoutMs ?? REMOTE_ADMISSION_RESTORE_TIMEOUT_MS,
+      options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds),
       prepared.lineageVerified,
       { taskId: prepared.taskId },
     );
@@ -881,7 +993,7 @@ export async function abortPreparedRemoteShutdown(
     ds,
     prepared.worker,
     prepared.requestId,
-    options.abortTimeoutMs ?? REMOTE_ADMISSION_RESTORE_TIMEOUT_MS,
+    options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds),
     prepared.lineageVerified,
     { taskId: prepared.taskId },
   );
@@ -933,13 +1045,13 @@ export async function abortRemoteShutdownFleet(
   } = {},
 ): Promise<RemoteFleetAbortResult[]> {
   const now = options.now ?? Date.now;
-  const configuredTimeout = options.abortTimeoutMs ?? REMOTE_ADMISSION_RESTORE_TIMEOUT_MS;
-  const remaining = options.deadlineMs === undefined
-    ? configuredTimeout
-    : Math.max(0, options.deadlineMs - now());
-  const timeoutMs = Math.min(configuredTimeout, remaining);
 
   return Promise.all(entries.map(async ({ ds, result: participant }) => {
+    const configuredTimeout = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
+    const remaining = options.deadlineMs === undefined
+      ? configuredTimeout
+      : Math.max(0, options.deadlineMs - now());
+    const timeoutMs = Math.min(configuredTimeout, remaining);
     if (timeoutMs <= 0) {
       return {
         ds,
@@ -984,7 +1096,7 @@ export function commitPreparedRemoteShutdown(
  * half-commit. */
 export async function detachRemoteWorkerForShutdown(
   ds: DaemonSession,
-  options: { drainTimeoutMs?: number; abortTimeoutMs?: number } = {},
+  options: { drainTimeoutMs?: number; abortTimeoutMs?: number; deadlineMs?: number } = {},
 ): Promise<RemoteShutdownDetachOutcome> {
   const prepared = await prepareRemoteSessionForShutdown(ds, options);
   if (!prepared.ok) {

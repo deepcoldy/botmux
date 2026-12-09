@@ -57,12 +57,13 @@ const okSession = async () => ({
  */
 function makeClient(opts: {
   existing?: Record<string, string[] | 'unreadable'>;
-  readErrors?: Record<string, Error>;
+  readErrors?: Record<string, Error | Error[]>;
   writeErrors?: Record<string, Array<Error | null>>;
 } = {}) {
   const reads: string[] = [];
   const writes: Array<{ appId: string; redirectURL: string[] }> = [];
   const writeCounts = new Map<string, number>();
+  const saved = new Map<string, string[]>();
   const postJson = async (path: string, body?: unknown): Promise<unknown> => {
     const update = path.match(/^\/developers\/v1\/safe_setting\/update\/(.+)$/);
     if (update) {
@@ -72,15 +73,17 @@ function makeClient(opts: {
       writeCounts.set(appId, n + 1);
       const err = (opts.writeErrors ?? {})[appId]?.[n];
       if (err) throw err;
+      saved.set(appId, [...(body as { redirectURL: string[] }).redirectURL]);
       return { code: 0 };
     }
     const read = path.match(/^\/developers\/v1\/safe_setting\/(.+)$/);
     if (read) {
       const appId = read[1];
       reads.push(appId);
-      const readError = (opts.readErrors ?? {})[appId];
+      const failures = opts.readErrors?.[appId];
+      const readError = Array.isArray(failures) ? failures.shift() : failures;
       if (readError) throw readError;
-      const current = (opts.existing ?? {})[appId];
+      const current = saved.get(appId) ?? (opts.existing ?? {})[appId];
       if (current === 'unreadable') throw new Error('safe_setting read endpoint missing');
       return { code: 0, data: { allowRefreshToken: true, ipWhiteList: [], redirectURL: current ?? [], safeServerDomain: [] } };
     }
@@ -158,7 +161,24 @@ describe('repairOpenPlatformRedirects', () => {
       appId: 'cli_a',
       redirectURL: [LOOPBACK, 'https://console.example.com/my-own-callback', PLATFORM],
     }]);
-    expect(stub.reads).toEqual(['cli_a', 'cli_b']);
+    expect(stub.reads).toEqual(['cli_a', 'cli_a', 'cli_b']);
+  });
+
+  it('批量修复遇到暂时 503，重读后已有全部回调的应用不再提交写入', async () => {
+    const stub = makeClient({
+      existing: { cli_a: [...WANTED, 'https://custom.example.com/callback'] },
+      readErrors: { cli_a: [new OpenPlatformApiError('HTTP 503', null, 503)] },
+    });
+    const result = await repairOpenPlatformRedirects({
+      prepareSession: okSession,
+      clientFactory: stub.clientFactory,
+      loadBots: () => [bot('cli_a')],
+      collectWanted: () => WANTED,
+    });
+
+    expect(result).toMatchObject({ ok: true, results: [{ appId: 'cli_a', status: 'unchanged' }] });
+    expect(stub.reads).toEqual(['cli_a', 'cli_a']);
+    expect(stub.writes).toEqual([]);
   });
 
   it('没有可用登录态 → login_required（且不去碰 console）', async () => {
@@ -555,6 +575,7 @@ describe('repairOpenPlatformRedirects', () => {
     writeStoredCookiesToSessionFile(sessionFile, cookies());
 
     const seen: Array<{ url: string; hasSignal: boolean }> = [];
+    let redirects: string[] = [];
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
       const href = String(url);
       seen.push({ url: href, hasSignal: init?.signal instanceof AbortSignal });
@@ -562,8 +583,11 @@ describe('repairOpenPlatformRedirects', () => {
       if (href === 'https://open.feishu.cn/app') {
         return new Response('<script>window.csrfToken="csrf_repair"</script>', { status: 200 });
       }
-      if (href.includes('/safe_setting/update/')) return Response.json({ code: 0 });
-      if (href.includes('/safe_setting/')) return Response.json({ code: 0, data: { redirectURL: [] } });
+      if (href.includes('/safe_setting/update/')) {
+        redirects = JSON.parse(String(init?.body)).redirectURL;
+        return Response.json({ code: 0 });
+      }
+      if (href.includes('/safe_setting/')) return Response.json({ code: 0, data: { redirectURL: redirects } });
       throw new Error(`unexpected url: ${href}`);
     }) as typeof fetch;
 
@@ -581,10 +605,47 @@ describe('repairOpenPlatformRedirects', () => {
       'https://open.feishu.cn/app',
       'https://open.feishu.cn/developers/v1/safe_setting/cli_a',
       'https://open.feishu.cn/developers/v1/safe_setting/update/cli_a',
+      'https://open.feishu.cn/developers/v1/safe_setting/cli_a',
     ]);
     expect(seen.every(call => call.hasSignal)).toBe(true);
 
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('整批截止时间仍能取消带有回调配置自身截止时间的写入', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-redirect-repair-combined-signal-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, cookies());
+    let writeSignal: AbortSignal | null | undefined;
+    let writes = 0;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const href = String(input);
+      if (href === 'https://ask.feishu.cn/') return new Response('ask home');
+      if (href === 'https://open.feishu.cn/app') return new Response('<script>window.csrfToken="fixture";</script>');
+      if (href.includes('/safe_setting/update/')) {
+        writes++;
+        writeSignal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          writeSignal!.addEventListener('abort', () => reject(writeSignal!.reason), { once: true });
+        });
+      }
+      if (href.includes('/safe_setting/')) return Response.json({ code: 0, data: { redirectURL: [] } });
+      throw new Error(`unexpected console call: ${href}`);
+    }) as typeof fetch;
+
+    try {
+      const result = await repairOpenPlatformRedirects({
+        deadlineMs: 200, fetchImpl, sessionFilePath: sessionFile,
+        loadBots: () => [bot('cli_a')], collectWanted: () => [LOOPBACK],
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'timeout' });
+      expect(writes).toBe(1);
+      expect(writeSignal?.aborted).toBe(true);
+      expect(isRepairOpenPlatformRedirectsInFlight()).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('超时批次即使之后自己活过来，也一个写请求都提交不出去（代际 fence）', async () => {

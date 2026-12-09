@@ -47,6 +47,31 @@ describe('bot-registry grant additions', () => {
     expect(cfgs[0].chatGrants).toEqual({ oc_1: ['ou_a', 'ou_b'], oc_3: ['ou_c'] });
   });
 
+  it('preserves explicit solo-group mention overrides across config round trips', () => {
+    const parse = (entry: object) => parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'solo-policy', larkAppSecret: 's', ...entry,
+    }]))[0];
+    const cfg = parse({
+      soloGroupMentionBypass: false,
+      chatSoloGroupMentionBypass: {
+        oc_enabled: true, oc_disabled: false, oc_invalid: 'false', oc_null: null,
+        '': false, '   ': true,
+      },
+    });
+    expect(cfg.soloGroupMentionBypass).toBe(false);
+    expect(cfg.chatSoloGroupMentionBypass).toEqual({ oc_enabled: true, oc_disabled: false });
+    expect(parse(cfg)).toMatchObject({
+      soloGroupMentionBypass: false,
+      chatSoloGroupMentionBypass: { oc_enabled: true, oc_disabled: false },
+    });
+    for (const value of [undefined, true, 'false', 0, null]) {
+      expect(parse({ soloGroupMentionBypass: value }).soloGroupMentionBypass).toBeUndefined();
+    }
+    for (const value of [undefined, [], false, { oc_invalid: 'false' }]) {
+      expect(parse({ chatSoloGroupMentionBypass: value }).chatSoloGroupMentionBypass).toBeUndefined();
+    }
+  });
+
   it('parseBotConfigsFromText leaves chatGrants undefined when absent', () => {
     const cfgs = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'a1b', larkAppSecret: 's' }]));
     expect(cfgs[0].chatGrants).toBeUndefined();
@@ -67,6 +92,26 @@ describe('bot-registry grant additions', () => {
       plugins: ['agent-chrome', 'bad/id', 'agent-chrome', 'gitlab'],
     }]));
     expect(cfgs[0].plugins).toEqual(['agent-chrome', 'gitlab']);
+  });
+
+  it('normalizes host-only plugin runtime options without exposing invalid entries', () => {
+    const [config] = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'plugin-runtime',
+      larkAppSecret: 's',
+      pluginRuntime: {
+        report: {
+          env: { PROFILE: 'prod', RETRIES: 3, 'bad-key': 'drop' },
+          toolTimeoutMs: 120_000,
+        },
+        'bad/id': { toolTimeoutMs: 10_000 },
+        toolong: { toolTimeoutMs: 2_147_483_648 },
+        fractional: { toolTimeoutMs: 1.5 },
+        empty: { env: { 'bad-key': 'drop' }, toolTimeoutMs: 0 },
+      },
+    }]));
+    expect(config.pluginRuntime).toEqual({
+      report: { env: { PROFILE: 'prod', RETRIES: '3' }, toolTimeoutMs: 120_000 },
+    });
   });
 
   it('parseBotConfigsFromText leaves globalGrants undefined when absent / all-invalid / non-array', () => {
@@ -395,5 +440,39 @@ describe('bot-registry grant additions', () => {
     }]));
 
     expect(cfgs[0].contentTriggers?.map(t => t.name)).toEqual(['good-regex']);
+  });
+});
+
+describe('bot-registry talker schedule policy (scheduleCreateByTalkers / scheduleTalkerMaxTasks)', () => {
+  it('keeps only an explicit true switch and an integer quota in 1..100', () => {
+    const on = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'ts1', larkAppSecret: 's', scheduleCreateByTalkers: true, scheduleTalkerMaxTasks: 7,
+    }]))[0];
+    expect(on.scheduleCreateByTalkers).toBe(true);
+    expect(on.scheduleTalkerMaxTasks).toBe(7);
+
+    for (const [sw, quota] of [[false, 0], ['true', 101], [undefined, 2.5], [1, '5'], [null, -1]] as const) {
+      const cfg = parseBotConfigsFromText(JSON.stringify([{
+        larkAppId: 'ts2', larkAppSecret: 's', scheduleCreateByTalkers: sw, scheduleTalkerMaxTasks: quota,
+      }]))[0];
+      expect(cfg.scheduleCreateByTalkers).toBeUndefined();
+      expect(cfg.scheduleTalkerMaxTasks).toBeUndefined();
+    }
+    const absent = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'ts3', larkAppSecret: 's' }]))[0];
+    expect(absent.scheduleCreateByTalkers).toBeUndefined();
+    expect(absent.scheduleTalkerMaxTasks).toBeUndefined();
+  });
+});
+
+
+describe('scheduled workflow gate policy parsing', () => {
+  it.each([undefined, false, 'true', 1, null])('only explicit true opts in; %s stays off', value => {
+    const [bot] = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_gate_policy', larkAppSecret: 's', workflowAutoApproveHumanGates: value }]));
+    expect(bot!.workflowAutoApproveHumanGates).toBeUndefined();
+  });
+  it('accepts the boolean opt-in without changing sibling policy', () => {
+    const [bot] = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'cli_gate_policy', larkAppSecret: 's', workflowAutoApproveHumanGates: true }]));
+    expect(bot!.workflowAutoApproveHumanGates).toBe(true);
+    expect(bot!.scheduleCreateByTalkers).toBeUndefined();
   });
 });

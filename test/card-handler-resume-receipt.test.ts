@@ -15,9 +15,11 @@ import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import { activeSessionKey } from '../src/core/types.js';
+import { t } from '../src/i18n/index.js';
 
-const { continuePublishedStreamingCardPinChainMock, deleteMessageMock } = vi.hoisted(() => ({
+const { continuePublishedStreamingCardPinChainMock, deleteMessageMock, scheduleCardPatchMock } = vi.hoisted(() => ({
   continuePublishedStreamingCardPinChainMock: vi.fn(),
+  scheduleCardPatchMock: vi.fn((..._args: unknown[]) => true),
   deleteMessageMock: vi.fn(async () => {}),
 }));
 
@@ -41,6 +43,7 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => {
   return {
     ...actual,
     continuePublishedStreamingCardPinChain: continuePublishedStreamingCardPinChainMock,
+    scheduleCardPatch: scheduleCardPatchMock,
   };
 });
 
@@ -68,6 +71,7 @@ function configureBot(overrides: Record<string, unknown> = {}): void {
     ...overrides,
   }], null, 2));
   process.env.BOTS_CONFIG = cfg;
+  process.env.SESSION_DATA_DIR = dir;
 }
 
 function makeDs(cliId: string, cliSessionId?: string): DaemonSession {
@@ -110,6 +114,8 @@ function resumeAction(): any {
 
 async function fresh() {
   vi.resetModules();
+  const sessionStore = await import('../src/services/session-store.js');
+  sessionStore.init(APP_ID);
   const registry = await import('../src/bot-registry.js');
   const handler = await import('../src/im/lark/card-handler.js');
   const sessionManager = await import('../src/core/session-manager.js');
@@ -134,6 +140,7 @@ afterEach(() => {
   delete process.env.BOTS_CONFIG;
   vi.restoreAllMocks();
   continuePublishedStreamingCardPinChainMock.mockReset();
+  scheduleCardPatchMock.mockClear();
   deleteMessageMock.mockClear();
 });
 
@@ -160,7 +167,82 @@ describe('card-handler resume receipt', () => {
   const repostedCardCount = (sessionReply: ReturnType<typeof vi.fn>): number =>
     sessionReply.mock.calls.filter(c => String(c[1] ?? '').trimStart().startsWith('{')).length;
 
+  const repostedCard = (sessionReply: ReturnType<typeof vi.fn>) => JSON.parse(
+    String(sessionReply.mock.calls.find(c => String(c[1] ?? '').trimStart().startsWith('{'))?.[1]),
+  );
+
+  it.each(['traex', 'claude-code', 'copilot'])('%s resumes without claiming startup before the next message', async cliId => {
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs(cliId, 'native-resume-session');
+    ds.currentTurnTitle = '/compact';
+    mockedResume.mockResolvedValue({ ok: true, ds });
+    const { sessionReply, receipt: receiptDone } = replyWithReceiptBarrier();
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await receiptDone;
+
+    expect(repostedCard(sessionReply).header.title.content).toContain(t('card.status.idle', undefined, 'zh'));
+    expect(ds.worker).toBeNull();
+    expect(ds.lastScreenStatus).toBeUndefined();
+    for (const call of scheduleCardPatchMock.mock.calls) {
+      expect(JSON.parse(String(call[1])).header.title.content).toContain(t('card.status.idle', undefined, 'zh'));
+    }
+  });
+
+  it('does not resurrect a stale working state when the resumed worker is absent', async () => {
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs('traex', 'native-resume-session');
+    ds.lastScreenStatus = 'working';
+    mockedResume.mockResolvedValue({ ok: true, ds });
+    const { sessionReply, receipt: receiptDone } = replyWithReceiptBarrier();
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await receiptDone;
+
+    const card = repostedCard(sessionReply);
+    expect(card.header.title.content).toContain(t('card.status.idle', undefined, 'zh'));
+    expect(JSON.stringify(card)).not.toContain('"action":"stop_turn"');
+    expect(ds.lastScreenStatus).toBe('working');
+  });
+
+  it('preserves a persisted usage limit when the resumed worker is absent', async () => {
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs('claude-code');
+    ds.lastScreenStatus = 'limited';
+    ds.usageLimit = { limited: true, kind: 'usage', retryAtMs: Date.now() + 3_600_000, retryReady: false };
+    mockedResume.mockResolvedValue({ ok: true, ds });
+    const { sessionReply, receipt: receiptDone } = replyWithReceiptBarrier();
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await receiptDone;
+
+    expect(repostedCard(sessionReply).header.title.content).toContain(t('card.status.limited', undefined, 'zh'));
+  });
+
+  it.each(['starting', 'working'] as const)('keeps a remote recovery worker at its live %s state', async status => {
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs('remote-runner');
+    ds.worker = { killed: false } as DaemonSession['worker'];
+    ds.lastScreenStatus = status;
+    mockedResume.mockResolvedValue({ ok: true, ds, recoveryPending: true });
+    const { sessionReply, receipt: receiptDone } = replyWithReceiptBarrier();
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await receiptDone;
+
+    expect(repostedCard(sessionReply).header.title.content).toContain(t(`card.status.${status}`, undefined, 'zh'));
+  });
+
   it('copilot session without a cliSessionId: receipt says the next message starts a fresh session', async () => {
+    configureBot({ suppressResumeSuccessNotice: true });
     const { handler, workerPool, resumeSession: mockedResume } = await fresh();
     const ds = makeDs('copilot');
     mockedResume.mockResolvedValue({ ok: true, ds });
@@ -342,6 +424,39 @@ describe('card-handler resume receipt', () => {
     expect(textReceipt(sessionReply)).toContain('会话已恢复');
   });
 
+  it('reports a remote provider start failure without reposting a live card', async () => {
+    configureBot({ suppressResumeSuccessNotice: true });
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs('remote-runner');
+    mockedResume.mockResolvedValue({ ok: false, error: 'resume_start_failed' });
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+
+    expect(repostedCardCount(sessionReply)).toBe(0);
+    expect(textReceipt(sessionReply)).toContain('恢复进程未能启动');
+    expect(textReceipt(sessionReply)).toContain('仍保持关闭');
+  });
+
+  it('reports remote recovery as started until the provider becomes ready', async () => {
+    configureBot({ disableStreamingCard: true, suppressResumeSuccessNotice: true });
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs('remote-runner');
+    mockedResume.mockResolvedValue({ ok: true, ds, recoveryPending: true });
+    const { sessionReply, receipt: receiptDone } = replyWithReceiptBarrier();
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await receiptDone;
+
+    expect(repostedCardCount(sessionReply)).toBe(0);
+    expect(textReceipt(sessionReply)).toContain('远程恢复已启动');
+    expect(textReceipt(sessionReply)).not.toContain('✅ 会话已恢复');
+  });
+
   it('does not repost a live card when streaming cards are disabled for the chat', async () => {
     configureBot({ noCardChats: [CHAT_ID] });
     const { handler, workerPool, resumeSession: mockedResume } = await fresh();
@@ -356,5 +471,36 @@ describe('card-handler resume receipt', () => {
 
     expect(repostedCardCount(sessionReply)).toBe(0);
     expect(textReceipt(sessionReply)).toContain('会话已恢复');
+  });
+
+  it.each([false, true])('restores an opted-in session without text (cards disabled: %s)', async disableStreamingCard => {
+    configureBot({ suppressResumeSuccessNotice: true, disableStreamingCard });
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    // fresh() resets the module registry, so grab the same logger instance the
+    // freshly imported card-handler uses; its terminal resume log marks the
+    // fire-and-forget card-repost + receipt chain as settled.
+    const { logger: testLogger } = await import('../src/utils/logger.js');
+    const infoSpy = vi.spyOn(testLogger, 'info').mockImplementation(() => undefined);
+    const ds = makeDs('copilot', 'native-session-id');
+    mockedResume.mockResolvedValue({ ok: true, ds });
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await vi.waitFor(() => expect(deleteMessageMock).toHaveBeenCalledWith(APP_ID, 'om_card'));
+    await vi.waitFor(() => expect(
+      infoSpy.mock.calls.some(call => String(call[0] ?? '').includes('Resumed via card button')),
+    ).toBe(true));
+
+    // 静默路径没有文本回执，终态日志不得再带旧的「+ text」措辞（复审 R2 nit）。
+    const resumeLogs = infoSpy.mock.calls
+      .map(call => String(call[0] ?? ''))
+      .filter(message => message.includes('Resumed via card button'));
+    expect(resumeLogs.length).toBeGreaterThan(0);
+    expect(resumeLogs.every(message => !message.includes('+ text'))).toBe(true);
+
+    expect(repostedCardCount(sessionReply)).toBe(disableStreamingCard ? 0 : 1);
+    expect(textReceipt(sessionReply)).toBe('');
   });
 });

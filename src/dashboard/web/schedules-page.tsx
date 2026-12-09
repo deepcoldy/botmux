@@ -1,13 +1,16 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type RefObject,
 } from 'react';
 import { Cron } from 'croner';
+import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useStoreSelector, useT } from './react-hooks.js';
+import { ModalDialog } from './modal-dialog.js';
+import { useStoreSelector, useT, useDashboardLocale } from './react-hooks.js';
 import {
   CreateActionButton,
   DropdownMenu,
@@ -20,10 +23,53 @@ import {
   RefreshIconButton,
 } from './dashboard-components.js';
 import { store } from './store.js';
-import { chatDisplayTitle, loadNameMaps, ui } from './ui.js';
+import { botNameForAppId, chatDisplayTitle, loadNameMaps, ui } from './ui.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
+import { BotSearchPicker } from './bot-search-picker.js';
+import type { BotSearchOption } from './bot-search-model.js';
+import {
+  buildExpressionFromVisual,
+  cloneScheduleName,
+  defaultScheduleBuilderState,
+  filterSchedules,
+  formatScheduleRelativeTime,
+  isOnceScheduleExpired,
+  parseExpressionToVisual,
+  planCloneForwardConfig,
+  previewNextScheduleRuns,
+  reconcileBotSwitchChats,
+  summarizeBatchOutcome,
+  summarizeSchedulePrompt,
+  type ScheduleBuilderMode,
+  type ScheduleBuilderState,
+  type ScheduleFilters,
+  type ScheduleSortKey,
+  type ScheduleStatusFilter,
+  type CloneForwardPlan,
+} from './schedules-helpers.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
+import { fetchWorkCalendars, type WorkCalendarOption } from './work-calendars-api.js';
+
+export {
+  buildExpressionFromVisual,
+  cloneScheduleName,
+  defaultScheduleBuilderState,
+  filterSchedules,
+  formatScheduleRelativeTime,
+  isOnceScheduleExpired,
+  parseExpressionToVisual,
+  planCloneForwardConfig,
+  previewNextScheduleRuns,
+  reconcileBotSwitchChats,
+  summarizeBatchOutcome,
+  summarizeSchedulePrompt,
+  type ScheduleBuilderMode,
+  type ScheduleBuilderState,
+  type ScheduleFilters,
+  type ScheduleSortKey,
+  type ScheduleStatusFilter,
+};
 
 type ScheduleRow = Record<string, any> & {
   id: string;
@@ -34,9 +80,13 @@ type ScheduleRow = Record<string, any> & {
   preconditionSource?: 'inline' | 'file';
   preconditionScript?: string;
   preconditionFilePath?: string;
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
   model?: string;
   reasoningEffort?: string;
 };
+export function scheduleCalendarLabel(id: string, names: Partial<Record<'zh' | 'en', string>> | undefined, locale: 'zh' | 'en'): string {
+  return names?.[locale] ?? names?.zh ?? names?.en ?? id;
+}
 type ScheduleBotOption = {
   larkAppId: string;
   botName?: string;
@@ -44,8 +94,21 @@ type ScheduleBotOption = {
   schedulePreconditionFileRoot?: string | null;
 };
 type ScheduleAction = 'run' | 'pause' | 'resume';
-type ActionFeedback = 'success' | 'error';
-type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'error';
+type ActionFeedback = 'success' | 'error' | 'unconfirmed';
+
+type ScheduleMutationReceipt =
+  | { kind: 'confirmed' }
+  | { kind: 'rejected'; error: string }
+  | { kind: 'unconfirmed' };
+
+async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
+  const body: { ok?: unknown; error?: unknown } | null = await response.json().catch(() => null);
+  if (!response.ok || body?.ok === false) {
+    return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
+  }
+  return { kind: body?.ok === true ? 'confirmed' : 'unconfirmed' };
+}
+type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 type ScheduleTargetRunResult = {
   chatId: string;
   outcome: 'model_dispatched' | 'error';
@@ -54,12 +117,14 @@ type ScheduleTargetRunResult = {
 type ScheduleRunLogEntry = {
   id: string;
   taskId: string;
-  trigger: 'scheduler' | 'dashboard';
+  trigger: 'scheduler' | 'dashboard' | 'message';
+  triggerMessageId?: string;
   startedAt: string;
   finishedAt: string;
   durationMs: number;
   outcome: ScheduleRunOutcome;
-  precondition: 'none' | 'disabled' | 'passed' | 'skipped' | 'error';
+  calendarCheck?: { calendar: string; reason: string; date?: string; timeZone?: string; dayType?: 'workday' | 'restday'; displayNames?: Partial<Record<'zh' | 'en', string>> };
+  precondition: 'not_checked' | 'none' | 'disabled' | 'passed' | 'skipped' | 'error';
   additionalPrompt: boolean;
   errorCode?: string;
   error?: string;
@@ -86,6 +151,7 @@ const SCHEDULE_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ul
 const SCHEDULE_RUN_LOG_PAGE_SIZE = 50;
 const SCHEDULE_RUN_HISTORY_PREVIEW_LIMIT = 50;
 const MAX_SCHEDULE_TARGET_CHATS = 5;
+const SCHEDULE_TOPIC_TITLE_RUNTIME_TEMPLATE = /\{\{owner\}\}|\{\{date(?::[+-]\d+d)?\}\}/;
 const PRECONDITION_SCRIPT_EXAMPLE = String.raw`if test -f /srv/my-service/ready.flag; then
   printf '1\n'
 else
@@ -469,12 +535,6 @@ export function buildSchedulePreconditionFormFields(input: {
   return { ok: true, fields };
 }
 
-export interface ScheduleFilters {
-  q: string;
-  kind: string;
-  enabledOnly: boolean;
-}
-
 export function fmtScheduleDate(s?: string, timeZone?: string): string {
   if (!s) return '—';
   try {
@@ -483,25 +543,12 @@ export function fmtScheduleDate(s?: string, timeZone?: string): string {
   } catch { return s; }
 }
 
-export function filterSchedules(rows: ScheduleRow[], filters: ScheduleFilters): ScheduleRow[] {
-  const q = filters.q.toLowerCase();
-  return rows
-    .filter(s => !filters.kind || s.parsed?.kind === filters.kind)
-    .filter(s => !filters.enabledOnly || s.enabled)
-    .filter(s => !q || JSON.stringify(s).toLowerCase().includes(q))
-    .sort((a, b) => {
-      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-      const aN = a.nextRunAt ? Date.parse(a.nextRunAt) : Infinity;
-      const bN = b.nextRunAt ? Date.parse(b.nextRunAt) : Infinity;
-      return aN - bN;
-    });
-}
-
-type SchedulePlacement = 'chat' | 'thread' | 'new-topic' | 'local';
+type SchedulePlacement = 'chat' | 'thread' | 'new-topic' | 'task' | 'local';
 
 export function scheduleExecutionPlacement(s: ScheduleRow): SchedulePlacement {
   if (s.deliver === 'local') return 'local';
   if (s.executionPosition === 'new-topic') return 'new-topic';
+  if (s.executionPosition === 'task') return s.rootMessageId ? 'thread' : 'task';
   if (s.executionPosition === 'topic') return s.rootMessageId ? 'thread' : 'chat';
   if (s.executionPosition === 'top-level') return 'chat';
   if (s.deliver === 'new-topic') return 'new-topic';
@@ -509,10 +556,32 @@ export function scheduleExecutionPlacement(s: ScheduleRow): SchedulePlacement {
   return s.rootMessageId ? 'thread' : 'chat';
 }
 
+/** Initial edit-form position. Storage identity wins over display placement:
+ * a materialized dedicated-task row projects to 'thread', but initializing the
+ * form to 'topic' would make saving any unrelated field PATCH
+ * executionPosition:'topic' and silently downgrade the dedicated task. */
+export function initialScheduleEditPosition(
+  editing: ScheduleRow | null,
+): 'top-level' | 'topic' | 'new-topic' | 'task' {
+  if (editing?.executionPosition === 'task') return 'task';
+  const placement = editing ? scheduleExecutionPlacement(editing) : 'chat';
+  if (placement === 'thread') return 'topic';
+  if (placement === 'task') return 'task';
+  if (placement === 'new-topic') return 'new-topic';
+  return 'top-level';
+}
+
+function scheduleWorkingDirErrorText(code: unknown, tr: ReturnType<typeof useT>): string | undefined {
+  if (code === 'schedule_working_dir_unavailable') return tr('schedules.form.errWorkingDirUnavailable');
+  if (code === 'invalid_working_dir') return tr('schedules.form.errInvalidWorkingDir');
+  return undefined;
+}
+
 function placementLabel(s: ScheduleRow, tr: ReturnType<typeof useT>): string {
   const placement = scheduleExecutionPlacement(s);
   if (placement === 'local') return tr('schedules.deliveryLocal');
   if (placement === 'new-topic') return tr('schedules.deliveryNewTopic');
+  if (placement === 'task') return tr('schedulePos.webTaskLabel');
   return placement === 'thread'
     ? tr('schedules.deliveryThread')
     : tr('schedules.deliveryTopLevel');
@@ -537,6 +606,7 @@ export function countScheduleRunHistory(
   const counts: Record<ScheduleRunOutcome, number> = {
     model_dispatched: 0,
     precondition_skipped: 0,
+    calendar_skipped: 0,
     error: 0,
   };
   for (const log of logs) counts[log.outcome] += 1;
@@ -582,7 +652,13 @@ export function scheduleRunTargetResults(value: unknown): ScheduleTargetRunResul
 }
 
 function isScheduleRunOutcome(value: unknown): value is ScheduleRunOutcome {
-  return value === 'model_dispatched' || value === 'precondition_skipped' || value === 'error';
+  return value === 'model_dispatched' || value === 'precondition_skipped' || value === 'calendar_skipped' || value === 'error';
+}
+
+function isScheduleRunListEntry(value: unknown): value is ScheduleRunLogEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<ScheduleRunLogEntry>;
+  return typeof entry.id === 'string' && entry.id.length > 0 && isScheduleRunOutcome(entry.outcome);
 }
 
 async function fetchScheduleRunHistoryPreview(
@@ -614,16 +690,11 @@ async function fetchScheduleRunHistoryPreview(
     throw new Error('invalid_response');
   }
   const rawLogs = (body as { logs: unknown[] }).logs;
-  if (rawLogs.some(log => (
-    !log
-    || typeof log !== 'object'
-    || typeof (log as { id?: unknown }).id !== 'string'
-    || !isScheduleRunOutcome((log as { outcome?: unknown }).outcome)
-  ))) {
+  if (!rawLogs.every(isScheduleRunListEntry)) {
     throw new Error('invalid_response');
   }
   return {
-    logs: rawLogs as ScheduleRunLogEntry[],
+    logs: rawLogs,
     total: Math.max(0, Math.floor((body as { total: number }).total)),
   };
 }
@@ -653,17 +724,20 @@ function ScheduleRunLogDialog(props: {
   onClose(): void;
 }) {
   const { open, schedule, scheduleTimeZone, tr } = props;
+  const locale = useDashboardLocale();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const activeRequestRef = useRef<AbortController | null>(null);
   const [logs, setLogs] = useState<ScheduleRunLogEntry[]>([]);
   const [total, setTotal] = useState(0);
+  const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  type LoadMode = 'initial' | 'refresh' | 'more';
+  const [error, setError] = useState<{ message: string; mode: LoadMode } | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -674,6 +748,7 @@ function ScheduleRunLogDialog(props: {
         closeButtonRef.current?.focus();
         setLogs([]);
         setTotal(0);
+        setNextOffset(0);
         setHasMore(false);
         setSelectedId(null);
         setError(null);
@@ -691,9 +766,9 @@ function ScheduleRunLogDialog(props: {
     };
   }, [open, schedule?.id]);
 
-  async function loadLogs(mode: 'initial' | 'refresh' | 'more'): Promise<void> {
+  async function loadLogs(mode: LoadMode): Promise<void> {
     if (!schedule) return;
-    const offset = mode === 'more' ? logs.length : 0;
+    const offset = mode === 'more' ? nextOffset : 0;
     const controller = new AbortController();
     activeRequestRef.current?.abort();
     activeRequestRef.current = controller;
@@ -711,31 +786,36 @@ function ScheduleRunLogDialog(props: {
       if (!response.ok) {
         throw new Error(body?.error || `HTTP ${response.status}`);
       }
-      if (!body || !Array.isArray(body.logs)) {
+      if (!body || !Array.isArray(body.logs) || !body.logs.every(isScheduleRunListEntry)) {
         throw new Error(tr('schedules.logs.invalidResponse'));
       }
       if (activeRequestRef.current !== controller) return;
 
       const nextLogs = body.logs;
       const nextTotal = Number.isFinite(body.total) ? body.total : offset + nextLogs.length;
+      const consumed = offset + nextLogs.length;
       const nextHasMore = typeof body.hasMore === 'boolean'
         ? body.hasMore
-        : offset + nextLogs.length < nextTotal;
-      if (mode === 'more') {
-        setLogs(current => {
-          const existing = new Set(current.map(entry => entry.id));
-          return [...current, ...nextLogs.filter(entry => !existing.has(entry.id))];
-        });
-      } else {
-        setLogs(nextLogs);
-        setSelectedId(nextLogs[0]?.id ?? null);
+        : consumed < nextTotal;
+      if (nextHasMore && consumed === offset) throw new Error(tr('schedules.logs.invalidResponse'));
+      setLogs(current => {
+        const entries = new Map((mode === 'more' ? current : []).map(entry => [entry.id, entry]));
+        for (const entry of nextLogs) {
+          if (!entries.has(entry.id)) entries.set(entry.id, entry);
+        }
+        return [...entries.values()];
+      });
+      if (mode !== 'more') {
+        setSelectedId(current =>
+          nextLogs.some(entry => entry.id === current) ? current : nextLogs[0]?.id ?? null);
       }
       setTotal(nextTotal);
+      setNextOffset(consumed);
       setHasMore(nextHasMore);
     } catch (loadError) {
       if (loadError instanceof DOMException && loadError.name === 'AbortError') return;
       if (activeRequestRef.current !== controller) return;
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      setError({ message: loadError instanceof Error ? loadError.message : String(loadError), mode });
     } finally {
       if (activeRequestRef.current === controller) {
         setLoading(false);
@@ -766,11 +846,13 @@ function ScheduleRunLogDialog(props: {
 
   function outcomeLabel(outcome: ScheduleRunLogEntry['outcome']): string {
     if (outcome === 'model_dispatched') return tr('schedules.logs.outcomeDispatched');
+    if (outcome === 'calendar_skipped') return tr('schedules.logs.outcomeCalendarSkipped');
     if (outcome === 'precondition_skipped') return tr('schedules.logs.outcomeSkipped');
     return tr('schedules.logs.outcomeError');
   }
 
   function preconditionLabel(precondition: ScheduleRunLogEntry['precondition']): string {
+    if (precondition === 'not_checked') return tr('schedules.logs.preconditionNotChecked');
     if (precondition === 'none') return tr('schedules.logs.preconditionNone');
     if (precondition === 'disabled') return tr('schedules.logs.preconditionDisabled');
     if (precondition === 'passed') return tr('schedules.logs.preconditionPassed');
@@ -827,9 +909,9 @@ function ScheduleRunLogDialog(props: {
             <div className="schedule-run-log-alert" role="alert">
               <div>
                 <strong>{tr('schedules.logs.loadFailed')}</strong>
-                <span>{error}</span>
+                <span>{error.message}</span>
               </div>
-              <button type="button" onClick={() => void loadLogs(logs.length ? 'refresh' : 'initial')}>
+              <button type="button" onClick={() => void loadLogs(error.mode)}>
                 {tr('schedules.logs.retry')}
               </button>
             </div>
@@ -879,7 +961,7 @@ function ScheduleRunLogDialog(props: {
                   <button
                     type="button"
                     className="schedule-run-log-more"
-                    disabled={loadingMore}
+                    disabled={loading || refreshing || loadingMore}
                     onClick={() => void loadLogs('more')}
                   >
                     {loadingMore ? tr('schedules.logs.loadingMore') : tr('schedules.logs.loadMore')}
@@ -899,12 +981,15 @@ function ScheduleRunLogDialog(props: {
                         {outcomeLabel(selected.outcome)}
                       </strong>
                     </header>
+                    {selected.calendarCheck ? <p>{tr('schedules.form.calendar')}: {scheduleCalendarLabel(selected.calendarCheck.calendar, selected.calendarCheck.displayNames, locale)} · {tr(`schedules.calendarDayType.${selected.calendarCheck.dayType ?? 'workday'}`)} · {selected.calendarCheck.date} · {selected.calendarCheck.timeZone} · {tr(`schedules.calendarReason.${selected.calendarCheck.reason}`)}</p> : null}
                     <dl className="schedule-run-log-facts">
                       <div>
                         <dt>{tr('schedules.logs.trigger')}</dt>
                         <dd>{selected.trigger === 'dashboard'
                           ? tr('schedules.logs.triggerDashboard')
-                          : tr('schedules.logs.triggerScheduler')}</dd>
+                          : selected.trigger === 'message'
+                            ? `${tr('schedules.logs.triggerMessage')}${selected.triggerMessageId ? ` · ${selected.triggerMessageId}` : ''}`
+                            : tr('schedules.logs.triggerScheduler')}</dd>
                       </div>
                       <div>
                         <dt>{tr('schedules.logs.duration')}</dt>
@@ -996,7 +1081,7 @@ function ScheduleRunLogDialog(props: {
 // 中文自然语言。服务端仍是最终校验者。
 
 type ScheduleCheck =
-  | { ok: true; preview?: string }
+  | { ok: true; preview?: string; usesHostClock?: true }
   | { ok: false; error: string };
 
 const CRON_TEMPLATES: Array<{ label: string; expr: string }> = [
@@ -1011,6 +1096,39 @@ const DURATION_UNIT_MS: Record<string, number> = {
   h: 3_600_000,
   d: 86_400_000,
 };
+
+/** Date 忽略括号里的说明；从末尾跳过连续或嵌套的说明，保留括号前的时区。 */
+function withoutTrailingDateComments(input: string): string {
+  let end = input.length;
+  let depth = 0;
+  while (end > 0) {
+    const char = input[end - 1]!;
+    if (char === ')') depth++;
+    else if (char === '(' && depth > 0) depth--;
+    else if (depth === 0 && char.trim()) break;
+    end--;
+  }
+  return input.slice(0, end);
+}
+
+/** 调用前已验证 Date 可解析；分类需与宿主 parseSchedule 的 ISO/旧式日期语义一致。 */
+export function scheduleInputHasInstant(raw: string): boolean {
+  const input = raw.trim();
+  const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+  if (isoDate.test(input)) return true;
+
+  // 规范化顺序与 Date 的后缀解析对齐：先剥末尾括号说明，再去末尾 meridiem
+  // （AM/PM 可能出现在时区之后，如 `10:00 PST PM`、`GMT+0800 (c) PM`），
+  // 最后再剥一次因去掉 meridiem 而暴露到末尾的括号说明。
+  let core = withoutTrailingDateComments(input);
+  core = core.replace(/\s*[APap]\.?[Mm]\.?\s*$/, '').trim();
+  core = withoutTrailingDateComments(core);
+
+  // 纯日期后有注解时，Date 改走旧式本地日期解析，末尾的日（如 -15）仍属于日期。
+  if (isoDate.test(core)) return false;
+  return /(?:^|[^a-z])(?:Z|GMT|UTC|UT|[ECMP][SD]T)$/i.test(core)
+    || /[+-]\d{1,2}(?::?\d{2})?$/.test(core);
+}
 
 export function checkSchedule(
   input: string,
@@ -1043,10 +1161,12 @@ export function checkSchedule(
     return { ok: true, preview: fmtScheduleDate(new Date(Date.now() + ms).toISOString(), timeZone) };
   }
 
-  // ISO 时间戳 — one-shot
+  // A date alone is UTC. An unqualified date + time is parsed in the daemon's
+  // host zone, which may differ from both the browser and scheduleTimeZone.
   if (/^\d{4}-\d{2}-\d{2}(T| |$)/.test(s)) {
     const dt = new Date(s);
     if (!isNaN(dt.getTime())) {
+      if (!scheduleInputHasInstant(s)) return { ok: true, usesHostClock: true };
       return { ok: true, preview: fmtScheduleDate(dt.toISOString(), timeZone) };
     }
   }
@@ -1087,7 +1207,7 @@ function scheduleRunHistoryLabel(
     shown: displayed.length,
     total: preview.total,
     dispatched: counts.model_dispatched,
-    skipped: counts.precondition_skipped,
+    skipped: counts.precondition_skipped + counts.calendar_skipped,
     failed: counts.error,
   });
 }
@@ -1123,19 +1243,48 @@ function ScheduleRowCard(props: {
   scheduleTimeZone?: string;
   pending: string | null;
   feedback: Record<string, ActionFeedback>;
+  selected?: boolean;
+  batchBusy?: boolean;
   tr: ReturnType<typeof useT>;
+  onToggleSelect?(id: string, checked: boolean): void;
   onAction(id: string, op: ScheduleAction): void;
   onOpenLogs(schedule: ScheduleRow, trigger: HTMLButtonElement): void;
+  onClone(schedule: ScheduleRow): void;
   onEdit(schedule: ScheduleRow): void;
   onDelete(schedule: ScheduleRow): void;
 }) {
   const { schedule: s, scheduleTimeZone, tr } = props;
+  const locale = useDashboardLocale();
   const chatPresentation = scheduleChatPresentation(s, tr);
   const kind = String(s.parsed?.kind ?? 'unknown');
   const toggleOp: ScheduleAction = s.enabled ? 'pause' : 'resume';
   const toggleKey = `${s.id}:${toggleOp}`;
   const runKey = `${s.id}:run`;
   const repeat = formatScheduleRepeat(s.repeat);
+  const promptSummary = summarizeSchedulePrompt(s.prompt);
+  const hasError = s.lastStatus === 'error';
+  const nextFull = fmtScheduleDate(s.nextRunAt, scheduleTimeZone);
+  const lastFull = fmtScheduleDate(s.lastRunAt, scheduleTimeZone);
+  // Pausing keeps the task's last computed nextRunAt (the scheduler does not
+  // advance it while disabled), so a stale past timestamp on a paused row must
+  // not be labelled "overdue"; show the absolute planned time instead.
+  const nextRel = s.enabled
+    ? formatScheduleRelativeTime(s.nextRunAt, Date.now(), locale, 'future')
+    : nextFull;
+  const lastRel = formatScheduleRelativeTime(s.lastRunAt, Date.now(), locale, 'past');
+  const calendarLabel = s.calendar
+    ? scheduleCalendarLabel(s.calendar, s.calendarCheck?.displayNames ?? s.lastCalendarCheck?.displayNames, locale)
+    : '';
+  const calendarDayLabel = s.calendar
+    ? tr(`schedules.calendarDayType.${s.calendarDayType ?? 'workday'}`)
+    : '';
+  const calendarTooltip = s.calendar
+    ? [
+        `${tr('schedules.form.calendar')}: ${calendarLabel} · ${calendarDayLabel}`,
+        s.nextEligibleRunAt ? `${tr('schedules.calendarNext')}: ${fmtScheduleDate(s.nextEligibleRunAt, scheduleTimeZone)}` : '',
+        s.calendarCheck?.reason ? tr(`schedules.calendarReason.${s.calendarCheck.reason}`) : '',
+      ].filter(Boolean).join('\n')
+    : undefined;
   const [runHistory, setRunHistory] = useState<ScheduleRunHistoryPreview | null>(null);
   const displayedRunHistory = runHistory
     ? scheduleRunHistoryForBackdrop(runHistory.logs)
@@ -1180,7 +1329,7 @@ function ScheduleRowCard(props: {
   return (
     <OverviewListItem
       kind="schedule"
-      className="schedule-list-row"
+      className={`schedule-list-row${props.selected ? ' is-selected' : ''}${hasError ? ' has-error' : ''}`}
       data-id={s.id}
       title={runHistoryLabel}
     >
@@ -1193,16 +1342,52 @@ function ScheduleRowCard(props: {
       ) : null}
       <OverviewListMain>
         <div className="schedule-row-head">
+          {props.onToggleSelect ? (
+            <label className="schedule-row-select" title={tr('schedules.batch.selectRow')}>
+              <input
+                type="checkbox"
+                checked={Boolean(props.selected)}
+                disabled={props.batchBusy}
+                aria-label={tr('schedules.batch.selectRowNamed', { name: s.name ?? s.id })}
+                onChange={event => props.onToggleSelect?.(s.id, event.currentTarget.checked)}
+              />
+            </label>
+          ) : null}
           <b>{s.name ?? s.id}</b>
           <span className={`schedule-state ${s.enabled ? 'enabled' : 'paused'}`}>
             {s.enabled ? tr('schedules.enabled') : tr('schedules.paused')}
           </span>
+          {hasError ? (
+            <span className="schedule-state error" title={typeof s.lastError === 'string' ? s.lastError : undefined}>
+              {tr('schedules.statusError')}
+            </span>
+          ) : null}
         </div>
         <div className="schedule-row-meta">
-          <span>{s.botName ?? s.larkAppId ?? '-'}</span>
+          <span>{botNameForAppId(s.larkAppId) ?? s.botName ?? s.larkAppId ?? '-'}</span>
           <span>·</span>
           <code>{s.parsed?.display ?? '?'}</code>
+          <span>·</span>
+          <span title={`${tr('schedules.next')}: ${nextFull}`}>{tr('schedules.next')}: {nextRel}</span>
+          <span>·</span>
+          <span title={`${tr('schedules.last')}: ${lastFull}`}>{tr('schedules.last')}: {lastRel}</span>
         </div>
+        {promptSummary ? (
+          <p className="schedule-row-prompt" title={s.prompt}>
+            {promptSummary}
+          </p>
+        ) : null}
+        {hasError && typeof s.lastError === 'string' && s.lastError.trim() ? (
+          <button
+            type="button"
+            className="schedule-row-error"
+            title={s.lastError}
+            onClick={event => props.onOpenLogs(s, event.currentTarget)}
+          >
+            <span aria-hidden="true">⚠</span>
+            <span>{s.lastError.trim()}</span>
+          </button>
+        ) : null}
         <div className="schedule-chip-strip">
           <span>{kind}</span>
           {chatPresentation ? (
@@ -1228,79 +1413,116 @@ function ScheduleRowCard(props: {
                 : tr('schedules.precondition')}
             </span>
           ) : null}
-          <span>{tr('schedules.next')}: {fmtScheduleDate(s.nextRunAt, scheduleTimeZone)}</span>
-          <span>{tr('schedules.last')}: {fmtScheduleDate(s.lastRunAt, scheduleTimeZone)}</span>
+          {s.calendar ? (
+            <span className="schedule-calendar-chip" title={calendarTooltip}>
+              📅 {calendarLabel} · {calendarDayLabel}
+            </span>
+          ) : null}
+          {scheduleSupportLines(s, locale).slice(1).map(line => <span key={line} className="schedule-support-detail">{line}</span>)}
           {repeat !== null ? <span>{tr('schedules.repeat')}: {repeat}</span> : null}
         </div>
       </OverviewListMain>
       <OverviewListTail>
         <div className="schedule-actions">
-          <ActionButton
-            op="run"
-            label={tr('schedules.runNow')}
-            pending={props.pending === runKey}
-            feedback={props.feedback[runKey] ?? null}
-            onClick={() => props.onAction(s.id, 'run')}
-          />
-          <button
-            type="button"
-            className="schedule-action-button schedule-log-button"
-            aria-haspopup="dialog"
-            aria-controls="schedule-run-log-dialog"
-            onClick={event => props.onOpenLogs(s, event.currentTarget)}
-            aria-label={openLogsLabel}
-            title={openLogsLabel}
-          >
-            <span className="schedule-action-label">{tr('schedules.logs.open')}</span>
-          </button>
-          <ScheduleEnabledSwitch
-            checked={Boolean(s.enabled)}
-            pending={props.pending === toggleKey}
-            feedback={props.feedback[toggleKey] ?? null}
-            tr={tr}
-            onClick={() => props.onAction(s.id, toggleOp)}
-          />
-          <button
-            type="button"
-            className="schedule-action-button schedule-edit-button"
-            onClick={() => props.onEdit(s)}
-            title={tr('schedules.edit')}
-          >
-            <span className="schedule-action-label">{tr('schedules.edit')}</span>
-          </button>
-          <button
-            type="button"
-            className="schedule-action-button schedule-delete-button"
-            onClick={() => props.onDelete(s)}
-            title={tr('schedules.delete')}
-          >
-            <span className="schedule-action-label">{tr('schedules.delete')}</span>
-          </button>
+          <div className="schedule-actions-group">
+            <ActionButton
+              op="run"
+              label={s.lastStatus === 'running' ? tr('schedules.running') : tr('schedules.runNow')}
+              pending={props.pending === runKey}
+              disabled={s.lastStatus === 'running' || props.batchBusy}
+              feedback={props.feedback[runKey] ?? null}
+              onClick={() => props.onAction(s.id, 'run')}
+            />
+            <button
+              type="button"
+              className="schedule-action-button schedule-log-button"
+              aria-haspopup="dialog"
+              aria-controls="schedule-run-log-dialog"
+              onClick={event => props.onOpenLogs(s, event.currentTarget)}
+              aria-label={openLogsLabel}
+              title={openLogsLabel}
+            >
+              <span className="schedule-action-label">{tr('schedules.logs.open')}</span>
+            </button>
+            <ScheduleEnabledSwitch
+              checked={Boolean(s.enabled)}
+              pending={props.pending === toggleKey}
+              feedback={props.feedback[toggleKey] ?? null}
+              tr={tr}
+              onClick={() => props.onAction(s.id, toggleOp)}
+            />
+          </div>
+          <div className="schedule-actions-group schedule-actions-secondary">
+            <button
+              type="button"
+              className="schedule-action-button schedule-clone-button"
+              data-action="clone-schedule"
+              disabled={props.batchBusy}
+              onClick={() => props.onClone(s)}
+              title={tr('schedules.clone')}
+            >
+              <span className="schedule-action-label">{tr('schedules.clone')}</span>
+            </button>
+            <button
+              type="button"
+              className="schedule-action-button schedule-edit-button"
+              disabled={props.batchBusy}
+              onClick={() => props.onEdit(s)}
+              title={tr('schedules.edit')}
+            >
+              <span className="schedule-action-label">{tr('schedules.edit')}</span>
+            </button>
+            <span className="schedule-actions-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="schedule-action-button schedule-delete-button"
+              disabled={props.batchBusy}
+              onClick={() => props.onDelete(s)}
+              title={tr('schedules.delete')}
+            >
+              <span className="schedule-action-label">{tr('schedules.delete')}</span>
+            </button>
+          </div>
         </div>
       </OverviewListTail>
     </OverviewListItem>
   );
 }
 
-function SchedulesPage() {
+export function SchedulesPage() {
   const tr = useT();
-  const { scheduleRows, scheduleTimeZone } = useStoreSelector(snapshot => ({
+  const { scheduleRows, scheduleTimeZone, schedulesReady } = useStoreSelector(snapshot => ({
     scheduleRows: [...snapshot.schedules.values()] as ScheduleRow[],
     scheduleTimeZone: snapshot.scheduleTimeZone,
+    schedulesReady: snapshot.schedulesReady,
   }));
-  const [filters, setFilters] = useState<ScheduleFilters>({ q: '', kind: '', enabledOnly: false });
+  const [filters, setFilters] = useState<ScheduleFilters>({
+    q: '',
+    kind: '',
+    enabledOnly: false,
+    status: 'all',
+    botAppId: '',
+    sort: 'next_run',
+  });
   const [pending, setPending] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Record<string, ActionFeedback>>({});
   const feedbackTimers = useRef(new Map<string, number>());
   const [formOpen, setFormOpen] = useState(false);
+  const [formMode, setFormMode] = useState<'create' | 'edit' | 'clone'>('create');
   const [editing, setEditing] = useState<ScheduleRow | null>(null);
+  const [cloning, setCloning] = useState<ScheduleRow | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   // 每次打开表单时递增，强制 ScheduleFormModal 重挂载以重置全部表单状态
   const [formNonce, setFormNonce] = useState(0);
+  const formGeneration = useRef(0);
+  const savesInFlight = useRef(new Set<string | null>());
+  const [savingScheduleIds, setSavingScheduleIds] = useState<ReadonlySet<string | null>>(new Set());
   const [bots, setBots] = useState<ScheduleBotOption[]>([]);
-  const [, setNameMapsVersion] = useState(0);
+  const [nameMapsVersion, setNameMapsVersion] = useState(0);
   const [logSchedule, setLogSchedule] = useState<ScheduleRow | null>(null);
   const logTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
 
   useEffect(() => {
     fetch('/api/bots')
@@ -1315,14 +1537,74 @@ function SchedulesPage() {
     void loadNameMaps().then(() => setNameMapsVersion(version => version + 1));
   }, []);
 
-  const rows = useMemo(
-    () => filterSchedules(scheduleRows, filters),
-    [scheduleRows, filters],
+  const botFilterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const bot of bots) {
+      map.set(bot.larkAppId, bot.botName || botNameForAppId(bot.larkAppId) || bot.larkAppId);
+    }
+    for (const row of scheduleRows) {
+      if (row.larkAppId && !map.has(row.larkAppId)) {
+        map.set(row.larkAppId, botNameForAppId(row.larkAppId) || row.botName || row.larkAppId);
+      }
+    }
+    return [
+      { value: '', label: tr('schedules.allBots') },
+      ...[...map.entries()]
+        .sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))
+        .map(([value, label]) => ({ value, label })),
+    ];
+  }, [bots, scheduleRows, nameMapsVersion, tr]);
+
+  const errorCount = useMemo(
+    () => scheduleRows.filter(s => s.lastStatus === 'error').length,
+    [scheduleRows],
   );
+
+  const statusOptions = useMemo(() => [
+    { value: 'all', label: tr('schedules.statusAll') },
+    { value: 'enabled', label: tr('schedules.enabledOnly') },
+    { value: 'paused', label: tr('schedules.statusPausedOnly') },
+    {
+      value: 'error',
+      label: errorCount > 0
+        ? tr('schedules.statusErrorCount', { count: errorCount })
+        : tr('schedules.statusError'),
+    },
+  ], [errorCount, tr]);
+
+  const sortOptions = useMemo(() => [
+    { value: 'next_run', label: tr('schedules.sortNextRun') },
+    { value: 'last_run', label: tr('schedules.sortLastRun') },
+    { value: 'name', label: tr('schedules.sortName') },
+  ], [tr]);
+
+  const rows = useMemo(
+    () => filterSchedules(scheduleRows, filters, {
+      botName: appId => botNameForAppId(appId) ?? bots.find(b => b.larkAppId === appId)?.botName,
+      chatTitle: (chatId, fallback) => chatDisplayTitle({ chatId, chatDisplayName: fallback }),
+    }),
+    [scheduleRows, filters, bots, nameMapsVersion],
+  );
+
+  // Prune selection when tasks disappear from the live store.
+  useEffect(() => {
+    setSelectedIds(current => {
+      if (current.size === 0) return current;
+      const liveIds = new Set(scheduleRows.map(s => s.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (liveIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [scheduleRows]);
 
   useEffect(() => () => {
     feedbackTimers.current.forEach(timer => window.clearTimeout(timer));
     feedbackTimers.current.clear();
+    formGeneration.current += 1;
   }, []);
 
   function showFeedback(key: string, nextFeedback: ActionFeedback): void {
@@ -1347,12 +1629,15 @@ function SchedulesPage() {
     setPending(key);
     try {
       const r = await fetch(`/api/schedules/${encodeURIComponent(id)}/${op}`, { method: 'POST' });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body.ok === false) {
-        throw new Error(`Failed: ${r.status} ${body?.error ?? ''}`.trim());
+      const receipt = await readScheduleMutationReceipt(r);
+      if (receipt.kind === 'rejected') nextFeedback = 'error';
+      if (receipt.kind === 'unconfirmed') {
+        nextFeedback = 'unconfirmed';
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
       }
-    } catch (err) {
-      nextFeedback = 'error';
+    } catch {
+      nextFeedback = 'unconfirmed';
+      toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
       if (op === 'run') {
         const remaining = RUN_ACTION_MIN_PENDING_MS - (performance.now() - startedAt);
@@ -1363,18 +1648,111 @@ function SchedulesPage() {
     }
   }
 
+  function toggleRowSelect(id: string, checked: boolean): void {
+    setSelectedIds(current => {
+      const next = new Set(current);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  const visibleSelectedCount = rows.filter(r => selectedIds.has(r.id)).length;
+  const allVisibleSelected = rows.length > 0 && visibleSelectedCount === rows.length;
+  const selectedRows = scheduleRows.filter(s => selectedIds.has(s.id));
+  const selectedPausedCount = selectedRows.filter(s => !s.enabled).length;
+  const selectedEnabledCount = selectedRows.filter(s => Boolean(s.enabled)).length;
+
+  function toggleSelectAllVisible(): void {
+    setSelectedIds(current => {
+      const next = new Set(current);
+      if (allVisibleSelected) {
+        for (const r of rows) next.delete(r.id);
+      } else {
+        for (const r of rows) next.add(r.id);
+      }
+      return next;
+    });
+  }
+
+  async function handleBatchAction(op: 'resume' | 'pause' | 'delete'): Promise<void> {
+    if (batchBusy) return;
+    const targets = op === 'resume'
+      ? selectedRows.filter(s => !s.enabled)
+      : op === 'pause'
+        ? selectedRows.filter(s => Boolean(s.enabled))
+        : selectedRows;
+    if (targets.length === 0) return;
+
+    if (op === 'delete') {
+      const ok = await confirm({
+        title: tr('schedules.batch.deleteTitle'),
+        message: tr('schedules.batch.deleteConfirm', { count: targets.length }),
+        danger: true,
+        confirmLabel: tr('schedules.batch.delete'),
+      });
+      if (!ok) return;
+    }
+
+    setBatchBusy(true);
+    try {
+      const settled = await Promise.all(targets.map(async s => {
+        try {
+          const response = op === 'delete'
+            ? await fetch(`/api/schedules/${encodeURIComponent(s.id)}`, { method: 'DELETE' })
+            : await fetch(`/api/schedules/${encodeURIComponent(s.id)}/${op}`, { method: 'POST' });
+          const receipt = await readScheduleMutationReceipt(response);
+          return { id: s.id, kind: receipt.kind };
+        } catch {
+          return { id: s.id, kind: 'unconfirmed' as const };
+        }
+      }));
+      const summary = summarizeBatchOutcome(settled);
+      if (summary.rejected === 0 && summary.unconfirmed === 0) {
+        toast(tr('schedules.batch.doneAll', { count: summary.confirmed }), { kind: 'success' });
+        setSelectedIds(new Set());
+      } else {
+        toast(tr('schedules.batch.donePartial', {
+          confirmed: summary.confirmed,
+          failed: summary.rejected + summary.unconfirmed,
+        }), { kind: summary.confirmed > 0 ? 'warning' : 'error' });
+        // Keep only non-confirmed items selected for easy retry.
+        const confirmedIds = new Set(settled.filter(r => r.kind === 'confirmed').map(r => r.id));
+        setSelectedIds(current => {
+          const next = new Set(current);
+          for (const id of confirmedIds) next.delete(id);
+          return next;
+        });
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
   function openCreate(): void {
-    setEditing(null);
-    setFormError(null);
-    setFormNonce(n => n + 1);
-    setFormOpen(true);
+    openForm('create', null);
   }
 
   function openEdit(s: ScheduleRow): void {
-    setEditing(s);
+    openForm('edit', s);
+  }
+
+  function openClone(s: ScheduleRow): void {
+    openForm('clone', s);
+  }
+
+  function openForm(mode: 'create' | 'edit' | 'clone', row: ScheduleRow | null): void {
+    setFormMode(mode);
+    setEditing(mode === 'edit' ? row : null);
+    setCloning(mode === 'clone' ? row : null);
     setFormError(null);
-    setFormNonce(n => n + 1);
+    setFormNonce(++formGeneration.current);
     setFormOpen(true);
+  }
+
+  function closeForm(): void {
+    formGeneration.current += 1;
+    setFormOpen(false);
   }
 
   function openLogs(s: ScheduleRow, trigger: HTMLButtonElement): void {
@@ -1394,15 +1772,28 @@ function SchedulesPage() {
     setPending(key);
     try {
       const r = await fetch(`/api/schedules/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body.ok === false) throw new Error(body?.error ?? `HTTP ${r.status}`);
+      const receipt = await readScheduleMutationReceipt(r);
+      if (receipt.kind === 'rejected') {
+        toast(tr('schedules.deleteFailed'), { kind: 'error' });
+        return;
+      }
+      if (receipt.kind === 'unconfirmed') {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        return;
+      }
       toast(tr('schedules.deleteDone'), { kind: 'success' });
     } catch {
-      toast(tr('schedules.deleteFailed'), { kind: 'error' });
+      toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
       setPending(cur => cur === key ? null : cur);
     }
   }
+
+  const activeSaveKey = formMode === 'edit' && editing
+    ? editing.id
+    : formMode === 'clone' && cloning
+      ? `clone:${cloning.id}`
+      : null;
 
   async function handleSubmit(data: {
     name: string; schedule: string; prompt: string;
@@ -1410,21 +1801,30 @@ function SchedulesPage() {
     preconditionScript?: string | null;
     preconditionFilePath?: string;
     silent: boolean;
-    executionPosition: 'top-level' | 'topic' | 'new-topic';
+    executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
     rootMessageId: string;
     topicTitle: string;
     updateExecutionPosition: boolean;
     chatIds: string[]; larkAppId: string;
-    model: string; reasoningEffort: string;
+    model: string; reasoningEffort: string; calendar: string; calendarDayType: 'workday' | 'restday';
+    workingDir?: string;
+    followActive?: boolean;
   }): Promise<void> {
+    const generation = formGeneration.current;
+    const isEditSubmit = formMode === 'edit' && editing !== null;
+    const isCloneSubmit = formMode === 'clone';
+    const saveKey = activeSaveKey;
+    if (!formOpen || savesInFlight.current.has(saveKey)) return;
+    savesInFlight.current.add(saveKey);
+    setSavingScheduleIds(new Set(savesInFlight.current));
     setFormError(null);
     try {
-      const url = editing ? `/api/schedules/${encodeURIComponent(editing.id)}` : '/api/schedules';
-      const method = editing ? 'PATCH' : 'POST';
+      const url = isEditSubmit ? `/api/schedules/${encodeURIComponent(editing.id)}` : '/api/schedules';
+      const method = isEditSubmit ? 'PATCH' : 'POST';
       // The owning bot remains immutable after creation. Target groups are
       // editable and are always submitted as an array, including single-group
       // tasks, so the server can preserve one consistent update path.
-      const payload = editing
+      const payload = isEditSubmit
         ? {
             name: data.name,
             schedule: data.schedule,
@@ -1441,12 +1841,17 @@ function SchedulesPage() {
               : {}),
             ...(data.updateExecutionPosition ? {
               executionPosition: data.executionPosition,
-              rootMessageId: data.rootMessageId,
+              // A dedicated task topic owns its root lazily at first fire;
+              // sending the form's retained root would be 400 and could only
+              // adopt a foreign topic into the task.
+              ...(data.executionPosition === 'task' ? {} : { rootMessageId: data.rootMessageId }),
               topicTitle: data.topicTitle,
               chatIds: data.chatIds,
             } : {}),
             // Always submitted, including empty: on the update path an empty
             // string is how the form clears an override back to the bot's.
+            calendar: data.calendar || null,
+            calendarDayType: data.calendar ? data.calendarDayType : null,
             model: data.model,
             reasoningEffort: data.reasoningEffort,
           }
@@ -1465,10 +1870,14 @@ function SchedulesPage() {
               ? { preconditionFilePath: data.preconditionFilePath }
               : {}),
             executionPosition: data.executionPosition,
-            rootMessageId: data.rootMessageId,
+            ...(data.executionPosition === 'task' ? {} : { rootMessageId: data.rootMessageId }),
             topicTitle: data.topicTitle,
             chatIds: data.chatIds,
             larkAppId: data.larkAppId,
+            ...(data.workingDir ? { workingDir: data.workingDir } : {}),
+            ...(data.followActive ? { followActive: true } : {}),
+            calendar: data.calendar || null,
+            calendarDayType: data.calendar ? data.calendarDayType : null,
             model: data.model,
             reasoningEffort: data.reasoningEffort,
           };
@@ -1477,21 +1886,62 @@ function SchedulesPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body.ok === false) {
-        throw new Error(body?.error === 'too_many_target_chats'
-          ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
-          : body?.error ?? `HTTP ${r.status}`);
+      const receipt = await readScheduleMutationReceipt(r);
+      // 代际守卫只阻止旧回执写入「当前」表单（关闭后重开的新草稿）；
+      // 请求并未被取消，旧操作自身的全局结果反馈仍要发出——用户取消的只是表单。
+      const isCurrentGeneration = generation === formGeneration.current;
+      if (receipt.kind === 'unconfirmed') {
+        if (isCurrentGeneration) {
+          setFormError(tr('schedules.form.saveUnconfirmed'));
+        } else {
+          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        }
+        return;
       }
-      setFormOpen(false);
+      if (receipt.kind === 'rejected') {
+        const error = receipt.error;
+        const formMessage = error === 'too_many_target_chats'
+          ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
+          : error === 'multiple_chats_task_unsupported'
+            ? tr('schedulePos.webTaskMultiChatUnsupported')
+            : scheduleWorkingDirErrorText(error, tr) ?? error;
+        if (isCurrentGeneration) {
+          setFormError(formMessage);
+        } else {
+          toast(formMessage, { kind: 'error' });
+        }
+        return;
+      }
+      if (isCurrentGeneration) closeForm();
       toast(
-        editing ? tr('schedules.saved') : tr('schedules.createDone'),
+        isEditSubmit
+          ? tr('schedules.saved')
+          : isCloneSubmit
+            ? tr('schedules.cloneDone')
+            : tr('schedules.createDone'),
         { kind: 'success' },
       );
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : String(err));
+    } catch {
+      if (generation === formGeneration.current) {
+        setFormError(tr('schedules.form.saveUnconfirmed'));
+      } else {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+      }
+    } finally {
+      savesInFlight.current.delete(saveKey);
+      setSavingScheduleIds(new Set(savesInFlight.current));
     }
   }
+
+  const activeBotLabel = botFilterOptions.find(opt => opt.value === (filters.botAppId ?? ''))?.label
+    ?? tr('schedules.allBots');
+  const activeStatusLabel = statusOptions.find(opt => opt.value === (filters.status ?? 'all'))?.label
+    ?? tr('schedules.statusAll');
+  const activeSortLabel = sortOptions.find(opt => opt.value === (filters.sort ?? 'next_run'))?.label
+    ?? tr('schedules.sortNextRun');
+  const hasActiveFilters = Boolean(
+    filters.q.trim() || filters.kind || filters.botAppId || (filters.status && filters.status !== 'all'),
+  );
 
   return (
     <section className="page schedules-page">
@@ -1500,9 +1950,9 @@ function SchedulesPage() {
           <p className="eyebrow">{tr('nav.schedules')}</p>
           <h1>{tr('schedules.title')}</h1>
         </div>
-        <CreateActionButton onClick={openCreate} disabled={bots.length === 0}>{tr('schedules.create')}</CreateActionButton>
+        <CreateActionButton data-action="create-schedule" onClick={openCreate} disabled={!schedulesReady || bots.length === 0}>{tr('schedules.create')}</CreateActionButton>
       </div>
-      <form id="sched-filters" className="filters dashboard-toolbar">
+      <form id="sched-filters" className="filters dashboard-toolbar" onSubmit={e => e.preventDefault()}>
         <input
           type="search"
           name="q"
@@ -1514,7 +1964,18 @@ function SchedulesPage() {
           }}
         />
         <DropdownMenu
+          id="sched-bot-menu"
+          className="dashboard-toolbar-menu"
+          ariaLabel={tr('schedules.allBots')}
+          label={activeBotLabel}
+          value={filters.botAppId ?? ''}
+          searchable
+          options={botFilterOptions}
+          onChange={botAppId => setFilters(f => ({ ...f, botAppId }))}
+        />
+        <DropdownMenu
           id="sched-kind-menu"
+          className="dashboard-toolbar-menu"
           ariaLabel={tr('schedules.anyKind')}
           label={filters.kind || tr('schedules.anyKind')}
           value={filters.kind}
@@ -1526,25 +1987,94 @@ function SchedulesPage() {
           ]}
           onChange={kind => setFilters(f => ({ ...f, kind }))}
         />
-        <label className="filter-toggle">
-          <input
-            type="checkbox"
-            name="enabled"
-            checked={filters.enabledOnly}
-            onChange={event => {
-              const enabledOnly = event.currentTarget.checked;
-              setFilters(f => ({ ...f, enabledOnly }));
-            }}
-          />
-          <span className="filter-toggle-label">{tr('schedules.enabledOnly')}</span>
-          <span className="filter-toggle-switch" aria-hidden="true" />
-        </label>
+        <DropdownMenu
+          id="sched-status-menu"
+          className="dashboard-toolbar-menu"
+          ariaLabel={tr('schedules.statusAll')}
+          label={activeStatusLabel}
+          value={filters.status ?? 'all'}
+          options={statusOptions}
+          onChange={nextStatus => {
+            const status = nextStatus as ScheduleStatusFilter;
+            setFilters(f => ({ ...f, status, enabledOnly: status === 'enabled' }));
+          }}
+        />
+        <DropdownMenu
+          id="sched-sort-menu"
+          className="dashboard-toolbar-menu"
+          ariaLabel={tr('schedules.sortLabel')}
+          label={activeSortLabel}
+          value={filters.sort ?? 'next_run'}
+          options={sortOptions}
+          onChange={nextSort => setFilters(f => ({ ...f, sort: nextSort as ScheduleSortKey }))}
+        />
+        {hasActiveFilters ? (
+          <button
+            type="button"
+            className="schedules-filter-reset"
+            onClick={() => setFilters(f => ({ ...f, q: '', kind: '', enabledOnly: false, status: 'all', botAppId: '' }))}
+          >
+            {tr('schedules.resetFilters')}
+          </button>
+        ) : null}
         <span className="schedules-toolbar-spacer" aria-hidden="true" />
         <span className="schedules-toolbar-count">{rows.length}/{scheduleRows.length}</span>
       </form>
       <section className="overview-block schedules-list-section">
+        {selectedIds.size > 0 ? (
+          <div className="schedules-batch-bar" role="region" aria-label={tr('schedules.batch.barLabel')}>
+            <label className="schedules-batch-select-all">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={batchBusy}
+                onChange={toggleSelectAllVisible}
+              />
+              <span>{tr('schedules.batch.selectedCount', { count: selectedIds.size })}</span>
+            </label>
+            <div className="schedules-batch-actions">
+              <button
+                type="button"
+                className="schedule-action-button"
+                data-batch-op="resume"
+                disabled={batchBusy || selectedPausedCount === 0}
+                onClick={() => void handleBatchAction('resume')}
+              >
+                {tr('schedules.batch.resume', { count: selectedPausedCount })}
+              </button>
+              <button
+                type="button"
+                className="schedule-action-button"
+                data-batch-op="pause"
+                disabled={batchBusy || selectedEnabledCount === 0}
+                onClick={() => void handleBatchAction('pause')}
+              >
+                {tr('schedules.batch.pause', { count: selectedEnabledCount })}
+              </button>
+              <button
+                type="button"
+                className="schedule-action-button schedule-batch-delete-button"
+                data-batch-op="delete"
+                disabled={batchBusy}
+                onClick={() => void handleBatchAction('delete')}
+              >
+                {tr('schedules.batch.delete')}
+              </button>
+              <button
+                type="button"
+                className="schedule-action-button"
+                disabled={batchBusy}
+                onClick={() => setSelectedIds(new Set())}
+              >
+                {tr('schedules.batch.clear')}
+              </button>
+            </div>
+          </div>
+        ) : null}
         <div className="schedules-list-wrap">
-          {rows.length === 0 ? (
+          {!schedulesReady ? (
+            <div id="schedules-tbody" className="empty schedules-list-empty" role="status">{tr('common.loading')}</div>
+          ) : rows.length === 0 ? (
             <div id="schedules-tbody" className="empty schedules-list-empty">{tr('schedules.empty')}</div>
           ) : (
             <OverviewList id="schedules-tbody" className="schedules-list">
@@ -1555,9 +2085,13 @@ function SchedulesPage() {
                   scheduleTimeZone={scheduleTimeZone}
                   pending={pending}
                   feedback={feedback}
+                  selected={selectedIds.has(s.id)}
+                  batchBusy={batchBusy}
                   tr={tr}
+                  onToggleSelect={toggleRowSelect}
                   onAction={(id, op) => void runAction(id, op)}
                   onOpenLogs={openLogs}
+                  onClone={openClone}
                   onEdit={openEdit}
                   onDelete={s => void handleDelete(s)}
                 />
@@ -1575,14 +2109,17 @@ function SchedulesPage() {
         onClose={() => setLogSchedule(null)}
       />
       <ScheduleFormModal
-        key={`${editing?.id ?? 'new'}-${formNonce}`}
+        key={`${formMode}-${editing?.id ?? cloning?.id ?? 'new'}-${formNonce}`}
         open={formOpen}
+        mode={formMode}
         editing={editing}
+        cloning={cloning}
+        saving={savingScheduleIds.has(activeSaveKey)}
         error={formError}
         bots={bots}
         scheduleTimeZone={scheduleTimeZone}
         tr={tr}
-        onClose={() => setFormOpen(false)}
+        onClose={closeForm}
         onSubmit={data => void handleSubmit(data)}
       />
     </section>
@@ -1599,6 +2136,7 @@ function actionLabel(
   if (pending) return op === 'run' ? tr('schedules.running') : tr('schedules.saving');
   if (feedback === 'success') return op === 'run' ? tr('schedules.runDone') : tr('schedules.saved');
   if (feedback === 'error') return tr('schedules.failed');
+  if (feedback === 'unconfirmed') return tr('schedules.unconfirmed');
   return label;
 }
 
@@ -1606,6 +2144,7 @@ function ActionButton(props: {
   op: ScheduleAction;
   label: string;
   pending: boolean;
+  disabled?: boolean;
   feedback: ActionFeedback | null;
   onClick: () => void;
 }) {
@@ -1616,7 +2155,7 @@ function ActionButton(props: {
       type="button"
       className={`schedule-action-button${props.pending ? ' is-pending' : ''}${feedbackClass}`}
       data-op={props.op}
-      disabled={props.pending}
+      disabled={props.pending || props.disabled}
       onClick={props.onClick}
     >
       <span className="schedule-action-label">{actionLabel(props.op, props.label, props.pending, props.feedback, tr)}</span>
@@ -1633,6 +2172,8 @@ function ScheduleEnabledSwitch(props: {
 }) {
   const label = props.feedback === 'error'
     ? props.tr('schedules.failed')
+    : props.feedback === 'unconfirmed'
+      ? props.tr('schedules.unconfirmed')
     : props.checked
       ? props.tr('schedules.enabled')
       : props.tr('schedules.paused');
@@ -1665,7 +2206,7 @@ interface ScheduleFormData {
   preconditionScript?: string | null;
   preconditionFilePath?: string;
   silent: boolean;
-  executionPosition: 'top-level' | 'topic' | 'new-topic';
+  executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
   rootMessageId: string;
   topicTitle: string;
   updateExecutionPosition: boolean;
@@ -1673,12 +2214,139 @@ interface ScheduleFormData {
   larkAppId: string;
   /** Per-task model / effort. `''` means "use the bot's configuration". */
   model: string;
+  calendar: string;
+  calendarDayType: 'workday' | 'restday';
   reasoningEffort: string;
+  /** Clone-only: source custom working dir / dynamic-topic follow carried
+   *  through the existing create DTO when the clone keeps bot/position. */
+  workingDir?: string;
+  followActive?: boolean;
+}
+
+const VISUAL_BUILDER_WEEKDAYS: ReadonlyArray<{ value: number; key: string }> = [
+  { value: 1, key: 'schedules.builder.mon' },
+  { value: 2, key: 'schedules.builder.tue' },
+  { value: 3, key: 'schedules.builder.wed' },
+  { value: 4, key: 'schedules.builder.thu' },
+  { value: 5, key: 'schedules.builder.fri' },
+  { value: 6, key: 'schedules.builder.sat' },
+  { value: 0, key: 'schedules.builder.sun' },
+];
+
+function ScheduleVisualBuilder(props: {
+  state: ScheduleBuilderState;
+  tr: ReturnType<typeof useT>;
+  onChange(next: ScheduleBuilderState): void;
+}) {
+  const { state, tr, onChange } = props;
+  const modes: ReadonlyArray<{ value: ScheduleBuilderMode; label: string }> = [
+    { value: 'daily', label: tr('schedules.builder.modeDaily') },
+    { value: 'weekdays', label: tr('schedules.builder.modeWeekdays') },
+    { value: 'weekly', label: tr('schedules.builder.modeWeekly') },
+    { value: 'interval', label: tr('schedules.builder.modeInterval') },
+    { value: 'once', label: tr('schedules.builder.modeOnce') },
+  ];
+
+  function toggleWeekday(day: number): void {
+    const exists = state.weekdays.includes(day);
+    const nextDays = exists
+      ? state.weekdays.filter(d => d !== day)
+      : [...state.weekdays, day];
+    if (nextDays.length === 0) return;
+    onChange({ ...state, weekdays: nextDays });
+  }
+
+  return (
+    <div className="schedule-visual-builder" data-testid="schedule-visual-builder">
+      <div className="schedule-builder-modes" role="tablist" aria-label={tr('schedules.builder.title')}>
+        {modes.map(m => (
+          <button
+            key={m.value}
+            type="button"
+            role="tab"
+            aria-selected={state.mode === m.value}
+            className={`schedule-builder-mode-btn${state.mode === m.value ? ' is-active' : ''}`}
+            onClick={() => onChange({ ...state, mode: m.value })}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+      <div className="schedule-builder-controls">
+        {(state.mode === 'daily' || state.mode === 'weekdays' || state.mode === 'weekly') ? (
+          <label className="schedule-builder-control">
+            <span>{tr('schedules.builder.time')}</span>
+            <input
+              type="time"
+              value={state.time}
+              onChange={e => onChange({ ...state, time: e.target.value || '09:00' })}
+            />
+          </label>
+        ) : null}
+        {state.mode === 'weekly' ? (
+          <div className="schedule-builder-weekdays" role="group" aria-label={tr('schedules.builder.weekdays')}>
+            {VISUAL_BUILDER_WEEKDAYS.map(day => {
+              const active = state.weekdays.includes(day.value);
+              return (
+                <button
+                  key={day.value}
+                  type="button"
+                  aria-pressed={active}
+                  className={`schedule-builder-day-btn${active ? ' is-active' : ''}`}
+                  onClick={() => toggleWeekday(day.value)}
+                >
+                  {tr(day.key)}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+        {state.mode === 'interval' ? (
+          <div className="schedule-builder-interval">
+            <span>{tr('schedules.builder.every')}</span>
+            <input
+              type="number"
+              min={1}
+              max={999}
+              value={state.intervalValue}
+              aria-label={tr('schedules.builder.intervalValue')}
+              onChange={e => {
+                const parsed = Number.parseInt(e.target.value, 10);
+                onChange({ ...state, intervalValue: Number.isFinite(parsed) && parsed > 0 ? parsed : 1 });
+              }}
+            />
+            <select
+              value={state.intervalUnit}
+              aria-label={tr('schedules.builder.intervalUnit')}
+              onChange={e => onChange({ ...state, intervalUnit: e.target.value as 'm' | 'h' | 'd' })}
+            >
+              <option value="m">{tr('schedules.builder.unitMinute')}</option>
+              <option value="h">{tr('schedules.builder.unitHour')}</option>
+              <option value="d">{tr('schedules.builder.unitDay')}</option>
+            </select>
+          </div>
+        ) : null}
+        {state.mode === 'once' ? (
+          <label className="schedule-builder-control">
+            <span>{tr('schedules.builder.onceAt')}</span>
+            <input
+              type="datetime-local"
+              value={state.onceDateTime}
+              onChange={e => onChange({ ...state, onceDateTime: e.target.value })}
+            />
+          </label>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 export function ScheduleFormModal(props: {
   open: boolean;
+  mode?: 'create' | 'edit' | 'clone';
   editing: ScheduleRow | null;
+  cloning?: ScheduleRow | null;
+  saving?: boolean;
   error: string | null;
   bots: ScheduleBotOption[];
   scheduleTimeZone?: string;
@@ -1686,48 +2354,89 @@ export function ScheduleFormModal(props: {
   onClose(): void;
   onSubmit(data: ScheduleFormData): void;
 }) {
-  const { editing, tr, bots, open, scheduleTimeZone } = props;
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const { editing, cloning, tr, bots, open, scheduleTimeZone } = props;
+  const effectiveMode: 'create' | 'edit' | 'clone' = props.mode
+    ?? (cloning ? 'clone' : editing ? 'edit' : 'create');
+  const isEdit = effectiveMode === 'edit';
+  const isClone = effectiveMode === 'clone';
+  const source = isEdit ? editing : isClone ? (cloning ?? editing) : null;
+
+  const scheduleInputId = useId();
+  const scheduleDescriptionId = `${scheduleInputId}-description`;
+  const locale = useDashboardLocale();
   const chatPickerRef = useRef<HTMLDivElement | null>(null);
   const chatPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const chatSearchRef = useRef<HTMLInputElement | null>(null);
   const preconditionHelpReturnFocusRef = useRef<HTMLButtonElement | null>(null);
   const [preconditionHelpSource, setPreconditionHelpSource] = useState<PreconditionHelpSource | null>(null);
-  const [name, setName] = useState(editing?.name ?? '');
-  const [schedule, setSchedule] = useState(editing?.schedule ?? '');
-  const [prompt, setPrompt] = useState(editing?.prompt ?? '');
-  const initialPrecondition = schedulePreconditionEditorInitialState(editing);
-  const hasExistingPrecondition = initialPrecondition.hasExisting;
-  const initialPreconditionEnabled = initialPrecondition.enabled;
-  const [preconditionEnabled, setPreconditionEnabled] = useState(
-    initialPreconditionEnabled,
+
+  const clonedFromLocal = isClone && source?.deliver === 'local';
+  const localDelivery = isEdit && source?.deliver === 'local';
+  const clonedOnceExpired = isClone && isOnceScheduleExpired(source);
+
+  const initialName = isClone
+    ? cloneScheduleName(source?.name, locale)
+    : (source?.name ?? '');
+  const initialSchedule = source?.schedule ?? '';
+  const initialPrompt = source?.prompt ?? '';
+
+  const rawInitialPrecondition = schedulePreconditionEditorInitialState(source);
+  const preconditionUnreadableOnClone = isClone
+    && rawInitialPrecondition.hasExisting
+    && rawInitialPrecondition.mode === 'keep';
+  const hasExistingPrecondition = isEdit ? rawInitialPrecondition.hasExisting : false;
+  const initialPreconditionEnabled = preconditionUnreadableOnClone
+    ? false
+    : rawInitialPrecondition.enabled;
+  const initialPreconditionMode: PreconditionEditMode = preconditionUnreadableOnClone
+    ? 'inline'
+    : rawInitialPrecondition.mode;
+  const initialPreconditionScript = preconditionUnreadableOnClone ? '' : rawInitialPrecondition.script;
+  const initialPreconditionFilePath = preconditionUnreadableOnClone ? '' : rawInitialPrecondition.filePath;
+
+  const [name, setName] = useState(initialName);
+  const [schedule, setSchedule] = useState(initialSchedule);
+  const [prompt, setPrompt] = useState(initialPrompt);
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [builderState, setBuilderState] = useState<ScheduleBuilderState>(
+    () => parseExpressionToVisual(initialSchedule) ?? defaultScheduleBuilderState(),
   );
-  const [preconditionMode, setPreconditionMode] = useState<PreconditionEditMode>(
-    initialPrecondition.mode,
-  );
-  const [preconditionScript, setPreconditionScript] = useState(initialPrecondition.script);
-  const [preconditionFilePath, setPreconditionFilePath] = useState(initialPrecondition.filePath);
+  const [preconditionEnabled, setPreconditionEnabled] = useState(initialPreconditionEnabled);
+  const [preconditionMode, setPreconditionMode] = useState<PreconditionEditMode>(initialPreconditionMode);
+  const [preconditionScript, setPreconditionScript] = useState(initialPreconditionScript);
+  const [preconditionFilePath, setPreconditionFilePath] = useState(initialPreconditionFilePath);
   const [preconditionError, setPreconditionError] = useState<SchedulePreconditionFormError | null>(null);
   const [preconditionTestPending, setPreconditionTestPending] = useState(false);
   const [preconditionTestResult, setPreconditionTestResult] = useState<SchedulePreconditionTestResult | null>(null);
   const preconditionTestRunningRef = useRef(false);
   const preconditionTestRevisionRef = useRef(0);
-  const [silent, setSilent] = useState(editing?.silent === true);
-  const [model, setModel] = useState(editing?.model ?? '');
-  const [reasoningEffort, setReasoningEffort] = useState<string>(editing?.reasoningEffort ?? '');
-  const [executionPosition, setExecutionPosition] = useState<'top-level' | 'topic' | 'new-topic'>(
-    editing && scheduleExecutionPlacement(editing) === 'thread'
-      ? 'topic'
-      : editing && scheduleExecutionPlacement(editing) === 'new-topic' ? 'new-topic' : 'top-level',
+  const [silent, setSilent] = useState(source?.silent === true);
+  const [calendar, setCalendar] = useState(source?.calendar ?? '');
+  const [calendarDayType, setCalendarDayType] = useState<'workday' | 'restday'>(source?.calendarDayType ?? 'workday');
+  const [calendars, setCalendars] = useState<WorkCalendarOption[]>([]);
+  const [calendarsLoading, setCalendarsLoading] = useState(false);
+  const [calendarsError, setCalendarsError] = useState(false);
+  const [calendarsReload, setCalendarsReload] = useState(0);
+  const [model, setModel] = useState(source?.model ?? '');
+  const [reasoningEffort, setReasoningEffort] = useState<string>(source?.reasoningEffort ?? '');
+  const initialPosition = clonedFromLocal ? 'top-level' : initialScheduleEditPosition(source);
+  const [executionPosition, setExecutionPosition] = useState<'top-level' | 'topic' | 'new-topic' | 'task'>(
+    () => initialPosition,
   );
-  const initialChatIds = scheduleTargetChatIds(editing);
-  const initialTopicChatId = editing && scheduleExecutionPlacement(editing) === 'thread'
+  const initialChatIds = clonedFromLocal ? [] : scheduleTargetChatIds(source);
+  const initialTopicChatId = source && !clonedFromLocal
+    && (scheduleExecutionPlacement(source) === 'thread' || scheduleExecutionPlacement(source) === 'task')
     ? initialChatIds[0] ?? ''
     : '';
-  const [rootMessageId, setRootMessageId] = useState(editing?.rootMessageId ?? '');
-  const [topicTitle, setTopicTitle] = useState(editing?.topicTitle ?? '');
+  const initialRootMessageId = clonedFromLocal ? '' : (source?.rootMessageId ?? '');
+  const initialTopicTitle = source?.topicTitle ?? '';
+  const initialLarkAppId = source?.larkAppId ?? bots[0]?.larkAppId ?? '';
+  const [rootMessageId, setRootMessageId] = useState(initialRootMessageId);
+  const [topicTitle, setTopicTitle] = useState(initialTopicTitle);
   const [chatIds, setChatIds] = useState(initialChatIds);
-  const [larkAppId, setLarkAppId] = useState(editing?.larkAppId ?? bots[0]?.larkAppId ?? '');
+  const [larkAppId, setLarkAppId] = useState(initialLarkAppId);
+  const [droppedChatsOnBotSwitch, setDroppedChatsOnBotSwitch] = useState<string[]>([]);
   const [groups, setGroups] = useState<GroupChat[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(true);
   const [groupsLoadError, setGroupsLoadError] = useState(false);
@@ -1736,19 +2445,100 @@ export function ScheduleFormModal(props: {
   const [chatPickerOpen, setChatPickerOpen] = useState(false);
   const [touched, setTouched] = useState(false);
   const [scheduleTouched, setScheduleTouched] = useState(false);
-  const localDelivery = editing?.deliver === 'local';
+  const hasDynamicTopicTitle = SCHEDULE_TOPIC_TITLE_RUNTIME_TEMPLATE.test(topicTitle);
 
-  // open 时 showModal + 聚焦首个输入；关闭时 close()（Esc/遮罩点击走 onClose）
-  useEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    if (open && !dlg.open) {
-      dlg.showModal();
-      dlg.querySelector<HTMLElement>('input[name="name"]')?.focus();
-    } else if (!open && dlg.open) {
-      dlg.close();
+  const initialAdvancedPopulated = Boolean(
+    source?.silent === true
+    || initialPreconditionEnabled
+    || hasExistingPrecondition
+    || (isClone && rawInitialPrecondition.hasExisting)
+    || (source?.calendar ?? '')
+    || (source?.model ?? '').trim()
+    || (source?.reasoningEffort ?? ''),
+  );
+  const [advancedOpen, setAdvancedOpen] = useState(initialAdvancedPopulated);
+
+  // Snapshot initial values on mount for dirty-check accidental close protection.
+  const initialSnapshotRef = useRef({
+    name: initialName,
+    schedule: initialSchedule,
+    prompt: initialPrompt,
+    larkAppId: initialLarkAppId,
+    chatIds: initialChatIds,
+    executionPosition: initialPosition,
+    rootMessageId: initialRootMessageId,
+    topicTitle: initialTopicTitle,
+    silent: source?.silent === true,
+    preconditionEnabled: initialPreconditionEnabled,
+    preconditionMode: initialPreconditionMode,
+    preconditionScript: initialPreconditionScript,
+    preconditionFilePath: initialPreconditionFilePath,
+    calendar: source?.calendar ?? '',
+    calendarDayType: (source?.calendarDayType ?? 'workday') as 'workday' | 'restday',
+    model: source?.model ?? '',
+    reasoningEffort: source?.reasoningEffort ?? '',
+  });
+  const confirmClosingRef = useRef(false);
+
+  const isDirty = (
+    name !== initialSnapshotRef.current.name
+    || schedule !== initialSnapshotRef.current.schedule
+    || prompt !== initialSnapshotRef.current.prompt
+    || larkAppId !== initialSnapshotRef.current.larkAppId
+    || executionPosition !== initialSnapshotRef.current.executionPosition
+    || rootMessageId !== initialSnapshotRef.current.rootMessageId
+    || topicTitle !== initialSnapshotRef.current.topicTitle
+    || silent !== initialSnapshotRef.current.silent
+    || preconditionEnabled !== initialSnapshotRef.current.preconditionEnabled
+    || preconditionMode !== initialSnapshotRef.current.preconditionMode
+    || preconditionScript !== initialSnapshotRef.current.preconditionScript
+    || preconditionFilePath !== initialSnapshotRef.current.preconditionFilePath
+    || calendar !== initialSnapshotRef.current.calendar
+    || calendarDayType !== initialSnapshotRef.current.calendarDayType
+    || model !== initialSnapshotRef.current.model
+    || reasoningEffort !== initialSnapshotRef.current.reasoningEffort
+    || chatIds.length !== initialSnapshotRef.current.chatIds.length
+    || chatIds.some((id, idx) => id !== initialSnapshotRef.current.chatIds[idx])
+  );
+
+  async function handleRequestClose(): Promise<void> {
+    if (!isDirty || props.saving) {
+      props.onClose();
+      return;
     }
-  }, [open]);
+    if (confirmClosingRef.current) return;
+    confirmClosingRef.current = true;
+    try {
+      const discard = await confirm({
+        title: tr('schedules.form.discardTitle'),
+        message: tr('schedules.form.discardMessage'),
+        danger: true,
+        confirmLabel: tr('schedules.form.discardConfirm'),
+        cancelLabel: tr('schedules.form.discardCancel'),
+      });
+      if (discard) props.onClose();
+    } finally {
+      confirmClosingRef.current = false;
+    }
+  }
+
+  useEffect(() => {
+    if (!open || !larkAppId) return;
+    const controller = new AbortController();
+    setCalendars([]);
+    setCalendarsLoading(true);
+    setCalendarsError(false);
+    fetchWorkCalendars(larkAppId, controller.signal)
+      .then(body => {
+        if (!controller.signal.aborted) {
+          setCalendars(body.calendars);
+          setCalendarsError(!!body.localError);
+        }
+      })
+      .catch(() => { if (!controller.signal.aborted) setCalendarsError(true); })
+      .finally(() => { if (!controller.signal.aborted) setCalendarsLoading(false); });
+    return () => controller.abort();
+  }, [open, larkAppId, calendarsReload]);
 
   useEffect(() => {
     if (!open || !chatPickerOpen) return;
@@ -1773,8 +2563,8 @@ export function ScheduleFormModal(props: {
     };
   }, [open, chatPickerOpen]);
 
-  // 创建和编辑都拉取群列表（30s 缓存，与 Groups 等入口共享），这样编辑时
-  // 可以改选同一 Bot 已加入的其它群；Bot 本身仍保持不可变。
+  // 创建、复制和编辑都拉取群列表（30s 缓存，与 Groups 等入口共享），这样编辑时
+  // 可以改选同一 Bot 已加入的其它群；创建和复制时可自由切换执行 Bot。
   useEffect(() => {
     if (!open || localDelivery) return;
     let cancelled = false;
@@ -1793,14 +2583,30 @@ export function ScheduleFormModal(props: {
   // If the modal opened before /api/bots resolved, default to the first bot
   // once it arrives so the submit button doesn't stay permanently disabled.
   useEffect(() => {
-    if (!editing && !larkAppId && bots.length > 0) {
-      setLarkAppId(bots[0].larkAppId);
+    if (!isEdit && !larkAppId && bots.length > 0) {
+      const firstId = bots[0].larkAppId;
+      setLarkAppId(firstId);
+      if (!initialSnapshotRef.current.larkAppId) {
+        initialSnapshotRef.current.larkAppId = firstId;
+      }
     }
-  }, [editing, larkAppId, bots]);
+  }, [isEdit, larkAppId, bots]);
 
   const check = useMemo(
-    () => schedule.trim() ? checkSchedule(schedule, tr, scheduleTimeZone) : null,
+    () => checkSchedule(schedule, tr, scheduleTimeZone),
     [schedule, tr, scheduleTimeZone],
+  );
+
+  const upcomingRuns = useMemo(
+    () => (check.ok && !check.usesHostClock
+      ? previewNextScheduleRuns(schedule, 5, scheduleTimeZone, undefined, scheduleInputHasInstant)
+      : []),
+    [schedule, check.ok, check.ok ? check.usesHostClock : false, scheduleTimeZone],
+  );
+
+  const botSearchOptions: BotSearchOption[] = useMemo(
+    () => bots.map(b => ({ larkAppId: b.larkAppId, name: b.botName ?? b.larkAppId })),
+    [bots],
   );
 
   // 只列出选中 Bot 已加入的群；编辑任务里不在当前 roster 的既有目标会在
@@ -1822,14 +2628,16 @@ export function ScheduleFormModal(props: {
 
   const groupsHaveMembership = groups.some(g => g.memberBots?.length > 0);
 
-  // 创建时切换 Bot 后只保留新 Bot 已加入的群。编辑时 Bot 不可变，并且任务
-  // 的既有未知目标必须保留，避免 roster 暂时缺失导致一次普通保存意外删群。
+  // 创建/复制时切换 Bot 后只保留新 Bot 已加入的群，并对被移除的群显式告警（不静默丢群）。
   useEffect(() => {
-    if (editing || !larkAppId || !groupsHaveMembership || chatIds.length === 0) return;
+    if (isEdit || !larkAppId || !groupsHaveMembership || chatIds.length === 0) return;
     const allowed = new Set(groupOptions.map(group => group.chatId));
-    const nextChatIds = chatIds.filter(chatId => allowed.has(chatId));
-    if (nextChatIds.length !== chatIds.length) updateChatSelection(nextChatIds);
-  }, [editing, larkAppId, groupsHaveMembership, groupOptions, chatIds]);
+    const { kept, dropped } = reconcileBotSwitchChats(chatIds, allowed);
+    if (dropped.length > 0) {
+      updateChatSelection(kept);
+      setDroppedChatsOnBotSwitch(dropped);
+    }
+  }, [isEdit, larkAppId, groupsHaveMembership, groupOptions, chatIds]);
 
   const selectedUnknownChatIds = chatIds.filter(
     chatId => !groupOptions.some(group => group.chatId === chatId),
@@ -1844,7 +2652,7 @@ export function ScheduleFormModal(props: {
         group.chatId.toLocaleLowerCase().includes(normalizedChatQuery)
         || (group.name ?? chatDisplayTitle({
           chatId: group.chatId,
-          chatDisplayName: editing?.chatId === group.chatId ? editing.chatDisplayName : undefined,
+          chatDisplayName: source?.chatId === group.chatId ? source.chatDisplayName : undefined,
         }) ?? '')
           .toLocaleLowerCase()
           .includes(normalizedChatQuery)
@@ -1855,21 +2663,32 @@ export function ScheduleFormModal(props: {
     selectorOptions.find(group => group.chatId === chatId)?.name
     ?? chatDisplayTitle({
       chatId,
-      chatDisplayName: editing?.chatId === chatId ? editing.chatDisplayName : undefined,
+      chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
     })
     ?? chatId
   ));
-  const scheduleInvalid = scheduleTouched && check !== null && !check.ok;
-  const schedulePreview = check?.ok ? check.preview : undefined;
+  const droppedChatLabels = droppedChatsOnBotSwitch.map(chatId => (
+    groups.find(g => g.chatId === chatId)?.name
+    ?? chatDisplayTitle({
+      chatId,
+      chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
+    })
+    ?? chatId
+  ));
+  const scheduleInvalid = scheduleTouched && !check.ok;
+  const schedulePreview = check.ok ? check.preview : undefined;
   const nameMissing = touched && !name.trim();
   const promptMissing = touched && !prompt.trim();
   const chatMissing = touched && !localDelivery && chatIds.length === 0;
   const chatBindingChanged = chatIds.length !== initialChatIds.length
     || chatIds.some((chatId, index) => chatId !== initialChatIds[index]);
   const chatCountInvalid = !localDelivery && chatIds.length > MAX_SCHEDULE_TARGET_CHATS
-    && (!editing || chatBindingChanged);
+    && (!isEdit || chatBindingChanged);
   const topicChatCountInvalid = !localDelivery
     && executionPosition === 'topic'
+    && chatIds.length > 1;
+  const taskChatCountInvalid = !localDelivery
+    && executionPosition === 'task'
     && chatIds.length > 1;
   const rootMissing = touched
     && !localDelivery
@@ -1877,21 +2696,41 @@ export function ScheduleFormModal(props: {
     && chatIds.length === 1
     && !rootMessageId.trim();
   const selectedBot = bots.find(bot => bot.larkAppId === larkAppId);
-  const rawPreconditionWorkingDir = editing
-    ? editing.workingDir
-    : selectedBot?.scheduleWorkingDir;
-  const preconditionWorkingDir = typeof rawPreconditionWorkingDir === 'string'
-    && rawPreconditionWorkingDir.length > 0
-    ? rawPreconditionWorkingDir
-    : '';
+  const switchedBotFromSource = isClone && Boolean(source?.larkAppId) && larkAppId !== source?.larkAppId;
+  const calendarMissingOnSelectedBot = !calendarsLoading
+    && !calendarsError
+    && Boolean(calendar)
+    && calendars.length > 0
+    && !calendars.some(option => option.id === calendar);
+
+  // Single source of truth for the clone forward-config decision so the
+  // precondition test request and the final POST map directories identically.
+  const cloneForwardPlan = useMemo(
+    () => (isClone ? planCloneForwardConfig(source, { larkAppId, executionPosition }) : null),
+    [isClone, source, larkAppId, executionPosition],
+  );
+
+  // The precondition test must run in the directory the task will actually use:
+  // an edit tests in the stored dir; a clone carries the source dir only when
+  // planCloneForwardConfig preserves it (same bot); otherwise the test sends
+  // the primary chat and the daemon resolves the default, exactly like the
+  // create POST that omits workingDir. A plain create always uses the chat default.
+  const preconditionWorkingDir = isEdit
+    && typeof source?.workingDir === 'string'
+    && source.workingDir.length > 0
+    ? source.workingDir
+    : isClone
+      ? (cloneForwardPlan?.workingDir ?? '')
+      : '';
+  const preconditionChatId = chatIds[0];
   const preconditionTrustedFileRoot = typeof selectedBot?.schedulePreconditionFileRoot === 'string'
     ? selectedBot.schedulePreconditionFileRoot.trim()
     : '';
   const preconditionFileExamplePath = schedulePreconditionFileExamplePath(preconditionTrustedFileRoot);
   const trimmedPreconditionFilePath = preconditionFilePath.trim();
   const preconditionFileSourceChanged = !hasExistingPrecondition
-    || initialPrecondition.mode !== 'file'
-    || trimmedPreconditionFilePath !== initialPrecondition.filePath.trim();
+    || initialPreconditionMode !== 'file'
+    || trimmedPreconditionFilePath !== initialPreconditionFilePath.trim();
   const preconditionFileWillBeEnabled = hasExistingPrecondition
     && !initialPreconditionEnabled
     && preconditionEnabled;
@@ -1913,7 +2752,7 @@ export function ScheduleFormModal(props: {
     : null;
   const preconditionFileMigrationRequired = preconditionMode === 'file'
     && hasExistingPrecondition
-    && initialPrecondition.mode === 'file'
+    && initialPreconditionMode === 'file'
     && !preconditionFileSourceChanged
     && trimmedPreconditionFilePath.length > 0
     && !preconditionFileIsTrusted;
@@ -1942,8 +2781,26 @@ export function ScheduleFormModal(props: {
   const canTestPrecondition = preconditionMode !== 'keep'
     && preconditionTestSourceReady
     && Boolean(larkAppId)
-    && Boolean(preconditionWorkingDir)
+    && Boolean(preconditionWorkingDir || preconditionChatId)
     && !preconditionTestPending;
+  const showPreconditionEditor = preconditionEnabled
+    || hasExistingPrecondition
+    || (isClone && rawInitialPrecondition.hasExisting && !preconditionUnreadableOnClone);
+
+  const advancedSummaryItems = [
+    silent ? tr('schedules.silent') : '',
+    preconditionEnabled
+      ? tr('schedules.precondition')
+      : (hasExistingPrecondition || (isClone && rawInitialPrecondition.hasExisting && !preconditionUnreadableOnClone))
+        ? tr('schedules.preconditionPaused')
+        : '',
+    calendar ? tr('schedules.form.calendar') : '',
+    (model.trim() || reasoningEffort) ? tr('schedules.form.modelOverrideBadge') : '',
+  ].filter(Boolean);
+
+  useEffect(() => {
+    if (displayedPreconditionError) setAdvancedOpen(true);
+  }, [displayedPreconditionError]);
 
   useEffect(() => {
     preconditionTestRevisionRef.current += 1;
@@ -1954,6 +2811,7 @@ export function ScheduleFormModal(props: {
     preconditionScript,
     preconditionFilePath,
     preconditionWorkingDir,
+    preconditionChatId,
     larkAppId,
     open,
   ]);
@@ -1966,13 +2824,15 @@ export function ScheduleFormModal(props: {
     setPreconditionTestResult(null);
     setPreconditionError(null);
     try {
-      const source = preconditionMode === 'inline'
+      const sourcePayload = preconditionMode === 'inline'
         ? { kind: 'inline' as const, script: preconditionScript }
         : { kind: 'file' as const, path: trimmedPreconditionFilePath };
       const response = await fetch('/api/schedules/precondition/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ larkAppId, workingDir: preconditionWorkingDir, source }),
+        body: JSON.stringify(preconditionWorkingDir
+          ? { larkAppId, workingDir: preconditionWorkingDir, source: sourcePayload }
+          : { larkAppId, chatId: preconditionChatId, source: sourcePayload }),
       });
       const body = await response.json().catch(() => ({}));
       if (requestRevision !== preconditionTestRevisionRef.current) return;
@@ -1980,7 +2840,8 @@ export function ScheduleFormModal(props: {
         setPreconditionTestResult({
           outcome: 'error',
           errorCode: typeof body?.errorCode === 'string' ? body.errorCode : `HTTP ${response.status}`,
-          error: typeof body?.error === 'string' ? body.error : tr('schedules.form.preconditionTestUnknownError'),
+          error: (isEdit ? undefined : scheduleWorkingDirErrorText(body?.errorCode, tr))
+            ?? (typeof body?.error === 'string' ? body.error : tr('schedules.form.preconditionTestUnknownError')),
           ...(Number.isFinite(body?.durationMs) ? { durationMs: body.durationMs } : {}),
         });
         return;
@@ -2014,7 +2875,8 @@ export function ScheduleFormModal(props: {
   }
 
   function toggleChat(chatId: string, checked: boolean): void {
-    if (checked && executionPosition === 'topic') {
+    setDroppedChatsOnBotSwitch([]);
+    if (checked && (executionPosition === 'topic' || executionPosition === 'task')) {
       updateChatSelection([chatId]);
       return;
     }
@@ -2023,7 +2885,7 @@ export function ScheduleFormModal(props: {
       : chatIds.filter(value => value !== chatId));
   }
 
-  function updateExecutionPosition(next: 'top-level' | 'topic' | 'new-topic'): void {
+  function updateExecutionPosition(next: 'top-level' | 'topic' | 'new-topic' | 'task'): void {
     setExecutionPosition(next);
     if (
       next === 'topic'
@@ -2032,43 +2894,101 @@ export function ScheduleFormModal(props: {
     ) {
       setRootMessageId('');
     }
+    // Only per-run fresh topics force silent execution off; a dedicated task
+    // topic is a stable session and may run silently.
     if (next === 'new-topic') setSilent(false);
+  }
+
+  function handleVisualBuilderChange(nextState: ScheduleBuilderState): void {
+    setBuilderState(nextState);
+    const expr = buildExpressionFromVisual(nextState);
+    if (expr) {
+      setSchedule(expr);
+      setScheduleTouched(true);
+    }
+  }
+
+  function handleToggleBuilder(): void {
+    setBuilderOpen(prev => {
+      if (!prev) {
+        const parsed = parseExpressionToVisual(schedule);
+        if (parsed) setBuilderState(parsed);
+      }
+      return !prev;
+    });
   }
 
   function handleSubmit(e: React.FormEvent): void {
     e.preventDefault();
+    if (props.saving) return;
     setTouched(true);
     setScheduleTouched(true);
     // 必填内联校验：不静默 return，每个缺字段都有可见红提示
-    if (!editing && !larkAppId) return;
+    if (!isEdit && !larkAppId) return;
     if (!name.trim() || !prompt.trim()) return;
     if (!localDelivery && chatIds.length === 0) return;
     if (chatCountInvalid) return;
     if (!localDelivery && executionPosition === 'topic' && chatIds.length !== 1) return;
     if (!localDelivery && executionPosition === 'topic' && !rootMessageId.trim()) return;
-    if (!canSubmitSchedule(schedule, editing?.schedule, tr, scheduleTimeZone)) return;
-    const precondition = buildSchedulePreconditionFormFields({
-      hasExisting: hasExistingPrecondition,
-      initialEnabled: initialPreconditionEnabled,
-      initialMode: initialPrecondition.mode,
-      initialScript: initialPrecondition.script,
-      initialFilePath: initialPrecondition.filePath,
-      trustedFileRoot: preconditionTrustedFileRoot,
-      enabled: preconditionEnabled,
-      mode: preconditionMode,
-      script: preconditionScript,
-      filePath: preconditionFilePath,
-    });
+    if (!localDelivery && executionPosition === 'task' && chatIds.length !== 1) return;
+    if (!canSubmitSchedule(schedule, isEdit ? editing?.schedule : undefined, tr, scheduleTimeZone)) return;
+
+    // On clone, if the source had a paused non-empty precondition and it stays paused,
+    // still preserve it in the POST payload with preconditionEnabled: false.
+    const clonePausedPrecondition = isClone
+      && !preconditionEnabled
+      && !preconditionUnreadableOnClone
+      && (preconditionMode === 'inline'
+        ? preconditionScript.trim().length > 0
+        : preconditionMode === 'file' && trimmedPreconditionFilePath.length > 0);
+
+    const precondition = clonePausedPrecondition
+      ? buildSchedulePreconditionFormFields({
+          hasExisting: false,
+          initialEnabled: false,
+          initialMode: 'inline',
+          initialScript: '',
+          initialFilePath: '',
+          trustedFileRoot: preconditionTrustedFileRoot,
+          enabled: true,
+          mode: preconditionMode,
+          script: preconditionScript,
+          filePath: preconditionFilePath,
+        })
+      : buildSchedulePreconditionFormFields({
+          hasExisting: hasExistingPrecondition,
+          initialEnabled: isEdit ? initialPreconditionEnabled : false,
+          initialMode: isEdit ? initialPreconditionMode : 'inline',
+          initialScript: isEdit ? initialPreconditionScript : '',
+          initialFilePath: isEdit ? initialPreconditionFilePath : '',
+          trustedFileRoot: preconditionTrustedFileRoot,
+          enabled: preconditionEnabled,
+          mode: preconditionMode,
+          script: preconditionScript,
+          filePath: preconditionFilePath,
+        });
     if (!precondition.ok) {
       setPreconditionError(precondition.error);
+      setAdvancedOpen(true);
       return;
     }
+    const preconditionFields: SchedulePreconditionFormFields = clonePausedPrecondition
+      ? { ...precondition.fields, preconditionEnabled: false }
+      : precondition.fields;
     setPreconditionError(null);
-    props.onSubmit({
+
+    // Clone must not silently create a task with different execution semantics.
+    // Settings the create chain cannot carry (finite repeat / until-done /
+    // notify) or that only survive under the current bot/position choice are
+    // enumerated in an unmissable confirm; the rest ride the existing DTO.
+    // The handler stays synchronous for the normal path; only the gated clone
+    // branches wait on the confirm dialog.
+    const forwardPlan: CloneForwardPlan = cloneForwardPlan ?? { loss: [] };
+    const submitData: ScheduleFormData = {
       name: name.trim(),
       schedule: schedule.trim(),
       prompt,
-      ...precondition.fields,
+      ...preconditionFields,
       silent,
       executionPosition,
       rootMessageId: rootMessageId.trim(),
@@ -2076,42 +2996,99 @@ export function ScheduleFormModal(props: {
       updateExecutionPosition: !localDelivery,
       chatIds,
       larkAppId,
+      calendar: calendar.trim(),
+      calendarDayType,
       model: model.trim(),
       reasoningEffort,
-    });
+      ...(isClone
+        ? { workingDir: forwardPlan.workingDir, followActive: forwardPlan.followActive }
+        : {}),
+    };
+
+    if (forwardPlan.loss.length > 0) {
+      const fieldLabels = forwardPlan.loss
+        .map(key => tr(`schedules.cloneForward.${key}`))
+        .join(locale === 'en' ? ', ' : '、');
+      void confirm({
+        title: tr('schedules.cloneForward.title'),
+        message: tr('schedules.cloneForward.message', { fields: fieldLabels }),
+        confirmLabel: tr('schedules.cloneForward.confirm'),
+        cancelLabel: tr('schedules.cloneForward.cancel'),
+      }).then(accepted => {
+        if (accepted) props.onSubmit(submitData);
+      });
+      return;
+    }
+    props.onSubmit(submitData);
   }
+
+  const modalTitle = isEdit
+    ? tr('schedules.edit')
+    : isClone
+      ? tr('schedules.cloneTitle')
+      : tr('schedules.create');
+  const submitLabel = props.saving
+    ? tr('schedules.saving')
+    : isEdit
+      ? tr('schedules.form.save')
+      : isClone
+        ? tr('schedules.form.createClone')
+        : tr('schedules.form.create');
 
   return (
     <>
-    <dialog
-      ref={dialogRef}
+    <ModalDialog
+      open={open}
       className="schedule-form-dialog"
       onClose={props.onClose}
-      onClick={e => { if (e.target === dialogRef.current) props.onClose(); }}
+      onRequestClose={() => void handleRequestClose()}
+      // 打开后聚焦名称输入；复制模式下自动全选方便改名
+      onOpen={dialog => {
+        const input = dialog.querySelector<HTMLInputElement>('input[name="name"]');
+        input?.focus();
+        if (isClone && typeof input?.select === 'function') input.select();
+      }}
     >
-      <h2>{editing ? tr('schedules.edit') : tr('schedules.create')}</h2>
+      <div className="schedule-form-dialog-content">
+      <div className="schedule-form-header">
+        <h2>{modalTitle}</h2>
+        {isClone && source ? (
+          <p className="schedule-form-clone-banner" role="note">
+            {tr('schedules.cloneBanner', { name: source.name ?? source.id })}
+          </p>
+        ) : null}
+        {clonedFromLocal ? (
+          <p className="schedule-form-notice is-warning" role="status">
+            {tr('schedules.cloneLocalNotice')}
+          </p>
+        ) : null}
+      </div>
       <form onSubmit={handleSubmit} className="schedule-form" noValidate>
-        {!editing ? (
-          <label className="schedule-form-field">
+        <div className="schedule-form-body">
+        {!isEdit ? (
+          <div className="schedule-form-field">
             <span className="schedule-form-label">{tr('schedules.form.bot')}</span>
-            <select
+            <BotSearchPicker
+              id="schedule-form-bot-picker"
+              label={tr('schedules.form.bot')}
+              options={botSearchOptions}
               value={larkAppId}
-              onChange={e => setLarkAppId(e.target.value)}
-              required
-            >
-              {bots.map(b => (
-                <option key={b.larkAppId} value={b.larkAppId}>
-                  {b.botName ?? b.larkAppId}
-                </option>
-              ))}
-            </select>
-          </label>
+              valueLabel={bots.find(b => b.larkAppId === larkAppId)?.botName ?? source?.botName ?? larkAppId}
+              placeholder={tr('schedules.form.botSelectPlaceholder')}
+              searchPlaceholder={tr('schedules.form.botSearchPlaceholder')}
+              emptyLabel={tr('schedules.form.botNoMatch')}
+              onChange={nextAppId => {
+                setDroppedChatsOnBotSwitch([]);
+                setLarkAppId(nextAppId);
+              }}
+            />
+          </div>
         ) : (
           <div className="schedule-form-field">
             <span className="schedule-form-label">{tr('schedules.form.bot')}</span>
             <div className="schedule-form-readonly">
               <strong>{bots.find(bot => bot.larkAppId === larkAppId)?.botName
-                ?? editing.botName
+                ?? editing?.botName
                 ?? larkAppId}</strong>
               <code>{larkAppId}</code>
             </div>
@@ -2119,7 +3096,9 @@ export function ScheduleFormModal(props: {
           </div>
         )}
         <label className="schedule-form-field">
-          <span className="schedule-form-label">{tr('schedules.form.name')}</span>
+          <span className="schedule-form-label">
+            {tr('schedules.form.name')} <i className="req" aria-hidden="true">*</i>
+          </span>
           <input
             type="text"
             name="name"
@@ -2134,7 +3113,9 @@ export function ScheduleFormModal(props: {
           ) : null}
         </label>
         <div className="schedule-form-field">
-          <span className="schedule-form-label">{tr('schedules.form.schedule')}</span>
+          <label className="schedule-form-label" htmlFor={scheduleInputId}>
+            {tr('schedules.form.schedule')} <i className="req" aria-hidden="true">*</i>
+          </label>
           <div className="schedule-templates" role="group" aria-label={tr('schedules.form.templates')}>
             {CRON_TEMPLATES.map(t => (
               <button
@@ -2146,26 +3127,75 @@ export function ScheduleFormModal(props: {
                 {t.label}
               </button>
             ))}
+            <button
+              type="button"
+              className={`schedule-template-chip schedule-builder-toggle${builderOpen ? ' is-active' : ''}`}
+              aria-expanded={builderOpen}
+              onClick={handleToggleBuilder}
+            >
+              {tr('schedules.builder.toggle')}
+            </button>
           </div>
+          {builderOpen ? (
+            <ScheduleVisualBuilder
+              state={builderState}
+              tr={tr}
+              onChange={handleVisualBuilderChange}
+            />
+          ) : null}
           <input
+            id={scheduleInputId}
             type="text"
             value={schedule}
+            aria-describedby={scheduleDescriptionId}
             onChange={e => { setSchedule(e.target.value); setScheduleTouched(true); }}
             placeholder={tr('schedules.form.scheduleHelp')}
             required
             aria-invalid={scheduleInvalid || undefined}
           />
-          {scheduleInvalid && check && !check.ok ? (
-            <small className="schedule-form-error-inline">{check.error}</small>
+          {scheduleInvalid ? (
+            <small id={scheduleDescriptionId} className="schedule-form-error-inline">{check.error}</small>
           ) : schedulePreview ? (
-            <small className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
           ) : (
-            <small className="schedule-form-help">{tr('schedules.form.scheduleHelp')}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-help">
+              {tr(check.ok && check.usesHostClock ? 'schedules.form.hostClockHelp' : 'schedules.form.scheduleHelp')}
+            </small>
           )}
+          {clonedOnceExpired && schedule.trim() === initialSchedule.trim() ? (
+            <p className="schedule-form-notice is-warning" role="status">
+              {tr('schedules.cloneOnceExpiredNotice')}
+            </p>
+          ) : null}
+          {!scheduleInvalid && check.ok && !check.usesHostClock && upcomingRuns.length > 1 ? (
+            <div className="schedule-preview-runs" aria-label={tr('schedules.previewRunsTitle')}>
+              <span className="schedule-preview-runs-label">
+                {tr('schedules.previewRunsCount', { count: upcomingRuns.length })}
+              </span>
+              <ol>
+                {upcomingRuns.map((iso, idx) => (
+                  <li key={`${iso}-${idx}`}>{fmtScheduleDate(iso, scheduleTimeZone)}</li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
         </div>
-        <label className="schedule-form-field">
-          <span className="schedule-form-label">{tr('schedules.form.prompt')} <i className="req" aria-hidden="true">*</i></span>
+        <div className="schedule-form-field">
+          <div className="schedule-prompt-header">
+            <label className="schedule-form-label" htmlFor={`${scheduleInputId}-prompt`}>
+              {tr('schedules.form.prompt')} <i className="req" aria-hidden="true">*</i>
+            </label>
+            <button
+              type="button"
+              className="schedule-prompt-expand-btn"
+              onClick={() => setPromptExpanded(v => !v)}
+            >
+              {promptExpanded ? tr('schedules.form.promptCollapse') : tr('schedules.form.promptExpand')}
+            </button>
+          </div>
           <textarea
+            id={`${scheduleInputId}-prompt`}
+            className={`schedule-prompt-textarea${promptExpanded ? ' is-expanded' : ''}`}
             value={prompt}
             onChange={e => setPrompt(e.target.value)}
             rows={4}
@@ -2177,7 +3207,311 @@ export function ScheduleFormModal(props: {
           ) : (
             <small className="schedule-form-help">{tr('schedules.form.promptHelp')}</small>
           )}
+        </div>
+        {!localDelivery ? (
+          <div className="schedule-form-field">
+            <span className="schedule-form-label">
+              <FieldTitle
+                help={tr('schedules.form.chatBindingHelp')}
+                helpLabel={tr('schedules.form.chatBindingHelp')}
+              >
+                {tr('schedules.form.chatBinding')}
+              </FieldTitle>{' '}
+              <i className="req" aria-hidden="true">*</i>
+            </span>
+            {droppedChatLabels.length > 0 ? (
+              <p className="schedule-form-notice is-warning" role="status">
+                {tr('schedules.cloneChatsDropped', { chats: droppedChatLabels.join('、') })}
+              </p>
+            ) : null}
+            <div
+              className="schedule-chat-picker"
+              ref={chatPickerRef}
+              onBlur={event => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setChatPickerOpen(false);
+              }}
+            >
+              <button
+                type="button"
+                className="schedule-chat-picker-trigger"
+                ref={chatPickerTriggerRef}
+                aria-label={tr('schedules.form.chatBinding')}
+                aria-expanded={chatPickerOpen}
+                aria-controls={chatPickerOpen ? 'schedule-chat-picker-panel' : undefined}
+                aria-invalid={chatMissing || topicChatCountInvalid || taskChatCountInvalid || chatCountInvalid || undefined}
+                aria-describedby={chatCountInvalid ? 'schedule-chat-limit-error' : undefined}
+                title={selectedChatLabels.join('\n')}
+                onClick={() => setChatPickerOpen(value => !value)}
+              >
+                <span className="schedule-chat-picker-summary">
+                  {selectedChatLabels.length > 0
+                    ? selectedChatLabels.join('、')
+                    : tr('schedules.form.chatSelectPlaceholder')}
+                </span>
+                {chatIds.length > 0 ? (
+                  <small>{tr('schedules.form.chatSelectedCount', { count: chatIds.length })}</small>
+                ) : null}
+                <span className="schedule-chat-picker-chevron" aria-hidden="true" />
+              </button>
+              {chatIds.length >= MAX_SCHEDULE_TARGET_CHATS ? (
+                <small className="schedule-form-help">
+                  {tr(chatIds.length > MAX_SCHEDULE_TARGET_CHATS && !chatBindingChanged
+                    ? 'schedules.form.chatLegacyLimitHelp'
+                    : 'schedules.form.chatLimitHelp', { limit: MAX_SCHEDULE_TARGET_CHATS })}
+                </small>
+              ) : null}
+              {chatPickerOpen ? (
+                <div
+                  id="schedule-chat-picker-panel"
+                  className="schedule-chat-picker-panel"
+                  // Keep label/padding clicks inside the focus boundary until the
+                  // label forwards its click to the checkbox; add no extra Tab stop.
+                  tabIndex={-1}
+                >
+                  <input
+                    ref={chatSearchRef}
+                    className="schedule-chat-search"
+                    type="search"
+                    value={chatQuery}
+                    onChange={event => setChatQuery(event.currentTarget.value)}
+                    onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
+                    placeholder={tr('schedules.form.chatSearchPlaceholder')}
+                    aria-label={tr('schedules.form.chatSearchLabel')}
+                  />
+                  {groupsLoading ? (
+                    <small className="schedule-form-help" role="status">{tr('common.loading')}</small>
+                  ) : null}
+                  {groupsLoadError ? (
+                    <div className="schedule-form-help-with-count">
+                      <small className="schedule-form-error-inline" role="alert">
+                        {tr('schedules.form.chatLoadError')}
+                      </small>
+                      <button
+                        type="button"
+                        disabled={groupsLoading}
+                        onClick={() => setGroupsReloadNonce(value => value + 1)}
+                      >
+                        {tr('schedules.form.chatReload')}
+                      </button>
+                    </div>
+                  ) : null}
+                  <div
+                    className="schedule-chat-selector"
+                    role="group"
+                    aria-label={tr('schedules.form.chatBinding')}
+                    aria-invalid={chatMissing || topicChatCountInvalid || taskChatCountInvalid || chatCountInvalid || undefined}
+                    aria-describedby={chatCountInvalid ? 'schedule-chat-limit-error' : undefined}
+                  >
+                    {visibleSelectorOptions.length > 0 ? visibleSelectorOptions.map(group => {
+                      const displayName = group.name ?? chatDisplayTitle({
+                        chatId: group.chatId,
+                        chatDisplayName: source?.chatId === group.chatId
+                          ? source.chatDisplayName
+                          : undefined,
+                      });
+                      return (
+                        <label
+                          key={group.chatId}
+                          className={`schedule-chat-option${group.retained ? ' is-retained' : ''}`}
+                          title={displayName ? `${displayName} · ${group.chatId}` : group.chatId}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={chatIds.includes(group.chatId)}
+                            disabled={!chatIds.includes(group.chatId)
+                              && executionPosition !== 'topic'
+                              && chatIds.length >= MAX_SCHEDULE_TARGET_CHATS}
+                            onChange={event => toggleChat(group.chatId, event.currentTarget.checked)}
+                          />
+                          <span>
+                            <strong>{displayName ?? group.chatId}</strong>
+                            {displayName ? <code>{group.chatId}</code> : null}
+                            {group.retained ? <small>{tr('schedules.form.chatRetained')}</small> : null}
+                          </span>
+                        </label>
+                      );
+                    }) : !groupsLoading && !groupsLoadError ? (
+                      <p className="schedule-chat-selector-empty">
+                        {selectorOptions.length > 0
+                          ? tr('schedules.form.chatNoMatch')
+                          : tr('schedules.form.chatEmpty')}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            {chatMissing ? (
+              <small className="schedule-form-error-inline">{tr('schedules.form.errChatRequired')}</small>
+            ) : chatCountInvalid ? (
+              <small id="schedule-chat-limit-error" className="schedule-form-error-inline" role="alert">
+                {tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })}
+              </small>
+            ) : topicChatCountInvalid ? (
+              <small className="schedule-form-error-inline">{tr('schedules.form.errTopicSingleChat')}</small>
+            ) : taskChatCountInvalid ? (
+              <small className="schedule-form-error-inline">{tr('schedulePos.webTaskMultiChatUnsupported')}</small>
+            ) : null}
+          </div>
+        ) : null}
+        {localDelivery ? (
+          <div className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedules.form.deliver')}</span>
+            <div className="schedule-form-placement">
+              <strong>{tr('schedules.deliveryLocal')}</strong>
+              <small className="schedule-form-help">{tr('schedules.form.localHelp')}</small>
+            </div>
+          </div>
+        ) : (
+          <div className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedules.form.deliver')}</span>
+            <div className="schedule-form-radio-group">
+              <label>
+                <input
+                  type="radio"
+                  name="executionPosition"
+                  value="top-level"
+                  checked={executionPosition === 'top-level'}
+                  onChange={() => updateExecutionPosition('top-level')}
+                />
+                {tr('schedules.deliveryTopLevel')}
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="executionPosition"
+                  value="topic"
+                  checked={executionPosition === 'topic'}
+                  onChange={() => updateExecutionPosition('topic')}
+                />
+                {tr('schedules.deliveryThread')}
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="executionPosition"
+                  value="new-topic"
+                  checked={executionPosition === 'new-topic'}
+                  onChange={() => updateExecutionPosition('new-topic')}
+                />
+                {tr('schedules.deliveryNewTopic')}
+              </label>
+              <label title={chatIds.length > 1 ? tr('schedulePos.webTaskMultiChatUnsupported') : undefined}>
+                <input
+                  type="radio"
+                  name="executionPosition"
+                  value="task"
+                  checked={executionPosition === 'task'}
+                  disabled={chatIds.length > 1}
+                  onChange={() => updateExecutionPosition('task')}
+                />
+                {tr('schedulePos.webTaskLabel')}
+              </label>
+            </div>
+            <small className="schedule-form-help">
+              {executionPosition === 'top-level'
+                ? tr('schedules.form.topLevelHelp')
+                : executionPosition === 'topic'
+                  ? tr('schedules.form.topicHelp')
+                  : executionPosition === 'task'
+                    ? tr('schedulePos.webTaskHint')
+                    : tr('schedules.form.newTopicHelp')}
+            </small>
+          </div>
+        )}
+        {!localDelivery && executionPosition === 'topic' ? (
+          <label className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedules.form.topicRoot')}</span>
+            <input
+              type="text"
+              value={rootMessageId}
+              onChange={e => setRootMessageId(e.target.value)}
+              placeholder="om_..."
+              required
+              aria-invalid={rootMissing || undefined}
+            />
+            {isClone && rootMessageId && rootMessageId === initialRootMessageId ? (
+              <small className="schedule-form-notice is-info">{tr('schedules.cloneTopicReuseNotice')}</small>
+            ) : null}
+            {rootMissing ? (
+              <small className="schedule-form-error-inline">{tr('schedules.form.errRootRequired')}</small>
+            ) : (
+              <small className="schedule-form-help">{tr('schedules.form.topicRootHelp')}</small>
+            )}
+          </label>
+        ) : null}
+        {!localDelivery && executionPosition === 'new-topic' ? (
+          <label className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedules.form.topicTitle')}</span>
+            <input
+              type="text"
+              value={topicTitle}
+              onChange={e => setTopicTitle(e.target.value)}
+              placeholder={tr('schedules.form.topicTitlePlaceholder')}
+              maxLength={200}
+            />
+            <small className="schedule-form-help schedule-form-help-with-count">
+              {tr('schedules.form.topicTitleHelp')}
+              <span>{Array.from(topicTitle).length}/200</span>
+            </small>
+          </label>
+        ) : null}
+        {!localDelivery && executionPosition === 'task' ? (
+          <label className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedulePos.webTaskTitle')}</span>
+            <input
+              type="text"
+              value={topicTitle}
+              onChange={e => setTopicTitle(e.target.value)}
+              placeholder={tr('schedules.form.topicTitlePlaceholder')}
+              maxLength={200}
+            />
+            <small className="schedule-form-help schedule-form-help-with-count">
+              {tr('schedulePos.webTaskTitleHelp')}
+              <span>{Array.from(topicTitle).length}/200</span>
+            </small>
+          </label>
+        ) : null}
+
+        <details className="schedule-advanced-section" open={advancedOpen}>
+          <summary
+            className="schedule-advanced-summary"
+            onClick={event => {
+              event.preventDefault();
+              setAdvancedOpen(v => !v);
+            }}
+          >
+            <span className="schedule-advanced-title">{tr('schedules.form.advancedSection')}</span>
+            {advancedSummaryItems.length > 0 ? (
+              <span className="schedule-advanced-badges">
+                {advancedSummaryItems.join(' · ')}
+              </span>
+            ) : (
+              <span className="schedule-advanced-badges is-empty">
+                {tr('schedules.form.advancedEmpty')}
+              </span>
+            )}
+          </summary>
+          <div className="schedule-advanced-body">
+        <label className="schedule-form-field schedule-form-toggle">
+          <input
+            type="checkbox"
+            checked={silent}
+            onChange={e => setSilent(e.target.checked)}
+          />
+          <span>
+            {tr('schedules.form.silent')}
+            <small className="schedule-form-help">{tr('schedules.form.silentHelp')}</small>
+          </span>
         </label>
+        {(executionPosition === 'new-topic' || executionPosition === 'task') && silent ? (
+          <p className="schedule-form-help">
+            {tr(hasDynamicTopicTitle
+              ? 'schedules.form.silentDynamicTitleConflict'
+              : 'schedules.form.silentNewTopicConflict')}
+          </p>
+        ) : null}
+
         <div className="schedule-form-field schedule-precondition-field">
           <div className="schedule-precondition-header">
             <span className="schedule-form-label">
@@ -2209,18 +3543,24 @@ export function ScheduleFormModal(props: {
             {tr('schedules.form.preconditionEnableHelp')}
           </span>
 
-          {hasExistingPrecondition && initialPrecondition.mode === 'keep' ? (
+          {preconditionUnreadableOnClone ? (
+            <p className="schedule-form-notice is-warning" role="status">
+              {tr('schedules.clonePreconditionUnreadable')}
+            </p>
+          ) : null}
+
+          {hasExistingPrecondition && initialPreconditionMode === 'keep' ? (
             <p className="schedule-precondition-status" role="status">
               {tr('schedules.form.preconditionUnavailableHelp')}
             </p>
           ) : null}
 
-          {preconditionEnabled || hasExistingPrecondition ? (
+          {showPreconditionEditor ? (
             <div className="schedule-precondition-toolbar">
               <fieldset className="schedule-precondition-source">
                 <legend className="schedule-precondition-sr-only">{tr('schedules.form.preconditionSource')}</legend>
                 <div className="schedule-form-radio-group">
-                  {initialPrecondition.mode === 'keep' ? (
+                  {hasExistingPrecondition && initialPreconditionMode === 'keep' ? (
                     <label>
                       <input
                         type="radio"
@@ -2291,7 +3631,7 @@ export function ScheduleFormModal(props: {
             </div>
           ) : null}
 
-          {preconditionEnabled || hasExistingPrecondition ? (
+          {showPreconditionEditor ? (
             <div id="schedule-precondition-panel" className="schedule-precondition-panel">
               {preconditionMode === 'keep' ? (
                 <p className="schedule-form-help" role="note">
@@ -2418,238 +3758,57 @@ export function ScheduleFormModal(props: {
             </small>
           ) : null}
         </div>
-        {!localDelivery ? (
-          <div className="schedule-form-field">
-            <span className="schedule-form-label">
-              <FieldTitle
-                help={tr('schedules.form.chatBindingHelp')}
-                helpLabel={tr('schedules.form.chatBindingHelp')}
-              >
-                {tr('schedules.form.chatBinding')}
-              </FieldTitle>{' '}
-              <i className="req" aria-hidden="true">*</i>
-            </span>
-            <div
-              className="schedule-chat-picker"
-              ref={chatPickerRef}
-              onBlur={event => {
-                if (!event.currentTarget.contains(event.relatedTarget)) setChatPickerOpen(false);
+
+        <fieldset className="schedule-calendar-fields">
+          <legend className="schedule-form-label">{tr('schedules.form.calendar')}</legend>
+          <label className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedules.form.calendarSelect')}</span>
+            <select value={calendar} onChange={e => setCalendar(e.target.value)} disabled={calendarsLoading}>
+              <option value="">{tr('schedules.form.calendarNone')}</option>
+              {calendar && !calendars.some(option => option.id === calendar) ? (
+                <option value={calendar}>{scheduleCalendarLabel(calendar, source?.calendarCheck?.displayNames ?? source?.lastCalendarCheck?.displayNames, locale)}</option>
+              ) : null}
+              {calendars.map(option => <option key={option.id} value={option.id} disabled={!!option.error}>
+                {scheduleCalendarLabel(option.id, option.displayNames, locale)}{option.error ? ` · ${tr('schedules.calendarReason.calendar_invalid')}` : ''}
+              </option>)}
+            </select>
+          </label>
+          {calendarMissingOnSelectedBot ? (
+            <div className="schedule-form-notice is-warning" role="status">
+              <span>{tr('schedules.cloneCalendarMissingNotice')}</span>
+              <button type="button" onClick={() => setCalendar('')}>
+                {tr('schedules.cloneCalendarClear')}
+              </button>
+            </div>
+          ) : null}
+          {calendar ? <>
+            <label className="schedule-form-field">
+              <span className="schedule-form-label">{tr('schedules.form.calendarDayType')}</span>
+              <select value={calendarDayType} onChange={e => setCalendarDayType(e.target.value as 'workday' | 'restday')}>
+                <option value="workday">{tr('schedules.calendarDayType.workday')}</option>
+                <option value="restday">{tr('schedules.calendarDayType.restday')}</option>
+              </select>
+            </label>
+            {calendars.find(option => option.id === calendar)?.coverage ? <small className="schedule-form-help">
+              {tr('schedules.form.calendarCoverage', { start: calendars.find(option => option.id === calendar)!.coverage!.start, end: calendars.find(option => option.id === calendar)!.coverage!.end })}
+            </small> : null}
+          </> : null}
+          {calendarsError ? <div className="schedule-form-help schedule-form-error">{tr('schedules.form.calendarLoadFailed')} <button type="button" onClick={() => setCalendarsReload(value => value + 1)}>{tr('schedules.logs.retry')}</button></div> : null}
+          <small className="schedule-form-help">{tr('schedules.form.calendarHelp')}</small>
+        </fieldset>
+        {switchedBotFromSource && (model.trim() || reasoningEffort) ? (
+          <div className="schedule-form-notice is-warning" role="status">
+            <span>{tr('schedules.cloneModelBotSwitchedNotice')}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setModel('');
+                setReasoningEffort('');
               }}
             >
-              <button
-                type="button"
-                className="schedule-chat-picker-trigger"
-                ref={chatPickerTriggerRef}
-                aria-label={tr('schedules.form.chatBinding')}
-                aria-expanded={chatPickerOpen}
-                aria-controls={chatPickerOpen ? 'schedule-chat-picker-panel' : undefined}
-                aria-invalid={chatMissing || topicChatCountInvalid || chatCountInvalid || undefined}
-                aria-describedby={chatCountInvalid ? 'schedule-chat-limit-error' : undefined}
-                title={selectedChatLabels.join('\n')}
-                onClick={() => setChatPickerOpen(value => !value)}
-              >
-                <span className="schedule-chat-picker-summary">
-                  {selectedChatLabels.length > 0
-                    ? selectedChatLabels.join('、')
-                    : tr('schedules.form.chatSelectPlaceholder')}
-                </span>
-                {chatIds.length > 0 ? (
-                  <small>{tr('schedules.form.chatSelectedCount', { count: chatIds.length })}</small>
-                ) : null}
-                <span className="schedule-chat-picker-chevron" aria-hidden="true" />
-              </button>
-              {chatIds.length >= MAX_SCHEDULE_TARGET_CHATS ? (
-                <small className="schedule-form-help">
-                  {tr(chatIds.length > MAX_SCHEDULE_TARGET_CHATS && !chatBindingChanged
-                    ? 'schedules.form.chatLegacyLimitHelp'
-                    : 'schedules.form.chatLimitHelp', { limit: MAX_SCHEDULE_TARGET_CHATS })}
-                </small>
-              ) : null}
-              {chatPickerOpen ? (
-                <div id="schedule-chat-picker-panel" className="schedule-chat-picker-panel">
-                  <input
-                    ref={chatSearchRef}
-                    className="schedule-chat-search"
-                    type="search"
-                    value={chatQuery}
-                    onChange={event => setChatQuery(event.currentTarget.value)}
-                    onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
-                    placeholder={tr('schedules.form.chatSearchPlaceholder')}
-                    aria-label={tr('schedules.form.chatSearchLabel')}
-                  />
-                  {groupsLoading ? (
-                    <small className="schedule-form-help" role="status">{tr('common.loading')}</small>
-                  ) : null}
-                  {groupsLoadError ? (
-                    <div className="schedule-form-help-with-count">
-                      <small className="schedule-form-error-inline" role="alert">
-                        {tr('schedules.form.chatLoadError')}
-                      </small>
-                      <button
-                        type="button"
-                        disabled={groupsLoading}
-                        onClick={() => setGroupsReloadNonce(value => value + 1)}
-                      >
-                        {tr('schedules.form.chatReload')}
-                      </button>
-                    </div>
-                  ) : null}
-                  <div
-                    className="schedule-chat-selector"
-                    role="group"
-                    aria-label={tr('schedules.form.chatBinding')}
-                    aria-invalid={chatMissing || topicChatCountInvalid || chatCountInvalid || undefined}
-                    aria-describedby={chatCountInvalid ? 'schedule-chat-limit-error' : undefined}
-                  >
-                    {visibleSelectorOptions.length > 0 ? visibleSelectorOptions.map(group => {
-                      const displayName = group.name ?? chatDisplayTitle({
-                        chatId: group.chatId,
-                        chatDisplayName: editing?.chatId === group.chatId
-                          ? editing.chatDisplayName
-                          : undefined,
-                      });
-                      return (
-                        <label
-                          key={group.chatId}
-                          className={`schedule-chat-option${group.retained ? ' is-retained' : ''}`}
-                          title={displayName ? `${displayName} · ${group.chatId}` : group.chatId}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={chatIds.includes(group.chatId)}
-                            disabled={!chatIds.includes(group.chatId)
-                              && executionPosition !== 'topic'
-                              && chatIds.length >= MAX_SCHEDULE_TARGET_CHATS}
-                            onChange={event => toggleChat(group.chatId, event.currentTarget.checked)}
-                          />
-                          <span>
-                            <strong>{displayName ?? group.chatId}</strong>
-                            {displayName ? <code>{group.chatId}</code> : null}
-                            {group.retained ? <small>{tr('schedules.form.chatRetained')}</small> : null}
-                          </span>
-                        </label>
-                      );
-                    }) : !groupsLoading && !groupsLoadError ? (
-                      <p className="schedule-chat-selector-empty">
-                        {selectorOptions.length > 0
-                          ? tr('schedules.form.chatNoMatch')
-                          : tr('schedules.form.chatEmpty')}
-                      </p>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-            {chatMissing ? (
-              <small className="schedule-form-error-inline">{tr('schedules.form.errChatRequired')}</small>
-            ) : chatCountInvalid ? (
-              <small id="schedule-chat-limit-error" className="schedule-form-error-inline" role="alert">
-                {tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })}
-              </small>
-            ) : topicChatCountInvalid ? (
-              <small className="schedule-form-error-inline">{tr('schedules.form.errTopicSingleChat')}</small>
-            ) : null}
+              {tr('schedules.cloneModelReset')}
+            </button>
           </div>
-        ) : null}
-        {localDelivery ? (
-          <div className="schedule-form-field">
-            <span className="schedule-form-label">{tr('schedules.form.deliver')}</span>
-            <div className="schedule-form-placement">
-              <strong>{tr('schedules.deliveryLocal')}</strong>
-              <small className="schedule-form-help">{tr('schedules.form.localHelp')}</small>
-            </div>
-          </div>
-        ) : (
-          <div className="schedule-form-field">
-            <span className="schedule-form-label">{tr('schedules.form.deliver')}</span>
-            <div className="schedule-form-radio-group">
-              <label>
-                <input
-                  type="radio"
-                  name="executionPosition"
-                  value="top-level"
-                  checked={executionPosition === 'top-level'}
-                  onChange={() => updateExecutionPosition('top-level')}
-                />
-                {tr('schedules.deliveryTopLevel')}
-              </label>
-              <label>
-                <input
-                  type="radio"
-                  name="executionPosition"
-                  value="topic"
-                  checked={executionPosition === 'topic'}
-                  onChange={() => updateExecutionPosition('topic')}
-                />
-                {tr('schedules.deliveryThread')}
-              </label>
-              <label>
-                <input
-                  type="radio"
-                  name="executionPosition"
-                  value="new-topic"
-                  checked={executionPosition === 'new-topic'}
-                  onChange={() => updateExecutionPosition('new-topic')}
-                />
-                {tr('schedules.deliveryNewTopic')}
-              </label>
-            </div>
-            <small className="schedule-form-help">
-              {executionPosition === 'top-level'
-                ? tr('schedules.form.topLevelHelp')
-                : executionPosition === 'topic'
-                  ? tr('schedules.form.topicHelp')
-                  : tr('schedules.form.newTopicHelp')}
-            </small>
-          </div>
-        )}
-        {!localDelivery && executionPosition === 'topic' ? (
-          <label className="schedule-form-field">
-            <span className="schedule-form-label">{tr('schedules.form.topicRoot')}</span>
-            <input
-              type="text"
-              value={rootMessageId}
-              onChange={e => setRootMessageId(e.target.value)}
-              placeholder="om_..."
-              required
-              aria-invalid={rootMissing || undefined}
-            />
-            {rootMissing ? (
-              <small className="schedule-form-error-inline">{tr('schedules.form.errRootRequired')}</small>
-            ) : (
-              <small className="schedule-form-help">{tr('schedules.form.topicRootHelp')}</small>
-            )}
-          </label>
-        ) : null}
-        {!localDelivery && executionPosition === 'new-topic' ? (
-          <label className="schedule-form-field">
-            <span className="schedule-form-label">{tr('schedules.form.topicTitle')}</span>
-            <input
-              type="text"
-              value={topicTitle}
-              onChange={e => setTopicTitle(e.target.value)}
-              placeholder={tr('schedules.form.topicTitlePlaceholder')}
-              maxLength={200}
-            />
-            <small className="schedule-form-help schedule-form-help-with-count">
-              {tr('schedules.form.topicTitleHelp')}
-              <span>{Array.from(topicTitle).length}/200</span>
-            </small>
-          </label>
-        ) : null}
-        <label className="schedule-form-field schedule-form-toggle">
-          <input
-            type="checkbox"
-            checked={silent}
-            onChange={e => setSilent(e.target.checked)}
-          />
-          <span>
-            {tr('schedules.form.silent')}
-            <small className="schedule-form-help">{tr('schedules.form.silentHelp')}</small>
-          </span>
-        </label>
-        {executionPosition === 'new-topic' && silent ? (
-          <p className="schedule-form-help">{tr('schedules.form.silentNewTopicConflict')}</p>
         ) : null}
         <label className="schedule-form-field">
           <span className="schedule-form-label">{tr('schedules.form.model')}</span>
@@ -2686,6 +3845,11 @@ export function ScheduleFormModal(props: {
               : 'schedules.form.modelFirstRunOnly')}
           </p>
         ) : null}
+          </div>
+        </details>
+        </div>
+
+        <div className="schedule-form-footer">
         {props.error ? (
           <p className="schedule-form-error">{props.error}</p>
         ) : null}
@@ -2696,12 +3860,15 @@ export function ScheduleFormModal(props: {
           <button
             type="submit"
             className="schedule-form-submit"
+            disabled={props.saving}
           >
-            {editing ? tr('schedules.form.save') : tr('schedules.form.create')}
+            {submitLabel}
           </button>
         </div>
+        </div>
       </form>
-    </dialog>
+      </div>
+    </ModalDialog>
     <SchedulePreconditionHelpDialog
       open={open && preconditionHelpSource !== null}
       mode={preconditionMode}

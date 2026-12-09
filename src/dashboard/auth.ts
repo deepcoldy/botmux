@@ -1,11 +1,14 @@
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { dirname } from 'node:path';
+
+import { WORKBENCH_DOCK_IMMERSIVE_ENTRY, WORKBENCH_IMMERSIVE_ENTRY } from '../core/workbench-shell.js';
 import {
   readSecureHostFileSync,
   UnsafeHostAuthorityFileError,
   withSecureHostParentSync,
   writeSecureHostFileSync,
 } from '../platform/secure-host-file.js';
+import { isLoopbackPeer } from '../utils/loopback-peers.js';
 
 const NONCE_TTL_MS = 60_000;
 const TS_WINDOW_S = 30;
@@ -45,7 +48,8 @@ export function signCliAuth(secretB64Url: string, bind?: string): HmacAttempt {
 
 /**
  * Verify a CLI rotation HMAC attempt.
- * - Source IP must be loopback (127.0.0.1 / ::1 / IPv4-mapped form).
+ * - Source IP must be loopback (127.0.0.1 / ::1 / IPv4-mapped form, plus any
+ *   BOTMUX_LOOPBACK_PEERS entries — see utils/loopback-peers.ts).
  * - Timestamp must be within ±TS_WINDOW_S seconds of now.
  * - Nonce must not have been seen in the last NONCE_TTL_MS.
  * - HMAC-SHA256(secret, `${ts}:${nonce}` [+ `:${bind}`]) must match `sig`
@@ -58,11 +62,7 @@ export function verifyHmac(
   remoteAddr: string,
   bind?: string,
 ): { ok: boolean; reason?: string } {
-  if (
-    remoteAddr !== '127.0.0.1' &&
-    remoteAddr !== '::1' &&
-    !remoteAddr.endsWith('::ffff:127.0.0.1')
-  ) {
+  if (!isLoopbackPeer(remoteAddr)) {
     return { ok: false, reason: 'remote_not_loopback' };
   }
   const tsNum = Number(attempt.ts);
@@ -280,9 +280,17 @@ export function parseCookie(header: string | undefined): string | undefined {
   return undefined;
 }
 
+/**
+ * How long the owner cookie survives browser restarts. A session cookie (no
+ * Max-Age) forced the owner to re-run `?t=<token>` after every browser quit;
+ * this keeps a successful owner login effective across restarts. The cookie
+ * value is the active token, so rotating the token still invalidates it.
+ */
+const DASHBOARD_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
 /** Build the `Set-Cookie` header value for a fresh dashboard token. */
 export function buildSetCookie(token: string): string {
-  return `botmux_dashboard_token=${token}; HttpOnly; SameSite=Lax; Path=/`;
+  return `botmux_dashboard_token=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${DASHBOARD_COOKIE_MAX_AGE_SECONDS}`;
 }
 
 // ─── Per-request auth decision ──────────────────────────────────────────────
@@ -331,7 +339,10 @@ export type WorkbenchH5Capability =
   | 'terminal.view'
   | 'terminal.operate'
   | 'preview.view'
-  | 'preview.operate';
+  | 'preview.operate'
+  | 'board.view'
+  | 'board.decide'
+  | 'guidance.operate';
 
 export function workbenchH5Capability(method: string, pathname: string): WorkbenchH5Capability | null {
   const normalizedMethod = method.toUpperCase();
@@ -364,6 +375,19 @@ export function workbenchH5Capability(method: string, pathname: string): Workben
   if (terminal) {
     if (normalizedMethod === 'GET' && !terminal[1]) return 'terminal.view';
     if (normalizedMethod === 'POST' && terminal[1]) return 'terminal.operate';
+    return null;
+  }
+
+  // H5 operators still need membership in the owning bot's admin list.
+  if (normalizedMethod === 'POST' && /^\/api\/sessions\/[^/]+\/private-guidance$/.test(pathname)) return 'guidance.operate';
+
+  // 决策看板：免登名单里的 owner 在飞书侧栏里看事项、写草稿、提交。只放这一组路径，
+  // 不放开看板之外的任何管理接口（bot 配置、会话、设置）。
+  if (pathname === '/api/decision-board/boards' && (normalizedMethod === 'GET' || normalizedMethod === 'HEAD')) return 'board.view';
+  const board = pathname.match(/^\/api\/decision-board\/[^/]+\/(items|guide|files|submit|batches)(\/.*)?$/);
+  if (board) {
+    if (normalizedMethod === 'GET' || normalizedMethod === 'HEAD') return board[1] === 'submit' ? null : 'board.view';
+    if ((normalizedMethod === 'POST' || normalizedMethod === 'PUT') && board[1] !== 'guide') return 'board.decide';
     return null;
   }
 
@@ -461,8 +485,7 @@ export function decideDashboardAuth(opts: {
       // and every probe it runs is the visitor's own browser calling the same
       // gated APIs under the visitor's own (possibly absent) credentials.
       pathname === '/workbench-doctor' ||
-      pathname.startsWith('/assets/') ||
-      pathname.startsWith('/game/')
+      pathname.startsWith('/assets/')
     );
 
   // P2-1：飞书卡片「打开工作台」按钮的短时票据兑换端点。URL 路径里的票据本身
@@ -495,11 +518,12 @@ export function decideDashboardAuth(opts: {
       // The fragment-free Workbench entries are redirects themselves. Sending
       // the cleaned URL back to the same path would bounce between "strip the
       // token" and "redirect again", so resolve them to their real destination
-      // in this one hop.
+      // in this one hop. They are direct entries, so the destination carries the
+      // immersive (chrome-less) marker — see core/workbench-shell.ts.
       redirectTo: pathname === '/workbench'
-        ? '/#/agent-workbench'
+        ? WORKBENCH_IMMERSIVE_ENTRY
         : pathname === '/workbench/dock'
-          ? '/#/agent-workbench-dock'
+          ? WORKBENCH_DOCK_IMMERSIVE_ENTRY
           : pathname || '/',
     };
   }
@@ -525,6 +549,7 @@ export function decideDashboardAuth(opts: {
  * 递了显式 write token 仍可直接写终端，本投影不试图（也不可能）描述那条通道。
  */
 export interface WorkbenchOperationCapabilities {
+  canRequestGuidance?: boolean;
   canLocate: boolean;
   canControl: boolean;
   canInteract: boolean;

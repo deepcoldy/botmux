@@ -43,6 +43,7 @@ import { withFileLockSync } from '../../utils/file-lock.js';
 import { fsyncDirectorySyncPortable, fsyncRegularFileSync } from '../../utils/fs-durability.js';
 import { DEFAULT_HUMAN_GATE_OPTIONS } from './dag.js';
 import type { GateResolver } from './runtime-host-contract.js';
+import type { V3WorkflowGateApproval } from './event-contract.js';
 
 export {
   canResolveGateWait,
@@ -50,7 +51,9 @@ export {
   selectedResolution,
 } from './gate-policy.js';
 
-export type GateWaitStatus = 'pending' | 'approved' | 'rejected';
+/** `voided` = a runtime flow revision changed the gated node before anyone
+ *  decided; the gate is re-dispatched under the new definition. */
+export type GateWaitStatus = 'pending' | 'approved' | 'rejected' | 'voided';
 
 export interface GateWait {
   waitId: string;
@@ -70,8 +73,13 @@ export interface GateWait {
   by?: string;
   /** The concrete option selected by the reviewer. */
   selected?: string;
+  /** Kept with the decision so crash recovery preserves the approval audit. */
+  automaticApproval?: V3WorkflowGateApproval;
   /** Host-only: the exact frozen provider input this approval covers. */
   hostApproval?: { attemptId: string; approvalDigest: string; inputHash: string };
+  /** Delivery state: approval-card messages posted for this wait, so a
+   *  voided gate's cards can be frozen in place. */
+  cardMessageIds?: string[];
 }
 
 export type { GateResolver };
@@ -225,6 +233,7 @@ export function resolveWaitOnce(
   resolution: 'approved' | 'rejected',
   by: string,
   selected?: string,
+  automaticApproval?: V3WorkflowGateApproval,
 ): { wait: GateWait; changed: boolean } {
   const path = waitPath(runDir, waitId);
   if (existsSync(waitsDir(runDir))) assertRealDirectory(waitsDir(runDir), 'waits directory');
@@ -241,6 +250,7 @@ export function resolveWaitOnce(
       resolvedAt: Date.now(),
       by,
       selected,
+      ...(automaticApproval ? { automaticApproval } : {}),
     };
     atomicWriteJson(path, resolved);
     return { wait: resolved, changed: true };
@@ -300,8 +310,55 @@ function normalizeWaitFile(raw: Partial<GateWait>): GateWait {
     resolvedAt: raw.resolvedAt,
     by: raw.by,
     selected: raw.selected,
+    ...(raw.automaticApproval ? { automaticApproval: raw.automaticApproval } : {}),
     ...(hostApproval ? { hostApproval } : {}),
+    ...(Array.isArray(raw.cardMessageIds)
+      ? { cardMessageIds: raw.cardMessageIds.filter((id): id is string => typeof id === 'string' && id.length > 0) }
+      : {}),
   };
+}
+
+/** Void a still-pending wait (a flow revision replaced its node). First
+ *  decision wins: an already-resolved wait is returned unchanged. */
+export function voidWaitOnce(runDir: string, waitId: string, by: string): { wait: GateWait; changed: boolean } | undefined {
+  const path = waitPath(runDir, waitId);
+  if (!existsSync(path)) return undefined;
+  return withFileLockSync(path, () => {
+    const existing = readWait(runDir, waitId);
+    if (!existing) return undefined;
+    if (existing.status !== 'pending') return { wait: existing, changed: false };
+    const voided: GateWait = { ...existing, status: 'voided', resolvedAt: Date.now(), by };
+    atomicWriteJson(path, voided);
+    return { wait: voided, changed: true };
+  });
+}
+
+/** A decision a runtime flow revision overtook (the click's CAS won the wait
+ *  but the revision voided the gate in the journal first): record the wait as
+ *  voided so every later read agrees with the journal. */
+export function markWaitVoided(runDir: string, waitId: string, by: string): GateWait | undefined {
+  const path = waitPath(runDir, waitId);
+  if (!existsSync(path)) return undefined;
+  return withFileLockSync(path, () => {
+    const existing = readWait(runDir, waitId);
+    if (!existing) return undefined;
+    const voided: GateWait = { ...existing, status: 'voided', resolvedAt: Date.now(), by };
+    atomicWriteJson(path, voided);
+    return voided;
+  });
+}
+
+/** Remember an approval card's message id on its wait (best effort). */
+export function recordWaitCardMessage(runDir: string, waitId: string, messageId: string): void {
+  const path = waitPath(runDir, waitId);
+  if (!messageId || !existsSync(path)) return;
+  withFileLockSync(path, () => {
+    const existing = readWait(runDir, waitId);
+    if (!existing) return;
+    const ids = existing.cardMessageIds ?? [];
+    if (ids.includes(messageId)) return;
+    atomicWriteJson(path, { ...existing, cardMessageIds: [...ids, messageId].slice(-8) });
+  });
 }
 
 // ─── Gate resolver (injected into the runtime) ──────────────────────────────

@@ -148,13 +148,14 @@ function contextPointForUsage(turnIndex: number, msg: any): TurnContextPoint | u
 }
 
 export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path);
+  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
   const spans: RawInsightSpan[] = [];
   const pending = new Map<string, RawInsightSpan>();
   let firstEventMs: number | undefined;
   let currentTurn = -1;
   let compactions = 0;
   const turnPrompts: InsightParseResult['turnPrompts'] = [];
+  const turnActivityMs: Array<number | undefined> = [];
   const turnContext: TurnContextPoint[] = [];
   const sayBuf: string[][] = [];
   const seenUsageMessageIds = new Set<string>();
@@ -165,11 +166,13 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
     if (entry?.type === 'system' && entry?.subtype === 'compact_boundary') compactions++;
     if (isUserPromptEvent(entry)) {
       currentTurn++;
+      turnActivityMs[currentTurn] = ms;
       const preview = safePromptPreview(promptText(entry), opts.promptMax);
       if (preview) turnPrompts[currentTurn] = preview;
     }
 
     if (entry?.type === 'assistant') {
+      if (currentTurn >= 0 && ms !== undefined) turnActivityMs[currentTurn] = Math.max(ms, turnActivityMs[currentTurn] ?? ms);
       const messageId = typeof entry?.message?.id === 'string' ? entry.message.id : '';
       if (!messageId || !seenUsageMessageIds.has(messageId)) {
         const point = contextPointForUsage(currentTurn, entry.message);
@@ -250,6 +253,7 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
     asOf: read.asOf,
     firstEventMs,
     turnPrompts,
+    turnActivityMs,
     turnContext,
     turnAgentSay,
   };

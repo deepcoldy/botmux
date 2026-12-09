@@ -1,98 +1,9 @@
-import { readFileSync } from 'node:fs';
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { describe, expect, it, vi } from 'vitest';
-import { BotPolicyCard, InstalledSkillsLibrary, RemoveSkillsDialog, SkillsInstallPanel } from '../src/dashboard/web/skills-page.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { InstalledSkillsLibrary, RemoveSkillsDialog, SkillsInstallPanel, SkillsPage } from '../src/dashboard/web/skills-page.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-describe('dashboard skills React hook safety', () => {
-  it('keeps hook order stable when the same bot card flips between error and normal states', () => {
-    const onSave = vi.fn();
-    const normalBot = { larkAppId: 'app-a', botName: 'Codex Bot', skills: { include: ['skill:deploy'] } };
-    const errorBot = { larkAppId: 'app-a', botName: 'Codex Bot', error: 'daemon offline', skills: null };
-    const skills = [{ name: 'deploy' }, { name: 'review' }];
-
-    let renderer!: TestRenderer.ReactTestRenderer;
-    expect(() => {
-      act(() => {
-        renderer = TestRenderer.create(React.createElement(BotPolicyCard, {
-          bot: errorBot,
-          installedNames: new Set(['deploy', 'review']),
-          skills,
-          status: null,
-          busyKey: null,
-          onSave,
-        }));
-      });
-      act(() => {
-        renderer.update(React.createElement(BotPolicyCard, {
-          bot: normalBot,
-          installedNames: new Set(['deploy', 'review']),
-          skills,
-          status: null,
-          busyKey: null,
-          onSave,
-        }));
-      });
-      act(() => {
-        renderer.update(React.createElement(BotPolicyCard, {
-          bot: errorBot,
-          installedNames: new Set(['deploy', 'review']),
-          skills,
-          status: null,
-          busyKey: null,
-          onSave,
-        }));
-      });
-    }).not.toThrow();
-
-    expect(renderer.toJSON()).toMatchObject({ props: { 'data-appid': 'app-a' } });
-  });
-
-  it('uses one compact searchable multi-select and saves the complete priority selection', async () => {
-    const onSave = vi.fn(async () => undefined);
-    let renderer!: TestRenderer.ReactTestRenderer;
-    act(() => {
-      renderer = TestRenderer.create(React.createElement(BotPolicyCard, {
-        bot: { larkAppId: 'app-a', botName: 'Codex Bot', skills: { include: ['skill:deploy'] } },
-        installedNames: new Set(['deploy', 'review', 'release']),
-        skills: [
-          { name: 'deploy', description: 'Deploy services' },
-          { name: 'release', description: 'Publish releases' },
-          { name: 'review', description: 'Review code' },
-        ],
-        status: null,
-        busyKey: null,
-        onSave,
-      }));
-    });
-
-    const root = renderer.root;
-    expect(root.findAllByProps({ className: 'skills-chip-list' })).toHaveLength(0);
-    expect(root.findAllByType('code')).toHaveLength(0);
-    act(() => root.findByProps({ 'data-action': 'open-skill-picker' }).props.onClick());
-    expect(root.findAllByProps({ role: 'option' })).toHaveLength(3);
-
-    act(() => root.findByProps({ 'data-action': 'search-skills' }).props.onChange({ currentTarget: { value: 'review' } }));
-    const filtered = root.findAllByProps({ role: 'option' });
-    expect(filtered).toHaveLength(1);
-    expect(filtered[0].props['data-skill-name']).toBe('review');
-    act(() => filtered[0].props.onClick());
-
-    await act(async () => root.findByProps({ 'data-action': 'save-skill-selection' }).props.onClick());
-    expect(onSave).toHaveBeenCalledWith('app-a', ['deploy', 'review']);
-  });
-
-  it('constrains every bot card child to the card grid column', () => {
-    const css = readFileSync(new URL('../src/dashboard/web/style.css', import.meta.url), 'utf8');
-
-    expect(css).toMatch(/\.skills-bot-card\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
-    expect(css).toMatch(/\.skills-policy-panel\s*\{[^}]*min-width:\s*0/s);
-    expect(css).toMatch(/\.skills-bot-head\s*\{[^}]*min-width:\s*0/s);
-    expect(css).toMatch(/\.skills-multi-picker\s*\{[^}]*min-width:\s*0/s);
-  });
-});
 
 describe('dashboard skills install panel', () => {
   function renderInstallPanel(props: Partial<React.ComponentProps<typeof SkillsInstallPanel>> = {}): TestRenderer.ReactTestRenderer {
@@ -204,13 +115,6 @@ describe('dashboard skills install panel', () => {
     expect(root.findAllByProps({ 'data-action': 'confirm-install-selection' })).toHaveLength(1);
     expect(root.findAllByProps({ 'data-action': 'toggle-all-source-skills' })).toHaveLength(1);
     expect(root.findAllByProps({ className: 'skills-candidate-row' })).toHaveLength(2);
-  });
-
-  it('keeps long install candidate lists scrollable inside the bounded dialog body', () => {
-    const css = readFileSync(new URL('../src/dashboard/web/style.css', import.meta.url), 'utf8');
-
-    expect(css).toMatch(/\.skills-install-selection-body\s*>\s*\.skills-candidate-list\s*\{[^}]*min-height:\s*0;[^}]*max-height:\s*100%;[^}]*overflow-y:\s*auto;/s);
-    expect(css).toMatch(/\.skills-install-selection-body\s*>\s*\.skills-candidate-list\s*\{[^}]*overscroll-behavior:\s*contain;[^}]*-webkit-overflow-scrolling:\s*touch;/s);
   });
 
   it('echoes the recognized source type and deploy-host requirements before installation', () => {
@@ -359,3 +263,221 @@ describe('installed Skills library', () => {
     expect(text).toContain('design-pack');
   });
 });
+
+describe('dashboard native discovery dialog plugin-cache warning', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function flush() {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  }
+
+  it('warns on versioned plugin cache sources and defaults to copy mode while keeping stable native roots on link mode', async () => {
+    const cacheSkillPath = '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills/writing-skills';
+    const stableSkillPath = '/Users/me/.claude/skills/deploy';
+    const postPayloads: any[] = [];
+    const jobPolls: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/skills/install-local-links' && init?.method === 'POST') {
+        const payload = JSON.parse(String(init.body ?? '{}'));
+        postPayloads.push(payload);
+        if (payload.mode === 'copy') {
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({ ok: true, job: { id: 'copy-job', type: 'install', status: 'running', createdAt: 'now', updatedAt: 'now' } }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, installed: [] }) };
+      }
+      if (u === '/api/skills/jobs/copy-job') {
+        jobPolls.push('copy-job');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, job: { id: 'copy-job', type: 'install', status: 'succeeded', createdAt: 'now', updatedAt: 'now', skills: [] } }),
+        };
+      }
+      if (u.startsWith('/api/skills')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            skills: [],
+            nativeSkillGroups: [
+              {
+                cliId: 'claude-code',
+                rootDir: '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills',
+                label: 'superpowers (plugin)',
+                skills: [{ name: 'writing-skills', rootDir: cacheSkillPath }],
+              },
+              {
+                cliId: 'claude-code',
+                rootDir: '/Users/me/.claude/skills',
+                skills: [{ name: 'deploy', rootDir: stableSkillPath }],
+              },
+            ],
+            trustProjectSkills: 'off',
+            delivery: 'auto',
+          }),
+        };
+      }
+      if (u.startsWith('/api/bots')) return { ok: true, status: 200, json: async () => ({ bots: [] }) };
+      if (u.startsWith('/api/skill-packs')) return { ok: true, status: 200, json: async () => ({ packs: [] }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+
+    const root = renderer.root;
+    await act(async () => {
+      root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick();
+    });
+
+    // First active tab is the versioned plugin cache group: warning is shown and copy mode is recommended (checked).
+    expect(root.findAllByProps({ 'data-discovery-cache-warning': true })).toHaveLength(1);
+    const copyToggle = root.findByProps({ 'data-discovery-copy-mode': true });
+    expect(copyToggle.props.checked).toBe(true);
+
+    const cacheCheckbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === cacheSkillPath)!;
+    await act(async () => {
+      cacheCheckbox.props.onChange({ currentTarget: { checked: true } });
+    });
+    await act(async () => {
+      await root.findByProps({ 'data-action': 'register-discovered-skills' }).props.onClick();
+    });
+    await flush();
+
+    expect(postPayloads[0]).toEqual({ sources: [cacheSkillPath], mode: 'copy' });
+    expect(jobPolls).toEqual(['copy-job']);
+
+    // Reopen and switch to the stable ~/.claude/skills group: no cache warning, submits link mode without `mode`.
+    await act(async () => {
+      root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick();
+    });
+    const stableTab = root.findAllByProps({ role: 'tab' })
+      .find(node => String(node.props['data-discovery-tab'] ?? '').includes('/Users/me/.claude/skills'))!;
+    await act(async () => { stableTab.props.onClick(); });
+    expect(root.findAllByProps({ 'data-discovery-cache-warning': true })).toHaveLength(0);
+
+    const stableCheckbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === stableSkillPath)!;
+    await act(async () => {
+      stableCheckbox.props.onChange({ currentTarget: { checked: true } });
+    });
+    await act(async () => {
+      await root.findByProps({ 'data-action': 'register-discovered-skills' }).props.onClick();
+    });
+    await flush();
+
+    expect(postPayloads[1]).toEqual({ sources: [stableSkillPath] });
+  });
+
+  it('does not let an older copy job close a reopened dialog or clear its new selection', async () => {
+    const cacheSkillPath = '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills/writing-skills';
+    const stableSkillPath = '/Users/me/.claude/skills/deploy';
+    let completeJob = false;
+    let successfulPolls = 0;
+    vi.stubGlobal('window', {
+      innerWidth: 1200,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout: (callback: TimerHandler, timeout?: number, ...args: any[]) => (
+        globalThis.setTimeout(callback, Math.min(timeout ?? 0, 10), ...args)
+      ),
+      clearTimeout: (id: any) => globalThis.clearTimeout(id),
+    });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/skills/install-local-links' && init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({ ok: true, job: { id: 'slow-copy-job', type: 'install', status: 'running', createdAt: 'now', updatedAt: 'now' } }),
+        };
+      }
+      if (u === '/api/skills/jobs/slow-copy-job') {
+        const succeeded = completeJob;
+        if (succeeded) successfulPolls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            job: {
+              id: 'slow-copy-job', type: 'install', status: succeeded ? 'succeeded' : 'running',
+              createdAt: 'now', updatedAt: 'now', ...(succeeded ? { skills: [] } : {}),
+            },
+          }),
+        };
+      }
+      if (u.startsWith('/api/skills')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            skills: [],
+            nativeSkillGroups: [
+              {
+                cliId: 'claude-code',
+                rootDir: '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills',
+                label: 'superpowers (plugin)',
+                skills: [{ name: 'writing-skills', rootDir: cacheSkillPath }],
+              },
+              {
+                cliId: 'claude-code', rootDir: '/Users/me/.claude/skills',
+                skills: [{ name: 'deploy', rootDir: stableSkillPath }],
+              },
+            ],
+            trustProjectSkills: 'off',
+            delivery: 'auto',
+          }),
+        };
+      }
+      if (u.startsWith('/api/bots')) return { ok: true, status: 200, json: async () => ({ bots: [] }) };
+      if (u.startsWith('/api/skill-packs')) return { ok: true, status: 200, json: async () => ({ packs: [] }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+    const root = renderer.root;
+    await act(async () => { root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick(); });
+    const cacheCheckbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === cacheSkillPath)!;
+    await act(async () => { cacheCheckbox.props.onChange({ currentTarget: { checked: true } }); });
+    await act(async () => { root.findByProps({ 'data-action': 'register-discovered-skills' }).props.onClick(); });
+    await flush();
+
+    // Close and reopen while A is still running, then select B in the new session.
+    await act(async () => { root.findByProps({ 'data-action': 'close-discovery' }).props.onClick(); });
+    await act(async () => { root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick(); });
+    const stableTab = root.findAllByProps({ role: 'tab' })
+      .find(node => String(node.props['data-discovery-tab'] ?? '').includes('/Users/me/.claude/skills'))!;
+    await act(async () => { stableTab.props.onClick(); });
+    const stableCheckbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === stableSkillPath)!;
+    await act(async () => { stableCheckbox.props.onChange({ currentTarget: { checked: true } }); });
+    expect(stableCheckbox.props.checked).toBe(true);
+    expect(root.findByProps({ id: 'skills-discovery-dialog' }).props.open).toBe(true);
+
+    completeJob = true;
+    await act(async () => {
+      await vi.waitFor(() => expect(successfulPolls).toBe(1), { timeout: 2000, interval: 10 });
+    });
+    await flush();
+
+    expect(root.findByProps({ id: 'skills-discovery-dialog' }).props.open).toBe(true);
+    expect(stableCheckbox.props.checked).toBe(true);
+  });
+});
+

@@ -1,0 +1,259 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DecisionBoardService, type DecisionBoardServiceDeps } from '../src/core/decision-board/service.js';
+import { TASK_BOARD_ACTION_DONE } from '../src/core/decision-board/card.js';
+import { handleDecisionCardAction, setDecisionCardService } from '../src/core/decision-board/card-action.js';
+import { isBotmuxCardAction } from '../src/core/card-action-namespace.js';
+import type { StewardConfig } from '../src/core/decision-board/model.js';
+import { resolveStewardChat } from '../src/core/decision-board/steward-chat.js';
+import type { Session } from '../src/types.js';
+
+const APP = 'cli_board';
+let dir: string;
+let service: DecisionBoardService;
+let steward: StewardConfig;
+let ownerSessions: Session[] | undefined;
+let sent: Array<{ chatId: string; card: any; uuid: string; id: string }>;
+let updated: Array<{ id: string; card: any }>;
+let attempts: string[];
+let currentAtUpdate: string[];
+let deliver: ReturnType<typeof vi.fn>;
+let failSend: boolean;
+let failPatch: Error | undefined;
+class Gone extends Error {}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'task-board-sync-'));
+  steward = { enabled: true, chatId: 'oc_dm', taskBoardCard: true, decisionCards: false };
+  ownerSessions = undefined;
+  sent = []; updated = []; attempts = []; currentAtUpdate = []; failSend = false; failPatch = undefined;
+  deliver = vi.fn(async () => ({ sessionId: 'unused' }));
+  const deps: DecisionBoardServiceDeps = {
+    dataDir: dir, larkAppId: () => APP, steward: () => ownerSessions ? resolveStewardChat(APP, steward, { owner: () => 'ou_owner', sessions: () => ownerSessions! }) : steward, locale: () => 'zh', brand: () => 'feishu',
+    dashboardOrigin: () => 'https://example.test', ownerOpenId: () => 'ou_owner', ownerName: async () => 'Owner',
+    timeZone: () => 'UTC', batchAttachmentsDir: () => dir, banner: () => '', deliver, log: () => {},
+    lookupChat: async chatId => ({ ok: true, chatId, appId: APP, name: 'test' }),
+    cards: {
+      sendCard: async (chatId, json, uuid) => {
+        attempts.push(uuid);
+        if (failSend) throw new Error('network');
+        const id = `om_${sent.length + 1}`;
+        sent.push({ chatId, card: JSON.parse(json), uuid, id });
+        return id;
+      },
+      updateCard: async (id, json) => { if (failPatch) throw failPatch; currentAtUpdate.push(service.store().getCard(APP, 0)?.messageId ?? ''); updated.push({ id, card: JSON.parse(json) }); },
+      isCardGone: error => error instanceof Gone,
+    },
+  };
+  service = new DecisionBoardService(deps);
+});
+afterEach(() => { setDecisionCardService(undefined); service.close(); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); });
+
+function add(title = '任务', now = Date.now() - 3_600_000) { return service.store().addItem(APP, { title }, 's', now).item; }
+function cardText(card: any) { return JSON.stringify(card); }
+function click(seq: number, messageId: string, operatorOpenId = 'ou_owner') {
+  return service.cardClick({ operatorOpenId, messageId, value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', card: 'task_board', seq } });
+}
+
+describe('task board synchronization', () => {
+  it('waits for a verified owner DM and then sends the task card there', async () => {
+    steward = { enabled: true, taskBoardCard: true, decisionCards: false };
+    ownerSessions = [];
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(0);
+    ownerSessions = [{ chatId: 'oc_dm', chatType: 'p2p', larkAppId: APP, ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' } as Session];
+    await service.taskBoardCard!.refresh();
+    expect(sent.map(card => card.chatId)).toEqual(['oc_dm']);
+  });
+  it('reserves seq zero, renders all unfinished items and updates on content or elapsed time changes', async () => {
+    let clock = 1_800_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const item = add('A', clock - 60_000);
+    expect(item.seq).toBe(1);
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('om_1');
+    expect(cardText(sent[0]!.card)).toContain('https://example.test/#/board?bot=cli_board&view=all');
+    await service.taskBoardCard!.refresh();
+    expect(updated).toHaveLength(0);
+    clock += 60_000;
+    await service.taskBoardCard!.refresh();
+    expect(updated).toHaveLength(1);
+    service.store().updateItem(APP, item.seq, { title: 'B' });
+    await service.taskBoardCard!.refresh();
+    expect(updated).toHaveLength(2);
+    expect(cardText(updated[1]!.card)).toContain('B');
+  });
+  it('serializes concurrent refreshes so they cannot create duplicate cards', async () => {
+    add();
+    await Promise.all([service.taskBoardCard!.refresh(), service.taskBoardCard!.refresh(), service.taskBoardCard!.refresh()]);
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('om_1');
+  });
+  it('bottom reposts only with newer activity and collapses the old card after writing the new record', async () => {
+    let clock = 1_800_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    add('A', clock - 60_000);
+    await service.taskBoardCard!.refresh();
+    const first = service.store().getCard(APP, 0)!;
+    clock += 10;
+    await service.taskBoardCard!.bottom({ lastMessageAt: first.createdAt });
+    expect(sent).toHaveLength(1);
+    expect(updated).toHaveLength(1);
+    clock += 10;
+    await service.taskBoardCard!.bottom({ lastTurnAt: first.createdAt + 1 });
+    expect(sent).toHaveLength(2);
+    expect(updated.at(-1)?.id).toBe('om_1');
+    expect(currentAtUpdate.at(-1)).toBe('om_2');
+    expect(cardText(updated.at(-1)!.card)).toContain('见下方');
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('om_2');
+  });
+  it('retries a replacement with the same uuid while preserving the old record', async () => {
+    add(); await service.taskBoardCard!.refresh();
+    const old = service.store().getCard(APP, 0)!;
+    failSend = true;
+    (service.taskBoardCard as any).deps.retryDelays = [5];
+    await service.taskBoardCard!.bottom({ lastMessageAt: old.createdAt + 1 });
+    expect(service.store().getCard(APP, 0)?.messageId).toBe(old.messageId);
+    failSend = false;
+    await service.taskBoardCard!.refresh(); // an unrelated refresh must not cancel the pending bottom retry
+    await new Promise(r => setTimeout(r, 30));
+    await service.cardsIdle();
+    expect(sent).toHaveLength(2);
+    expect(attempts[1]).toBe(attempts[2]);
+    expect(cardText(updated.at(-1)!.card)).toContain('见下方');
+  });
+  it('reposts an expired card, retires on disable and moves to a new chat', async () => {
+    add(); await service.taskBoardCard!.refresh();
+    failPatch = new Gone();
+    service.store().updateItem(APP, 1, { title: 'B' });
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(2);
+    failPatch = undefined;
+    steward = { ...steward, chatId: 'oc_new' };
+    await service.taskBoardCard!.refresh();
+    expect(sent.at(-1)?.chatId).toBe('oc_new');
+    expect(cardText(updated.at(-1)!.card)).toContain('见下方');
+    steward = { ...steward, enabled: false };
+    await service.taskBoardCard!.refresh();
+    expect(cardText(updated.at(-1)!.card)).toContain('停用');
+    expect(sent).toHaveLength(3);
+  });
+  it('startup reconciliation retries the initial placeholder with its original uuid and skips seq zero in DecisionCards', async () => {
+    add(); failSend = true;
+    await service.taskBoardCard!.refresh();
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('');
+    service.taskBoardCard!.stop(); failSend = false;
+    await service.cards!.reconcile();
+    expect(attempts).toHaveLength(1);
+    await service.reconcileCards();
+    expect(attempts[1]).toBe(attempts[0]);
+    expect(sent).toHaveLength(1);
+  });
+  it('ledger add, set and history schedule a refresh without allowing send failure to fail the write', async () => {
+    failSend = true;
+    const added = await service.cli({ action: 'add', title: 'CLI', noChat: 'test' }, { sessionId: 's' }) as any;
+    await service.cardsIdle();
+    expect(added.item.seq).toBe(1);
+    expect(service.store().getItem(APP, 1)?.title).toBe('CLI');
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('');
+    failSend = false;
+    await service.cli({ action: 'set', ref: '1', fields: { title: 'new title' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(1);
+    expect(cardText(sent[0]!.card)).toContain('new title');
+    const refresh = vi.spyOn(service.taskBoardCard!, 'refresh');
+    await service.cli({ action: 'history', ref: '1', text: 'progress' }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+  it('routes the task callback through the existing card action handler', async () => {
+    add(); await service.taskBoardCard!.refresh();
+    setDecisionCardService(service);
+    const value = { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', card: 'task_board', seq: 1 };
+    expect(isBotmuxCardAction(value.action)).toBe(true);
+    const result = await handleDecisionCardAction({ operator: { open_id: 'ou_owner' }, action: { value }, context: { open_message_id: 'om_1' } } as any, APP);
+    expect(result.card.type).toBe('raw');
+    expect(service.store().getItem(APP, 1)?.state).toBe('done');
+    expect(service.store().getCard(APP, 0)?.hash).toBeTruthy();
+    expect(result.afterAck).toBeUndefined();
+  });
+  it('owner marks done once; non-owner is denied, ended and absent items do not write', async () => {
+    add(); await service.taskBoardCard!.refresh();
+    const before = service.store().detail(APP, 1)!.events.length;
+    expect(click(1, 'om_1', 'ou_other').toast?.type).toBe('error');
+    expect(service.store().getItem(APP, 1)?.state).toBe('active');
+    const result = click(1, 'om_1');
+    expect(service.store().getItem(APP, 1)?.state).toBe('done');
+    const events = service.store().detail(APP, 1)!.events;
+    expect(events).toHaveLength(before + 1);
+    expect(events[0]).toMatchObject({ actor: 'owner', text: '在看板卡片上标记完成' });
+    expect(cardText(result.card)).toContain('没有未完成');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+    click(1, 'om_1'); click(999, 'om_1');
+    expect(service.store().detail(APP, 1)!.events).toHaveLength(before + 1);
+  });
+  it('keeps the completed ledger write when rendering the callback card fails', async () => {
+    add(); await service.taskBoardCard!.refresh();
+    vi.spyOn(service.taskBoardCard!, 'render').mockImplementation(() => { throw new Error('render failed'); });
+    const result = click(1, 'om_1');
+    expect(service.store().getItem(APP, 1)?.state).toBe('done');
+    expect(result.toast?.type).toBe('success');
+    await service.cardsIdle();
+  });
+  it('clicking an old card still finishes the item, collapses that card and refreshes the current card', async () => {
+    add(); await service.taskBoardCard!.refresh();
+    const first = service.store().getCard(APP, 0)!;
+    await service.taskBoardCard!.bottom({ lastMessageAt: first.createdAt + 1 });
+    const result = click(1, 'om_1');
+    expect(service.store().getItem(APP, 1)?.state).toBe('done');
+    expect(cardText(result.card)).toContain('见下方');
+    await service.cardsIdle();
+    expect(updated.at(-1)?.id).toBe('om_2');
+    expect(cardText(updated.at(-1)!.card)).toContain('没有未完成');
+  });
+  it('with no resolvable owner it never posts or replaces the card, and posts once the owner is back', async () => {
+    add();
+    (service.taskBoardCard as any).deps.hasOwner = () => false;
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(0);
+    expect(service.store().getCard(APP, 0)).toBeUndefined();
+    // owner 恢复后首次同步正常发卡。
+    (service.taskBoardCard as any).deps.hasOwner = () => true;
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('om_1');
+    // owner 再次暂时认不出：bottom 的重发/换卡被拦住，只允许原地刷新，不产生新卡。
+    (service.taskBoardCard as any).deps.hasOwner = () => false;
+    await service.taskBoardCard!.bottom({ lastMessageAt: Date.now() + 60_000 });
+    expect(sent).toHaveLength(1);
+  });
+  it('stop() cancels a pending retry and an in-flight failure after stop does not re-arm', async () => {
+    add();
+    // 已排程的短重试被 stop() 取消。
+    failSend = true;
+    (service.taskBoardCard as any).deps.retryDelays = [20];
+    await service.taskBoardCard!.refresh();
+    expect(attempts).toHaveLength(1);
+    service.taskBoardCard!.stop();
+    await new Promise(r => setTimeout(r, 60));
+    expect(attempts).toHaveLength(1);
+    // stop 之后才失败的在途发送：catch 不得再武装重试。
+    let rejectGate: (error: Error) => void = () => undefined;
+    const gated = new Promise<string>((_resolve, reject) => { rejectGate = reject; });
+    const gatedSend = vi.fn(() => gated);
+    (service.taskBoardCard as any).deps.sendCard = gatedSend;
+    (service.taskBoardCard as any).deps.retryDelays = [10];
+    const pending = service.taskBoardCard!.refresh();
+    await new Promise(r => setTimeout(r, 10));
+    expect(gatedSend).toHaveBeenCalledTimes(1);
+    service.taskBoardCard!.stop();
+    rejectGate(new Error('network after stop'));
+    await pending.catch(() => undefined);
+    await new Promise(r => setTimeout(r, 60));
+    expect(gatedSend).toHaveBeenCalledTimes(1);
+  });
+});

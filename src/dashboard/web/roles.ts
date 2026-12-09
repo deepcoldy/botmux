@@ -3,6 +3,10 @@ import type {
   RoleProfileEntryLike,
 } from './role-profile-match.js';
 import { effectiveRoleKey, loadEffectiveRoleMap } from './role-batch.js';
+import { readJson, requestJson } from './dashboard-api.js';
+import type { GroupDefaultModels } from '../../core/group-default-models.js';
+import type { RoleCompositionMode } from '../../core/role-resolver.js';
+import type { ListenerContentPolicy } from '../../services/message-listener-content-policy.js';
 
 export interface BotInfo {
   larkAppId: string;
@@ -10,6 +14,12 @@ export interface BotInfo {
   inChat: boolean;
   hasRole: boolean;
   hasMessageListener?: boolean;
+  hasMessageListenerConfig?: boolean;
+  agentCliId?: string;
+  agentModel?: string;
+  agentReasoningEffort?: string;
+  agentServiceTier?: string;
+  defaultModels?: GroupDefaultModels;
   oncallChat: unknown;
 }
 
@@ -27,19 +37,26 @@ export interface GroupInfo {
 
 export type RoleInjectMode = 'every' | 'once';
 
+export type { RoleCompositionMode };
+
 export interface RoleData {
   chatId: string;
   content: string | null;
   byteLength: number;
   hasRole: boolean;
   injectMode?: RoleInjectMode;
+  compositionMode?: RoleCompositionMode | null;
+  effectiveTruncated?: boolean;
   dispatchCompletionEnabled?: boolean;
+  replyPrivately?: boolean;
+  privateReplyNotice?: string;
   effectiveContent?: string | null;
   effectiveSource?: string;
   hasEffectiveRole?: boolean;
 }
 
 export interface MessageListenerData {
+  autoCloseAfterCompletion?: boolean;
   enabled: boolean;
   name?: string;
   replyCardTitle?: string;
@@ -59,16 +76,23 @@ export interface MessageListenerData {
     scope?: 'top_level';
   };
   /**
-   * Optional daemon-side keyword pre-filter. Absent or all-empty = match every
+   * Optional daemon-side keyword pre-filter. No inclusion/exclusion terms = match every
    * message. Keywords are case-insensitive substrings. matchMode 'any'
    * (default) needs one keyword to hit; 'all' needs every keyword to hit.
+   * Any excludeKeywords hit rejects the message regardless of matchMode.
    * V1 is keyword-only: regexes are not evaluated on the daemon main loop
    * (catastrophic-backtracking DoS risk).
    */
-  contentPolicy?: {
-    includeKeywords?: string[];
-    matchMode?: 'any' | 'all';
-  };
+  contentPolicy?: ListenerContentPolicy;
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightConfig;
+  replyPolicy?: { mode?: import('../../services/message-listener-reply-policy.js').MessageListenerReplyMode; sessionMode?: 'per_message' };
+}
+
+export function mergeListenerContentPolicy(
+  current: MessageListenerData['contentPolicy'],
+  patch: NonNullable<MessageListenerData['contentPolicy']>,
+): NonNullable<MessageListenerData['contentPolicy']> {
+  return { ...(current ?? {}), ...patch };
 }
 
 export interface MessageListenerPreviewItem {
@@ -82,7 +106,7 @@ export interface MessageListenerPreviewItem {
   senderType: 'user' | 'bot';
 }
 
-export type MessageListenerRunPreviewState = 'triggered' | 'running' | 'replied' | 'failed';
+export type MessageListenerRunPreviewState = import('../../services/message-listener-run-preview-store.js').MessageListenerRunPreviewState;
 
 export interface MessageListenerRunPreviewResult {
   runId?: string;
@@ -103,6 +127,7 @@ export interface MessageListenerPreviewResponse {
   ok: boolean;
   requestedLimit: number;
   matches: MessageListenerPreviewItem[];
+  preflight?: import('../../services/message-listener-preflight-config.js').ListenerPreflightVerdict;
   runId?: string;
   results?: MessageListenerRunPreviewResult[];
   error?: string;
@@ -119,6 +144,10 @@ export interface GroupMemberDisplay {
   openId: string;
   name: string;
   memberType: 'user' | 'bot' | 'unknown';
+  /** The viewing bot's own row (it cannot be granted access to itself). */
+  self?: boolean;
+  /** Configured Feishu app ID when this bot maps to a local botmux bot. */
+  larkAppId?: string;
 }
 
 export interface RoleProfileSummary {
@@ -200,12 +229,16 @@ export function botInChatCount(group: GroupInfo): number {
   return group.memberBots.filter(bot => bot.inChat).length;
 }
 
-export function profileHasEntry(profile: RoleProfileSummary, larkAppId: string): boolean {
-  return (profile.botEntries ?? []).some(entry => entry.larkAppId === larkAppId && entry.hasEntry);
-}
-
 export function entryForBot(entries: RoleProfileEntry[], larkAppId: string | null): RoleProfileEntry | undefined {
   return larkAppId ? entries.find(entry => entry.larkAppId === larkAppId) : undefined;
+}
+
+/** Rank by configured listener count, then present Bot count; preserve the API order on ties. */
+export function sortRoleGroups(groups: readonly GroupInfo[]): GroupInfo[] {
+  return groups.map(group => {
+    const bots = group.memberBots.filter(bot => bot.inChat);
+    return { group, bots: bots.length, listeners: bots.filter(bot => bot.hasMessageListenerConfig ?? bot.hasMessageListener).length };
+  }).sort((a, b) => b.listeners - a.listeners || b.bots - a.bots).map(entry => entry.group);
 }
 
 export function filterRoleGroups(groups: GroupInfo[], filter: string): GroupInfo[] {
@@ -225,13 +258,12 @@ export function filterRoleProfiles(profiles: RoleProfileSummary[], filter: strin
   return profiles.filter(profile => !q || profile.profileId.toLowerCase().includes(q));
 }
 
-async function readJson(r: Response): Promise<any> {
-  return r.json().catch(() => ({}));
-}
-
 export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: DashboardBot[] }> {
   const r = await fetch('/api/groups');
   const data = await readJson(r);
+  // readJson deliberately turns error/non-JSON bodies into {}. Never interpret
+  // that fallback as an empty group tree: callers retain the last good snapshot.
+  if (!r.ok || !Array.isArray(data?.chats)) throw new Error('groups_read_failed');
   return {
     bots: (data.bots ?? []).map((bot: any) => ({
       larkAppId: bot.larkAppId,
@@ -247,6 +279,12 @@ export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: Dashboa
         inChat: member.inChat ?? false,
         hasRole: member.hasRole ?? false,
         hasMessageListener: member.hasMessageListener ?? false,
+        hasMessageListenerConfig: member.hasMessageListenerConfig ?? member.hasMessageListener ?? false,
+        agentCliId: member.agentCliId ?? member.cliId,
+        agentModel: member.agentModel,
+        agentReasoningEffort: member.agentReasoningEffort,
+        agentServiceTier: member.agentServiceTier,
+        defaultModels: member.defaultModels,
         oncallChat: member.oncallChat ?? null,
       })),
     })),
@@ -267,22 +305,31 @@ export async function loadProfileEntries(profileId: string): Promise<RoleProfile
 
 export async function loadRole(larkAppId: string, chatId: string): Promise<RoleData> {
   const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`);
-  return readJson(r) as Promise<RoleData>;
+  const role = await readJson<RoleData>(r);
+  if (!r.ok || typeof role?.hasRole !== 'boolean'
+    || (role.hasRole ? typeof role.content !== 'string' : role.content != null)
+    || (role.chatId !== undefined && role.chatId !== chatId)) throw new Error('role_read_failed');
+  if (role.compositionMode !== undefined && role.compositionMode !== 'append' && role.compositionMode !== 'replace') {
+    return { ...role, compositionMode: null };
+  }
+  return role;
 }
 
-export async function saveRole(
-  larkAppId: string,
-  chatId: string,
-  content: string,
-  injectMode: RoleInjectMode,
-  dispatchCompletionEnabled: boolean,
-): Promise<boolean> {
+export type RoleSavePayload = { compositionMode: RoleCompositionMode } | {
+  content: string;
+  injectMode: RoleInjectMode;
+  dispatchCompletionEnabled: boolean;
+  compositionMode?: RoleCompositionMode;
+};
+
+export async function saveRole(larkAppId: string, chatId: string, payload: RoleSavePayload): Promise<boolean> {
   const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ content, injectMode, dispatchCompletionEnabled }),
+    body: JSON.stringify(payload),
   });
-  return r.ok;
+  const body = await readJson<{ ok?: boolean; changed?: boolean }>(r);
+  return r.ok && body?.ok === true && (!('content' in payload) || body.changed !== false);
 }
 
 /** Persist only the injection mode (no content) — used when toggling the mode
@@ -311,26 +358,6 @@ export async function saveDispatchCompletionEnabled(
 
 export async function deleteRole(larkAppId: string, chatId: string): Promise<boolean> {
   const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`, { method: 'DELETE' });
-  return r.ok;
-}
-
-export async function loadMessageListener(larkAppId: string, chatId: string): Promise<MessageListenerData> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`);
-  const data = await readJson(r);
-  return data.listener ?? { enabled: false, prompt: '', messagePolicy: { scope: 'top_level' } };
-}
-
-export async function saveMessageListener(larkAppId: string, chatId: string, listener: MessageListenerData): Promise<boolean> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(listener),
-  });
-  return r.ok;
-}
-
-export async function deleteMessageListener(larkAppId: string, chatId: string): Promise<boolean> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`, { method: 'DELETE' });
   return r.ok;
 }
 
@@ -370,8 +397,9 @@ export async function previewMessageListener(
   chatId: string,
   listener: MessageListenerData,
   limit: number,
+  preflight = false,
 ): Promise<MessageListenerPreviewResponse> {
-  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/preview`, {
+  const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/${preflight ? 'preflight-preview' : 'preview'}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ listener, limit: normalizeListenerPreviewLimit(limit) }),
@@ -381,6 +409,7 @@ export async function previewMessageListener(
     ok: r.ok && body.ok !== false,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
+    ...(preflight ? { preflight: body.preflight } : {}),
     error: body.error,
   };
 }
@@ -399,6 +428,7 @@ export async function runMessageListenerPreview(
   const body = await readJson(r);
   return {
     ok: r.ok && body.ok !== false,
+    runId: r.ok && typeof body.runId === 'string' && body.runId.trim() ? body.runId : undefined,
     requestedLimit: body.requestedLimit ?? normalizeListenerPreviewLimit(limit),
     matches: body.matches ?? [],
     results: body.results,
@@ -414,7 +444,7 @@ export async function loadMessageListenerRunPreviewStatus(
   const r = await fetch(`/api/message-listeners/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/run-preview/${encodeURIComponent(runId)}`);
   const body = await readJson(r);
   return {
-    ok: r.ok && body.ok !== false,
+    ok: r.ok && body.ok === true && body.runId === runId && Array.isArray(body.results),
     runId: body.runId,
     results: body.results,
     error: body.error,
@@ -422,9 +452,9 @@ export async function loadMessageListenerRunPreviewStatus(
 }
 
 export async function loadGroupMemberDisplays(larkAppId: string, chatId: string): Promise<GroupMemberDisplay[]> {
-  const r = await fetch(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
-  const data = await readJson(r);
-  return data.members ?? [];
+  const data = await requestJson(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
+  if (!Array.isArray(data?.members)) throw new Error('invalid_member_roster');
+  return data.members;
 }
 
 export async function loadProfileEntry(profileId: string, larkAppId: string): Promise<RoleProfileEntryData> {
@@ -501,4 +531,11 @@ export async function applyRoleProfile(input: {
     error: body.error,
     wouldRefuse: body.wouldRefuse,
   };
+}
+
+export async function saveReplyPrivately(larkAppId: string, chatId: string, settings: { replyPrivately?: boolean; privateReplyNotice?: string }): Promise<boolean> {
+  const r = await fetch(`/api/roles/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(settings),
+  });
+  return r.ok;
 }

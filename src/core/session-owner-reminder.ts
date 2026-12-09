@@ -1,23 +1,25 @@
 import { createHash } from 'node:crypto';
 import type { DaemonSession } from './types.js';
+import {
+  DEFAULT_OWNER_REMINDER_QUIET_HOURS,
+  isOwnerReminderQuietTime,
+  normalizeOwnerReminderQuietHours,
+  type SessionOwnerReminderQuietHours,
+} from './session-owner-reminder-quiet-hours.js';
+import {
+  SESSION_OWNER_REMINDER_STATES,
+  type SessionOwnerReminderConfig,
+  type SessionOwnerReminderState,
+} from './session-owner-reminder-config.js';
 
-export const SESSION_OWNER_REMINDER_STATES = [
-  'idle',
-  'dormant',
-  'pending_repo',
-  'tui_prompt',
-  'agent_attention',
-  'limited',
-] as const;
-
-export type SessionOwnerReminderState = typeof SESSION_OWNER_REMINDER_STATES[number];
-
-export interface SessionOwnerReminderConfig {
-  enabled: boolean;
-  intervalMinutes: number;
-  text: string;
-  states: SessionOwnerReminderState[];
-}
+export {
+  DEFAULT_SESSION_OWNER_REMINDER,
+  SESSION_OWNER_REMINDER_STATES,
+} from './session-owner-reminder-config.js';
+export type {
+  SessionOwnerReminderConfig,
+  SessionOwnerReminderState,
+} from './session-owner-reminder-config.js';
 
 export interface SessionOwnerReminderRecord {
   sessionId: string;
@@ -29,13 +31,6 @@ export interface SessionOwnerReminderRecord {
 }
 
 export type SessionOwnerReminderRecords = Record<string, SessionOwnerReminderRecord>;
-
-export const DEFAULT_SESSION_OWNER_REMINDER: SessionOwnerReminderConfig = {
-  enabled: false,
-  intervalMinutes: 30,
-  text: '该会话已等待处理，请继续跟进。',
-  states: [...SESSION_OWNER_REMINDER_STATES],
-};
 
 const MIN_INTERVAL_MINUTES = 1;
 const MAX_INTERVAL_MINUTES = 10_080;
@@ -64,12 +59,28 @@ export function normalizeSessionOwnerReminderConfig(
   const states = [...new Set(value.states.filter(isState))];
   if (states.length !== value.states.length) return undefined;
   if (value.enabled && states.length === 0) return undefined;
+  const quietHours = value.quietHours === undefined
+    ? { ...DEFAULT_OWNER_REMINDER_QUIET_HOURS }
+    : normalizeOwnerReminderQuietHours(value.quietHours);
+  if (!quietHours) return undefined;
   return {
     enabled: value.enabled,
     intervalMinutes: value.intervalMinutes as number,
     text,
     states,
+    quietHours,
   };
+}
+
+/**
+ * The Feishu card currently waiting for a TUI choice, if any. The Codex
+ * stuck-warning card (hook review: trust / review / close) is the live
+ * producer; `tuiPromptCardId` was set only by the retired ScreenAnalyzer and
+ * is kept so a future TUI-prompt producer is covered too. Both ids are
+ * cleared on every resolve / recovery path, which ends the reminder.
+ */
+function pendingTuiChoiceCardId(ds: DaemonSession): string | undefined {
+  return ds.tuiPromptCardId ?? ds.stuckWarningCardId;
 }
 
 export function deriveSessionOwnerReminderStates(ds: DaemonSession): SessionOwnerReminderState[] {
@@ -80,7 +91,7 @@ export function deriveSessionOwnerReminderStates(ds: DaemonSession): SessionOwne
   // CLI. Likewise stale screen status belongs to the old worker lifetime.
   if (!workerAlive && !ds.pendingRepo) states.push('dormant');
   if (ds.pendingRepo) states.push('pending_repo');
-  if (ds.tuiPromptCardId) states.push('tui_prompt');
+  if (pendingTuiChoiceCardId(ds)) states.push('tui_prompt');
   if (ds.agentAttention) states.push('agent_attention');
   if (workerAlive && ds.lastScreenStatus === 'limited') states.push('limited');
   return states;
@@ -94,8 +105,8 @@ export function deriveSessionOwnerReminderStates(ds: DaemonSession): SessionOwne
  *
  *   - `agent_attention` → a fresh `{kind, reason, at}` is written on every new
  *     attention raise, so key on `agentAttention.at`.
- *   - `tui_prompt`      → an old TUI prompt card is cleared and a new
- *     `tuiPromptCardId` set between scans, so key on that id.
+ *   - `tui_prompt`      → an old TUI choice card is resolved and a new one
+ *     posted between scans, so key on that card's message id.
  *
  * Without the instance component, the old signal being resolved and a brand-new
  * same-category signal appearing (e.g. a second, unrelated attention request)
@@ -118,7 +129,7 @@ export function sessionOwnerReminderObservationFingerprint(
   return states
     .map(state => {
       if (state === 'agent_attention') return `agent_attention:${ds.agentAttention?.at ?? ''}`;
-      if (state === 'tui_prompt') return `tui_prompt:${ds.tuiPromptCardId ?? ''}`;
+      if (state === 'tui_prompt') return `tui_prompt:${pendingTuiChoiceCardId(ds) ?? ''}`;
       return state;
     })
     .join(',');
@@ -129,6 +140,7 @@ export interface SessionOwnerReminderControllerDeps {
   save(records: SessionOwnerReminderRecords): void;
   send(ds: DaemonSession, text: string, uuid: string): Promise<void>;
   canSend(ds: DaemonSession): boolean;
+  getQuietHours?(): SessionOwnerReminderQuietHours | undefined;
   onError?(ds: DaemonSession, error: unknown): void;
 }
 
@@ -155,8 +167,9 @@ export class SessionOwnerReminderController {
   async scan(
     sessions: Iterable<DaemonSession>,
     config: SessionOwnerReminderConfig,
-    now: number = Date.now(),
+    scanAt?: number,
   ): Promise<void> {
+    const now = scanAt ?? Date.now();
     const current = this.deps.load();
     const before = recordsSnapshot(current);
     if (!config.enabled || config.states.length === 0) {
@@ -189,7 +202,7 @@ export class SessionOwnerReminderController {
       // Eligibility follows the configured subset, but timer resets follow the
       // complete runtime state. An unselected attention signal still represents
       // a state transition and starts a fresh quiet period. The fingerprint also
-      // captures instance identity (attention.at / tuiPromptCardId) so a NEW
+      // captures instance identity (attention.at / TUI choice card id) so a NEW
       // same-category signal replacing a resolved one resets the timer instead
       // of inheriting the old quiet period — see the fingerprint helper above.
       const stateFingerprint = sessionOwnerReminderObservationFingerprint(ds, projectedStates);
@@ -211,6 +224,10 @@ export class SessionOwnerReminderController {
       const dueBase = record.lastRemindedAt ?? record.actionableSince;
       if (now - dueBase < intervalMs) continue;
       if (record.retryAfterAt !== undefined && now < record.retryAfterAt) continue;
+      // Keep observing activity and eligibility during quiet hours. Only
+      // delivery is deferred, so the next scan can send a still-due reminder.
+      const quietHours = this.deps.getQuietHours ? this.deps.getQuietHours() : config.quietHours;
+      if (isOwnerReminderQuietTime(quietHours, scanAt ?? Date.now())) continue;
 
       try {
         await this.deps.send(

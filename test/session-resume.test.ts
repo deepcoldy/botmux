@@ -13,7 +13,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { createTakeoverFailureBudget, TAKEOVER_PRE_READY_FAILURE_LIMIT } from '../src/core/takeover-failure-budget.js';
 
+const archiveRpc = vi.hoisted(() => vi.fn());
+vi.mock('../src/services/codex-app-threads.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/codex-app-threads.js')>(),
+  setCodexAppThreadArchived: archiveRpc,
+}));
 let tempDir: string;
 const daemonConfig = vi.hoisted(() => ({ backendType: 'pty' as 'pty' | 'tmux' }));
 
@@ -47,6 +53,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 const wp = vi.hoisted(() => ({ registry: null as Map<string, any> | null }));
 
 vi.mock('../src/core/worker-pool.js', () => ({
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
   forkAdoptWorker: vi.fn(),
   adoptSandboxBlocked: vi.fn((botCfg: any, session?: any) =>
@@ -54,8 +61,12 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
+  resumeTurnNotices: vi.fn(),
+  ensureReadonlyTaskContinuationAttached: vi.fn(),
   // Default: promotion succeeds. A specific test overrides this to false to
   // exercise the restore-time transient-failure quarantine path.
   promoteQueuedActivationTail: vi.fn(() => true),
@@ -118,6 +129,18 @@ vi.mock('../src/core/worker-pool.js', () => ({
     if (s && s.status !== 'closed') store.closeSession(sid);
     return { ok: true, outcome: 'closed', alreadyClosed: false };
   }),
+  closeSessionForBackgroundCleanup: vi.fn(async (sid: string) => {
+    const reg = wp.registry;
+    if (reg) {
+      for (const [k, v] of reg) {
+        if (v?.session?.sessionId === sid) { reg.delete(k); break; }
+      }
+    }
+    const store = await import('../src/services/session-store.js');
+    const s = store.getSession(sid);
+    if (s && s.status !== 'closed') store.closeSession(sid);
+    return { ok: true, outcome: 'closed', alreadyClosed: false };
+  }),
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
@@ -127,6 +150,7 @@ vi.mock('../src/bot-registry.js', () => ({
       cliId: 'claude-code',
       workingDir: '~',
       workingDirs: ['~'],
+      remoteRunner: { requiredCapabilities: ['turn_recovery'] },
       get backendType() { return daemonConfig.backendType === 'tmux' ? 'tmux' : undefined; },
     },
     botName: 'TestBot',
@@ -173,16 +197,24 @@ vi.mock('../src/core/session-activity.js', () => ({
   markSessionActivity: vi.fn(),
 }));
 
-import { restoreActiveSessions, resumeSession } from '../src/core/session-manager.js';
+import {
+  persistStreamCardState,
+  restoreActiveSessions,
+  resumeSession,
+  takeOverDurableActiveRemoteSession,
+} from '../src/core/session-manager.js';
 import {
   closeSession,
+  closeSessionForBackgroundCleanup,
   ensureOrdinaryTurnRecoveryAttached,
+  forkWorker,
   forkAdoptWorker,
   killStalePids,
   promoteQueuedActivationTail,
   restoreUsageLimitRuntimeState,
   setActiveSessionSafe,
   setActiveSessionIfActive,
+  withActiveSessionKeyLock,
 } from '../src/core/worker-pool.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -192,10 +224,14 @@ import type { DaemonSession } from '../src/core/types.js';
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'session-resume-test-'));
+  archiveRpc.mockReset();
+  archiveRpc.mockResolvedValue(undefined);
   daemonConfig.backendType = 'pty';
-  sessionStore.init();
+  sessionStore.init('app_test');
   wp.registry = null;
   vi.mocked(closeSession).mockClear();
+  vi.mocked(closeSessionForBackgroundCleanup).mockClear();
+  vi.mocked(forkWorker).mockReset();
   vi.mocked(ensureOrdinaryTurnRecoveryAttached).mockClear();
   vi.mocked(promoteQueuedActivationTail).mockReset();
   vi.mocked(promoteQueuedActivationTail).mockReturnValue(true);
@@ -206,7 +242,7 @@ afterEach(() => {
 });
 
 function makeClosedSession(overrides: Partial<Parameters<typeof sessionStore.createSession>[0]> & {
-  scope?: 'thread' | 'chat'; larkAppId?: string; workingDir?: string; cliId?: any;
+  scope?: 'thread' | 'chat'; larkAppId?: string; workingDir?: string; cliId?: any; backendType?: any;
 } = {}): ReturnType<typeof sessionStore.createSession> {
   const s = sessionStore.createSession(
     overrides.chatId ?? 'oc_chat1',
@@ -217,13 +253,191 @@ function makeClosedSession(overrides: Partial<Parameters<typeof sessionStore.cre
   s.larkAppId = overrides.larkAppId ?? 'app_test';
   s.workingDir = overrides.workingDir ?? '/tmp/proj';
   s.cliId = overrides.cliId ?? 'claude-code';
+  s.backendType = overrides.backendType;
   s.scope = overrides.scope ?? 'thread';
   sessionStore.updateSession(s);
   sessionStore.closeSession(s.sessionId);
   return s;
 }
 
+function activeRemoteCanonical(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: 'session-remote-takeover',
+    chatId: 'oc_remote',
+    chatType: 'group' as const,
+    rootMessageId: 'om_remote_root',
+    title: 'Remote takeover',
+    status: 'active' as const,
+    scope: 'thread' as const,
+    createdAt: '2026-10-16T00:00:00.000Z',
+    lastMessageAt: '2026-10-16T00:01:00.000Z',
+    larkAppId: 'app_test',
+    cliId: 'remote-runner' as const,
+    backendType: 'remote-runner' as const,
+    pid: 777,
+    webPort: 6789,
+    workerGeneration: 4,
+    remoteBackendState: {
+      version: 1 as const,
+      provider: 'takeover-provider',
+      generation: 7,
+      remoteSessionId: 'remote-session-7',
+      agentThreadId: 'remote-thread',
+    },
+    ...overrides,
+  };
+}
+
+describe('takeOverDurableActiveRemoteSession', () => {
+  it('materializes only the claimed canonical snapshot and reattaches before routing', async () => {
+    const canonical = activeRemoteCanonical();
+    const map = new Map<string, DaemonSession>();
+    vi.mocked(forkWorker).mockImplementationOnce((ds: any, prompt: any, resume: any, opts: any) => {
+      expect(prompt).toBe('');
+      expect(resume).toEqual({ resume: true });
+      expect(opts?.remoteResumeMode).toBe('reattach');
+      ds.worker = { killed: false };
+      opts?.onAdmission?.('accepted');
+      return true;
+    });
+
+    const result = await takeOverDurableActiveRemoteSession(canonical, map);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.ds.session).toMatchObject({
+        sessionId: canonical.sessionId,
+        status: 'active',
+        workerGeneration: 4,
+        remoteBackendState: { generation: 7, remoteSessionId: 'remote-session-7' },
+      });
+      expect(result.ds.session.pid).toBeUndefined();
+      expect(result.ds.session.webPort).toBeUndefined();
+      expect(result.ds.suppressRecoveryCard).toBe(true);
+    }
+    expect(forkWorker).toHaveBeenCalledOnce();
+    expect(map.get(sessionKey('om_remote_root', 'app_test'))?.session.sessionId)
+      .toBe(canonical.sessionId);
+    expect(sessionStore.getOwnedSession(canonical.sessionId)?.status).toBe('active');
+  });
+
+  it('counts real pre-ready exits and clears the budget only at worker readiness', async () => {
+    let clock = 1_700_000_000_000;
+    const budget = createTakeoverFailureBudget(() => clock);
+    const runTakeover = async (attempt: number, edge: 'preReadyExit' | 'ready') => {
+      const canonical = activeRemoteCanonical({
+        sessionId: `session-pre-ready-${attempt}`,
+        rootMessageId: `om_pre_ready_${attempt}`,
+      });
+      let forkOptions: any;
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+        forkOptions = opts;
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+      const result = await takeOverDurableActiveRemoteSession(canonical, new Map(), {
+        remoteResumeMode: 'reattach',
+        failureBudget: { budget, sessionKey: 'stable-session-key' },
+      });
+      expect(result.ok).toBe(true);
+      expect(budget.exhausted('stable-session-key')).toBeUndefined();
+      if (edge === 'preReadyExit') forkOptions.onPreReadyExit();
+      else forkOptions.onWorkerReady();
+      clock += 1_000;
+    };
+
+    await runTakeover(0, 'preReadyExit');
+    await runTakeover(1, 'ready');
+    expect(budget.exhausted('stable-session-key')).toBeUndefined();
+    for (let attempt = 2; attempt < TAKEOVER_PRE_READY_FAILURE_LIMIT + 2; attempt += 1) {
+      await runTakeover(attempt, 'preReadyExit');
+    }
+    expect(budget.exhausted('stable-session-key')).toBe(TAKEOVER_PRE_READY_FAILURE_LIMIT);
+  });
+
+  it('reattaches generation-zero provider state instead of requiring a published remote id', async () => {
+    const canonical = activeRemoteCanonical({
+      remoteBackendState: { version: 1 as const, provider: 'takeover-provider', generation: 0 },
+    });
+    vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, resume: any, opts: any) => {
+      expect(resume).toEqual({ resume: true });
+      expect(opts.remoteResumeMode).toBe('reattach');
+      ds.worker = { killed: false };
+      opts.onAdmission?.('accepted');
+      return true;
+    });
+    await expect(takeOverDurableActiveRemoteSession(
+      canonical,
+      new Map(),
+      { remoteResumeMode: 'reattach' },
+    )).resolves.toMatchObject({ ok: true });
+  });
+
+  it('rejects non-remote or incomplete canonical state before materialization', async () => {
+    await expect(takeOverDurableActiveRemoteSession(
+      activeRemoteCanonical({ remoteBackendState: undefined }),
+      new Map(),
+    )).resolves.toMatchObject({ ok: false, error: 'unsupported_session' });
+    expect(forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('fails closed and unregisters when no takeover worker is admitted', async () => {
+    const canonical = activeRemoteCanonical();
+    const map = new Map<string, DaemonSession>();
+    vi.mocked(forkWorker).mockImplementationOnce((_ds: any, _prompt: any, _resume: any, opts: any) => {
+      opts?.onAdmission?.('rejected');
+      return true;
+    });
+
+    await expect(takeOverDurableActiveRemoteSession(
+      canonical,
+      map,
+    )).resolves.toMatchObject({ ok: false, error: 'worker_start_failed' });
+    expect(map.size).toBe(0);
+    expect(sessionStore.getOwnedSession(canonical.sessionId)).toMatchObject({
+      status: 'active',
+      restoreQuarantinedAt: expect.any(String),
+    });
+  });
+
+  it('does not overwrite an unregistered active local row', async () => {
+    const canonical = activeRemoteCanonical();
+    sessionStore.updateSession({
+      ...canonical,
+      pid: 123,
+      remoteBackendState: {
+        ...canonical.remoteBackendState,
+        remoteSessionId: 'possibly-live-local-remote',
+      },
+    });
+    await expect(takeOverDurableActiveRemoteSession(
+      canonical,
+      new Map(),
+    )).resolves.toMatchObject({
+      ok: false,
+      error: 'materialization_failed',
+      detail: expect.stringContaining('unregistered active local Session'),
+    });
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(sessionStore.getOwnedSession(canonical.sessionId)?.pid).toBe(123);
+  });
+});
+
 describe('resumeSession', () => {
+  it('rechecks retirement after waiting for the active-session lock', async () => {
+    const closed = makeClosedSession();
+    const map = new Map<string, DaemonSession>();
+    vi.mocked(withActiveSessionKeyLock).mockImplementationOnce(async (_map, _key, action) => {
+      sessionStore.closeSession(closed.sessionId, {
+        workspaceRetirement: { operationId: 'recycle-lock', workspacePath: '/removed', retiredAt: new Date().toISOString() },
+      });
+      return action();
+    });
+    expect(await resumeSession(closed.sessionId, map)).toEqual({ ok: false, error: 'workspace_retired' });
+    expect(sessionStore.getSession(closed.sessionId)?.status).toBe('closed');
+    expect(map.size).toBe(0);
+  });
   describe('error branches', () => {
     it('returns not_found for an unknown session id', async () => {
       const r = await resumeSession('no-such-id', new Map());
@@ -267,6 +481,169 @@ describe('resumeSession', () => {
       const r = await resumeSession(s.sessionId, new Map());
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.error).toBe('adopt_unsupported');
+    });
+
+    it.each([
+      ['remote CLI id', { cliId: 'remote-runner' }],
+      ['remote backend stamp', { cliId: 'codex', backendType: 'remote-runner' }],
+    ])('starts provider recovery immediately for a closed %s', async (_name, identity) => {
+      const closed = makeClosedSession(identity);
+      const map = new Map<string, DaemonSession>();
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, prompt: any, resume: any, opts: any) => {
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        expect(prompt).toBe('');
+        expect(resume).toEqual({ resume: true, remoteResumeMode: 'rebuild' });
+        return true;
+      });
+
+      const result = await resumeSession(closed.sessionId, map);
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.recoveryPending).toBe(true);
+        expect(result.ds.suppressRecoveryCard).toBe(true);
+      }
+      expect(sessionStore.getSession(closed.sessionId)?.status).toBe('active');
+      expect(map.size).toBe(1);
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(closeSession).not.toHaveBeenCalled();
+    });
+
+    it('rolls a remote resume back to closed when no provider process is admitted', async () => {
+      const closed = makeClosedSession({
+        cliId: 'remote-runner',
+        backendType: 'remote-runner',
+      });
+      const map = new Map<string, DaemonSession>();
+      wp.registry = map;
+      vi.mocked(forkWorker).mockImplementationOnce((_ds: any, _prompt: any, _resume: any, opts: any) => {
+        opts?.onAdmission?.('rejected');
+        return true;
+      });
+
+      await expect(resumeSession(closed.sessionId, map)).resolves.toEqual({
+        ok: false,
+        error: 'resume_start_failed',
+      });
+      expect(closeSession).not.toHaveBeenCalledWith(closed.sessionId);
+      expect(sessionStore.getSession(closed.sessionId)?.status).toBe('closed');
+      expect(map.size).toBe(0);
+    });
+
+    it('returns an admitted remote resume to closed when the worker exits before ready', async () => {
+      const closed = makeClosedSession({
+        cliId: 'remote-runner',
+        backendType: 'remote-runner',
+      });
+      const map = new Map<string, DaemonSession>();
+      let onPreReadyExit: (() => void) | undefined;
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        onPreReadyExit = opts?.onPreReadyExit;
+        return true;
+      });
+
+      const result = await resumeSession(closed.sessionId, map);
+      expect(result.ok).toBe(true);
+      expect(onPreReadyExit).toBeTypeOf('function');
+      onPreReadyExit?.();
+
+      expect(sessionStore.getSession(closed.sessionId)?.status).toBe('closed');
+      expect(map.size).toBe(0);
+      expect(closeSession).not.toHaveBeenCalledWith(closed.sessionId);
+    });
+
+    it('returns an admitted remote resume to closed when the backend exits after worker ready', async () => {
+      const closed = makeClosedSession({
+        cliId: 'remote-runner',
+        backendType: 'remote-runner',
+      });
+      const map = new Map<string, DaemonSession>();
+      let onRemoteBackendStartupExit: (() => boolean | Promise<boolean>) | undefined;
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        onRemoteBackendStartupExit = opts?.onRemoteBackendStartupExit;
+        return true;
+      });
+
+      const result = await resumeSession(closed.sessionId, map);
+      expect(result.ok).toBe(true);
+      expect(onRemoteBackendStartupExit).toBeTypeOf('function');
+      await expect(onRemoteBackendStartupExit?.()).resolves.toBe(true);
+
+      expect(sessionStore.getSession(closed.sessionId)?.status).toBe('closed');
+      expect(map.size).toBe(0);
+      expect(closeSession).not.toHaveBeenCalledWith(closed.sessionId);
+    });
+
+    it('authoritatively closes an advanced replacement generation that exits before canonical commit', async () => {
+      const closed = makeClosedSession({
+        cliId: 'remote-runner',
+        backendType: 'remote-runner',
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 2,
+          remoteSessionId: 'compute-old',
+        },
+      });
+      const map = new Map<string, DaemonSession>();
+      wp.registry = map;
+      let onRemoteBackendStartupExit: (() => boolean | Promise<boolean>) | undefined;
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+        ds.worker = { killed: false };
+        ds.session.remoteBackendState = {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-new',
+        };
+        sessionStore.updateSession(ds.session);
+        opts?.onAdmission?.('accepted');
+        onRemoteBackendStartupExit = opts?.onRemoteBackendStartupExit;
+        return true;
+      });
+
+      const result = await resumeSession(closed.sessionId, map);
+      expect(result.ok).toBe(true);
+      await expect(onRemoteBackendStartupExit?.()).resolves.toBe(true);
+
+      expect(closeSessionForBackgroundCleanup).toHaveBeenCalledWith(
+        closed.sessionId,
+        'remote resume provider-exit rollback',
+      );
+      expect(sessionStore.getSession(closed.sessionId)?.status).toBe('closed');
+      expect(map.size).toBe(0);
+    });
+
+    it('reports reconciliation when a rejected remote resume cannot be closed again', async () => {
+      const closed = makeClosedSession({
+        cliId: 'remote-runner',
+        backendType: 'remote-runner',
+      });
+      const map = new Map<string, DaemonSession>();
+      wp.registry = map;
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+        ds.session.remoteBackendState = {
+          version: 1,
+          provider: 'reference',
+          generation: 2,
+          remoteSessionId: 'replacement',
+        };
+        sessionStore.updateSession(ds.session);
+        opts?.onAdmission?.('rejected');
+        return true;
+      });
+
+      await expect(resumeSession(closed.sessionId, map)).resolves.toEqual({
+        ok: false,
+        error: 'resume_reconciliation_required',
+      });
+      expect(sessionStore.getSession(closed.sessionId)?.status).toBe('active');
+      expect(map.size).toBe(1);
     });
 
     it('Plan B: a closed meeting-agent session resumes as an ordinary chat session (no vc_receiver_managed refusal)', async () => {
@@ -385,6 +762,21 @@ describe('resumeSession', () => {
 
       const r = await resumeSession(closed.sessionId, new Map());
       expect(r.ok).toBe(true);
+    });
+
+    it('rotates the terminal card epoch when a closed session is resumed', async () => {
+      const closed = makeClosedSession({ rootMessageId: 'om_terminal_epoch' });
+      closed.terminalCardEpoch = 'previous-lifecycle';
+      sessionStore.updateSession(closed);
+
+      const r = await resumeSession(closed.sessionId, new Map());
+      expect(r.ok).toBe(true);
+      if (r.ok) {
+        expect(r.ds.session.terminalCardEpoch).toBeTruthy();
+        expect(r.ds.session.terminalCardEpoch).not.toBe('previous-lifecycle');
+        expect(sessionStore.getSession(closed.sessionId)?.terminalCardEpoch)
+          .toBe(r.ds.session.terminalCardEpoch);
+      }
     });
 
     // ── Scratch carve-out (王皓's resume-after-/relay bug) ────────────────────
@@ -642,6 +1034,19 @@ describe('resumeSession', () => {
         }];
         session.queuedActivationTailNextOrder = 2;
       }],
+      ['principal lane FIFO', (session: any) => {
+        session.principalLaneQueuedTurns = [{
+          version: 1,
+          turnId: 'abandoned-lane-turn',
+          caller: { requestUserOpenId: 'ou_b', senderType: 'user' },
+          userPrompt: 'abandoned lane turn',
+          title: 'abandoned lane turn',
+          cliInput: { content: 'abandoned lane turn' },
+          createdAt: '2026-01-01T00:00:00.000Z',
+          resume: true,
+          dispatchState: 'attempting',
+        }];
+      }],
     ] as const)('never revives legacy %s when a closed row is resumed', async (_label, injectLegacyState) => {
       const closed = makeClosedSession({ rootMessageId: `om_legacy_${_label.replaceAll(' ', '_')}` });
       injectLegacyState(closed);
@@ -664,6 +1069,8 @@ describe('resumeSession', () => {
       expect(persisted.queuedActivationInput).toBeUndefined();
       expect(persisted.queuedActivationTail).toBeUndefined();
       expect(persisted.queuedActivationTailNextOrder).toBeUndefined();
+      expect(persisted.principalLaneQueuedTurns).toBeUndefined();
+      expect(result.ds.principalLaneRunningTurn).toBeUndefined();
       expect(result.ds.initialStartPending).toBeFalsy();
       expect(result.ds.pendingRepo).toBeFalsy();
     });
@@ -1222,3 +1629,76 @@ describe('resumeSession', () => {
 // promotion failure registers a visible quarantined owner and sets the
 // `quarantinedActivationTailPromotion` flag the guard keys on (see the
 // 'registers a visible quarantined owner …' test above).
+
+
+describe('terminal keys panel state', () => {
+  it('keeps an open grid across a daemon restart and writes the next collapse to disk', async () => {
+    const s = sessionStore.createSession('oc_keys', 'om_keys', 'keys topic', 'group');
+    s.larkAppId = 'app_test';
+    s.scope = 'thread';
+    s.cliId = 'claude-code';
+    s.workingDir = '/tmp/proj';
+    s.streamKeysPanelOpen = true;
+    sessionStore.updateSession(s);
+    const map = new Map<string, DaemonSession>();
+
+    await restoreActiveSessions(map);
+
+    const restored = map.get(sessionKey('om_keys', 'app_test'))!;
+    expect(restored.keysPanelOpen).toBe(true);
+    restored.keysPanelOpen = false;
+    persistStreamCardState(restored);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.streamKeysPanelOpen).toBe(false);
+    restored.keysPanelOpen = true;
+    persistStreamCardState(restored);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.streamKeysPanelOpen).toBe(true);
+  });
+
+  it('reopens a closed session with the grid state it was closed with', async () => {
+    const closed = makeClosedSession({ rootMessageId: 'om_keys_closed' });
+    const row = sessionStore.getSession(closed.sessionId)!;
+    row.streamKeysPanelOpen = true;
+    sessionStore.updateSession(row);
+    vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt: any, _resume: any, opts: any) => {
+      ds.worker = { killed: false };
+      opts?.onAdmission?.('accepted');
+      return true;
+    });
+
+    const result = await resumeSession(closed.sessionId, new Map());
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.ds.keysPanelOpen).toBe(true);
+  });
+});
+
+describe('resuming cleanup-archived Codex rows', () => {
+  function archivedRow() {
+    const row = makeClosedSession({ cliId: 'codex', backendType: 'pty' });
+    const stored = sessionStore.getSession(row.sessionId)!;
+    stored.cliSessionId = 'native';
+    stored.codexCleanupTarget = { threadId: 'native', codexHome: '/tmp/codex-home', codexBin: '/tmp/fake-codex' };
+    stored.codexCleanupArchive = { threadId: 'native', state: 'archived' };
+    sessionStore.updateSession(stored);
+    return stored;
+  }
+  it('unarchives before reactivating the durable row', async () => {
+    const row = archivedRow();
+    archiveRpc.mockImplementation(async () => {
+      expect(sessionStore.getSession(row.sessionId)?.status).toBe('closed');
+    });
+    const result = await resumeSession(row.sessionId, new Map());
+    expect(result.ok).toBe(true);
+    expect(archiveRpc).toHaveBeenCalledWith(expect.objectContaining({ archived: false, threadId: 'native' }));
+    expect(sessionStore.getSession(row.sessionId)?.codexCleanupArchive).toBeUndefined();
+    expect(sessionStore.getSession(row.sessionId)?.status).toBe('active');
+  });
+  it('keeps the row closed and recoverable if unarchive fails', async () => {
+    const row = archivedRow(); const map = new Map<string, DaemonSession>();
+    archiveRpc.mockRejectedValue(new Error('RPC failed'));
+    expect(await resumeSession(row.sessionId, map)).toEqual({ ok: false, error: 'codex_unarchive_failed' });
+    expect(sessionStore.getSession(row.sessionId)?.status).toBe('closed');
+    expect(sessionStore.getSession(row.sessionId)?.codexCleanupArchive?.state).toBe('archived');
+    expect(map.size).toBe(0);
+  });
+});

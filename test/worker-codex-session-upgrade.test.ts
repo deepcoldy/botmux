@@ -6,6 +6,10 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CodexExecutable, CodexProcess } from '../src/services/codex-session-upgrade.js';
+import { classifyMergedRestart, decideRestartReceipt, decideUpgradeLaunchConvergence, restartLaunchSettings } from '../src/core/restart-followup-policy.js';
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
+import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
+import { takeCodexModelPinApply } from '../src/core/worker-launch-model.js';
 
 const source = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 const parsed = ts.createSourceFile('worker.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -24,7 +28,7 @@ type Upgrade = (target: CodexExecutable, running: CodexProcess[]) => Promise<voi
 function evaluate<T>(name: string, state: Record<string, any>): T {
   // A separate lexical scope per harness keeps mutable worker globals isolated.
   // eslint-disable-next-line no-new-func
-  return new Function('state', `with (state) { ${extracted(name)}; return ${name}; }`)(state) as T;
+  return new Function('state', `with (state) { ${extracted('nativeSessionForkPending')} ${extracted(name)}; return ${name}; }`)(state) as T;
 }
 
 function deferred<T>() {
@@ -44,6 +48,12 @@ function harness() {
   const delivered: unknown[] = [];
   const state: Record<string, any> = {
     config: { autoUpgradeCodexSessions: true },
+    // `settleRestartAttemptOnReady` reads the session-contract scope to decide
+    // whether the readiness riding its receipt needs re-scoping. These cases
+    // exercise legacy IPC, so the identifier must exist and be unset — `with`
+    // throws ReferenceError on a name the scope object does not carry at all.
+    workerSessionEventScope: undefined,
+    isCodexAppCliId,
     lastInitConfig: {
       cliId: 'codex', cliSessionId: threadId, sessionId: 'botmux-session',
       workingDir: '/project', prompt: 'previous already executed prompt',
@@ -54,9 +64,15 @@ function harness() {
     remoteThreadId: undefined,
     codexAutoUpgrade: undefined,
     cliRestartInProgress: false,
+    // These upgrade cases are not delivering a fatal error; the real flush
+    // entrypoint still reads this worker-global retirement fence first.
+    fatalWorkerErrorPending: false,
     replacementSpawnInProgress: false,
     rawInputRestartGate: false,
     cliSpawnGeneration: 9,
+    // R16 stable restart-episode token state read/mutated by autoUpgradeCodex.
+    restartEpisodeSeq: 0,
+    activeRestartEpisode: 0,
     intentionalRestartBackend: undefined,
     awaitingFirstPrompt: false,
     isPromptReady: true,
@@ -69,15 +85,32 @@ function harness() {
     injectionFlushing: false,
     commandLineWritesPending: 0,
     initialInputOwnershipPending: false,
+    // The TraeX native startup first-input fence is traex-only and fresh-only;
+    // these Codex upgrade scenarios never arm it (see traex-startup-input).
+    traexNativeStartupInputPending: false,
+    traexFirstInputAdmissionPending: false,
+    traexNativeStartupInputIsPending: () => false,
+    // Captured unconditionally at every flush entry; unused while the fence
+    // above stays disarmed.
+    webTerminalInputGeneration: 0,
+    // No writable web terminal exists in these Codex upgrade scenarios, so the
+    // paste-uncertainty gate must never hold a flush.
+    webTerminalInputWireDirty: () => false,
+    remoteRunnerRecoveredTurnInFlight: false,
     pendingMessages: [], pendingRawInputs: [], pendingInjections: [], pendingAdoptMessages: [],
     sessionRenameInFlight: () => false,
     pendingSessionRename: undefined,
     durableTurnInFlight: undefined,
     tuiPromptBlocking: false,
     hookReviewInputHold: false,
+    // Codex model-migration picker admission point (owned Codex startup only).
+    codexModelMigrationCheckNeeded: () => false,
+    codexModelMigrationAdmit: async () => 'proceed',
     bareShellCheckInProgress: false,
     ambiguousSubmissionRecoveryHold: undefined,
+    currentInputDeliveryQuarantine: vi.fn(() => null),
     submitFailureChains: { size: () => 0 },
+    queuedActivationReceipts: { size: () => 0 },
     codexAppTurnLiveness: { hasActiveTurn: () => false },
     codexAppCompletionAwaitingFinal: false,
     codexAppTurnDispatchQueue: { size: () => 0 },
@@ -87,20 +120,36 @@ function harness() {
     codexUpgradeInspectionBlock: undefined,
     codexRunnerFreshness: 'current',
     shouldHoldCodexRunnerInput: () => false,
-    cliAdapter: {},
+    cliAdapter: { reliableTurnTerminal: true },
     hasPendingInputForFlush: vi.fn(() => false),
     log: vi.fn(),
     send: vi.fn(),
     sandboxEnabled: () => false,
     setTimeout,
     clearTimeout,
+    // Correlated restart attempt bookkeeping (#1863).
+    activeRestartAttemptId: undefined,
+    appliedCodexModelPin: undefined,
+    takeCodexModelPinApply,
+    pendingTopicEffortRestart: undefined,
+    restartWindowLaunch: undefined,
+    pendingLaunchConvergence: undefined,
+    decideRestartReceipt,
+    minimaxCompactQueueSuppressesPromptReady,
+    classifyMergedRestart,
+    decideUpgradeLaunchConvergence,
+    restartLaunchSettings,
   };
   const oldBackend = { destroySession: vi.fn(async () => { steps.push('destroy'); }) };
   state.backend = oldBackend;
-  state.killCli = vi.fn(() => {
+  // Mirrors the real killCli's queue semantics: accepted input and accepted
+  // slash injections survive only when the caller asks for it.
+  state.killCli = vi.fn((opts: { preservePending?: boolean; preserveInjections?: boolean } = {}) => {
     steps.push('kill');
     state.backend = null;
     state.remoteThreadId = undefined;
+    if (!opts.preservePending) state.pendingMessages.length = 0;
+    if (!opts.preserveInjections) state.pendingInjections.length = 0;
   });
   state.waitForCodexExit = vi.fn(async () => { steps.push('exit confirmed'); });
   state.codexRpcEligible = vi.fn(() => false);
@@ -127,12 +176,20 @@ function harness() {
     return new Set([threadId]);
   });
   state.codexUpgradeBlocked = evaluate<() => string | undefined>('codexUpgradeBlocked', state);
+  state.settleRestartAttemptOnReady = evaluate<(trigger: string) => void>('settleRestartAttemptOnReady', state);
+  state.foldRestartIntoWindow = evaluate<(attemptId?: string) => void>('foldRestartIntoWindow', state);
+  state.adoptPendingLaunchConvergence = evaluate<() => void>('adoptPendingLaunchConvergence', state);
+  state.failPendingLaunchConvergence = evaluate<() => void>('failPendingLaunchConvergence', state);
   state.releaseRawInputRestartGate = evaluate<() => void>('releaseRawInputRestartGate', state);
   state.flushPendingInjections = vi.fn(async () => {
     steps.push('injections flush requested');
     expect(state.cliRestartInProgress).toBe(false);
     expect(state.rawInputRestartGate).toBe(false);
   });
+  // Failed-turn rewind wiring flushPending calls into, real: none in flight here.
+  state.failedTurnRewindInFlight = null;
+  state.settleFailedTurnRewindOffQueue = evaluate<() => void>('settleFailedTurnRewindOffQueue', state);
+  state.putBackStoppedRewindCutBeforeWrites = evaluate<() => boolean>('putBackStoppedRewindCutBeforeWrites', state);
   const realFlush = evaluate<() => Promise<void>>('flushPending', state);
   state.flushPending = vi.fn(async () => {
     steps.push('flush requested');
@@ -272,6 +329,22 @@ describe('worker Codex session automatic upgrade', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
+  it('keeps the original CLI while an activation receipt is still being observed', async () => {
+    const h = harness();
+    h.state.queuedActivationReceipts.size = () => 1;
+    expect(await h.run()).toEqual(new Error('waiting for the current turn and input queues'));
+    expect(h.oldBackend.destroySession).not.toHaveBeenCalled();
+    expect(h.state.killCli).not.toHaveBeenCalled();
+    expect(h.state.spawnCli).not.toHaveBeenCalled();
+
+    h.state.queuedActivationReceipts.size = () => 0;
+    const done = h.run();
+    await settleMicrotasks();
+    expect(h.state.spawnCli).toHaveBeenCalledTimes(1);
+    h.ready();
+    expect(await done).toBeUndefined();
+  });
+
   it('leaves a configured CLI launcher in control of its runtime', async () => {
     const h = harness();
     h.state.lastInitConfig.wrapperCli = 'custom-launcher codex';
@@ -326,6 +399,8 @@ describe('worker Codex session automatic upgrade', () => {
     await settleMicrotasks();
     expect(h.state.spawnCli).toHaveBeenCalledTimes(1);
     expect(h.state.replacementSpawnInProgress).toBe(true);
+    // restoreCfg('thread') strips both model and reasoningEffort so the same
+    // configuration upgrade resumes the native thread's own model / effort.
     expect(h.state.spawnCli).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: 'botmux-session', workingDir: '/project', cliId: 'codex',
       resume: true, cliSessionId: threadId, prompt: '', forkSession: false,
@@ -462,24 +537,254 @@ describe('worker Codex session automatic upgrade', () => {
     expect(h.state.flushPendingInjections).not.toHaveBeenCalled();
   });
 
-  it.each(['workingDir', 'env'] as const)('rejects a concurrent %s change before releasing accepted input', async field => {
+  /** Run until the n-th restore pass has spawned its replacement. */
+  async function untilSpawned(h: ReturnType<typeof harness>, n: number) {
+    await vi.waitFor(() => expect(h.state.spawnCli).toHaveBeenCalledTimes(n));
+  }
+
+  it.each(['workingDir', 'env'] as const)('converges a concurrent %s change with a second verified restore pass instead of failing', async field => {
     const h = harness();
     const done = h.run();
-    await settleMicrotasks();
+    await untilSpawned(h, 1);
     h.state.pendingMessages.push({ text: 'keep this accepted turn' });
     h.state.pendingInjections.push({ kind: 'cwd', cwd: '/new-project' });
     if (field === 'workingDir') h.state.lastInitConfig.workingDir = '/new-project';
     else h.state.lastInitConfig.env = { CODEX_TEST_SETTING: 'changed' };
     h.ready();
-    expect(await done).toEqual(new Error('Session launch settings changed during upgrade; restart is required'));
+    await untilSpawned(h, 2);
+    // Still inside the upgrade: inputs fenced, nothing flushed.
+    expect(h.state.codexAutoUpgrade?.stage).toBe('restoring');
+    expect(h.state.cliRestartInProgress).toBe(true);
+    expect(h.state.rawInputRestartGate).toBe(true);
+    expect(h.state.flushPending).not.toHaveBeenCalled();
+    const converged = h.state.spawnCli.mock.calls[1][0];
+    expect(converged).toMatchObject({
+      cliPathOverride: target.path, cliSessionId: threadId, resume: true, forkSession: false,
+      ...(field === 'workingDir' ? { workingDir: '/new-project' } : { env: { CODEX_TEST_SETTING: 'changed' } }),
+    });
+    h.ready();
+    expect(await done).toBeUndefined();
+    // Both passes verified the runtime and the exact thread.
+    expect(h.state.inspectCodexUpgradeRuntime).toHaveBeenCalledTimes(2);
+    expect(h.state.waitForCodexExit).toHaveBeenNthCalledWith(2, replacement);
+    expect(h.state.codexAutoUpgrade).toBeUndefined();
+    expect(h.state.pendingInjections).toEqual([{ kind: 'cwd', cwd: '/new-project' }]);
+    expect(h.state.flushPendingInjections).toHaveBeenCalled();
+    expect(h.state.send.mock.calls.some((call: any[]) => call[0]?.type === 'user_notify')).toBe(false);
+  });
+
+  // #1863: a correlated restart that lands during the upgrade window is folded
+  // in (foldRestartIntoWindow, called by the worker's merge guard). Never
+  // settled by the replacement's ready edge — the upgrade verifies runtime and
+  // thread only afterwards. Same launch settings as the upgrade replacement →
+  // settled after verification; different (by value) → another restore pass
+  // that inherits the whole upgrade context, settled only once it is verified;
+  // upgrade failure → failed.
+  function restartReceipts(h: ReturnType<typeof harness>) {
+    return h.state.send.mock.calls.map((call: any[]) => call[0]).filter((m: any) => m?.type === 'restart_result');
+  }
+
+  it('settles a folded restart the upgrade replacement satisfies, only after verification and without another pass', async () => {
+    const h = harness();
+    // The upgrade replacement follows the native thread model and effort;
+    // neither override is present in this same-settings restart request.
+    h.state.lastInitConfig.model = undefined;
+    h.state.lastInitConfig.reasoningEffort = undefined;
+    const done = h.run();
+    await untilSpawned(h, 1);
+    h.state.foldRestartIntoWindow('folded-same-settings');
+    expect(h.state.activeRestartAttemptId).toBe('folded-same-settings');
+    expect(h.state.pendingLaunchConvergence).toBeUndefined();
+
+    // The replacement's ready edge (markPromptReady → shared settle helper).
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    expect(restartReceipts(h)).toEqual([]);
+
+    h.ready();
+    expect(await done).toBeUndefined();
+    expect(h.state.spawnCli).toHaveBeenCalledTimes(1);
+    expect(restartReceipts(h)).toEqual([
+      { type: 'restart_result', attemptId: 'folded-same-settings', status: 'succeeded', category: 'prompt_ready', reliableTurnTerminal: true },
+    ]);
+    // After verification published the runtime version, prompt_ready first
+    // (the daemon cleared cliReady when it requested this attempt).
+    const sent = h.state.send.mock.calls.map((call: any[]) => call[0]?.type);
+    const receiptAt = sent.indexOf('restart_result');
+    expect(receiptAt).toBeGreaterThan(sent.indexOf('cli_runtime_version'));
+    expect(sent[receiptAt - 1]).toBe('prompt_ready');
+  });
+
+  it('applies a folded pin only in the requested restore pass and consumes it after upgrade', async () => {
+    const h = harness();
+    h.state.codexRpcEligible = vi.fn(() => true);
+    const intent = { model: 'gpt-pin', reasoningEffort: 'high' as const, setAt: 'pin-generation-1' };
+    const done = h.run();
+    await untilSpawned(h, 1);
+    h.state.lastInitConfig.model = intent.model;
+    h.state.lastInitConfig.reasoningEffort = intent.reasoningEffort;
+    h.state.lastInitConfig.codexModelPinApply = intent;
+    h.state.foldRestartIntoWindow('folded-pin');
+    expect(h.state.pendingLaunchConvergence?.attemptId).toBe('folded-pin');
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    await untilSpawned(h, 2);
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    expect(await done).toBeUndefined();
+    expect(h.state.engageCodexRpc.mock.calls.map((call: any[]) => call[0].codexModelPinApply)).toEqual([
+      undefined, intent,
+    ]);
+    expect(h.state.spawnCli.mock.calls[1][0].codexModelPinApply).toEqual(intent);
+    expect(h.state.lastInitConfig.codexModelPinApply).toBeUndefined();
+  });
+
+  it('keeps an early folded pin out of the thread restore before its requested pass', async () => {
+    const h = harness();
+    h.state.codexRpcEligible = vi.fn(() => true);
+    const intent = { model: 'gpt-pin', reasoningEffort: 'high' as const, setAt: 'pin-generation-1' };
+    const done = h.run();
+    h.state.lastInitConfig.model = intent.model;
+    h.state.lastInitConfig.reasoningEffort = intent.reasoningEffort;
+    h.state.lastInitConfig.codexModelPinApply = intent;
+    h.state.foldRestartIntoWindow('folded-early-pin');
+    await untilSpawned(h, 1);
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    await untilSpawned(h, 2);
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    expect(await done).toBeUndefined();
+    expect(h.state.engageCodexRpc.mock.calls.map((call: any[]) => call[0].codexModelPinApply)).toEqual([
+      undefined, intent,
+    ]);
+    expect(h.state.lastInitConfig.codexModelPinApply).toBeUndefined();
+  });
+
+  it.each([
+    ['larkToolBinding', (cfg: any) => { cfg.larkToolBinding = false; }, { larkToolBinding: false }],
+    ['model', (cfg: any) => { cfg.model = 'gpt-6-edited'; }, { model: 'gpt-6-edited' }],
+    ['reasoningEffort', (cfg: any) => { cfg.reasoningEffort = 'xhigh'; }, { reasoningEffort: 'xhigh' }],
+    ['modelBackendVariant', (cfg: any) => { cfg.modelBackendVariant = 'max'; }, { modelBackendVariant: 'max' }],
+  ] as const)('converges a folded restart that changed %s after the upgrade snapshot with a pass that keeps the upgrade context', async (_field, edit, expected) => {
+    const h = harness();
+    h.state.lastInitConfig.model = undefined;
+    const done = h.run();
+    await untilSpawned(h, 1);
+    // Accepted during the upgrade fence: input and a whitelisted slash injection.
+    h.state.pendingMessages.push({ text: 'keep this accepted turn' });
+    h.state.pendingInjections.push({ kind: 'slash', command: '/compact' });
+    // The merge guard applies the request to lastInitConfig, then folds it.
+    edit(h.state.lastInitConfig);
+    h.state.foldRestartIntoWindow('folded-config-edit');
+    expect(h.state.pendingLaunchConvergence?.attemptId).toBe('folded-config-edit');
+
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    h.ready();
+    await untilSpawned(h, 2);
+    // The upgrade pass verified, but its replacement runs the old setting: no
+    // receipt; the convergence pass owns the attempt and the fences.
+    expect(restartReceipts(h)).toEqual([]);
+    expect(h.state.activeRestartAttemptId).toBe('folded-config-edit');
+    expect(h.state.pendingLaunchConvergence).toBeUndefined();
+    expect(h.state.cliRestartInProgress).toBe(true);
+    expect(h.state.flushPending).not.toHaveBeenCalled();
+    // Inherited upgrade context: the verified executable (not PATH codex), the
+    // exact thread, the requested launch setting, and preserved queues through
+    // the real killCli options.
+    expect(h.state.spawnCli.mock.calls[1][0]).toMatchObject({
+      cliPathOverride: target.path, cliSessionId: threadId, resume: true, forkSession: false,
+      nativeSessionTitle: undefined, ...expected,
+    });
+    expect(h.state.killCli).toHaveBeenNthCalledWith(2, {
+      preservePending: true, preservePolicyCapability: true, preserveInjections: true,
+    });
+    expect(h.state.pendingInjections).toEqual([{ kind: 'slash', command: '/compact' }]);
+    expect(h.state.pendingMessages).toEqual([{ text: 'keep this accepted turn' }]);
+
+    // Settled only after the convergence pass is ready AND verified.
+    h.state.isPromptReady = true;
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    expect(restartReceipts(h)).toEqual([]);
+    h.ready();
+    expect(await done).toBeUndefined();
+    expect(h.state.inspectCodexUpgradeRuntime).toHaveBeenCalledTimes(2);
+    expect(restartReceipts(h)).toEqual([
+      { type: 'restart_result', attemptId: 'folded-config-edit', status: 'succeeded', category: 'prompt_ready', reliableTurnTerminal: true },
+    ]);
+    const steps = h.steps;
+    expect(steps.lastIndexOf('verify thread fd')).toBeGreaterThan(steps.lastIndexOf('spawn'));
+    expect(h.state.flushPendingInjections).toHaveBeenCalled();
+  });
+
+  it('fails the folded restart when the convergence pass fails verification, keeping input fenced', async () => {
+    const h = harness();
+    h.state.lastInitConfig.model = undefined;
+    h.state.inspectCodexUpgradeRuntime
+      .mockResolvedValueOnce(replacement)
+      .mockResolvedValueOnce([{ ...replacement[0]!, version: '0.146.0' }]);
+    const done = h.run();
+    await untilSpawned(h, 1);
+    h.state.lastInitConfig.larkToolBinding = false;
+    h.state.foldRestartIntoWindow('folded-before-failure');
+    h.ready();
+    await untilSpawned(h, 2);
+    h.ready();
+    expect(await done).toEqual(new Error('Replacement Codex runtime or thread identity did not match'));
+    expect(restartReceipts(h)).toEqual([
+      { type: 'restart_result', attemptId: 'folded-before-failure', status: 'failed', category: 'spawn_failed' },
+    ]);
     expect(h.state.codexAutoUpgrade).toEqual({ stage: 'failed', threadId });
     expect(h.state.cliRestartInProgress).toBe(true);
     expect(h.state.rawInputRestartGate).toBe(true);
-    expect(h.state.replacementSpawnInProgress).toBe(false);
-    expect(h.state.pendingMessages).toEqual([{ text: 'keep this accepted turn' }]);
-    expect(h.state.pendingInjections).toEqual([{ kind: 'cwd', cwd: '/new-project' }]);
     expect(h.state.flushPending).not.toHaveBeenCalled();
-    expect(h.state.flushPendingInjections).not.toHaveBeenCalled();
+  });
+
+  it('fails a folded restart when the upgrade pass itself fails', async () => {
+    const h = harness();
+    h.state.inspectCodexUpgradeRuntime.mockResolvedValue([{ ...replacement[0]!, version: '0.146.0' }]);
+    const done = h.run();
+    await untilSpawned(h, 1);
+    h.state.pendingMessages.push({ text: 'keep this accepted turn' });
+    h.state.lastInitConfig.larkToolBinding = false;
+    h.state.foldRestartIntoWindow('folded-before-failure');
+
+    h.ready();
+    expect(await done).toEqual(new Error('Replacement Codex runtime or thread identity did not match'));
+    expect(restartReceipts(h)).toEqual([
+      { type: 'restart_result', attemptId: 'folded-before-failure', status: 'failed', category: 'spawn_failed' },
+    ]);
+    expect(h.state.pendingLaunchConvergence).toBeUndefined();
+    expect(h.state.spawnCli).toHaveBeenCalledTimes(1);
+    // Input stays fenced until the next /restart, matching the daemon fence.
+    expect(h.state.codexAutoUpgrade).toEqual({ stage: 'failed', threadId });
+    expect(h.state.cliRestartInProgress).toBe(true);
+    expect(h.state.rawInputRestartGate).toBe(true);
+    expect(h.state.flushPending).not.toHaveBeenCalled();
+  });
+
+  it('gives up (input fenced, folded attempt failed) when launch settings keep changing across passes', async () => {
+    const h = harness();
+    h.state.lastInitConfig.model = undefined;
+    const done = h.run();
+    for (let pass = 1; pass <= 3; pass++) {
+      await untilSpawned(h, pass);
+      h.state.lastInitConfig.larkToolBinding = pass % 2 === 1 ? false : true;
+      h.state.foldRestartIntoWindow(`folded-${pass}`);
+      h.ready();
+    }
+    expect(await done).toEqual(new Error('Session launch settings kept changing during upgrade; restart is required'));
+    expect(h.state.spawnCli).toHaveBeenCalledTimes(3);
+    // Every still-outstanding folded attempt is failed; none succeeded.
+    const receipts = restartReceipts(h);
+    expect(receipts).toContainEqual({ type: 'restart_result', attemptId: 'folded-3', status: 'failed', category: 'spawn_failed' });
+    expect(receipts.every((r: any) => r.status === 'failed')).toBe(true);
+    expect(h.state.codexAutoUpgrade).toEqual({ stage: 'failed', threadId });
   });
 
   it('restores RPC ownership and plugin generation before spawning the original thread viewer', async () => {

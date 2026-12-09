@@ -1,0 +1,591 @@
+import { createElement } from 'react';
+import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
+import { afterEach, expect, it, vi } from 'vitest';
+import { OncallImprovementSection, OncallWorkspaceOverview, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { t } from '../src/dashboard/web/ui.js';
+import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
+
+const bot = { larkAppId: 'cli_fixture', cliId: 'codex', botName: 'Fixture', defaultOncall: { enabled: true, workingDir: '/tmp' } } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+
+let mounted: TestRenderer.ReactTestRenderer | undefined;
+afterEach(async () => {
+  if (mounted) await act(async () => mounted?.unmount());
+  mounted = undefined;
+  vi.unstubAllGlobals();
+});
+
+it('shows the trace field only in Oncall mode and saves the generated sibling directory', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const initial = { ...bot, defaultWorkingDir: '/repos/project/', defaultOncall: { enabled: false, traceDir: '~/stored' } };
+  const request = vi.fn(async (_method: string, _url: string, body: { workingDir: string; traceDir: string }) => ({
+    ok: true, status: 200,
+    body: { ok: true, defaultWorkingDir: null, defaultOncall: { enabled: true, workingDir: body.workingDir, traceDir: body.traceDir } },
+  }));
+  const patchBot = vi.fn();
+  const form = (value: typeof initial) => createElement(BotProfileRequestContext.Provider, { value: request as any },
+    createElement(WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any }));
+  await act(async () => { mounted = TestRenderer.create(form(initial)); });
+  const root = mounted!.root;
+  const selectMode = (mode: string) => act(async () => root.findByProps({ 'data-value': mode, role: 'radio' }).props.onClick());
+  const trace = () => root.findByProps({ 'data-input': 'oncallTraceDir' });
+  const suggest = () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' });
+  const workingDir = () => root.findByProps({ 'data-input': 'workingDir' });
+  expect(root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  await selectMode('oncall');
+  expect(trace().props.value).toBe('~/stored');
+  await act(async () => workingDir().props.onChange({ currentTarget: { value: '' } }));
+  expect(suggest().props.disabled).toBe(true);
+  await act(async () => workingDir().props.onChange({ currentTarget: { value: '/repos/project/' } }));
+  await act(async () => suggest().props.onClick());
+  expect(trace().props.value).toBe('/repos/project-oncall-trace');
+  await selectMode('off');
+  expect(root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  await selectMode('oncall');
+  await act(async () => root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+  expect(request).toHaveBeenCalledWith('PUT', '/api/bots/cli_fixture/working-dir-mode', expect.objectContaining({
+    mode: 'oncall', traceDir: '/repos/project-oncall-trace', createTraceDir: true,
+  }));
+  expect(patchBot).toHaveBeenCalledWith('cli_fixture', expect.objectContaining({
+    defaultOncall: { enabled: true, workingDir: '/repos/project/', traceDir: '/repos/project-oncall-trace' },
+  }));
+
+  await act(async () => mounted!.update(form({ ...initial, defaultOncall: { enabled: true, traceDir: '~/updated' } })));
+  expect(trace().props.value).toBe('~/updated');
+});
+
+it('shows the full trace path in the Oncall overview when enabled', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const traceDir = '/very/long/path/project-oncall-trace';
+  const overview = (enabled: boolean) => createElement(OncallWorkspaceOverview, {
+    bot: { ...bot, defaultOncall: { enabled, workingDir: '/repos/project', traceDir } },
+    onAdjustDirectory: vi.fn(), onOpenImprovement: vi.fn(),
+  });
+  await act(async () => { mounted = TestRenderer.create(overview(true)); });
+  expect(mounted!.root.findByProps({ title: traceDir }).children).toEqual([traceDir]);
+  await act(async () => mounted!.update(overview(false)));
+  expect(mounted!.root.findAllByProps({ title: traceDir })).toHaveLength(0);
+});
+
+it('checks and authorizes the unsaved draft, then rechecks once on focus', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const open = vi.fn();
+  const browser = new EventTarget();
+  Object.assign(browser, { open });
+  vi.stubGlobal('window', browser);
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  const authUrl = 'https://accounts.example.test/authorize';
+  const scopeUrl = 'https://open.feishu.cn/app/cli_fixture/auth';
+  const redirectUrl = 'http://127.0.0.1:9768/callback';
+  let missingAppScope = true;
+  const diagnostics = { appPermissions: { status: 'missing', scopes: [{
+    scope: 'im:message.group_msg:get_as_user', status: 'missing',
+    name: { zh: '以用户身份获取群聊消息', en: 'Read group messages as a user' }, url: scopeUrl,
+  }] }, redirect: { status: 'configured', url: redirectUrl, settingsUrl: `${scopeUrl}/safe` }, publication: { status: 'published' } };
+  const fetcher = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/repair-permissions')) {
+      missingAppScope = false;
+      return Response.json({ ok: true, state: 'published', readiness: { state: 'user_authorization_required', source: 'local' } });
+    }
+    if (path.endsWith('/authorize')) return Response.json({
+      readiness: { state: 'user_authorization_required', source: 'local' }, authUrl,
+    });
+    if (path.endsWith('/check')) return Response.json(open.mock.calls.length ? { readiness: { state: 'ready', source: 'local' } }
+      : { readiness: { state: 'user_authorization_required', source: 'local' }, diagnostics: missingAppScope ? diagnostics : undefined });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  function button(key: string): ReactTestInstance {
+    return renderer!.root.findAllByType('button').find(node => node.children.includes(t(`botDefaults.${key}`)))!;
+  }
+  try {
+    await act(async () => { renderer = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+    expect(renderer!.root.findByProps({ role: 'radiogroup' }).findAllByType('input')).toHaveLength(3);
+    expect(button('oncallImproveCheck').props.disabled).toBe(false);
+    expect(button('oncallV2Consent').props.disabled).toBe(false);
+    await act(async () => { button('oncallImproveCheck').props.onClick(); });
+    expect(renderer!.root.findByProps({ href: scopeUrl, className: 'oncall-v2-button' }).props.target).toBe('_blank');
+    expect(renderer!.root.findAllByType('code').some(node => node.children.includes(redirectUrl))).toBe(true);
+    expect(renderer!.root.findAllByType('button').some(node => node.children.includes(t('botDefaults.oncallV2Consent')))).toBe(false);
+    await act(async () => { button('oncallV2Repair').props.onClick(); });
+    expect(button('oncallV2Consent').props.disabled).toBe(false);
+    expect(renderer!.root.findAllByProps({ role: 'status' }).filter(node => node.children.includes(t('botDefaults.oncallV2RepairSuccess.published')))).toHaveLength(1);
+    await act(async () => { button('oncallV2Consent').props.onClick(); });
+    expect(open).toHaveBeenCalledWith(authUrl, '_blank', 'noopener,noreferrer');
+    expect(renderer!.root.findByProps({ href: authUrl })).toBeDefined();
+    await act(async () => { browser.dispatchEvent(new Event('focus')); });
+    await act(async () => { browser.dispatchEvent(new Event('focus')); });
+    expect(renderer!.root.findAllByProps({ href: authUrl })).toHaveLength(0);
+    expect(renderer!.root.findAllByType('button').some(node => node.children.includes(t('botDefaults.oncallV2Consent')))).toBe(false);
+    const posts = fetcher.mock.calls.filter(([url]) => /\/(check|authorize|repair-permissions)$/.test(String(url)));
+    expect(posts).toHaveLength(4);
+    for (const [, init] of posts) {
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({ config: expect.objectContaining({ enabled: false, time: '18:00' }) });
+    }
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps the manual repair outcome and updated diagnostics from an HTTP 200 business failure', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const manualUrl = 'https://open.feishu.cn/app/cli_fixture/auth?token_type=user';
+  const scope = { scope: 'im:message.group_msg:get_as_user', name: { zh: '群消息', en: 'Group messages' }, url: null };
+  const readiness = { state: 'user_authorization_required', source: 'local' };
+  const diagnostic = (status: string, redirectUrl: string, publication: string) => ({
+    appPermissions: { status, scopes: [{ ...scope, status }] },
+    redirect: { url: redirectUrl, status: 'configured', settingsUrl: null }, publication,
+  });
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/check')) return Response.json({ readiness, diagnostics: diagnostic('missing', 'http://127.0.0.1:9768/prior', 'published') });
+    if (url.endsWith('/repair-permissions')) return Response.json({ ok: false, reason: 'pending_approval', manualUrl,
+      readiness, diagnostics: diagnostic('pending_publication', 'http://127.0.0.1:9768/callback', 'in_review') });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const button = (key: string) => root.findAllByType('button').find(node => node.children.includes(t(`botDefaults.${key}`)))!;
+  await act(async () => { button('oncallImproveCheck').props.onClick(); });
+  expect(root.findByProps({ className: 'oncall-v2-diagnostics' }).props.open).toBeUndefined();
+  await act(async () => { button('oncallV2Repair').props.onClick(); });
+  expect(root.findByProps({ href: manualUrl }).props.target).toBe('_blank');
+  const status = root.findAllByProps({ role: 'status' }).map(node => node.children.join(''));
+  expect(status.filter(text => text === t('botDefaults.oncallV2RepairReason.pending_approval'))).toHaveLength(1);
+  expect(status).not.toContain(t('botDefaults.oncallImproveActionFailed', { reason: '200' }));
+  expect(root.findAllByType('code').map(node => node.children.join(''))).toContain('http://127.0.0.1:9768/callback');
+  expect(root.findAllByType('code').map(node => node.children.join(''))).not.toContain('http://127.0.0.1:9768/prior');
+  expect(button('oncallV2RunOnce').props.disabled).toBe(true);
+  expect(root.findAllByType('button').filter(node => node.children.includes(t('botDefaults.oncallV2RunOnce')))).toHaveLength(1);
+  const timeInputs = () => root.findAllByProps({ type: 'time' });
+  expect(timeInputs()).toHaveLength(0);
+  await act(async () => { button('oncallV2CustomTime').props.onClick(); });
+  expect(timeInputs()).toHaveLength(1);
+  await act(async () => { root.findAllByType('button').find(node => node.children.includes('20:00'))!.props.onClick(); });
+  expect(timeInputs()).toHaveLength(0);
+});
+
+it('does not check authorization in the background until Oncall is open or the schedule is enabled', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetcher = vi.fn(async (url: string) => Response.json(url.endsWith('/check')
+    ? { readiness: { state: 'user_authorization_required', source: 'local' } }
+    : { config: null, candidates: [], proposals: [] }));
+  vi.stubGlobal('fetch', fetcher);
+  const props = { bot, active: false, patchBot: vi.fn(), onSummary: vi.fn() };
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, props)); });
+  expect(fetcher.mock.calls.some(([url]) => url.endsWith('/check'))).toBe(false);
+  await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: true })); });
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/check'))).toHaveLength(1);
+});
+
+it('supports pasting a remote 127.0.0.1 callback URL to complete authorization and shows exchange errors', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const open = vi.fn();
+  const browser = new EventTarget();
+  Object.assign(browser, { open });
+  vi.stubGlobal('window', browser);
+  const authUrl = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize?client_id=cli_fixture&redirect_uri=http%3A%2F%2F127.0.0.1%3A9768%2Fcallback&state=abc';
+  let callbackAttempts = 0;
+  const fetcher = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/authorize')) {
+      return Response.json({ readiness: { state: 'user_authorization_required', source: 'local' }, authUrl });
+    }
+    if (path.endsWith('/oauth-callback')) {
+      callbackAttempts += 1;
+      if (callbackAttempts === 1) {
+        return Response.json({
+          ok: false, error: 'oauth_exchange_failed', message: '❌ callback-denied-detail',
+          readiness: { state: 'user_authorization_required', source: 'local' },
+        }, { status: 400 });
+      }
+      return Response.json({
+        ok: true, message: '✅ callback-account-detail', warning: 'callback-scope-warning',
+        readiness: { state: 'ready', source: 'local' },
+      });
+    }
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const button = (key: string) => root.findAllByType('button').find(node => node.children.includes(t(`botDefaults.${key}`)))!;
+  await act(async () => { button('oncallV2Consent').props.onClick(); });
+
+  const input = root.findByProps({ type: 'url' });
+  await act(async () => {
+    input.props.onChange({ currentTarget: { value: 'http://127.0.0.1:9768/callback?code=bad&state=other' } });
+  });
+  await act(async () => { button('oncallV2CallbackSubmit').props.onClick(); });
+  expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('').includes('callback-denied-detail'))).toBe(true);
+
+  await act(async () => {
+    root.findByProps({ type: 'url' }).props.onChange({ currentTarget: { value: 'http://127.0.0.1:9768/callback?code=good&state=abc' } });
+  });
+  await act(async () => { button('oncallV2CallbackSubmit').props.onClick(); });
+  expect(root.findAllByProps({ type: 'url' })).toHaveLength(0);
+  expect(root.findAllByProps({ role: 'status' }).some(node => {
+    const text = node.children.join('');
+    return text.includes('callback-account-detail') && text.includes('callback-scope-warning');
+  })).toBe(true);
+  const callbackCalls = fetcher.mock.calls.filter(([u]) => String(u).endsWith('/oauth-callback'));
+  expect(callbackCalls).toHaveLength(2);
+  expect(JSON.parse(String(callbackCalls[1]?.[1]?.body))).toMatchObject({
+    callbackUrl: 'http://127.0.0.1:9768/callback?code=good&state=abc',
+    config: expect.objectContaining({ time: '18:00' }),
+  });
+});
+
+it('filters and selects existing user-level skills even when auto-playbook is unchecked', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const candidates = [
+    { name: 'repo-guide', path: '/repo/.agents/skills/repo-guide/SKILL.md', scope: 'project', sourceLabel: '.agents/skills' },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      name: `extra-skill-${i}`, path: `/home/u/.agents/skills/extra-skill-${i}/SKILL.md`, scope: 'user', sourceLabel: '~/.agents/skills',
+    })),
+    { name: 'vca-meeting-summary-ai', path: '/home/u/.agents/skills/vca-meeting-summary-ai/SKILL.md', scope: 'user', sourceLabel: '~/.agents/skills' },
+  ];
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (init?.method === 'PUT' && path.endsWith('/oncall-self-improvement')) {
+      savedBody = JSON.parse(String(init.body));
+      return Response.json({ config: savedBody?.config, candidates, proposals: [], readiness: { state: 'ready', source: 'local' } });
+    }
+    return Response.json({ config: null, candidates, proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  // Uncheck auto-created playbook skill, filter for vca-meeting-summary-ai, select it, and save.
+  const skillCard = root.findAllByProps({ className: 'oncall-v2-choice is-current' })
+    .find(node => node.findAllByType('strong').some(el => el.children.includes(t('botDefaults.oncallV2Skill'))))!;
+  const playbookCheckbox = skillCard.findAllByType('input').find(el => el.props.type === 'checkbox')!;
+  await act(async () => { playbookCheckbox.props.onChange({ currentTarget: { checked: false } }); });
+
+  const search = root.findByProps({ type: 'search' });
+  await act(async () => { search.props.onChange({ currentTarget: { value: 'vca-meeting' } }); });
+  const existingBox = root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('input');
+  expect(existingBox).toHaveLength(1);
+  await act(async () => { existingBox[0]!.props.onChange({ currentTarget: { checked: true } }); });
+
+  const saveBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2Save')))!;
+  await act(async () => { saveBtn.props.onClick(); });
+  expect(savedBody).toMatchObject({
+    config: {
+      skillPaths: ['/home/u/.agents/skills/vca-meeting-summary-ai/SKILL.md'],
+    },
+  });
+  expect((savedBody as { config?: Record<string, unknown> })?.config).not.toHaveProperty('playbookSkillName');
+});
+
+it('counts the bound auto-playbook as occupying one of the 12 skill slots (cap 11 existing)', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const managedPath = '/tmp/.botmux/skills/oncall-playbook/SKILL.md';
+  const selectedExisting = '/home/u/.agents/skills/already-linked/SKILL.md';
+  const boundBot = {
+    ...bot,
+    oncallSelfImprovement: {
+      enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+      analyzer: { kind: 'isolated-cli' },
+      skillPaths: [managedPath, selectedExisting],
+      playbookSkillName: 'oncall-playbook',
+    },
+  } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const candidates = [
+    { name: 'already-linked', path: selectedExisting, scope: 'user' as const, sourceLabel: '~/.agents/skills' },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      name: `extra-${i}`, path: `/home/u/.agents/skills/extra-${i}/SKILL.md`, scope: 'user' as const, sourceLabel: '~/.agents/skills',
+    })),
+    { name: 'oncall-playbook', path: managedPath, scope: 'project' as const, sourceLabel: '.botmux/skills' },
+  ];
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config: boundBot.oncallSelfImprovement, candidates, proposals: [] })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: boundBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const countNode = () => root.findAllByType('small').find(node => node.props.className === 'oncall-v2-existing-count');
+  // The managed playbook path is excluded from the existing-skill count; with it bound,
+  // only 11 non-managed skills may be selected (backend normalizes skillPaths to at most 12).
+  expect(countNode()?.children.join('')).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 1, max: 11 }));
+  const checkboxByPath = (path: string) => root.findByProps({ className: 'oncall-v2-existing-list' })
+    .findAllByType('label').find(label => label.props.title === path)!.findAllByType('input')[0]!;
+  for (let i = 0; i < 10; i++) {
+    await act(async () => { checkboxByPath(`/home/u/.agents/skills/extra-${i}/SKILL.md`).props.onChange({ currentTarget: { checked: true } }); });
+  }
+  expect(countNode()?.children.join('')).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 11, max: 11 }));
+  expect(checkboxByPath('/home/u/.agents/skills/extra-10/SKILL.md').props.disabled).toBe(true);
+  expect(checkboxByPath('/home/u/.agents/skills/extra-11/SKILL.md').props.disabled).toBe(true);
+  expect(checkboxByPath(selectedExisting).props.disabled).toBe(false);
+});
+
+it('blocks saving when enabling auto-playbook makes an already full existing-skill selection exceed the cap', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const selected = Array.from({ length: 12 }, (_, i) => `/home/u/.agents/skills/extra-${i}/SKILL.md`);
+  const fullBot = {
+    ...bot,
+    oncallSelfImprovement: {
+      enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+      analyzer: { kind: 'isolated-cli' }, skillPaths: selected,
+    },
+  } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const candidates = selected.map((path, i) => ({ name: `extra-${i}`, path, scope: 'user' as const, sourceLabel: '~/.agents/skills' }));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config: fullBot.oncallSelfImprovement, candidates, proposals: [] })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: fullBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const skillCard = root.findAllByProps({ className: 'oncall-v2-choice is-current' })
+    .find(node => node.findAllByType('strong').some(el => el.children.includes(t('botDefaults.oncallV2Skill'))))!;
+  const autoPlaybook = skillCard.findAllByType('input').find(input => input.props.type === 'checkbox')!;
+  const saveButton = () => root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2SaveEnable')))!;
+  const count = () => root.findByProps({ className: 'oncall-v2-existing-count' }).children.join('');
+
+  expect(count()).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 12, max: 12 }));
+  expect(saveButton().props.disabled).toBe(false);
+  await act(async () => { autoPlaybook.props.onChange({ currentTarget: { checked: true } }); });
+
+  expect(count()).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 12, max: 11 }));
+  // Saving now would submit 12 existing skills plus the managed playbook; the backend
+  // rejects the resulting 13-slot configuration. Keep the draft editable but block that submit.
+  expect(saveButton().props.disabled).toBe(true);
+
+  const firstSelected = root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('label')
+    .find(label => label.props.title === selected[0])!.findAllByType('input')[0]!;
+  await act(async () => { firstSelected.props.onChange({ currentTarget: { checked: false } }); });
+  expect(count()).toBe(t('botDefaults.oncallV2SelectedSkills', { count: 11, max: 11 }));
+  expect(saveButton().props.disabled).toBe(false);
+});
+
+it('keeps a same-named user skill visible and counted separately from the managed project playbook', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const managedPath = '/repo/.botmux/skills/oncall-playbook/SKILL.md';
+  const userPath = '/home/u/.botmux/skills/oncall-playbook/SKILL.md';
+  const otherPath = '/home/u/.agents/skills/other/SKILL.md';
+  const boundBot = {
+    ...bot,
+    oncallSelfImprovement: {
+      enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+      analyzer: { kind: 'isolated-cli' }, skillPaths: [managedPath, userPath, otherPath],
+      playbookSkillName: 'oncall-playbook',
+    },
+  } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const candidates = [
+    { name: 'oncall-playbook', path: managedPath, scope: 'project' as const, sourceLabel: '.botmux/skills' },
+    { name: 'user-oncall-playbook', path: userPath, scope: 'user' as const, sourceLabel: '~/.botmux/skills' },
+    { name: 'other', path: otherPath, scope: 'user' as const, sourceLabel: '~/.agents/skills' },
+  ];
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config: boundBot.oncallSelfImprovement, candidates, proposals: [] })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: boundBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+
+  expect(root.findByProps({ className: 'oncall-v2-existing-count' }).children.join(''))
+    .toBe(t('botDefaults.oncallV2SelectedSkills', { count: 2, max: 11 }));
+  expect(root.findByProps({ className: 'oncall-v2-existing-list' }).findAllByType('label')
+    .some(label => label.props.title === userPath)).toBe(true);
+});
+
+it('shows target file and line number when save is blocked by sensitive_target_content', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      return Response.json({
+        ok: false,
+        error: 'sensitive_target_content',
+        detail: { targetId: 'skill-abc', targetKind: 'skill', targetLabel: 'vca-meeting-summary-ai/SKILL.md', line: 74 },
+      }, { status: 400 });
+    }
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const saveBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2Save')))!;
+  await act(async () => { saveBtn.props.onClick(); });
+  const expected = t('botDefaults.oncallImproveSensitiveTarget', { target: 'vca-meeting-summary-ai/SKILL.md', line: 74 });
+  expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('') === expected)).toBe(true);
+});
+
+it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to HTTP analyzer', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  let runState: { id: string; state: string; error?: string; startedAt?: number } | null = null;
+  let releaseSecondPoll!: () => void;
+  let getCount = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/run') && init?.method === 'POST') {
+      runState = { id: 'run-1', state: 'failed', error: 'isolated_cli_unsupported', startedAt: 1796731900000 };
+      return Response.json({ status: 'claimed', id: 'run-1' });
+    }
+    getCount += 1;
+    if (getCount === 2) {
+      await new Promise<void>(resolve => { releaseSecondPoll = resolve; });
+    }
+    return Response.json({
+      config: enabledConfig,
+      available: true,
+      readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+      candidates: [],
+      proposals: [],
+      run: runState,
+    });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const runBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2RunOnce')))!;
+  expect(runBtn.props.disabled).toBe(false);
+
+  // Clicking Run Now shows localized claimed status (never raw "claimed") while the follow-up GET is in flight.
+  await act(async () => { runBtn.props.onClick(); });
+  const footerStatuses = () => root.findAllByType('small').filter(node => node.props.role === 'status').map(node => node.children.join(''));
+  expect(footerStatuses()).toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+  expect(footerStatuses().some(text => text.includes('claimed'))).toBe(false);
+
+  // Once the follow-up GET resolves with the failed run, the stale claimed notice clears and the error card appears.
+  await act(async () => { releaseSecondPoll(); });
+  expect(footerStatuses()).not.toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+  const failureCard = root.findByProps({ 'data-oncall-run-status': 'failed' });
+  expect(failureCard.findAllByType('code').some(node => node.children.includes('isolated_cli_unsupported'))).toBe(true);
+  expect(failureCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunError.isolated_cli_unsupported')))).toBe(true);
+
+  // Clicking the switch button opens Advanced settings and switches the draft analyzer to openai-compatible.
+  const switchBtn = root.findByProps({ 'data-action': 'switch-oncall-http-analyzer' });
+  await act(async () => { switchBtn.props.onClick(); });
+  expect(root.findByProps({ className: 'oncall-v2-advanced' }).props.open).toBe(true);
+  expect(root.findAllByType('select').some(sel => sel.props.value === 'openai-compatible')).toBe(true);
+  expect(root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
+});
+
+it('shows completed run coverage summary when a run finishes with no proposals and handles unknown errors without HTTP switch', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  let currentRun: Record<string, unknown> = {
+    id: 'run-done', state: 'done', startedAt: 1796731900000,
+    coverage: { chatsRead: 5, chatsSkipped: [], sessionsRead: 3, sessionsSkipped: 0, truncated: false },
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    config: enabledConfig,
+    available: true,
+    readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+    candidates: [],
+    proposals: [],
+    run: currentRun,
+  })));
+
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const doneCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'done' });
+  expect(doneCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunDoneCoverage', { chats: 5, sessions: 3 }))).toBe(true);
+
+  currentRun = { id: 'run-unknown', state: 'failed', error: 'custom_future_error', startedAt: 1796732000000 };
+  await act(async () => { mounted!.unmount(); });
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const failedCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'failed' });
+  expect(failedCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunErrorFallback', { code: 'custom_future_error' })))).toBe(true);
+  expect(mounted!.root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
+});
+
+it('settles claimed notice and 1.5s polling when another run supersedes latest state.run while inactive', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.useFakeTimers();
+  try {
+    const enabledConfig = {
+      enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+      analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+    };
+    const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+    let currentRun: { id: string; state: string; startedAt: number } = {
+      id: 'run-old', state: 'done', startedAt: 1796731000000,
+    };
+    let getCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/run') && init?.method === 'POST') {
+        return Response.json({ status: 'claimed', id: 'run-a' });
+      }
+      getCount += 1;
+      return Response.json({
+        config: enabledConfig,
+        available: true,
+        readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+        candidates: [],
+        proposals: [],
+        run: { ...currentRun },
+      });
+    }));
+
+    const props = { bot: enabledBot, active: true, patchBot: vi.fn() };
+    await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, props)); });
+    const root = mounted!.root;
+    const footerStatuses = () => root.findAllByType('small').filter(node => node.props.role === 'status').map(node => node.children.join(''));
+    const runBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2RunOnce')))!;
+
+    // Trigger run-a while backend GET still returns the old baseline run-old/done.
+    await act(async () => { runBtn.props.onClick(); });
+    expect(footerStatuses()).toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+    const countAfterClaim = getCount;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(getCount).toBe(countAfterClaim + 1);
+    expect(footerStatuses()).toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+
+    // Go inactive while run-a finishes and another run-b overwrites latest state.run.
+    await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: false })); });
+    currentRun = { id: 'run-b', state: 'done', startedAt: 1796732500000 };
+    const countWhileInactive = getCount;
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(getCount).toBe(countWhileInactive);
+
+    // Returning active sees run-b/done: stale claimed notice clears and polling drops back from 1.5s to 4s.
+    await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: true })); });
+    expect(footerStatuses()).not.toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+    const countAfterResume = getCount;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(getCount).toBe(countAfterResume);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(getCount).toBe(countAfterResume + 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('shows latest superseded run status even when historical proposals exist', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const historicalProposal = {
+    id: 'prop-old',
+    version: 'v1',
+    createdAt: 1796700000000,
+    state: 'applied' as const,
+    coverage: { chatsRead: 2, chatsSkipped: [], sessionsRead: 1, sessionsSkipped: 0, truncated: false },
+    evidence: [],
+    hasSnapshot: true,
+    notification: 'sent' as const,
+    edits: [{
+      targetId: 'role',
+      kind: 'role' as const,
+      rationale: 'Keep triage concise',
+      evidenceIds: [],
+      diff: '@@ -1 +1 @@\n-old\n+new',
+    }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    config: enabledConfig,
+    available: true,
+    readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+    candidates: [],
+    proposals: [historicalProposal],
+    run: { id: 'run-superseded', state: 'superseded', startedAt: 1796732600000 },
+  })));
+
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const supersededCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'superseded' });
+  expect(supersededCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunSupersededHint'))).toBe(true);
+  expect(mounted!.root.findAllByProps({ className: 'oncall-v2-proposals' })).toHaveLength(1);
+});

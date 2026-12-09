@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 const CLI = resolve('dist/cli.js');
 const LARK_FACING = [
   'send',
+  'post',
   'dispatch',
   'card',
   'history',
@@ -69,6 +70,21 @@ function runCli(args: string[], env: Record<string, string | undefined>): { code
   }
 }
 
+// Like runCli but pipes a real stdin body. send's preflight reads stdin BEFORE
+// cmdSend's transport gate, so a non-empty stdin send is the shape that proves
+// the gate still refuses a *valid* send (an empty/ignored stdin would die in
+// the preflight's empty-body check and prove nothing about the gate).
+function runCliWithInput(args: string[], env: Record<string, string | undefined>, input: string): { code: number; out: string } {
+  const base: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.startsWith('BOTMUX_') && v !== undefined) base[k] = v;
+  }
+  base.SESSION_DATA_DIR = DATA_DIR;
+  for (const [k, v] of Object.entries(env)) { if (v === undefined) delete base[k]; else base[k] = v; }
+  const r = spawnSync('node', [CLI, ...args], { env: base, encoding: 'utf8', input, timeout: 15_000 });
+  return { code: r.status ?? 1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+}
+
 const distReady = existsSync(CLI);
 const d = distReady ? describe : describe.skip;
 
@@ -91,33 +107,56 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
 
   it('managed virtual turn (honest env): every Lark-facing command exits 2', () => {
     for (const cmd of LARK_FACING) {
-      const { code, out } = runCli([cmd], {
+      // `send` needs valid argv so the transport gate — not the body preflight
+      // — is the first refusal this test proves.
+      const args = cmd === 'send' ? ['send', 'hello'] : [cmd];
+      const { code, out } = runCli(args, {
         BOTMUX_SESSION_ID: VIRTUAL_SID, BOTMUX_CHAT_ID: 'http_async_behaviorzero', BOTMUX_LARK_APP_ID: 'cli_test_bot',
       });
       expect(code, `${cmd} honest exit`).toBe(2);
       expect(out, `${cmd} msg`).toMatch(/unavailable|no Feishu|HTTP control-API/);
     }
+    // The loop spawns 14 built-CLI subprocesses sequentially (each with a
+    // 15s per-command cap). Under shard 2/3 runner overload the file itself
+    // took 34-60s in CI and this it twice hit the default 30s timeout
+    // (issue #4381, runs 46878826966 attempts 1 and 3). Relax the whole-loop
+    // budget rather than weakening any assertion; the gate checks stay exact.
+  }, 120_000);
+
+  it('managed virtual turn with a non-empty stdin body is still refused by the transport gate', () => {
+    // send's preflight reads stdin before cmdSend's workflow/transport gates.
+    // This pins the ordering trade-off: a VALID implicit-stdin send must still
+    // die at the transport gate — if preflight swallowed it (empty-body error)
+    // or the gate ever moved ahead of stdin, the assertion loses its meaning.
+    const { code, out } = runCliWithInput(['send', '--no-mention'], {
+      BOTMUX_SESSION_ID: VIRTUAL_SID, BOTMUX_CHAT_ID: 'http_async_behaviorzero', BOTMUX_LARK_APP_ID: 'cli_test_bot',
+    }, 'real body from stdin\n');
+    expect(code, out).toBe(2);
+    expect(out).toMatch(/unavailable|no Feishu|HTTP control-API/);
+    expect(out).not.toContain('正文为空');
   });
 
   it('managed headless turn: every Lark-facing command exits 2', () => {
     writeAncestryMarker(HEADLESS_SID);
     for (const cmd of LARK_FACING) {
-      const { code, out } = runCli([cmd], {
+      const args = cmd === 'send' ? ['send', 'hello'] : [cmd];
+      const { code, out } = runCli(args, {
         BOTMUX_SESSION_ID: HEADLESS_SID, BOTMUX_CHAT_ID: 'headless_hl_behaviorzero', BOTMUX_LARK_APP_ID: 'cli_test_bot',
       });
       expect(code, `${cmd} headless exit`).toBe(2);
       expect(out, `${cmd} headless msg`).toMatch(/unavailable|no Feishu|headless automation session|HTTP control-API/);
     }
-  });
+    // Same 14-subprocess cumulative budget as the honest-env loop above
+    // (union of this branch's 120s ceiling and #4375's 60s pool fix).
+  }, 120_000);
 
   it('TAMPERED env (env -u all BOTMUX_*) with a --session-id target: still refused', () => {
     // Env-tamper resistance. Two anchors survive `env -u BOTMUX_*`:
     //  (a) the pid-marker ancestry (verified manually; see NOTE below), and
     //  (b) an explicit `--session-id <virtual>` — the per-command target-aware
     //      gate loads THAT session record and refuses regardless of env.
-    // We assert (b) here because it is deterministic under vitest; (a) depends on
-    // process.ppid which the vitest worker pool controls, so it is covered by the
-    // `managedOriginHasNoTransport → resolveSessionContext` source-lock instead.
+    // We assert (b) here; (a) is covered by the env-stripped `src/cli.ts` spawn in
+    // api-only-mode-wiring.test.ts (marker at the spawning test's own pid).
     // NOTE (manual repro, matches codex's): with a marker at the CLI's real parent
     // pid, `env -u BOTMUX_SESSION_ID -u BOTMUX_CHAT_ID -u BOTMUX_LARK_APP_ID node
     // dist/cli.js create-group --bot x` exits 2 via ancestry — confirmed by hand.
@@ -150,5 +189,26 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
     });
     expect(out).not.toMatch(/this managed turn has no Feishu transport/);
     writeAncestryMarker(VIRTUAL_SID);
+  });
+
+  it('native WeCom send path refuses an ancestry/env session conflict before dispatching (cross-session guard)', () => {
+    // The native-gateway send branch intentionally bypasses the Feishu transport
+    // gate (a WeCom core session is apiOnly/virtual by design), but it must
+    // still honor the tamper-resistant ancestry-vs-env conflict verdict. The
+    // marker at THIS test process names session A; the spawned CLI's ppid is
+    // this process, while BOTMUX_SESSION_ID names a different session B.
+    writeAncestryMarker(VIRTUAL_SID);
+    const nativeDataDir = join(DATA_DIR, 'native-gateway-core-mark');
+    mkdirSync(nativeDataDir, { recursive: true });
+    writeFileSync(join(nativeDataDir, '.native-gateway-core'), '{"schemaVersion":1}\n');
+    const envSessionB = 'sess_behavior_conflict_B_4851';
+    const { code, out } = runCli(['send', 'hello'], {
+      BOTMUX_CORE_ONLY_DATA_DIR: nativeDataDir,
+      BOTMUX_SESSION_ID: envSessionB,
+    });
+    expect(code, `conflict send exit code, output: ${out}`).toBe(2);
+    expect(out).toMatch(/ancestor process marker names session/);
+    expect(out).toContain(VIRTUAL_SID);
+    expect(out).toContain(envSessionB);
   });
 });

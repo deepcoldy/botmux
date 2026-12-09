@@ -31,12 +31,17 @@ export type VcMeetingConsumerIsolationResult =
  *    to either turn sandbox off (informed) or move to a Linux pty/tmux backend.
  */
 export function evaluateVcMeetingConsumerIsolation(input: {
-  sandbox: boolean | undefined;
+  sandbox: boolean | 'off' | 'oncall' | 'scratch' | undefined;
   platform: NodeJS.Platform;
   backendType: BackendType;
 }): VcMeetingConsumerIsolationResult {
-  if (input.sandbox !== true) {
-    // Plan B: no sandbox requested → allowed, but not isolated.
+  if (input.sandbox === false || input.sandbox === 'off' || input.sandbox === undefined
+    || input.sandbox === 'scratch') {
+    // Plan B: no CREDENTIAL-isolating sandbox → allowed but not isolated.
+    // scratch is excluded deliberately: it provides write-integrity (COW), not
+    // confidentiality — the real fs and the bot's own lark-cli/CLI credential
+    // stores stay readable, so it does not satisfy the VC consumer's
+    // "credentials masked + outbox relay" contract.
     return { ok: true, isolated: false };
   }
   // Sandbox WAS requested; it must be delivered or refused, never faked.
@@ -44,14 +49,14 @@ export function evaluateVcMeetingConsumerIsolation(input: {
     return {
       ok: false,
       reason: 'platform_unsupported',
-      error: `sandbox was requested but managed side-effect isolation is unavailable on ${input.platform}; turn sandbox off to run the meeting consumer unsandboxed, or use a Linux pty/tmux backend`,
+      error: `sandbox was requested but managed side-effect isolation is unavailable on ${input.platform}; turn sandbox off to run the meeting consumer unsandboxed, or use a Linux pty/tmux/hc backend`,
     };
   }
-  if (input.backendType !== 'pty' && input.backendType !== 'tmux') {
+  if (input.backendType !== 'pty' && input.backendType !== 'tmux' && input.backendType !== 'hc') {
     return {
       ok: false,
       reason: 'backend_unsupported',
-      error: `sandbox was requested but backend ${input.backendType} cannot enforce the managed Lark output boundary; turn sandbox off to run unsandboxed, or use a pty/tmux backend`,
+      error: `sandbox was requested but backend ${input.backendType} cannot enforce the managed Lark output boundary; turn sandbox off to run unsandboxed, or use a pty/tmux/hc backend`,
     };
   }
   return { ok: true, isolated: true };

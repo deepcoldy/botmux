@@ -3,13 +3,24 @@ import { config as dotenvConfig } from 'dotenv';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
+import { installDaemonFatalErrorGuard } from './utils/daemon-fatal-error.js';
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
-import { scrubClaudeSessionMarkerEnv, scrubInvokerTerminalEnv, scrubSessionCliHomeEnv, scrubSessionTurnMarkerEnv, scrubWorkflowWorkerEnv, stripCompanionStartupEnv, stripDashboardH5Env } from './utils/child-env.js';
+import { scrubClaudeSessionMarkerEnv, scrubInvokerTerminalEnv, scrubSessionCliHomeEnv, scrubSessionTurnMarkerEnv, scrubWorkflowWorkerEnv, stripCompanionStartupEnv, stripDashboardH5Env, stripPeerForwardEnv } from './utils/child-env.js';
 
 // Under pm2 the daemon's stdout/stderr are pipes to the God daemon. A broken
 // pipe (log streaming detaches, God daemon restart) would otherwise emit an
-// unhandled 'error' and crash the daemon, which has no uncaughtException trap.
+// unhandled 'error' and unnecessarily restart the daemon.
+installDaemonFatalErrorGuard();
 installStdioEpipeGuard();
+
+// Clean session markers inherited from the caller's environment BEFORE the
+// trusted ~/.botmux/.env is loaded below. A `botmux restart` issued from inside
+// a bot session reaches this process with BOTMUX=1 in its environment; if the
+// turn-marker scrub ran only after dotenv, its ATOMCODE_HOME clause could
+// delete a trusted ATOMCODE_HOME that dotenv just loaded from .env (review
+// #6147295874 finding 4). The post-dotenv scrub further down stays as defense
+// for markers that the .env itself might carry; scrubbing twice is idempotent.
+scrubSessionTurnMarkerEnv(process.env);
 
 // Legacy: load .env for global settings (WEB_HOST, WEB_EXTERNAL_HOST, etc.)
 // Bot config now lives in bots.json; this is kept for backward compatibility.
@@ -26,6 +37,7 @@ dotenvConfig({ path: existsSync(globalEnv) ? globalEnv : '.env' });
 // redactChildEnv()/tmux-pane-unset strip at every CLI-child boundary stays in
 // place as the second layer of defense.
 stripDashboardH5Env(process.env);
+stripPeerForwardEnv(process.env);
 // The closed companion API is served only by the dashboard fleet member. Bot
 // daemons must not retain its credential path or bound-bot authority, and
 // workers inherit from this process, so remove both before daemon code loads.
@@ -80,9 +92,15 @@ async function main() {
   // daemon code — `bot-registry`, `card-builder`, etc. read `t()` against
   // the process default when a bot has no per-bot `lang` set.
   {
-    const { readGlobalConfig } = await import('./global-config.js');
+    const { configuredProtectedMcpEnvKeys, readGlobalConfig } = await import('./global-config.js');
+    const { protectedMcpCurrentRedactedEnvKeys } = await import('./core/protected-mcp-capabilities.js');
     const { setDefaultLocale } = await import('./i18n/index.js');
     const cfg = readGlobalConfig();
+    // Legacy env sources are rejected but their recognizable names must not
+    // leak into arbitrary daemon children. No secret values are captured.
+    for (const key of protectedMcpCurrentRedactedEnvKeys(cfg.protectedMcpCapabilities, configuredProtectedMcpEnvKeys())) {
+      delete process.env[key];
+    }
     if (cfg.lang) setDefaultLocale(cfg.lang);
     // Wire user prompt-key overrides into t() before any prompt is built.
     const { registerPromptOverrideResolver } = await import('./skills/effective-builtins.js');

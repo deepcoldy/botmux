@@ -1,0 +1,416 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { loadShardTimings, planShards } from './duration-shards.mjs';
+
+// The TypeScript compiler API is needed only by the AST batch classifier. It is
+// loaded lazily (via CJS require from this module's URL) so that dependency-free
+// consumers of this module keep working without node_modules: the CI timing-merge
+// gate runs `node scripts/merge-bun-test-timings.mjs` on a checkout with
+// setup-node but NO package install, and that script only uses bunSuiteHash /
+// writeBunTimingReport. A top-level `import ts from 'typescript'` made that
+// aggregator fail with ERR_MODULE_NOT_FOUND (run 46863088367, job 143459883988).
+// Classification itself runs in the bun shard jobs and under vitest, where the
+// frozen install provides typescript.
+const requireFromHere = createRequire(import.meta.url);
+let typescriptModule;
+function loadTypeScript() {
+  return (typescriptModule ??= requireFromHere('typescript'));
+}
+
+export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
+
+const EXCLUDED_TEST_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
+
+/**
+ * Mirror vitest's unit include/exclude exactly: recursive test/spec TypeScript
+ * files, minus browser-e2e and explicit e2e files. The runner and the Vitest-only
+ * allowlist guard both use this collector so a new nested directory cannot be
+ * visible to one and invisible to the other.
+ */
+export function collectBunTestFiles(dir = 'test') {
+  const found = [];
+  const walk = current => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (EXCLUDED_TEST_DIRS.has(entry.name)) continue;
+        walk(full);
+      } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
+        found.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return found.map(file => file.split(sep).join('/')).sort();
+}
+
+/** Per-case results do not prove the file's remaining tests have finished. */
+export function createBunPostResultIdleMonitor(now = Date.now) {
+  let lastOutputAt = now();
+  let summarySeen = false;
+  let tail = '\n';
+  return {
+    noteOutput(text) {
+      lastOutputAt = now();
+      if (summarySeen) return;
+      const buffered = tail + text;
+      summarySeen = /\nRan \d+ tests? across \d+ files?\./.test(buffered);
+      tail = buffered.slice(-128);
+    },
+    timedOut(idleMs) {
+      return summarySeen && now() - lastOutputAt >= idleMs;
+    },
+  };
+}
+
+/** Runner flags must never reach `bun test`, whose sharding semantics differ. */
+export function parseBunRunnerArgs(argv) {
+  const options = { selfCheck: false, shard: undefined, timingsOutput: undefined, filesFrom: undefined, extraArgs: [] };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--self-check') {
+      options.selfCheck = true;
+      continue;
+    }
+    const flag = ['--shard', '--timings-output', '--files-from'].find(name => arg === name || arg.startsWith(`${name}=`));
+    if (!flag) {
+      options.extraArgs.push(arg);
+      continue;
+    }
+    const value = arg === flag ? argv[++i] : arg.slice(flag.length + 1);
+    if (!value || value.startsWith('--')) throw new Error(`${flag} requires a value`);
+    if (flag === '--timings-output') {
+      if (options.timingsOutput) throw new Error('duplicate --timings-output');
+      options.timingsOutput = value;
+    } else if (flag === '--files-from') {
+      if (options.filesFrom) throw new Error('duplicate --files-from');
+      options.filesFrom = value;
+    } else {
+      if (options.shard) throw new Error('duplicate --shard');
+      const match = /^(\d+)\/(\d+)$/.exec(value);
+      const index = Number(match?.[1]);
+      const count = Number(match?.[2]);
+      if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || index < 1 || count < 1 || index > count) {
+        throw new Error(`invalid shard ${value}; expected index/count with 1 <= index <= count`);
+      }
+      options.shard = { index, count };
+    }
+  }
+  if (options.selfCheck && (options.shard || options.timingsOutput || options.filesFrom)) {
+    throw new Error('--self-check cannot produce suite timings, select a shard, or use --files-from');
+  }
+  if (options.filesFrom && (options.shard || options.timingsOutput)) {
+    throw new Error('--files-from cannot be combined with --shard or --timings-output');
+  }
+  return options;
+}
+
+/**
+ * Filter a requested list of repo-relative test paths against the current
+ * runnable set (preserving deterministic sorted order and reporting skipped entries).
+ */
+export function selectBunTargetFiles(allRunnable, requestedFiles) {
+  const runnableSet = new Set(allRunnable);
+  const selected = [];
+  const skipped = [];
+  const seen = new Set();
+  for (const raw of requestedFiles) {
+    const normalized = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!normalized || normalized.startsWith('#') || seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (runnableSet.has(normalized)) {
+      selected.push(normalized);
+    } else {
+      skipped.push(normalized);
+    }
+  }
+  selected.sort();
+  skipped.sort();
+  return { selected, skipped };
+}
+
+/**
+ * Additional files that must retain a process boundary even when their source
+ * does not expose a recognisable global mutation. Keep this list small and add a
+ * reason beside every entry; the batch runner fails closed when it discovers a
+ * batch-only failure, rather than silently treating isolated retries as green.
+ */
+export const BUN_ISOLATED_FILES = new Set([
+  // Leaves module/store state behind that breaks schedule-precondition-config's
+  // runtime rootMessageId binding cases when they follow it in one Bun process
+  // (5 failures; each file is green alone). Reproduced locally with only these
+  // two files: `bun test test/workflow-gate-actor-authority.test.ts
+  // test/schedule-precondition-config.test.ts`; CI run 48132226423 shard 3
+  // batch-only failure, isolated retries passed.
+  'test/workflow-gate-actor-authority.test.ts',
+  // IPC capability/HMAC aperture assertions depend on process-global auth
+  // state; a sibling in the shared batch mutates it (CI run 46794515062
+  // shard 1 + local repro: 200→403 and 4→0 in-batch, green in isolation).
+  'test/vc-meeting-summary-share-ipc.test.ts',
+  // Assistant-mode sandbox proof/session isolation spawns real CLI/daemon
+  // processes and needs clean per-process proof state (batch-only in CI
+  // shard 1; the cross-session borrow assertion fails only in the batch).
+  'test/assistant-cli-session-lookup.test.ts',
+  // v2 plugin + v1 CLI turn-idle version skew spawns real plugin/CLI
+  // processes with lifecycle/afterEach ordering disturbed by batch siblings.
+  'test/turn-idle-version-skew.test.ts',
+  // Redirect whitelist recovery budget/timing test shares process-global
+  // timer/state with batch siblings (R6 run 46811323529 shard 1 batch-only).
+  'test/setup-redirect-recovery.test.ts',
+  // Media relay/outbox serialization spawns relay/media processes and stages
+  // bytes via shared outbox state; the --images/--files assertion fails only
+  // in the shared batch (R6 shard 1).
+  'test/sandbox-relay-media.test.ts',
+  // Riff host boundary tests drive the real card-patch CLI / host send path
+  // and a host-tools IPC endpoint (ECONNREFUSED / session-count drift under
+  // batch co-process interference; R6 shard 2).
+  'test/riff-host-tools.test.ts',
+  // Nested receiver lifecycle + archive/afterAll proof must run in its own
+  // process. CI run 47057778506 shard 2 failed in a shared batch, then passed
+  // alone; increasing nested spawn timeouts would not remove that interference.
+  'test/execution-capacity-birth-fixture-hygiene.test.ts',
+  // Real native lease drivers keep module/store state and owned process groups;
+  // durable-wait setup timed out only in the same shared batch, isolated retries pass.
+  'test/guard-adequacy-224a.test.ts',
+  // Managed-spawn process-tree cleanup spawns a detached installer whose PID
+  // is read from a marker file; under shared-batch co-process interference a
+  // sibling's leaked child_process/fs mock makes the marker read back 0
+  // (expected > 1 at test/dashboard-managed-spawn-process-tree.test.ts:35;
+  // CI run 47078598379 shard 1 batch-only, isolated retry passed).
+  'test/dashboard-managed-spawn-process-tree.test.ts',
+  // Dispatch binding continuation drives the real `botmux dispatch` CLI in
+  // spawned Bun/Node children against per-case loopback stand-in servers on
+  // fixed ports and resolves the caller session through the pid-marker
+  // ancestor walk. In a shared `bun test` batch the recorded request log
+  // picked up phantom root-path requests and the apply assertion failed
+  // batch-only; every one-file-per-process retry passed. Keep its process
+  // boundary like the other real-CLI subprocess suites above.
+  'test/dispatch-continue-binding-cli.test.ts',
+  // Root-help/send argv suites spawn many real CLI processes with held-open
+  // socket stdin. In the 2026-12-05 scoped-token five-file batch, the bad --as
+  // case hit the 180s timeout only alongside token-store siblings; every file
+  // passed its isolated retry. Keep the process-spawn suite out of shared batches.
+  'test/cli-root-help.test.ts',
+  // Spawns 14+ real qoder-runner processes with nested ACP subprocesses,
+  // loopback Ask HTTP servers, and 8 MiB stdin framing under tight turn-budget
+  // and OSC 7501/777 timing checks; 50-file Bun batch contention caused
+  // waitFor timeouts and stdout framing flakes in shard 1/3 while isolated runs
+  // passed (#4654). Keep its process boundary like the other real-CLI suites.
+  'test/qoder-runner.test.ts',
+  // Spawns multiple real atomcode-runner processes with nested ACP subprocesses,
+  // SIGHUP/EPIPE teardown, 6.5s lease-close timeout recovery, and OSC 7501/777
+  // framing assertions; keep its process boundary like test/qoder-runner.test.ts (#4714).
+  'test/atomcode-runner.test.ts',
+  // Drives a 3-process chain (worker -> atomcode-runner -> fake-atomcode-acp)
+  // asserting OSC 7501 fast idle latency and bounded recovery timing; explicitly
+  // pin it out of shared batches alongside the other real-CLI process suites.
+  'test/worker-atomcode-program-status.integration.test.ts',
+  // The partition guard parses and scans every unit-test source. In CI job
+  // 146982765016 a 50-file batch doubled its CPU contention and pushed the real
+  // selector scan past the 30s per-test budget; all 50 isolated retries passed.
+  // Keep this whole-repo computation out of shared batches (the scan itself is
+  // now shared between its two cases rather than repeated).
+  'test/vitest-only-allowlist.test.ts',
+  // Drives the schedule store/scheduler/authority singletons through
+  // process-global `config.session.dataDir` + `setScheduleScope(APP_ID)` +
+  // `setScheduleAuthorityStore(...)`, and reopens/closes the SQLite authority
+  // mid-file against fresh temp data dirs. In CI run 48115696583 shard 1
+  // (job 147661572035) its five `runtime rootMessageId binding …` cases
+  // returned `{ ok: false, error: "not_found" }` only inside the exact
+  // 50-file batch (co-batched with workflow-gate-actor-authority and
+  // message-listener-silent, which mutate the same dataDir/scope/authority
+  // globals); the whole batch's isolated one-file-per-process retries were
+  // all green and a faithful local replay of the same ordered 50-file batch
+  // (bun 1.4.4, 590 tests) stayed green — the interaction is
+  // process-state/timing dependent and the batch runner cannot attribute it
+  // to a single sibling. Keep the file's process boundary like the other
+  // global-singleton suites; the Vitest leg already forks a worker per file.
+  'test/schedule-precondition-config.test.ts',
+]);
+
+const GLOBAL_ROOTS = new Set([
+  'globalThis', 'global', 'process', 'Bun', 'Date', 'Math', 'console',
+  'window', 'document', 'navigator', 'location', 'fetch', 'crypto',
+  'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
+  'clearImmediate', 'queueMicrotask',
+]);
+const MUTATING_CALL_NAMES = new Set([
+  // Module mocks and spies can outlive the file that installed them. Restricting
+  // this to vi.spyOn would miss aliases and other test runners; any object's
+  // same-named call is therefore conservatively treated as stateful.
+  'mock', 'doMock', 'unmock', 'doUnmock', 'resetModules', 'spyOn',
+  'useFakeTimers', 'setSystemTime', 'stubGlobal', 'stubEnv',
+  'unstubAllGlobals', 'unstubAllEnvs', 'eval',
+]);
+const PROCESS_MUTATING_CALLS = new Set([
+  'chdir', 'umask', 'setuid', 'setgid', 'seteuid', 'setegid',
+  'setUncaughtExceptionCaptureCallback', 'on', 'once', 'addListener',
+  'prependListener', 'prependOnceListener',
+]);
+const GLOBAL_OBJECT_MUTATORS = new Set(['assign', 'defineProperty', 'defineProperties', 'set']);
+
+function unwrapExpression(node) {
+  const ts = loadTypeScript();
+  let current = node;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)
+    || ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current)
+    || ts.isSatisfiesExpression(current)) current = current.expression;
+  return current;
+}
+
+/** Return a stable property path without matching comments or string contents. */
+function accessPath(node) {
+  const ts = loadTypeScript();
+  const expression = unwrapExpression(node);
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) {
+    const parent = accessPath(expression.expression);
+    return parent ? `${parent}.${expression.name.text}` : undefined;
+  }
+  if (ts.isElementAccessExpression(expression)) {
+    const parent = accessPath(expression.expression);
+    if (!parent) return undefined;
+    // Computed keys still mutate the same root (notably process.env[KEY]).
+    // Preserve literal keys for call matching; use a wildcard otherwise so root
+    // extraction remains available to assignment/delete classification.
+    return ts.isStringLiteralLike(expression.argumentExpression)
+      ? `${parent}.${expression.argumentExpression.text}`
+      : `${parent}.*`;
+  }
+  return undefined;
+}
+
+function rootOf(path) {
+  return path?.split('.', 1)[0];
+}
+
+/**
+ * Conservative batch eligibility. This is deliberately an AST walk, not a
+ * regular expression: classifier tests carry examples as strings, and comments
+ * describing vi.mock or process.chdir must not change which files execute.
+ * Unknown syntax is left to Bun itself; recognised process/global mutations
+ * always choose the pre-existing one-file-per-process path.
+ */
+export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_FILES) {
+  const reasons = [];
+  if (/\.integration\.(?:test|spec)\.ts$/.test(file)) reasons.push('integration filename');
+  if (isolatedFiles.has(file)) reasons.push('BUN_ISOLATED_FILES');
+
+  const ts = loadTypeScript();
+  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const calls = new Set();
+  let globalWrite = false;
+  let importsWorkerHarness = false;
+  const visit = node => {
+    // The worker-function harness spawns real workers/daemons and holds
+    // module-level seam state; co-batching its consumers shares that module
+    // graph and produced random "diagnoseBackendSubmitFailure is undefined"
+    // corruption that polluted sibling tests (CI run 46824500105). Every
+    // consumer therefore keeps its own process boundary.
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
+      && node.moduleSpecifier.text.includes('worker-function-harness')) {
+      importsWorkerHarness = true;
+    }
+    if (ts.isCallExpression(node)) {
+      const path = accessPath(node.expression);
+      const parts = path?.split('.') ?? [];
+      const name = parts.at(-1);
+      if (path && (MUTATING_CALL_NAMES.has(name)
+        || path.endsWith('mock.module') || path === 'expect.extend'
+        || (rootOf(path) === 'process' && PROCESS_MUTATING_CALLS.has(name)))) {
+        calls.add(`${path}()`);
+      }
+      if ((path === 'Object.assign' || path === 'Object.defineProperty'
+        || path === 'Object.defineProperties' || path === 'Reflect.set')
+        && GLOBAL_OBJECT_MUTATORS.has(name) && node.arguments.length > 0
+        && GLOBAL_ROOTS.has(rootOf(accessPath(node.arguments[0])))) {
+        globalWrite = true;
+      }
+    }
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      && GLOBAL_ROOTS.has(rootOf(accessPath(node.left)))) {
+      globalWrite = true;
+    }
+    if (ts.isDeleteExpression(node) && GLOBAL_ROOTS.has(rootOf(accessPath(node.expression)))) {
+      globalWrite = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  reasons.push(...[...calls].sort().map(call => `stateful call ${call}`));
+  if (globalWrite) reasons.push('global/process write');
+  if (importsWorkerHarness) reasons.push('imports worker-function-harness (process-spawning harness needs its own process)');
+  return { file, batchable: reasons.length === 0, reasons };
+}
+
+export function partitionBunTestFiles(files, readSource = file => readFileSync(file, 'utf8')) {
+  const examined = files.map(file => classifyBunTestFile(file, readSource(file)));
+  return {
+    examined,
+    batchable: examined.filter(result => result.batchable).map(result => result.file),
+    isolated: examined.filter(result => !result.batchable).map(result => result.file),
+  };
+}
+
+/**
+ * Compare the REAL content-deferred set (files the Bun leg cannot execute,
+ * produced by the bun-leg-selectors source scan) with the checked-in
+ * Vitest-only allowlist. The two must be exactly equal: the allowlist is the
+ * contract for the allowlist-only Vitest leg, so every deferred file must be
+ * listed and every listed file must still be deferred.
+ *
+ * This lives in the runner's selection path so the invariant is enforced by
+ * the Bun runner itself — it cannot be bypassed when the guard suite file
+ * `test/vitest-only-allowlist.test.ts` is deleted OR itself becomes deferred
+ * (e.g. a future edit adds a `vi.hoisted` call to the guard).
+ *
+ * @param {readonly string[]} deferredPaths paths the selector flagged deferred
+ * @param {readonly string[]} allowlistPaths contents of test/vitest-only-allowlist.json
+ * @returns {{ extraDeferred: string[], missingDeferred: string[], duplicateAllowlist: string[] }}
+ */
+export function diffDeferredAllowlist(deferredPaths, allowlistPaths) {
+  const deferred = new Set(deferredPaths);
+  const allowlist = Array.isArray(allowlistPaths) ? [...allowlistPaths] : [];
+  const seen = new Set();
+  const duplicateAllowlist = [];
+  for (const path of allowlist) {
+    if (seen.has(path)) duplicateAllowlist.push(path);
+    seen.add(path);
+  }
+  const allowSet = new Set(allowlist);
+  const extraDeferred = [...deferred].filter((file) => !allowSet.has(file)).sort();
+  const missingDeferred = allowlist.filter((file) => !deferred.has(file)).sort();
+  return { extraDeferred, missingDeferred, duplicateAllowlist };
+}
+
+/** Bootstrap with Node estimates until a complete Bun run supplies its own table. */
+export function loadBunShardTimings() {
+  return existsSync(BUN_SHARD_TIMINGS_PATH) ? loadShardTimings(BUN_SHARD_TIMINGS_PATH) : loadShardTimings();
+}
+
+export function selectBunShard(files, shard, timings = loadBunShardTimings()) {
+  if (!shard) return [...files];
+  const { index, count } = shard;
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || index < 1 || count < 1 || index > count) {
+    throw new Error(`invalid shard ${index}/${count}`);
+  }
+  // planShards keeps the heaviest files first within each slice, too.
+  return planShards(files, timings, count)[index - 1].files;
+}
+
+export function bunSuiteHash(files) {
+  return createHash('sha256').update(JSON.stringify([...files].sort())).digest('hex');
+}
+
+/** A killed job leaves a readable, explicitly incomplete checkpoint for upload. */
+export function writeBunTimingReport(path, report) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(report, null, 2)}\n`);
+  renameSync(temporary, path);
+}

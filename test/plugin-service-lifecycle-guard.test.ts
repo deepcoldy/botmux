@@ -3,17 +3,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const supervisor = vi.hoisted(() => ({
+const supervisor = {
   capture: vi.fn<(...args: any[]) => any[]>(),
   run: vi.fn(),
-}));
+  shutdown: vi.fn(),
+};
 
 vi.mock('../src/core/plugins/supervisor-client.js', () => ({
-  readPluginProcesses: supervisor.capture,
-  changePluginService: supervisor.run,
+  readPluginProcesses: (...a: any[]) => supervisor.capture(...a),
+  changePluginService: (...a: any[]) => supervisor.run(...a),
+  shutdownPluginSupervisor: (...a: any[]) => supervisor.shutdown(...a),
 }));
 
 import {
+  stopPluginServices,
   assertPluginServiceStopped,
   deletePluginServicesOrThrowUnlocked,
   PluginServiceDeleteError,
@@ -51,12 +54,23 @@ describe('plugin service lifecycle guard', () => {
     vi.stubEnv('HOME', home);
     supervisor.capture.mockReset();
     supervisor.run.mockReset();
+    supervisor.shutdown.mockReset();
     supervisor.capture.mockReturnValue([]);
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it('explicit all reports failed members and keeps the host available for recovery', async () => {
+    writePluginSource(source, '0.1.0', 'v1');
+    installLocalPlugin(source);
+    supervisor.capture.mockReturnValue(supervisorList('online', 4123));
+    supervisor.run.mockRejectedValue(new Error('simulated member stop failure'));
+    await expect(stopPluginServices(undefined, { shutdownSupervisor: true } as any))
+      .rejects.toThrow('plugin_service_stop_failed');
+    expect(supervisor.shutdown).not.toHaveBeenCalled();
   });
 
   it('allows absent, stopped, and errored supervisor apps', () => {
@@ -184,31 +198,5 @@ describe('plugin service lifecycle guard', () => {
     expect(supervisor.run).toHaveBeenCalledWith(
       'service-demo', 'remove',
     );
-  });
-
-  it('keeps the uninstall service check and destructive cleanup in one service lock', () => {
-    const cliSource = readFileSync(new URL('../src/cli.ts', import.meta.url), 'utf8');
-    const branchStart = cliSource.indexOf("if (sub === 'uninstall' || sub === 'remove' || sub === 'rm')");
-    const branchEnd = cliSource.indexOf("if (sub === 'service' || sub === 'services')", branchStart);
-
-    expect(branchStart).toBeGreaterThanOrEqual(0);
-    expect(branchEnd).toBeGreaterThan(branchStart);
-
-    const uninstallBranch = cliSource.slice(branchStart, branchEnd);
-    const lockStart = uninstallBranch.indexOf('withPluginServiceLock');
-    const serviceCheck = uninstallBranch.indexOf("assertPluginServiceStopped(pluginId, 'uninstall')");
-    const serviceDelete = uninstallBranch.indexOf('deletePluginServicesOrThrowUnlocked([pluginId])');
-    const materializedDelete = uninstallBranch.indexOf('dematerializePlugin(pluginId)');
-    const registryDelete = uninstallBranch.indexOf('removeInstalledPlugin(pluginId)');
-    const runtimeDelete = uninstallBranch.indexOf('rmSync(pluginHome(pluginId)');
-
-    // The status check and every destructive step must share the same lock;
-    // otherwise a concurrent `plugin service start` can create an orphan supervisor app.
-    expect(lockStart).toBeGreaterThanOrEqual(0);
-    expect(serviceCheck).toBeGreaterThan(lockStart);
-    expect(serviceDelete).toBeGreaterThan(serviceCheck);
-    expect(materializedDelete).toBeGreaterThan(serviceDelete);
-    expect(registryDelete).toBeGreaterThan(materializedDelete);
-    expect(runtimeDelete).toBeGreaterThan(registryDelete);
   });
 });

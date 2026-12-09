@@ -42,7 +42,9 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   // zellij is pid-AGNOSTIC on purpose (see adoptLiveKey doc / fix 57dcbebbb):
   // the key must stay stable across a render→confirm pid shift.
   adoptLiveKey: vi.fn((s: any) =>
-    'zellijPaneId' in s
+    'orcaTerminalHandle' in s
+      ? `live:orca:${s.orcaTerminalHandle}`
+      : 'zellijPaneId' in s
       ? `live:zellij:${s.zellijSession}/${s.zellijPaneId}`
       : `live:tmux:${s.tmuxTarget}:${s.cliPid}`,
   ),
@@ -58,6 +60,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
     resolvedAllowedUsers: [],
+    resolvedBlockedUsers: [],
     botOpenId: 'ou_bot',
   })),
   getAllBots: vi.fn(() => []),
@@ -82,7 +85,25 @@ vi.mock('../src/services/session-store.js', () => ({
   closeSession: vi.fn(),
   updateSession: vi.fn(),
   createSession: vi.fn(),
+  collectBotmuxSessionIdentities: vi.fn(() => new Set<string>()),
 }));
+
+// Resume-confirm tests swap in a fake on-disk store (`resumeStore.list`); while
+// it is unset every adapter is the real one.
+const resumeStore = vi.hoisted(() => ({
+  list: undefined as undefined | ((opts: { limit: number; exclude?: ReadonlySet<string> }) => Promise<any[]>),
+}));
+vi.mock('../src/adapters/cli/registry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/adapters/cli/registry.js')>();
+  return {
+    ...actual,
+    createCliAdapterSync: ((...args: Parameters<typeof actual.createCliAdapterSync>) => {
+      const adapter = actual.createCliAdapterSync(...args);
+      if (resumeStore.list) adapter.listResumableSessions = resumeStore.list;
+      return adapter;
+    }) as typeof actual.createCliAdapterSync,
+  };
+});
 
 vi.mock('../src/services/codex-app-threads.js', () => ({
   listCodexAppThreads: vi.fn(async () => []),
@@ -142,6 +163,12 @@ vi.mock('../src/core/session-manager.js', () => ({
 vi.mock('../src/services/frozen-card-store.js', () => ({
   loadFrozenCards: vi.fn(() => new Map()),
   saveFrozenCards: vi.fn(),
+}));
+
+// The /adopt picker's live-name enrichment shells out to herdr and reads
+// ~/.claude transcripts; keep it out of these tests (pass sessions through).
+vi.mock('../src/services/adopt-live-enrich.js', () => ({
+  enrichAdoptLiveSessions: vi.fn(async (sessions: unknown[]) => sessions),
 }));
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
@@ -251,6 +278,7 @@ describe('Adopt card actions', () => {
     vi.mocked(getBot).mockReturnValue({
       config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
       resolvedAllowedUsers: [],
+      resolvedBlockedUsers: [],
       botOpenId: 'ou_bot',
     } as any);
     vi.mocked(listCodexAppThreads).mockResolvedValue([]);
@@ -520,6 +548,235 @@ describe('Adopt card actions', () => {
     });
   });
 
+  describe('adopt_confirm (resume)', () => {
+    // 29 on-disk transcripts, newest first. The 9 newest belong to sessions
+    // still running in panes, so the card lists hist-10 … hist-29.
+    const HISTORY = Array.from({ length: 29 }, (_, i) => {
+      const n = String(i + 1).padStart(2, '0');
+      return { cliSessionId: `hist-${n}`, cwd: '/work/demo', title: `示例会话 ${n}`, lastActivityAt: 10_000 - i };
+    });
+    const LIVE = HISTORY.slice(0, 9).map((h, i) => ({
+      source: 'herdr' as const,
+      herdrSessionName: 'default',
+      herdrTarget: `w1:p${i + 1}`,
+      herdrPaneId: `w1:p${i + 1}`,
+      cliId: 'claude-code' as const,
+      cwd: '/work/demo',
+      paneCols: 200,
+      paneRows: 50,
+      sessionId: h.cliSessionId,
+    }));
+    // In the card only because the live duplicates were skipped.
+    const PICKED = 'hist-21';
+    let list: ReturnType<typeof vi.fn>;
+    const lastExclude = () => new Set((list.mock.calls.at(-1)![0] as { exclude?: ReadonlySet<string> }).exclude);
+
+    beforeEach(() => {
+      // Mirrors the real adapters: exclusion first, truncation second.
+      list = vi.fn(async ({ limit, exclude }: { limit: number; exclude?: ReadonlySet<string> }) =>
+        HISTORY.filter(h => !exclude?.has(h.cliSessionId)).slice(0, limit));
+      resumeStore.list = list as any;
+    });
+    afterEach(() => {
+      resumeStore.list = undefined;
+      vi.useRealTimers();
+    });
+
+    /** The snapshot as the /adopt command caches it: live panes, plus history
+     *  queried with their session ids excluded. */
+    async function cacheSnapshot(sessions: Map<string, DaemonSession>, atMs: number) {
+      const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../src/core/command-handler.js');
+      const { cacheAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      const candidates = {
+        sessions: LIVE,
+        resumable: await discoverResumableSessionsForBot(
+          'claude-code', undefined, sessions, ADOPT_RESUME_LIMIT, new Set(LIVE.map(s => s.sessionId)),
+        ),
+        resumeLimit: ADOPT_RESUME_LIMIT,
+      };
+      cacheAdoptCandidates(ROOT_ID, candidates, atMs);
+      return candidates;
+    }
+
+    function makeAdoptPickEvent(rootId: string, entryKey: string, operatorOpenId = 'ou_user') {
+      return {
+        action: { value: { action: 'adopt_pick', entry_key: entryKey, root_id: rootId, search: '', page: 0 } },
+        operator: { open_id: operatorOpenId },
+        context: { open_message_id: 'om_card_msg' },
+      };
+    }
+
+    function setup() {
+      const ds = makeDaemonSession();
+      const sessions = new Map<string, DaemonSession>([[sessionKey(ROOT_ID, APP_ID), ds]]);
+      return { ds, sessions, deps: makeDeps(sessions) };
+    }
+
+    const replies = (deps: CardHandlerDeps) =>
+      vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join('\n');
+
+    it('imports a history entry that is in the card only because live duplicates were skipped', async () => {
+      const { ds, sessions, deps } = setup();
+      const snapshot = await cacheSnapshot(sessions, Date.now());
+      expect(snapshot.resumable.map(r => r.cliSessionId)).toEqual(HISTORY.slice(9).map(h => h.cliSessionId));
+      list.mockClear();
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      // Confirm re-queries the store itself rather than trusting the snapshot.
+      expect(list).toHaveBeenCalledTimes(1);
+      for (const s of LIVE) expect(lastExclude().has(s.sessionId)).toBe(true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+      expect(ds.session.cliSessionId).toBe(PICKED);
+      expect(replies(deps)).not.toContain('已不存在');
+      expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
+    });
+
+    it('falls back to the pre-dedup query when the card snapshot has expired', async () => {
+      const { ds, sessions, deps } = setup();
+      await cacheSnapshot(sessions, Date.now() - 5 * 60 * 1000 - 1000);
+      list.mockClear();
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      // Same exclude set as before the live dedup: store identities (none here)
+      // plus the active sessions' own ids.
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(lastExclude()).toEqual(new Set(['uuid-adopt-test']));
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(replies(deps)).toContain('已不存在');
+    });
+
+    it('adopt_pick renews the snapshot so a confirm right after it still uses the same snapshot', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const t0 = new Date('2026-01-01T00:00:00Z').getTime();
+      vi.setSystemTime(t0);
+      const { ds, sessions, deps } = setup();
+      const snapshot = await cacheSnapshot(sessions, t0);
+      list.mockClear();
+
+      vi.setSystemTime(t0 + 299_000);
+      await handleCardAction(makeAdoptPickEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      const { buildAdoptSelectCard } = await import('../src/im/lark/card-builder.js');
+      expect(vi.mocked(buildAdoptSelectCard).mock.calls.at(-1)?.[3]).toBe(snapshot.resumable);
+
+      // Past the original 5-minute TTL, but only 3 s after the pick.
+      vi.setSystemTime(t0 + 302_000);
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      // The pick was served from the snapshot; only confirm queried the store.
+      expect(list).toHaveBeenCalledTimes(1);
+      for (const s of LIVE) expect(lastExclude().has(s.sessionId)).toBe(true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+      expect(ds.session.cliSessionId).toBe(PICKED);
+      expect(replies(deps)).not.toContain('已不存在');
+    });
+
+    it('uses the accepted admission callback for a single resume-success reply', async () => {
+      const { ds, sessions, deps } = setup();
+      await cacheSnapshot(sessions, Date.now());
+      const target = HISTORY.find(h => h.cliSessionId === PICKED)!;
+      vi.mocked(forkWorker).mockImplementationOnce((_ds, _prompt, _resume, opts) => {
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+      const successReplies = vi.mocked(deps.sessionReply).mock.calls.filter(call =>
+        typeof call[1] === 'string' && call[1].includes(target.title));
+      expect(successReplies).toHaveLength(1);
+      expect(ds.session.cliSessionId).toBe(PICKED);
+    });
+
+    it('reports not-found when the picked history entry left the store after the card was rendered', async () => {
+      const { ds, sessions, deps } = setup();
+      const snapshot = await cacheSnapshot(sessions, Date.now());
+      expect(snapshot.resumable.map(r => r.cliSessionId)).toContain(PICKED);
+      // The transcript is gone (or now claimed) by the time the user confirms.
+      list.mockClear();
+      list.mockImplementation(async ({ limit, exclude }: { limit: number; exclude?: ReadonlySet<string> }) =>
+        HISTORY.filter(h => h.cliSessionId !== PICKED && !exclude?.has(h.cliSessionId)).slice(0, limit));
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      expect(list).toHaveBeenCalledTimes(1);
+      for (const s of LIVE) expect(lastExclude().has(s.sessionId)).toBe(true);
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(replies(deps)).toContain('已不存在');
+    });
+
+    it('forwards per-bot ATOMCODE_HOME env on atomcode adopt_confirm and cache-miss adopt_page re-query (honoring cliLaunchSnapshot skipBotSet)', async () => {
+      const prevGetBot = vi.mocked(getBot).getMockImplementation();
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID,
+          larkAppSecret: 'secret',
+          cliId: 'atomcode',
+          env: { ATOMCODE_HOME: '/tmp/atomcode-card-confirm-home' },
+        },
+        resolvedAllowedUsers: [],
+        resolvedBlockedUsers: [],
+        botOpenId: 'ou_bot',
+      } as any);
+      try {
+        const targetId = 'acp-768dcd96-0438-470a-a4f8-557d90bf450b';
+        const observedHomes: Array<string | undefined> = [];
+        const observedTargets: Array<string | undefined> = [];
+        resumeStore.list = vi.fn(async (opts: { limit: number; exclude?: ReadonlySet<string>; env?: NodeJS.ProcessEnv; targetId?: string }) => {
+          observedHomes.push(opts.env?.ATOMCODE_HOME);
+          observedTargets.push(opts.targetId);
+          return [{ cliSessionId: targetId, cwd: '/work/demo', title: 'AtomCode External', lastActivityAt: 12345 }];
+        }) as any;
+        const { ds, deps } = setup();
+
+        // Cache-miss adopt_page re-collection must pass per-bot ATOMCODE_HOME without targetId
+        await handleCardAction({
+          action: { value: { action: 'adopt_page', page: 0, root_id: ROOT_ID, search: '' } },
+          operator: { open_id: 'ou_user' },
+          context: { open_message_id: 'om_card_msg' },
+        }, deps, APP_ID);
+        expect(observedHomes.at(-1)).toBe('/tmp/atomcode-card-confirm-home');
+        expect(observedTargets.at(-1)).toBeUndefined();
+
+        // adopt_confirm re-query must pass per-bot ATOMCODE_HOME AND exact targetId (skipping full scan)
+        await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${targetId}`), deps, APP_ID);
+        await flush();
+        expect(observedHomes.at(-1)).toBe('/tmp/atomcode-card-confirm-home');
+        expect(observedTargets.at(-1)).toBe(targetId);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.objectContaining({
+          onAdmission: expect.any(Function),
+        }));
+        expect(ds.session.cliSessionId).toBe(targetId);
+
+        // With /cli cliLaunchSnapshot on the topic, adopt_confirm honors skipBotSet (does not leak bot.env ATOMCODE_HOME)
+        const { ds: dsSnap, deps: depsSnap } = setup();
+        dsSnap.session.cliLaunchSnapshot = { cliId: 'atomcode', state: 'pending' } as any;
+        await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${targetId}`), depsSnap, APP_ID);
+        await flush();
+        expect(observedHomes.at(-1)).not.toBe('/tmp/atomcode-card-confirm-home');
+        expect(observedTargets.at(-1)).toBe(targetId);
+      } finally {
+        if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+        else vi.mocked(getBot).mockReset();
+      }
+    });
+  });
+
   describe('codex-app thread select', () => {
     it('should resume selected Codex App thread without adopt metadata', async () => {
       vi.mocked(getBot).mockReturnValue({
@@ -530,6 +787,7 @@ describe('Adopt card actions', () => {
           cliPathOverride: '/opt/codex',
         },
         resolvedAllowedUsers: [],
+        resolvedBlockedUsers: [],
         botOpenId: 'ou_bot',
       } as any);
       vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
@@ -569,6 +827,7 @@ describe('Adopt card actions', () => {
           cliPathOverride: '/opt/codex',
         },
         resolvedAllowedUsers: [],
+        resolvedBlockedUsers: [],
         botOpenId: 'ou_bot',
       } as any);
       vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
@@ -594,6 +853,49 @@ describe('Adopt card actions', () => {
       expect(ds.pendingRepo).toBe(true);
       expect(ds.session.cliSessionId).not.toBe('thread-1');
     });
+
+    it('returns a localized error toast when zero-injection is unsupported on the Codex App transport', async () => {
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID,
+          larkAppSecret: 'secret',
+          cliId: 'codex-app',
+          promptInjection: 'none',
+          cliPathOverride: '/opt/codex',
+        },
+        resolvedAllowedUsers: [],
+        resolvedBlockedUsers: [],
+        botOpenId: 'ou_bot',
+      } as any);
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
+        {
+          threadId: 'thread-1',
+          name: 'Existing Codex App thread',
+          preview: 'preview',
+          cwd: '/repo/codex-app',
+          updatedAtMs: 1780000000000,
+        },
+      ]);
+      const ds = makeDaemonSession();
+      (ds.session as any).promptInjection = 'none';
+      const sessions = new Map<string, DaemonSession>();
+      sessions.set(sessionKey(ROOT_ID, APP_ID), ds);
+      const deps = makeDeps(sessions);
+
+      const result = await handleCardAction(
+        makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: 'thread-1' })),
+        deps,
+        APP_ID,
+      );
+
+      expect(result).toEqual({ toast: { type: 'error', content: expect.stringContaining('零提示词注入') } });
+      expect((result as { toast: { content: string } }).toast.content).not.toContain('Adopt rejected');
+      // Rejected before any switch/persist/fork and before deleting the picker card.
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(deleteMessage).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+    });
   });
 
   // ── blocker #3: startAdoptSession fail-closes at the ENTRY for sandbox bots ──
@@ -616,7 +918,7 @@ describe('Adopt card actions', () => {
     it('sandbox:true bot → replies the sandbox-blocked notice, never persists adoptedFrom', async () => {
       vi.mocked(getBot).mockReturnValue({
         config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', sandbox: true },
-        resolvedAllowedUsers: [], botOpenId: 'ou_bot',
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
       } as any);
       const { startAdoptSession } = await import('../src/core/command-handler.js');
       const ds = makeDaemonSession();
@@ -645,6 +947,14 @@ describe('Adopt card actions', () => {
       vi.stubEnv('BOTMUX_SANDBOX', '1');
       expect(adoptSandboxBlocked({})).toBe(true);
       vi.unstubAllEnvs();
+    });
+
+    it.each(['oncall', 'scratch'])('global BOTMUX_SANDBOX=%s blocks adopt like =1', async raw => {
+      const { adoptSandboxBlocked } = await import('../src/core/worker-pool.js');
+      vi.stubEnv('BOTMUX_SANDBOX', raw);
+      try {
+        expect(adoptSandboxBlocked({}, {})).toBe(true);
+      } finally { vi.unstubAllEnvs(); }
     });
   });
 });

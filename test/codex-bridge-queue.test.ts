@@ -2,8 +2,11 @@ import { describe, it, expect } from 'vitest';
 import {
   CodexBridgeQueue,
   STRUCTURED_SUBMIT_START_GRACE_MS,
+  STRUCTURED_TASK_START_CORROBORATION_GRACE_MS,
   STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS,
   STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS,
+  preStartAttributionLeaseRemainingMs,
+  selectStaleRestoredJournalTurns,
 } from '../src/services/codex-bridge-queue.js';
 import { buildBridgeSendMarkerContent, shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 import type { CodexBridgeEvent } from '../src/services/codex-transcript.js';
@@ -14,6 +17,9 @@ function userEv(text: string, uuid?: string, ts = 0): CodexBridgeEvent {
 }
 function asstEv(text: string, uuid?: string, ts = 0): CodexBridgeEvent {
   return { uuid: uuid ?? `a${++nextUuid}`, timestampMs: ts, kind: 'assistant_final', text };
+}
+function startedEv(sourceTurnId: string, uuid?: string, ts = 0): CodexBridgeEvent {
+  return { uuid: uuid ?? `s${++nextUuid}`, timestampMs: ts, kind: 'turn_started', text: '', sourceTurnId };
 }
 function abortEv(reason = 'interrupted', uuid?: string, ts = 0, sourceSessionId?: string): CodexBridgeEvent {
   return { uuid: uuid ?? `x${++nextUuid}`, timestampMs: ts, kind: 'turn_aborted', text: reason, sourceSessionId };
@@ -56,6 +62,32 @@ function emitDecisions(
 }
 
 describe('CodexBridgeQueue — cot observer (thinking timeline)', () => {
+  it('keeps the exact rollout cursor captured when the pending turn is marked', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('t1', 'prompt', 100, undefined, {
+      jsonlPath: '/rollout.jsonl',
+      offsetAtMark: 12_345,
+    });
+    expect(q.peek()[0]).toMatchObject({
+      recoveryJsonlPathAtMark: '/rollout.jsonl',
+      recoveryOffsetAtMark: 12_345,
+    });
+  });
+
+  it('reports a Lark turn whose own user record reached the transcript, and only that', () => {
+    const q = new CodexBridgeQueue();
+    const started: string[] = [];
+    q.setTurnStartObserver(turn => started.push(turn.turnId));
+    q.mark('t1', 'review PR 1650', 100);
+    q.ingest([userEv('something else', 'u-other', 150)]);
+    expect(started).toEqual([]);
+    q.ingest([userEv('review PR 1650', 'u-1', 200)]);
+    expect(started).toEqual(['t1']);
+    // Re-ingesting the same record does not report it again.
+    q.ingest([userEv('review PR 1650', 'u-1', 200)]);
+    expect(started).toEqual(['t1']);
+  });
+
   it('rejects CoT from a different native provider turn', () => {
     const q = new CodexBridgeQueue();
     const seen: string[] = [];
@@ -216,6 +248,290 @@ describe('CodexBridgeQueue — cot observer (thinking timeline)', () => {
     ]);
   });
 
+  it('keeps a task_started turn attributable while its user record is delayed past the lease', () => {
+    let now = 1_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('late-user', 'prompt persisted late', now);
+    q.ingest([startedEv('native-late-user', 'start-late-user', now + 1)]);
+
+    now += STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 80_000;
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    expect(q.hasBlockingTurn()).toBe(true);
+
+    q.ingest([userEv('prompt persisted late', 'user-late-user', now)]);
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'late-user',
+      started: true,
+      sourceTurnId: 'native-late-user',
+      transcriptStartTimeMs: now,
+      markTimeMs: 1_001,
+    });
+
+    q.ingest([{ ...asstEv('done', 'final-late-user', now + 1), sourceTurnId: 'native-late-user' }]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'late-user', finalText: 'done' }),
+    ]);
+  });
+
+  it('does not let a stale task_started replay claim a fresh pending turn', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('fresh', 'fresh prompt', 10_000);
+    q.ingest([startedEv('stale-native-turn', 'stale-start', 4_999)]);
+
+    expect(q.peek()[0]).toMatchObject({ turnId: 'fresh', started: false });
+  });
+
+  it('keeps a non-adopt mismatch provisional until its exact terminal rolls it back', () => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('lark-A', 'LARK prompt', now);
+    q.ingest([startedEv('T-WEB', 'start-web', 10_100)]);
+
+    now = 10_200;
+    q.ingest([userEv('WEB prompt', 'user-web', now)]);
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'lark-A',
+      started: true,
+      sourceTurnId: 'T-WEB',
+    });
+
+    q.ingest([{ ...asstEv('foreign no-id answer', 'final-no-id', 11_000) }]);
+    expect(q.peek()[0]).toMatchObject({ started: true, sourceTurnId: 'T-WEB' });
+    expect(q.peek()[0].finalText).toBeUndefined();
+
+    now = 12_000;
+    q.ingest([{ ...asstEv('WEB answer', 'final-web', now), sourceTurnId: 'T-WEB' }]);
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'lark-A',
+      started: false,
+      unconfirmedAttributionStartedAtMs: now,
+    });
+    expect(q.peek()[0].sourceTurnId).toBeUndefined();
+    expect(q.peek()[0].sourceSessionId).toBeUndefined();
+    expect(q.peek()[0].finalText).toBeUndefined();
+
+    q.ingest([
+      startedEv('T-LARK', 'start-lark', 12_400),
+      userEv('LARK prompt', 'user-lark', 12_500),
+      { ...asstEv('LARK answer', 'final-lark', 14_000), sourceTurnId: 'T-LARK' },
+    ]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'lark-A', finalText: 'LARK answer', sourceTurnId: 'T-LARK' }),
+    ]);
+  });
+
+  it('rolls back an iTerm task_started claim before synthesising the adopt-mode local turn', () => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, 0);
+    q.mark('lark-A', 'LARK prompt', now);
+    q.ingest([startedEv('T-ITERM', 'start-iterm', 10_100)]);
+
+    now = 10_200;
+    q.ingest([userEv('iTerm prompt', 'user-iterm', now)]);
+    expect(q.peek()).toEqual([
+      expect.objectContaining({ isLocal: true, userText: 'iTerm prompt', started: true }),
+      expect.objectContaining({ turnId: 'lark-A', started: false }),
+    ]);
+    q.ingest([{ ...asstEv('iTerm answer', 'final-iterm', 12_000), sourceTurnId: 'T-ITERM' }]);
+
+    q.ingest([
+      startedEv('T-LARK', 'start-lark-adopt', 12_400),
+      userEv('LARK prompt', 'user-lark-adopt', 12_500),
+      { ...asstEv('LARK answer', 'final-lark-adopt', 14_000), sourceTurnId: 'T-LARK' },
+    ]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ isLocal: true, finalText: 'iTerm answer', sourceTurnId: 'T-ITERM' }),
+      expect.objectContaining({ turnId: 'lark-A', finalText: 'LARK answer', sourceTurnId: 'T-LARK' }),
+    ]);
+  });
+
+  it.each([
+    ['task_complete', (ts: number): CodexBridgeEvent => ({
+      ...asstEv('foreign answer', 'foreign-final', ts), sourceTurnId: 'T-FOREIGN',
+    })],
+    ['turn_aborted', (ts: number): CodexBridgeEvent => ({
+      ...abortEv('interrupted', 'foreign-abort', ts), sourceTurnId: 'T-FOREIGN',
+    })],
+  ])('rolls back an uncorroborated claim when its %s arrives', (_kind, terminal) => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('lark-A', 'LARK prompt', now);
+    q.ingest([startedEv('T-FOREIGN', 'start-foreign', 10_100)]);
+
+    now = 12_000;
+    q.ingest([terminal(now)]);
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'lark-A',
+      started: false,
+      unconfirmedAttributionStartedAtMs: now,
+    });
+    expect(q.peek()[0].sourceTurnId).toBeUndefined();
+    expect(q.peek()[0].finalText).toBeUndefined();
+    expect(q.drainEmittable()).toEqual([]);
+
+    q.ingest([
+      startedEv('T-LARK', `start-lark-after-${_kind}`, 12_100),
+      userEv('LARK prompt', `user-lark-after-${_kind}`, 12_200),
+      { ...asstEv('LARK answer', `final-lark-after-${_kind}`, 12_300), sourceTurnId: 'T-LARK' },
+    ]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'lark-A', finalText: 'LARK answer' }),
+    ]);
+  });
+
+  it('does not roll back a provisional claim for a foreign native terminal', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('lark-A', 'LARK prompt', 10_000);
+    q.ingest([{ ...startedEv('T-LARK', 'start-lark-exact', 10_100), sourceSessionId: 'session-a' }]);
+    q.ingest([{
+      ...asstEv('foreign answer', 'foreign-other-id', 10_200),
+      sourceSessionId: 'session-a', sourceTurnId: 'T-OTHER',
+    }]);
+    q.ingest([{
+      ...asstEv('wrong-session answer', 'foreign-other-session', 10_300),
+      sourceSessionId: 'session-b', sourceTurnId: 'T-LARK',
+    }]);
+
+    expect(q.peek()[0]).toMatchObject({ started: true, sourceTurnId: 'T-LARK' });
+    expect(q.peek()[0].finalText).toBeUndefined();
+    q.ingest([
+      { ...userEv('LARK prompt', 'user-lark-exact', 10_400), sourceSessionId: 'session-a' },
+      {
+        ...asstEv('LARK answer', 'final-lark-exact', 10_500),
+        sourceSessionId: 'session-a', sourceTurnId: 'T-LARK',
+      },
+    ]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'lark-A', finalText: 'LARK answer' }),
+    ]);
+  });
+
+  it('bounds a task_started-only claim, then re-anchors the ordinary attribution lease', () => {
+    let now = 1_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('missing-user', 'prompt never persisted', now);
+    q.ingest([startedEv('T-MISSING', 'start-missing', now + 1)]);
+    expect(q.preStartLeaseRemainingMs()).toBe(STRUCTURED_TASK_START_CORROBORATION_GRACE_MS);
+
+    now += STRUCTURED_TASK_START_CORROBORATION_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'missing-user',
+      started: false,
+      unconfirmedAttributionStartedAtMs: now,
+    });
+    expect(q.peek()[0].sourceTurnId).toBeUndefined();
+
+    now += STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['missing-user']);
+    expect(q.peek()).toEqual([]);
+  });
+
+  it('re-anchors the lease after a fingerprint mismatch and lets the mark expire', () => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('rolled-back', 'LARK prompt', now);
+    q.ingest([startedEv('T-WEB', 'start-before-mismatch', 10_100)]);
+
+    now = 10_200;
+    q.ingest([userEv('WEB prompt', 'mismatching-user', now)]);
+    expect(q.peek()[0]).toMatchObject({ started: true, sourceTurnId: 'T-WEB' });
+
+    now = 10_300;
+    q.ingest([{ ...asstEv('WEB answer', 'mismatching-final', now), sourceTurnId: 'T-WEB' }]);
+    expect(q.peek()[0].unconfirmedAttributionStartedAtMs).toBe(now);
+
+    now += STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['rolled-back']);
+  });
+
+  it('re-anchors the confirmed lease when a provisional claim rolls back', () => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('confirmed-rollback', 'LARK prompt', now);
+    q.confirmPendingTurn('confirmed-rollback', now + 1);
+    q.ingest([startedEv('T-WEB-CONFIRMED', 'start-confirmed-mismatch', 10_100)]);
+
+    now = 10_200;
+    q.ingest([userEv('WEB prompt', 'confirmed-mismatching-user', now)]);
+    expect(q.peek()[0]).toMatchObject({ started: true, sourceTurnId: 'T-WEB-CONFIRMED' });
+
+    now = 10_300;
+    q.ingest([{
+      ...asstEv('WEB answer', 'confirmed-mismatching-final', now),
+      sourceTurnId: 'T-WEB-CONFIRMED',
+    }]);
+    expect(q.peek()[0]).toMatchObject({
+      started: false,
+      submitConfirmedAtMs: now,
+    });
+    expect(q.peek()[0].unconfirmedAttributionStartedAtMs).toBeUndefined();
+
+    now += STRUCTURED_SUBMIT_START_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['confirmed-rollback']);
+  });
+
+  it('keeps a non-adopt claim through scaffolding until the delayed fingerprint arrives', () => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('lark-A', 'LARK prompt', now);
+    q.ingest([startedEv('T-LARK', 'start-before-scaffolding', 10_100)]);
+
+    now = 10_500;
+    q.ingest([userEv('# AGENTS.md instructions', 'agents-scaffolding', now)]);
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'lark-A',
+      started: true,
+      sourceTurnId: 'T-LARK',
+    });
+
+    now = 30_501;
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    expect(q.peek()[0]).toMatchObject({ started: true, sourceTurnId: 'T-LARK' });
+
+    now = 110_000;
+    q.ingest([userEv('LARK prompt', 'delayed-lark-user', now)]);
+    q.ingest([{ ...asstEv('LARK answer', 'delayed-lark-final', 154_000), sourceTurnId: 'T-LARK' }]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'lark-A', finalText: 'LARK answer', sourceTurnId: 'T-LARK' }),
+    ]);
+  });
+
+  it('supersedes an abandoned provisional native id and drains queued successors', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('m1', 'FIRST prompt', 10_000);
+    q.mark('m2', 'SECOND prompt', 10_001);
+
+    q.ingest([
+      startedEv('native-c7', 'start-c7-abandoned', 10_100),
+      startedEv('native-c8', 'start-c8-retry', 10_103),
+      userEv('FIRST prompt', 'user-m1-after-retry', 10_200),
+      { ...asstEv('ONE', 'final-c8', 10_300), sourceTurnId: 'native-c8' },
+      startedEv('native-c9', 'start-c9-successor', 10_400),
+      userEv('SECOND prompt', 'user-m2', 10_500),
+      { ...asstEv('TWO', 'final-c9', 10_600), sourceTurnId: 'native-c9' },
+    ]);
+
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'm1', finalText: 'ONE', sourceTurnId: 'native-c8' }),
+      expect.objectContaining({ turnId: 'm2', finalText: 'TWO', sourceTurnId: 'native-c9' }),
+    ]);
+    expect(q.peek()).toEqual([]);
+  });
+
+  it('does not bind a stale task_started onto an id-less user-started turn', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('lark-A', 'LARK prompt', 100);
+    q.ingest([userEv('LARK prompt', 'user-first', 200)]);
+
+    q.ingest([startedEv('T-STALE', 'stale-start-after-user', 199)]);
+    expect(q.peek()[0].sourceTurnId).toBeUndefined();
+
+    q.ingest([startedEv('T-LARK', 'fresh-start-after-user', 201)]);
+    expect(q.peek()[0].sourceTurnId).toBe('T-LARK');
+  });
+
   it('attributes cot events to the collecting turn and ignores them outside a turn', () => {
     const q = new CodexBridgeQueue();
     const seen: { turnId: string; entries: readonly unknown[] }[] = [];
@@ -266,6 +582,43 @@ describe('CodexBridgeQueue — cot observer (thinking timeline)', () => {
 });
 
 describe('CodexBridgeQueue', () => {
+  describe('ownsTurnForNativeInput (adopt CoT attribution)', () => {
+    it('recognizes the marked Lark input before its transcript user event and rejects a local input', () => {
+      const q = new CodexBridgeQueue();
+      q.mark('om_lark', 'Run the build and report failures', 10_000);
+      // The mark exists before the literal write, so the boundary already owns
+      // the turn even though the transcript user event has not been ingested.
+      expect(q.ownsTurnForNativeInput('Run the build and report failures', 10_200)).toBe(true);
+      // A terminal-only input sharing no fingerprint with the mark is rejected.
+      expect(q.ownsTurnForNativeInput('Deploy to staging from the pane', 10_300)).toBe(false);
+      // Replay tolerance matches the ingest path: older than mark-5s is stale.
+      expect(q.ownsTurnForNativeInput('Run the build and report failures', 4_900)).toBe(false);
+    });
+
+    it('requires an exact hash match when the mark demands exact input and stops owning after the terminal', () => {
+      const q = new CodexBridgeQueue();
+      q.mark('om_exact', '/status', 20_000, undefined, undefined, undefined, true);
+      expect(q.ownsTurnForNativeInput('/status', 20_100)).toBe(true);
+      // Fingerprint containment would accept this prefix variant; the exact
+      // hash must not.
+      expect(q.ownsTurnForNativeInput('/status --verbose', 20_200)).toBe(false);
+
+      q.ingest([userEv('/status', 'u-exact', 20_300)]);
+      q.ingest([asstEv('idle', 'a-exact', 20_400)]);
+      q.drainEmittable();
+      // A closed turn must not capture a later local boundary.
+      expect(q.ownsTurnForNativeInput('/status', 20_500)).toBe(false);
+    });
+
+    it('never attributes a boundary to a synthesized local turn', () => {
+      const q = new CodexBridgeQueue();
+      q.setLocalTurns(true, 0);
+      q.ingest([userEv('something typed locally', 'u-local', 30_000)]);
+      expect(q.peek().some(turn => turn.isLocal)).toBe(true);
+      expect(q.ownsTurnForNativeInput('something typed locally', 30_000)).toBe(false);
+    });
+  });
+
   it('reports lifecycle busy only after transcript start until assistant_final closes the turn', () => {
     const q = new CodexBridgeQueue();
     q.mark('t1', 'long-running prompt', 100);
@@ -428,6 +781,43 @@ describe('CodexBridgeQueue', () => {
     expect(q.peek().map(turn => turn.turnId)).toEqual(['verifying']);
     expect(q.pruneExpiredPreStartHeads(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS + 1)
       .map(turn => turn.turnId)).toEqual(['verifying']);
+  });
+
+  it('keeps a quarantined delivery head past every lease until the flag clears', () => {
+    let now = 100;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('parked', 'draft waiting in the TRAE composer', now);
+    q.beginSubmitVerification('parked', now);
+    now = 500;
+    q.finishSubmitVerification('parked', now);
+    q.setInputDeliveryQuarantined('parked', true);
+    // Past both verification and attribution graces: an ordinary unattributed
+    // head would be pruned here, but a quarantined draft must survive so a
+    // later manual submit can still release the successors held behind it.
+    const expired = now + STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
+      + STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads(expired)).toEqual([]);
+    expect(q.hasPendingTurn('parked')).toBe(true);
+    // Clearing the flag makes the same head prunable again instead of
+    // pinning it forever.
+    q.setInputDeliveryQuarantined('parked', false);
+    expect(q.pruneExpiredPreStartHeads(expired).map(turn => turn.turnId)).toEqual(['parked']);
+  });
+
+  it('scopes the quarantine flag to the exact dispatch attempt', () => {
+    const q = new CodexBridgeQueue(() => 100);
+    q.mark('retry', 'first attempt', 100, undefined);
+    q.mark('retry', 'replayed attempt', 100, 1);
+    q.setInputDeliveryQuarantined('retry', true);
+    expect(q.peek().map(turn => [turn.turnId, turn.dispatchAttempt, turn.inputDeliveryQuarantined === true]))
+      .toEqual([['retry', undefined, true], ['retry', 1, false]]);
+    // Clearing a replay attempt must not touch the original attempt's flag:
+    // the worker releases each quarantine with its own dispatchAttempt.
+    q.setInputDeliveryQuarantined('retry', false, 1);
+    expect(q.peek().map(turn => [turn.dispatchAttempt, turn.inputDeliveryQuarantined === true]))
+      .toEqual([[undefined, true], [1, false]]);
+    q.setInputDeliveryQuarantined('retry', false, undefined);
+    expect(q.peek().every(turn => turn.inputDeliveryQuarantined === undefined)).toBe(true);
   });
 
   it('atomically transitions in-flight verification to a confirmed start lease', () => {
@@ -599,6 +989,117 @@ describe('CodexBridgeQueue', () => {
     ]);
   });
 
+  it('busy-tick lease refresh keeps a slow-flushing mirror turn alive, then resumes expiry at idle', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+
+    // Cursor mirror shape: writeInput returns undefined (attribution-only
+    // lease), and the transcript flushes the user line only when the first
+    // assistant step / whole turn completes — potentially far beyond the
+    // bare 20s lease. The worker refreshes the lease every tick while the
+    // CLI is visibly busy.
+    q.mark('slow-mirror', 'prompt whose jsonl line flushes late', now);
+    q.beginSubmitVerification('slow-mirror', now);
+    q.finishSubmitVerification('slow-mirror', now);
+
+    // 90s of busy ticks: without refresh this head would expire at 20s.
+    for (now = 1_000; now <= 90_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease()).toBe(1);
+      expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    }
+
+    // Turn end: the mirror flushes user + final together; the head matches.
+    q.ingest([
+      userEv('prompt whose jsonl line flushes late', 'u-slow-mirror', 90_500),
+      asstEv('late-flushed answer', 'a-slow-mirror', 90_501),
+    ]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'slow-mirror', finalText: 'late-flushed answer' }),
+    ]);
+
+    // A swallowed Enter still expires: once refreshes stop (CLI idle), the
+    // bounded lease resumes counting down from the last refresh.
+    q.mark('swallowed', 'enter never landed', now);
+    q.beginSubmitVerification('swallowed', now);
+    q.finishSubmitVerification('swallowed', now);
+    q.refreshUnstartedHeadAttributionLease();
+    const lastRefresh = now;
+    now = lastRefresh + STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['swallowed']);
+  });
+
+  it('busy-tick refresh also covers the submit-confirmed argv-baked first turn', () => {
+    // The argv-baked first cursor turn is mark + confirmPendingTurn at init
+    // (never enters flushPending). Its user line flushes just as late, so the
+    // confirmed lease must be refreshed too — otherwise turn 1 ghosts at 20s.
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('argv-turn', 'baked opening prompt', now);
+    q.confirmPendingTurn('argv-turn', now);
+    for (now = 1_000; now <= 60_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease()).toBe(1);
+      expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    }
+    q.ingest([
+      userEv('baked opening prompt', 'u-argv', 60_500),
+      asstEv('first answer', 'a-argv', 60_501),
+    ]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'argv-turn', finalText: 'first answer' }),
+    ]);
+  });
+
+  it('busy-tick refresh keeps the whole type-ahead chain alive and honours the hard since-mark cap', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    // Confirmed argv head A + unconfirmed successor B queued behind it.
+    q.mark('a', 'first prompt', now);
+    q.confirmPendingTurn('a', now);
+    now = 1_000;
+    q.mark('b', 'queued follow-up', now);
+    q.beginSubmitVerification('b', now);
+    q.finishSubmitVerification('b', now);
+    // 90s of busy ticks refresh BOTH heads.
+    for (; now <= 90_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease()).toBe(2);
+    }
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    // The mirror flushes both turns together; both complete.
+    q.ingest([
+      userEv('first prompt', 'u-a', 90_500),
+      asstEv('answer a', 'a-a', 90_501),
+      userEv('queued follow-up', 'u-b', 90_600),
+      asstEv('answer b', 'a-b', 90_601),
+    ]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['a', 'b']);
+
+    // Hard cap: a perpetually "busy" screen (swallowed Enter / modal) cannot
+    // refresh a head beyond maxSinceMarkMs even though ticks keep arriving.
+    const q2 = new CodexBridgeQueue(() => 200_000);
+    q2.mark('stuck', 'never flushes', 0);
+    q2.confirmPendingTurn('stuck', 0);
+    expect(q2.refreshUnstartedHeadAttributionLease(60_000, 120_000)).toBe(1);
+    expect(q2.refreshUnstartedHeadAttributionLease(119_000, 120_000)).toBe(1);
+    expect(q2.refreshUnstartedHeadAttributionLease(120_001, 120_000)).toBe(0);
+  });
+
+  it('lease refresh leaves started and rpc-active turns alone', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    expect(q.refreshUnstartedHeadAttributionLease()).toBe(0);
+
+    q.mark('started', 'already running prompt', now);
+    q.ingest([userEv('already running prompt', 'u-refresh-started', 1)]);
+    expect(q.refreshUnstartedHeadAttributionLease()).toBe(0);
+    q.ingest([asstEv('done', 'a-refresh-started', 2)]);
+    q.drainEmittable();
+
+    // Confirmed heads ARE refreshed now (argv first turn).
+    q.mark('confirmed', 'confirmed submit', now);
+    q.confirmPendingTurn('confirmed', now);
+    expect(q.refreshUnstartedHeadAttributionLease()).toBe(1);
+  });
+
   it('expires consecutive confirmed stale heads until a buffered live turn can start', () => {
     let now = 19_000;
     const q = new CodexBridgeQueue(() => now);
@@ -657,6 +1158,60 @@ describe('CodexBridgeQueue', () => {
 
     now += STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 1;
     expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['queued-bare']);
+  });
+
+  it('re-anchors busy-refresh caps and multi-follow-up leases when a >120s predecessor finishes', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+
+    // Predecessor turn 1 starts at t=0 and runs for 180s (exceeding the 120s cap).
+    q.mark('turn-1', 'long predecessor task', 0);
+    q.ingest([userEv('long predecessor task', 'u-turn-1', 10)]);
+
+    // Two type-ahead follow-ups arrive at t=10s and t=40s while turn 1 is busy.
+    now = 10_000;
+    q.mark('followup-1', 'first queued follow-up', now);
+    q.beginSubmitVerification('followup-1', now);
+    q.finishSubmitVerification('followup-1', now + 500);
+
+    now = 40_000;
+    q.mark('followup-2', 'second queued follow-up', now);
+    q.beginSubmitVerification('followup-2', now);
+    q.finishSubmitVerification('followup-2', now + 500);
+
+    // Turn 1 completes at t=180s. Both follow-ups waited >120s behind turn 1,
+    // so hand-off must refresh BOTH leases and re-anchor maxSinceMarkMs to 180s.
+    now = 180_000;
+    q.ingest([asstEv('turn 1 answer', 'a-turn-1', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['turn-1']);
+
+    // Cursor auto-dequeues followup-1, thinking 45s before flushing its user line.
+    for (now = 181_000; now <= 225_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, 120_000)).toBe(2);
+      expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    }
+
+    // followup-1 user line flushes at 225.5s and completes at 310s.
+    now = 225_500;
+    q.ingest([userEv('first queued follow-up', 'u-f1', now)]);
+    now = 310_000;
+    q.ingest([asstEv('followup 1 answer', 'a-f1', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['followup-1']);
+
+    // followup-2 now gets its own fresh 120s window anchored at 310s.
+    for (now = 311_000; now <= 345_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, 120_000)).toBe(1);
+      expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    }
+
+    // Hard cap still holds from the hand-off edge if a head never starts.
+    expect(q.refreshUnstartedHeadAttributionLease(310_000 + 120_001, 120_000)).toBe(0);
+
+    now = 345_500;
+    q.ingest([userEv('second queued follow-up', 'u-f2', now)]);
+    now = 360_000;
+    q.ingest([asstEv('followup 2 answer', 'a-f2', now)]);
+    expect(q.drainEmittable().map(t => t.turnId)).toEqual(['followup-2']);
   });
 
   it('keeps status queries pure when pruning would replay a complete buffered successor', () => {
@@ -798,6 +1353,20 @@ describe('CodexBridgeQueue', () => {
     ]);
   });
 
+  it('a replayed attempt terminal never satisfies an exact-attempt lookup for the retired attempt', () => {
+    // #2648 follow-up: a stale deferred submit timer keeps the OLD
+    // dispatchAttempt. Once a replay with the same turnId has run and closed,
+    // hasTerminalTurn must answer only for the new attempt — otherwise the
+    // stale timer would settle against the replacement delivery.
+    const q = new CodexBridgeQueue();
+    q.mark('delivery', 'same durable body', 100, 1);
+    expect(q.dropPendingTurn('delivery', 1, true)?.turnId).toBe('delivery');
+    q.mark('delivery', 'same durable body', 200, 2);
+    q.ingest([userEv('same durable body', 'u2', 300), asstEv('done', 'a2', 400)]);
+    expect(q.hasTerminalTurn('delivery', 2)).toBe(true);
+    expect(q.hasTerminalTurn('delivery', 1)).toBe(false);
+  });
+
   it('does not let stale submit lifecycle callbacks mutate a replay attempt with the same turnId', () => {
     const q = new CodexBridgeQueue();
     q.mark('same-turn', 'durable prompt', 100, 1);
@@ -931,6 +1500,25 @@ describe('CodexBridgeQueue', () => {
     const ready = q.drainEmittable();
     expect(ready.map(t => t.turnId)).toEqual(['t1', 't2']);
     expect(ready.map(t => t.finalText)).toEqual(['first reply', 'second reply']);
+  });
+
+  it('keeps each type-ahead turn LinkRef mode frozen on its own final', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('t-enabled', 'first prompt', 100, undefined, undefined, 'enabled');
+    q.mark('t-disabled', 'second prompt', 100);
+    q.ingest([
+      userEv('first prompt', 'u-enabled', 5_000),
+      asstEv('first reply', 'a-enabled', 6_000),
+      userEv('second prompt', 'u-disabled', 12_000),
+      asstEv('second reply', 'a-disabled', 13_000),
+    ]);
+
+    const ready = q.drainEmittable();
+    expect(ready).toMatchObject([
+      { turnId: 't-enabled', linkRefMode: 'enabled', finalText: 'first reply' },
+      { turnId: 't-disabled', finalText: 'second reply' },
+    ]);
+    expect(ready[1]).not.toHaveProperty('linkRefMode');
   });
 
   it('Codex steer-merge: user2 steered into active turn before any final → t1 dropped, t2 gets merged final, no wedge', () => {
@@ -1505,5 +2093,294 @@ describe('CodexBridgeQueue + bridge-fallback gate (type-ahead suppression window
       asstEv('merged reply', 'a1', 15_000),
     ]);
     expect(emitDecisions(q, [])).toEqual([{ turnId: 't2', suppressed: false }]);
+  });
+});
+
+describe('CodexBridgeQueue provisional task_started corroboration', () => {
+  it('reports a provisional claim as started once its own user record corroborates it', () => {
+    const q = new CodexBridgeQueue(() => 1_000);
+    const started: string[] = [];
+    q.setTurnStartObserver(turn => started.push(turn.turnId));
+    q.mark('t1', 'hello there', 0);
+    q.ingest([startedEv('native-1', 's1', 100)]);
+    expect(started).toEqual([]);
+    q.ingest([{ ...userEv('hello there', 'u1', 90_000), sourceTurnId: 'native-1' }]);
+    expect(started).toEqual(['t1']);
+  });
+
+  it.each([undefined, 'msg-2'])('routes the terminal past a lost provisional claim (message id=%s)', sourceMessageId => {
+    let now = 5_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('lost', 'first message lost', 0);
+    q.mark('t2', 'second message', 500);
+    q.ingest([
+      startedEv('native-1', 's1', 1_000),
+      { ...userEv('second message', 'u1', 1_100), sourceTurnId: 'native-1', sourceMessageId },
+      { ...asstEv('answer two', 'a1', 2_000), sourceTurnId: 'native-1' },
+    ]);
+    now += STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads(now).map(turn => turn.turnId)).toEqual(['lost']);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 't2', finalText: 'answer two' }),
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+});
+
+// PR #4766 seam: worker.observeAuthoritativeStructuredTurnStart's Antigravity
+// consumption receipt reads `turn.userUuid` and prefix-matches it against the
+// bound rollout path. The queue must therefore stamp the native user record
+// uuid on the observer turn (it previously only exposed nativeUserProof.uuid,
+// so the guard was unreachable in production even though the worker harness
+// test passed a hand-built turn carrying userUuid).
+describe('CodexBridgeQueue turn-start userUuid seam', () => {
+  it('stamps the path-prefixed native user uuid on the observer turn at start', () => {
+    const q = new CodexBridgeQueue(() => 1_000);
+    const observed: Array<{ turnId: string; dispatchAttempt?: number; userUuid?: string; exact?: boolean }> = [];
+    q.setTurnStartObserver((turn, evidence) => {
+      observed.push({
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+        userUuid: turn.userUuid,
+        exact: evidence?.exactUserInputMatch,
+      });
+    });
+    const transcriptPath = '/home/t/.gemini/antigravity-cli/brain/33333333-4444-5555-6666-777777777777/.system_generated/logs/transcript.jsonl';
+    q.mark('om_agy_next', 'SEAM_MARKER_4766', 1_000, 2);
+    q.ingest([
+      {
+        uuid: `${transcriptPath}:100`,
+        timestampMs: 2_000,
+        kind: 'user',
+        text: 'SEAM_MARKER_4766',
+        sourceSessionId: '33333333-4444-5555-6666-777777777777',
+      } as CodexBridgeEvent,
+    ]);
+    expect(observed).toHaveLength(1);
+    expect(observed[0]).toMatchObject({ turnId: 'om_agy_next', dispatchAttempt: 2, exact: true });
+    expect(observed[0]!.userUuid).toBe(`${transcriptPath}:100`);
+    // The exact guard in worker.ts: turn.userUuid.startsWith(`${codexBridgeRolloutPath}:`).
+    expect(observed[0]!.userUuid?.startsWith(`${transcriptPath}:`)).toBe(true);
+  });
+
+  it('stamps userUuid on provisional corroboration and authoritative rebind too', () => {
+    const q = new CodexBridgeQueue(() => 1_000);
+    const seen: string[] = [];
+    q.setTurnStartObserver(turn => seen.push(`${turn.turnId}:${turn.userUuid ?? '<none>'}`));
+    q.mark('om_prov', 'PROV_MARKER', 0);
+    q.ingest([startedEv('native-1', 's1', 100)]);
+    q.ingest([{ ...userEv('PROV_MARKER', '/tmp/agy/transcript.jsonl:7', 90_000), sourceTurnId: 'native-1' }]);
+    expect(seen).toContain('om_prov:/tmp/agy/transcript.jsonl:7');
+
+    const q2 = new CodexBridgeQueue(() => 1_000);
+    q2.mark('om_rebind', 'REBIND_MARKER', 0);
+    q2.ingest([{ ...userEv('REBIND_MARKER', '/tmp/agy/old.jsonl:3', 1_000) }]);
+    expect(q2.peek().find(t => t.turnId === 'om_rebind')?.userUuid).toBe('/tmp/agy/old.jsonl:3');
+    expect(q2.rebindStartedTurnToUser('om_rebind', {
+      ...userEv('REBIND_MARKER', '/tmp/agy/new.jsonl:9', 2_000),
+    } as CodexBridgeEvent)).toBe(true);
+    // Rebind mutates the same turn even when the observer does not re-fire
+    // (exact match and session unchanged); the worker's next observer read
+    // sees the rebound uuid.
+    expect(q2.peek().find(t => t.turnId === 'om_rebind')?.userUuid).toBe('/tmp/agy/new.jsonl:9');
+  });
+});
+
+// Pi persists input submitted while it is busy only when it dequeues it after
+// the current work, which can be minutes past the pre-start lease. The CLI's
+// own "accepted, queued" marker must keep the head; a settle that did not take
+// it up must hand it back to the normal lease.
+describe('input the CLI holds in its own queue', () => {
+  const queuedEv = (uuid: string, ts: number): CodexBridgeEvent => ({ uuid, timestampMs: ts, kind: 'input_queued', text: '' });
+  const settledEv = (uuid: string, ts: number): CodexBridgeEvent => ({ uuid, timestampMs: ts, kind: 'cli_settled', text: '' });
+
+  it('keeps a queued head past its lease until its user record starts it', () => {
+    let now = 1_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('held', 'steer while busy', now);
+    q.confirmPendingTurn('held');
+    q.ingest([queuedEv('queued-1', now + 300)]);
+    // No lease timer to wait out while the CLI holds the input: its user
+    // record (or a settle) is what moves the turn on, not elapsed time.
+    expect(q.preStartLeaseRemainingMs()).toBeUndefined();
+
+    now += STRUCTURED_SUBMIT_START_GRACE_MS + 60_000;
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    expect(q.hasBlockingTurn()).toBe(true);
+    expect(q.preStartLeaseRemainingMs()).toBeUndefined();
+
+    q.ingest([userEv('steer while busy', 'user-held', now)]);
+    expect(q.peek()[0]).toMatchObject({ turnId: 'held', started: true });
+  });
+
+  it('never starts the head on the marker: the running work belongs to an earlier turn', () => {
+    let now = 1_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('held', 'steer while busy', now);
+    q.ingest([queuedEv('queued-1', now + 300)]);
+    q.ingest([{ uuid: 'final-earlier', timestampMs: now + 400, kind: 'assistant_final', text: 'earlier answer' }]);
+    expect(q.peek()[0]).toMatchObject({ turnId: 'held', started: false });
+    expect(q.peek()[0].finalText).toBeUndefined();
+  });
+
+  it('runs the normal lease again from a settle that did not take the input up', () => {
+    let now = 1_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('held', 'returned to editor', now);
+    q.confirmPendingTurn('held');
+    q.ingest([queuedEv('queued-1', now + 300)]);
+    now += 60_000;
+    q.ingest([settledEv('settled-1', now)]);
+
+    now += STRUCTURED_SUBMIT_START_GRACE_MS;
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+    now += 1;
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['held']);
+  });
+
+  it('ignores a marker that predates the head', () => {
+    let now = 10_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('fresh', 'new turn', now);
+    q.confirmPendingTurn('fresh');
+    q.ingest([queuedEv('old-marker', now - 60_000)]);
+
+    now += STRUCTURED_SUBMIT_START_GRACE_MS + 1;
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['fresh']);
+  });
+
+  it('holds one head per marker, in submit order', () => {
+    let now = 1_000;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('first', 'first queued', now);
+    q.mark('second', 'second queued', now + 1);
+    q.ingest([queuedEv('queued-1', now + 300)]);
+    expect(q.peek().map(turn => turn.cliQueuedAtMs !== undefined)).toEqual([true, false]);
+    q.ingest([queuedEv('queued-2', now + 400)]);
+    expect(q.peek().map(turn => turn.cliQueuedAtMs !== undefined)).toEqual([true, true]);
+  });
+});
+
+describe('input a FIFO CLI is holding (Doubao send queue)', () => {
+  it('lets a later received input expire the dead heads ahead of it, so its own start is not parked', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    // Turn 2 went into Doubao's queue and was removed there by hand.
+    q.mark('t2', 'second task: summarize the failures', now);
+    q.beginSubmitVerification('t2', now);
+    q.finishSubmitVerification('t2', now);
+    now = 5_000;
+    q.mark('t3', 'third task: list the owners', now);
+    q.beginSubmitVerification('t3', now);
+    // Doubao writes turn 3's request; it cannot start turn 2's head.
+    q.ingest([userEv('third task: list the owners', 'u-t3', 5_300)]);
+    expect(q.peek().map(turn => [turn.turnId, turn.started])).toEqual([['t2', false], ['t3', false]]);
+    // The receipt for turn 3 arrives: turn 2 can no longer be sent before it.
+    q.confirmPendingTurn('t3', 5_400);
+    expect(q.expireUnstartedBefore('t3').map(turn => turn.turnId)).toEqual(['t2']);
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['t2']);
+    // The buffered request of turn 3 now starts it; its answer is its own.
+    expect(q.peek()[0]).toMatchObject({ turnId: 't3', started: true });
+    q.ingest([asstEv('THIRD_ANSWER', 'a-t3', 40_000)]);
+    expect(q.drainEmittable()).toEqual([expect.objectContaining({ turnId: 't3', finalText: 'THIRD_ANSWER' })]);
+  });
+
+  it('never expires a head that is quarantined, verifying, CLI-queued or behind the received input', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('parked', 'draft left in the composer', now);
+    q.beginSubmitVerification('parked', now);
+    q.finishSubmitVerification('parked', now);
+    q.setInputDeliveryQuarantined('parked', true);
+    q.mark('verifying', 'write still awaiting its receipt', now);
+    q.beginSubmitVerification('verifying', now);
+    q.mark('received', 'later input', now);
+    q.confirmPendingTurn('received', now);
+    q.mark('after', 'queued behind it', now);
+    q.confirmPendingTurn('after', now);
+    expect(q.expireUnstartedBefore('received')).toEqual([]);
+    expect(q.expireUnstartedBefore('missing')).toEqual([]);
+    expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+  });
+
+  it('refreshes only the heads the caller\'s evidence still covers', () => {
+    let now = 0;
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('dead', 'removed from the CLI queue', now);
+    q.beginSubmitVerification('dead', now);
+    q.finishSubmitVerification('dead', now);
+    q.mark('held', 'still in the CLI queue', now);
+    q.beginSubmitVerification('held', now);
+    q.finishSubmitVerification('held', now);
+    expect(q.peek().map(turn => turn.writeSettledAtMs)).toEqual([0, 0]);
+    for (now = 1_000; now <= 30_000; now += 1_000) {
+      expect(q.refreshUnstartedHeadAttributionLease(now, undefined, turn => turn.turnId !== 'dead')).toBe(1);
+    }
+    expect(q.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['dead']);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['held']);
+  });
+});
+
+describe('selectStaleRestoredJournalTurns — cold-resume stale-turn retirement', () => {
+  const turn = (overrides: Partial<import('../src/services/codex-bridge-queue.js').CodexPendingTurn>)
+    : import('../src/services/codex-bridge-queue.js').CodexPendingTurn => ({
+      turnId: 'om_x',
+      started: false,
+      restoredFromJournal: true,
+      ...overrides,
+    });
+  it.each([
+    ['started', { started: true }],
+    ['rpcActive', { started: false, rpcActive: true }],
+    ['cliQueuedAtMs', { cliQueuedAtMs: 1 }],
+    ['submitConfirmedAtMs', { submitConfirmedAtMs: 1 }],
+    ['submitVerificationStartedAtMs', { submitVerificationStartedAtMs: 1 }],
+  ] as const)('retires a journal mark the dead process had already accepted via %s', (_label, overrides) => {
+    expect(selectStaleRestoredJournalTurns([turn(overrides)]).map(t => t.turnId)).toEqual(['om_x']);
+  });
+  it.each([
+    ['bare mark never reached the transcript', {}, 'retained'],
+    ['started turn already has a final', { started: true, finalText: 'done' }, 'retained'],
+    ['new-generation mark without journal provenance', { started: true, restoredFromJournal: undefined }, 'retained'],
+  ] as const)('keeps a %s', (_label, overrides) => {
+    expect(selectStaleRestoredJournalTurns([turn(overrides)])).toEqual([]);
+  });
+});
+
+describe('preStartAttributionLeaseRemainingMs', () => {
+  const pending = { turnId: 't', started: false } as any;
+  const now = 10_000;
+
+  it('returns the remaining confirmed-submit attribution window', () => {
+    const turn = { ...pending, submitConfirmedAtMs: now - 3_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_START_GRACE_MS - 3_000);
+  });
+
+  it('returns the remaining unconfirmed attribution window', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000);
+  });
+
+  it('returns undefined after the lease expired', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now)).toBeUndefined();
+  });
+
+  it('takes the later of the verification and attribution windows', () => {
+    const turn = {
+      ...pending,
+      submitVerificationStartedAtMs: now - 1_000,
+      submitConfirmedAtMs: now,
+    };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS - 1_000);
+  });
+
+  it('does not report a lease for started, terminal or passed turns', () => {
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, started: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, finalText: 'done', submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, passedBySuccessor: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
   });
 });

@@ -1,0 +1,156 @@
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
+import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
+import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
+import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
+import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
+import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
+import { taskProgressDigest } from '../../src/services/session-task-progress.js';
+import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
+import {
+  externalAuthorizationTerminalReceiptKindFor,
+  notifyExternalAuthorizationWaitCard,
+  recordExternalAuthorizationWaitCard,
+} from '../../src/core/external-authorization-wait-footer.js';
+import { dashboardEventBus } from '../../src/core/dashboard-events.js';
+import {
+  boundQoderAvailableCommands,
+  sanitizeQoderRuntimeMode,
+} from '../../src/services/qoder-live-notifications.js';
+
+// Execute the pool's actual IPC branches without starting a daemon/fleet.
+export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
+  if (!('config' in scope)) scope.config = { terminalEffortWriteback: false };
+  if (!('collectSessionTurnGarbage' in scope)) scope.collectSessionTurnGarbage = () => {};
+  if (!('cb' in scope)) scope.cb = {};
+  // setupWorkerHandlers owns this per-worker controller. Unrelated sliced IPC
+  // cases need a no-op default; tests asserting trigger timing inject a spy.
+  if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
+  if (!('scheduleStreamingCardTitlePatch' in scope)) scope.scheduleStreamingCardTitlePatch = () => false;
+  // The local_process_attestation clause shares the card launch-model resolver;
+  // extracted clauses cannot see worker-pool's module imports, so wire the real
+  // pure helper like the other src bindings below.
+  if (!('resolveStaleWindowLaunchModel' in scope)) scope.resolveStaleWindowLaunchModel = resolveStaleWindowLaunchModel;
+  if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
+  // The sliced branches run under a raw `with (scope)`: module-level imports in
+  // worker-pool.ts are not in scope, so every free binding the branch references
+  // must be injected here. Master's scheduled-run branches call these two.
+  if (!('scheduledSessionRun' in scope)) scope.scheduledSessionRun = scheduledSessionRun;
+  if (!('parseScheduledTurnId' in scope)) scope.parseScheduledTurnId = parseScheduledTurnId;
+  // The turn_terminal branch revokes a webhook turn's per-turn credential and
+  // its Git pre-dispatch anchors (PR #4055); these module imports are not in
+  // the sliced branch's scope and must be injected like the other free bindings.
+  if (!('clearWebhookToolCredential' in scope)) scope.clearWebhookToolCredential = clearWebhookToolCredential;
+  if (!('forgetWebhookGitPreDispatchProcesses' in scope)) scope.forgetWebhookGitPreDispatchProcesses = forgetWebhookGitPreDispatchProcesses;
+  // The turn_input_received/committed branches call setupWorkerHandlers'
+  // closure-local flushVisibleCliLaunchNotices (PR #4171 launch-notice
+  // delivery). Sliced clauses run outside that closure; reply-card fixtures
+  // do not model launch notices, so an inert no-op keeps the receipt/commit
+  // paths executable. The real flush is covered by the PR's lifecycle/integration
+  // tests against the full handler.
+  if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // PR #4766 R4 narrowed the native_input_consumed clause's waiting refresh to
+  // the Dashboard-only publishWaitingPatch (the full streaming-card repaint
+  // stays in the real handler). Sliced clauses run under a raw `with(scope)`
+  // and cannot see this module-local declaration; reply-card fixtures do not
+  // model the waiting event bus, so an inert no-op keeps the receipt path
+  // executable. The real projection is covered by session-waiting /
+  // background-wait-card tests against the full handler.
+  if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  // A completed turn_terminal clears the usage limit it was holding through
+  // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
+  // (#4501). Sliced clauses run outside that closure and these fixtures carry
+  // no usage limit, so an inert no-op keeps the terminal path executable; the
+  // real clear is covered by rate-limit-notify.test.ts against the full handler.
+  if (!('clearUsageLimitOnCompletedTerminal' in scope)) scope.clearUsageLimitOnCompletedTerminal = () => {};
+  // turn_terminal / explicit_reply_observed settle `botmux send --attention`
+  // blockers through these. Sliced fixtures raise no blockers, so inert
+  // defaults keep the paths executable; the real settlement is covered by
+  // turn-terminal-receipt.test.ts against the full handler.
+  if (!('isTurnBlocked' in scope)) scope.isTurnBlocked = () => false;
+  if (!('noteExplicitTaskReceipt' in scope)) scope.noteExplicitTaskReceipt = () => {};
+  if (!('clearResolvedTurnAttention' in scope)) scope.clearResolvedTurnAttention = () => {};
+  // PR #4750's terminal .then also clears an older attempt's live hand when a
+  // newer retry delivered. Sliced fixtures carry no agentAttention and the
+  // extracted clause cannot see this module-local declaration; an inert no-op
+  // keeps the reaction chain executable. The real supersession is covered by
+  // turn-terminal-receipt.test.ts against the full handler.
+  if (!('clearSupersededAttemptAttention' in scope)) scope.clearSupersededAttemptAttention = () => {};
+  // direct_submit_started / terminal_input record opaque submission IDs through
+  // a module-local recovery ledger. Unrelated sliced fixtures use legacy no-ID
+  // messages and carry no directInputSubmissions map; an inert miss preserves
+  // that shape. Full-handler recovery behavior is covered in rate-limit-notify.
+  if (!('noteDirectInputSubmission' in scope)) scope.noteDirectInputSubmission = () => false;
+  if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
+  if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
+  // PR #4050's turn_terminal branch clears Remote Runner timing via this local
+  // worker-pool function; extracted IPC clauses run under a plain `with(scope)`
+  // and cannot see module-scope declarations, so wire the real implementation.
+  if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
+  if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
+  if (!('syncBackgroundOnlyProjection' in scope)) {
+    scope.syncBackgroundOnlyProjection = loadWorkerPoolFunction('syncBackgroundOnlyProjection', scope);
+  }
+  if (!('backgroundOnlyPatch' in scope)) scope.backgroundOnlyPatch = loadWorkerPoolFunction('backgroundOnlyPatch', scope);
+  // The dashboard event bus defaults to the real singleton in the qoder live
+  // metadata injection block below (the sliced active_runtime /
+  // qoder_available_commands / clearQoderLiveMetadata branches publish SSE
+  // patches through it). Callers that need a mock may still pass one in scope.
+  // Required-reply terminal settlement crosses these module-level seams. Inject
+  // the real extracted functions without importing worker-pool itself: that
+  // would load the full daemon graph and conflict with isolated test mocks.
+  if (!('INTERNAL_BRIDGE_FINAL_REJECTION' in scope)) scope.INTERNAL_BRIDGE_FINAL_REJECTION = 'output_internal_bridge_text';
+  if (!('readHistoricalSink' in scope)) scope.readHistoricalSink = readHistoricalSink;
+  if (!('isDutyTurn' in scope)) scope.isDutyTurn = isDutyTurn;
+  if (!('dutyStreamingCardSuppressed' in scope)) scope.dutyStreamingCardSuppressed = dutyStreamingCardSuppressed;
+  if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
+  if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
+  if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
+  if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
+  if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
+  if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
+  // The turn_terminal branch ends the card-command raw-input fence through this
+  // worker-pool function; wire the real implementation like the bindings above.
+  if (!('releaseRawInputFenceOnTerminal' in scope)) scope.releaseRawInputFenceOnTerminal = loadWorkerPoolFunction('releaseRawInputFenceOnTerminal', scope);
+  // PR #4079's thinking_update branch repaints the streaming card when the
+  // task-progress digest changes. Sliced clauses run under a plain
+  // `with(scope)` and cannot see worker-pool's module imports, so wire the
+  // real seams. The feature is default-off; fixtures without task-progress
+  // config take the short-circuit and never call the aggregation.
+  if (!('isBotTaskProgressEnabled' in scope)) scope.isBotTaskProgressEnabled = isBotTaskProgressEnabled;
+  if (!('readRenderableSessionTaskProgress' in scope)) scope.readRenderableSessionTaskProgress = readRenderableSessionTaskProgress;
+  if (!('taskProgressDigest' in scope)) scope.taskProgressDigest = taskProgressDigest;
+  // The turn_terminal clause calls the external-authorization waiting-footer
+  // seams added by the external-actor authorization feature. The sliced clause
+  // runs under `with(scope)` and cannot see worker-pool's module imports, so the
+  // real pure helpers must be injected like the other terminal-path bindings.
+  if (!('externalAuthorizationTerminalReceiptKindFor' in scope)) {
+    scope.externalAuthorizationTerminalReceiptKindFor = externalAuthorizationTerminalReceiptKindFor;
+  }
+  if (!('recordExternalAuthorizationWaitCard' in scope)) {
+    scope.recordExternalAuthorizationWaitCard = recordExternalAuthorizationWaitCard;
+  }
+  if (!('notifyExternalAuthorizationWaitCard' in scope)) {
+    scope.notifyExternalAuthorizationWaitCard = notifyExternalAuthorizationWaitCard;
+  }
+  if (!('dashboardEventBus' in scope)) scope.dashboardEventBus = dashboardEventBus;
+  if (!('sanitizeQoderRuntimeMode' in scope)) scope.sanitizeQoderRuntimeMode = sanitizeQoderRuntimeMode;
+  if (!('boundQoderAvailableCommands' in scope)) scope.boundQoderAvailableCommands = boundQoderAvailableCommands;
+  if (!('clearQoderLiveMetadata' in scope)) scope.clearQoderLiveMetadata = loadWorkerPoolFunction('clearQoderLiveMetadata', scope);
+  const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+  const clauses: string[] = [];
+  function visit(node: ts.Node) {
+    if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
+    ts.forEachChild(node, visit);
+  }
+  visit(pool);
+  if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
+  const code = ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  return new Function('scope', `with (scope) { ${code}; return handle; }`)(scope);
+}
+

@@ -95,6 +95,19 @@ describe('parseBotSelection', () => {
     expect(parseBotSelection('app_b', bots)).toBe(1);
   });
 
+  it('selects the current display name without changing the process identity', () => {
+    expect(parseBotSelection('Current name', [
+      { larkAppId: 'app_a', name: 'old-process-name', displayName: 'Current name' },
+    ])).toBe(0);
+  });
+
+  it('does not guess between identical display names', () => {
+    expect(parseBotSelection('Shared', [
+      { larkAppId: 'app_a', name: 'a', displayName: 'Shared' },
+      { larkAppId: 'app_b', name: 'b', displayName: 'Shared' },
+    ])).toBeUndefined();
+  });
+
   it('rejects unknown selections', () => {
     expect(parseBotSelection('botmux-9', bots)).toBeUndefined();
     expect(parseBotSelection('missing', bots)).toBeUndefined();
@@ -238,6 +251,60 @@ describe('applyBotConfigEdits', () => {
     expect(out.wrapperCli).toBe('aiden x claude');
   });
 
+  it('sets Forge x TraeX launch mode and clears stale wrapperCli', () => {
+    const out = applyBotConfigEdits({
+      larkAppId: 'app',
+      larkAppSecret: 'secret',
+      cliId: 'traex',
+      wrapperCli: 'old wrapper',
+    }, {
+      cliChoice: 'traex',
+      cliLaunchMode: 'forge-traex',
+    });
+
+    expect(out.cliId).toBe('traex');
+    expect(out.cliLaunchMode).toBe('forge-traex');
+    expect(out.wrapperCli).toBeUndefined();
+  });
+
+  it('clears Forge x TraeX launch mode when switching to a plain launch', () => {
+    const out = applyBotConfigEdits({
+      larkAppId: 'app',
+      larkAppSecret: 'secret',
+      cliId: 'traex',
+      cliLaunchMode: 'forge-traex',
+    }, {
+      cliChoice: 'traex',
+      cliLaunchMode: null,
+    });
+
+    expect(out.cliId).toBe('traex');
+    expect(out.cliLaunchMode).toBeUndefined();
+  });
+
+  it('rejects unsupported Forge x TraeX config combinations', () => {
+    const base = { larkAppId: 'app', larkAppSecret: 'secret', cliId: 'traex' };
+    expect(() => applyBotConfigEdits(base, {
+      cliChoice: 'codex',
+      cliLaunchMode: 'forge-traex',
+    })).toThrow(/supported only for cliId "traex"/);
+    expect(() => applyBotConfigEdits({
+      ...base,
+      wrapperCli: 'aiden x traex',
+      cliLaunchMode: 'forge-traex',
+    }, {})).toThrow(/cannot be combined with wrapperCli/);
+    expect(() => applyBotConfigEdits({
+      ...base,
+      cliPathOverride: '/opt/traex',
+      cliLaunchMode: 'forge-traex',
+    }, {})).toThrow(/cannot be combined with cliPathOverride/);
+    expect(() => applyBotConfigEdits({
+      ...base,
+      sandbox: true,
+      cliLaunchMode: 'forge-traex',
+    }, {})).toThrow(/sandbox or readIsolation/);
+  });
+
   it('sets and normalizes cliRuntime with an equal downgrade path shadow', () => {
     const out = applyBotConfigEdits({
       larkAppId: 'app',
@@ -337,6 +404,26 @@ describe('applyBotConfigEdits', () => {
     expect(out.cliPathOverride).toBeUndefined();
   });
 
+  it('configures and preserves a named Kimi-compatible CodeM distribution', () => {
+    const cliRuntime = { id: 'codem', displayName: 'CodeM', executable: '/opt/bin/codem-wrapper', update: { provider: 'none' as const } };
+    const configured = applyBotConfigEdits({ larkAppId: 'app', larkAppSecret: 'secret', cliId: 'kimi' }, { cliRuntime });
+    expect(configured.cliRuntime).toEqual(cliRuntime);
+    expect(configured.cliPathOverride).toBe(cliRuntime.executable);
+    expect(applyBotConfigEdits(configured, { model: null }).cliRuntime).toEqual(cliRuntime);
+  });
+
+  it('clears the old distribution when changing between supported adapter families', () => {
+    for (const [from, to] of [['codex', 'kimi'], ['kimi', 'codex']]) {
+      const switched = applyBotConfigEdits({
+        larkAppId: 'app', larkAppSecret: 'secret', cliId: from,
+        cliRuntime: { id: 'custom', executable: '/opt/custom' }, cliPathOverride: '/opt/custom',
+      }, { cliChoice: to });
+      expect(switched.cliId).toBe(to);
+      expect(switched.cliRuntime).toBeUndefined();
+      expect(switched.cliPathOverride).toBeUndefined();
+    }
+  });
+
   it('does not strand a runtime shadow when TUI switches to a non-Codex adapter with a blank path answer', () => {
     const out = applyBotConfigEdits({
       larkAppId: 'app',
@@ -387,6 +474,24 @@ describe('applyBotConfigEdits', () => {
     expect(cleared.allowedChatGroups).toBeUndefined();
   });
 
+  it('edits foldBackgroundUpdates as default-OFF sparse boolean (only true persists)', () => {
+    const base = { larkAppId: 'app', larkAppSecret: 'secret', cliId: 'claude-code' };
+    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBe(true);
+    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'on' }).foldBackgroundUpdates).toBe(true);
+    expect(applyBotConfigEdits({ ...base, foldBackgroundUpdates: true }, { foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBeUndefined();
+    expect(applyBotConfigEdits({ ...base, foldBackgroundUpdates: true }, { foldBackgroundUpdates: '-' }).foldBackgroundUpdates).toBeUndefined();
+    expect(() => applyBotConfigEdits(base, { foldBackgroundUpdates: 'maybe' })).toThrow();
+  });
+
+  it('edits streamingCardAutoTitle as default-OFF sparse boolean (only true persists)', () => {
+    const base = { larkAppId: 'app', larkAppSecret: 'secret', cliId: 'antigravity' };
+    expect(applyBotConfigEdits(base, { streamingCardAutoTitle: 'true' }).streamingCardAutoTitle).toBe(true);
+    expect(applyBotConfigEdits(base, { streamingCardAutoTitle: 'on' }).streamingCardAutoTitle).toBe(true);
+    expect(applyBotConfigEdits({ ...base, streamingCardAutoTitle: true }, { streamingCardAutoTitle: 'false' }).streamingCardAutoTitle).toBeUndefined();
+    expect(applyBotConfigEdits({ ...base, streamingCardAutoTitle: true }, { streamingCardAutoTitle: '-' }).streamingCardAutoTitle).toBeUndefined();
+    expect(() => applyBotConfigEdits(base, { streamingCardAutoTitle: 'maybe' })).toThrow();
+  });
+
   it('rejects bare email prefixes in allowedUsers (only full email or ou_ accepted)', () => {
     expect(() => applyBotConfigEdits({
       larkAppId: 'app', larkAppSecret: 'secret', cliId: 'claude-code',
@@ -416,6 +521,21 @@ describe('applyBotConfigEdits', () => {
       larkAppId: 'app', larkAppSecret: 'secret', cliId: 'claude-code',
     }, { backendType: 'zmx' });
     expect(edited.backendType).toBe('zmx');
+  });
+
+  it('accepts hc as a backendType and still rejects unknown ones', () => {
+    const base = { larkAppId: 'app', larkAppSecret: 'secret', cliId: 'claude-code' };
+    expect(applyBotConfigEdits(base, { backendType: 'hc' }).backendType).toBe('hc');
+    expect(() => applyBotConfigEdits(base, { backendType: 'herdr-core' })).toThrow(/hc/);
+  });
+
+  it('accepts remote-runner as a backendType', () => {
+    const edited = applyBotConfigEdits({
+      larkAppId: 'cli_remote_runner',
+      larkAppSecret: 'secret',
+      cliId: 'remote-runner',
+    }, { backendType: 'remote-runner' });
+    expect(edited.backendType).toBe('remote-runner');
   });
 
   it('keeps fields unchanged on empty input and clears optional fields with dash', () => {
@@ -536,6 +656,9 @@ describe('resolveCliId', () => {
     expect(resolveCliId('22')).toBe('grok');
     expect(resolveCliId('23')).toBe('kiro-cli');
     expect(resolveCliId('29')).toBe('ebsd');
+    expect(resolveCliId('30')).toBe('minimax'); // v3.21.0 起已发布，禁止移位
+    expect(resolveCliId('31')).toBe('mimocode');
+    expect(resolveCliId('32')).toBe('remote-runner');
   });
 
   it('passes through literal cliIds unchanged', () => {
@@ -616,6 +739,12 @@ describe('assertUniqueBotProcessNames', () => {
     expect(() => assertUniqueBotProcessNames([
       { larkAppId: 'app_a', name: 'dashboard' },
     ])).toThrow(/botmux-dashboard.*保留名/);
+  });
+
+  it.each(['plugin-demo', 'botmux-plugin-demo'])('rejects the reserved plugin service prefix in %j', name => {
+    expect(() => assertUniqueBotProcessNames([
+      { larkAppId: 'app_a', name },
+    ])).toThrow(/botmux-plugin-demo.*插件 service 保留前缀/);
   });
 
   it('allows unique process names', () => {

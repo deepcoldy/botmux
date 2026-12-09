@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, closeSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -19,30 +20,68 @@ if (args[0] !== 'app-server') {
 const logPath = process.env.FAKE_CODEX_LOG;
 const pidPath = process.env.FAKE_CODEX_PID_PATH;
 const behavior = process.env.FAKE_CODEX_BEHAVIOR ?? 'success';
+const persistedNamePath = process.env.FAKE_CODEX_PERSISTED_NAME_PATH;
+const firstNameWriteFault = process.env.FAKE_CODEX_FIRST_NAME_WRITE_FAULT;
+const startReleasePath = process.env.FAKE_CODEX_START_RELEASE;
 const previewDelayReads = Number(process.env.FAKE_CODEX_PREVIEW_DELAY_READS ?? '0');
 const threadNotLoadedReads = Number(process.env.FAKE_CODEX_THREAD_NOT_LOADED_READS ?? '0');
 const updatedDelayReads = Number(process.env.FAKE_CODEX_UPDATED_DELAY_READS ?? '0');
+// 前 N 次 thread/read 成功响应延迟 M 毫秒——模拟繁忙机器上慢的 app-server，
+// 让单次响应耗时超过调用方的整段等待预算（waitForThreadPreview 的 deadline
+// 超时容错只在这种条件下可复现）。只影响成功响应，不影响错误分支。
+const threadReadDelayMs = Number(process.env.FAKE_CODEX_THREAD_READ_DELAY_MS ?? '0');
+const threadReadDelayReads = Number(process.env.FAKE_CODEX_THREAD_READ_DELAY_READS ?? '1');
+// Slow every thread/name/set reply, as a loaded runner slows a local round trip.
+const nameSetDelayMs = Number(process.env.FAKE_CODEX_NAME_SET_DELAY_MS ?? '0');
+// Same for the thread/read that verifies a written name (reads after name/set).
+const verifyReadDelayMs = Number(process.env.FAKE_CODEX_VERIFY_READ_DELAY_MS ?? '0');
 const updatedBefore = Number(process.env.FAKE_CODEX_UPDATED_BEFORE ?? '100');
 const updatedAfter = Number(process.env.FAKE_CODEX_UPDATED_AFTER ?? '101');
 const finalText = process.env.FAKE_CODEX_FINAL_TEXT;
 const envLogPath = process.env.FAKE_CODEX_ENV_LOG;
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// 结尾换行表示 PID 已写完整（test/helpers/pid-file.ts 据此判断）：writeFileSync
+// 先建空文件再写入，轮询方在这个窗口读到 ''，Number('') 是 0，而 process.kill(0, 0)
+// 探测的是测试自己的进程组，永远成功，「已回收」就永远等不到。
+if (pidPath) writeFileSync(pidPath, `${process.pid}\n`);
+if (process.env.FAKE_CODEX_INHERITED_STDIO) {
+  // 后代持有 stdio，让父进程 exit 后仍无法触发 close。
+  spawn(process.execPath, ['-e', `
+    const { appendFileSync } = require('node:fs');
+    const log = entry => appendFileSync(process.argv[1], JSON.stringify(entry) + '\\n');
+    process.on('SIGUSR1', () => {
+      process.stdout.write(JSON.stringify({ id: 9001, method: 'stale/request' }) + '\\n',
+        () => log({ staleRequestSent: process.pid }));
+    });
+    log({ stdioHolderPid: process.pid });
+    setTimeout(() => {}, 60_000);
+  `, logPath], { stdio: 'inherit' });
+  if (process.env.FAKE_CODEX_INHERITED_STDIO === 'exit') {
+    process.on('SIGTERM', () => process.exit(0));
+  }
+}
 if (envLogPath) {
   const codexHome = process.env.CODEX_HOME ?? '';
+  const configPath = join(codexHome, 'config.toml');
   writeFileSync(envLogPath, JSON.stringify({
     codexHome,
     authExists: existsSync(join(codexHome, 'auth.json')),
-    configExists: existsSync(join(codexHome, 'config.toml')),
+    configExists: existsSync(configPath),
+    // 隔离 home 的实际落盘内容，用来断言白名单：只允许 provider 接线进来。
+    configText: existsSync(configPath) ? readFileSync(configPath, 'utf8') : null,
   }));
 }
 let inputBuffer = '';
 let turnAttempt = 0;
 let threadReadAttempt = 0;
-let currentThreadName;
+let nameSetSeen = false;
+let nameWriteAttempt = 0;
+let currentThreadName = process.env.FAKE_CODEX_INITIAL_TITLE;
 let goalTurn = null;
 let reconciledTurn = null;
 let activeTurn;
+let pendingUserInput;
 let steerCount = 0;
+let ignoredOperatorInterrupt = false;
 /** For steer-group-mismatch: the clientIds actually sent (root + steers), so the
  *  fixture can emit a full-items terminal turn that OMITS one — exercising the
  *  runner's B5 group-aware identity defense (must fail closed). */
@@ -99,7 +138,17 @@ function reject(id, code, message) {
   write({ id, error: { code, message } });
 }
 
+const startedAgentItems = new Set();
 function notify(method, params) {
+  const key = `${params.turnId}:${params.item?.id ?? params.itemId}`;
+  if (method === 'item/started' && params.item?.type === 'agentMessage') startedAgentItems.add(key);
+  if (method === 'item/agentMessage/delta' && !startedAgentItems.has(key)
+      && !(behavior === 'async-user-input-no-start' && params.itemId === 'call_async_question')) {
+    // Real streams declare delivery before deltas. Keep the no-start async
+    // case explicit so buffering is tested rather than inferred from sleeps.
+    notify('item/started', { threadId: params.threadId, turnId: params.turnId,
+      item: { type: 'agentMessage', id: params.itemId, delivery: null } });
+  }
   write({ method, params });
 }
 
@@ -107,18 +156,131 @@ function completeTurn(request) {
   const threadId = request.params.threadId;
   const turnId = `turn-fake-${turnAttempt}`;
   const responseLast = behavior === 'start-response-last'
-    || behavior === 'start-response-last-goal';
+    || behavior === 'start-response-last-goal' || behavior === 'async-user-input-early';
   if (!responseLast) respond(request.id, { turn: { id: turnId } });
   notify('turn/started', { threadId, turn: { id: turnId } });
   // Exercise duplicate pre-response lifecycle notifications: the runner must
   // buffer one edge and must not misclassify a duplicate as autonomous work.
   if (responseLast) notify('turn/started', { threadId, turn: { id: turnId } });
+  if (behavior === 'capacity-error') {
+    notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed',
+      error: { message: 'Selected model is at capacity. Please try a different model.', codexErrorInfo: 'ServerOverloaded' } } });
+    return;
+  }
+  if (behavior === 'failed-no-error') {
+    // Protocol variant: terminal failure that omits the error object entirely.
+    // The runner must settle it as a generic failure, never crash the process
+    // (JSON.stringify(undefined) returns undefined → toLowerCase TypeError).
+    notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed' } });
+    return;
+  }
   if (request.params.outputSchema) {
     write({
       id: 9000 + turnAttempt,
       method: 'item/tool/call',
       params: { threadId, turnId, tool: 'forbidden-test-tool' },
     });
+  }
+  if (behavior.startsWith('permission-')) {
+    // A real approval follows model output; never let it share the turn/start response's chunk.
+    setTimeout(() => {
+      pendingUserInput = { threadId, turnId,
+        requestId: behavior === 'permission-zero-interrupt-reject-duplicate' ? 0 : 9300 + turnAttempt };
+      const params = { threadId: behavior === 'permission-foreign' ? 'other-thread' : threadId,
+        turnId, itemId: 'tool-permission', command: 'echo approved-once', cwd: process.cwd() };
+      const fileChange = behavior.startsWith('permission-file');
+      if (fileChange && behavior !== 'permission-file-missing') {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/native-permission.txt', kind: { type: 'update' }, diff: '-old\n+new' }] } });
+      }
+      write({ id: pendingUserInput.requestId,
+        method: fileChange ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-duplicate') write({ id: pendingUserInput.requestId,
+        method: 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-cancelled') setTimeout(() => {
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined;
+      }, 200);
+      // app-server settled the request itself; the native turn stays open.
+      if (behavior === 'permission-resolved') {
+        const { requestId } = pendingUserInput;
+        setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+      }
+      if (behavior === 'permission-file-changed') setTimeout(() => {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/other.txt', kind: { type: 'update' }, diff: '-old\n+other' }] } });
+      }, 100);
+    }, 50);
+    return;
+  }
+  if (behavior.startsWith('user-input')) {
+    pendingUserInput = { threadId, turnId, requestId: behavior === 'user-input-string' ? 'native-question-1' : 9200 + turnAttempt };
+    const questions = [
+      { id: 'environment', header: 'Environment', question: 'Choose environment', isOther: true, isSecret: false,
+        options: [{ label: 'Staging (Recommended)', description: 'Test first' }, { label: 'Production', description: 'Live traffic' }] },
+      { id: 'notify', header: 'Notify', question: 'Choose channel', isOther: true, isSecret: false,
+        options: [{ label: 'Lark', description: 'In this chat' }, { label: 'Email', description: 'Send later' }] },
+    ];
+    if (behavior === 'user-input-unsupported') questions[1].options = [{ label: 'Only one' }];
+    if (behavior === 'user-input-text') questions[1].options = null;
+    // Protocol variant: the owning turn id only rides on the nested turn object.
+    const turnRef = behavior === 'user-input-cancelled-nested' ? { turn: { id: turnId } } : { turnId };
+    write({ id: pendingUserInput.requestId, method: 'item/tool/requestUserInput', params: { threadId, ...turnRef, questions } });
+    if (behavior === 'user-input-cancelled' || behavior === 'user-input-cancelled-nested') {
+      setTimeout(() => { notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined; }, 200);
+    }
+    if (behavior === 'user-input-exit') setTimeout(() => process.exit(1), 200);
+    if (behavior === 'user-input-resolved') {
+      const { requestId } = pendingUserInput;
+      setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+    }
+    return;
+  }
+  if (behavior.startsWith('async-user-input') && turnAttempt === 1) {
+    if (behavior === 'async-user-input-live-steer') {
+      activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
+      groupClientIds = [request.params.clientUserMessageId ?? null];
+    }
+    const item = { type: 'agentMessage', id: 'call_async_question', delivery: 'async', phase: 'final_answer',
+      text: 'Which environment?\nPPE (Recommended) / Production', questions: [
+        { title: 'Which environment?', options: ['PPE (Recommended)', 'Production'] },
+        { title: 'Which voice?', options: null },
+      ] };
+    if (behavior === 'async-user-input-plain' || behavior === 'async-user-input-plain-null') {
+      item.id = 'call_async_notice';
+      item.text = 'Complete sign-in in your private terminal.';
+      if (behavior === 'async-user-input-plain-null') item.questions = null;
+      else delete item.questions;
+    }
+    if (behavior === 'async-user-input-malformed') item.questions[0].options = [];
+    if (behavior === 'async-user-input-duplicate') item.phase = 'commentary';
+    if (behavior === 'async-user-input-selected') item.questions[1].options = ['Elia', 'Other'];
+    const notificationThread = behavior === 'async-user-input-foreign' ? 'foreign-thread' : threadId;
+    if (behavior === 'async-user-input-corrected') notify('item/completed', { threadId, turnId,
+      item: { ...item, questions: [{ title: '', options: null }] } });
+    if (behavior === 'async-user-input-overlap') {
+      const text = `Example: ${item.text} END EXAMPLE\n`;
+      notify('item/agentMessage/delta', { threadId, turnId, itemId: 'ordinary-example', delta: text });
+      notify('item/completed', { threadId, turnId, item: { type: 'agentMessage', id: 'ordinary-example', text } });
+    }
+    if (behavior !== 'async-user-input-no-start') notify('item/started', { threadId: notificationThread, turnId, item });
+    notify('item/agentMessage/delta', { threadId: notificationThread, turnId, itemId: item.id, delta: item.text });
+    notify('item/completed', { threadId: notificationThread, turnId, item });
+    if (behavior === 'async-user-input-duplicate' || behavior === 'async-user-input-plain') {
+      notify('item/completed', { threadId, turnId, item });
+    }
+    if (behavior === 'async-user-input-limit') {
+      for (let n = 1; n <= 32; n++) notify('item/completed', { threadId, turnId, item: { ...item, id: `call_limit_${n}` } });
+    }
+    if (responseLast) respond(request.id, { turn: { id: turnId } });
+    if (behavior === 'async-user-input-exit') { setTimeout(() => process.exit(1), 400); return; }
+    if (behavior === 'async-user-input-live-steer') return;
+    setTimeout(() => {
+      const status = behavior === 'async-user-input-interrupted' ? 'interrupted' : 'completed';
+      notify('item/completed', { threadId, turnId,
+        item: { type: 'agentMessage', id: 'async-independent-final', phase: behavior === 'async-user-input-overlap' ? 'commentary' : 'final_answer', text: 'Independent work completed' } });
+      notify('turn/completed', { threadId, turn: { id: turnId, status } });
+    }, 400);
+    return;
   }
   if (behavior === 'hang-turn-completion') return;
   const finish = () => {
@@ -234,7 +396,13 @@ function completeTurn(request) {
     }
     if (responseLast) respond(request.id, { turn: { id: turnId } });
   };
-  if (behavior === 'delayed-first' && turnAttempt === 1) setTimeout(finish, 300);
+  if (process.env.FAKE_CODEX_FINISH_GATE) {
+    const gate = setInterval(() => {
+      if (!existsSync(process.env.FAKE_CODEX_FINISH_GATE)) return;
+      clearInterval(gate);
+      finish();
+    }, 10);
+  } else if (behavior === 'delayed-first' && turnAttempt === 1) setTimeout(finish, 300);
   else finish();
 }
 
@@ -361,16 +529,157 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
 
 function handle(request) {
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
-  if (request.result !== undefined || request.error !== undefined) return;
+  if (request.result !== undefined || request.error !== undefined) {
+    if ((behavior.startsWith('user-input') || behavior.startsWith('permission-')) && pendingUserInput && request.id === pendingUserInput.requestId) {
+      const { threadId, turnId } = pendingUserInput;
+      pendingUserInput = undefined;
+      notify('item/completed', { threadId, turnId, item: {
+        id: 'message-user-input', type: 'agentMessage', phase: 'final_answer', text: `Answered: ${JSON.stringify(request.result)}`,
+      } });
+      notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+    }
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-interrupt-timeout') return;
+  if (request.method === 'turn/interrupt' && behavior === 'permission-zero-interrupt-reject-duplicate') {
+    const pending = pendingUserInput;
+    if (pending) write({ id: pending.requestId, method: 'item/commandExecution/requestApproval',
+      params: { threadId: pending.threadId, turnId: pending.turnId, itemId: 'tool-permission',
+        command: 'echo approved-once', cwd: process.cwd() } });
+    setTimeout(() => reject(request.id, -32000, 'interrupt rejected after duplicate approval'), 300);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'permission-interrupt-reject' || behavior === 'permission-interrupt-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original approval remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9302, method: 'item/commandExecution/requestApproval',
+      params: { threadId, turnId, itemId: 'late-permission', command: 'echo late', cwd: process.cwd() } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'user-input-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9202, method: 'item/tool/requestUserInput', params: { threadId, turnId,
+      itemId: 'late-question', isBlocking: true,
+      questions: [{ id: 'late', question: 'Late stopped-turn question',
+        options: [{ label: 'Staging' }, { label: 'Production' }] }] } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'user-input-operator-reject' || behavior === 'user-input-operator-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original question remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior.startsWith('user-input')) {
+    if (behavior === 'user-input-interrupt-error') { reject(request.id, -32000, 'interrupt failed'); return; }
+    // Acknowledge, but keep the turn open like an app-server still aborting its tools.
+    if (behavior === 'user-input-interrupt-held') { respond(request.id, {}); return; }
+    const pending = pendingUserInput;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    if (pending) notify('turn/completed', { threadId: pending.threadId, turn: { id: pending.turnId, status: 'interrupted' } });
+    return;
+  }
   if (typeof request.id !== 'number') return;
 
   if (request.method === 'initialize') {
     if (behavior === 'hang-initialize') return;
+    if (behavior === 'close-stdin-after-initialize') {
+      // 先关读端再回响应：client 收到响应时管道已无人读，它接下来的任何写入都是
+      // EPIPE。libuv 不会替 stdin.destroy() 关掉 0 号 fd，所以显式 closeSync(0)。
+      // 进程本身保持存活，由 client 负责回收。
+      process.stdin.destroy();
+      closeSync(0);
+      setTimeout(() => {}, 60_000);
+    }
     respond(request.id, { userAgent: 'fake-codex-app-server' });
     return;
   }
   if (request.method === 'thread/start') {
-    respond(request.id, { thread: { id: 'thread-fake' } });
+    respond(request.id, { thread: { id: 'thread-fake' }, model: 'gpt-6-astra' });
+    return;
+  }
+  if (behavior === 'side-question') {
+    const sideThreadId = 'thread-side';
+    const sideTurnId = 'turn-side';
+    if (request.method === 'config/read') {
+      respond(request.id, { config: { mcp_servers: { example: { enabled: true } } } });
+      return;
+    }
+    if (request.method === 'thread/fork') {
+      if (!activeTurn) { reject(request.id, -32602, 'The main turn should still be running'); return; }
+      respond(request.id, { thread: { id: sideThreadId, ephemeral: true, forkedFromId: 'thread-fake' },
+        sandbox: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never' });
+      return;
+    }
+    if (request.method === 'turn/start') {
+      if (request.params.threadId === sideThreadId) {
+        const completeItem = (turnId, phase, text) => notify('item/completed', { threadId: sideThreadId, turnId,
+          item: { type: 'agentMessage', id: text, phase, text } });
+        write({ id: 9455, method: 'item/tool/call',
+          params: { threadId: sideThreadId, turnId: sideTurnId, tool: 'forbidden-side-tool' } });
+        completeItem(sideTurnId, 'final_answer', 'Side answer using inherited context');
+        completeItem('foreign-turn', 'final_answer', 'Other turn');
+        completeItem(sideTurnId, 'commentary', 'Side commentary');
+        notify('turn/completed', { threadId: sideThreadId, turn: { id: sideTurnId, status: 'completed' } });
+        // A fast server can deliver both completion notifications before the ACK.
+        setTimeout(() => respond(request.id, { turn: { id: sideTurnId } }), 75);
+      } else {
+        activeTurn = { threadId: request.params.threadId, turnId: 'turn-main' };
+        respond(request.id, { turn: { id: activeTurn.turnId } });
+        notify('turn/started', { threadId: activeTurn.threadId, turn: { id: activeTurn.turnId } });
+      }
+      return;
+    }
+    if (request.method === 'thread/unsubscribe' && request.params.threadId === sideThreadId) {
+      respond(request.id, { status: 'unsubscribed' });
+      const main = activeTurn;
+      activeTurn = undefined;
+      setTimeout(() => emitTurnCompletion(main.threadId, main.turnId), 250);
+      return;
+    }
+  }
+  if (request.method === 'model/list') {
+    if (behavior === 'effort-paginated' && !request.params.cursor) {
+      respond(request.id, { data: [], nextCursor: 'next-model-page' });
+      return;
+    }
+    if (behavior === 'effort-paginated' && request.params.cursor === 'next-model-page') {
+      respond(request.id, { data: [{ model: 'other-model' }], nextCursor: 'last-model-page' });
+      return;
+    }
+    respond(request.id, { data: [{ model: behavior === 'effort-model-missing' ? 'other-model' : 'gpt-6-astra', supportedReasoningEfforts:
+      (behavior === 'effort-empty-choices' ? [] : behavior === 'effort-invalid' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+        .map(reasoningEffort => ({ reasoningEffort })) }], nextCursor: null });
+    return;
+  }
+  if (request.method === 'thread/settings/update') {
+    if (behavior === 'effort-unsupported') reject(request.id, -32601, 'Method not found');
+    else if (behavior === 'effort-thread-rejected') reject(request.id, -32600, 'turn settings updates require the step_model_switching feature');
+    else respond(request.id, {});
+    return;
+  }
+  if (request.method === 'turn/settings/update') {
+    if (behavior === 'effort-partial') reject(request.id, -32601, 'Method not found');
+    else if (behavior === 'effort-feature-disabled' || behavior === 'effort-feature-disabled-complete') {
+      reject(request.id, -32600, 'turn settings updates require the step_model_switching feature');
+    } else if (behavior === 'effort-rejected') reject(request.id, -32600, 'another invalid request');
+    else if (behavior === 'effort-serial') setTimeout(() => respond(request.id, { status: 'applied' }), 100);
+    else respond(request.id, { status: behavior === 'effort-race' ? 'targetUnavailable' : 'applied' });
+    if ((behavior === 'effort-complete' || behavior === 'effort-feature-disabled-complete') && activeTurn) {
+      const turn = activeTurn;
+      activeTurn = undefined;
+      setTimeout(() => emitTurnCompletion(turn.threadId, turn.turnId, turn.outputSchema), 100);
+    }
     return;
   }
   if (request.method === 'thread/resume') {
@@ -387,7 +696,7 @@ function handle(request) {
       respond(request.id, { thread: { id: 'thread-unexpected' } });
       return;
     }
-    respond(request.id, { thread: { id: request.params.threadId } });
+    respond(request.id, { thread: { id: request.params.threadId }, model: 'gpt-6-astra' });
     return;
   }
   if (request.method === 'thread/read') {
@@ -400,19 +709,91 @@ function handle(request) {
       reject(request.id, -32600, `thread not loaded: ${request.params.threadId}`);
       return;
     }
-    respond(request.id, {
+    const sendThreadRead = () => respond(request.id, {
       thread: {
         id: request.params.threadId,
+        ...(process.env.FAKE_CODEX_THREAD_PATH ? { path: process.env.FAKE_CODEX_THREAD_PATH } : {}),
         name: currentThreadName ?? null,
         preview: threadReadAttempt > previewDelayReads ? '<botmux_routing> 首条消息预览' : '',
         updatedAt: threadReadAttempt > updatedDelayReads ? updatedAfter : updatedBefore,
       },
     });
+    // 慢响应只作用在「第一次 thread/name/set 之前」的等待阶段；写入后的
+    // 校验 thread/read 必须保持即时，否则调用方短预算会卡在校验环节而不
+    // 是待测的等待环节。
+    if (threadReadDelayMs > 0 && threadReadAttempt <= threadReadDelayReads && !nameSetSeen) {
+      setTimeout(sendThreadRead, threadReadDelayMs);
+      return;
+    }
+    if (verifyReadDelayMs > 0 && nameSetSeen) {
+      setTimeout(sendThreadRead, verifyReadDelayMs);
+      return;
+    }
+    sendThreadRead();
+    return;
+  }
+  if (request.method === 'thread/archive' || request.method === 'thread/unarchive') {
+    if (behavior === 'archive-error') reject(request.id, -32600, 'archive failed');
+    else if (behavior !== 'hang-archive') respond(request.id, request.method === 'thread/archive' ? {} : { thread: { id: request.params.threadId } });
     return;
   }
   if (request.method === 'thread/name/set') {
     if (behavior === 'hang-name') return;
+    const fault = ++nameWriteAttempt === 1 ? firstNameWriteFault : undefined;
+    if (fault === 'reject') {
+      reject(request.id, -32000, 'temporary write failure');
+      return;
+    }
+    if (fault === 'false-ack') {
+      respond(request.id, {});
+      return;
+    }
     currentThreadName = request.params.name;
+    nameSetSeen = true;
+    if (persistedNamePath) writeFileSync(persistedNamePath, currentThreadName);
+    if (fault === 'lose-ack') return;
+    if (nameSetDelayMs > 0) setTimeout(() => respond(request.id, {}), nameSetDelayMs);
+    else respond(request.id, {});
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior.startsWith('operator-interrupt')) {
+    if (!activeTurn || request.params.threadId !== activeTurn.threadId || request.params.turnId !== activeTurn.turnId) {
+      reject(request.id, -32600, 'turn no longer active');
+      return;
+    }
+    if (behavior === 'operator-interrupt-timeout' && !ignoredOperatorInterrupt) {
+      ignoredOperatorInterrupt = true;
+      return;
+    }
+    if (behavior === 'operator-interrupt-reject') {
+      reject(request.id, -32000, 'interrupt unavailable');
+      return;
+    }
+    const { threadId, turnId } = activeTurn;
+    if (behavior === 'operator-interrupt-late') {
+      // Never answer the request, but abort the turn after the runner's 8s RPC
+      // timeout: the stop reached the server even though no response arrived.
+      setTimeout(() => {
+        if (activeTurn?.turnId !== turnId) return;
+        activeTurn = undefined;
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+      }, 10_000);
+      return;
+    }
+    if (behavior === 'operator-interrupt-steer') {
+      // Acknowledge first and report the interrupted terminal later, like an
+      // app-server that is still aborting tools. The turn stays steerable on
+      // this side, so input arriving in the window proves the runner's gate.
+      respond(request.id, {});
+      setTimeout(() => {
+        if (activeTurn?.turnId !== turnId) return;
+        activeTurn = undefined;
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+      }, 1500);
+      return;
+    }
+    activeTurn = undefined;
+    notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
     respond(request.id, {});
     return;
   }
@@ -434,6 +815,29 @@ function handle(request) {
     return;
   }
   if (request.method === 'turn/steer') {
+    if (behavior === 'operator-interrupt-steer' || behavior === 'operator-interrupt-late') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      respond(request.id, { turnId: activeTurn.turnId });
+      return;
+    }
+    if (behavior === 'async-user-input-live-steer') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expected turn is not active'); return;
+      }
+      const { threadId, turnId } = activeTurn;
+      groupClientIds.push(request.params.clientUserMessageId);
+      respond(request.id, { turnId });
+      notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed', itemsView: 'full', error: null,
+        items: [
+          ...groupClientIds.map((clientId, i) => ({ id: `user-${i}`, type: 'userMessage', clientId, content: [] })),
+          { id: 'answered-final', type: 'agentMessage', phase: 'final_answer', text: 'Answer incorporated before task finished' },
+        ] } });
+      activeTurn = undefined;
+      return;
+    }
     // THEIRS: explicit steer scenario drives a pending turn/start (activeTurn)
     // to completion after the 2nd steer. steer-started-first completes after 1.
     if (behavior === 'steer' || behavior === 'steer-started-first') {
@@ -490,6 +894,43 @@ function handle(request) {
         completion,
         { id: request.id, error: { code: -32601, message: 'active turn not steerable' } },
       ]);
+      activeTurn = undefined;
+      return;
+    }
+    if (behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      steerCount += 1;
+      groupClientIds.push(request.params.clientUserMessageId ?? null);
+      respond(request.id, { turnId: activeTurn.turnId });
+      const { threadId, turnId } = activeTurn;
+      const failedGroupTurn = {
+        id: turnId,
+        status: 'failed',
+        itemsView: 'full',
+        // steer-failed-no-error: protocol variant with NO error key at all.
+        ...(behavior === 'steer-failed-no-error'
+          ? {}
+          : { error: { message: 'Selected model is at capacity. Please try a different model.', codexErrorInfo: 'ServerOverloaded' } }),
+        items: [
+          { id: 'user-root', type: 'userMessage', clientId: groupClientIds[0], content: [] },
+          { id: 'user-follow', type: 'userMessage', clientId: groupClientIds[1], content: [] },
+        ],
+      };
+      if (behavior === 'steer-capacity-history') {
+        // Non-canonical completion id; the authoritative failed full-group turn
+        // is reachable only via thread/turns/list, exercising the runner's
+        // reconcileSteeredGroupFromHistory group settle path.
+        reconciledTurn = failedGroupTurn;
+        notify('turn/completed', {
+          threadId,
+          turn: { id: 'turn-foreign-noncanonical', status: 'completed' },
+        });
+      } else {
+        notify('turn/completed', { threadId, turn: failedGroupTurn });
+      }
       activeTurn = undefined;
       return;
     }
@@ -682,6 +1123,15 @@ function handle(request) {
   }
 
   turnAttempt += 1;
+  if (behavior.startsWith('operator-interrupt')) {
+    const { threadId } = request.params;
+    const turnId = `turn-fake-${turnAttempt}`;
+    activeTurn = { threadId, turnId };
+    respond(request.id, { turn: { id: turnId } });
+    notify('turn/started', { threadId, turn: { id: turnId } });
+    notify('item/agentMessage/delta', { threadId, turnId, itemId: 'partial-answer', delta: 'partial response' });
+    return;
+  }
   if (behavior === 'capability-error' && turnAttempt === 1) {
     reject(request.id, -32602, 'unknown field additionalContext; experimentalApi unsupported');
     return;
@@ -690,18 +1140,21 @@ function handle(request) {
     reject(request.id, -32000, 'model overloaded');
     return;
   }
-  if (behavior === 'steer' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
+  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
     const threadId = request.params.threadId;
     const turnId = `turn-fake-${turnAttempt}`;
     activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
-    if (behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
+    if (behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
       groupClientIds = [request.params.clientUserMessageId ?? null];
     }
     respond(request.id, { turn: { id: turnId } });
     notify('turn/started', { threadId, turn: { id: turnId } });
+    if (behavior.startsWith('effort-')) {
+      notify('item/agentMessage/delta', { threadId, turnId, itemId: 'effort-progress', delta: 'effort task running' });
+    }
     return;
   }
-  if (behavior === 'steer-started-first') {
+  if (behavior === 'steer-started-first' && (!process.env.FAKE_CODEX_STEER_FIRST_TURN_ONLY || turnAttempt === 1)) {
     // B1 (exact-started-before-response): emit turn/started carrying the exact
     // root clientId in full items BEFORE responding to turn/start. This proves
     // the canonical native id via exact match while the start response is still
@@ -726,7 +1179,16 @@ function handle(request) {
     });
     // Small delay before the response so the runner observes turn/started (and
     // can steer) strictly before the start response returns.
-    setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    if (startReleasePath) {
+      const release = setInterval(() => {
+        if (!existsSync(startReleasePath)) return;
+        clearInterval(release);
+        respond(request.id, { turn: { id: turnId } });
+      }, 10);
+      release.unref();
+    } else {
+      setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    }
     return;
   }
   if (behavior === 'completion-before-response-mismatch') {

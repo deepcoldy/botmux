@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { buildReproduceCommand, selectReproduceLaunch } from '../src/adapters/backend/reproduce-command.js';
 
 // Dashboard「复现命令」跨后端准确性（codex review issue 1）。
@@ -18,6 +19,16 @@ describe('buildReproduceCommand', () => {
       backendType: 'riff',
       bin: '/opt/claude',
       args: ['--session-id', 's1'],
+      cwd: '/repo',
+      env: baseEnv,
+    })).toBeNull();
+  });
+
+  it('remote-runner backend returns null (provider protocol is not a local CLI command)', () => {
+    expect(buildReproduceCommand({
+      backendType: 'remote-runner',
+      bin: '/opt/example/provider',
+      args: [],
       cwd: '/repo',
       env: baseEnv,
     })).toBeNull();
@@ -64,6 +75,26 @@ describe('buildReproduceCommand', () => {
     expect(cmd).toContain("'/opt/codex' 'resume'");
   });
 
+  it.each(['pty', 'tmux'] as const)('%s reproduce command scrubs an ambient runtime binding from the repro child', backendType => {
+    const cmd = buildReproduceCommand({
+      backendType,
+      bin: '/usr/bin/printenv',
+      args: ['BOTMUX_RUNTIME_BINDING_ID'],
+      env: { ...baseEnv, BOTMUX_RUNTIME_BINDING_ID: 'original-launch-binding' },
+    })!;
+    expect(cmd).toContain('/usr/bin/env -u BOTMUX_RUNTIME_BINDING_ID');
+    expect(cmd).not.toContain("BOTMUX_RUNTIME_BINDING_ID='");
+    expect(cmd).toContain("BOTMUX_SESSION_ID='sess-1'");
+
+    const result = spawnSync('/bin/bash', ['-c', cmd], {
+      env: { ...process.env, BOTMUX_RUNTIME_BINDING_ID: 'ambient-pane-binding' },
+      encoding: 'utf8',
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+  });
+
   it('per-bot injectEnv (provider creds) are included and quoted', () => {
     const cmd = buildReproduceCommand({
       backendType: 'pty',
@@ -95,6 +126,55 @@ describe('buildReproduceCommand', () => {
     })!;
     expect(cmd.startsWith('cd ')).toBe(false);
     expect(cmd).toContain("'/opt/claude'");
+  });
+
+  // Regression: the Dashboard command used to be built from the PRE-scrub env,
+  // so a demoted/fresh dsh-tui session's "copy & run" still carried the
+  // launcher's resume markers and would resume another conversation. A bare
+  // `KEY=VAL` prefix cannot REMOVE an exported value either, so removals must
+  // be expressed through `env -u` — and the builder must not silently drop the
+  // `-u` tokens (its old `eq <= 0` loop did exactly that).
+  it('expresses unsetEnv as `env -u KEY` before the CLI', () => {
+    const cmd = buildReproduceCommand({
+      backendType: 'pty',
+      bin: '/opt/dsh-tui',
+      args: ['--patch=/tmp/p.json'],
+      cwd: '/repo',
+      env: baseEnv,
+      unsetEnv: ['DSH_TUI_RESUME_SESSION', 'DSH_TUI_RESUME_BACKEND', 'DSH_TUI_RESUME_RETRY'],
+    })!;
+    expect(cmd).toContain(
+      '/usr/bin/env -u DSH_TUI_RESUME_SESSION -u DSH_TUI_RESUME_BACKEND -u DSH_TUI_RESUME_RETRY',
+    );
+    // Removals are not assignments: no `KEY='value'` for any of them.
+    expect(cmd).not.toContain("DSH_TUI_RESUME_SESSION='");
+    // The CLI and its argv still follow the env prefix.
+    expect(cmd).toContain("'/opt/dsh-tui' '--patch=/tmp/p.json'");
+    // The authoritative botmux assignments are still present.
+    expect(cmd).toContain("BOTMUX_SESSION_ID='sess-1'");
+  });
+
+  it('keeps the session-env lock: reserved names are not emitted as removals', () => {
+    const cmd = buildReproduceCommand({
+      backendType: 'pty',
+      bin: '/opt/claude',
+      args: [],
+      env: baseEnv,
+      unsetEnv: ['PATH', 'BOTMUX_SESSION_ID', 'LEAKED_TOKEN'],
+    })!;
+    expect(cmd).toContain('/usr/bin/env -u LEAKED_TOKEN');
+    expect(cmd).not.toContain('-u PATH');
+    expect(cmd).not.toContain('-u BOTMUX_SESSION_ID');
+  });
+
+  it('no unsetEnv → no env(1) indirection at all (unchanged command shape)', () => {
+    const cmd = buildReproduceCommand({
+      backendType: 'pty',
+      bin: '/opt/claude',
+      args: [],
+      env: baseEnv,
+    })!;
+    expect(cmd).not.toContain('/usr/bin/env');
   });
 });
 
@@ -132,7 +212,38 @@ describe('selectReproduceLaunch (never surfaces sandbox wrapper)', () => {
     expect(r.args).toContain('--session-id');
   });
 
-  it('wrapperCli set + sandbox ON: wrapper ignored (matches worker: wrapper vs bwrap mutually exclusive), base only', () => {
+  it('Forge x TraeX launch mode returns forge run with shell-quoted agent args', () => {
+    const r = selectReproduceLaunch({
+      baseBin: '/opt/traex',
+      baseArgs: ['resume', "thread's id"],
+      cliLaunchMode: 'forge-traex',
+      sandboxOn: false,
+      binResolver: (b) => `/usr/local/bin/${b}`,
+    });
+    expect(r.bin).toBe('/usr/local/bin/forge');
+    expect(r.args).toEqual([
+      'run',
+      '--agent',
+      'traex',
+      '--agent-args',
+      "'resume' 'thread'\\''s id'",
+    ]);
+  });
+
+  it('wrapperCli set + sandbox ON + wrapper runs inside the sandbox: returns wrapper form, never the bwrap layer', () => {
+    const r = selectReproduceLaunch({
+      ...base,
+      wrapperCli: 'aiden x claude',
+      sandboxOn: true,
+      wrapperInsideSandbox: true,
+      binResolver: (b) => b,
+    });
+    expect(r.bin).toBe('aiden');
+    expect(r.args[0]).toBe('x');
+    expect(r.args.join(' ')).not.toContain('bwrap');
+  });
+
+  it('wrapperCli set + sandbox ON on a backend that ignores the wrapper: base only', () => {
     const r = selectReproduceLaunch({
       ...base,
       wrapperCli: 'aiden x claude',
@@ -141,6 +252,18 @@ describe('selectReproduceLaunch (never surfaces sandbox wrapper)', () => {
     });
     expect(r.bin).toBe('/opt/claude');
     expect(r.args).toEqual(['--session-id', 's1']);
+  });
+
+  it('Forge x TraeX launch mode + sandbox ON returns the base CLI like the worker snapshot', () => {
+    const r = selectReproduceLaunch({
+      baseBin: '/opt/traex',
+      baseArgs: ['resume', 's1'],
+      cliLaunchMode: 'forge-traex',
+      sandboxOn: true,
+      binResolver: (b) => `/usr/local/bin/${b}`,
+    });
+    expect(r.bin).toBe('/opt/traex');
+    expect(r.args).toEqual(['resume', 's1']);
   });
 
   it('no wrapper, no sandbox: base CLI unchanged', () => {

@@ -1,12 +1,23 @@
 import type { LarkMessage, LarkMention } from '../../types.js';
-import { getMessageDetail } from './client.js';
+import { containsTraeLoginSecret } from '../../services/trae-login-message.js';
+import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
+import { getAllBots, effectiveBotDisplayName } from '../../bot-registry.js';
 import {
   REPLY_CARD_FOOTER_ELEMENT_ID,
   REPLY_CARD_FOOTER_MARKER,
   REPLY_CARD_HEADING_ELEMENT_ID_RE,
+  WORKFLOW_SIDEBAR_ENTRY_ELEMENT_ID,
+  WORKFLOW_SIDEBAR_ENTRY_LABEL,
 } from './reply-card-footer-signature.js';
 import { hasBotmuxCallbackMarker } from './callback-button-marker.js';
+import { isWorkflowSidebarEntryUrl } from '../../core/workflow-sidebar-link.js';
+import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
+import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
+import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
+import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
+import { redactProtectedLarkEvent } from './protected-event.js';
 
 // Event data structure from WSClient im.message.receive_v1
 // sender is at data top-level, NOT inside data.message
@@ -31,6 +42,7 @@ interface RawEventData {
     chat_id: string;
     chat_type: string;
     create_time: string;
+    update_time?: string;
     mentions?: Array<{
       key: string;       // e.g. "@_user_1"
       name: string;      // display name
@@ -195,12 +207,26 @@ export function extractPostAtParticipants(message: { content?: string } | null |
 }
 
 /**
+ * Names actually emitted as `@Name` by the renderer for this exact parsed
+ * message. The parser records them while producing `content`; directive parsing
+ * consumes this same view instead of re-walking raw post/card JSON and guessing
+ * which locale, component, or merged representation supplied a name.
+ */
+export function steerDirectiveMentionNames(
+  parsed: { renderedMentionNames?: readonly string[] } | undefined,
+): string[] {
+  return [...new Set((parsed?.renderedMentionNames ?? [])
+    .map(name => name.trim()).filter(Boolean))];
+}
+
+/**
  * truth for the @-gate across every consumer (realtime routing's isBotMentioned,
  * the 30s poll backfill, and the dashboard preview/run-preview collector) so the
  * "explicit @ hands off to normal routing, not the listener" rule can never
  * diverge between legs. Matches by open_id OR by app_id (via mentionAppId, which
  * covers every observed app_id shape), and also scans post-content inline `at`
- * tags (post messages may not populate `mentions`).
+ * tags (post messages may not populate `mentions`). Parsed `LarkMention`s
+ * (camelCase `openId` / `appId`) match too — turn-origin records only keep those.
  */
 export function messageMentionsBot(
   message: { mentions?: any[]; content?: string; body?: { content?: string } } | null | undefined,
@@ -210,7 +236,7 @@ export function messageMentionsBot(
   if (!botOpenId && !larkAppId) return false;
   const mentions: any[] = message?.mentions ?? [];
   for (const m of mentions) {
-    if (botOpenId && mentionOpenId(m) === botOpenId) return true;
+    if (botOpenId && (mentionOpenId(m) === botOpenId || m?.openId === botOpenId)) return true;
     if (larkAppId && mentionAppId(m) === larkAppId) return true;
   }
   // Post-content inline `at` tags (bot-sent post messages may omit `mentions`).
@@ -247,12 +273,14 @@ export function extractMentionIdentities(message: {
   const out = (message?.mentions ?? []).map(mentionIdentity);
   try {
     const content = JSON.parse(message?.content ?? '{}');
-    const inner = content.zh_cn ?? content.en_us ?? content;
+    const inner = resolvePostBody(content);
     if (Array.isArray(inner?.content)) {
       for (const paragraph of inner.content) {
         if (!Array.isArray(paragraph)) continue;
         for (const node of paragraph) {
           if (node?.tag !== 'at') continue;
+          // REST rich posts may point at a mentions[] key instead of repeating its user ID.
+          if (node.user_id && out.some(mention => mention.key === node.user_id)) continue;
           // In post/rich-text content Lark carries the mentionee's OPEN_ID in the
           // at-node's `user_id` field (cf. isBotMentioned, which compares
           // node.user_id against botOpenId), NOT a tenant user_id. Map it to
@@ -260,7 +288,8 @@ export function extractMentionIdentities(message: {
           // target and pollute the userId leg with an open_id value.
           out.push({
             name: node.user_name,
-            openId: node.user_id,
+            ...(typeof node.user_id === 'string' && node.user_id.startsWith('cli_')
+              ? { appId: node.user_id } : { openId: node.user_id }),
           });
         }
       }
@@ -281,16 +310,143 @@ export function mentionUnionId(m: { id?: { union_id?: string } | string | null; 
 }
 
 /**
+ * 飞书富文本编辑器（修改消息、转发+附言等）会把 msg_type="text" 的正文包成
+ * `<p>正文</p>`（多段为多个 `<p>…</p>`），而常规纯文本消息没有这层包裹。
+ * 这里把「整段恰好被一个或多个 `<p>…</p>` 包裹」的文本还原为按换行连接的纯文本；
+ * 只要去掉所有 `<p>…</p>` 后仍有非空白残留，说明 `<p>` 只是正文的一部分，保持原样。
+ */
+export function unwrapParagraphWrappedText(text: string): string {
+  if (!text.includes('<p>')) return text;
+  const paragraphs = [...text.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(m => m[1]);
+  // 去掉所有 <p>…</p> 后若还有非空白残留，说明 <p> 只是正文的一部分，保持原样。
+  const residual = text.replace(/<p>[\s\S]*?<\/p>/g, '').trim();
+  if (paragraphs.length === 0 || residual !== '') return text;
+  return paragraphs.join('\n');
+}
+
+/** Unwrap full `<p>…</p>` paragraph wrappers inside a JSON `{"text":"..."}` payload. */
+export function unwrapParagraphWrappedTextContent(rawContent: string): string {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return rawContent;
+  }
+  const text = parsed?.text;
+  if (typeof text !== 'string') return rawContent;
+  const unwrapped = unwrapParagraphWrappedText(text);
+  if (unwrapped === text) return rawContent;
+  return JSON.stringify({ ...parsed, text: unwrapped });
+}
+
+/** Normalize an inbound Lark event's text content by stripping full `<p>…</p>`
+ *  wrappers before routing, command detection, or persistence. Returns the
+ *  original object reference untouched when no unwrapping applies. */
+export function normalizeInboundTextEvent<T extends { message?: any }>(data: T): T {
+  const message = data?.message;
+  if (!message) return data;
+  const msgType = message.message_type ?? message.msg_type;
+  if ((msgType && msgType !== 'text') || typeof message.content !== 'string') return data;
+  const unwrapped = unwrapParagraphWrappedTextContent(message.content);
+  if (unwrapped === message.content) return data;
+  return {
+    ...data,
+    message: {
+      ...message,
+      content: unwrapped,
+    },
+  };
+}
+
+/** Sentinel key carrying a resolved chat display name onto a `share_chat` payload. */
+const RESOLVED_CHAT_NAME_KEY = '__botmux_chat_name__';
+const SHARE_CHAT_NAME_TIMEOUT_MS = 3_000;
+
+export function extractShareChatId(rawContent: string): string | null {
+  try {
+    const parsed = JSON.parse(rawContent);
+    const chatId = typeof parsed?.chat_id === 'string' ? parsed.chat_id.trim() : '';
+    return chatId || null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatShareChatPlaceholder(chatId: string | null, chatName?: string | null): string {
+  const name = typeof chatName === 'string' ? chatName.trim() : '';
+  if (chatId && name) return `[分享群名片: ${name} (${chatId})]`;
+  if (chatId) return `[分享群名片 (chat_id: ${chatId})]`;
+  if (name) return `[分享群名片: ${name}]`;
+  return '[分享群名片]';
+}
+
+function extractInlineShareChatName(parsed: any): string {
+  for (const candidate of [parsed?.[RESOLVED_CHAT_NAME_KEY], parsed?.chat_name, parsed?.name]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
+}
+
+function formatShareChatContent(rawContent: string): string {
+  try {
+    const parsed = JSON.parse(rawContent);
+    const chatId = extractShareChatId(rawContent);
+    const chatName = extractInlineShareChatName(parsed);
+    return formatShareChatPlaceholder(chatId, chatName || null);
+  } catch {
+    return '[分享群名片]';
+  }
+}
+
+/** Best-effort chat name enrichment for inbound `share_chat` messages.
+ *  Never throws and never blocks delivery if the bot cannot read the target chat. */
+async function resolveEventShareChat(data: RawEventData, larkAppId: string): Promise<void> {
+  if (data.message.message_type !== 'share_chat') return;
+  const rawContent = data.message.content ?? '';
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return;
+  }
+  const chatId = extractShareChatId(rawContent);
+  if (!chatId) return;
+  if (extractInlineShareChatName(parsed)) {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const clientMod = await import('./client.js');
+    if (typeof clientMod.getChatName !== 'function') return;
+    const name = await Promise.race([
+      Promise.resolve()
+        .then(() => clientMod.getChatName(larkAppId, chatId, { timeoutMs: SHARE_CHAT_NAME_TIMEOUT_MS }))
+        .catch(() => null),
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), SHARE_CHAT_NAME_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (typeof name === 'string' && name.trim()) {
+      data.message.content = JSON.stringify({ ...parsed, [RESOLVED_CHAT_NAME_KEY]: name.trim() });
+    }
+  } catch (err) {
+    logger.debug(`[parser] Failed to resolve share_chat name for ${chatId}: ${err}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * When the WebSocket event delivers message_type "nonsupport", call the REST API
  * to fetch the real message content and patch the event data in-place.
  *
- * Also handles `interactive`: the WebSocket event only carries a simplified
- * fallback view of cards (often literally "请升级至最新版本客户端，以查看内容"),
- * so we fetch the real card JSON (including v2 `body.elements`) via REST.
+ * Also handles `interactive` (fetching full merged card text) and `share_chat`
+ * (best-effort resolving the shared group's display name while preserving chat_id).
  */
 export async function resolveNonsupportMessage(data: RawEventData, larkAppId: string): Promise<void> {
   const type = data.message.message_type;
-  if (type !== 'nonsupport' && type !== 'interactive') return;
+  if (type !== 'nonsupport' && type !== 'interactive' && type !== 'share_chat') return;
 
   // Interactive cards: resolve to the COMPLETE merged text (union of both
   // im.message.get representations) so forwarded cards reach the model fully
@@ -298,6 +454,11 @@ export async function resolveNonsupportMessage(data: RawEventData, larkAppId: st
   // to local user_dsl unwrap if REST is unavailable (e.g. cross-tenant).
   if (type === 'interactive') {
     await resolveEventCard(data, larkAppId);
+    return;
+  }
+
+  if (type === 'share_chat') {
+    await resolveEventShareChat(data, larkAppId);
     return;
   }
 
@@ -311,7 +472,12 @@ export async function resolveNonsupportMessage(data: RawEventData, larkAppId: st
     if (realType && realContent) {
       logger.info(`[parser] Resolved ${type} → ${realType} for ${data.message.message_id}`);
       data.message.message_type = realType;
-      data.message.content = realContent;
+      data.message.content = realType === 'text'
+        ? unwrapParagraphWrappedTextContent(realContent)
+        : realContent;
+      if (realType === 'share_chat') {
+        await resolveEventShareChat(data, larkAppId);
+      }
     }
   } catch (err) {
     logger.debug(`[parser] Failed to resolve ${type} message ${data.message.message_id}: ${err}`);
@@ -381,11 +547,13 @@ export function isPureCardUpgradeFallback(content: string): boolean {
 }
 
 export interface MessageResource {
-  type: 'image' | 'file';
+  type: 'image' | 'file' | 'video';
   key: string;
   name: string;
   /** When set, download uses this message_id instead of the parent (e.g. merge_forward sub-messages). */
   messageId?: string;
+  /** Other message IDs from the same forward tree, tried only for resource ownership mismatches. */
+  fallbackMessageIds?: string[];
 }
 
 /**
@@ -394,10 +562,10 @@ export interface MessageResource {
  * the same number, so duplicates across merge_forward sub-messages collapse
  * correctly.
  *
- * Image and file counters are INDEPENDENT — `formatAttachmentsHint` emits
- * `<image n=...>` and `<file n=...>` separately numbered, so a message with
+ * Image, file and video counters are INDEPENDENT — `formatAttachmentsHint`
+ * emits each attachment type separately numbered, so a message with
  * one image and one file should render as `[图片 1]` + `[文件 1]`, not
- * `[图片 1]` + `[文件 2]`. Keys are typed via the `image:` / `file:` prefix.
+ * `[图片 1]` + `[文件 2]`. Keys use the `image:` / `file:` / `video:` prefix.
  */
 export interface ImgNumberer {
   assign(key: string): { num: number; isNew: boolean };
@@ -407,18 +575,48 @@ export function createImgNumberer(): ImgNumberer {
   const map = new Map<string, number>();
   let imgCounter = 0;
   let fileCounter = 0;
+  let videoCounter = 0;
   return {
     assign(key: string) {
       const existing = map.get(key);
       if (existing !== undefined) return { num: existing, isNew: false };
-      // Key prefix selects the counter so image/file numbering stays
-      // independent (mirrors formatAttachmentsHint's per-type imgN/fileN).
-      // Unknown prefixes share the image counter as a safe default.
-      const num = key.startsWith('file:') ? ++fileCounter : ++imgCounter;
+      // Typed keys share the same independent counters as formatAttachmentsHint.
+      // Unknown prefixes retain the historical image counter.
+      const num = key.startsWith('file:') ? ++fileCounter
+        : key.startsWith('video:') ? ++videoCounter : ++imgCounter;
       map.set(key, num);
       return { num, isNew: true };
     },
   };
+}
+
+const VIDEO_FILE_NAME = /\.(mp4|m4v|mov|webm|mkv|avi|flv|3gp|wmv|mts)$/i;
+
+/** A single classifier keeps extraction, deduplication and text numbering aligned. */
+function fileResource(node: any): MessageResource | null {
+  if (typeof node.file_key !== 'string' || !node.file_key) return null;
+  const name = typeof node.file_name === 'string' && node.file_name ? node.file_name : node.file_key;
+  return { type: VIDEO_FILE_NAME.test(name) ? 'video' : 'file', key: node.file_key, name };
+}
+
+function mediaResource(node: any): MessageResource | null {
+  // image_key is only the poster; it must never replace a present video body.
+  if (typeof node.file_key === 'string' && node.file_key) {
+    return { type: 'video', key: node.file_key,
+      name: typeof node.file_name === 'string' && node.file_name ? node.file_name : `${node.file_key}.mp4` };
+  }
+  // A legacy poster-only payload is an image, never a JPEG renamed to .mp4.
+  if (typeof node.image_key === 'string' && node.image_key) {
+    return { type: 'image', key: node.image_key, name: `${node.image_key}.jpg` };
+  }
+  return null;
+}
+
+function resourcePlaceholder(resource: MessageResource, numberer?: ImgNumberer, includeName = false): string {
+  const label = resource.type === 'image' ? '图片' : resource.type === 'video' ? '视频' : '文件';
+  const index = numberer ? ` ${numberer.assign(`${resource.type}:${resource.key}`).num}` : '';
+  const name = includeName ? `: ${resource.name}` : '';
+  return `[${label}${index}${name}]`;
 }
 
 export function extractResources(msgType: string, rawContent: string, numberer?: ImgNumberer): MessageResource[] {
@@ -437,10 +635,10 @@ export function extractResources(msgType: string, rawContent: string, numberer?:
       return resources;
     }
 
-    if (msgType === 'file') {
+    if (msgType === 'file' || msgType === 'media') {
       const resources: MessageResource[] = [];
-      const fileKey = parsed.file_key;
-      if (fileKey) pushIfNew(resources, { type: 'file', key: fileKey, name: parsed.file_name ?? fileKey });
+      const resource = msgType === 'media' ? mediaResource(parsed) : fileResource(parsed);
+      if (resource) pushIfNew(resources, resource);
       return resources;
     }
 
@@ -450,11 +648,14 @@ export function extractResources(msgType: string, rawContent: string, numberer?:
       for (const block of contentBlocks) {
         const nodes = Array.isArray(block) ? block : [block];
         for (const node of nodes) {
-          if ((node.tag === 'img' || node.tag === 'media') && node.image_key) {
+          if (node.tag === 'media') {
+            const resource = mediaResource(node);
+            if (resource) pushIfNew(resources, resource);
+          } else if (node.tag === 'img' && node.image_key) {
             pushIfNew(resources, { type: 'image', key: node.image_key, name: `${node.image_key}.jpg` });
-          }
-          if (node.tag === 'file' && node.file_key) {
-            pushIfNew(resources, { type: 'file', key: node.file_key, name: node.file_name ?? node.file_key });
+          } else if (node.tag === 'file') {
+            const resource = fileResource(node);
+            if (resource) pushIfNew(resources, resource);
           }
         }
       }
@@ -465,7 +666,8 @@ export function extractResources(msgType: string, rawContent: string, numberer?:
       const topLevelFiles = Array.isArray(parsed.files) ? parsed.files : [];
       for (const file of topLevelFiles) {
         if (file?.file_key) {
-          pushIfNew(resources, { type: 'file', key: file.file_key, name: file.file_name ?? file.file_key });
+          const resource = fileResource(file);
+          if (resource) pushIfNew(resources, resource);
         }
       }
       return resources;
@@ -484,10 +686,7 @@ export function extractResources(msgType: string, rawContent: string, numberer?:
           for (const block of rootElements) {
             if (!Array.isArray(block)) continue;
             for (const node of block) {
-              const key = node.image_key ?? node.img_key;
-              if ((node.tag === 'img' || node.tag === 'image') && key) {
-                pushIfNew(resources, { type: 'image', key, name: `${key}.jpg` });
-              }
+              extractElementImages(node, resources, pushIfNew);
             }
           }
         } else {
@@ -507,14 +706,16 @@ export function extractResources(msgType: string, rawContent: string, numberer?:
 export function parseEventMessage(
   data: RawEventData,
   numberer: ImgNumberer = createImgNumberer(),
-): { parsed: LarkMessage; resources: MessageResource[] } {
-  const { sender, message } = data;
+): { parsed: LarkMessage; resources: MessageResource[]; data: RawEventData } {
+  data = redactProtectedLarkEvent(data);
+  const sender = data.sender;
+  const message = data.message;
 
   // Trace non-text messages at debug only (DEBUG=1 gated). The raw card/post
   // content can be many KB and may include attachment metadata that's
   // noisy or sensitive — truncate to ~500 chars so DEBUG logs stay scannable.
   if (message.message_type !== 'text' && logger.isDebug()) {
-    const raw = message.content ?? '';
+    const raw = containsTraeLoginSecret(data) ? '[TRAE login callback redacted]' : message.content ?? '';
     const trimmed = raw.length > 500 ? raw.slice(0, 500) + `…(+${raw.length - 500}b)` : raw;
     logger.debug(`[parser] type=${message.message_type} content=${trimmed} keys=${Object.keys(message).join(',')}`);
   }
@@ -538,6 +739,14 @@ export function parseEventMessage(
         }))
       : undefined;
 
+  const renderedMentionNames: string[] = [];
+  const content = extractTextContent(
+    message.message_type,
+    message.content,
+    message.mentions ?? [],
+    numberer,
+    name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+  );
   const parsed: LarkMessage = {
     messageId: message.message_id,
     rootId: message.root_id ?? '',
@@ -545,24 +754,44 @@ export function parseEventMessage(
     parentId: message.parent_id || undefined,
     senderId: sender.sender_id?.open_id ?? '',
     senderUnionId: sender.sender_id?.union_id,
+    senderAppId: sender.sender_id?.app_id,
     senderType: sender.sender_type,
     msgType: message.message_type,
-    content: extractTextContent(message.message_type, message.content, message.mentions, numberer),
+    ...(message.message_type === 'post' ? { rawPostContent: message.content } : {}),
+    content,
     createTime: message.create_time,
     mentions,
+    ...(renderedMentionNames.length > 0
+      ? { renderedMentionNames: [...new Set(renderedMentionNames)] }
+      : {}),
   };
-  return { parsed, resources };
+  return { parsed, resources, data };
 }
 
-export function parseApiMessage(msg: any, numberer?: ImgNumberer): LarkMessage {
+/** `resolveMentions`: render `@_user_N` placeholders with the message's own
+ *  structured `mentions[]` (the REST list/get shapes carry them) exactly as the
+ *  event parser does, instead of dropping them. Opt-in: default output is
+ *  unchanged for every existing caller. */
+export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { resolveMentions?: boolean }): LarkMessage {
   const msgType = msg.msg_type ?? 'text';
   const rawContent = msg.body?.content ?? '';
+  const mentions = options?.resolveMentions
+    ? (Array.isArray(msg.mentions) ? msg.mentions as RawEventData['message']['mentions'] : [])
+    : undefined;
   // sender_name is only present when the fetch opted in via with_sender_name=true
   // (all client.ts message read paths do). Covers bot senders too — the one case
   // local rosters can't resolve for third-party bots.
   const senderName = typeof msg.sender?.sender_name === 'string' && msg.sender.sender_name.trim()
     ? msg.sender.sender_name.trim()
     : undefined;
+  const renderedMentionNames: string[] = [];
+  const content = extractTextContent(
+    msgType,
+    normalizeApiMessageContent(msgType, rawContent),
+    mentions,
+    numberer,
+    name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+  );
   return {
     messageId: msg.message_id ?? '',
     rootId: msg.root_id ?? msg.thread_id ?? '',
@@ -570,9 +799,117 @@ export function parseApiMessage(msg: any, numberer?: ImgNumberer): LarkMessage {
     senderType: msg.sender?.sender_type ?? 'unknown',
     ...(senderName ? { senderName } : {}),
     msgType,
-    content: extractTextContent(msgType, normalizeApiMessageContent(msgType, rawContent), undefined, numberer),
+    ...(msgType === 'post' ? { rawPostContent: rawContent } : {}),
+    content,
     createTime: msg.create_time ?? '',
+    ...(renderedMentionNames.length > 0
+      ? { renderedMentionNames: [...new Set(renderedMentionNames)] }
+      : {}),
   };
+}
+
+/** Structured mention evidence from either Lark shape, for observers that
+ *  must compare representations across live events and history reads. */
+export function structuredMentionRefs(mentions: unknown): Array<{ key: string; name: string; openId?: string; appId?: string; userId?: string; unionId?: string }> | undefined {
+  if (!Array.isArray(mentions) || !mentions.length) return undefined;
+  const out = mentions.flatMap((m: any) => {
+    if (!m || typeof m.key !== 'string' || typeof m.name !== 'string' || !m.key || !m.name) return [];
+    const identity = mentionIdentity(m);
+    const openId = mentionOpenId(m); const appId = mentionAppId(m);
+    return [{ key: m.key, name: m.name, ...(openId ? { openId } : {}), ...(appId ? { appId } : {}),
+      ...(identity.userId ? { userId: identity.userId } : {}), ...(identity.unionId ? { unionId: identity.unionId } : {}) }];
+  });
+  return out.length ? out : undefined;
+}
+
+/** The body as the platform stores it, with `@_user_N` placeholders left in
+ *  place, for message types whose rendered text depends on the mention list.
+ *  Live events and history reads of one platform version share this form
+ *  regardless of whether a `mentions[]` list was attached, so it is the
+ *  canonical identity of the body; undefined for other message types. */
+export function rawPlaceholderText(msgType: string, rawContent: string): string | undefined {
+  try {
+    if (msgType === 'text') {
+      const parsed = JSON.parse(rawContent);
+      const text = typeof parsed?.text === 'string'
+        ? unwrapParagraphWrappedText(parsed.text)
+        : rawContent;
+      return text.trim();
+    }
+    if (msgType === 'post') return postCanonicalBody(JSON.parse(rawContent));
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const POST_CANONICAL_PREFIX = '{"post":';
+
+/** A post's identity as a typed node sequence: text nodes keep their literal
+ *  text, `at` nodes carry only their target id, other nodes their rendering.
+ *  Node boundaries are preserved, so literal prose can never collide with a
+ *  mention marker, and both observation paths (event with a top-level
+ *  `mentions[]`, history without one) derive the same body from the content. */
+function postCanonicalBody(parsed: any): string {
+  const { title, content } = resolvePostBody(parsed);
+  const paragraphs = content.map((paragraph: any[]) => (Array.isArray(paragraph) ? paragraph : [paragraph]).map((node: any) => {
+    if (node?.tag === 'at') return { at: postAtTargetId(node) };
+    if (node?.tag === 'text') return { t: String(node.text ?? '') };
+    return { x: renderPostNode(node) };
+  }));
+  return `${POST_CANONICAL_PREFIX}${JSON.stringify({ title: String(title ?? ''), content: paragraphs })}}`;
+}
+
+function postAtTargetId(node: any): string {
+  return typeof node?.user_id === 'string' && node.user_id ? node.user_id : `name:${String(node?.user_name ?? 'unknown')}`;
+}
+
+/** Target ids of a post's `at` nodes in document order, from its canonical body. */
+export function postCanonicalMentionOrder(canonical: string): string[] | undefined {
+  if (!canonical.startsWith(POST_CANONICAL_PREFIX)) return undefined;
+  try {
+    const parsed = JSON.parse(canonical).post;
+    const order: string[] = [];
+    for (const paragraph of parsed.content ?? []) for (const node of paragraph) if (typeof node?.at === 'string') order.push(node.at);
+    return order;
+  } catch { return undefined; }
+}
+
+/** Mention identities of a post, derived from its inline `at` nodes in
+ *  document order (the one source both observation paths share). A top-level
+ *  `mentions[]` list, when present, only enriches the entry whose id matches
+ *  the node target (display name, typed app/union/user ids); it never defines
+ *  the order or the set. Keys are `@_at:<target id>`. */
+export function postMentionRefs(rawContent: string, topLevel?: unknown): Array<{ key: string; name: string; openId?: string; appId?: string; userId?: string; unionId?: string }> | undefined {
+  try {
+    const { content } = resolvePostBody(JSON.parse(rawContent));
+    const enrich = new Map<string, { name: string; openId?: string; appId?: string; userId?: string; unionId?: string }>();
+    for (const m of Array.isArray(topLevel) ? topLevel : []) {
+      if (!m || typeof m !== 'object') continue;
+      const identity = mentionIdentity(m); const openId = mentionOpenId(m); const appId = mentionAppId(m);
+      const entry = { name: String((m as any).name ?? ''), ...(openId ? { openId } : {}), ...(appId ? { appId } : {}),
+        ...(identity.userId ? { userId: identity.userId } : {}), ...(identity.unionId ? { unionId: identity.unionId } : {}) };
+      for (const id of [openId, appId, identity.userId, identity.unionId]) if (id) enrich.set(id, entry);
+    }
+    const out: Array<{ key: string; name: string; openId?: string; appId?: string; userId?: string; unionId?: string }> = [];
+    const seen = new Set<string>();
+    for (const paragraph of content) {
+      for (const node of Array.isArray(paragraph) ? paragraph : [paragraph]) {
+        if (node?.tag !== 'at') continue;
+        const target = postAtTargetId(node);
+        if (seen.has(target)) continue;
+        seen.add(target);
+        const known = enrich.get(target);
+        const name = String(node.user_name ?? known?.name ?? 'unknown');
+        if (known) { out.push({ key: `@_at:${target}`, ...known, name }); continue; }
+        const openId = typeof node.user_id === 'string' && node.user_id ? node.user_id : undefined;
+        out.push({ key: `@_at:${target}`, name, ...(openId ? { openId } : {}) });
+      }
+    }
+    return out.length ? out : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeApiMessageContent(msgType: string, rawContent: string): string {
@@ -581,7 +918,7 @@ function normalizeApiMessageContent(msgType: string, rawContent: string): string
 }
 
 /** Resolve post body from either wrapped {"zh_cn":{title,content}} or unwrapped {title,content} format */
-function resolvePostBody(parsed: any): { title: string; content: any[] } {
+export function resolvePostBody(parsed: any): { title: string; content: any[] } {
   // Unwrapped: has content array directly
   if (Array.isArray(parsed.content)) {
     return { title: parsed.title ?? '', content: parsed.content };
@@ -594,6 +931,32 @@ function resolvePostBody(parsed: any): { title: string; content: any[] } {
     }
   }
   return { title: '', content: [] };
+}
+
+/** Narrow rich-post projection for keyword listeners. It intentionally keeps
+ * only visible title/text/link content so listener matching does not inherit
+ * unrelated mention, file, image, or code-rendering semantics. */
+export function extractPostListenerText(parsed: unknown): string {
+  if (!parsed || typeof parsed !== 'object') return '';
+  const { title, content } = resolvePostBody(parsed);
+  const paragraphs: string[] = [];
+  for (const paragraph of content) {
+    const parts: string[] = [];
+    for (const node of Array.isArray(paragraph) ? paragraph : [paragraph]) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.tag === 'text' && typeof node.text === 'string') {
+        parts.push(node.text);
+      } else if (node.tag === 'a') {
+        const label = typeof node.text === 'string' ? node.text.trim() : '';
+        const href = typeof node.href === 'string' ? node.href.trim() : '';
+        if (label) parts.push(label);
+        if (href && href !== label) parts.push(label ? ` (${href})` : href);
+      }
+    }
+    const text = parts.join('').trim();
+    if (text) paragraphs.push(text);
+  }
+  return [typeof title === 'string' ? title.trim() : '', ...paragraphs].filter(Boolean).join('\n');
 }
 
 /** 一条 @mention 在两种形状下的松散视图：`parseEventMessage` 产出的 `LarkMention`
@@ -700,15 +1063,234 @@ export function stripLeadingMentions(content: string, mentions?: { name: string 
   return s;
 }
 
-function resolveMentions(text: string, mentions?: RawEventData['message']['mentions']): string {
-  if (!mentions || mentions.length === 0) {
-    // No mention info available — strip placeholders
-    return text.replace(/@_user_\d+/g, '').replace(/[^\S\r\n]{2,}/g, ' ').trim();
+/**
+ * Dispatcher 路由侧复刻 daemon **命令车道**对入站消息的渲染：即 daemon 在
+ * `handleNewTopicAdmitted` / `handleThreadReplyAdmitted` 里做斜杠判定前看到的
+ * `parsed.content`（post 标题拼成首行、段落以 `\n` 连接、`at`→`@user_name`
+ * 不带前导空格、`a`→`text(href)`、`code_block`→多行围栏、`img`→`[图片 N]`）。
+ *
+ * 热路径上的 {@link extractMessageTextForRouting}（在 dispatcher 里）只拼 text
+ * 节点、丢弃 title 与附件节点，是给 `/t` 等判定用的轻量窥视，**不能**拿它判内置
+ * 免 @ 命令：两套渲染在带标题富文本、text 与 at 紧贴等形态上会给出不同文本，
+ * 导致「群闸放行、daemon 却不认命令」地误建会话。需要与 daemon 结论对齐的判定
+ * 用本函数取车道文本，再走同一个 {@link stripLeadingMentions } +
+ * `parseSlashCommandInvocation`，两侧同一结论才放行。
+ *
+ * 纯解析：不做资源下载、合并转发展开或语音转写（那些发生在 daemon 更深处；本函数
+ * 的调用方只在轻量窥视已形似单行内置命令时才调用，附件/语音候选在 dispatcher
+ * 更早处已被路由）。
+ */
+export function daemonCommandLanePreview(data: RawEventData): { text: string; mentions: LarkMention[] } {
+  const { parsed } = parseEventMessage(data, createImgNumberer());
+  return { text: parsed.content, mentions: parsed.mentions ?? [] };
+}
+
+function matchesMentionId(m: any, id: string): boolean {
+  if (!m || !id) return false;
+  const openId = m.openId ?? mentionOpenId(m);
+  if (openId === id) return true;
+  const identity = mentionIdentity(m);
+  if (identity.userId === id || m.userId === id) return true;
+  if (identity.unionId === id || m.unionId === id) return true;
+  if (identity.appId === id || m.appId === id || mentionAppId(m) === id) return true;
+  if (typeof m.id === 'string' && m.id === id) return true;
+  if (m.key === id) return true;
+  return false;
+}
+
+function lookupBotDisplayName(id: string): string | undefined {
+  if (!id) return undefined;
+  try {
+    const list = getAllBots();
+    if (Array.isArray(list)) {
+      const b = list.find(bot => bot.botOpenId === id || bot.config?.larkAppId === id);
+      if (b) return effectiveBotDisplayName(b);
+    }
+  } catch { /* best-effort */ }
+  return undefined;
+}
+
+export function resolveMentions(text: string, mentions?: Array<any>, onMentionName?: (name: string) => void): string {
+  if (!text) return '';
+
+  const mentionList = (mentions ?? []).filter(
+    (m: any) => m && typeof m.name === 'string' && m.name.trim().length > 0,
+  );
+  const consumed = new Set<any>();
+
+  const byKey = new Map<string, typeof mentionList[number]>();
+  for (const mention of mentionList) {
+    if (typeof mention.key === 'string' && mention.key.startsWith('@') && !byKey.has(mention.key)) {
+      byKey.set(mention.key, mention);
+    }
   }
-  let result = text;
-  for (const m of mentions) {
-    result = result.replace(m.key, `@${m.name}`);
+  // Feishu numbers are one token: a missing @_user_10 must never match @_user_1.
+  // Other structured keys are literal and may contain regexp punctuation.
+  const customKeys = [...byKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
+  const keys = customKeys.length
+    ? new RegExp(['@_user_\\d+', ...customKeys.sort((a, b) => b.length - a.length).map(escapeRegExp)].join('|'), 'g')
+    : /@_user_\d+/g;
+  const renderKeys = (raw: string) => {
+    const spans: string[] = [];
+    let cursor = 0;
+    for (const match of raw.matchAll(keys)) {
+      const key = match[0];
+      const member = byKey.get(key);
+      spans.push(raw.slice(cursor, match.index));
+      cursor = match.index + key.length;
+      if (member) {
+        spans.push(`@${member.name.trim()}`);
+        onMentionName?.(member.name);
+      }
+      else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
+    }
+    return spans.join('') + raw.slice(cursor);
+  };
+
+  // Resolve <at ...> tags (Lark card markdown / rich text inline mentions)
+  // Use negative lookahead to prevent swallowed nested tags across malformed inputs.
+  const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gis;
+  let result: string;
+  if (AT_TAG_RE.test(text)) {
+    AT_TAG_RE.lastIndex = 0;
+    // Only explicit keys actually present in the source claim entries before
+    // cross-app tags fall back to the remaining structured mentions.
+    for (const [key] of text.matchAll(keys)) {
+      const member = byKey.get(key);
+      if (member) consumed.add(member);
+    }
+
+    interface TagMatch {
+      fullMatch: string;
+      start: number;
+      end: number;
+      id: string;
+      nameAttr: string;
+      innerText: string;
+      resolved?: string;
+    }
+
+    const tagMatches: TagMatch[] = [];
+
+    let match: RegExpExecArray | null;
+    while ((match = AT_TAG_RE.exec(text)) !== null) {
+      const fullMatch = match[0];
+      const start = match.index;
+      const end = start + fullMatch.length;
+      const attrs = match[1] || '';
+      const body = match[2];
+
+      const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
+      const id = idMatch ? renderKeys(idMatch[1]) : '';
+
+      const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
+      const nameAttr = nameMatch ? renderKeys(nameMatch[1]).trim() : '';
+
+      const innerText = renderKeys(body ?? '').trim();
+
+      tagMatches.push({ fullMatch, start, end, id, nameAttr, innerText });
+    }
+
+    // Pass 1: Exact matches & explicit naming
+    // Matches by ID against mentionList, @all, local bot registry, or explicit inner text / name attribute.
+    let exactIdMatchCount = 0;
+
+    for (const tag of tagMatches) {
+      if (tag.id.toLowerCase() === 'all') {
+        tag.resolved = '@所有人';
+        continue;
+      }
+
+      if (tag.id) {
+        const exact = mentionList.find(m => matchesMentionId(m, tag.id));
+        if (exact) {
+          consumed.add(exact);
+          tag.resolved = `@${exact.name.trim()}`;
+          exactIdMatchCount++;
+          continue;
+        }
+      }
+
+      if (tag.innerText && !/<at\b/i.test(tag.innerText)) {
+        tag.resolved = `@${tag.innerText}`;
+        continue;
+      }
+
+      if (tag.nameAttr) {
+        tag.resolved = `@${tag.nameAttr}`;
+        continue;
+      }
+
+      if (tag.id) {
+        const botName = lookupBotDisplayName(tag.id);
+        if (botName) {
+          tag.resolved = `@${botName}`;
+          continue;
+        }
+      }
+    }
+
+    // Pass 2: Positional fallback for remaining unresolved tags
+    // ONLY in cross-app forwarding scenarios where NO tag had an exact ID match.
+    // When exactIdMatchCount > 0, the message and mentions share the same ID namespace,
+    // so any unmatched tag ID must not steal an unclaimed mention.
+    if (exactIdMatchCount === 0) {
+      // Propagate resolved names across duplicate tag IDs if any sibling resolved
+      for (const tag of tagMatches) {
+        if (tag.resolved === undefined && tag.id) {
+          const sibling = tagMatches.find(t => t !== tag && t.id === tag.id && t.resolved !== undefined);
+          if (sibling) {
+            tag.resolved = sibling.resolved;
+          }
+        }
+      }
+
+      const remainingTags = tagMatches.filter(t => t.resolved === undefined);
+      const remainingMentions = mentionList.filter(m => !consumed.has(m));
+
+      // In cross-app scenarios, Lark delivers mentions in the same document order as the tags.
+      // If tag count and mention count are aligned (or 1-to-1), assign by position.
+      // If counts diverge (e.g. 2 tags but 1 mention), avoid guessing to prevent false attribution.
+      if (remainingTags.length > 0 && remainingMentions.length > 0) {
+        if (remainingTags.length === remainingMentions.length) {
+          for (let i = 0; i < remainingTags.length; i++) {
+            const tag = remainingTags[i];
+            const m = remainingMentions[i];
+            consumed.add(m);
+            tag.resolved = `@${m.name.trim()}`;
+          }
+        } else if (remainingTags.length === 1 && remainingMentions.length >= 1) {
+          const tag = remainingTags[0];
+          const m = remainingMentions[0];
+          consumed.add(m);
+          tag.resolved = `@${m.name.trim()}`;
+        }
+      }
+    }
+
+    // Render original text spans once. Display names inserted by either kind
+    // of mention must not be interpreted as keys or markup in a later pass.
+    const chunks: string[] = [];
+    let cursor = 0;
+    const renderText = (raw: string) => renderKeys(mentions === undefined ? raw : raw.replace(/<\/at>/gi, ''));
+    for (const tag of tagMatches) {
+      chunks.push(renderText(text.slice(cursor, tag.start)));
+      const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
+      if (tag.resolved?.startsWith('@')) {
+        const renderedName = tag.resolved.slice(1).trim();
+        if (renderedName) onMentionName?.(renderedName);
+      }
+      chunks.push(replacement);
+      cursor = tag.end;
+      if (!replacement && text[tag.start - 1] === ' ' && text[cursor] === ' ') cursor++;
+    }
+    chunks.push(renderText(text.slice(cursor)));
+    result = chunks.join('');
+  } else {
+    result = renderKeys(text);
   }
+
+
   return result.trim();
 }
 
@@ -731,24 +1313,34 @@ function renderPostCodeBlock(node: any): string {
   return `\n${fence}${lang}\n${code}\n${fence}\n`;
 }
 
-function renderPostNode(node: any, numberer?: ImgNumberer): string {
+function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
   if (node.tag === 'text') return node.text ?? '';
-  if (node.tag === 'a') return node.text ?? node.href ?? '';
-  if (node.tag === 'at') return `@${node.user_name ?? 'unknown'}`;
+  if (node.tag === 'a') {
+    // Titled links keep their destination only in href. Preserve it just as
+    // card anchors do, without duplicating links whose label is already a URL.
+    const text = node.text ?? '';
+    return text && node.href && text !== node.href
+      ? `${text}(${node.href})`
+      : (text || node.href || '');
+  }
+  if (node.tag === 'at') {
+    if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+    return `@${node.user_name ?? 'unknown'}`;
+  }
   if (node.tag === 'code_block') return renderPostCodeBlock(node);
-  if (node.tag === 'img' || node.tag === 'media') {
-    const key = node.image_key ?? node.file_key;
+  if (node.tag === 'media') {
+    const resource = mediaResource(node);
+    return resource ? resourcePlaceholder(resource, numberer) : '[视频]';
+  }
+  if (node.tag === 'img') {
+    const key = node.image_key;
     if (key && numberer) return `[图片 ${numberer.assign(`image:${key}`).num}]`;
     return '[图片]';
   }
   if (node.tag === 'file') {
-    const key = node.file_key;
-    const name = node.file_name ?? '';
-    if (key && numberer) {
-      const n = numberer.assign(`file:${key}`).num;
-      return name ? `[文件 ${n}: ${name}]` : `[文件 ${n}]`;
-    }
-    return name ? `[文件: ${name}]` : '[文件]';
+    const resource = fileResource(node);
+    if (resource) return resourcePlaceholder(resource, numberer, !!node.file_name);
+    return node.file_name ? `[文件: ${node.file_name}]` : '[文件]';
   }
   return '';
 }
@@ -763,11 +1355,28 @@ function joinPostNodeText(parts: string[]): string {
  *  instead of the raw {"file_key":...} JSON. */
 export const AUDIO_PLACEHOLDER = '[语音]';
 
-function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer): string {
+/** Authored text only: file names, media placeholders and forwarded content are
+ * resource metadata, not statements by the sender. Ordinary rendering is unchanged. */
+export function extractAuthoredMessageText(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions']): string {
+  if (msgType === 'text') return extractTextContent(msgType, rawContent, mentions ?? []);
+  if (msgType !== 'post') return '';
+  const { title, content } = resolvePostBody(JSON.parse(rawContent));
+  const body = content.map(paragraph => {
+    const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
+    return joinPostNodeText(nodes.filter(node => !['img', 'image', 'file', 'media', 'audio'].includes(node?.tag))
+      .map(node => renderPostNode(node)));
+  }).filter(Boolean).join('\n');
+  return title ? `${title}\n${body}` : body;
+}
+
+function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
   try {
     if (msgType === 'text') {
       const parsed = JSON.parse(rawContent);
-      return resolveMentions(parsed.text ?? rawContent, mentions);
+      const text = typeof parsed.text === 'string'
+        ? unwrapParagraphWrappedText(parsed.text)
+        : rawContent;
+      return resolveMentions(text, mentions, onMentionName);
     }
     if (msgType === 'post') {
       const parsed = JSON.parse(rawContent);
@@ -775,7 +1384,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       const body = content
         .map((paragraph: any[]) => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer)));
+          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer, onMentionName)));
         })
         .filter(Boolean)
         .join('\n');
@@ -788,16 +1397,14 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       } catch { /* fall through */ }
       return '[图片]';
     }
-    if (msgType === 'file') {
+    if (msgType === 'file' || msgType === 'media') {
       try {
         const p = JSON.parse(rawContent);
-        if (p.file_key && numberer) {
-          const n = numberer.assign(`file:${p.file_key}`).num;
-          return p.file_name ? `[文件 ${n}: ${p.file_name}]` : `[文件 ${n}]`;
-        }
-        return `[文件: ${p.file_name ?? 'unknown'}]`;
+        const resource = msgType === 'media' ? mediaResource(p) : fileResource(p);
+        if (resource) return resourcePlaceholder(resource, numberer, msgType === 'file' && !!p.file_name);
+        return msgType === 'media' ? '[视频]' : `[文件: ${p.file_name ?? 'unknown'}]`;
       } catch {
-        return '[文件]';
+        return msgType === 'media' ? '[视频]' : '[文件]';
       }
     }
     if (msgType === 'audio') {
@@ -806,14 +1413,17 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       return AUDIO_PLACEHOLDER;
     }
     if (msgType === 'interactive') {
-      return extractCardContent(rawContent, numberer);
+      return extractCardContent(rawContent, numberer, mentions, onMentionName);
     }
     if (msgType === 'merge_forward') {
       return '[合并转发消息]';
     }
-    return rawContent;
+    if (msgType === 'share_chat') {
+      return formatShareChatContent(rawContent);
+    }
+    return resolveMentions(rawContent, mentions, onMentionName);
   } catch {
-    return rawContent;
+    return resolveMentions(rawContent, mentions, onMentionName);
   }
 }
 
@@ -899,12 +1509,31 @@ function isSignedFormatBFooterLine(line: string): boolean {
   return inner !== null && (hasCurrentFooterMarker(inner) || hasExactMarkerMarkdown(inner));
 }
 
+/** The「工作流 ›」labels in every locale the entry is rendered in. */
+const WORKFLOW_SIDEBAR_ENTRY_LABELS: ReadonlySet<string> = new Set(Object.values(WORKFLOW_SIDEBAR_ENTRY_LABEL));
+
+/**
+ * The workflow sidebar entry botmux puts at the right end of a task card's
+ * signature row. The full card (Format B) keeps its element id; the
+ * simplified rendering (Format A) may not, so there the label has to match
+ * and any link it carries must be a workflow entry — a third-party button
+ * that merely shares the label but points elsewhere is kept.
+ */
+function isWorkflowSidebarEntryButton(el: any): boolean {
+  if (el?.element_id === WORKFLOW_SIDEBAR_ENTRY_ELEMENT_ID) return true;
+  const label = typeof el?.text === 'string' ? el.text : el?.text?.content;
+  if (typeof label !== 'string' || !WORKFLOW_SIDEBAR_ENTRY_LABELS.has(label.trim())) return false;
+  const url = buttonOpenUrl(el);
+  return url === undefined || isWorkflowSidebarEntryUrl(url);
+}
+
 /** Strict compatibility recognizer for Format A cards emitted before the
  * versioned marker existed. Recipient chrome is required; without it, the old
  * default-brand-only footer is indistinguishable from a real repository link. */
 function isMeaningfulFormatANode(node: unknown): boolean {
   if (!node || typeof node !== 'object') return false;
   const value = node as any;
+  if (value.tag === 'button' && isWorkflowSidebarEntryButton(value)) return false;
   if (value.tag === 'text') return typeof value.text === 'string' && value.text.trim().length > 0;
   return true;
 }
@@ -935,6 +1564,27 @@ function isLegacyFormatAFooterParagraph(paragraph: unknown[]): boolean {
   return sawAt && /^\s*·\s*(?:发送给：|Sent to:)\s*$/i.test(label);
 }
 
+/** A brand-empty Format A recipient paragraph can put the reserved marker AFTER
+ * its structured at nodes. Accept only an exact recipient label, at nodes, and
+ * one marker in the last meaningful paragraph; any prose or other node fails open. */
+function isRecipientOnlySignedFormatAFooterParagraph(paragraph: unknown[]): boolean {
+  const nodes = paragraph.filter(isMeaningfulFormatANode) as any[];
+  let label = '';
+  let sawAt = false;
+  let markerCount = 0;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string') return false;
+    const parts = node.text.split(REPLY_CARD_FOOTER_MARKER);
+    markerCount += parts.length - 1;
+    label += parts.join('');
+  }
+  return sawAt && markerCount === 1 && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
+}
+
 /** Strict compatibility recognizer for an old original-format footer line.
  * Grey styling plus exact default brand, locale label, and one or more native
  * mentions are all required; styling or the canonical URL alone proves
@@ -944,6 +1594,175 @@ function isLegacyFormatBFooterLine(line: string): boolean {
   if (inner === null) return false;
   return /^\s*\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)\s*·\s*(?:发送给：|Sent to:)\s*(?:<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*><\/at>\s*)+$/i
     .test(inner);
+}
+
+function isSignedReplyCardFooterElement(el: any): boolean {
+  const elementText = el?.text?.content ?? el?.content;
+  return el?.element_id === REPLY_CARD_FOOTER_ELEMENT_ID
+    && el?.tag === 'markdown'
+    && (el?.text_size === undefined || el?.text_size === 'notation' || el?.text_size === 'notation_small_v2')
+    && typeof elementText === 'string'
+    && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText));
+}
+
+const CARD_AT_TAG_RE = /<at\b[^>]*>/i;
+
+function cardStringHasMention(value: string, mentionKeys: ReadonlySet<string>): boolean {
+  // Any native <at> opening tag in card markdown is a mention shape. Match the
+  // same tag grammar as resolveMentions: both `id=` and `user_id=` attributes
+  // (quoted or bare) count, so a body mention in the user_id form fails open
+  // instead of being classified as footer-only.
+  if (CARD_AT_TAG_RE.test(value)) return true;
+  // Structured mention keys arrive verbatim in message.mentions[].key. The
+  // numeric Feishu keys keep their token boundary (@_user_1 must not match
+  // inside @_user_10); every other key is matched literally (custom keys may
+  // contain regex punctuation such as `@reviewer.+`).
+  for (const match of value.matchAll(/@_user_\d+/g)) {
+    if (mentionKeys.has(match[0])) return true;
+  }
+  for (const key of mentionKeys) {
+    if (!/^@_user_\d+$/.test(key) && value.includes(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an interactive card's only mentions live in a signed botmux reply
+ * footer. The receiver's open_id is deliberately NOT compared with ids inside
+ * the card: Lark scopes open_id per app, so those namespaces differ.
+ *
+ * This is intentionally conservative. Parse failures, unsigned footer-shaped
+ * content, and any native/placeholder mention outside the footer all fail open
+ * so explicit bot-to-bot dispatch keeps its existing routing.
+ */
+export function isFooterOnlyBotCardMention(message: {
+  message_type?: string;
+  msg_type?: string;
+  content?: string;
+  body?: { content?: string };
+  mentions?: Array<{ key?: string }>;
+} | null | undefined): boolean {
+  if ((message?.message_type ?? message?.msg_type) !== 'interactive') return false;
+  const rawContent = message?.content ?? message?.body?.content;
+  if (typeof rawContent !== 'string') return false;
+  let card: any;
+  try { card = JSON.parse(rawContent); } catch { return false; }
+  const rootElements = Array.isArray(card?.body?.elements)
+    ? card.body.elements
+    : Array.isArray(card?.elements) ? card.elements : undefined;
+  if (!rootElements) return false;
+
+  const mentionKeys = new Set((message?.mentions ?? [])
+    .map(mention => mention?.key)
+    .filter((key): key is string => typeof key === 'string' && key.length > 0));
+  let footerMention = false;
+  let bodyMention = false;
+  const noteString = (value: string, inFooter: boolean) => {
+    if (!cardStringHasMention(value, mentionKeys)) return;
+    if (inFooter) footerMention = true;
+    else bodyMention = true;
+  };
+  const visit = (value: unknown, inFooter = false, legacyFooterAtTail = false): void => {
+    if (typeof value === 'string') {
+      if (inFooter) {
+        noteString(value, true);
+        return;
+      }
+      const lines = value.split(/\r\n?|\n/);
+      let lastLine = lines.length - 1;
+      while (lastLine >= 0 && !lines[lastLine]!.trim()) lastLine--;
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index]!;
+        const signedFooter = isSignedFormatBFooterLine(line)
+          || (legacyFooterAtTail && index === lastLine && isLegacyFormatBFooterLine(line));
+        noteString(line, signedFooter);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) {
+        visit(value[index], inFooter, legacyFooterAtTail && index === value.length - 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const element = value as any;
+    if (element.tag === 'at') {
+      if (inFooter) footerMention = true;
+      else bodyMention = true;
+      return;
+    }
+    if (isSignedReplyCardFooterElement(element)) {
+      // The signed footer element is wholly botmux footer chrome: the exact
+      // element id plus the reserved marker and notation text size are the same
+      // proof the prompt-strip path uses. The marker position varies with the
+      // footer parts — brand+recipients puts it before the recipients, while a
+      // brand-empty recipient-only footer renders `Sent to: <at…>` followed by
+      // the marker. Splitting at the marker would count that trailing recipient
+      // <at> as a body mention and bypass footer-only suppression (review R2 #4).
+      const footerContent = element.text?.content ?? element.content;
+      noteString(typeof footerContent === 'string' ? footerContent : '', true);
+      for (const [key, child] of Object.entries(element)) {
+        if (key !== 'content' && key !== 'text') visit(child, true);
+      }
+      return;
+    }
+    for (const [key, child] of Object.entries(element)) {
+      visit(child, inFooter, legacyFooterAtTail && (key === 'content' || key === 'text'));
+    }
+  };
+
+  const isApiFormat = rootElements.length > 0 && Array.isArray(rootElements[0]);
+  if (isApiFormat) {
+    let lastMeaningfulParagraphIndex = -1;
+    for (let i = rootElements.length - 1; i >= 0; i--) {
+      const candidate = rootElements[i];
+      if (Array.isArray(candidate) && candidate.some(isMeaningfulFormatANode)) {
+        lastMeaningfulParagraphIndex = i;
+        break;
+      }
+    }
+    for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
+      const paragraph = rootElements[paragraphIndex];
+      if (!Array.isArray(paragraph)) {
+        visit(paragraph);
+        continue;
+      }
+      // Multiple reserved markers make the paragraph's signed span ambiguous.
+      // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
+      // re-sign a trailing at even after the strict recognizer rejected it.
+      const markerCount = paragraph.reduce((count, node) => count + (
+        typeof node?.text === 'string' ? node.text.split(REPLY_CARD_FOOTER_MARKER).length - 1 : 0
+      ), 0);
+      if (markerCount > 1) {
+        visit(paragraph);
+        continue;
+      }
+      if (paragraphIndex === lastMeaningfulParagraphIndex
+        && (isLegacyFormatAFooterParagraph(paragraph) || isRecipientOnlySignedFormatAFooterParagraph(paragraph))) {
+        visit(paragraph, true);
+        continue;
+      }
+      let inSignedFooter = false;
+      for (const node of paragraph) {
+        if (!inSignedFooter && node?.tag === 'text' && hasCurrentFooterMarker(node.text)) {
+          const markerAt = node.text.indexOf(REPLY_CARD_FOOTER_MARKER);
+          noteString(node.text.slice(0, markerAt), false);
+          noteString(node.text.slice(markerAt + REPLY_CARD_FOOTER_MARKER.length), true);
+          inSignedFooter = true;
+          continue;
+        }
+        if (!inSignedFooter && node?.tag === 'a' && isBotmuxFooterMarkerAnchor(node.href, node.text)) {
+          inSignedFooter = true;
+          continue;
+        }
+        visit(node, inSignedFooter);
+      }
+    }
+  } else {
+    visit(rootElements, false, true);
+  }
+  return footerMention && !bodyMention;
 }
 
 function extractRenderedCardContent(rawContent: string): string | undefined {
@@ -970,9 +1789,9 @@ function extractRenderedCardContent(rawContent: string): string | undefined {
  * This is similar to post message body.  We also handle the original card JSON
  * (header/config/elements with tag objects) for locally-cached cards.
  */
-export function extractCardContent(rawContent: string, numberer?: ImgNumberer): string {
+export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions'], onMentionName?: (name: string) => void): string {
   const rendered = extractRenderedCardContent(rawContent);
-  if (rendered !== undefined) return rendered;
+  if (rendered !== undefined) return resolveMentions(rendered, mentions, onMentionName);
 
   try {
     const card = JSON.parse(rawContent);
@@ -980,7 +1799,19 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
     // Pre-resolved merged text injected by resolveMergedCardContent (the
     // A+B union for complex cards). Return it verbatim so the merge flows
     // through both parseEventMessage (live) and parseApiMessage (history).
-    if (typeof card[RESOLVED_TEXT_KEY] === 'string') return card[RESOLVED_TEXT_KEY];
+    if (typeof card[RESOLVED_TEXT_KEY] === 'string') {
+      const mergedText = card[RESOLVED_TEXT_KEY] as string;
+      // A/B merging preserves this renderer-produced name metadata alongside
+      // the text. Only names still visible in the selected merged text count.
+      if (Array.isArray(card[RESOLVED_MENTION_NAMES_KEY])) {
+        for (const value of card[RESOLVED_MENTION_NAMES_KEY]) {
+          if (typeof value !== 'string' || !value.trim()) continue;
+          const name = value.trim();
+          if (mergedText.includes(`@${name}`)) onMentionName?.(name);
+        }
+      }
+      return resolveMentions(mergedText, mentions, onMentionName);
+    }
 
     // Template-based card — no inline content to extract
     if (card.type === 'template') {
@@ -1000,6 +1831,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
     for (const tagText of extractCardHeaderTagTexts(card.header)) {
       parts.push(`[标签: ${tagText}]`);
     }
+    const linkUrl = cardLinkUrl(card.card_link);
+    if (linkUrl) parts.push(`[卡片链接: ${linkUrl}]`);
 
     // v2 cards nest elements under `body`; fall back to legacy top-level.
     const rootElements = Array.isArray(card.body?.elements)
@@ -1036,6 +1869,15 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
           for (const node of paragraph) {
             if (inSignedFooter) continue;
             if (node.tag === 'text') {
+              const visibleText = typeof node.text === 'string'
+                ? stripTrailingGroupContextCardPurposeMarker(node.text)
+                : node.text;
+              if (visibleText !== node.text
+                && (hasTrailingGroupContextMediaPurposeMarker(node.text)
+                  || paragraphIndex !== lastMeaningfulParagraphIndex || paragraphIndex === 0)) {
+                if (visibleText) textNodes.push(visibleText);
+                continue;
+              }
               if (hasCurrentFooterMarker(node.text)) {
                 textNodes.push(node.text.slice(0, node.text.indexOf(REPLY_CARD_FOOTER_MARKER)));
                 inSignedFooter = true;
@@ -1060,7 +1902,10 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
               if (t && t === node.href) textNodes.push(t);
               else textNodes.push(node.href && t ? `${t}(${node.href})` : (t || node.href || ''));
             }
-            else if (node.tag === 'at') textNodes.push(`@${node.user_name ?? 'unknown'}`);
+            else if (node.tag === 'at') {
+              if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+              textNodes.push(`@${node.user_name ?? 'unknown'}`);
+            }
             else if (node.tag === 'img' || node.tag === 'image') {
               const k = node.image_key ?? node.img_key;
               if (k) textNodes.push(imgLabel(k));
@@ -1070,6 +1915,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
               // via the Format A list view WITHOUT a resolve pass, so dropping
               // the URL here would lose button links on that main path.
               if (isBotmuxCallbackButton(node)) continue;
+              if (isWorkflowSidebarEntryButton(node)) continue;
               const btnText = typeof node.text === 'string' ? node.text : node.text?.content;
               if (btnText) {
                 const url = buttonOpenUrl(node);
@@ -1081,6 +1927,9 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
               if (ph) buttons.push(`[输入框: ${ph}]`);
             }
             else if (node.tag === 'select_static' || node.tag === 'multi_select_static' || node.tag === 'overflow') {
+              // botmux's own callback controls (reply-card menu/model picker,
+              // effort/config selects) are pure UI chrome — drop them.
+              if (isBotmuxCallbackButton(node)) continue;
               const ph = typeof node.placeholder === 'string' ? node.placeholder : node.placeholder?.content;
               const opts = Array.isArray(node.options)
                 ? node.options.map((o: any) => (typeof o.text === 'string' ? o.text : o.text?.content)).filter(Boolean)
@@ -1139,7 +1988,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
       }
     }
     const cleaned = visibleParts.join('\n');
-    return cleaned || '[卡片]';
+    return resolveMentions(cleaned || '[卡片]', mentions, onMentionName);
   } catch {
     return '[卡片]';
   }
@@ -1149,6 +1998,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer): 
 
 /** Sentinel key carrying pre-merged card text through extractCardContent. */
 const RESOLVED_TEXT_KEY = '__botmux_card_text__';
+/** Renderer-produced names surviving beside the merged card text. */
+const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
 
 /**
  * Marker for sub-cards Lark renders only client-side (collapsible panels,
@@ -1158,9 +2009,39 @@ const RESOLVED_TEXT_KEY = '__botmux_card_text__';
  */
 export const CARD_EMBEDDED_PLACEHOLDER = '[卡片内嵌组件，需在飞书客户端展开查看]';
 
-/** Wrap merged text so extractCardContent returns it verbatim downstream. */
-export function wrapResolvedCardText(text: string): string {
-  return JSON.stringify({ [RESOLVED_TEXT_KEY]: text });
+/**
+ * True when the text carries **no information beyond "an attachment was sent"**
+ * — i.e. it is nothing but bare placeholders emitted by the renderers above.
+ *
+ * Only the *bare* forms count as zero-information. A placeholder that carries
+ * real text — `[文件 1: 季度汇报.pdf]`, `[图片 2: 报警前30分钟同比]` (see
+ * {@link withImgAlt}), `[卡片: 发布单 #123]`, `[标签: P0]`, `[输入框: 收件人]`,
+ * or a button's own `[确认发布]` — is deliberately NOT stripped: that text is
+ * the whole point, and for an attachment-only message it is the only thing
+ * worth naming the chat after.
+ *
+ * Used as the AI-title gate for session groups: feeding `[图片 1]` to the
+ * titler yields a confident-but-content-free name ("图片内容分析请求") and,
+ * because a successful rename sets `titled` (see `markSessionGroupTitled`),
+ * permanently closes both the birth and the heal gate. Skipping instead leaves
+ * the group on its placeholder name until the user's next real message — ugly
+ * for a moment, but self-healing rather than wrong forever.
+ *
+ * ⚠️ Coupled to the placeholder literals rendered in this file (`renderPostNode`,
+ * `extractTextContent`, `extractCardContent` and {@link CARD_EMBEDDED_PLACEHOLDER}).
+ * Adding a new zero-information placeholder means adding it here too.
+ */
+export function isPlaceholderOnlyText(text: string): boolean {
+  if (!text.trim()) return false;
+  const stripped = text
+    // Media placeholders carry no authored text, including numbered videos.
+    .replace(/\[(?:图片|文件|视频|语音|卡片)(?:\s+\d+)?\]/g, '')
+    .replace(/\[卡片 \(模板\)\]/g, '')
+    .replace(/\[合并转发消息\]/g, '')
+    .replace(/\[分享群名片(?:\s*\(chat_id:[^)]*\))?\]/g, '')
+    .replaceAll(CARD_EMBEDDED_PLACEHOLDER, '')
+    .trim();
+  return stripped === '';
 }
 
 /** Strip inline markup (font/text_tag tags, bold markers) but keep text,
@@ -1177,6 +2058,13 @@ function normalizeForDedup(s: string): string {
     .replace(/\((https?:[^)]+)\)/g, '')         // (https://…) link targets
     .replace(/\s+/g, '')
     .replace(/[，,：:。.\[\]()（）|/、]/g, '');
+}
+
+/** Extract the URL from a renderer-emitted card-link metadata line. The line
+ *  shape is deliberately narrow so arbitrary A body links are never mistaken
+ *  for card_link metadata. */
+function cardLinkFromLine(line: string): string | undefined {
+  return line.trim().match(/^\[卡片链接: (\S+)\]$/)?.[1];
 }
 
 /** Find the value Format A rendered for a `label:` field — the text after the
@@ -1218,9 +2106,13 @@ export function mergeCardText(textA: string, textB: string): string {
   // representations. B remains authoritative for the single card title, while
   // tags are an exact-value union: if B renders one tag and A renders a second,
   // neither fact may disappear merely because both share the same metadata kind.
-  const metadataKind = (line: string): 'card' | 'tag' | undefined => {
+  // card_link is the same shape of fact: only Format A carries it, so preserve
+  // that exact field when B has no link for the same card — and never promote
+  // arbitrary URLs from A's body text into link metadata.
+  const metadataKind = (line: string): 'card' | 'tag' | 'link' | undefined => {
     if (/^\[卡片(?::[^\]]+)?\]$/.test(line.trim())) return 'card';
     if (/^\[标签:[^\]]+\]$/.test(line.trim())) return 'tag';
+    if (cardLinkFromLine(line) !== undefined) return 'link';
     return undefined;
   };
   const bHasCardMetadata = baseLines.some(line => metadataKind(line) === 'card');
@@ -1230,6 +2122,11 @@ export function mergeCardText(textA: string, textB: string): string {
       .map(normalizeForDedup)
       .filter(Boolean),
   );
+  const bLinkMetadata = new Set(
+    baseLines
+      .map(cardLinkFromLine)
+      .filter((url): url is string => url !== undefined),
+  );
   const seenMetadata = new Set<string>();
   const missingMetadata = a.split('\n').filter(line => {
     const kind = metadataKind(line);
@@ -1237,6 +2134,7 @@ export function mergeCardText(textA: string, textB: string): string {
     const key = normalizeForDedup(line);
     if (kind === 'card' && bHasCardMetadata) return false;
     if (kind === 'tag' && bTagMetadata.has(key)) return false;
+    if (kind === 'link' && bLinkMetadata.has(cardLinkFromLine(line)!)) return false;
     if (!key || seenMetadata.has(key)) return false;
     seenMetadata.add(key);
     return true;
@@ -1257,6 +2155,7 @@ export function mergeCardText(textA: string, textB: string): string {
   });
   const missingCards = missingMetadata.filter(line => metadataKind(line) === 'card');
   const missingTags = missingMetadata.filter(line => metadataKind(line) === 'tag');
+  const missingLinks = missingMetadata.filter(line => metadataKind(line) === 'link');
   if (missingCards.length > 0) filled.unshift(...missingCards);
   if (missingTags.length > 0) {
     let lastCardIndex = -1;
@@ -1264,6 +2163,13 @@ export function mergeCardText(textA: string, textB: string): string {
       if (metadataKind(filled[index]) === 'card') lastCardIndex = index;
     }
     filled.splice(lastCardIndex + 1, 0, ...missingTags);
+  }
+  if (missingLinks.length > 0) {
+    let lastMetadataIndex = -1;
+    for (let index = 0; index < filled.length; index++) {
+      if (metadataKind(filled[index])) lastMetadataIndex = index;
+    }
+    filled.splice(lastMetadataIndex + 1, 0, ...missingLinks);
   }
 
   // One honest marker if A carried sub-cards Lark only renders client-side.
@@ -1277,31 +2183,44 @@ export function mergeCardText(textA: string, textB: string): string {
  * by BOTH the live event path and `botmux history` so a single message_id
  * resolves identically everywhere. Returns null when neither representation
  * could be fetched (caller keeps whatever it already had).
+ * `requestOptions` applies the same caller deadline/cancellation to both reads.
  */
 export async function resolveMergedCardContent(
-  larkAppId: string, messageId: string, numberer?: ImgNumberer,
-): Promise<{ text: string; structuredContent: string; resources: MessageResource[] } | null> {
+  larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
+  readDetail: typeof getMessageDetail = getMessageDetail,
+): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; renderedMentionNames: string[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
-    getMessageDetail(larkAppId, messageId, { userCardContent: false }).catch(() => null),
-    getMessageDetail(larkAppId, messageId, { userCardContent: true }).catch(() => null),
+    readDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
+    readDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
   ]);
   const aContent = aRes?.items?.[0]?.body?.content;
   const bContent = bRes?.items?.[0]?.body?.content;
   if (!aContent && !bContent) return null;
   const structuredContent = (bContent ?? aContent)!;
+  const structuredMessage = bContent != null ? bRes?.items?.[0] : aRes?.items?.[0];
+  const updateTime = Number(structuredMessage?.update_time);
   // Resources BEFORE text so the shared numberer assigns [图片 N] in attachment
   // order and the text extraction below reuses those numbers (same ordering
   // contract as parseEventMessage / buildForwardedTree). Callers that don't
   // pass a numberer are unaffected (fresh internal one, unnumbered text).
   const resources = extractResources('interactive', structuredContent, numberer);
-  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer) : '';
-  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer) : '';
+  const namesA: string[] = [];
+  const namesB: string[] = [];
+  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, undefined, name => { namesA.push(name); }) : '';
+  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, undefined, name => { namesB.push(name); }) : '';
   const merged = mergeCardText(textA, textB);
   if (!merged) return null;
+  // mergeCardText uses B as the base whenever B has meaningful content. A-only
+  // names are retained only when A is the actual selected source; never lend a
+  // discarded A mention to literal text that survived from B (or vice versa).
+  const selectedNames = textB.trim() && !isPureCardUpgradeFallback(textB) ? namesB : namesA;
+  const renderedMentionNames = selectedNames.filter(name => merged.includes(`@${name.trim()}`));
   // Carry the structured card JSON (B preferred) alongside the merged text so
   // resource extraction (image_key/file_key) keeps working — extractResources
   // walks elements/body, extractCardContent short-circuits on the text key.
-  return { text: merged, structuredContent, resources };
+  return { text: merged, structuredContent, resources,
+    renderedMentionNames: [...new Set(renderedMentionNames.map(name => name.trim()).filter(Boolean))],
+    ...(Number.isFinite(updateTime) && updateTime > 0 ? { updateTime } : {}) };
 }
 
 /**
@@ -1311,14 +2230,22 @@ export async function resolveMergedCardContent(
  * Falls back to local user_dsl unwrap if the REST merge yields nothing. Shared
  * by the live daemon path so forwarded cards reach the model fully parsed.
  */
-export async function resolveEventCard(data: RawEventData, larkAppId: string): Promise<void> {
-  let resolved: { text: string; structuredContent: string } | null = null;
+export async function resolveEventCard(
+  data: RawEventData,
+  larkAppId: string,
+  readDetail: typeof getMessageDetail = getMessageDetail,
+): Promise<void> {
+  let resolved: Awaited<ReturnType<typeof resolveMergedCardContent>> = null;
   try {
-    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id);
+    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail);
   } catch { /* fall through to local unwrap */ }
   if (resolved) {
     const structured = (() => { try { return JSON.parse(resolved!.structuredContent); } catch { return {}; } })();
-    data.message.content = JSON.stringify({ ...structured, [RESOLVED_TEXT_KEY]: resolved.text });
+    data.message.content = JSON.stringify({ ...structured,
+      [RESOLVED_TEXT_KEY]: resolved.text,
+      [RESOLVED_MENTION_NAMES_KEY]: resolved.renderedMentionNames,
+    });
+    if (resolved.updateTime !== undefined) data.message.update_time = String(resolved.updateTime);
     return;
   }
   unwrapUserDsl(data);
@@ -1343,10 +2270,13 @@ function firstNonEmptyString(...candidates: unknown[]): string | undefined {
  *  in extractElementText.
  *
  *  Primary detection is the egress-stamped ownership marker
- *  (callback-button-marker.ts). This wordlist is the LEGACY fallback for
- *  cards sent by pre-marker builds (chat history is long-lived), covering
- *  every action dispatched by card-handler as of the fix — it is frozen;
- *  new botmux buttons rely on the marker, not on growing this list.
+ *  (callback-button-marker.ts). This wordlist is a defense-in-depth fallback
+ *  for two cases: cards still in chat history that were sent by pre-marker
+ *  builds (history is long-lived), and any delivery path that fails to stamp
+ *  the egress marker. It covers every action dispatched by card-handler; when
+ *  adding a new internal control that can traverse an unstamped path, register
+ *  it here (with a parser test asserting it does not leak), do not rely on the
+ *  marker alone.
  *  Third-party cards' buttons (Argos 确认/创建群组…) stay: they carry no
  *  marker and their `value` never uses botmux's action vocabulary. */
 const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
@@ -1354,10 +2284,12 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'close', 'disconnect', 'export_text', 'get_write_link', 'open_local_cli',
   'open_local_terminal', 'refresh_screenshot', 'restart', 'resume',
   'retry_last_task', 'takeover', 'term_action', 'toggle_display',
-  'toggle_stream', 'tui_keys', 'tui_text_input', 'voice_summary',
+  'toggle_stream', 'toggle_keys_panel', 'pin_more_actions',
+  'tui_keys', 'tui_text_input', 'voice_summary',
+  'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
   // pendingRepo gates
   'repo_manual_submit', 'repo_worktree_submit', 'skip_repo',
-  'worktree_toggle_mode',
+  'worktree_toggle_mode', 'repo_rebuild_worktree',
   // config / grant / relay cards
   'config_toggle', 'config_set', 'config_quota', 'config_quota_open',
   'config_quota_save', 'config_text_open', 'config_text_save',
@@ -1366,6 +2298,9 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   // host-overload alert + codex notifier cards
   'overload_noop', 'overload_clean_stopped', 'overload_suspend_idle',
   'codex_notifier_continue', 'codex_notifier_open_app',
+  // tmux upgrade owner card
+  'tmux_upgrade_run', 'tmux_upgrade_switch_now', 'tmux_upgrade_switch_idle',
+  'tmux_upgrade_switch_idle_cancel', 'tmux_upgrade_noop',
 ]);
 
 /** True when the button is one of botmux's own callback buttons. Primary
@@ -1475,11 +2410,23 @@ function extractCardHeaderTagTexts(header: unknown): string[] {
   return result;
 }
 
+/** Exact card_link URL (Lark's share/article card root field). Reads only the
+ *  documented four-endpoint object — never scans arbitrary element JSON — and
+ *  returns the first non-empty platform value, so a card whose default `url`
+ *  is empty still keeps a usable link with its original query string intact.
+ *  Exported so merge-forward's recovery pass uses the same four-endpoint rule
+ *  instead of duplicating it. */
+export function cardLinkUrl(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const link = value as Record<string, unknown>;
+  return firstNonEmptyString(link.url, link.pc_url, link.android_url, link.ios_url);
+}
+
 /** Newlines become `<br>` so a single value cannot split the reconstructed
  *  table into extra rows. */
 function cardTableCellText(value: unknown): string {
   const text = nestedCardText(value);
-  return (text ?? '')
+  return stripTrailingGroupContextCardPurposeMarker(text ?? '')
     .replace(/\r\n?/g, '\n')
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
@@ -1526,6 +2473,25 @@ function extractElementImages(el: any, resources: MessageResource[], pushIfNew: 
     pushIfNew(resources, { type: 'image', key, name: `${key}.jpg` });
   }
 
+  // `botmux send --images` keeps ordinary full-width/inline images inside a
+  // Markdown element as `![alt](img_vN_...)`.  Feishu does not always promote
+  // those tokens to native `img` nodes on readback, so native-node-only
+  // extraction made `quoted` render the image while returning resources: [].
+  // Reuse the outbound Markdown parser so code examples and escaped syntax do
+  // not become fake downloadable attachments.
+  if (tag === 'markdown' || tag === 'md' || tag === 'lark_md') {
+    const markdown = typeof el.content === 'string'
+      ? el.content
+      : typeof el.text === 'string'
+        ? el.text
+        : typeof el.text?.content === 'string'
+          ? el.text.content
+          : '';
+    for (const markdownKey of extractFeishuCardMarkdownImageKeys(markdown)) {
+      pushIfNew(resources, { type: 'image', key: markdownKey, name: `${markdownKey}.jpg` });
+    }
+  }
+
   // div.extra can contain an image
   if (el.extra) extractElementImages(el.extra, resources, pushIfNew);
 
@@ -1551,20 +2517,16 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // The public element id alone is not ownership proof: third-party cards may
   // collide with it. New botmux footers carry the id plus the reserved text
   // marker; legacy cards carry the exact reserved link marker.
+  if (isSignedReplyCardFooterElement(el)) return;
   const elementText = el.text?.content ?? el.content;
-  if (
-    el.element_id === REPLY_CARD_FOOTER_ELEMENT_ID
-    && tag === 'markdown'
-    && (
-      el.text_size === undefined
-      || el.text_size === 'notation'
-      || el.text_size === 'notation_small_v2'
-    )
-    && typeof elementText === 'string'
-    && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText))
-  ) {
-    return;
-  }
+
+  // The「下一步」row is navigation chrome like the footer: its button is a
+  // stamped botmux callback (dropped below) and its label is not reply text.
+  if (el.element_id === NEXT_STEP_ELEMENT_ID && (tag === 'column_set' || tag === 'form')) return;
+  // The「本轮回顾」panel restates the turn for a person who stepped away; a
+  // bot reading the card gets the reply itself, not a summary of it.
+  if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
+  if (isTaskProgressElementId(el.element_id)) return;
 
   // Promoted H1/H2 heading widgets: Lark strips `text_size` when a message is
   // read back, so the ATX prefix is rebuilt from the element id (the only
@@ -1573,7 +2535,9 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   if (tag === 'markdown' && typeof el.element_id === 'string') {
     const idMatch = REPLY_CARD_HEADING_ELEMENT_ID_RE.exec(el.element_id);
     if (idMatch) {
-      const heading = (typeof elementText === 'string' ? elementText : nestedCardText(el))?.trim();
+      const heading = stripTrailingGroupContextCardPurposeMarker(
+        (typeof elementText === 'string' ? elementText : nestedCardText(el)) ?? '',
+      ).trim();
       if (heading) {
         parts.push(`${'#'.repeat(Number(idMatch[1]))} ${heading}`);
         return;
@@ -1584,7 +2548,12 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // div / markdown / plain_text blocks
   if (tag === 'div' || tag === 'markdown' || tag === 'plain_text') {
     const text = el.text?.content ?? el.content;
-    if (text) parts.push(text);
+    if (text) {
+      const visibleText = typeof text === 'string'
+        ? stripTrailingGroupContextCardPurposeMarker(text)
+        : text;
+      if (visibleText) parts.push(visibleText);
+    }
   }
 
   if (tag === 'table') {
@@ -1611,6 +2580,8 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // botmux's own callback buttons (🔊 语音总结 …) are dropped entirely.
   if (tag === 'button') {
     if (isBotmuxCallbackButton(el)) return;
+    // The workflow sidebar entry is signature-row navigation, like the footer.
+    if (isWorkflowSidebarEntryButton(el)) return;
     const btnText = typeof el.text === 'string' ? el.text : el.text?.content;
     if (btnText) {
       const url = buttonOpenUrl(el);
@@ -1625,7 +2596,10 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   }
 
   // select / multi-select / overflow — surface placeholder + selectable
-  // options so the choices the card offers aren't lost.
+  // options so the choices the card offers aren't lost. botmux's own callback
+  // controls (reply card menu/model picker, effort/config selects) are dropped.
+  if ((tag === 'select_static' || tag === 'multi_select_static' || tag === 'overflow')
+    && isBotmuxCallbackButton(el)) return;
   if (tag === 'select_static' || tag === 'multi_select_static' || tag === 'overflow') {
     const ph = el.placeholder?.content;
     const opts = Array.isArray(el.options)
@@ -1640,7 +2614,8 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // alt is often the only machine-readable description of what the image shows.
   if (tag === 'img' || tag === 'image') {
     const k = el.image_key ?? el.img_key;
-    const alt = (typeof el.alt === 'string' ? el.alt : el.alt?.content)?.trim();
+    const rawAlt = typeof el.alt === 'string' ? el.alt : el.alt?.content;
+    const alt = typeof rawAlt === 'string' ? stripTrailingGroupContextCardPurposeMarker(rawAlt).trim() : undefined;
     if (k) parts.push(alt ? withImgAlt(imgLabel(k), alt) : imgLabel(k));
   }
 

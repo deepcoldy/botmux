@@ -25,6 +25,15 @@
  * BOTMUX_LARK_GATE_CIRCUIT_PROBE_INTERVAL_MS。
  */
 import { logger } from '../../utils/logger.js';
+import {
+  LARK_CODE_CHAT_RATE_LIMITED,
+  LARK_CODE_FREQUENCY_LIMITED,
+  LARK_CODE_MESSAGE_BEING_SENT,
+  extractLarkBusinessCode,
+} from './lark-errors.js';
+
+// 规范实现已迁到 lark-errors.ts；此处保留再导出，老 import 路径（content-audit、测试）不变。
+export { extractLarkBusinessCode };
 
 export interface LarkGateConfig {
   /** token bucket 填充速率（req/s），默认 15。 */
@@ -45,8 +54,32 @@ export interface LarkGateConfig {
   circuitProbeIntervalMs: number;
 }
 
-/** 瞬时 Lark 业务码：即使 HTTP 4xx 也值得重试（频控/后端抖动）。 */
-const TRANSIENT_LARK_CODES = new Set([230049, 230020, 99991400]);
+/**
+ * Feishu business error codes that mean "the request is transient — retry
+ * later", per the official IM v1 send/reply error table + frequency-control
+ * guide (codex P1-3). These must be retryable EVEN when the HTTP status is a
+ * 4xx (some legacy freq-control surfaces as HTTP 400) or a 2xx-body business
+ * error — otherwise a same-uuid partial-success convergence (the second request
+ * arriving while the first is still "being sent") is wrongly given up on.
+ *
+ *   230049  the message is being sent — official "please retry"
+ *   230020  message API per-chat rate limit
+ *   99991400 generic OpenAPI frequency control (modern = HTTP 429, legacy = 400)
+ *
+ * NOT included: 11232 / 11233 are the old V4 message API; the current im.v1
+ * create/reply path never returns them, so mixing them in would only widen the
+ * whitelist without cause.
+ *
+ * Rate-limit codes (99991400 / HTTP 429) ideally honour `x-ogw-ratelimit-reset`
+ * as the retry delay — the broker's short fixed backoff can't outlast a long
+ * official reset window. Plumbing that through AskDispatchError.retryAfterMs is
+ * a follow-up (see PR notes); 230049/230020 converge within the short backoff.
+ */
+export const TRANSIENT_LARK_CODES: ReadonlySet<number> = new Set([
+  LARK_CODE_MESSAGE_BEING_SENT,
+  LARK_CODE_CHAT_RATE_LIMITED,
+  LARK_CODE_FREQUENCY_LIMITED,
+]);
 
 function positiveFinite(raw: string | undefined, fallback: number): number {
   if (raw == null || raw.trim() === '') return fallback;
@@ -167,20 +200,6 @@ export function __testOnly_resetLarkGate(): void {
 
 // ─── 错误分类（镜像 ask-card.classifyAskDispatchError，自包含） ────────────────
 
-/** 提取 Lark 业务码：axios response.data.code / 顶层 code / 消息尾部 (code: NNN)。 */
-function extractLarkBusinessCode(err: unknown): number | undefined {
-  const e = err as {
-    response?: { data?: { code?: number } };
-    code?: unknown;
-    message?: string;
-  } | null | undefined;
-  const structured = e?.response?.data?.code ?? e?.code;
-  if (typeof structured === 'number' && Number.isFinite(structured)) return structured;
-  const message = typeof e?.message === 'string' ? e.message : '';
-  const m = /\(code:\s*(\d+)\)/.exec(message);
-  return m ? Number(m[1]) : undefined;
-}
-
 /**
  * 判断错误是否值得重试：
  *   - 命中 TRANSIENT_LARK_CODES 的业务码 → 重试（即使 HTTP 4xx）
@@ -212,24 +231,27 @@ export function isRetryableLarkError(err: unknown): boolean {
 }
 
 /** 从 Retry-After / x-ogw-ratelimit-reset 头解析等待 ms（头值单位为秒）。 */
-function retryAfterHeaderMs(err: unknown): number | undefined {
+export function larkRetryAfterMs(err: unknown): number | undefined {
   const e = err as {
     response?: { headers?: Record<string, unknown> };
     headers?: Record<string, unknown>;
   } | null | undefined;
   const headers = e?.response?.headers ?? e?.headers;
   if (!headers) return undefined;
-  const raw = headers['retry-after'] ?? headers['Retry-After']
-    ?? headers['x-ogw-ratelimit-reset'] ?? headers['X-Ogw-Ratelimit-Reset'];
-  if (raw == null) return undefined;
-  const seconds = Number(raw);
-  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
-  return seconds * 1000;
+  let waitMs = 0;
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (key !== 'retry-after' && key !== 'x-ogw-ratelimit-reset') continue;
+    if (typeof value !== 'number' && typeof value !== 'string') continue;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds > 0) waitMs = Math.max(waitMs, seconds * 1000);
+  }
+  return waitMs || undefined;
 }
 
 function computeBackoffMs(cfg: LarkGateConfig, attempt: number, err: unknown): number {
   const base = Math.min(cfg.retryBaseMs * 2 ** attempt, cfg.retryMaxMs);
-  const headerMs = retryAfterHeaderMs(err);
+  const headerMs = larkRetryAfterMs(err);
   if (headerMs === undefined) return base;
   return Math.min(Math.max(base, headerMs), cfg.retryMaxMs * 4);
 }
@@ -328,32 +350,63 @@ function recordFailure(
  * 失败且可重试 → 指数退避（尊重 Retry-After 头）后重试；不可重试或重试耗尽 →
  * 累计失败计数（可能触发熔断）并抛原始错误。
  *
- * 不传 signal 的调用方行为与直接调用 fn 完全一致（除限流/重试引入的延迟外）。
+ * 不传 signal / retryMaxAttempts 的调用方行为与直接调用 fn 完全一致（除限流/重试引入的延迟外）。
+ * retryMaxAttempts 用于有外部使用次数预算的操作按调用覆盖全局重试上限。
  */
+const gatePriorAttemptErrors = new WeakMap<object, readonly unknown[]>();
+
+/**
+ * Return earlier retryable attempt errors observed inside the same
+ * `executeWithLarkGate` call before `err` terminated the loop (e.g. Attempt #0
+ * hit HTTP 500 `code=2200` after server-side commit, then Attempt #1 hit
+ * `LarkCircuitOpenError`, `TOPIC_SEND_CHECK_FAILED`, or `beforeWrite`).
+ */
+export function getLarkGatePriorAttemptErrors(err: unknown): readonly unknown[] {
+  if (!err || typeof err !== 'object') return [];
+  return gatePriorAttemptErrors.get(err) ?? [];
+}
+
+function attachPriorAttemptErrors(err: unknown, priorAttemptErrors: readonly unknown[]): void {
+  if (priorAttemptErrors.length === 0 || !err || typeof err !== 'object') return;
+  if (!gatePriorAttemptErrors.has(err)) {
+    gatePriorAttemptErrors.set(err, Object.freeze([...priorAttemptErrors]));
+  }
+}
+
 export async function executeWithLarkGate<T>(
   larkAppId: string,
   op: string,
   fn: () => Promise<T>,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; retryMaxAttempts?: number; singleAttempt?: boolean },
 ): Promise<T> {
   const cfg = resolveLarkGateConfig();
   const signal = options?.signal;
+  const retryMaxAttempts = options?.retryMaxAttempts ?? cfg.retryMaxAttempts;
+  const priorAttemptErrors: unknown[] = [];
   let attempt = 0;
+  const throwWithHistory = (err: unknown): never => {
+    attachPriorAttemptErrors(err, priorAttemptErrors);
+    throw err;
+  };
   for (;;) {
-    if (signal?.aborted) throw gateAbortError(signal);
+    if (signal?.aborted) throwWithHistory(gateAbortError(signal));
     const now = Date.now();
     const circuit = getCircuit(larkAppId);
     if (circuit.status === 'open') {
       if (now - circuit.openedAtMs < cfg.circuitProbeIntervalMs) {
-        throw new LarkCircuitOpenError(larkAppId, circuit.openedAtMs);
+        throwWithHistory(new LarkCircuitOpenError(larkAppId, circuit.openedAtMs));
       }
       circuit.status = 'half-open';
     }
-    await acquireToken(larkAppId, op, cfg, signal);
+    try {
+      await acquireToken(larkAppId, op, cfg, signal);
+    } catch (tokenErr) {
+      throwWithHistory(tokenErr);
+    }
     // acquireToken 的 await 会让出事件循环——调用方的 abort() 可能在这期间
     // 到达。此处必须复查：已 aborted 的 signal 上后注册的监听不会触发，
     // 不提前抛出会让 fn 内的请求永远挂起。
-    if (signal?.aborted) throw gateAbortError(signal);
+    if (signal?.aborted) throwWithHistory(gateAbortError(signal));
     try {
       const result = await fn();
       circuit.consecutiveFailures = 0;
@@ -364,18 +417,23 @@ export async function executeWithLarkGate<T>(
       return result;
     } catch (err) {
       const retryable = isRetryableLarkError(err);
-      if (retryable && attempt < cfg.retryMaxAttempts) {
+      if (retryable && !options?.singleAttempt && attempt < retryMaxAttempts) {
+        priorAttemptErrors.push(err);
         const backoffMs = computeBackoffMs(cfg, attempt, err);
         attempt += 1;
-        logger.warn(`[lark-gate] ${larkAppId} retry ${attempt}/${cfg.retryMaxAttempts} op=${op} backoff=${backoffMs}ms`);
-        if (signal?.aborted) throw gateAbortError(signal);
-        await sleep(backoffMs, signal);
+        logger.warn(`[lark-gate] ${larkAppId} retry ${attempt}/${retryMaxAttempts} op=${op} backoff=${backoffMs}ms`);
+        if (signal?.aborted) throwWithHistory(gateAbortError(signal));
+        try {
+          await sleep(backoffMs, signal);
+        } catch (sleepErr) {
+          throwWithHistory(sleepErr);
+        }
         continue;
       }
       // 熔断器只对瞬态错误（429/5xx/网络）计数：确定性错误（密钥错误、参数
       // 错误）重试无意义，也不该影响电路——否则调用方注入的失败会误跳闸。
       if (retryable) recordFailure(circuit, larkAppId, op, cfg, Date.now());
-      throw err;
+      throwWithHistory(err);
     }
   }
 }

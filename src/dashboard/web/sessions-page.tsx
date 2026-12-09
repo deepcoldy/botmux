@@ -1,161 +1,428 @@
+import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from './image-upload.js';
+import { deploymentSupports, useProviderRoster } from './provider-roster.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
+import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
+import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
+import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
 import {
   Fragment,
   memo,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
-  useReducer,
   useRef,
   useState,
-  type DragEvent,
   type ClipboardEvent as ReactClipboardEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
   type CSSProperties,
-  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from '../../core/close-residual.js';
+import { daemonVersionDiffersFromDisk, stripBotmuxVersionPrefix } from '../../utils/daemon-version-display.js';
 import {
   IDLE_CLEANUP_HOUR_OPTIONS,
+  idleCleanupHoursLabel,
   parseIdleCleanupHours,
-  selectIdleCleanupCandidates,
+  selectCleanupCandidates,
   type IdleCleanupHours,
 } from '../session-cleanup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
+import { DocCommentFailures } from './doc-comment-failures.js';
 import { useStoreSelector, useT } from './react-hooks.js';
 import { copyText } from './clipboard.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
+import { ModalDialog } from './modal-dialog.js';
+import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import {
-  KANBAN_TEAM_STORAGE_KEY,
-  normalizeHiddenTableColumns,
   normalizeSessionsViewMode,
-  readStoredBoardOrder,
   readStoredCreateKeepOpen,
   readStoredHiddenTableColumns,
-  readStoredKanbanGroupBy,
   readStoredSessionsShowUnknownChats,
   readStoredSessionsViewMode,
-  type KanbanGroupBy,
   type SessionsViewMode,
-  writeStoredBoardOrder,
   writeStoredCreateKeepOpen,
   writeStoredHiddenTableColumns,
-  writeStoredKanbanGroupBy,
   writeStoredSessionsShowUnknownChats,
   writeStoredSessionsViewMode,
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
+import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import { useClosedHistorySearch } from './closed-history-search.js';
 import {
-  BOARD_COLUMNS,
   CLI_FILTER_OPTIONS,
   ICON,
   SESSION_STATUS_OPTIONS,
   canRestartSession,
+  drawerFootActions,
+  clearSessionFilters,
   cssToken,
-  deriveSessionBoardColumn,
+  filterSessionRows,
+  hasActiveSessionFilters,
+  SESSION_SCOPE_ANY,
+  SESSION_SCOPE_OPEN,
+  SESSION_SCOPE_RESIDENT,
+  resolveSessionScope,
+  type SessionRowFilters,
   fetchPickerBots,
-  formatTokenCount,
-  groupSessionsByTopic,
-  historySenderKey,
+  formatSessionRowUsage,
   isUnknownChatSession,
   lockActionLabel,
   openWriteLink,
   copySpawnCommand,
   repoBasename,
   restartConfirmMessage,
+  restartErrorMessage,
+  resumeErrorMessage,
   sessionLocationText,
   preferChatFilterLabel,
   sessionLocationTitle,
-  sessionExchangePreview,
   sessionRuntimeCounts,
-  sessionSearchText,
-  sessionTopicKey,
   sessionStatusText,
   shouldOpenWritableTerminal,
-  previewOverlayReducer,
-  previewOverlayInitialState,
   terminalHref,
   tokenCount,
-  type BoardColumnId,
   type PickerBot,
-  type SessionTopicGroup,
+  type SessionRowContextUsage,
+  type SessionRowTokenUsage,
 } from './sessions.js';
-import { previewMarkdownHtml } from './preview-markdown.js';
 import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.js';
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
-import { CreateActionButton, DropdownMenu, LoadingState } from './dashboard-components.js';
+import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
+import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
 import {
   filterMentionBots,
   findMentionTrigger,
   insertBotMention,
   insertImageMarkers,
-  removeAndReindexImageMarkers,
+  mapRangeThroughEdit,
+  recoverTextEdit,
+  removeOwnedImageMarkers,
   type MentionTrigger,
+  type TextEdit,
+  type TextRange,
 } from './create-session-composer.js';
 import { store } from './store.js';
 import {
-  attentionWaitSince,
   botAvatarHtml,
   botDisplayName,
-  chatAvatarHtml,
-  chatDisplayTitle,
   loadNameMaps,
   relTime,
   stripMentionPrefix,
   t,
   ui,
 } from './ui.js';
-import type { SessionKanbanColumn } from './kanban-model.js';
+import { isOffBoardKanbanRow, type SessionKanbanColumn } from './kanban-model.js';
+import { sessionTaskStatusText, statusFilterLabel, sessionTaskTone } from './session-task-view.js';
 import {
   SessionsKanbanView,
   type SessionsKanbanIcons,
   type SessionsKanbanMove,
-  type SessionsKanbanTeam,
-  type SessionsKanbanTeamBoardData,
 } from './sessions-kanban.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
+import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
+import {
+  QoderAvailableCommandsPanel,
+  RuntimeModeBadge,
+  type DashboardQoderAvailableCommand,
+} from './session-qoder-metadata.js';
 import { toast } from './toast.js';
-import { confirm, promptText } from './confirm-modal.js';
+import { confirm } from './confirm-modal.js';
+import { SessionEnvLiveModal } from './session-env-editor.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import {
+  appendOptimisticHistoryMessage,
+  mergeOptimisticHistoryMessages,
+  UserBridgeComposer,
+  type UserBridgeInfo,
+  type UserBridgeOptimisticMessage,
+  type UserBridgeReplyTarget,
+} from './session-history/UserBridgeComposer.js';
 
-type SessionRow = Record<string, any> & { sessionId: string; status: string };
+import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
+import { useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
 
-type FiltersState = {
-  q: string;
+type SessionRow = Record<string, any> & {
+  sessionId: string;
   status: string;
-  adopt: string;
-  chat: string;
-  multiBotTopics: boolean;
-  botTriggeredTopics: boolean;
-  showUnknownChats: boolean;
-  active: boolean;
-  cli: Set<string>;
+  cliId?: string;
+  chatType?: string;
+  chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
+  tokenUsage?: SessionRowTokenUsage | null;
+  credits?: number | null;
+  contextUsage?: SessionRowContextUsage | null;
+  runtimeMode?: string | null;
+  qoderAvailableCommands?: DashboardQoderAvailableCommand[] | null;
 };
+
+type FiltersState = SessionRowFilters;
 
 type ChatFilterOption = { value: string; label: string };
+type SessionLinkState = { id: string; state: 'loading' | 'unavailable' | 'failed' };
 
-type ChatBotsMap = Map<string, { botIds: Set<string>; observedNames: Set<string> }>;
+function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
+  return { q, scope: '', status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
+}
 
-type TeamBoardState = {
-  data: SessionsKanbanTeamBoardData | null;
-  key: string;
-  fetchedAt: number;
-};
+/**
+ * Shared state controller for `HistoryModal`. A single monotonic generation ref
+ * guards initial loads, earlier-page pagination, reaction hydration, post-send
+ * background refreshes, and modal close so an older slow response can never
+ * overwrite newer messages or a reopened modal.
+ */
+export function useSessionHistoryState() {
+  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const historyStateRef = useRef<HistoryState | null>(null);
+  historyStateRef.current = historyState;
+  const requestGenRef = useRef(0);
+  const loadedOlderRef = useRef(false);
 
-type HistoryState = {
-  sessionId: string;
-  loading: boolean;
-  messages: any[];
-  ownerOpenId?: string;
-  error?: string;
-  stale?: boolean;
-};
+  const hydrateHistoryReactions = useCallback((sessionId: string, messages: readonly HistoryMessageItem[], seq: number): void => {
+    const ids = messages
+      .filter(m => !m.deleted && m.reactions === undefined && typeof m.messageId === 'string' && m.messageId.startsWith('om_'))
+      .map(m => m.messageId!);
+    if (ids.length === 0) return;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
+        );
+        if (!res.ok || requestGenRef.current !== seq) return;
+        const body = await res.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        const byId = body?.reactionsByMessageId as Record<string, HistoryReaction[]> | undefined;
+        if (!byId || typeof byId !== 'object') return;
+        setHistoryState(prev => {
+          if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m => (
+              m.messageId && Array.isArray(byId[m.messageId])
+                ? { ...m, reactions: byId[m.messageId] }
+                : m
+            )),
+          };
+        });
+      } catch { /* graceful degradation */ }
+    })();
+  }, []);
 
+  const closeHistoryModal = useCallback((): void => {
+    requestGenRef.current += 1;
+    loadedOlderRef.current = false;
+    setHistoryState(null);
+  }, []);
+
+  const openHistoryModal = useCallback((row: any): void => {
+    if (!sessionSupports(row, 'history')) return;
+    const seq = ++requestGenRef.current;
+    loadedOlderRef.current = false;
+    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
+    void (async () => {
+      try {
+        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        if (!r.ok || body?.ok === false) {
+          const errCode = String(body?.error ?? r.status);
+          let staleHint: HistoryState['staleHint'];
+          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
+            try {
+              // `diskVersion` is absent when the server cannot tell what is on
+              // disk (compiled binary): then no stale hint, never an inverted one.
+              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
+                diskVersion?: string;
+                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
+              };
+              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
+              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
+                staleHint = {
+                  running: stripBotmuxVersionPrefix(running!),
+                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
+                };
+              }
+            } catch { /* raw not_found only */ }
+          }
+          if (requestGenRef.current !== seq) return;
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev,
+            sessionId: row.sessionId,
+            loading: false,
+            messages: prev.messages,
+            error: errCode,
+            staleHint,
+          } : prev);
+          return;
+        }
+        if (!isHistoryPage(body)) {
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev, loading: false, error: t('sessions.history.invalidPage'),
+          } : prev);
+          return;
+        }
+        const messages: HistoryMessageItem[] = body.messages;
+        const scope = body.scope === 'chat' ? 'chat' : 'thread';
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          sessionId: row.sessionId,
+          loading: false,
+          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
+          ownerOpenId: body.ownerOpenId,
+          scope,
+          hasMore: Boolean(body.hasMore && body.pageToken),
+          pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+        } : prev);
+        hydrateHistoryReactions(row.sessionId, messages, seq);
+      } catch (e) {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          ...prev,
+          sessionId: row.sessionId,
+          loading: false,
+          messages: prev.messages,
+          error: String(e),
+        } : prev);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
+
+  const loadMoreSessionHistory = useCallback((): void => {
+    const current = historyStateRef.current;
+    if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
+    const { sessionId, pageToken } = current;
+    const seq = requestGenRef.current;
+    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true, loadMoreFailed: false } : prev);
+    void (async () => {
+      try {
+        const r = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
+        );
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        if (!r.ok || body?.ok === false || !isHistoryPage(body, pageToken)) throw new Error('history_page_unavailable');
+        const older: HistoryMessageItem[] = body.messages;
+        loadedOlderRef.current = true;
+        setHistoryState(curr => {
+          if (!curr || curr.sessionId !== sessionId || requestGenRef.current !== seq) return curr;
+          const seen = new Set(curr.messages.map(m => m.messageId).filter(Boolean));
+          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
+          return {
+            ...curr,
+            loadingMore: false,
+            messages: [...uniqueOlder, ...curr.messages],
+            hasMore: Boolean(body.hasMore && body.pageToken),
+            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+          };
+        });
+        hydrateHistoryReactions(sessionId, older, seq);
+      } catch {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false, loadMoreFailed: true } : curr);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
+
+  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        loading: false,
+        error: undefined,
+        messages: appendOptimisticHistoryMessage(prev.messages, message),
+      };
+    });
+  }, []);
+
+  const updateHistoryReactions = useCallback((
+    sessionId: string,
+    messageId: string,
+    reactions: HistoryReaction[],
+  ): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        messages: prev.messages.map(message => message.messageId === messageId
+          ? { ...message, reactions }
+          : message),
+      };
+    });
+  }, []);
+
+  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
+    const seq = ++requestGenRef.current;
+    // Bumping `requestGenRef` supersedes any in-flight `loadMoreSessionHistory`
+    // from an earlier generation (which will early-return without resetting
+    // `loadingMore`). Clear any stale `loadingMore` flag immediately so a
+    // failed refresh can never leave pagination stuck disabled.
+    setHistoryState(prev => (
+      prev && prev.sessionId === sessionId && prev.loadingMore
+        ? { ...prev, loadingMore: false }
+        : prev
+    ));
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
+      if (requestGenRef.current !== seq) return;
+      const body = await r.json().catch(() => ({}));
+      if (requestGenRef.current !== seq) return;
+      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
+      const latest: HistoryMessageItem[] = body.messages;
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+        const latestIds = new Set(latest.map(m => m.messageId).filter(Boolean));
+        const earliestLatestTime = latest[0]?.createTime;
+        const seenOlderIds = new Set<string>();
+        const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
+          ? prev.messages.filter(m => {
+            if ((m as { _optimistic?: boolean })._optimistic) return false;
+            if (typeof m.createTime !== 'number' || m.createTime > earliestLatestTime) return false;
+            if (m.messageId) {
+              if (latestIds.has(m.messageId) || seenOlderIds.has(m.messageId)) return false;
+              seenOlderIds.add(m.messageId);
+            }
+            return true;
+          })
+          : [];
+        const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
+        return {
+          ...prev,
+          loading: false,
+          loadingMore: false,
+          error: undefined,
+          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+          scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
+          messages: preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
+          ...(loadedOlderRef.current
+            ? {}
+            : {
+                hasMore: Boolean(body.hasMore && body.pageToken),
+                pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+              }),
+        };
+      });
+      hydrateHistoryReactions(sessionId, latest, seq);
+    } catch { /* silent background refresh */ }
+  }, [hydrateHistoryReactions]);
+
+  return {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    updateHistoryReactions,
+    refreshHistoryModal,
+  };
+}
 type TerminalState = {
   sessionId: string;
   url: string | null;
@@ -170,44 +437,89 @@ type CreateSessionState = {
 
 type CreateSessionImage = {
   id: string;
-  ordinal: number;
   marker: string;
+  /** Range of this image's generated marker occurrence inside draft.content. */
+  markerRange: TextRange;
+  /** Separator spaces inserted for this marker, rather than pre-existing text. */
+  ownedSeparators: TextRange[];
   name: string;
   mimeType: string;
   size: number;
-  dataBase64: string;
-  previewUrl: string;
+  data: { dataBase64: string; previewUrl: string } | null;
 };
+type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
 
-const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const CREATE_IMAGE_MAX_COUNT = 8;
-const CREATE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-const CREATE_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
-
-function imageFileDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('bad_image_data'));
-    reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
-    reader.readAsDataURL(file);
-  });
+function createSessionImageMarker(ordinal: number): string {
+  return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
 }
+
+function mapCreateSessionImagesThroughEdit(
+  images: readonly CreateSessionImage[],
+  edit: TextEdit,
+): CreateSessionImage[] {
+  return images.map(image => ({
+    ...image,
+    markerRange: mapRangeThroughEdit(image.markerRange, edit),
+    ownedSeparators: image.ownedSeparators.map(range => mapRangeThroughEdit(range, edit)),
+  }));
+}
+
+function mapCreateSessionImagesThroughChange(
+  images: readonly CreateSessionImage[],
+  oldText: string,
+  newText: string,
+  caret?: number,
+): CreateSessionImage[] {
+  return mapCreateSessionImagesThroughEdit(images, recoverTextEdit(oldText, newText, caret));
+}
+
+function removeCreateSessionImage(
+  draft: CreateSessionDraft,
+  id: string,
+): { draft: CreateSessionDraft; mapOffset: (offset: number) => number } {
+  const removed = draft.images.find(image => image.id === id);
+  if (!removed) return { draft, mapOffset: offset => offset };
+  const remaining = draft.images.filter(image => image.id !== id);
+  const reconciled = removeOwnedImageMarkers({
+    text: draft.content,
+    removedRange: removed.markerRange,
+    removedMarker: removed.marker,
+    removedSeparators: removed.ownedSeparators,
+    remaining: remaining.map(image => ({
+      marker: image.marker,
+      range: image.markerRange,
+      separators: image.ownedSeparators,
+    })),
+    markerForIndex: index => createSessionImageMarker(index + 1),
+  });
+  return {
+    draft: {
+      content: reconciled.text,
+      images: remaining.map((image, index) => ({
+        ...image,
+        marker: reconciled.markers[index]!.marker,
+        markerRange: reconciled.markers[index]!.range,
+        ownedSeparators: reconciled.markers[index]!.separators,
+      })),
+    },
+    mapOffset: reconciled.mapOffset,
+  };
+}
+
+type IdleCleanupCounts = { idle: number; dormant: number };
 
 type IdleCleanupBarProps = {
   busy: boolean;
   hours: IdleCleanupHours;
   status: string;
-  countForHours: (hours: IdleCleanupHours) => number;
+  countForHours: (hours: IdleCleanupHours) => IdleCleanupCounts;
   onRun: (hours: IdleCleanupHours) => Promise<void>;
 };
 
 type IdleCleanupHoursValue = `${IdleCleanupHours}`;
 
-function idleCleanupHoursLabel(hours: IdleCleanupHours): string {
-  return hours === 168 ? '7d' : `${hours}H`;
-}
-
 const idleCleanupThresholdOptions = IDLE_CLEANUP_HOUR_OPTIONS.map(hours => ({
+  hours,
   value: String(hours) as IdleCleanupHoursValue,
   label: idleCleanupHoursLabel(hours),
 }));
@@ -220,9 +532,21 @@ function windowStorage(): Storage | undefined {
   return typeof window === 'undefined' ? undefined : window.localStorage;
 }
 
-function StatusBadge(props: { status: unknown }): React.JSX.Element {
-  const raw = String(props.status ?? 'unknown');
-  return <span className={`status status-${cssToken(raw)}`}>{sessionStatusText(raw)}</span>;
+function StatusBadge(props: { row: any }): React.JSX.Element {
+  const { row } = props;
+  const waitingNow = useSessionWaitingNow(row.status !== 'closed' && row.waiting != null);
+  const tone = sessionTaskTone(row);
+  return (
+    <>
+      <span
+        className={`status status-task-${tone}`}
+        data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
+      >
+        {sessionTaskStatusText(row, waitingNow)}
+      </span>
+      <SessionSnapshotBadge stale={row.snapshotStale} />
+    </>
+  );
 }
 
 /** 任务态徽标：机器可能空闲，但 transcript 里还有未完成的 TODO。挂在卡片上让人
@@ -370,71 +694,21 @@ function IconActionButton(props: {
 }): React.JSX.Element {
   const className = props.className ?? `card-act${props.kind ? ` ${props.kind}` : ''}`;
   return (
-    <button
-      type="button"
-      id={props.id}
-      className={className}
-      data-action={props.action}
-      data-tip={props.label}
-      aria-label={props.label}
-      disabled={props.disabled}
-      onClick={(event) => {
-        event.stopPropagation();
-        props.onClick(event.currentTarget);
-      }}
-      dangerouslySetInnerHTML={rawHtml(props.icon)}
-    />
-  );
-}
-
-function TerminalControls(props: { row: any; url: string | null }): React.JSX.Element | null {
-  if (!props.url || !dashboardShellAllowsWebTerminal()) return null;
-  const canOpenWritable = shouldOpenWritableTerminal();
-  return (
-    <span className="term-pill">
-      <a
-        className="term-btn term-open"
-        href={props.url}
-        target="_blank"
-        rel="noopener"
-        data-action="terminal"
-        data-tip={t('sessions.openReadonlyTerminal')}
-        aria-label={t('sessions.openReadonlyTerminal')}
-        onClick={event => event.stopPropagation()}
-        dangerouslySetInnerHTML={rawHtml(ICON.terminal)}
+    <IconTip label={props.label}>
+      <button
+        type="button"
+        id={props.id}
+        className={className}
+        data-action={props.action}
+        aria-label={props.label}
+        disabled={props.disabled}
+        onClick={(event) => {
+          event.stopPropagation();
+          props.onClick(event.currentTarget);
+        }}
+        dangerouslySetInnerHTML={rawHtml(props.icon)}
       />
-      {canOpenWritable ? (
-        <button
-          type="button"
-          className="term-btn term-write"
-          data-action="write-link"
-          data-tip={t('sessions.openWritableTerminal')}
-          aria-label={t('sessions.openWritableTerminal')}
-          onClick={(event) => {
-            event.stopPropagation();
-            void openWriteLink(props.row, event.currentTarget);
-          }}
-          dangerouslySetInnerHTML={rawHtml(ICON.key)}
-        />
-      ) : null}
-    </span>
-  );
-}
-
-function ChatScopeLink(props: { row: any; className?: string }): React.JSX.Element | null {
-  const row = props.row;
-  if (row.scope !== 'chat' || !row.feishuChatLink) return null;
-  return (
-    <a
-      className={props.className ?? 'card-act'}
-      href={row.feishuChatLink}
-      target="_blank"
-      rel="noopener"
-      data-tip={t('sessions.openChat')}
-      aria-label={t('sessions.openChat')}
-      onClick={event => event.stopPropagation()}
-      dangerouslySetInnerHTML={rawHtml(ICON.feishu)}
-    />
+    </IconTip>
   );
 }
 
@@ -484,49 +758,11 @@ function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): 
   return sortDir === 'asc' ? cmp : -cmp;
 }
 
-function boardSignalLabel(s: any): string {
-  if (s.agentAttention?.reason) return s.agentAttention.reason;
-  if (s.agentAttention) return t('sessions.board.signalAgent');
-  if (s.pendingRepo) return t('sessions.board.signalRepo');
-  if (s.tuiPromptActive) return t('sessions.board.signalPrompt');
-  if (s.status === 'limited') return t('sessions.board.signalLimited');
-  if (s.status === 'stalled') return t('sessions.board.signalStalled');
-  return '';
-}
-
-function compareBoardRows(a: any, b: any, column: BoardColumnId): number {
-  const av = column === 'needs-you' ? attentionWaitSince(a) : Number(a.lastMessageAt ?? 0);
-  const bv = column === 'needs-you' ? attentionWaitSince(b) : Number(b.lastMessageAt ?? 0);
-  if (av !== bv) return column === 'needs-you' ? av - bv : bv - av;
-  return String(a.title ?? a.sessionId).localeCompare(String(b.title ?? b.sessionId));
-}
-
-function historyTime(v: unknown): string {
-  if (v === undefined || v === null || v === '') return '';
-  const n = Number(v);
-  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date(String(v));
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
-}
-
 function insightDur(ms?: number): string {
   if (ms === undefined) return '-';
   if (ms < 1000) return `${ms}ms`;
   if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
   return `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s`;
-}
-
-function useDialogVisibility(ref: React.RefObject<HTMLDialogElement | null>, open: boolean): void {
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open) {
-      if (!dialog.open) {
-        try { dialog.showModal(); } catch { /* already opening/unsupported */ }
-      }
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [open, ref]);
 }
 
 function CopyButton(props: { value: string }): React.JSX.Element {
@@ -535,8 +771,8 @@ function CopyButton(props: { value: string }): React.JSX.Element {
     <button
       type="button"
       data-copy={props.value}
-      onClick={() => {
-        void copyText(props.value, t('sessions.copy')).then(didCopy => {
+      onClick={(event) => {
+        void copyText(props.value, t('sessions.copy'), event.currentTarget).then(didCopy => {
           if (!didCopy) return;
           setCopied(true);
           window.setTimeout(() => setCopied(false), 800);
@@ -548,7 +784,7 @@ function CopyButton(props: { value: string }): React.JSX.Element {
   );
 }
 
-function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean> }): React.JSX.Element {
+function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
   const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -560,6 +796,8 @@ function LocateButton(props: { row: any; locateSession: (row: any) => Promise<bo
     <button
       id="locate-btn"
       type="button"
+      className={props.className}
+      role="menuitem"
       disabled={busy || cooldown > 0}
       onClick={async () => {
         setBusy(true);
@@ -573,379 +811,81 @@ function LocateButton(props: { row: any; locateSession: (row: any) => Promise<bo
   );
 }
 
-// Icon variant of LocateButton for board/list cards: same React-owned busy+30s
-// cooldown, but renders the pin icon via IconActionButton (no imperative DOM writes).
-function LocateIconButton(props: { row: any; onLocate: (row: any) => Promise<boolean> }): React.JSX.Element {
-  const [cooldown, setCooldown] = useState(0);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (cooldown <= 0) return undefined;
-    const timer = window.setTimeout(() => setCooldown(cooldown - 1), 1000);
-    return () => window.clearTimeout(timer);
-  }, [cooldown]);
+/** 筛选条上的一个下拉：没选时只显示维度名，选了就显示「维度：值」并高亮。
+ *  复用全站的 DropdownMenu（自绘弹层 + 视口内定位 + 可搜索），不再用原生 <select>。 */
+function FilterChip(props: {
+  name: string;
+  className?: string;
+  value: string;
+  options: ChatFilterOption[];
+  allLabel: string;
+  searchable?: boolean;
+  onChange: (value: string) => void;
+}): React.JSX.Element {
+  const current = props.options.find(option => option.value === props.value);
+  const active = props.value !== '' && !!current;
   return (
-    <IconActionButton
-      action="locate"
-      icon={ICON.pin}
-      label={cooldown > 0 ? t('sessions.cooldown', { seconds: cooldown }) : t('sessions.locate')}
-      disabled={busy || cooldown > 0}
-      onClick={async () => {
-        setBusy(true);
-        const ok = await props.onLocate(props.row);
-        setBusy(false);
-        if (ok) setCooldown(30);
-      }}
+    <DropdownMenu
+      className={`sessions-filter-chip ${props.className ?? ''}${active ? ' is-active' : ''}`}
+      ariaLabel={props.name}
+      label={active ? `${props.name}${ui.locale === 'zh' ? '：' : ': '}${current!.label}` : props.name}
+      value={props.value}
+      options={[{ value: '', label: props.allLabel }, ...props.options]}
+      searchable={props.searchable}
+      searchPlaceholder={t('sessions.filters.searchOption')}
+      searchEmptyLabel={t('sessions.filters.noMatch')}
+      onChange={props.onChange}
     />
   );
 }
 
-export function CliFilterGroup(props: { selected: Set<string>; onToggle: (cli: string, checked: boolean) => void }): React.JSX.Element {
-  const checked = CLI_FILTER_OPTIONS.filter(cli => props.selected.has(cli)).length;
-  const detailsRef = useRef<HTMLDetailsElement>(null);
-  const [query, setQuery] = useState('');
+// 工具栏：搜索 + 一排筛选下拉 + 清理空闲。看板的列本身就是状态分组、表格表头自带排序，
+// 以前的「待处理/进行中/全部」快捷分段、排序下拉和「筛选」弹窗都和它们重复，已去掉。
 
-  useEffect(() => {
-    const close = () => {
-      if (detailsRef.current?.open) detailsRef.current.open = false;
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const details = detailsRef.current;
-      if (details?.open && !details.contains(event.target as Node)) close();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, []);
-
-  const q = query.trim().toLowerCase();
-  const visible = q ? CLI_FILTER_OPTIONS.filter(cli => cli.toLowerCase().includes(q)) : CLI_FILTER_OPTIONS;
-
-  return (
-    <details className="filter-cli" ref={detailsRef}>
-      <summary>{t('sessions.cli')} · <b id="cli-filter-count" className={checked === CLI_FILTER_OPTIONS.length ? undefined : 'cli-filter-active'}>
-        {checked === CLI_FILTER_OPTIONS.length ? t('common.all') : `${checked}/${CLI_FILTER_OPTIONS.length}`}
-      </b></summary>
-      <div className="filter-cli-pop" role="group" aria-label={t('sessions.cli')}>
-        <div className="filter-cli-head">
-          <input
-            type="search"
-            className="filter-cli-search"
-            placeholder={t('sessions.cliSearch')}
-            value={query}
-            autoFocus
-            onChange={event => setQuery(event.currentTarget.value)}
-            onClick={event => event.stopPropagation()}
-          />
-          <div className="filter-cli-bulk">
-            <button
-              type="button"
-              onClick={() => { for (const cli of CLI_FILTER_OPTIONS) if (!props.selected.has(cli)) props.onToggle(cli, true); }}
-            >{t('sessions.cliSelectAll')}</button>
-            <button
-              type="button"
-              onClick={() => { for (const cli of CLI_FILTER_OPTIONS) if (props.selected.has(cli)) props.onToggle(cli, false); }}
-            >{t('sessions.cliClear')}</button>
-          </div>
-        </div>
-        <div className="filter-cli-options">
-          {visible.length === 0 ? (
-            <span className="filter-cli-empty">{t('sessions.cliNoMatch')}</span>
-          ) : visible.map(cli => (
-            <label key={cli} className="filter-check">
-              <input
-                type="checkbox"
-                name="cli"
-                value={cli}
-                checked={props.selected.has(cli)}
-                onChange={event => props.onToggle(cli, event.currentTarget.checked)}
-              />
-              <span>{cli}</span>
-            </label>
-          ))}
-        </div>
-      </div>
-    </details>
-  );
-}
-
-/** 排序下拉：表格列排序之外的统一入口（看板/状态板/话题视图没有表头可点）。
- *  只写既有 sortKey/sortDir，不引入新数据流。 */
-function SortMenu(props: {
-  sortKey: string;
-  sortDir: 'asc' | 'desc';
-  onSort: (key: string) => void;
-}): React.JSX.Element {
-  const options = [
-    { key: 'lastMessageAt', label: t('sessions.sort.lastMessageAt') },
-    { key: 'spawnedAt', label: t('sessions.sort.spawnedAt') },
-    { key: 'title', label: t('sessions.sort.title') },
-    { key: 'status', label: t('sessions.sort.status') },
+/**
+ * 「来源」筛选项。按平台筛（企业微信 / 飞书）只在确实有企业微信机器人或会话时出现；
+ * 纯飞书部署只有「原生 / 外部接入」两项，与企微接入前一致。
+ */
+export function sessionSourceFilterOptions(showProviderSources: boolean): ChatFilterOption[] {
+  return [
+    ...(showProviderSources
+      ? [
+          { value: 'wecom', label: t('sessions.filters.sourceWecom') },
+          { value: 'lark', label: t('sessions.filters.sourceLark') },
+        ]
+      : []),
+    { value: 'no', label: t('sessions.filters.sourceNative') },
+    { value: 'yes', label: t('sessions.filters.sourceAdopt') },
   ];
-  const current = options.find(option => option.key === props.sortKey) ?? options[0];
-  return (
-    <details className="sessions-sort-menu sect-sort-menu">
-      <summary aria-label={t('sessions.sort')}>
-        <span className="sect-sort-value">
-          {t('sessions.sort')}: {current.label} {props.sortDir === 'asc' ? '↑' : '↓'}
-        </span>
-      </summary>
-      <div className="sect-sort-pop" role="menu">
-        {options.map(option => (
-          <button
-            key={option.key}
-            type="button"
-            role="menuitem"
-            aria-current={option.key === props.sortKey ? 'true' : undefined}
-            onClick={() => props.onSort(option.key)}
-          >
-            {option.label}
-            {option.key === props.sortKey ? (props.sortDir === 'asc' ? ' ↑' : ' ↓') : null}
-          </button>
-        ))}
-      </div>
-    </details>
-  );
-}
-
-/** 高级筛选抽屉：来源 / CLI / 群 / 话题类型等低频筛选收进右侧抽屉，
- *  筛选 state 仍是同一个 FiltersState，只是换了渲染位置。抽屉内一律用原生
- *  <select> + 内联复选列表（不用浮层），避免被抽屉滚动容器裁剪。 */
-function SessionsFilterDrawer(props: {
-  open: boolean;
-  chatOptions: ChatFilterOption[];
-  filters: FiltersState;
-  setFilters: (updater: (prev: FiltersState) => FiltersState) => void;
-  onClose: () => void;
-}): React.JSX.Element {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  useDialogVisibility(dialogRef, props.open);
-  const [cliQuery, setCliQuery] = useState('');
-  const statusOptions = [
-    { value: '', label: t('sessions.anyStatus') },
-    ...SESSION_STATUS_OPTIONS.map(status => ({ value: status, label: sessionStatusText(status) })),
-  ];
-  const adoptOptions = [
-    { value: '', label: t('sessions.adoptAny') },
-    { value: 'yes', label: t('sessions.adoptYes') },
-    { value: 'no', label: t('sessions.adoptNo') },
-  ];
-  const chatOptions = [
-    { value: '', label: t('sessions.chatAny') },
-    ...props.chatOptions,
-  ];
-  const cliQueryNorm = cliQuery.trim().toLowerCase();
-  const visibleClis = cliQueryNorm
-    ? CLI_FILTER_OPTIONS.filter(cli => cli.toLowerCase().includes(cliQueryNorm))
-    : CLI_FILTER_OPTIONS;
-  const reset = () => {
-    writeStoredSessionsShowUnknownChats(windowStorage(), false);
-    props.setFilters(() => ({
-      q: props.filters.q,
-      status: '',
-      adopt: '',
-      chat: '',
-      multiBotTopics: false,
-      botTriggeredTopics: false,
-      showUnknownChats: false,
-      active: true,
-      cli: new Set(CLI_FILTER_OPTIONS),
-    }));
-  };
-  return (
-    <dialog
-      ref={dialogRef}
-      className="sessions-filter-drawer"
-      onClose={props.onClose}
-      onClick={event => { if (event.target === event.currentTarget) props.onClose(); }}
-    >
-      <header>
-        <h3>{t('sessions.filters.title')}</h3>
-        <IconActionButton
-          className="card-act drawer-close-btn"
-          icon={ICON.close}
-          label={t('sessions.dismiss')}
-          onClick={props.onClose}
-        />
-      </header>
-      <div className="sessions-filter-drawer-body">
-        <div className="sessions-filter-field">
-          <span className="sessions-filter-label">{t('sessions.status')}</span>
-          <select
-            value={props.filters.status}
-            onChange={event => props.setFilters(prev => ({ ...prev, status: event.currentTarget.value }))}
-          >
-            {statusOptions.map(option => <option key={option.value || 'any'} value={option.value}>{option.label}</option>)}
-          </select>
-        </div>
-        <div className="sessions-filter-field">
-          <span className="sessions-filter-label">{t('sessions.adopt')}</span>
-          <select
-            value={props.filters.adopt}
-            onChange={event => props.setFilters(prev => ({ ...prev, adopt: event.currentTarget.value }))}
-          >
-            {adoptOptions.map(option => <option key={option.value || 'any'} value={option.value}>{option.label}</option>)}
-          </select>
-        </div>
-        <div className="sessions-filter-field">
-          <span className="sessions-filter-label">{t('sessions.location')}</span>
-          <select
-            value={props.filters.chat}
-            onChange={event => props.setFilters(prev => ({ ...prev, chat: event.currentTarget.value }))}
-          >
-            {chatOptions.map(option => <option key={option.value || 'any'} value={option.value}>{option.label}</option>)}
-          </select>
-        </div>
-        <div className="sessions-filter-field">
-          <span className="sessions-filter-label">{t('sessions.cli')}</span>
-          <div className="sessions-filter-cli">
-            <input
-              type="search"
-              className="sessions-filter-cli-search"
-              placeholder={t('sessions.cliSearch')}
-              value={cliQuery}
-              onChange={event => setCliQuery(event.currentTarget.value)}
-            />
-            <div className="sessions-filter-cli-bulk">
-              <button
-                type="button"
-                onClick={() => props.setFilters(prev => ({ ...prev, cli: new Set(CLI_FILTER_OPTIONS) }))}
-              >
-                {t('sessions.cliSelectAll')}
-              </button>
-              <button
-                type="button"
-                onClick={() => props.setFilters(prev => ({ ...prev, cli: new Set() }))}
-              >
-                {t('sessions.cliClear')}
-              </button>
-            </div>
-            <div className="sessions-filter-cli-list">
-              {visibleClis.length === 0 ? (
-                <span className="filter-cli-empty">{t('sessions.cliNoMatch')}</span>
-              ) : visibleClis.map(cli => (
-                <label key={cli} className="filter-check">
-                  <input
-                    type="checkbox"
-                    name="cli"
-                    value={cli}
-                    checked={props.filters.cli.has(cli)}
-                    onChange={event => {
-                      const checked = event.currentTarget.checked;
-                      props.setFilters(prev => {
-                        const next = new Set(prev.cli);
-                        if (checked) next.add(cli);
-                        else next.delete(cli);
-                        return { ...prev, cli: next };
-                      });
-                    }}
-                  />
-                  <span>{cli}</span>
-                </label>
-              ))}
-            </div>
-          </div>
-        </div>
-        <div className="sessions-filter-toggles">
-          <label className="filter-toggle">
-            <input
-              type="checkbox"
-              name="multiBotTopics"
-              checked={props.filters.multiBotTopics}
-              onChange={event => {
-                const multiBotTopics = event.currentTarget.checked;
-                props.setFilters(prev => ({ ...prev, multiBotTopics }));
-              }}
-            />
-            <span className="filter-toggle-label">{t('sessions.multiBotTopics')}</span>
-            <span className="filter-toggle-switch" aria-hidden="true" />
-          </label>
-          <label className="filter-toggle">
-            <input
-              type="checkbox"
-              name="botTriggeredTopics"
-              checked={props.filters.botTriggeredTopics}
-              onChange={event => {
-                const botTriggeredTopics = event.currentTarget.checked;
-                props.setFilters(prev => ({ ...prev, botTriggeredTopics }));
-              }}
-            />
-            <span className="filter-toggle-label">{t('sessions.botTriggeredTopics')}</span>
-            <span className="filter-toggle-switch" aria-hidden="true" />
-          </label>
-          <label className="filter-toggle">
-            <input
-              type="checkbox"
-              name="showUnknownChats"
-              checked={props.filters.showUnknownChats}
-              onChange={event => {
-                const checked = event.currentTarget.checked;
-                writeStoredSessionsShowUnknownChats(windowStorage(), checked);
-                props.setFilters(prev => ({ ...prev, showUnknownChats: checked }));
-              }}
-            />
-            <span className="filter-toggle-label">{t('sessions.showUnknownChats')}</span>
-            <span className="filter-toggle-switch" aria-hidden="true" />
-          </label>
-          <label className="filter-toggle">
-            <input
-              type="checkbox"
-              name="active"
-              checked={props.filters.active}
-              onChange={event => {
-                const active = event.currentTarget.checked;
-                props.setFilters(prev => ({ ...prev, active }));
-              }}
-            />
-            <span className="filter-toggle-label">{t('sessions.activeOnly')}</span>
-            <span className="filter-toggle-switch" aria-hidden="true" />
-          </label>
-        </div>
-      </div>
-      <footer>
-        <button type="button" className="sessions-filter-clear" onClick={reset}>
-          {t('sessions.filters.clear')}
-        </button>
-        <button type="button" className="primary sessions-filter-done" onClick={props.onClose}>
-          {t('sessions.filters.done')}
-        </button>
-      </footer>
-    </dialog>
-  );
 }
 
 function SessionsFilters(props: {
+  botOptions: ChatFilterOption[];
   chatOptions: ChatFilterOption[];
   filters: FiltersState;
+  viewMode: SessionsViewMode;
   idleCleanup: IdleCleanupBarProps;
+  showIdleCleanup?: boolean;
+  showProviderSources?: boolean;
   setFilters: (updater: (prev: FiltersState) => FiltersState) => void;
-  sortKey: string;
-  sortDir: 'asc' | 'desc';
-  onSort: (key: string) => void;
 }): React.JSX.Element {
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  // 快捷分段视图映射到既有 status 筛选：待处理=stalled（长时间无进展，最需要人看），
-  // 进行中=working，全部=任意。抽屉里的完整状态下拉可覆盖为其它状态，此时分段无激活项。
-  const quickViews = [
-    { value: 'stalled', label: t('sessions.view.need') },
-    { value: 'working', label: t('sessions.view.work') },
-    { value: '', label: t('sessions.view.all') },
-  ] as const;
-  const activeFilterCount = [
-    props.filters.status !== '',
-    props.filters.adopt !== '',
-    props.filters.chat !== '',
-    props.filters.cli.size < CLI_FILTER_OPTIONS.length,
-    props.filters.multiBotTopics,
-    props.filters.botTriggeredTopics,
-    props.filters.showUnknownChats,
-    !props.filters.active,
-  ].filter(Boolean).length;
+  const { filters, setFilters } = props;
+  const scopeName = t('sessions.filters.runtimeGroup');
+  const scopeOptions: ChatFilterOption[] = [
+    { value: SESSION_SCOPE_OPEN, label: t('sessions.filters.scopeOpen') },
+    { value: SESSION_SCOPE_RESIDENT, label: t('sessions.filters.scopeResident') },
+    { value: 'dormant', label: t('sessions.status.dormant') },
+    { value: 'closed', label: t('sessions.status.closed') },
+    { value: SESSION_SCOPE_ANY, label: t('sessions.filters.statusAnyInclClosed') },
+  ];
+  const effectiveScope = resolveSessionScope(filters.scope, props.viewMode === 'kanban');
+  const currentScope = scopeOptions.find(option => option.value === effectiveScope)?.label;
+  const statusOptions = SESSION_STATUS_OPTIONS.map(status => ({ value: status, label: statusFilterLabel(status) }));
+  const cliOptions: ChatFilterOption[] = CLI_FILTER_OPTIONS.map(cli => ({ value: cli, label: cli }));
+  const adoptOptions = sessionSourceFilterOptions(props.showProviderSources === true);
+  const set = (key: 'scope' | 'status' | 'bot' | 'chat' | 'cli' | 'adopt') => (value: string) =>
+    setFilters(prev => ({ ...prev, [key]: value }));
+  const hasActive = hasActiveSessionFilters(filters);
 
   return (
     <form id="filters" className="filters dashboard-toolbar sessions-filters sessions-toolbar" onSubmit={event => event.preventDefault()}>
@@ -953,51 +893,65 @@ function SessionsFilters(props: {
         type="search"
         name="q"
         placeholder={t('sessions.search')}
-        value={props.filters.q}
+        value={filters.q}
         onChange={event => {
           const q = event.currentTarget.value;
-          props.setFilters(prev => ({ ...prev, q }));
+          setFilters(prev => ({ ...prev, q }));
         }}
       />
-      <div className="segmented sessions-quick-view" role="group" aria-label={t('sessions.status')}>
-        {quickViews.map(view => (
+      <div className="sessions-filter-chips" role="group" aria-label={t('sessions.filters.title')}>
+        <DropdownMenu
+          className={`sessions-filter-chip sessions-scope-filter${filters.scope ? ' is-active' : ''}`}
+          ariaLabel={scopeName}
+          label={filters.scope ? `${scopeName}${ui.locale === 'zh' ? '：' : ': '}${currentScope}` : scopeName}
+          value={effectiveScope}
+          options={scopeOptions}
+          onChange={set('scope')}
+          notifyOnReselect
+        />
+        <FilterChip
+          className="sessions-status-filter"
+          name={t('sessions.filters.taskGroup')}
+          value={filters.status}
+          options={statusOptions}
+          allLabel={t('sessions.filters.all')}
+          onChange={set('status')}
+        />
+        <FilterChip name={t('sessions.filters.bot')} value={filters.bot} options={props.botOptions} allLabel={t('sessions.filters.all')} searchable onChange={set('bot')} />
+        <FilterChip name={t('sessions.location')} value={filters.chat} options={props.chatOptions} allLabel={t('sessions.filters.all')} searchable onChange={set('chat')} />
+        <FilterChip name={t('sessions.cli')} value={filters.cli} options={cliOptions} allLabel={t('sessions.filters.all')} searchable onChange={set('cli')} />
+        <FilterChip name={t('sessions.filters.source')} value={filters.adopt} options={adoptOptions} allLabel={t('sessions.filters.all')} onChange={set('adopt')} />
+        <button
+          type="button"
+          className={`sessions-filter-toggle${filters.showUnknownChats ? ' is-active' : ''}`}
+          aria-pressed={filters.showUnknownChats}
+          title={t('sessions.filters.unknownChatsHint')}
+          onClick={() => {
+            const next = !filters.showUnknownChats;
+            writeStoredSessionsShowUnknownChats(windowStorage(), next);
+            setFilters(prev => ({ ...prev, showUnknownChats: next }));
+          }}
+        >
+          {t('sessions.showUnknownChats')}
+        </button>
+        {hasActive ? (
           <button
-            key={view.label}
             type="button"
-            data-quick={view.value}
-            className={props.filters.status === view.value ? 'active' : undefined}
-            aria-pressed={props.filters.status === view.value}
-            onClick={() => props.setFilters(prev => ({ ...prev, status: view.value }))}
+            className="sessions-filter-clear"
+            onClick={() => setFilters(prev => clearSessionFilters(prev))}
           >
-            {view.label}
+            {t('sessions.filters.clear')}
           </button>
-        ))}
+        ) : null}
       </div>
-      <button
-        type="button"
-        className={`sessions-filter-btn${activeFilterCount > 0 ? ' has-active' : ''}`}
-        aria-haspopup="dialog"
-        aria-expanded={drawerOpen}
-        onClick={() => setDrawerOpen(true)}
-      >
-        {t('sessions.filters.title')}
-        {activeFilterCount > 0 ? <span className="sessions-filter-count">{activeFilterCount}</span> : null}
-      </button>
-      <SortMenu sortKey={props.sortKey} sortDir={props.sortDir} onSort={props.onSort} />
-      <IdleCleanupBar {...props.idleCleanup} />
-      <SessionsFilterDrawer
-        open={drawerOpen}
-        chatOptions={props.chatOptions}
-        filters={props.filters}
-        setFilters={props.setFilters}
-        onClose={() => setDrawerOpen(false)}
-      />
+      {props.showIdleCleanup !== false ? <IdleCleanupBar {...props.idleCleanup} /> : null}
     </form>
   );
 }
 
 function BulkBar(props: {
   selectedCount: number;
+  canClose?: boolean; canLock?: boolean; canMonitor?: boolean;
   lockDisabled: boolean;
   unlockDisabled: boolean;
   closeProgress: { done: number; total: number } | null;
@@ -1015,16 +969,16 @@ function BulkBar(props: {
   return (
     <div id="bulk-bar" className="bulk-bar" hidden={props.selectedCount === 0}>
       <span id="bulk-count">{t('sessions.selectedCount', { count: props.selectedCount })}</span>
-      {webTerminalAvailable ? (
+      {webTerminalAvailable && props.canMonitor !== false ? (
         <button type="button" id="bulk-monitor-room" disabled={busy || props.selectedCount === 0} onClick={props.onAddToMonitorRoom}>
           {props.monitorRoomText ?? t('sessions.addToMonitorRoom')}
         </button>
       ) : null}
-      <button type="button" id="bulk-lock" disabled={busy || props.lockDisabled} onClick={() => props.onLock(true)}>{lockText}</button>
-      <button type="button" id="bulk-unlock" disabled={busy || props.unlockDisabled} onClick={() => props.onLock(false)}>{unlockText}</button>
-      <button type="button" id="bulk-close" className="contrast" disabled={busy} onClick={props.onClose}>
+      {props.canLock !== false ? <><button type="button" id="bulk-lock" disabled={busy || props.lockDisabled} onClick={() => props.onLock(true)}>{lockText}</button>
+      <button type="button" id="bulk-unlock" disabled={busy || props.unlockDisabled} onClick={() => props.onLock(false)}>{unlockText}</button></> : null}
+      {props.canClose !== false ? <button type="button" id="bulk-close" className="contrast" disabled={busy} onClick={props.onClose}>
         {props.closeProgress ? `${props.closeProgress.done}/${props.closeProgress.total}` : t('sessions.closeSelected')}
-      </button>
+      </button> : null}
       <button type="button" id="bulk-clear" disabled={busy} onClick={props.onClear}>{t('sessions.clearSelection')}</button>
     </div>
   );
@@ -1037,7 +991,9 @@ function IdleCleanupBar(props: IdleCleanupBarProps): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
-  const count = props.countForHours(draftHours);
+  // 只在弹层打开时才数候选：它要扫一遍全部会话，放在每次渲染里等于每条 SSE 都跑一遍。
+  const counts = open ? props.countForHours(draftHours) : null;
+  const count = counts ? counts.idle + counts.dormant : null;
 
   useEffect(() => {
     if (open) setDraftHours(props.hours);
@@ -1119,7 +1075,7 @@ function IdleCleanupBar(props: IdleCleanupBarProps): React.JSX.Element {
         </svg>
         <span>{t('sessions.idleCleanupRun')}</span>
       </button>
-      {open && typeof document !== 'undefined' ? createPortal((
+      {open && counts && typeof document !== 'undefined' ? createPortal((
         <div
           ref={popRef}
           className="idle-cleanup-pop"
@@ -1131,9 +1087,14 @@ function IdleCleanupBar(props: IdleCleanupBarProps): React.JSX.Element {
             <span className="idle-cleanup-pop-title">{t('sessions.idleCleanupRun')}</span>
             <span id="idle-cleanup-count" className="idle-cleanup-count">
               <span className="idle-cleanup-dot" aria-hidden="true" />
-              {t('sessions.idleCleanupCount', { count })}
+              {t('cleanupDormant.countIdle', { count: counts.idle })}
+              {' · '}
+              {t('cleanupDormant.countDormant', { count: counts.dormant })}
             </span>
           </div>
+          <p style={{ margin: 0, color: 'var(--muted)', fontSize: 12, lineHeight: 1.5 }}>
+            {t('cleanupDormant.semanticsHint')}
+          </p>
           <div className="idle-cleanup-pop-field">
             <span className="idle-cleanup-label">{t('sessions.idleCleanupOlderThan')}</span>
             <div
@@ -1143,8 +1104,7 @@ function IdleCleanupBar(props: IdleCleanupBarProps): React.JSX.Element {
               aria-label={t('sessions.idleCleanupThreshold')}
             >
               {idleCleanupThresholdOptions.map(option => {
-                const hours = parseIdleCleanupHours(option.value)!;
-                const active = hours === draftHours;
+                const active = option.hours === draftHours;
                 return (
                   <button
                     type="button"
@@ -1152,9 +1112,9 @@ function IdleCleanupBar(props: IdleCleanupBarProps): React.JSX.Element {
                     className={active ? 'active' : undefined}
                     aria-pressed={active ? 'true' : 'false'}
                     disabled={props.busy}
-                    onClick={() => setDraftHours(hours)}
+                    onClick={() => setDraftHours(option.hours)}
                   >
-                    {option.label}
+                    {option.hours === 0 ? t('sessions.idleCleanupAll') : option.label}
                   </button>
                 );
               })}
@@ -1184,13 +1144,18 @@ function IdleCleanupBar(props: IdleCleanupBarProps): React.JSX.Element {
   );
 }
 
-// 列表三视图（表格 / 状态板 / 话题）统一 memo 化。它们此前每次页面渲染都全量重绘，
-// 于是「打开/关闭详情」这种只动抽屉状态的操作也要重排上千行 DOM。memo 生效的前提是
-// 下面传进来的 props 引用稳定——页面侧的 list* 回调就是为此存在的。
-// 注意：memo 会挡住父组件触发的重渲染，而这些视图内部直接调 t()。所以每个视图都要
-// useT() 自己订阅 locale，否则切语言时文案会停在旧语言上。
-function SessionsTableBase(props: {
+// 表格 memo 化：此前每次页面渲染都全量重绘，于是「打开/关闭详情」这种只动抽屉状态的
+// 操作也要重排上千行 DOM。memo 生效的前提是下面传进来的 props 引用稳定——页面侧的
+// table*/list* 回调就是为此存在的。
+// 注意：memo 会挡住父组件触发的重渲染，而表格内部直接调 t()。所以要 useT() 自己订阅
+// locale，否则切语言时文案会停在旧语言上。
+/** 表格每次多渲染多少行。几千行一次性铺开要 7 万个 DOM 节点，切到列表就卡一秒多。 */
+const TABLE_PAGE_SIZE = 200;
+
+export function SessionsTableBase(props: {
   rows: any[];
+  limit: number;
+  onShowMore: () => void;
   selected: Set<string>;
   hidden: boolean;
   sortKey: string;
@@ -1236,6 +1201,8 @@ function SessionsTableBase(props: {
     chat: t('sessions.location'),
     tokenIn: t('sessions.tokenIn'),
     tokenOut: t('sessions.tokenOut'),
+    context: t('sessions.context'),
+    credits: t('sessions.credits'),
     title: t('sessions.titleCol'),
     workingDir: t('sessions.workingDir'),
     spawnedAt: t('sessions.created'),
@@ -1252,21 +1219,43 @@ function SessionsTableBase(props: {
       case 'cliId':
         return <td data-label={labels.cliId}><span className={`badge cli-${cssToken(row.cliId)}`} title={row.runtimeId && row.runtimeId !== row.cliId ? `${row.cliId} / ${row.runtimeId}` : undefined}>{sessionCliDisplayName(row)}</span></td>;
       case 'status':
-        return <td data-label={labels.status}><StatusBadge status={row.status} /><TodoBadge row={row} /><LockChip row={row} /></td>;
+        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><RuntimeModeBadge row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
       case 'chat':
         return <td className="session-location-cell" data-label={labels.chat} title={sessionLocationTitle(row)}>{sessionLocationText(row)}</td>;
-      case 'tokenIn':
-        return <td className="token-cell" data-label={labels.tokenIn}>{formatTokenCount(row.tokenUsage?.in)}</td>;
-      case 'tokenOut':
-        return <td className="token-cell" data-label={labels.tokenOut}>{formatTokenCount(row.tokenUsage?.out)}</td>;
+      case 'tokenIn': {
+        const usage = formatSessionRowUsage(row);
+        const showContext = usage.isRatioOrCreditsOnly && usage.contextPercentText !== null;
+        return (
+          <td
+            className={`token-cell${showContext ? ' token-cell-ratio' : ''}`}
+            data-label={showContext ? labels.context : labels.tokenIn}
+            title={usage.summaryText ?? undefined}
+          >
+            {usage.tokenInText}
+          </td>
+        );
+      }
+      case 'tokenOut': {
+        const usage = formatSessionRowUsage(row);
+        const showCredits = usage.creditsText !== null;
+        return (
+          <td
+            className={`token-cell${showCredits ? ' token-cell-credits' : ''}`}
+            data-label={usage.isRatioOrCreditsOnly && showCredits ? labels.credits : labels.tokenOut}
+            title={usage.summaryText ?? undefined}
+          >
+            {usage.tokenOutText}
+          </td>
+        );
+      }
       case 'title':
-        return <td className="sessions-table-text-cell" data-label={labels.title} title={String(row.title ?? '')}>{stripMentionPrefix(row.title ?? '').slice(0, 48)}</td>;
+        return <td className="sessions-table-text-cell" data-label={labels.title} title={sessionDisplayTitle(row)}><div>{Array.from(stripMentionPrefix(sessionDisplayTitle(row))).slice(0, 48).join('')}</div>{props.hiddenColumns.has('chat') && row.chatDisplayName ? <small>{sessionLocationText(row)}</small> : null}{sessionSupportReason(row) ? <div className="session-support-reason" title={sessionSupportReason(row)}>{sessionSupportReason(row)}</div> : null}</td>;
       case 'workingDir':
         return <td className="sessions-table-path-cell" data-label={labels.workingDir} title={row.workingDir ?? ''}>{String(row.workingDir ?? '').slice(-34)}</td>;
       case 'spawnedAt':
         return <td data-label={labels.spawnedAt}>{relTime(row.spawnedAt)}</td>;
       case 'lastMessageAt':
-        return <td data-label={labels.lastMessageAt}>{relTime(row.lastMessageAt)}</td>;
+        return <td data-label={labels.lastMessageAt}>{relTime(sessionLastActivityAt(row) ?? 0)}</td>;
       case 'adopt':
         return <td data-label={labels.adopt}>{row.adopt ? <span className="badge">adopt</span> : null}</td>;
       default:
@@ -1321,7 +1310,7 @@ function SessionsTableBase(props: {
         </tr>
       </thead>
       <tbody>
-        {props.rows.length ? props.rows.map(row => {
+        {props.rows.length ? props.rows.slice(0, props.limit).map(row => {
           const closed = row.status === 'closed';
           const id = String(row.sessionId);
           return (
@@ -1344,6 +1333,15 @@ function SessionsTableBase(props: {
         }) : (
           <tr><td colSpan={colSpan} className="empty">{t('sessions.empty')}</td></tr>
         )}
+        {props.rows.length > props.limit ? (
+          <tr className="sessions-table-more-row">
+            <td colSpan={colSpan}>
+              <button type="button" className="sessions-table-more" onClick={props.onShowMore}>
+                {t('sessions.kanban.showMore', { count: props.rows.length - props.limit })}
+              </button>
+            </td>
+          </tr>
+        ) : null}
       </tbody>
     </table>
   );
@@ -1351,432 +1349,12 @@ function SessionsTableBase(props: {
 
 const SessionsTable = memo(SessionsTableBase);
 
-type SessionExchangePreviewValue = ReturnType<typeof sessionExchangePreview>;
-
-function SessionExchangePreview(props: { exchange: SessionExchangePreviewValue }): React.JSX.Element | null {
-  const { exchange } = props;
-  const triggerRef = useRef<HTMLDivElement>(null);
-  const tooltipRef = useRef<HTMLDivElement>(null);
-  const hideTimerRef = useRef<number | null>(null);
-  // open + one-shot focus-suppress live in one reducer (see sessions.ts) so the
-  // Escape→refocus race is driven by the SAME transitions the unit tests cover:
-  // Escape closes and arms suppress, and the trigger's refocus consumes it
-  // instead of reopening.
-  const [overlay, dispatch] = useReducer(previewOverlayReducer, previewOverlayInitialState);
-  const open = overlay.open;
-  const [position, setPosition] = useState<{
-    left: number;
-    placement: 'top' | 'bottom';
-    top: number;
-  } | null>(null);
-  const tooltipId = `session-exchange-tooltip-${useId().replace(/[^a-zA-Z0-9_-]/g, '-')}`;
-
-  const clearHide = useCallback(() => {
-    if (hideTimerRef.current === null) return;
-    window.clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = null;
-  }, []);
-  const show = useCallback(() => {
-    clearHide();
-    dispatch('open');
-  }, [clearHide]);
-  const hide = useCallback(() => {
-    clearHide();
-    dispatch('close');
-    setPosition(null);
-  }, [clearHide]);
-  const scheduleHide = useCallback(() => {
-    clearHide();
-    hideTimerRef.current = window.setTimeout(hide, 120);
-  }, [clearHide, hide]);
-  const updatePosition = useCallback(() => {
-    const trigger = triggerRef.current;
-    const tooltip = tooltipRef.current;
-    if (!trigger || !tooltip) return;
-    const triggerRect = trigger.getBoundingClientRect();
-    const tooltipRect = tooltip.getBoundingClientRect();
-    const margin = 12;
-    const gap = 9;
-    const roomAbove = triggerRect.top - margin - gap;
-    const roomBelow = window.innerHeight - triggerRect.bottom - margin - gap;
-    const placement = roomAbove >= tooltipRect.height || roomAbove > roomBelow ? 'top' : 'bottom';
-    const desiredLeft = triggerRect.left + triggerRect.width / 2 - tooltipRect.width / 2;
-    const left = Math.min(
-      Math.max(desiredLeft, margin),
-      Math.max(margin, window.innerWidth - tooltipRect.width - margin),
-    );
-    const desiredTop = placement === 'top'
-      ? triggerRect.top - tooltipRect.height - gap
-      : triggerRect.bottom + gap;
-    const top = Math.min(
-      Math.max(desiredTop, margin),
-      Math.max(margin, window.innerHeight - tooltipRect.height - margin),
-    );
-    setPosition({ left, placement, top });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    updatePosition();
-    window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', updatePosition, true);
-    return () => {
-      window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', updatePosition, true);
-    };
-  }, [exchange.botFullText, exchange.userFullText, open, updatePosition]);
-  useEffect(() => () => clearHide(), [clearHide]);
-  useEffect(() => {
-    if (!open) return;
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (
-        triggerRef.current?.contains(target)
-        || tooltipRef.current?.contains(target)
-      ) return;
-      hide();
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') hide();
-    };
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutsidePointer);
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [hide, open]);
-
-  if (!exchange.userText && !exchange.botText) return null;
-  return (
-    <>
-      <div className="session-card-exchange-wrap">
-        <div
-          ref={triggerRef}
-          className="session-card-exchange"
-          role="button"
-          tabIndex={0}
-          aria-label={t('sessions.preview.showFull')}
-          aria-haspopup="dialog"
-          aria-controls={open ? tooltipId : undefined}
-          aria-expanded={open}
-          onClick={event => {
-            event.stopPropagation();
-            open ? hide() : show();
-          }}
-          onFocus={() => {
-            // Reducer consumes the one-shot suppress armed by Escape, so a
-            // programmatic refocus after Escape does not reopen the overlay.
-            clearHide();
-            dispatch('focus');
-          }}
-          onBlur={scheduleHide}
-          onPointerEnter={event => {
-            if (event.pointerType !== 'touch') show();
-          }}
-          onPointerLeave={event => {
-            if (event.pointerType !== 'touch') scheduleHide();
-          }}
-          onKeyDown={event => {
-            if (event.key === 'Escape') hide();
-            else if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              open ? hide() : show();
-            }
-          }}
-        >
-          {exchange.userText ? (
-            <div className="session-card-exchange-line">
-              <span>{t('sessions.history.user')}</span>
-              <p>{exchange.userText}</p>
-            </div>
-          ) : null}
-          {exchange.botText ? (
-            <div className="session-card-exchange-line bot">
-              <span>{t('sessions.history.bot')}</span>
-              <p>{exchange.botText}</p>
-            </div>
-          ) : null}
-        </div>
-      </div>
-      {open && typeof document !== 'undefined' ? createPortal(
-        <div
-          ref={tooltipRef}
-          id={tooltipId}
-          className="session-card-exchange-tooltip"
-          role="dialog"
-          aria-label={t('sessions.preview.latestExchange')}
-          data-placement={position?.placement ?? 'top'}
-          style={{
-            left: position?.left ?? -10_000,
-            top: position?.top ?? -10_000,
-            visibility: position ? 'visible' : 'hidden',
-          }}
-          onPointerEnter={clearHide}
-          onPointerLeave={event => {
-            if (event.pointerType !== 'touch') scheduleHide();
-          }}
-          // Keyboard: Tab into a rendered Markdown link keeps the overlay open
-          // (focus entering the panel cancels the trigger's blur-close timer);
-          // it only closes once focus leaves the panel entirely. Escape closes
-          // and returns focus to the trigger.
-          onFocusCapture={clearHide}
-          onBlur={event => {
-            const next = event.relatedTarget as Node | null;
-            if (next && (tooltipRef.current?.contains(next) || triggerRef.current?.contains(next))) return;
-            scheduleHide();
-          }}
-          onKeyDown={event => {
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              // Close + arm the one-shot suppress, THEN refocus the trigger; its
-              // focus handler dispatches 'focus', which the reducer consumes
-              // (no reopen). Order is race-free because suppress is reducer state.
-              clearHide();
-              dispatch('escape-refocus');
-              setPosition(null);
-              triggerRef.current?.focus();
-            }
-          }}
-        >
-          <div className="session-card-exchange-tooltip-scroll">
-            {exchange.userFullText ? (
-              <div className="session-card-exchange-tooltip-line">
-                <span>{t('sessions.history.user')}</span>
-                <div className="session-card-exchange-md" dangerouslySetInnerHTML={rawHtml(previewMarkdownHtml(exchange.userFullText))} />
-              </div>
-            ) : null}
-            {exchange.botFullText ? (
-              <div className="session-card-exchange-tooltip-line bot">
-                <span>{t('sessions.history.bot')}</span>
-                <div className="session-card-exchange-md" dangerouslySetInnerHTML={rawHtml(previewMarkdownHtml(exchange.botFullText))} />
-              </div>
-            ) : null}
-          </div>
-        </div>,
-        document.body,
-      ) : null}
-    </>
-  );
-}
-
-function BoardCard(props: {
-  row: any;
-  selected: boolean;
-  onToggleSelect: (row: any) => void;
-  onOpen: (row: any) => void;
-  onHistory: (row: any) => void;
-  onLocate: (row: any) => Promise<boolean>;
-  onRestart: (row: any, button?: HTMLButtonElement) => void;
-  onLock: (row: any, locked: boolean, button?: HTMLButtonElement) => void;
-  onClose: (row: any, button?: HTMLButtonElement) => void;
-}): React.JSX.Element {
-  const row = props.row;
-  const title = stripMentionPrefix(row.title) || row.sessionId;
-  const botName = botDisplayName(row);
-  const chatTitle = chatDisplayTitle(row);
-  const term = terminalHref(row);
-  const signal = boardSignalLabel(row);
-  const repo = repoBasename(row.workingDir);
-  const exchange = sessionExchangePreview(row);
-  // 状态色条语义与看板卡片一致：需要你 / 进行中 / 待办 / 空闲；已关闭单独一色。
-  const signalKind = deriveSessionBoardColumn(row) ?? (row.status === 'closed' ? 'closed' : 'idle');
-  const onCardClick = (event: MouseEvent<HTMLElement>) => {
-    const target = event.target as HTMLElement;
-    if (target.closest('a, button, input, label')) return;
-    props.onToggleSelect(row);
-  };
-  return (
-    <article
-      className={`session-card${props.selected ? ' selected' : ''}${row.locked ? ' locked' : ''}`}
-      data-id={row.sessionId}
-      data-signal={signalKind}
-      aria-pressed={props.selected}
-      onClick={onCardClick}
-    >
-      <div className="session-card-top">
-        <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botName, larkAppId: row.larkAppId, size: 'sm' }))} />
-        <div className="session-card-title">
-          <strong title={String(row.title ?? title)}>{String(title).slice(0, 72)}</strong>
-          <span>{botName} · {chatTitle ?? sessionCliDisplayName(row)}</span>
-        </div>
-        <span className="session-card-status-group">
-          <StatusBadge status={row.status} />
-          <TodoBadge row={row} />
-          <LockChip row={row} />
-        </span>
-      </div>
-      {repo !== '-' || row.adopt || signal ? (
-        <div className="session-card-meta">
-          {repo !== '-' ? <span title={row.workingDir ?? ''}>{repo}</span> : null}
-          {row.adopt ? <span className="badge">adopt</span> : null}
-          {signal ? <span className="session-signal" title={signal}>{signal}</span> : null}
-        </div>
-      ) : null}
-      <SessionExchangePreview exchange={exchange} />
-      <div className="session-card-time">
-        <span>{row.agentAttention?.at
-          ? `${t('sessions.board.waiting')} ${relTime(attentionWaitSince(row))}`
-          : `${t('sessions.last')}: ${relTime(row.lastMessageAt)}`}</span>
-      </div>
-      <div className="session-card-actions">
-        <ChatScopeLink row={row} />
-        {!row.feishuChatLink || row.scope !== 'chat' ? (
-          <LocateIconButton row={row} onLocate={props.onLocate} />
-        ) : null}
-        <IconActionButton action="details" icon={ICON.details} label={t('sessions.details')} onClick={() => props.onOpen(row)} />
-        {canRestartSession(row) ? (
-          <IconActionButton action="restart" icon={ICON.restart} label={t('sessions.restart')} onClick={button => props.onRestart(row, button)} />
-        ) : null}
-        <TerminalControls row={row} url={term} />
-        {row.status !== 'closed' ? (
-          <>
-            <IconActionButton
-              action="lock"
-              icon={row.locked ? ICON.unlock : ICON.lock}
-              label={lockActionLabel(row)}
-              kind={row.locked ? 'locked' : ''}
-              onClick={button => props.onLock(row, !row.locked, button)}
-            />
-            <IconActionButton action="close" icon={ICON.close} label={t('sessions.close')} kind="danger" onClick={button => props.onClose(row, button)} />
-          </>
-        ) : null}
-      </div>
-    </article>
-  );
-}
-
-function BoardViewBase(props: {
-  rows: any[];
-  selected: Set<string>;
-  hidden: boolean;
-  order: string[];
-  animated: boolean;
-  dragColId: string | null;
-  dragOverCol: string | null;
-  onAnimated: () => void;
-  onMoveColumn: (id: string, delta: number) => void;
-  onMoveColumnTo: (id: string, targetId: string) => void;
-  onDragCol: (id: string | null) => void;
-  onDragOverCol: (id: string | null) => void;
-  onToggleSelect: (row: any) => void;
-  onOpen: (row: any) => void;
-  onHistory: (row: any) => void;
-  onLocate: (row: any) => Promise<boolean>;
-  onRestart: (row: any, button?: HTMLButtonElement) => void;
-  onLock: (row: any, locked: boolean, button?: HTMLButtonElement) => void;
-  onClose: (row: any, button?: HTMLButtonElement) => void;
-}): React.JSX.Element {
-  useT();
-  useEffect(() => {
-    if (!props.hidden && !props.animated) props.onAnimated();
-  }, [props.animated, props.hidden, props.onAnimated]);
-  const groups = new Map<BoardColumnId, any[]>(BOARD_COLUMNS.map(column => [column.id, []]));
-  for (const row of props.rows) {
-    const column = deriveSessionBoardColumn(row);
-    if (column) groups.get(column)!.push(row);
-  }
-  const columns = props.order
-    .map(id => BOARD_COLUMNS.find(column => column.id === id))
-    .filter((column): column is typeof BOARD_COLUMNS[number] => !!column);
-  return (
-    <div id="sessions-board" className={`sessions-board${props.animated || props.hidden ? '' : ' board-enter'}`} hidden={props.hidden}>
-      {columns.map((column, idx) => {
-        const columnRows = (groups.get(column.id) ?? []).sort((a, b) => compareBoardRows(a, b, column.id));
-        return (
-          <section
-            key={column.id}
-            className={`session-board-column session-board-${column.id}${props.dragColId === column.id ? ' dragging' : ''}${props.dragOverCol === column.id ? ' drag-over' : ''}`}
-            data-col={column.id}
-            onDragOver={(event) => {
-              if (!props.dragColId) return;
-              event.preventDefault();
-              if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-              if (props.dragColId !== column.id) props.onDragOverCol(column.id);
-            }}
-            onDrop={(event) => {
-              if (!props.dragColId) return;
-              event.preventDefault();
-              props.onMoveColumnTo(props.dragColId, column.id);
-              props.onDragCol(null);
-              props.onDragOverCol(null);
-            }}
-          >
-            <header
-              draggable
-              title={t('sessions.board.dragHint')}
-              onDragStart={(event: DragEvent<HTMLElement>) => {
-                props.onDragCol(column.id);
-                if (event.dataTransfer) {
-                  event.dataTransfer.effectAllowed = 'move';
-                  event.dataTransfer.setData('text/plain', column.id);
-                }
-              }}
-              onDragEnd={() => {
-                props.onDragCol(null);
-                props.onDragOverCol(null);
-              }}
-            >
-              <div>
-                <h2>{t(column.labelKey)}</h2>
-                <p>{t(column.hintKey)}</p>
-              </div>
-              <span className="session-board-head-right">
-                <span className="session-board-move">
-                  <button
-                    type="button"
-                    data-move-col={column.id}
-                    data-dir="-1"
-                    aria-label={t('sessions.board.moveLeft')}
-                    disabled={idx === 0}
-                    onClick={() => props.onMoveColumn(column.id, -1)}
-                  >‹</button>
-                  <button
-                    type="button"
-                    data-move-col={column.id}
-                    data-dir="1"
-                    aria-label={t('sessions.board.moveRight')}
-                    disabled={idx === columns.length - 1}
-                    onClick={() => props.onMoveColumn(column.id, 1)}
-                  >›</button>
-                </span>
-                <span className="session-board-count">{columnRows.length}</span>
-              </span>
-            </header>
-            <div className="session-board-list">
-              {columnRows.length ? columnRows.map(row => (
-                <BoardCard
-                  key={row.sessionId}
-                  row={row}
-                  selected={props.selected.has(row.sessionId)}
-                  onToggleSelect={props.onToggleSelect}
-                  onOpen={props.onOpen}
-                  onHistory={props.onHistory}
-                  onLocate={props.onLocate}
-                  onRestart={props.onRestart}
-                  onLock={props.onLock}
-                  onClose={props.onClose}
-                />
-              )) : <div className="session-board-empty">{t('sessions.board.emptyColumn')}</div>}
-            </div>
-          </section>
-        );
-      })}
-    </div>
-  );
-}
-
-const BoardView = memo(BoardViewBase);
-
 // 看板卡片的图标集。以前是渲染体里的对象字面量：每次渲染都换一个新引用，
 // 于是每张卡片的 callbacks 都"变了"，React.memo 全部失效。图标本身是常量，
 // 提到模块级即可让 memo 真正命中。
 const KANBAN_ICONS: SessionsKanbanIcons = {
-  details: ICON.details,
   feishu: ICON.feishu,
   history: ICON.history,
-  key: ICON.key,
   lock: ICON.lock,
   restart: ICON.restart,
   close: ICON.close,
@@ -1784,149 +1362,71 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
-type TopicGroupsViewProps = {
-  rows: SessionRow[];
-  relationRows?: SessionRow[];
-  selected: Set<string>;
-  hidden: boolean;
-  onToggleSelect: (row: SessionRow) => void;
-  onOpen: (row: SessionRow) => void;
-  onHistory: (row: SessionRow) => void;
-  onLocate: (row: SessionRow) => Promise<boolean>;
-  onRestart: (row: SessionRow, button?: HTMLButtonElement) => void;
-  onLock: (row: SessionRow, locked: boolean, button?: HTMLButtonElement) => void;
-  onClose: (row: SessionRow, button?: HTMLButtonElement) => void;
-};
-
-function topicGroupTitle(group: SessionTopicGroup<SessionRow>): string {
-  const title = stripMentionPrefix(group.title).trim();
-  if (title) return title;
-  if (group.kind === 'thread') return t('sessions.topic.untitled');
-  return group.kind === 'chat' ? t('sessions.topic.wholeChat') : t('sessions.topic.singleSession');
+function isHistoryPage(body: unknown, previousToken?: string): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const page = body as { messages?: unknown; hasMore?: unknown; pageToken?: unknown };
+  if (!Array.isArray(page.messages) || !page.messages.every(item => item && typeof item === 'object' && !Array.isArray(item))) return false;
+  if (page.hasMore !== undefined && typeof page.hasMore !== 'boolean') return false;
+  return !page.hasMore || (typeof page.pageToken === 'string' && !!page.pageToken.trim() && page.pageToken !== previousToken);
 }
 
-function TopicGroupsViewBase(props: TopicGroupsViewProps): React.JSX.Element {
-  useT();
-  const groups = useMemo(() => groupSessionsByTopic(props.rows), [props.rows]);
-  const relationGroups = useMemo(
-    () => new Map(groupSessionsByTopic(props.relationRows ?? props.rows).map(group => [group.key, group])),
-    [props.relationRows, props.rows],
-  );
-  return (
-    <div id="sessions-topics" className="sessions-topic-view" hidden={props.hidden}>
-      {groups.length ? groups.map(group => {
-        // Member cards respect the current session filters. Header metadata is
-        // derived from the complete store so a hidden closed sibling does not
-        // erase the topic's multi-Bot relationship.
-        const relation = relationGroups.get(group.key) ?? group;
-        const representative = group.rows[0];
-        const location = sessionLocationText(representative);
-        const title = topicGroupTitle(relation);
-        const anchor = relation.rootMessageId || relation.chatId;
-        return (
-          <section
-            key={group.key}
-            className={`session-topic-group${relation.multiBot ? ' multi-bot' : ''}${relation.inferredBotTriggered ? ' inferred-bot-trigger' : ''}`}
-            data-topic-key={group.key}
-          >
-            <header>
-              <span
-                className="session-topic-avatar"
-                dangerouslySetInnerHTML={rawHtml(chatAvatarHtml({ chatId: group.chatId, name: location, size: 'sm' }))}
-              />
-              <div className="session-topic-heading">
-                <span className="session-topic-location">{location}</span>
-                <h2 title={relation.title}>{title}</h2>
-                <code title={anchor}>{relation.kind === 'thread'
-                  ? anchor
-                  : relation.kind === 'chat'
-                    ? t('sessions.topic.wholeChat')
-                    : t('sessions.topic.singleSession')}</code>
-              </div>
-              <div className="session-topic-summary" aria-label={t('sessions.topic.summary')}>
-                {relation.multiBot ? <span className="topic-chip collaboration">{t('sessions.topic.collaboration')}</span> : null}
-                <span className="topic-chip">{t('sessions.topic.sessions', { count: relation.rows.length })}</span>
-                <span className="topic-chip">{t('sessions.topic.bots', { count: relation.botCount })}</span>
-                <span className="topic-chip active">{t('sessions.topic.active', { count: relation.activeCount })}</span>
-                {relation.closedCount ? <span className="topic-chip">{t('sessions.topic.closed', { count: relation.closedCount })}</span> : null}
-                {relation.inferredBotInputCount ? (
-                  <span className="topic-chip inferred" title={t('sessions.topic.inferredHint')}>
-                    {t('sessions.topic.botInputs', { count: relation.inferredBotInputCount })}
-                  </span>
-                ) : null}
-                <span className="session-topic-updated">{t('sessions.last')}: {relTime(relation.latestActivityAt)}</span>
-              </div>
-            </header>
-            <div className="session-topic-members">
-              {group.rows.map(row => (
-                <BoardCard
-                  key={row.sessionId}
-                  row={row}
-                  selected={props.selected.has(row.sessionId)}
-                  onToggleSelect={candidate => {
-                    if (candidate.status !== 'closed') props.onToggleSelect(candidate);
-                    else props.onOpen(candidate);
-                  }}
-                  onOpen={props.onOpen}
-                  onHistory={props.onHistory}
-                  onLocate={props.onLocate}
-                  onRestart={props.onRestart}
-                  onLock={props.onLock}
-                  onClose={props.onClose}
-                />
-              ))}
-            </div>
-          </section>
-        );
-      }) : <div className="sessions-topic-empty">{t('sessions.topic.empty')}</div>}
-    </div>
-  );
-}
-
-export const TopicGroupsView = memo(TopicGroupsViewBase);
-
-function HistoryBubble(props: { message: any; ownerOpenId?: string; groupStart: boolean }): React.JSX.Element {
-  const m = props.message;
-  const human = m.senderType === 'user';
-  const botSender = m.senderType === 'app' || m.senderType === 'bot';
-  const name = human
-    ? (m.senderName || (props.ownerOpenId && m.senderId === props.ownerOpenId ? t('sessions.history.owner') : t('sessions.history.user')))
-    : (m.senderName || String(m.senderId ?? '').slice(0, 16) || t(botSender ? 'sessions.history.bot' : 'sessions.history.system'));
-  const content = String(m.content ?? '').trim() || `[${m.msgType ?? 'message'}]`;
-  return (
-    <div className={`history-msg${props.groupStart ? ' group-start' : ' continuation'}`}>
-      {props.groupStart ? (human ? (
-        m.senderAvatar ? (
-          <img className="history-avatar-img" src={String(m.senderAvatar)} alt="" decoding="async" referrerPolicy="no-referrer" />
-        ) : <span className="history-avatar-user" aria-hidden="true">{String(name).slice(0, 1)}</span>
-      ) : <span className="history-avatar-bot" dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name, larkAppId: m.senderBotAppId, avatarUrl: m.senderAvatar, size: 'sm' }))} />) : <span className="history-avatar-spacer" aria-hidden="true" />}
-      <div className="history-msg-main">
-        {props.groupStart ? <div className="history-msg-meta"><span>{name}</span><time>{historyTime(m.createTime)}</time></div> : null}
-        <div className="history-bubble">{content}</div>
-      </div>
-    </div>
-  );
-}
-
-function HistoryModal(props: { state: HistoryState | null; onClose: () => void }): React.JSX.Element {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  useDialogVisibility(dialogRef, !!props.state);
+export function HistoryModal(props: {
+  state: HistoryState | null;
+  onClose: () => void;
+  onLoadMore?: () => void;
+  footer?: React.ReactNode;
+  messageAction?: (messageId?: string) => React.ReactNode;
+  userBridge?: UserBridgeInfo | null;
+  onReply?: (target: UserBridgeReplyTarget) => void;
+  onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
+  onRefreshHistory?: () => Promise<void> | void;
+}): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const loaded = !!props.state && !props.state.loading && !props.state.error && props.state.messages.length > 0;
-  // Open pinned to the newest message (old imperative code did scrollTop = scrollHeight).
+  const pinnedSessionRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
+  const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
+  const count = props.state?.messages.length ?? 0;
+  const loadingMore = Boolean(props.state?.loadingMore);
+  const currentSessionId = props.state?.sessionId ?? null;
+
   useEffect(() => {
-    if (!loaded) return;
+    if (!currentSessionId) {
+      pinnedSessionRef.current = null;
+    }
+    prependAnchorRef.current = null;
+  }, [currentSessionId]);
+
+  // Initial open pins to the newest message; prepending older messages keeps the
+  // current reading position stable and clears stale anchors on empty/failed pages.
+  useLayoutEffect(() => {
     const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [loaded, props.state?.sessionId, props.state?.messages.length]);
+    if (!el || !props.state) return;
+    if (prependAnchorRef.current && !loadingMore) {
+      if (loaded && count > prependAnchorRef.current.count) {
+        el.scrollTop += el.scrollHeight - prependAnchorRef.current.scrollHeight;
+      }
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
+      el.scrollTop = el.scrollHeight;
+      pinnedSessionRef.current = props.state.sessionId;
+    }
+  }, [loaded, props.state?.sessionId, count, loadingMore]);
+
+  const handleLoadMore = useCallback(() => {
+    const el = bodyRef.current;
+    if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, count };
+    props.onLoadMore?.();
+  }, [count, props.onLoadMore]);
+
   return (
-    <dialog
+    <ModalDialog
       id="history-modal"
       className="history-modal"
-      ref={dialogRef}
+      open={!!props.state}
       onClose={props.onClose}
-      onClick={event => { if (event.target === event.currentTarget) props.onClose(); }}
     >
       {props.state && row ? (
         <>
@@ -1940,37 +1440,60 @@ function HistoryModal(props: { state: HistoryState | null; onClose: () => void }
               <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </span>
           </div>
+          {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
           <div className="history-body" ref={bodyRef}>
             {props.state.loading ? <LoadingState label={t('sessions.history.loading')} className="term-modal-loading" compact /> : null}
             {!props.state.loading && props.state.error ? (
               <div className="history-error">
                 {t('sessions.history.fail')}: {props.state.error}
-                {props.state.stale ? <><br /><span>{t('sessions.history.staleHint')}</span></> : null}
+                {props.state.staleHint ? (
+                  <><br /><span>{t('sessions.history.staleHint', props.state.staleHint)}</span></>
+                ) : null}
               </div>
             ) : null}
             {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
-              <div className="history-error">{t('sessions.history.empty')}</div>
-            ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length > 0 ? (
-              <div className="history-list">
-                {props.state.messages.map((message, index, messages) => (
-                  <HistoryBubble
-                    key={message.messageId ?? index}
-                    message={message}
-                    ownerOpenId={props.state?.ownerOpenId}
-                    groupStart={index === 0 || historySenderKey(messages[index - 1]) !== historySenderKey(message)}
-                  />
-                ))}
+              <div className="history-error">
+                {props.state.hasMore && props.onLoadMore ? (
+                  <div className="fh-load-more-bar">
+                    <button
+                      type="button"
+                      className="fh-load-more-btn"
+                      disabled={props.state.loadingMore}
+                      onClick={handleLoadMore}
+                    >
+                      {props.state.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
+                    </button>
+                  </div>
+                ) : null}
+                <div>{t('sessions.history.empty')}</div>
               </div>
             ) : null}
+            {!props.state.loading && props.state.messages.length > 0 ? (
+              <FeishuHistoryView
+                sessionId={props.state.sessionId}
+                messages={props.state.messages}
+                ownerOpenId={props.state.ownerOpenId}
+                scope={props.state.scope}
+                hasMore={props.state.hasMore}
+                loadingMore={props.state.loadingMore}
+                onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                messageAction={props.messageAction}
+                scrollContainerRef={bodyRef}
+                userBridge={props.userBridge}
+                onReply={props.onReply}
+                onReactionsChange={props.onReactionsChange}
+                onRefreshHistory={props.onRefreshHistory}
+              />
+            ) : null}
           </div>
+          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
-    </dialog>
+    </ModalDialog>
   );
 }
 
-function TerminalNameEditor(props: { row: any; onRename: (row: any, title: string) => void }): React.JSX.Element {
+export function TerminalNameEditor(props: { row: any; onRename: (row: any, title: string) => void }): React.JSX.Element {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -1981,6 +1504,11 @@ function TerminalNameEditor(props: { row: any; onRename: (row: any, title: strin
     const input = inputRef.current;
     input.focus();
     input.select();
+  }, [editing]);
+
+  useLayoutEffect(() => {
+    if (!editing || !inputRef.current) return;
+    const input = inputRef.current;
     const fit = () => {
       const cs = getComputedStyle(input);
       const span = document.createElement('span');
@@ -2039,20 +1567,17 @@ function TerminalNameEditor(props: { row: any; onRename: (row: any, title: strin
 }
 
 function TerminalModal(props: { state: TerminalState | null; onClose: () => void; onRename: (row: any, title: string) => void }): React.JSX.Element {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  useDialogVisibility(dialogRef, !!props.state);
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const readonlyUrl = row ? terminalHref(row) : null;
   const url = props.state?.url ?? readonlyUrl ?? '';
   const rowCli = row ? sessionCliDisplayName(row) : '';
   const rowRepo = row ? repoBasename(row.workingDir) : '';
   return (
-    <dialog
+    <ModalDialog
       id="term-modal"
       className="term-modal"
-      ref={dialogRef}
+      open={!!props.state}
       onClose={props.onClose}
-      onClick={event => { if (event.target === event.currentTarget) props.onClose(); }}
     >
       {props.state && row ? (
         <>
@@ -2061,8 +1586,8 @@ function TerminalModal(props: { state: TerminalState | null; onClose: () => void
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <span className="term-modal-title-copy">
                 <span className="term-modal-title-main">
-                  <TerminalNameEditor row={row} onRename={props.onRename} />
-                  <StatusBadge status={row.status} />
+                  {sessionSupports(row, 'rename') ? <TerminalNameEditor row={row} onRename={props.onRename} /> : <strong>{row.title || row.sessionId}</strong>}
+                  <StatusBadge row={row} />
                 </span>
                 <span className="term-modal-subtitle">
                   <span>{botDisplayName(row)}</span>
@@ -2105,7 +1630,7 @@ function TerminalModal(props: { state: TerminalState | null; onClose: () => void
           </div>
         </>
       ) : null}
-    </dialog>
+    </ModalDialog>
   );
 }
 
@@ -2211,7 +1736,16 @@ function InsightPanel(props: { row: any }): React.JSX.Element | null {
   );
 }
 
-function Drawer(props: {
+/** 受控平台（企业微信）的会话写请求要带控制 CSRF 头和 `expectedGeneration`；其它平台不加任何东西。 */
+function providerMutationOptions(row: any): RequestInit {
+  if (!sessionWritesControlled(row)) return {};
+  return {
+    headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+    body: JSON.stringify(sessionMutationPayload(row)),
+  };
+}
+
+export function SessionDetailsDrawer(props: {
   row: any | null;
   onClose: () => void;
   locateSession: (row: any) => Promise<boolean>;
@@ -2222,19 +1756,33 @@ function Drawer(props: {
   setSessionLocked: (row: any, locked: boolean, button?: HTMLButtonElement) => Promise<boolean>;
   startSession: (row: any, button?: HTMLButtonElement) => Promise<boolean>;
   onTakeover: (row: any, button?: HTMLButtonElement) => void;
+  onOpenTerminal?: (row:any) => void;
+  interruptSession?: (row: any, button?: HTMLButtonElement) => Promise<boolean>;
+  suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
 }): React.JSX.Element {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  useDialogVisibility(dialogRef, !!props.row);
   const row = props.row;
+  // A control request may settle after this drawer has been dismissed and
+  // another one opened, even for the same session.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [row?.sessionId]);
+  async function dismissOnSuccess(operation: Promise<boolean>): Promise<void> {
+    const origin = opening.current;
+    if (await operation && opening.current === origin) props.onClose();
+  }
+
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
-  const canTakeover = !!row && !closed && !!terminal;
+  const footActions = row ? drawerFootActions(row) : 'none';
+  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
+  const usage = row ? formatSessionRowUsage(row) : null;
+  const [envOpen, setEnvOpen] = useState(false);
+  useEffect(() => { setEnvOpen(false); }, [row?.sessionId]);
   return (
-    <dialog
+    <>
+    <ModalDialog
       id="drawer"
-      ref={dialogRef}
+      open={!!props.row}
       onClose={props.onClose}
-      onClick={event => { if (event.target === event.currentTarget) props.onClose(); }}
     >
       {row ? (
         <article>
@@ -2244,35 +1792,44 @@ function Drawer(props: {
               <IconActionButton id="drawer-close" className="card-act drawer-close-btn" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </div>
             <span className="drawer-status-line">
-              <StatusBadge status={row.status} />
+              <StatusBadge row={row} />
               <TodoBadge row={row} />
               <LockChip row={row} />
+              <RuntimeModeBadge row={row} />
             </span>
-            <p><code>{row.sessionId}</code> <CopyButton value={row.sessionId} /></p>
+            <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
           <div className="drawer-body">
             <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
+              {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
+              {row.entryAgentHit?.entryAlias && <> · {t('entryAgent.explicit')} {row.entryAgentHit.entryAlias}</>}
+              {row.entryAgentHit && <> · {row.entryAgentHit.source === 'webhook'
+                ? row.entryAgentHit.connectorId : t('entryAgent.feishu')}{row.entryAgentHit.model && <> · {row.entryAgentHit.model}</>}</>}
+            </p>}
             <p><b>{t('sessions.location')}:</b> {sessionLocationText(row)}</p>
-            <p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
-            <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p>
-            {row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
+            {!isWecomSource(row) ? <><p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
+            <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p></> : null}
+            {!isWecomSource(row) && row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
             <p><b>{t('sessions.workingDir')}:</b> {row.workingDir ?? '-'}</p>
-            <InsightPanel row={row} />
+            {usage?.summaryText ? <p className="drawer-usage"><b>{t('sessions.usage')}:</b> {usage.summaryText}</p> : null}
+            <QoderAvailableCommandsPanel row={row} />
+            {sessionSupports(row, 'insight') ? <InsightPanel row={row} /> : null}
           </div>
           <footer className="drawer-foot">
             <div className="drawer-foot-actions">
-              {closed ? (
+              {footActions === 'resume' ? (
                 <button
                   id="resume-btn"
                   type="button"
                   className="primary drawer-btn-primary"
-                  onClick={async event => { if (await props.resumeSession(row, event.currentTarget)) props.onClose(); }}
+                  onClick={event => void dismissOnSuccess(props.resumeSession(row, event.currentTarget))}
                 >
                   {t('sessions.resume')}
                 </button>
-              ) : (
+              ) : footActions === 'live' ? (
                 <>
-                  <button
+                  {sessionSupports(row, 'takeover') ? <button
                     id="takeover-btn"
                     type="button"
                     className="primary drawer-btn-primary"
@@ -2281,60 +1838,84 @@ function Drawer(props: {
                     onClick={event => props.onTakeover(row, event.currentTarget)}
                   >
                     {t('sessions.takeoverTerminal')}
-                  </button>
+                  </button> : null}
+                  {sessionSupports(row, 'terminal') && !sessionSupports(row, 'takeover') ? (
+                    <button
+                      type="button"
+                      className="primary drawer-btn-primary"
+                      disabled={!terminal}
+                      onClick={() => props.onOpenTerminal?.(row)}
+                    >
+                      {t('sessions.viewTerminal')}
+                    </button>
+                  ) : null}
                   {canRestartSession(row) ? (
                     <button
                       id="restart-btn"
                       type="button"
                       className="drawer-btn-secondary"
-                      onClick={async event => { if (await props.restartSession(row, event.currentTarget)) props.onClose(); }}
+                      onClick={event => void dismissOnSuccess(props.restartSession(row, event.currentTarget))}
                     >
                       {t('sessions.restart')}
                     </button>
                   ) : null}
-                  <button
+                  {sessionSupports(row, 'close') ? <button
                     id="close-btn"
                     type="button"
                     className="drawer-btn-danger"
-                    onClick={async event => { if (await props.closeSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.closeSession(row, event.currentTarget))}
                   >
                     {t('sessions.close')}
-                  </button>
+                  </button> : null}
+                  {sessionSupports(row, 'suspend') && props.suspendSession ? (
+                    <button type="button" className="drawer-btn-secondary" onClick={event => void props.suspendSession?.(row, event.currentTarget)}>
+                      {t('sessions.suspend')}
+                    </button>
+                  ) : null}
+                  {sessionSupports(row, 'interrupt') && props.interruptSession ? (
+                    <button type="button" className="drawer-btn-secondary" onClick={event => void props.interruptSession?.(row, event.currentTarget)}>
+                      {t('sessions.interruptTask')}
+                    </button>
+                  ) : null}
                 </>
-              )}
+              ) : null}
             </div>
             <details className="drawer-more">
               <summary aria-label={t('sessions.more')}>{t('sessions.more')}</summary>
               <div className="drawer-more-pop" role="menu">
-                <button
+                {sessionSupports(row, 'history') ? <button
                   id="history-drawer-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={() => props.openHistory(row)}
                 >
                   {t('sessions.history.title')}
-                </button>
-                {shouldOpenWritableTerminal() && !closed ? (
-                  <button
-                    id="copy-cmd-btn"
-                    type="button"
-                    role="menuitem"
-                    data-tip={t('sessions.copyCommandHint')}
-                    onClick={event => void copySpawnCommand(row, event.currentTarget)}
-                  >
-                    {t('sessions.copyCommand')}
-                  </button>
+                </button> : null}
+                {sessionSupports(row, 'spawnCommand') && shouldOpenWritableTerminal() && !closed ? (
+                  <IconTip label={t('sessions.copyCommandHint')}>
+                    <button
+                      id="copy-cmd-btn"
+                      type="button"
+                      className="drawer-more-item"
+                      role="menuitem"
+                      onClick={event => void copySpawnCommand(row, event.currentTarget)}
+                    >
+                      {t('sessions.copyCommand')}
+                    </button>
+                  </IconTip>
                 ) : null}
-                <button
+                {sessionSupports(row, 'lock') ? <button
                   id="lock-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={event => void props.setSessionLocked(row, !row.locked, event.currentTarget)}
                 >
                   {lockActionLabel(row)}
-                </button>
-                {!row.feishuChatLink || row.scope !== 'chat' ? (
-                  <span className="drawer-more-item"><LocateButton row={row} locateSession={props.locateSession} /></span>
+                </button> : null}
+                {!sessionSupports(row, 'locate') ? null : !row.feishuChatLink || row.scope !== 'chat' ? (
+                  <LocateButton row={row} locateSession={props.locateSession} className="drawer-more-item" />
                 ) : (
                   <a
                     className="drawer-more-item drawer-more-link"
@@ -2346,14 +1927,27 @@ function Drawer(props: {
                     {t('sessions.openChat')}
                   </a>
                 )}
-                {row.queued && !closed ? (
+                {sessionSupports(row, 'start') && row.queued && !closed ? (
                   <button
                     id="start-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
-                    onClick={async event => { if (await props.startSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
                     {t('sessions.create.start')}
+                  </button>
+                ) : null}
+                {sessionSupports(row, 'environment') && !closed && row.larkAppId ? (
+                  <button
+                    id="session-env-btn"
+                    type="button"
+                    className="drawer-more-item"
+                    role="menuitem"
+                    data-action="open-session-env"
+                    onClick={() => setEnvOpen(true)}
+                  >
+                    {t('sessionEnv.viewLive')}
                   </button>
                 ) : null}
               </div>
@@ -2361,7 +1955,17 @@ function Drawer(props: {
           </footer>
         </article>
       ) : null}
-    </dialog>
+    </ModalDialog>
+    {row ? (
+      <SessionEnvLiveModal
+        open={envOpen}
+        larkAppId={String(row.larkAppId ?? '')}
+        sessionId={String(row.sessionId)}
+        title={stripMentionPrefix(row.title) || undefined}
+        onClose={() => setEnvOpen(false)}
+      />
+    ) : null}
+    </>
   );
 }
 
@@ -2372,6 +1976,10 @@ function CreateSessionDialog(props: {
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
+  // The same portal hosts each opening. A previous write can complete after
+  // dismissal, including while another draft is being submitted.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [state]);
   useEffect(() => {
     const dialog = props.dialog;
     return () => {
@@ -2403,8 +2011,15 @@ function CreateSessionDialog(props: {
     };
   }, [props]);
 
-  const [content, setContent] = useState('');
-  const [images, setImages] = useState<CreateSessionImage[]>([]);
+  const [draft, setDraft] = useState<CreateSessionDraft>({ content: '', images: [] });
+  const draftRef = useRef(draft);
+  const nextAttachmentId = useRef(0);
+  const { content, images } = draft;
+  const pendingImages = images.some(image => image.data === null);
+  const updateDraft = useCallback((next: CreateSessionDraft): void => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
   const [selectedBots, setSelectedBots] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState<'lead' | 'all'>('lead');
   const [lead, setLead] = useState('');
@@ -2415,24 +2030,43 @@ function CreateSessionDialog(props: {
   const [submitting, setSubmitting] = useState(false);
   const [keepOpen, setKeepOpen] = useState(() => readStoredCreateKeepOpen(windowStorage()));
   const [keptSuccess, setKeptSuccess] = useState<any>(null);
-  const [feedGroups, setFeedGroups] = useState<Array<{ groupId: string; name: string }>>([]);
-  const [feedGroupAppId, setFeedGroupAppId] = useState('');
-  const [feedGroupId, setFeedGroupId] = useState('');
-  const [newFeedGroupName, setNewFeedGroupName] = useState('');
-  const [feedGroupError, setFeedGroupError] = useState('');
-  const [feedGroupLoading, setFeedGroupLoading] = useState(false);
-  const [feedGroupAuthSubmitting, setFeedGroupAuthSubmitting] = useState(false);
-  const [feedGroupAuthUrl, setFeedGroupAuthUrl] = useState('');
-  const [feedGroupCallbackUrl, setFeedGroupCallbackUrl] = useState('');
+  const feed = useFeedGroups({
+    enabled: !!state && !state.loading && !state.success,
+    reloadKey: state,
+    onAuthError: (_kind, reason) => toast(reason, { kind: 'error' }),
+  });
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const nextImageOrdinalRef = useRef(1);
+  // Async marker removal maps the caret through the text delta; restore it
+  // after React commits the new controlled value (a rAF can run before commit
+  // for promise-callback updates and then be overwritten by the value reset).
+  const pendingCaretRef = useRef<{ start: number; end: number; content: string } | null>(null);
+  // A native cut/paste move preserves attachment identity explicitly; stale
+  // ranges never fall back to adopting marker-like user text by label.
+  const markerMoveRef = useRef<{ id: string; marker: string } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    pendingCaretRef.current = null;
+    const textarea = contentRef.current;
+    if (textarea && textarea.value === pending.content) {
+      textarea.setSelectionRange(pending.start, pending.end);
+    }
+  }, [draft]);
+
+  useLayoutEffect(() => {
+    markerMoveRef.current = null;
+    updateDraft({ content: '', images: [] });
+    return () => {
+      markerMoveRef.current = null;
+      draftRef.current = { content: '', images: [] };
+    };
+  }, [state, updateDraft]);
 
   useEffect(() => {
     if (!state) return;
-    setContent('');
-    setImages([]);
     setSelectedBots(new Set());
     setMode('lead');
     setLead('');
@@ -2442,89 +2076,10 @@ function CreateSessionDialog(props: {
     setAdvancedOpen(false);
     setSubmitting(false);
     setKeptSuccess(null);
-    setFeedGroupId('');
-    setNewFeedGroupName('');
-    setFeedGroupError('');
-    setFeedGroupAuthUrl('');
-    setFeedGroupCallbackUrl('');
+    feed.reset();
     setMentionTrigger(null);
     setMentionIndex(0);
-    nextImageOrdinalRef.current = 1;
   }, [state]);
-
-  useEffect(() => {
-    if (!feedGroupAuthUrl) return;
-    let alive = true;
-    const timer = window.setInterval(() => {
-      void fetch('/api/feed-groups')
-        .then(async response => {
-          const body = await response.json().catch(() => ({}));
-          if (!response.ok || !body.ok || !alive) return;
-          setFeedGroups(Array.isArray(body.groups) ? body.groups : []);
-          setFeedGroupAppId(typeof body.larkAppId === 'string' ? body.larkAppId : '');
-          setFeedGroupError('');
-          setFeedGroupAuthUrl('');
-          setFeedGroupCallbackUrl('');
-        })
-        .catch(() => { /* remote/manual fallback remains visible */ });
-    }, 1_000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [feedGroupAuthUrl]);
-
-  useEffect(() => {
-    if (!state || state.loading || state.success) return;
-    let alive = true;
-    setFeedGroupLoading(true);
-    void fetch('/api/feed-groups')
-      .then(async response => {
-        const body = await response.json().catch(() => ({}));
-        if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
-        if (!alive) return;
-        setFeedGroups(Array.isArray(body.groups) ? body.groups : []);
-        setFeedGroupAppId(typeof body.larkAppId === 'string' ? body.larkAppId : '');
-        setFeedGroupError('');
-      })
-      .catch(error => { if (alive) setFeedGroupError(error instanceof Error ? error.message : String(error)); })
-      .finally(() => { if (alive) setFeedGroupLoading(false); });
-    return () => { alive = false; };
-  }, [state]);
-
-  const openFeedGroupLogin = async (): Promise<void> => {
-    const query = feedGroupAppId ? `?larkAppId=${encodeURIComponent(feedGroupAppId)}` : '';
-    const response = await fetch(`/api/feed-groups/auth-url${query}`);
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok || !body.authUrl) {
-      toast(body.error ?? `HTTP ${response.status}`, { kind: 'error' });
-      return;
-    }
-    setFeedGroupAuthUrl(String(body.authUrl));
-    setFeedGroupCallbackUrl('');
-  };
-
-  const completeFeedGroupLogin = async (callbackUrl: string): Promise<void> => {
-    setFeedGroupAuthSubmitting(true);
-    try {
-      const response = await fetch('/api/feed-groups/oauth-callback', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ callbackUrl: callbackUrl.trim() }),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
-      const groupsResponse = await fetch('/api/feed-groups');
-      const groupsBody = await groupsResponse.json().catch(() => ({}));
-      if (!groupsResponse.ok || !groupsBody.ok) throw new Error(groupsBody.message ?? groupsBody.error ?? `HTTP ${groupsResponse.status}`);
-      setFeedGroups(Array.isArray(groupsBody.groups) ? groupsBody.groups : []);
-      setFeedGroupAppId(typeof groupsBody.larkAppId === 'string' ? groupsBody.larkAppId : '');
-      setFeedGroupError('');
-      setFeedGroupAuthUrl('');
-      setFeedGroupCallbackUrl('');
-    } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), { kind: 'error' });
-    } finally {
-      setFeedGroupAuthSubmitting(false);
-    }
-  };
 
   if (!state) return null;
   if (state.success) {
@@ -2568,8 +2123,19 @@ function CreateSessionDialog(props: {
 
   const chooseMentionBot = (bot: PickerBot): void => {
     if (!mentionTrigger) return;
-    const inserted = insertBotMention(content, mentionTrigger, bot.botName);
-    setContent(inserted.text);
+    const previous = draftRef.current;
+    const inserted = insertBotMention(previous.content, mentionTrigger, bot.botName);
+    const mappedImages = mapCreateSessionImagesThroughChange(previous.images, previous.content, inserted.text);
+    const separator = inserted.caret > 0 ? { start: inserted.caret - 1, end: inserted.caret } : null;
+    const images = mappedImages.map(image => {
+      const ownsMentionSeparator = separator
+        && image.markerRange.start === inserted.caret
+        && inserted.text.slice(separator.start, separator.end) === ' '
+        && inserted.text.slice(image.markerRange.start, image.markerRange.end) === image.marker;
+      if (!ownsMentionSeparator) return image;
+      return { ...image, ownedSeparators: [...image.ownedSeparators, separator] };
+    });
+    updateDraft({ content: inserted.text, images });
     setMentionTrigger(null);
     setMentionIndex(0);
     setSelectedBots(prev => new Set(prev).add(bot.larkAppId));
@@ -2601,12 +2167,65 @@ function CreateSessionDialog(props: {
     }
   };
 
-  const handleContentPaste = async (event: ReactClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
-    const pasted = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
-    if (pasted.length === 0) return;
+  const handleContentCut = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    markerMoveRef.current = null;
+    const textarea = event.currentTarget;
+    const { selectionStart: start, selectionEnd: end } = textarea;
+    const previous = draftRef.current;
+    const moved = previous.images.find(image => image.markerRange.start === start
+      && image.markerRange.end === end
+      && previous.content.slice(start, end) === image.marker);
+    if (!moved) return;
+    try {
+      event.clipboardData.setData('text/plain', moved.marker);
+    } catch {
+      return;
+    }
     event.preventDefault();
-    const pasteStart = event.currentTarget.selectionStart ?? content.length;
-    const pasteEnd = event.currentTarget.selectionEnd ?? pasteStart;
+    const next = previous.content.slice(0, start) + previous.content.slice(end);
+    const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: '' })
+      .map(image => image.id === moved.id ? { ...image, ownedSeparators: [] } : image);
+    markerMoveRef.current = { id: moved.id, marker: moved.marker };
+    pendingCaretRef.current = { start, end: start, content: next };
+    updateDraft({ content: next, images });
+    setMentionTrigger(null);
+  };
+
+  const handleContentPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    const pasted = [...event.clipboardData.files].filter(file => file.type.toLowerCase().startsWith('image/'));
+    const move = markerMoveRef.current;
+    if (pasted.length === 0) {
+      const pastedText = event.clipboardData.getData('text/plain');
+      const textarea = event.currentTarget;
+      const previous = draftRef.current;
+      const moved = move && pastedText === move.marker
+        ? previous.images.find(image => image.id === move.id && image.marker === move.marker)
+        : undefined;
+      if (move && moved) {
+        event.preventDefault();
+        markerMoveRef.current = null;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const next = previous.content.slice(0, start) + move.marker + previous.content.slice(end);
+        const images = mapCreateSessionImagesThroughEdit(previous.images, { start, end, replacement: move.marker })
+          .map(image => image.id === moved.id ? {
+            ...image,
+            markerRange: { start, end: start + move.marker.length },
+            ownedSeparators: [],
+          } : image);
+        pendingCaretRef.current = { start: start + move.marker.length, end: start + move.marker.length, content: next };
+        updateDraft({ content: next, images });
+        setMentionTrigger(null);
+        return;
+      }
+      markerMoveRef.current = null;
+      return;
+    }
+    markerMoveRef.current = null;
+    event.preventDefault();
+    if (submitting) return;
+    const textarea = event.currentTarget;
+    const { content, images } = draftRef.current;
     const supported = pasted.filter(file => CREATE_IMAGE_TYPES.has(file.type.toLowerCase()));
     if (supported.length !== pasted.length) {
       toast(t('sessions.create.imageUnsupported'), { kind: 'warning' });
@@ -2626,46 +2245,80 @@ function CreateSessionDialog(props: {
       toast(t('sessions.create.imageTotalLimit'), { kind: 'warning' });
       return;
     }
-    try {
-      const firstOrdinal = nextImageOrdinalRef.current;
-      const added = await Promise.all(supported.map(async (file, index): Promise<CreateSessionImage> => {
-        const previewUrl = await imageFileDataUrl(file);
+    const markerLabels = supported.map((_file, index) => createSessionImageMarker(images.length + index + 1));
+    // Reserve the positions before reading any files. A completion may fill a
+    // reservation, but cannot replace newer text or reinsert a removed image.
+    const inserted = insertImageMarkers(
+      content,
+      textarea.selectionStart,
+      textarea.selectionEnd,
+      markerLabels,
+    );
+    const queued: CreateSessionImage[] = supported.map((file, index) => {
+      const ordinal = images.length + index + 1;
+      return {
+        id: String(++nextAttachmentId.current),
+        marker: markerLabels[index]!,
+        markerRange: inserted.markerRanges[index]!.range,
+        ownedSeparators: inserted.markerRanges[index]!.separators,
+        name: file.name || `pasted-image-${ordinal}`,
+        mimeType: file.type.toLowerCase(),
+        size: file.size,
+        data: null,
+      };
+    });
+    const shiftedImages = mapCreateSessionImagesThroughEdit(images, inserted.edit);
+    updateDraft({ content: inserted.text, images: [...shiftedImages, ...queued] });
+    setMentionTrigger(null);
+    requestAnimationFrame(() => {
+      if (textarea === contentRef.current && textarea === document.activeElement && textarea.value === inserted.text) {
+        textarea.setSelectionRange(inserted.caret, inserted.caret);
+      }
+    });
+    for (const [index, file] of supported.entries()) {
+      const { id } = queued[index]!;
+      void imageFileDataUrl(file).then(previewUrl => {
         const comma = previewUrl.indexOf(',');
         if (comma < 0) throw new Error('bad_image_data');
-        const ordinal = firstOrdinal + index;
-        return {
-          id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
-          ordinal,
-          marker: `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`,
-          name: file.name || `pasted-image-${images.length + index + 1}`,
-          mimeType: file.type.toLowerCase(),
-          size: file.size,
-          dataBase64: previewUrl.slice(comma + 1),
-          previewUrl,
-        };
-      }));
-      nextImageOrdinalRef.current += added.length;
-      const inserted = insertImageMarkers(content, pasteStart, pasteEnd, added.map(image => image.marker));
-      setContent(inserted.text);
-      setImages(prev => [...prev, ...added]);
-      setMentionTrigger(null);
-      requestAnimationFrame(() => {
-        const textarea = contentRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(inserted.caret, inserted.caret);
+        const current = draftRef.current;
+        if (!current.images.some(image => image.id === id)) return;
+        const data = { dataBase64: previewUrl.slice(comma + 1), previewUrl };
+        updateDraft({ ...current, images: current.images.map(image => image.id === id ? { ...image, data } : image) });
+      }).catch(() => {
+        const textareaEl = contentRef.current;
+        const selection = textareaEl && document.activeElement === textareaEl
+          ? { start: textareaEl.selectionStart, end: textareaEl.selectionEnd }
+          : null;
+        const current = draftRef.current;
+        const removal = removeCreateSessionImage(current, id);
+        if (removal.draft === current) return;
+        updateDraft(removal.draft);
+        if (selection) {
+          pendingCaretRef.current = {
+            start: removal.mapOffset(selection.start),
+            end: removal.mapOffset(selection.end),
+            content: removal.draft.content,
+          };
+        }
+        setMentionTrigger(previous => previous
+          ? { ...previous, start: removal.mapOffset(previous.start), end: removal.mapOffset(previous.end) }
+          : previous);
+        toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
       });
-    } catch {
-      toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
     }
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    const { content, images } = draftRef.current;
+    if (submitting || images.some(image => image.data === null)) return;
     const text = content.trim();
     if (!text) { toast(t('sessions.create.errContent'), { kind: 'warning' }); return; }
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
     const leadLarkAppId = lead || checkedIds[0] || '';
     if (mode === 'lead' && (!leadLarkAppId || !checkedIds.includes(leadLarkAppId))) { toast(t('sessions.create.errLead'), { kind: 'warning' }); return; }
+    const submittedOpening = opening.current;
+    const submittedTitle = name.trim() || text.split(/\r?\n/, 1)[0].slice(0, 48);
+    const feedback = (message: string) => submittedOpening === opening.current ? message : `${submittedTitle} · ${message}`;
     setSubmitting(true);
     setKeptSuccess(null);
     try {
@@ -2680,33 +2333,37 @@ function CreateSessionDialog(props: {
           leadLarkAppId: mode === 'lead' ? leadLarkAppId : undefined,
           name: name.trim() || undefined,
           bindWorkingDir: bindWorkingDir.trim() || undefined,
-          feedGroupId: feedGroupId || undefined,
-          newFeedGroupName: newFeedGroupName.trim() || undefined,
-          feedGroupAppId: (feedGroupId || newFeedGroupName.trim()) ? feedGroupAppId : undefined,
-          images: images.map(image => ({
+          feedGroupId: feed.selectedId || undefined,
+          newFeedGroupName: feed.newName.trim() || undefined,
+          feedGroupAppId: (feed.selectedId || feed.newName.trim()) ? feed.appId : undefined,
+          images: images.flatMap(image => image.data ? [{
             name: image.name,
             mimeType: image.mimeType,
-            dataBase64: image.dataBase64,
-          })),
+            dataBase64: image.data.dataBase64,
+          }] : []),
         }),
       });
       const body = await r.json().catch(() => null);
       if (r.ok && body?.ok) {
+        if (submittedOpening !== opening.current) {
+          const failed = Array.isArray(body.failed) ? body.failed.length : 0;
+          const detail = failed ? ' · ' + t('sessions.create.partialFail', { n: String(failed) }) : '';
+          toast(feedback(t('sessions.create.doneTitle') + detail), { kind: failed ? 'warning' : 'success' });
+          return;
+        }
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
-          setContent('');
-          setImages([]);
-          nextImageOrdinalRef.current = 1;
+          updateDraft({ content: '', images: [] });
           setName('');
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
     } catch (e) {
-      toast(`${t('sessions.create.failed')}: ${e}`, { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
     } finally {
-      setSubmitting(false);
+      if (opening.current === submittedOpening) setSubmitting(false);
     }
   };
 
@@ -2724,17 +2381,26 @@ function CreateSessionDialog(props: {
               placeholder={t('sessions.create.contentPlaceholder')}
               aria-describedby="cs-content-help"
               required
+              disabled={submitting}
               value={content}
               onChange={event => {
                 const textarea = event.currentTarget;
                 const next = textarea.value;
-                setContent(next);
+                markerMoveRef.current = null;
+                const previous = draftRef.current;
+                const caret = textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : undefined;
+                updateDraft({
+                  content: next,
+                  images: mapCreateSessionImagesThroughChange(previous.images, previous.content, next, caret),
+                });
                 setMentionTrigger(findMentionTrigger(next, textarea.selectionStart ?? next.length));
                 setMentionIndex(0);
               }}
               onClick={event => setMentionTrigger(findMentionTrigger(content, event.currentTarget.selectionStart ?? content.length))}
               onKeyDown={handleContentKeyDown}
-              onPaste={event => { void handleContentPaste(event); }}
+              onCut={handleContentCut}
+              onCopy={() => { markerMoveRef.current = null; }}
+              onPaste={handleContentPaste}
               onBlur={() => setTimeout(() => setMentionTrigger(null), 0)}
             />
             {mentionTrigger ? (
@@ -2761,7 +2427,7 @@ function CreateSessionDialog(props: {
             <div className="cs-image-list" aria-label={t('sessions.create.pastedImages')}>
               {images.map(image => (
                 <figure key={image.id} className="cs-image-item">
-                  <img src={image.previewUrl} alt={image.name} />
+                  {image.data ? <img src={image.data.previewUrl} alt={image.name} /> : <span role="status">{t('common.loading')}</span>}
                   <figcaption title={`${image.marker} ${image.name}`}>
                     <strong>{image.marker}</strong>
                     <span>{image.name}</span>
@@ -2771,21 +2437,10 @@ function CreateSessionDialog(props: {
                     className="cs-image-remove"
                     aria-label={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     title={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
+                    disabled={submitting}
                     onClick={() => {
-                      const remaining = images.filter(item => item.id !== image.id);
-                      const reconciled = removeAndReindexImageMarkers(
-                        content,
-                        image.marker,
-                        remaining.map(item => item.marker),
-                        index => `[${t('sessions.create.imageMarker', { n: String(index + 1) })}]`,
-                      );
-                      setContent(reconciled.text);
-                      setImages(remaining.map((item, index) => ({
-                        ...item,
-                        ordinal: index + 1,
-                        marker: reconciled.markers[index]!,
-                      })));
-                      nextImageOrdinalRef.current = remaining.length + 1;
+                      const removal = removeCreateSessionImage(draftRef.current, image.id);
+                      updateDraft(removal.draft);
                     }}
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -2823,25 +2478,7 @@ function CreateSessionDialog(props: {
           <label><input type="radio" name="mode" value="all" checked={mode === 'all'} onChange={() => setMode('all')} /> {t('sessions.create.modeAll')}</label>
           <small>{t('sessions.create.modeHelp')}</small>
         </fieldset>
-        {feedGroupAuthUrl ? (
-          <div className="feed-group-auth-overlay">
-            <section className="feed-group-auth-card" role="dialog" aria-modal="true" aria-labelledby="session-feed-group-auth-title">
-              <h3 id="session-feed-group-auth-title">授权飞书标签</h3>
-              <p>点击下面的按钮，在飞书页面确认授权。如果 BotMux 与浏览器在同一台电脑，确认后会自动完成授权。如果 BotMux 运行在远程虚拟机上，浏览器会因无法访问本机地址 <code>127.0.0.1:9768</code> 而显示“无法访问”；此时请复制地址栏中的完整链接并粘贴到下方。</p>
-              <button type="button" className="primary feed-group-auth-open" onClick={() => window.open(feedGroupAuthUrl, '_blank', 'noopener')}>跳转飞书授权</button>
-              <label>
-                <span>请把点击授权后的完整链接粘贴在这里</span>
-                <input type="url" value={feedGroupCallbackUrl} placeholder="http://127.0.0.1:9768/callback?code=…&state=…" onChange={event => setFeedGroupCallbackUrl(event.currentTarget.value)} />
-              </label>
-              <div className="actions">
-                <button type="button" onClick={() => { setFeedGroupAuthUrl(''); setFeedGroupCallbackUrl(''); }}>取消</button>
-                <button type="button" className="primary" disabled={!feedGroupCallbackUrl.trim() || feedGroupAuthSubmitting} onClick={() => void completeFeedGroupLogin(feedGroupCallbackUrl)}>
-                  {feedGroupAuthSubmitting ? '正在完成授权…' : '完成授权'}
-                </button>
-              </div>
-            </section>
-          </div>
-        ) : null}
+        <FeedGroupAuthOverlay feed={feed} titleId="session-feed-group-auth-title" />
         <fieldset className="cs-lead-row" hidden={mode !== 'lead'}>
           <legend>{t('sessions.create.lead')}</legend>
           <select name="lead" disabled={leadOptions.length === 0} value={leadOptions.includes(lead) ? lead : ''} onChange={event => setLead(event.currentTarget.value)}>
@@ -2879,23 +2516,15 @@ function CreateSessionDialog(props: {
             <fieldset className="cs-feed-group">
               <legend>飞书标签（可选）</legend>
               <FeedGroupPicker
-                groups={feedGroups}
-                selectedId={feedGroupId}
-                newName={newFeedGroupName}
-                disabled={feedGroupLoading || !!feedGroupError}
-                onChange={(selectedId, newName) => { setFeedGroupId(selectedId); setNewFeedGroupName(newName); }}
+                groups={feed.groups}
+                selectedId={feed.selectedId}
+                newName={feed.newName}
+                disabled={feed.loading || !!feed.error}
+                onChange={feed.select}
               />
               <small>展开后可在第一行输入新标签名称，或选择下方已有标签。</small>
-              {feedGroupLoading ? <small>正在读取飞书标签…</small> : null}
-              {feedGroupError ? (
-                <div className="cs-warn">
-                  <small>{feedGroupError}</small>{' '}
-                  <button type="button" disabled={feedGroupAuthSubmitting} onClick={() => void openFeedGroupLogin()}>
-                    {feedGroupAuthSubmitting ? '正在完成授权…' : '立即授权'}
-                  </button>
-                  <small> 授权后会弹窗提示你粘贴回调地址。</small>
-                </div>
-              ) : null}
+              {feed.loading ? <small>正在读取飞书标签…</small> : null}
+              <FeedGroupAuthPrompt feed={feed} className="cs-warn" />
             </fieldset>
             <label className="cs-advanced-field">
               <span>{t('sessions.create.workingDir')}</span>
@@ -2933,19 +2562,19 @@ function CreateSessionDialog(props: {
             <span>{t('sessions.create.keepOpen')}</span>
           </label>
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
-          <button type="submit" className="cs-submit" disabled={submitting || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
+          <button type="submit" className="cs-submit" disabled={submitting || pendingImages || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
         </div>
       </form>
     </article>
   );
 }
 
-/** 首屏骨架屏：首个 /api/sessions 快照到达前不闪「空」。布局模仿状态板四列，
+/** 首屏骨架屏：首个 /api/sessions 快照到达前不闪「空」。布局模仿看板的五列，
  *  纯展示，无交互。 */
 function SessionsSkeleton(): React.JSX.Element {
   return (
     <div className="sessions-skeleton" aria-busy="true" aria-label={t('sessions.loadingSessions')}>
-      {[0, 1, 2, 3].map(column => (
+      {[0, 1, 2, 3, 4].map(column => (
         <div key={column} className="sessions-skeleton-col">
           <div className="skel skel-head" />
           <div className="skel skel-card" />
@@ -2957,55 +2586,97 @@ function SessionsSkeleton(): React.JSX.Element {
   );
 }
 
-function SessionsPage(): React.JSX.Element {
+/** Cross-page creation follows the current session provider context. */
+export function useSessionCreateEntry(openCreateSession: () => Promise<void>, blocked: boolean): void {
+  useEffect(() => {
+    const maybeOpenFromEntry = () => {
+      const requested = consumePendingCreateSession();
+      if (requested && ui.authed && !blocked) void openCreateSession();
+    };
+    maybeOpenFromEntry();
+    window.addEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
+    return () => window.removeEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
+  }, [openCreateSession, blocked]);
+}
+
+export function SessionsPage(): React.JSX.Element {
   useT();
+  const providerRoster = useProviderRoster();
+  const { onlyWecom, hasWecomBots } = providerRoster;
   const storeRows = useStoreSelector(snapshot => [...snapshot.sessions.values()] as SessionRow[]);
+  const showProviderSources = useMemo(
+    () => hasWecomBots || storeRows.some(row => isWecomSource(row)),
+    [hasWecomBots, storeRows],
+  );
   const bootstrapped = useStoreSelector(snapshot => snapshot.bootstrapped);
+  const sessionSnapshotVersion = useStoreSelector(snapshot => snapshot.sessionSnapshotVersion);
+  const closedCursor = useStoreSelector(snapshot => snapshot.closedCursor);
+  const closedTotal = useStoreSelector(snapshot => snapshot.closedTotal);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision(v => v + 1), []);
-  const [filters, setFilters] = useState<FiltersState>({
-    q: '',
-    status: '',
-    adopt: '',
-    chat: '',
-    multiBotTopics: false,
-    botTriggeredTopics: false,
-    showUnknownChats: readStoredSessionsShowUnknownChats(windowStorage()),
-    active: true,
-    cli: new Set(CLI_FILTER_OPTIONS),
-  });
+  const [filters, setFilters] = useState<FiltersState>(() => initialFilters('', readStoredSessionsShowUnknownChats(windowStorage())));
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [sortKey, setSortKey] = useState('lastMessageAt');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set(readStoredHiddenTableColumns(windowStorage())));
   const [viewMode, setViewMode] = useState<SessionsViewMode>(() => readStoredSessionsViewMode(windowStorage()));
-  const [boardOrder, setBoardOrder] = useState<string[]>(() => readStoredBoardOrder(windowStorage()));
-  const [boardAnimated, setBoardAnimated] = useState(false);
-  const [dragColId, setDragColId] = useState<string | null>(null);
-  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
-  const [kanbanGroupBy, setKanbanGroupBy] = useState<KanbanGroupBy>(() => readStoredKanbanGroupBy(windowStorage()));
-  const viewStageSignature = `${viewMode}:${viewMode === 'kanban' ? kanbanGroupBy : '-'}`;
+  const effectiveScope = resolveSessionScope(filters.scope, viewMode === 'kanban');
+  // 已关闭行的任务态固定为 closed；任务筛选非空时，它们不可能进入结果。
+  const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
+  useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
+  const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
-  const [kanbanTeams, setKanbanTeams] = useState<SessionsKanbanTeam[]>([]);
-  const [kanbanChatBots, setKanbanChatBots] = useState<ChatBotsMap | null>(null);
-  const [kanbanTeamsLoaded, setKanbanTeamsLoaded] = useState(false);
-  const kanbanTeamsLoadingRef = useRef(false);
-  const [kanbanTeamKey, setKanbanTeamKey] = useState(() => {
-    try { return window.localStorage.getItem(KANBAN_TEAM_STORAGE_KEY) ?? ''; } catch { return ''; }
-  });
-  const [teamBoard, setTeamBoard] = useState<TeamBoardState>({ data: null, key: '', fetchedAt: 0 });
-  const teamBoardLoadingRef = useRef(false);
   const restartCooldownIds = useRef(new Set<string>());
-  const [teamScopeText, setTeamScopeText] = useState('');
   const [bulkCloseProgress, setBulkCloseProgress] = useState<{ done: number; total: number } | null>(null);
   const [bulkLockProgress, setBulkLockProgress] = useState<{ locked: boolean; done: number; total: number } | null>(null);
   const [monitorRoomFeedback, setMonitorRoomFeedback] = useState<string | null>(null);
   const [idleCleanupBusy, setIdleCleanupBusy] = useState(false);
   const [idleCleanupHours, setIdleCleanupHours] = useState<IdleCleanupHours>(24);
   const [idleCleanupStatus, setIdleCleanupStatus] = useState('');
-  const [drawerSessionId, setDrawerSessionId] = useState<string | null>(null);
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
+  // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
+  const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
+  const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
+  const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
+
+  /** Load another history page without changing the active-session snapshot. */
+  const loadMoreHistory = async (): Promise<void> => {
+    setHistoryLoading(true);
+    try { await store.loadMoreClosedSessions(); }
+    catch { toast(t('sessions.historyLoadError')); }
+    finally { setHistoryLoading(false); }
+  };
+  const {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    updateHistoryReactions,
+    refreshHistoryModal,
+  } = useSessionHistoryState();
+  const [historyBridge, setHistoryBridge] = useState<{
+    sessionId: string;
+    bridge: UserBridgeInfo | null;
+  } | null>(null);
+  const [historyReplyTarget, setHistoryReplyTarget] = useState<UserBridgeReplyTarget | null>(null);
+  const historySessionId = historyState?.sessionId;
+  useEffect(() => {
+    setHistoryReplyTarget(null);
+  }, [historySessionId]);
+  const handleHistoryBridgeChange = useCallback((bridge: UserBridgeInfo | null) => {
+    if (!bridge || !historySessionId) {
+      setHistoryBridge(null);
+      return;
+    }
+    setHistoryBridge(prev => (
+      prev?.sessionId === historySessionId && prev.bridge === bridge
+        ? prev
+        : { sessionId: historySessionId, bridge }
+    ));
+  }, [historySessionId]);
   const [termState, setTermState] = useState<TerminalState | null>(null);
   const [kanbanHost, setKanbanHost] = useState<HTMLElement | null>(null);
   const [createDialogEl, setCreateDialogEl] = useState<HTMLDialogElement | null>(null);
@@ -3014,7 +2685,7 @@ function SessionsPage(): React.JSX.Element {
   const createRequestRef = useRef(0);
 
   // 视图切换的入场动画。以前靠 `key={viewStageAnimKey}` 换 key 强制 remount 整个
-  // 舞台来重放 CSS animation——那等于每次点「看板/状态板/话题/表格」都把当前视图
+  // 舞台来重放 CSS animation——那等于每次切视图都把当前视图
   // 连同全部卡片从零重建一遍，5000+ 会话下单次点击主线程阻塞 4~6.6s。
   // 现在改成就地重启动画：摘掉 class、读一次 offsetWidth 触发 reflow、再加回去，
   // DOM 不动，React 也不用重建子树。
@@ -3031,7 +2702,7 @@ function SessionsPage(): React.JSX.Element {
     stage.classList.remove('sessions-view-stage-enter');
     void stage.offsetWidth;
     stage.classList.add('sessions-view-stage-enter');
-  }, [viewStageSignature]);
+  }, [viewMode]);
 
   useEffect(() => {
     setCreateDialogEl(document.getElementById('create-session-modal') as HTMLDialogElement | null);
@@ -3055,49 +2726,104 @@ function SessionsPage(): React.JSX.Element {
       .map(([value, label]) => ({ value, label }));
   }, [filters.showUnknownChats, revision, storeRows]);
 
+  // 机器人筛选项：只列当前有会话的 Bot，按显示名排序。
+  const botOptions = useMemo<ChatFilterOption[]>(() => {
+    const options = new Map<string, string>();
+    for (const row of storeRows) {
+      const id = providerBotKey(row).trim();
+      if (id && !options.has(id)) options.set(id, botDisplayName(row));
+    }
+    return [...options.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }));
+  }, [revision, storeRows]);
+
   useEffect(() => {
     if (!filters.chat) return;
     if (chatOptions.some(option => option.value === filters.chat)) return;
     setFilters(prev => ({ ...prev, chat: '' }));
   }, [chatOptions, filters.chat]);
 
-  const rows = useMemo(() => {
-    const q = filters.q.toLowerCase();
-    const cli = [...filters.cli];
-    const cliFilterActive = cli.length > 0 && cli.length < CLI_FILTER_OPTIONS.length;
-    const keepClosed = viewMode === 'kanban';
-    const acceptedTopicKeys = filters.multiBotTopics || filters.botTriggeredTopics
-      ? new Set(groupSessionsByTopic(storeRows)
-        .filter(group => !filters.multiBotTopics || group.multiBot)
-        .filter(group => !filters.botTriggeredTopics || group.inferredBotTriggered)
-        .map(group => group.key))
-      : null;
-    const base = storeRows
-      .filter(s => !cliFilterActive || cli.includes(s.cliId ?? 'unknown'))
-      .filter(s => filters.showUnknownChats || !isUnknownChatSession(s))
-      .filter(s => !filters.status || s.status === filters.status)
-      .filter(s => !filters.adopt || (filters.adopt === 'yes') === !!s.adopt)
-      .filter(s => !filters.chat || String(s.chatId ?? '') === filters.chat)
-      .filter(s => !filters.active || keepClosed || s.status !== 'closed')
-      .filter(s => !q || sessionSearchText(s).includes(q));
-    if (!acceptedTopicKeys) {
-      return base.sort((a, b) => compareRows(a, b, sortKey, sortDir));
+  const rows = useMemo(() => (
+    // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
+    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
+      .sort((a, b) => compareRows(a, b, sortKey, sortDir))
+  ), [filters, revision, sortDir, sortKey, storeRows, viewMode]);
+  // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
+  const runtimeCounts = useMemo(() => sessionRuntimeCounts(
+    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
+  ), [filters, revision, storeRows]);
+  const selectRuntimeScope = (scope: string): void => {
+    setFilters(prev => ({
+      ...prev,
+      scope: resolveSessionScope(prev.scope, viewMode === 'kanban') === scope ? SESSION_SCOPE_OPEN : scope,
+    }));
+  };
+
+  // 看板只放「还在手上」的会话：休眠会话（进程已退出、等下条消息冷恢复）动辄几千个，
+  // 全铺上去既看不过来、又让看板卡顿。手动拖进过某列的休眠会话例外，照旧留在原列。
+  // 显式选择会话范围时不再收起，保证胶囊对应的会话可达；列内分页仍限制渲染数量。
+  const { kanbanRows, dormantOffBoard } = useMemo(() => {
+    if (viewMode !== 'kanban' || filters.scope !== '') {
+      return { kanbanRows: rows, dormantOffBoard: 0 };
     }
-    return base
-      .filter(row => acceptedTopicKeys.has(sessionTopicKey(row)))
-      .sort((a, b) => compareRows(a, b, sortKey, sortDir));
-  }, [filters, revision, sortDir, sortKey, storeRows, viewMode]);
-  const runtimeCounts = useMemo(() => sessionRuntimeCounts(storeRows), [storeRows]);
+    const onBoard: SessionRow[] = [];
+    let off = 0;
+    for (const row of rows) {
+      if (isOffBoardKanbanRow(row, filters.status)) off += 1;
+      else onBoard.push(row);
+    }
+    return { kanbanRows: onBoard, dormantOffBoard: off };
+  }, [filters.scope, filters.status, rows, viewMode]);
+
+  useEffect(() => {
+    setTableLimit(TABLE_PAGE_SIZE);
+  }, [filters, sortDir, sortKey]);
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
-  const boardRows = useMemo(() => rows.filter(row => row.status !== 'closed'), [rows]);
+  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const drawerResolved = drawerRow !== null;
+  useEffect(() => {
+    if (!drawerSessionId || drawerResolved) {
+      setSessionLink(null);
+      return;
+    }
+    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (!bootstrapped) return;
+
+    let active = true;
+    void store.ensureSession(drawerSessionId).then(() => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+      }
+    }, () => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      }
+    });
+    return () => { active = false; };
+  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  const closeDetails = useCallback(() => {
+    setDrawerSessionId(null);
+    clearHashQueryParam('session');
+  }, []);
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
-  const visibleRows = viewMode === 'table' || viewMode === 'topics' ? rows : boardRows;
+  // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
   const selectableRows = useMemo(
-    () => visibleRows.filter(row => row.status !== 'closed'),
-    [visibleRows],
+    () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed' && (sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))),
+    [rows, tableLimit],
   );
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const selectedRows = useMemo(
     () => [...selected]
       .map(id => rowsById.get(id))
@@ -3128,201 +2854,34 @@ function SessionsPage(): React.JSX.Element {
     });
   }, [rowsById]);
 
-  const teamChatIdsFor = useCallback((team: SessionsKanbanTeam | undefined): Set<string> => {
-    const teamChats = new Set<string>();
-    if (!team) return teamChats;
-    for (const chatId of team.groupChats) teamChats.add(chatId);
-    if (kanbanChatBots) {
-      for (const [chatId, c] of kanbanChatBots) {
-        if (teamChats.has(chatId)) continue;
-        let hasTeamBot = false;
-        for (const id of team.botIds) {
-          if (c.botIds.has(id)) { hasTeamBot = true; break; }
-        }
-        if (!hasTeamBot) continue;
-        for (const n of c.observedNames) {
-          if (team.botNames.has(n)) { teamChats.add(chatId); break; }
-        }
-      }
-    }
-    return teamChats;
-  }, [kanbanChatBots]);
-
-  const currentCleanupVisibleRows = useMemo(() => {
-    if (viewMode === 'kanban' && kanbanGroupBy === 'team') {
-      const team = kanbanTeams.find(tm => tm.key === kanbanTeamKey) ?? kanbanTeams[0];
-      const teamChats = teamChatIdsFor(team);
-      return rows.filter(row => teamChats.has(String(row.chatId)));
-    }
-    return rows;
-  }, [kanbanGroupBy, kanbanTeamKey, kanbanTeams, rows, teamChatIdsFor, viewMode]);
   const idleCleanupCandidatesFor = useCallback(
-    (hours: IdleCleanupHours) => selectIdleCleanupCandidates(currentCleanupVisibleRows, hours),
-    [currentCleanupVisibleRows],
+    (hours: IdleCleanupHours) => selectCleanupCandidates(rows.filter(row=>!isWecomSource(row)), hours),
+    [rows],
   );
-
-  const loadKanbanTeams = useCallback(async (): Promise<void> => {
-    if (kanbanTeamsLoadingRef.current || kanbanTeamsLoaded) return;
-    kanbanTeamsLoadingRef.current = true;
-    try {
-      const [hosted, remote, groups] = await Promise.all([
-        fetch('/api/team/hosted').then(r => r.json()).catch(() => null),
-        fetch('/api/team/remote-roster').then(r => r.json()).catch(() => null),
-        fetch('/api/groups').then(r => r.json()).catch(() => null),
-      ]);
-      if (Array.isArray(groups?.chats)) {
-        setKanbanChatBots(new Map(groups.chats.map((c: any) => [
-          String(c.chatId),
-          {
-            botIds: new Set<string>((c.memberBots ?? []).filter((mb: any) => mb.inChat).map((mb: any) => String(mb.larkAppId))),
-            observedNames: new Set<string>((c.observedBotNames ?? []).map((n: any) => String(n))),
-          },
-        ])));
-      }
-      const rosterBots = (bots: any[]): { ids: Set<string>; names: Set<string> } => ({
-        ids: new Set<string>(bots.map((b: any) => String(b.larkAppId))),
-        names: new Set<string>(bots.map((b: any) => String(b.name ?? '')).filter(Boolean)),
-      });
-      const teams: SessionsKanbanTeam[] = [];
-      for (const tm of hosted?.teams ?? []) {
-        const { ids, names } = rosterBots(tm.bots ?? []);
-        teams.push({
-          key: `local:${tm.teamId}`,
-          label: tm.isDefault ? t('team.myHostedTeam') : String(tm.name ?? tm.teamId),
-          botIds: ids,
-          botNames: names,
-          groupChats: new Set<string>((tm.groupChatIds ?? []).map((c: any) => String(c))),
-        });
-      }
-      for (const m of remote?.memberships ?? []) {
-        const { ids, names } = rosterBots(m.roster?.bots ?? []);
-        teams.push({
-          key: `${m.hubUrl}::${m.teamId}`,
-          label: String(m.teamName ?? m.teamId ?? m.hubUrl),
-          botIds: ids,
-          botNames: names,
-          groupChats: new Set<string>(),
-        });
-      }
-      setKanbanTeams(teams);
-      setKanbanTeamKey(prev => (teams.length && !teams.some(tm => tm.key === prev)) ? teams[0].key : prev);
-    } finally {
-      setKanbanTeamsLoaded(true);
-      kanbanTeamsLoadingRef.current = false;
-    }
-  }, [kanbanTeamsLoaded]);
-
-  const persistTeamBoardMove = useCallback(async (
-    teamKey: string,
-    sessionId: string,
-    column: SessionKanbanColumn,
-    position: number,
-    prevEntry: { column: string; position: number } | undefined,
-  ): Promise<void> => {
-    try {
-      const isLocal = teamKey.startsWith('local:');
-      const r = isLocal
-        ? await fetch(`/api/team/board/local/${encodeURIComponent(teamKey.slice('local:'.length))}/move`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, column, position }),
-          })
-        : await fetch('/api/team/remote-board-move', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ key: teamKey, sessionId, column, position }),
-          });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body?.ok === false) {
-        setTeamBoard(prev => {
-          if (!prev.data || prev.key !== teamKey) return prev;
-          const board = { ...prev.data.board };
-          if (prevEntry) board[sessionId] = prevEntry;
-          else delete board[sessionId];
-          return { ...prev, data: { ...prev.data, board } };
-        });
-        if (r.status !== 401) toast(`${t('sessions.kanban.moveFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
-      }
-    } catch (e) {
-      setTeamBoard(prev => {
-        if (!prev.data || prev.key !== teamKey) return prev;
-        const board = { ...prev.data.board };
-        if (prevEntry) board[sessionId] = prevEntry;
-        else delete board[sessionId];
-        return { ...prev, data: { ...prev.data, board } };
-      });
-      toast(`${t('sessions.kanban.moveFail')}: ${e}`, { kind: 'error' });
-    }
-  }, []);
-
-  const ensureTeamBoard = useCallback(async (team: { key: string }): Promise<void> => {
-    const fresh = teamBoard.key === team.key && Date.now() - teamBoard.fetchedAt < 30_000;
-    if (teamBoardLoadingRef.current || fresh) return;
-    teamBoardLoadingRef.current = true;
-    try {
-      const isLocal = team.key.startsWith('local:');
-      const u = isLocal
-        ? `/api/team/board/local/${encodeURIComponent(team.key.slice('local:'.length))}`
-        : `/api/team/remote-board?key=${encodeURIComponent(team.key)}`;
-      const r = await fetch(u);
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body?.ok === false) return;
-      const myDeploymentId = typeof body.deploymentId === 'string' ? body.deploymentId : null;
-      const remoteRows: any[] = [];
-      for (const rep of Array.isArray(body.reports) ? body.reports : []) {
-        if (myDeploymentId && rep.deploymentId === myDeploymentId) continue;
-        for (const s of Array.isArray(rep.sessions) ? rep.sessions : []) {
-          remoteRows.push({ ...s, remoteDeployment: rep.deploymentName || rep.deploymentId });
-        }
-      }
-      setTeamBoard({
-        key: team.key,
-        fetchedAt: Date.now(),
-        data: {
-          board: body.board && typeof body.board === 'object' ? body.board : {},
-          remoteRows,
-        },
-      });
-    } finally {
-      teamBoardLoadingRef.current = false;
-    }
-  }, [teamBoard.fetchedAt, teamBoard.key]);
-
-  useEffect(() => {
-    if (viewMode === 'kanban' && kanbanGroupBy === 'team' && !kanbanTeamsLoaded) void loadKanbanTeams();
-  }, [kanbanGroupBy, kanbanTeamsLoaded, loadKanbanTeams, viewMode]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (viewMode === 'kanban' && kanbanGroupBy === 'team') {
-        setTeamBoard(prev => ({ ...prev, fetchedAt: 0 }));
-        refresh();
-      }
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [kanbanGroupBy, refresh, viewMode]);
 
   const persistBoardMove = useCallback(async (
     row: any,
     column: SessionKanbanColumn,
     position: number,
-    prev: { column: unknown; position: unknown },
+    prev: { column: unknown; columnAt: unknown; position: unknown },
   ): Promise<void> => {
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/board`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ column, position }),
+        headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+        body: JSON.stringify(sessionMutationPayload(row,{ column, position })),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
         row.kanbanColumn = prev.column;
+        row.kanbanColumnAt = prev.columnAt;
         row.kanbanPosition = prev.position;
         refresh();
         if (r.status !== 401) toast(`${t('sessions.kanban.moveFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
       }
     } catch (e) {
       row.kanbanColumn = prev.column;
+      row.kanbanColumnAt = prev.columnAt;
       row.kanbanPosition = prev.position;
       refresh();
       toast(`${t('sessions.kanban.moveFail')}: ${e}`, { kind: 'error' });
@@ -3335,42 +2894,28 @@ function SessionsPage(): React.JSX.Element {
       const sessionId = String(move.row.sessionId);
       if (!sessionId) continue;
       if (move.row.status === 'closed' && move.column !== 'done') continue;
-      if (kanbanGroupBy === 'team') {
-        const team = kanbanTeams.find(tm => tm.key === kanbanTeamKey) ?? kanbanTeams[0];
-        if (!team) continue;
-        // Compute the prior slot from committed state and persist OUTSIDE the updater —
-        // updaters must be pure (a POST inside would double-fire under StrictMode).
-        const priorBoard = (teamBoard.key === team.key && teamBoard.data) ? teamBoard.data.board : {};
-        const previous = priorBoard[sessionId];
-        setTeamBoard(prev => {
-          const base = (prev.key === team.key && prev.data) ? prev.data : { board: {}, remoteRows: prev.data?.remoteRows ?? [] };
-          const board = { ...base.board, [sessionId]: { column: move.column, position: move.position } };
-          return { ...prev, key: team.key, data: { ...base, board } };
-        });
-        void persistTeamBoardMove(team.key, sessionId, move.column, move.position, previous);
-        changed = true;
-        continue;
-      }
       const row = store.sessions.get(sessionId);
-      if (!row) continue;
-      const prev = { column: row.kanbanColumn, position: row.kanbanPosition };
+      if (!row || !sessionSupports(row, 'board')) continue;
+      const prev = { column: row.kanbanColumn, columnAt: row.kanbanColumnAt, position: row.kanbanPosition };
       row.kanbanColumn = move.column;
+      row.kanbanColumnAt = Date.now();
       row.kanbanPosition = move.position;
       void persistBoardMove(row, move.column, move.position, prev);
       changed = true;
     }
     if (changed) refresh();
-  }, [kanbanGroupBy, kanbanTeamKey, kanbanTeams, teamBoard, persistBoardMove, persistTeamBoardMove, refresh]);
+  }, [persistBoardMove, refresh]);
 
   const persistRename = useCallback(async (row: any, title: string): Promise<void> => {
+    if (!sessionSupports(row, 'rename')) return;
     const prevTitle = row.title;
     row.title = title;
     refresh();
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/rename`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ title }),
+        headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+        body: JSON.stringify(sessionMutationPayload(row,{ title })),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
@@ -3386,6 +2931,7 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh]);
 
   const locateSession = useCallback(async (row: any): Promise<boolean> => {
+    if (!sessionSupports(row, 'locate')) return false;
     // Busy/cooldown UI is owned by the React-state LocateButton / LocateIconButton;
     // do NOT imperatively mutate the button here — the board's locate button renders
     // its icon via dangerouslySetInnerHTML and a textContent write permanently wipes it.
@@ -3402,14 +2948,21 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const closeSession = useCallback(async (row: any, closeBtn?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'close')) return false;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeConfirm'), danger: true })) return false;
     if (closeBtn) closeBtn.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
         if (r.status !== 401) toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
         return false;
+      }
+      if (body?.archiveError) {
+        const detail = body.archiveError === 'codex_archive_target_unverified'
+          ? t('sessions.codexArchiveTargetUnverified') : body.archiveError === 'codex_archive_target_invalid'
+            ? t('sessions.codexArchiveTargetInvalid') : body.archiveError;
+        toast(t('sessions.codexArchiveFailed', { count: 1, detail }), { kind: 'warning' });
       }
       // Closed locally, but a remote session was left running (its control plane
       // could not be verified). The drawer is about to close, so this is the only
@@ -3438,6 +2991,7 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh]);
 
   const setSessionLocked = useCallback(async (row: any, locked: boolean, btn?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'lock')) return false;
     const prev = !!row.locked;
     if (prev === locked) return true;
     row.locked = locked;
@@ -3446,8 +3000,8 @@ function SessionsPage(): React.JSX.Element {
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/lock`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ locked }),
+        headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+        body: JSON.stringify(sessionMutationPayload(row,{ locked })),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
@@ -3470,14 +3024,15 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh]);
 
   const restartSession = useCallback(async (row: any, restartBtn?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'restart')) return false;
     if (restartCooldownIds.current.has(row.sessionId)) return false;
     if (!await confirm({ title: '重启会话', message: restartConfirmMessage(row), danger: true })) return false;
     if (restartBtn) restartBtn.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
-        if (r.status !== 401) toast(`${t('sessions.restartFailed')}: ${body?.message ?? body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(restartErrorMessage(body, r.status), { kind: 'error' });
         return false;
       }
       restartCooldownIds.current.add(row.sessionId);
@@ -3492,12 +3047,13 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const resumeSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'resume')) return false;
     if (button) button.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/resume`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/resume`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) {
-        toast(`${t('sessions.resumeFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        toast(resumeErrorMessage(body?.error ?? r.status, t), { kind: 'error' });
         return false;
       }
       return true;
@@ -3510,9 +3066,10 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const startSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'start')) return false;
     if (button) button.disabled = true;
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/start`, { method: 'POST' });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/start`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) {
         if (r.status !== 401) toast(`${t('sessions.create.startFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
@@ -3527,24 +3084,35 @@ function SessionsPage(): React.JSX.Element {
     }
   }, []);
 
-  const openHistoryModal = useCallback((row: any): void => {
-    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
-    void (async () => {
-      try {
-        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok || body?.ok === false) {
-          const errCode = String(body?.error ?? r.status);
-          const stale = errCode === 'not_found_yet' || errCode === 'not_found';
-          setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, stale } : prev);
-          return;
-        }
-        const messages = Array.isArray(body.messages) ? body.messages : [];
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages, ownerOpenId: body.ownerOpenId } : prev);
-      } catch (e) {
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
-      }
-    })();
+  const suspendSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!isWecomSource(row) || !sessionSupports(row, 'suspend')) return false;
+    if (button) button.disabled = true;
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/suspend`, { method: 'POST', ...providerMutationOptions(row) });
+      if (!response.ok) throw new Error('suspend');
+      toast(t('sessions.suspendRequested'));
+      return true;
+    } catch {
+      toast(t('sessions.suspendFailed'), { kind: 'error' });
+      return false;
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }, []);
+  const interruptSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
+    if (!sessionSupports(row, 'interrupt')) return false;
+    if (button) button.disabled = true;
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/interrupt`, { method: 'POST', ...providerMutationOptions(row) });
+      if (!response.ok) throw new Error('interrupt');
+      toast(t('sessions.interruptRequested'));
+      return true;
+    } catch {
+      toast(t('sessions.interruptFailed'), { kind: 'error' });
+      return false;
+    } finally {
+      if (button) button.disabled = false;
+    }
   }, []);
 
   const openTerminalModal = useCallback((row: any): void => {
@@ -3557,12 +3125,9 @@ function SessionsPage(): React.JSX.Element {
     setTermState({ sessionId: row.sessionId, url: readonlyUrl, loading: false });
   }, []);
 
-  const openWritableTerminal = useCallback((row: any, button?: HTMLButtonElement): void => {
-    void openWriteLink(row, button);
-  }, []);
-
   // 抽屉主操作「接管终端」：有权限直接开可写终端，否则退到只读终端弹窗。
   const takeoverSession = useCallback((row: any, button?: HTMLButtonElement): void => {
+    if (isWecomSource(row) && !sessionSupports(row, 'takeover')) { if (sessionSupports(row, 'terminal')) openTerminalModal(row); return; }
     if (shouldOpenWritableTerminal() && row.status !== 'closed') {
       void openWriteLink(row, button);
       return;
@@ -3571,30 +3136,43 @@ function SessionsPage(): React.JSX.Element {
   }, [openTerminalModal]);
 
   const runBulkClose = useCallback(async (): Promise<void> => {
-    const ids = [...selected];
+    // Snapshot the rows the user confirmed against. Mutation options for
+    // controlled platforms carry the row's controlGeneration, and the server
+    // rejects a stale generation: the request must use the generation present
+    // when the batch started, not a newer one that arrives while the confirm
+    // modal is open. Live store rows are used only for the closed/capability
+    // gates inside the worker.
+    const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
+    const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
-    let failed = 0;
+    const confirmed = new Set<string>();
+    const snapshotById = new Map(targets.map(row => [row.sessionId, row]));
     // Counted separately: a residual is NOT a failure (the row closed) but must
     // never be folded into the silent success total.
     const residualIds: string[] = [];
+    const archiveErrors: string[] = [];
     const queue = [...ids];
     async function worker() {
       while (queue.length) {
         const sid = queue.shift()!;
         try {
-          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST' });
-          const body = await r.json().catch(() => ({}));
-          if (!r.ok || body?.ok === false) {
-            failed += 1;
-          } else {
+          const live = store.sessions.get(sid);
+          if (!live || live.status === 'closed' || !sessionSupports(live, 'close')) continue;
+          const snapshot = snapshotById.get(sid) ?? live;
+          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(snapshot) });
+          const body = await r.json().catch(() => null);
+          if (r.ok && body?.ok === true) {
+            confirmed.add(sid);
+            if (body?.archiveError) archiveErrors.push(String(body.archiveError));
             const residual = parseCloseResidual(body);
             if (residual) residualIds.push(describeCloseResidual(residual));
           }
         } catch {
-          failed += 1;
+          // A transport error is not a close acknowledgement. Keep the row
+          // selected if it is still open when the user returns to the list.
         } finally {
           done += 1;
           setBulkCloseProgress({ done, total: ids.length });
@@ -3603,9 +3181,36 @@ function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    setSelected(new Set());
+    const batchIds = new Set(ids);
+    // Checkbox pruning is scoped to this batch's own ids: a batch row that
+    // closed, vanished or lost close capability mid-batch is no longer a
+    // retryable close target and is dropped so it cannot flip canClose=false
+    // and hide the bulk-close button for the rows that actually failed.
+    // Selections the user added while the batch was in flight are outside
+    // batchIds and must survive settlement untouched.
+    const isRetryableClose = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed' && sessionSupports(row, 'close');
+    };
+    setSelected(prev => new Set([...prev].filter(id => {
+      if (confirmed.has(id)) return false;
+      if (!batchIds.has(id)) return true;
+      return isRetryableClose(id);
+    })));
     refresh();
-    if (failed > 0) toast(`Failed: ${failed}/${ids.length}`, { kind: 'error' });
+    // The receipt covers every batch row without an explicit ok acknowledgement
+    // that still exists and is open — including a row the worker skipped because
+    // its close capability disappeared while the confirm was open. "Still
+    // retryable" (checkbox retention) and "close unconfirmed" (the receipt) are
+    // different predicates; closed or vanished rows are excluded so they never
+    // produce a false count.
+    const isUnconfirmedOpen = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed';
+    };
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && isUnconfirmedOpen(id)).length;
+    if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
+    if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {
       // Fires even when nothing failed — otherwise an all-residual batch is
       // entirely silent and the operator believes everything is gone. Kind-neutral
@@ -3614,12 +3219,12 @@ function SessionsPage(): React.JSX.Element {
       toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
         + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
     }
-  }, [refresh, selected]);
+  }, [refresh, selectedRows]);
 
   const runBulkLock = useCallback(async (locked: boolean): Promise<void> => {
     const targetRows = [...selected]
       .map(id => rowsById.get(id))
-      .filter((row): row is SessionRow => !!row && row.status !== 'closed' && !!row.locked !== locked);
+      .filter((row): row is SessionRow => !!row && row.status !== 'closed' && sessionSupports(row, 'lock') && !!row.locked !== locked);
     if (targetRows.length === 0) return;
     setBulkLockProgress({ locked, done: 0, total: targetRows.length });
     let done = 0;
@@ -3632,8 +3237,8 @@ function SessionsPage(): React.JSX.Element {
         try {
           const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/lock`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ locked }),
+            headers: { 'content-type': 'application/json', ...sessionWriteHeaders(row) },
+            body: JSON.stringify(sessionMutationPayload(row,{ locked })),
           });
           const body = await r.json().catch(() => ({}));
           if (!r.ok || body?.ok === false) {
@@ -3658,7 +3263,7 @@ function SessionsPage(): React.JSX.Element {
   }, [refresh, rowsById, selected]);
 
   const addSelectedToMonitorRoom = useCallback((): void => {
-    const ids = [...selected].filter(id => !!rowsById.get(id));
+    const ids = [...selected].filter(id => !!rowsById.get(id) && sessionSupports(rowsById.get(id), 'monitorRoom'));
     if (ids.length === 0) return;
     const result = addMonitorRoomSessionIds(ids);
     setMonitorRoomFeedback(t('sessions.monitorRoomAdded', { added: result.added, total: result.total }));
@@ -3667,10 +3272,12 @@ function SessionsPage(): React.JSX.Element {
 
   const runIdleCleanup = useCallback(async (hours: IdleCleanupHours): Promise<void> => {
     const nextHours = parseIdleCleanupHours(hours);
-    if (!nextHours) return;
-    const candidates = idleCleanupCandidatesFor(nextHours);
+    if (nextHours === null) return;
+    const groups = idleCleanupCandidatesFor(nextHours);
+    const candidates = [...groups.idle, ...groups.dormant];
     if (candidates.length === 0) return;
-    setIdleCleanupHours(nextHours);
+    // 「全部」是一次性的极端档位，不参与下次开层的默认值记忆，回落为上一次的非 0 档。
+    setIdleCleanupHours(prev => (nextHours === 0 ? prev : nextHours));
     setIdleCleanupBusy(true);
     setIdleCleanupStatus(t('sessions.idleCleanupRunning'));
     try {
@@ -3696,6 +3303,10 @@ function SessionsPage(): React.JSX.Element {
         closed: Number(body?.closed ?? 0),
         failed: Number(body?.failed ?? 0),
       }));
+      const archiveErrors = (body?.results ?? []).filter((item: any) => item?.archiveError);
+      if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.map((item: any) => item.archiveError === 'codex_archive_target_unverified'
+        ? t('sessions.codexArchiveTargetUnverified') : item.archiveError === 'codex_archive_target_invalid'
+          ? t('sessions.codexArchiveTargetInvalid') : item.archiveError).join(', ') }), { kind: 'warning' });
       const idleResiduals = (body?.results ?? [])
         .filter((item: any) => item?.ok && item?.residual)
         .map((item: any) => describeCloseResidual(item.residual));
@@ -3717,7 +3328,7 @@ function SessionsPage(): React.JSX.Element {
   }, [idleCleanupCandidatesFor, refresh]);
 
   const setView = (nextRaw: string | undefined): void => {
-    const next = normalizeSessionsViewMode(nextRaw) ?? 'board';
+    const next = normalizeSessionsViewMode(nextRaw) ?? 'kanban';
     if (next === viewMode) return;
     setViewMode(next);
     writeStoredSessionsViewMode(windowStorage(), next);
@@ -3730,41 +3341,12 @@ function SessionsPage(): React.JSX.Element {
       setSortDir(key === 'spawnedAt' || key === 'lastMessageAt' ? 'desc' : 'asc');
     }
   }, [sortKey]);
-  const moveColumn = useCallback((id: string, delta: number): void => {
-    setBoardOrder(prev => {
-      const from = prev.indexOf(id);
-      const to = from + delta;
-      if (from < 0 || to < 0 || to >= prev.length) return prev;
-      const next = [...prev];
-      next.splice(from, 1);
-      next.splice(to, 0, id);
-      writeStoredBoardOrder(windowStorage(), next);
-      return next;
-    });
+  const showDormantInTable = useCallback(() => {
+    setFilters(prev => ({ ...prev, scope: SESSION_SCOPE_OPEN }));
+    setViewMode('table');
+    writeStoredSessionsViewMode(windowStorage(), 'table');
   }, []);
-  const moveColumnTo = useCallback((id: string, targetId: string): void => {
-    if (id === targetId) return;
-    setBoardOrder(prev => {
-      const from = prev.indexOf(id);
-      const to = prev.indexOf(targetId);
-      if (from < 0 || to < 0) return prev;
-      const next = [...prev];
-      next.splice(from, 1);
-      next.splice(to, 0, id);
-      writeStoredBoardOrder(windowStorage(), next);
-      return next;
-    });
-  }, []);
-
-  const kanbanState = useMemo(() => ({
-    rows,
-    groupBy: kanbanGroupBy,
-    teams: kanbanTeams,
-    teamsLoaded: kanbanTeamsLoaded,
-    teamKey: kanbanTeamKey,
-    teamBoardData: teamBoard.data,
-    teamBoardKey: teamBoard.key,
-  }), [kanbanGroupBy, kanbanTeamKey, kanbanTeams, kanbanTeamsLoaded, rows, teamBoard.data, teamBoard.key]);
+  const tableOnShowMore = useCallback(() => setTableLimit(limit => limit + TABLE_PAGE_SIZE), []);
 
   // 看板回调必须是稳定引用。以前这十个回调都是 <SessionsKanbanView> 上的内联箭头，
   // 于是每次页面渲染（含每条 SSE）都生成一整套新函数 → 看板内部 props/display 换新
@@ -3775,8 +3357,6 @@ function SessionsPage(): React.JSX.Element {
     if (s) void closeSession(s, button);
   }, [closeSession]);
   const kanbanOnDetails = useCallback((row: any) => setDrawerSessionId(String(row.sessionId)), []);
-  const kanbanOnNeedTeamBoard = useCallback((team: SessionsKanbanTeam) => { void ensureTeamBoard(team); }, [ensureTeamBoard]);
-  const kanbanOnNeedTeams = useCallback(() => { void loadKanbanTeams(); }, [loadKanbanTeams]);
   const kanbanOnRename = useCallback((row: any, title: string) => {
     const s = store.sessions.get(String(row.sessionId));
     if (s) void persistRename(s, title);
@@ -3785,46 +3365,29 @@ function SessionsPage(): React.JSX.Element {
     const s = store.sessions.get(String(row.sessionId));
     if (s) void restartSession(s, button);
   }, [restartSession]);
-  const kanbanOnTeamScope = useCallback((scope: { chats: number; sessions: number } | null) => {
-    setTeamScopeText(scope ? t('sessions.kanban.teamScope', { chats: scope.chats, sessions: scope.sessions }) : '');
-  }, []);
   const kanbanOnToggleLock = useCallback((row: any, button: HTMLButtonElement) => {
     const s = store.sessions.get(String(row.sessionId));
     if (s) void setSessionLocked(s, !s.locked, button);
   }, [setSessionLocked]);
+  const kanbanOnInterrupt = useCallback((row: any, button?: HTMLButtonElement) => {
+    const s = store.sessions.get(String(row.sessionId));
+    if (s) void interruptSession(s, button);
+  }, [interruptSession]);
   const kanbanOnToggleSelect = useCallback((row: any) => setSelected(prev => {
     const id = String(row.sessionId);
     const next = new Set(prev);
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   }), []);
-  // 表格 / 状态板 / 话题三视图的回调同样必须是稳定引用。它们过去都是 JSX 上的内联
-  // 箭头，于是每次页面渲染（含每条 SSE session.update、以及「打开/关闭详情」这种
-  // 只改抽屉状态的操作）都换一套新函数 → 视图 memo 全部失效 → 数千行整体重排。
-  // 这里只包一层薄转调，真正的实现仍是上面那些 useCallback helper。
+  // 表格的回调同样必须是稳定引用。它们过去都是 JSX 上的内联箭头，于是每次页面
+  // 渲染（含每条 SSE session.update、以及「打开/关闭详情」这种只改抽屉状态的操作）
+  // 都换一套新函数 → 视图 memo 全部失效 → 数千行整体重排。
   const listOnOpen = useCallback((row: any) => setDrawerSessionId(String(row.sessionId)), []);
-  const listOnToggleSelect = useCallback((row: any) => setSelected(prev => {
-    const id = String(row.sessionId);
-    const next = new Set(prev);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    return next;
-  }), []);
   const listOnSelect = useCallback((id: string, checked: boolean) => setSelected(prev => {
     const next = new Set(prev);
     if (checked) next.add(id); else next.delete(id);
     return next;
   }), []);
-  const listOnLocate = useCallback((row: any) => locateSession(row), [locateSession]);
-  const listOnRestart = useCallback((row: any, button?: HTMLButtonElement) => {
-    void restartSession(row, button);
-  }, [restartSession]);
-  const listOnLock = useCallback((row: any, locked: boolean, button?: HTMLButtonElement) => {
-    void setSessionLocked(row, locked, button);
-  }, [setSessionLocked]);
-  const listOnClose = useCallback((row: any, button?: HTMLButtonElement) => {
-    void closeSession(row, button);
-  }, [closeSession]);
-  const boardOnAnimated = useCallback(() => setBoardAnimated(true), []);
   const tableOnSelectAll = useCallback((checked: boolean) => setSelected(prev => {
     const next = new Set(prev);
     for (const row of selectableRows) {
@@ -3852,25 +3415,14 @@ function SessionsPage(): React.JSX.Element {
     }
   }, [hiddenColumns, sortKey]);
 
-  // 这两个开关来自 dashboard 配置，值在一次会话内不变，但函数引用必须固定。
-  const kanbanOnOpenTerminal = dashboardShellAllowsWebTerminal() ? openTerminalModal : undefined;
-  const kanbanOnOpenWritableTerminal = dashboardShellAllowsWebTerminal() && shouldOpenWritableTerminal()
-    ? openWritableTerminal
-    : undefined;
+  // 看板卡片只有一个「终端」入口，和详情抽屉的「接管终端」同一套判定：有操作权限
+  // （已登录）且会话没关就开可操作终端，否则（公开只读的访客）退回只读终端。
+  // 开关来自 dashboard 配置，值在一次会话内不变，但函数引用必须固定。
+  const kanbanOnOpenTerminal = dashboardShellAllowsWebTerminal() ? takeoverSession : undefined;
 
-  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
-  const kanbanTeamOptions = useMemo(() => {
-    if (!kanbanTeamsLoaded) return [{ value: '__loading', label: t('sessions.kanban.teamLoading') }];
-    if (!kanbanTeams.length) return [{ value: '', label: t('sessions.kanban.noTeam') }];
-    return kanbanTeams.map(team => ({ value: team.key, label: team.label }));
-  }, [kanbanTeams, kanbanTeamsLoaded]);
-  const kanbanTeamDisabled = !kanbanTeamsLoaded || kanbanTeams.length === 0;
-  const kanbanTeamValue = kanbanTeams.some(team => team.key === kanbanTeamKey)
-    ? kanbanTeamKey
-    : (kanbanTeamOptions[0]?.value ?? '');
-  const kanbanTeamLabel = kanbanTeamOptions.find(option => option.value === kanbanTeamValue)?.label
-    ?? t('sessions.kanban.groupTeam');
-
+  const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
+  const createBlocked = wecomSelected || !deploymentSupports('createSession', providerRoster);
+  const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
     setCreateLoading(false);
@@ -3878,6 +3430,7 @@ function SessionsPage(): React.JSX.Element {
   }, []);
 
   const openCreateSession = useCallback(async (): Promise<void> => {
+    if (createBlocked) return;
     const requestId = createRequestRef.current + 1;
     createRequestRef.current = requestId;
     setCreateState({ bots: [], loading: true });
@@ -3889,46 +3442,9 @@ function SessionsPage(): React.JSX.Element {
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
-  }, []);
+  }, [createBlocked]);
 
-  // 调试终端：起一个 owner-only 裸 bash（不绑飞书话题），在新标签打开 xterm 页面。
-  // 让用户把「复制复现命令」拿到的命令粘进去改参数复现问题，用完关闭即回收。
-  const openDebugTerminal = useCallback(async (): Promise<void> => {
-    const input = await promptText({ title: t('sessions.debugTerminal'), message: t('sessions.debugTerminalPrompt') });
-    if (input === null) return; // 用户取消
-    const workingDir = input.trim();
-    const tab = window.open('about:blank', '_blank');
-    if (tab) tab.opener = null;
-    try {
-      const r = await fetch('/api/debug-terminal', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(workingDir ? { workingDir } : {}),
-      });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body?.ok === false || !body?.url) {
-        tab?.close();
-        if (r.status !== 401) toast(`${t('sessions.debugTerminalFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
-        return;
-      }
-      if (tab) tab.location.href = body.url;
-      else window.open(body.url, '_blank', 'noopener');
-    } catch (e) {
-      tab?.close();
-      toast(`${t('sessions.debugTerminalFail')}: ${e}`, { kind: 'error' });
-    }
-  }, []);
-
-  useEffect(() => {
-    const maybeOpenFromEntry = () => {
-      if (consumePendingCreateSession() && ui.authed) void openCreateSession();
-    };
-    maybeOpenFromEntry();
-    window.addEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
-    return () => window.removeEventListener(OPEN_CREATE_SESSION_EVENT, maybeOpenFromEntry);
-    // openCreateSession 只碰稳定的 ref/setState，取首次渲染的闭包即可
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useSessionCreateEntry(openCreateSession, createBlocked);
 
   return (
     <section className="page sessions-page">
@@ -3940,8 +3456,6 @@ function SessionsPage(): React.JSX.Element {
             <div className="segmented sessions-view-toggle" role="group" aria-label={t('sessions.viewMode')}>
               {([
                 ['kanban', t('sessions.viewKanban')],
-                ['board', t('sessions.viewBoard')],
-                ['topics', t('sessions.viewTopics')],
                 ['table', t('sessions.viewTable')],
               ] as const).map(([value, label]) => (
                 <button
@@ -3956,70 +3470,15 @@ function SessionsPage(): React.JSX.Element {
                 </button>
               ))}
             </div>
-            <div
-              className={`segmented kanban-groupby${viewMode === 'kanban' ? ' is-visible' : ' is-collapsed'}`}
-              id="kanban-groupby"
-              role="group"
-              aria-label={t('sessions.kanban.groupBy')}
-              aria-hidden={viewMode !== 'kanban'}
-            >
-              {([
-                ['flow', t('sessions.kanban.groupFlow')],
-                ['team', t('sessions.kanban.groupTeam')],
-                ['bot', t('sessions.kanban.groupBot')],
-              ] as const).map(([value, label]) => (
-                <button
-                  key={value}
-                  type="button"
-                  data-groupby={value}
-                  className={kanbanGroupBy === value ? 'active' : undefined}
-                  aria-pressed={kanbanGroupBy === value}
-                  onClick={() => {
-                    setKanbanGroupBy(value);
-                    writeStoredKanbanGroupBy(windowStorage(), value);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <span id="kanban-team-stats" className="kanban-team-stats" hidden={!(viewMode === 'kanban' && kanbanGroupBy === 'team' && kanbanTeamsLoaded)}>
-              {teamScopeText}
-            </span>
-            <DropdownMenu
-              id="kanban-team"
-              className="kanban-team-menu"
-              ariaLabel={t('sessions.kanban.groupTeam')}
-              hidden={!(viewMode === 'kanban' && kanbanGroupBy === 'team')}
-              disabled={kanbanTeamDisabled}
-              label={kanbanTeamLabel}
-              value={kanbanTeamValue}
-              options={kanbanTeamOptions}
-              onChange={next => {
-                if (!kanbanTeams.some(team => team.key === next)) return;
-                setKanbanTeamKey(next);
-                try { window.localStorage.setItem(KANBAN_TEAM_STORAGE_KEY, next); } catch { /* current page only */ }
-              }}
-            />
           </div>
         </div>
         <div className="page-heading-actions sessions-page-actions">
-          {dashboardShellAllowsWebTerminal() ? (
+          {dashboardShellAllowsWebTerminal() && monitorAvailable ? (
             <button type="button" id="monitor-room-open" className="monitor-room-open" onClick={() => { window.location.href = monitorRoomUrl(); }}>
               {t('sessions.monitorRoom')}
             </button>
           ) : null}
-          {ui.authed ? (
-            <button
-              type="button"
-              className="debug-terminal-btn"
-              title={t('sessions.debugTerminalHint')}
-              onClick={() => void openDebugTerminal()}
-            >
-              {t('sessions.debugTerminal')}
-            </button>
-          ) : null}
-          {ui.authed ? (
+          {ui.authed && !createBlocked ? (
             <CreateActionButton
               className="page-primary-action create-session-btn"
               disabled={createLoading}
@@ -4031,28 +3490,77 @@ function SessionsPage(): React.JSX.Element {
         </div>
       </div>
 
-      <div className="session-runtime-stats" aria-live="polite">
-        <span><b>{runtimeCounts.logical}</b>{t('sessions.runtime.logical')}</span>
-        <span><b>{runtimeCounts.resident}</b>{t('sessions.runtime.resident')}</span>
-        <span><b>{runtimeCounts.dormant}</b>{t('sessions.runtime.dormant')}</span>
+      <DocCommentFailures />
+
+      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+        <div className="sessions-link-feedback">
+          <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
+          {sessionLink.state !== 'loading' ? (
+            <button type="button" onClick={() => setSessionLinkAttempt(attempt => attempt + 1)}>
+              {t('sessions.link.retry')}
+            </button>
+          ) : null}
+          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+        </div>
+      ) : null}
+
+      <div className="session-runtime-stats" role="group" aria-label={t('sessions.filters.runtimeGroup')} aria-live="polite">
+        {([
+          ['logical', SESSION_SCOPE_OPEN],
+          ['resident', SESSION_SCOPE_RESIDENT],
+          ['dormant', 'dormant'],
+        ] as const).map(([kind, scope]) => (
+          <button
+            key={kind}
+            type="button"
+            data-runtime-filter={kind}
+            aria-pressed={effectiveScope === scope}
+            title={t(`sessions.runtime.${kind}Hint`)}
+            onClick={() => selectRuntimeScope(scope)}
+          >
+            <span className="session-runtime-check" aria-hidden="true">✓</span>
+            <b>{runtimeCounts[kind]}</b>{t(`sessions.runtime.${kind}`)}
+          </button>
+        ))}
       </div>
 
       <SessionsFilters
+        showIdleCleanup={!wecomSelected}
+        showProviderSources={showProviderSources}
+        botOptions={botOptions}
         chatOptions={chatOptions}
         filters={filters}
+        viewMode={viewMode}
         setFilters={setFilters}
-        sortKey={sortKey}
-        sortDir={sortDir}
-        onSort={handleSort}
         idleCleanup={{
           busy: idleCleanupBusy,
           hours: idleCleanupHours,
           status: idleCleanupStatus,
-          countForHours: hours => idleCleanupCandidatesFor(hours).length,
+          countForHours: (hours) => {
+            const groups = idleCleanupCandidatesFor(hours);
+            return { idle: groups.idle.length, dormant: groups.dormant.length };
+          },
           onRun: runIdleCleanup,
         }}
       />
+      {bootstrapped && closedCursor !== null ? (
+        <div className="sessions-history-pagination" role="status">
+          <span>{t(mayShowClosed && filters.q.trim() ? 'sessions.historySearchPartial' : 'sessions.historyPartial', { count: closedTotal })}</span>{' '}
+          <button type="button" disabled={historyLoading} onClick={() => void loadMoreHistory()}>
+            {t(historyLoading ? 'sessions.historyLoading' : 'sessions.historyLoadMore')}
+          </button>
+        </div>
+      ) : null}
+      {bootstrapped ? <p className="sessions-result-count" role="status">{t('sessions.runtime.matching', { count: rows.length })}</p> : null}
       <BulkBar
+        // The close action operates on the closeable subset (runBulkClose
+        // filters selectedRows by capability), so the button stays available
+        // whenever at least one selected row can close — a preserved
+        // out-of-batch selection that cannot close must not hide the action
+        // and strand a retained failed row's retry (review 6160329546).
+        canClose={selectedRows.some(row=>sessionSupports(row,'close'))}
+        canLock={selectedRows.every(row=>sessionSupports(row,'lock'))}
+        canMonitor={selectedRows.every(row=>sessionSupports(row,'monitorRoom'))}
         selectedCount={selected.size}
         lockDisabled={!selectedRows.some(row => !row.locked)}
         unlockDisabled={!selectedRows.some(row => !!row.locked)}
@@ -4069,12 +3577,33 @@ function SessionsPage(): React.JSX.Element {
         ref={viewStageRef}
         className="sessions-view-stage"
         data-view={viewMode}
-        data-kanban-group={kanbanGroupBy}
       >
         {!bootstrapped ? <SessionsSkeleton /> : null}
-        {bootstrapped && viewMode === 'table' ? (
+        {bootstrapped && rows.length === 0 ? (
+          <div className="sessions-filter-empty" role="status">
+            <p>{t(filters.scope === 'dormant' ? 'sessions.runtime.dormantEmpty' : 'sessions.empty')}</p>
+            {effectiveScope !== SESSION_SCOPE_OPEN ? (
+              <button type="button" onClick={() => setFilters(prev => ({ ...prev, scope: SESSION_SCOPE_OPEN }))}>
+                {t('sessions.runtime.showOpen')}
+              </button>
+            ) : null}
+            {filters.status ? (
+              <button type="button" onClick={() => setFilters(prev => ({ ...prev, status: '' }))}>
+                {t('sessions.runtime.clearTaskStatus')}
+              </button>
+            ) : null}
+            {filters.q || filters.status || filters.bot || filters.chat || filters.cli || filters.adopt ? (
+              <button type="button" onClick={() => setFilters(prev => ({ ...clearSessionFilters(prev), q: '' }))}>
+                {t('sessions.runtime.clearSearchFilters')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {bootstrapped && rows.length > 0 && viewMode === 'table' ? (
         <SessionsTable
           rows={rows}
+          limit={tableLimit}
+          onShowMore={tableOnShowMore}
           selected={selected}
           hidden={false}
           sortKey={sortKey}
@@ -4092,57 +3621,16 @@ function SessionsPage(): React.JSX.Element {
         />
         ) : null}
 
-        {bootstrapped && viewMode === 'board' ? (
-        <BoardView
-          rows={boardRows}
-          selected={selected}
-          hidden={false}
-          order={boardOrder}
-          animated={boardAnimated}
-          dragColId={dragColId}
-          dragOverCol={dragOverCol}
-          onAnimated={boardOnAnimated}
-          onMoveColumn={moveColumn}
-          onMoveColumnTo={moveColumnTo}
-          onDragCol={setDragColId}
-          onDragOverCol={setDragOverCol}
-          onToggleSelect={listOnToggleSelect}
-          onOpen={listOnOpen}
-          onHistory={openHistoryModal}
-          onLocate={listOnLocate}
-          onRestart={listOnRestart}
-          onLock={listOnLock}
-          onClose={listOnClose}
-        />
-        ) : null}
-
-        {bootstrapped && viewMode === 'topics' ? (
-        <TopicGroupsView
-          rows={rows}
-          relationRows={storeRows}
-          selected={selected}
-          hidden={false}
-          onToggleSelect={listOnToggleSelect}
-          onOpen={listOnOpen}
-          onHistory={openHistoryModal}
-          onLocate={listOnLocate}
-          onRestart={listOnRestart}
-          onLock={listOnLock}
-          onClose={listOnClose}
-        />
-        ) : null}
-
-        {bootstrapped && viewMode === 'kanban' ? (
+        {bootstrapped && rows.length > 0 && viewMode === 'kanban' ? (
         <div
           id="sessions-kanban"
           ref={setKanbanHost}
-          className={`sessions-kanban${kanbanGroupBy === 'bot' ? ' kanban-mode-bot' : ''}`}
+          className="sessions-kanban"
         >
           <SessionsKanbanView
             host={kanbanHost}
-            {...kanbanState}
+            rows={kanbanRows}
             canRestartSession={canRestartSession}
-            getTeamChatIds={teamChatIdsFor}
             icons={KANBAN_ICONS}
             lockActionLabel={lockActionLabel}
             sessionStatusText={sessionStatusText}
@@ -4150,13 +3638,10 @@ function SessionsPage(): React.JSX.Element {
             onDetails={kanbanOnDetails}
             onHistory={openHistoryModal}
             onMoveRows={handleKanbanMoves}
-            onNeedTeamBoard={kanbanOnNeedTeamBoard}
-            onNeedTeams={kanbanOnNeedTeams}
             onOpenTerminal={kanbanOnOpenTerminal}
-            onOpenWritableTerminal={kanbanOnOpenWritableTerminal}
             onRename={kanbanOnRename}
             onRestart={kanbanOnRestart}
-            onTeamScope={kanbanOnTeamScope}
+            onInterrupt={kanbanOnInterrupt}
             onToggleLock={kanbanOnToggleLock}
             onToggleSelect={kanbanOnToggleSelect}
             selectedSessionIds={selected}
@@ -4165,10 +3650,18 @@ function SessionsPage(): React.JSX.Element {
         </div>
         ) : null}
       </div>
+      {bootstrapped && viewMode === 'kanban' && dormantOffBoard > 0 ? (
+        <p className="sessions-dormant-hint">
+          {t('sessions.kanban.dormantOffBoard', { count: dormantOffBoard })}
+          <button type="button" onClick={showDormantInTable}>
+            {t('sessions.kanban.dormantShowInTable')}
+          </button>
+        </p>
+      ) : null}
 
-      <Drawer
+      <SessionDetailsDrawer
         row={drawerRow}
-        onClose={() => setDrawerSessionId(null)}
+        onClose={closeDetails}
         locateSession={locateSession}
         openHistory={openHistoryModal}
         resumeSession={resumeSession}
@@ -4177,9 +3670,50 @@ function SessionsPage(): React.JSX.Element {
         setSessionLocked={setSessionLocked}
         startSession={startSession}
         onTakeover={takeoverSession}
+        onOpenTerminal={openTerminalModal}
+        interruptSession={interruptSession}
+        suspendSession={suspendSession}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
-      <HistoryModal state={historyState} onClose={() => setHistoryState(null)} />
+      <HistoryModal
+        state={historyWithNotes}
+        userBridge={historyState && historyBridge?.sessionId === historyState.sessionId ? historyBridge.bridge : null}
+        onReply={setHistoryReplyTarget}
+        onReactionsChange={(messageId, reactions) => {
+          if (historyState) updateHistoryReactions(historyState.sessionId, messageId, reactions);
+        }}
+        onRefreshHistory={historyState ? () => refreshHistoryModal(historyState.sessionId) : undefined}
+        messageAction={id => {
+          const { view, sending, request } = privateHistory;
+          const turn = view?.turns.find(t => t.history && t.id === id);
+          if (!view || !turn) return null;
+          const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
+          if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          return <button className="fh-private-publish" type="button"
+            disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
+              if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
+                await refreshHistoryModal(assistantSession);
+              }
+            }}>发到{target}</button>;
+        }}
+        onClose={closeHistoryModal}
+        onLoadMore={loadMoreSessionHistory}
+        footer={historyState ? (<>
+          {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          <UserBridgeComposer
+            sessionId={historyState.sessionId}
+            open={!!historyState}
+            assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            assistantHistory={privateHistory}
+            onNavigatePlugin={closeHistoryModal}
+            onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
+            onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
+            replyTo={historyReplyTarget}
+            onReplyTargetChange={setHistoryReplyTarget}
+            onBridgeChange={handleHistoryBridgeChange}
+          />
+        </>) : undefined}
+      />
       {createDialogEl ? createPortal(
         <CreateSessionDialog
           dialog={createDialogEl}

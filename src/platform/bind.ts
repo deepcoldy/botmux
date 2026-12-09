@@ -1,26 +1,62 @@
-// `botmux bind <blob>` —— 把这台机器绑定到中心化平台。
-// <blob> 是平台网页生成的自包含凭证（内含平台地址 + 绑定 token），
-// 因此本仓库源码里不出现任何平台域名。
+// `botmux bind` —— 一次性凭证或 Device Auth 风格的 URL 登录绑定。
+// 平台地址均来自用户输入或平台响应，开源仓库不写死任何部署域名。
 import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
-import { readPlatformBinding, writePlatformBinding } from './binding.js';
-import { postJson, type PostJsonResult } from './platform-http.js';
-import { callDashboard } from '../cli/dashboard-endpoint.js';
+import {
+  normalizePlatformUrl,
+  normalizePersistedPlatformUrl,
+  readPlatformBinding,
+  readPlatformBindingByUrl,
+  readPlatformBindings,
+  readPlatformBindingSnapshot,
+  removePlatformBinding,
+  setPrimaryPlatformBinding,
+  upsertPlatformBinding,
+  type PlatformBinding,
+} from './binding.js';
+import { postJson, type PostJsonOptions, type PostJsonResult } from './platform-http.js';
+import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.js';
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
 import { readGlobalConfig, mergeGlobalConfig } from '../global-config.js';
 import { isManagedAgentHostCommandContext } from './host-command-context.js';
 
 export interface BindCommandDependencies {
   isAgentContext?: () => boolean;
+  postJson?: (url: string, body: unknown, opts?: PostJsonOptions) => Promise<PostJsonResult>;
+  openBrowser?: (url: string) => void;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  hostname?: () => string;
+  newMachineId?: () => string;
+  now?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  callDashboard?: typeof callDashboard;
+  readGlobalConfig?: typeof readGlobalConfig;
+  mergeGlobalConfig?: typeof mergeGlobalConfig;
 }
 
-/** 解码平台生成的 bind blob：base64url(JSON{u:平台地址, t:绑定token})。 */
+class BindFailure extends Error {
+  constructor(message: string, readonly exitCode = 1) {
+    super(message);
+  }
+}
+
+interface BindSession {
+  sessionId: string;
+  pollToken: string;
+  userCode: string;
+  verifyUrl: string;
+  expiresInSec: number;
+  intervalSec: number;
+}
+
 function decodeBindBlob(blob: string): { platformUrl: string; token: string } | null {
   try {
     const obj = JSON.parse(Buffer.from(blob, 'base64url').toString('utf8'));
     if (obj && typeof obj.u === 'string' && typeof obj.t === 'string') {
-      return { platformUrl: obj.u.replace(/\/$/, ''), token: obj.t };
+      return { platformUrl: obj.u, token: obj.t };
     }
   } catch {
     /* not a blob */
@@ -28,141 +64,493 @@ function decodeBindBlob(blob: string): { platformUrl: string; token: string } | 
   return null;
 }
 
-export async function cmdBind(
-  args: string[],
-  dependencies: BindCommandDependencies = {},
-): Promise<void> {
-  // Refuse before parsing/decoding the one-time bind credential or touching the
-  // network. The OS mask is the security boundary; this guard prevents a user
-  // from accidentally handing a reusable host-authority command to an agent.
-  if ((dependencies.isAgentContext ?? isManagedAgentHostCommandContext)()) {
-    console.error('❌ botmux bind 只能在宿主终端执行；AI CLI 会话不能消费绑定凭证或修改机器归属。');
-    process.exitCode = 2;
-    return;
-  }
-  let arg = '';
-  let platformOverride = '';
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === '--platform' || a === '-p') platformOverride = args[++i] || '';
-    else if (a.startsWith('--platform=')) platformOverride = a.slice('--platform='.length);
-    else if (!a.startsWith('-') && !arg) arg = a;
-  }
-  if (!arg) {
-    console.error('用法: botmux bind <绑定凭证>');
-    console.error('  到平台网页「绑定新机器」复制完整命令执行即可。');
-    process.exit(1);
-    return;
-  }
-
-  // 优先把参数当自包含 blob 解（内含平台地址）；否则回退「裸 token + 显式平台地址」
-  const decoded = decodeBindBlob(arg);
-  let platformUrl: string;
-  let code: string;
-  if (decoded) {
-    platformUrl = decoded.platformUrl;
-    code = decoded.token;
-  } else {
-    platformUrl = (platformOverride || process.env.BOTMUX_PLATFORM_URL || '').replace(/\/$/, '');
-    code = arg;
-    if (!platformUrl) {
-      console.error('绑定凭证无法解析；请用平台网页给出的完整 `botmux bind <凭证>` 命令。');
-      process.exit(1);
+function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('aborted'));
       return;
     }
-  }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      reject(new Error('aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
-  // 复用已有 machineId（重绑保持机器身份不变）
-  const existing = readPlatformBinding();
-  const machineId = existing?.machineId || randomBytes(8).toString('hex');
-  const name = existing?.name || hostname();
+function defaultOpenBrowser(url: string, platform: NodeJS.Platform): void {
+  const child = spawn(platform === 'darwin' ? 'open' : 'xdg-open', [url], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  // xdg-open/open may be missing or may fail asynchronously. Neither outcome
+  // should abort binding: the full URL and code are already on the terminal.
+  child.on('error', () => { /* manual-copy fallback */ });
+  child.unref();
+}
 
-  // 连平台：先走系统默认解析（happy-eyeballs 自动选路）；不通再依次用 IPv6 / IPv4 单协议族兜底
-  // （有的机器 IPv4 路由是坏的、但 IPv6 通，反之亦然）。隧道连接始终不传 family，让 Node
-  // 内置 happy-eyeballs 自动选最优路径，不把单族偏好固化到绑定文件里。
-  const bindUrl = `${platformUrl}/api/bind`;
-  const bindPayload = { code, machineId };
+function hasSshEnvironment(env: NodeJS.ProcessEnv): boolean {
+  return !!(env.SSH_CONNECTION || env.SSH_TTY);
+}
+
+function canOpenBrowser(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, disabled: boolean): boolean {
+  if (disabled || hasSshEnvironment(env)) return false;
+  if (platform === 'darwin') return true;
+  return platform === 'linux' && !!(env.DISPLAY || env.WAYLAND_DISPLAY);
+}
+
+async function postWithIpFamilyFallback(
+  post: NonNullable<BindCommandDependencies['postJson']>,
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<PostJsonResult> {
   const attempts: Array<{ family?: 4 | 6; label: string }> = [
     { label: '默认' },
     { family: 6, label: 'IPv6' },
     { family: 4, label: 'IPv4' },
   ];
-  let res: PostJsonResult | null = null;
   const failures: string[] = [];
   for (const attempt of attempts) {
+    if (signal?.aborted) throw new Error('aborted');
     try {
-      res = await postJson(bindUrl, bindPayload, { family: attempt.family });
-      break;
-    } catch (e) {
-      const err = (e as { code?: string; message?: string });
-      failures.push(`${attempt.label}: ${err.code || err.message || String(e)}`);
+      return await post(url, body, { family: attempt.family, signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const err = error as { code?: string; message?: string };
+      failures.push(`${attempt.label}: ${err.code || err.message || String(error)}`);
     }
   }
-  if (!res) {
-    console.error(`连接平台失败（${platformUrl}）:`);
-    for (const f of failures) console.error(`  ${f}`);
-    console.error('  多为临时网络抖动或平台正在发布；请确认本机能访问平台域名后重试 `botmux bind`（重绑安全、幂等，机器身份不变）。');
-    process.exit(1);
-    return;
+  throw new Error(failures.join('；'));
+}
+
+function parseBindSession(body: unknown): BindSession {
+  const value = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  if (
+    typeof value.sessionId !== 'string' || !value.sessionId
+    || typeof value.pollToken !== 'string' || !value.pollToken
+    || typeof value.userCode !== 'string' || !value.userCode
+    || typeof value.verifyUrl !== 'string' || !value.verifyUrl
+  ) {
+    throw new BindFailure('平台返回的 URL 登录会话字段不完整，未写入绑定。');
   }
-
-  const body = res.json as { machineId?: string; machineToken?: string; error?: string };
-  if (res.status < 200 || res.status >= 300 || !body.machineToken) {
-    const reason = body.error || `HTTP ${res.status}`;
-    console.error(`绑定失败: ${reason}`);
-    if (reason.includes('invalid') || reason.includes('expired')) console.error('  绑定凭证无效或已过期，请回平台重新生成。');
-    process.exit(1);
-    return;
+  let verify: URL;
+  try {
+    verify = new URL(value.verifyUrl);
+  } catch {
+    throw new BindFailure('平台返回了无效的登录链接，未写入绑定。');
   }
-
-  writePlatformBinding({
-    platformUrl,
-    machineId: body.machineId || machineId,
-    machineToken: body.machineToken,
-    name,
-  });
-
-  // 绑定平台即「默认打开远程访问开关」：之后 dashboard / 终端 / webhook 链接都走中心化平台
-  // 机器子域，而非本机 host:port。只在用户从未显式设置过时写入——已显式开/关的尊重用户选择
-  // （重绑不覆盖）。开关本身仍可在 dashboard 设置里随时改。
-  if (readGlobalConfig().remoteAccess === undefined) {
-    mergeGlobalConfig({ remoteAccess: true });
+  if (verify.protocol !== 'https:' && verify.protocol !== 'http:') {
+    throw new BindFailure('平台返回了不安全的登录链接，未写入绑定。');
   }
+  const expiresInSec = Number(value.expiresInSec);
+  if (!Number.isFinite(expiresInSec) || expiresInSec <= 0) {
+    throw new BindFailure('平台返回了无效的登录会话有效期，未写入绑定。');
+  }
+  const interval = Number(value.intervalSec);
+  return {
+    sessionId: value.sessionId,
+    pollToken: value.pollToken,
+    userCode: value.userCode,
+    verifyUrl: value.verifyUrl,
+    expiresInSec,
+    intervalSec: Number.isFinite(interval) ? Math.min(10, Math.max(1, interval)) : 2,
+  };
+}
 
-  console.log(`✓ 已绑定到平台 ${platformUrl}`);
-  console.log(`  机器名: ${name}`);
-
-  // 事件驱动：写完绑定后直接「捅一下」正在运行的 daemon（走其本地 /__cli HMAC 接口，
-  // 复用端口自发现），立即重连平台，无需重启、不轮询。没 daemon 在跑则跳过——下次启动自然读到绑定。
-  const configDir = join(homedir(), '.botmux');
-  const poke = await callDashboard({
-    configDir,
-    defaultPort: 7891,
-    envPort: process.env.BOTMUX_DASHBOARD_PORT,
-    path: '/__cli/reload-binding',
-  });
-  if (poke.ok) {
-    console.log('  已通知运行中的 botmux 连接平台 ✓（无需重启）');
-    // reload-binding 已让 dashboard 进程刷新配置缓存，此处读到的就是中心化平台 dashboard 链接。
-    const cur = await callDashboard({
-      configDir,
+async function notifyPlatformRebind(deps: BindCommandDependencies = {}): Promise<DashboardResult> {
+  try {
+    return await (deps.callDashboard ?? callDashboard)({
+      configDir: join(homedir(), '.botmux'),
       defaultPort: 7891,
       envPort: process.env.BOTMUX_DASHBOARD_PORT,
-      path: '/__cli/current',
+      path: '/__cli/platform-rebind',
     });
-    if (cur.ok) {
-      // ⚠️ 这里曾硬编码 `platformHosted: true`，理由是「刚 bind 成功必然平台托管」——
-      // 那是错的：上面的 `remoteAccess === undefined` 才写 `true`，用户显式设过
-      // `false` 时保持 `false`。此时若配了 `BOTMUX_PUBLIC_URL` / Devbox 短链，
-      // dashboard 返回的是反代基址，硬编码 true 会**确定性**把 token 摘成死链。
-      // 现在一律读 dashboard 自己标注的 `cur.platformHosted`，不再由调用方判断。
-      const [primary, ...rest] = formatDashboardSuccessLines(cur);
-      console.log(`  面板: ${primary}`);
-      for (const line of rest) console.log(`  ${line}`);
+  } catch (error) {
+    return { ok: false, reason: 'http-error', detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function isHardRebindFailure(result: DashboardResult): boolean {
+  return !result.ok && ['http-error', 'auth-failed', 'wrong-service'].includes(result.reason);
+}
+
+function warnHardRebindFailure(result: DashboardResult, committedAction: string): void {
+  if (!isHardRebindFailure(result)) return;
+  const detail = result.ok ? '' : result.detail || result.reason;
+  console.error(`⚠️ ${committedAction}，但运行中的隧道未确认刷新（${detail}）；dashboard 将在 30 秒内重试对账。`);
+  process.exitCode = 1;
+}
+
+function machineRemoteUrl(binding: PlatformBinding): string {
+  const url = new URL(binding.platformUrl);
+  return `${url.protocol}//m-${binding.machineId}.${url.host}`;
+}
+
+async function finishSuccessfulBinding(
+  binding: PlatformBinding,
+  makePrimary: boolean,
+  deps: BindCommandDependencies,
+  expectedRevision?: number,
+): Promise<void> {
+  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision });
+  const isPrimary = saved.primary === binding.platformUrl;
+
+  // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
+  if ((deps.readGlobalConfig ?? readGlobalConfig)().remoteAccess === undefined) {
+    (deps.mergeGlobalConfig ?? mergeGlobalConfig)({ remoteAccess: true });
+  }
+
+  console.log(`✓ 已绑定到平台 ${binding.platformUrl}${isPrimary ? ' [主平台]' : ''}`);
+  console.log(`  机器名: ${binding.name || '(未命名)'}`);
+  console.log(`  机器 ID: ${binding.machineId}`);
+
+  const notification = await notifyPlatformRebind(deps);
+  const connected = notification.ok;
+  if (connected) {
+    console.log('  已通知运行中的 botmux 刷新平台隧道 ✓（无需重启）');
+    if (isPrimary) {
+      const current = await (deps.callDashboard ?? callDashboard)({
+        configDir: join(homedir(), '.botmux'),
+        defaultPort: 7891,
+        envPort: process.env.BOTMUX_DASHBOARD_PORT,
+        path: '/__cli/current',
+      });
+      if (current.ok) {
+        const [primary, ...rest] = formatDashboardSuccessLines(current);
+        console.log(`  面板: ${primary}`);
+        for (const line of rest) console.log(`  ${line}`);
+      } else {
+        console.log(`  远程面板: ${machineRemoteUrl(binding)}`);
+      }
     } else {
-      console.log('  面板: 运行 `botmux dashboard` 获取中心化平台链接。');
+      console.log(`  远程面板: ${machineRemoteUrl(binding)}`);
     }
   } else {
-    console.log('  未发现运行中的 botmux —— 启动它即可连接平台并在网页打开本机 dashboard。');
+    console.log(`  远程面板: ${machineRemoteUrl(binding)}`);
+    warnHardRebindFailure(notification, '本地绑定已写入');
+    if (!isHardRebindFailure(notification)) {
+      console.log('  未确认运行中的 botmux —— 在线 dashboard 会在 30 秒内对账，离线时下次启动自动连接。');
+    }
+  }
+}
+
+async function bindWithCredential(
+  credential: string,
+  platformOverride: string | undefined,
+  makePrimary: boolean,
+  nameOverride: string | undefined,
+  deps: BindCommandDependencies,
+): Promise<void> {
+  const decoded = decodeBindBlob(credential);
+  let platformUrl: string;
+  let code: string;
+  if (decoded) {
+    platformUrl = normalizePlatformUrl(decoded.platformUrl);
+    code = decoded.token;
+  } else {
+    platformUrl = normalizePlatformUrl(platformOverride || deps.env?.BOTMUX_PLATFORM_URL || process.env.BOTMUX_PLATFORM_URL || '');
+    code = credential;
+  }
+  const existing = readPlatformBindingByUrl(platformUrl);
+  const machineId = existing?.machineId || (deps.newMachineId ?? (() => randomBytes(8).toString('hex')))();
+  const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
+  const response = await postWithIpFamilyFallback(
+    deps.postJson ?? postJson,
+    `${platformUrl}/api/bind`,
+    { code, machineId },
+  ).catch((error: unknown) => {
+    throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  const body = response.json as { machineId?: string; machineToken?: string; error?: string };
+  if (response.status < 200 || response.status >= 300 || !body.machineToken) {
+    const reason = body.error || `HTTP ${response.status}`;
+    const hint = reason.includes('invalid') || reason.includes('expired') ? '；绑定凭证无效或已过期，请回平台重新生成' : '';
+    throw new BindFailure(`绑定失败: ${reason}${hint}`);
+  }
+  await finishSuccessfulBinding({
+    platformUrl,
+    machineId: existing?.machineId || body.machineId || machineId,
+    machineToken: body.machineToken,
+    name,
+  }, makePrimary, deps);
+}
+
+async function bindWithUrlLogin(
+  platformUrl: string,
+  makePrimary: boolean,
+  noOpen: boolean,
+  nameOverride: string | undefined,
+  deps: BindCommandDependencies,
+): Promise<void> {
+  const snapshot = readPlatformBindingSnapshot();
+  const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
+  const bindingRevision = snapshot.revision;
+  const machineId = existing?.machineId || (deps.newMachineId ?? (() => randomBytes(8).toString('hex')))();
+  const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
+  const post = deps.postJson ?? postJson;
+  const controller = new AbortController();
+  let interrupted = false;
+  const onSigint = (): void => {
+    interrupted = true;
+    controller.abort();
+  };
+  process.once('SIGINT', onSigint);
+  try {
+    let created: PostJsonResult;
+    try {
+      created = await postWithIpFamilyFallback(post, `${platformUrl}/api/bind-sessions`, {
+        machineId,
+        hostname: name,
+      }, controller.signal);
+    } catch (error) {
+      if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+      throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (created.status === 404) {
+      throw new BindFailure('该平台暂未启用 URL 登录绑定，请改用平台网页生成的 botmux bind <绑定凭证> 命令。');
+    }
+    if (created.status < 200 || created.status >= 300) {
+      const body = created.json as { error?: string };
+      throw new BindFailure(`创建 URL 登录会话失败: ${body.error || `HTTP ${created.status}`}`);
+    }
+    const session = parseBindSession(created.json);
+    console.log('请在浏览器中确认这台机器的绑定：');
+    console.log(`  确认码: ${session.userCode}`);
+    console.log(`  登录链接: ${session.verifyUrl}`);
+
+    const env = deps.env ?? process.env;
+    const platform = deps.platform ?? process.platform;
+    if (canOpenBrowser(env, platform, noOpen)) {
+      try {
+        if (deps.openBrowser) deps.openBrowser(session.verifyUrl);
+        else defaultOpenBrowser(session.verifyUrl, platform);
+        console.log('  已尝试自动打开浏览器；若未打开，请手动复制上述链接。');
+      } catch {
+        console.log('  未能自动打开浏览器，请手动复制上述链接。');
+      }
+    } else {
+      console.log('  当前为无头/SSH 环境或已指定 --no-open，请复制链接到浏览器打开。');
+    }
+
+    const now = deps.now ?? Date.now;
+    const sleep = deps.sleep ?? defaultSleep;
+    const deadline = now() + session.expiresInSec * 1_000;
+    const intervalMs = session.intervalSec * 1_000;
+    const pollUrl = `${platformUrl}/api/bind-sessions/${encodeURIComponent(session.sessionId)}/poll`;
+
+    while (true) {
+      if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+      if (now() >= deadline) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+      try {
+        await sleep(intervalMs, controller.signal);
+      } catch {
+        throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+      }
+      if (now() >= deadline) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+
+      let polled: PostJsonResult;
+      try {
+        polled = await postWithIpFamilyFallback(post, pollUrl, {
+          pollToken: session.pollToken,
+          machineId,
+        }, controller.signal);
+      } catch (error) {
+        if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+        console.error(`  轮询暂时失败，将在会话有效期内重试: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+      if (now() >= deadline) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+      const body = (polled.json && typeof polled.json === 'object' ? polled.json : {}) as {
+        status?: string;
+        machineId?: string;
+        machineToken?: string;
+        error?: string;
+      };
+      if (body.status === 'denied') throw new BindFailure('平台已拒绝本次绑定，未写入绑定。');
+      if (body.status === 'expired') throw new BindFailure('URL 登录会话已过期，请重新执行 botmux bind。');
+      if (polled.status === 410) throw new BindFailure('URL 登录会话已被消费（HTTP 410），请重新执行 botmux bind。');
+      if (polled.status === 404) throw new BindFailure('URL 登录会话不存在或已过期，请重新执行 botmux bind。');
+      if (polled.status === 429 || polled.status >= 500) {
+        console.error(`  平台暂时不可用（HTTP ${polled.status}），继续等待确认。`);
+        continue;
+      }
+      if (polled.status < 200 || polled.status >= 300) {
+        throw new BindFailure(`轮询 URL 登录状态失败: ${body.error || `HTTP ${polled.status}`}`);
+      }
+      if (body.status === 'pending') continue;
+      if (body.status !== 'approved') throw new BindFailure('平台返回了未知的 URL 登录状态，未写入绑定。');
+      if (!body.machineToken) throw new BindFailure('平台已批准登录，但响应缺少 machineToken，未写入绑定。');
+      await finishSuccessfulBinding({
+        platformUrl,
+        machineId: existing?.machineId || body.machineId || machineId,
+        machineToken: body.machineToken,
+        name,
+      }, makePrimary, deps, bindingRevision);
+      return;
+    }
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+  }
+}
+
+function printBindings(bindings: PlatformBinding[], primary: string | null): void {
+  if (bindings.length === 0) {
+    console.log('当前没有已绑定的平台。');
+    return;
+  }
+  for (const binding of bindings) {
+    console.log(`${binding.platformUrl === primary ? '[主平台] ' : ''}${binding.platformUrl}`);
+    console.log(`  machineId: ${binding.machineId}`);
+    console.log(`  name: ${binding.name || '(未命名)'}`);
+  }
+}
+
+function bindUsage(): void {
+  console.error('用法:');
+  console.error('  botmux bind <https://平台地址> [--primary|--default] [--no-open] [--name <机器名>]');
+  console.error('  botmux bind <绑定凭证> [--primary|--default]');
+  console.error('  botmux bind list [--json]');
+  console.error('  botmux bind default <平台地址>');
+}
+
+export async function cmdBind(
+  args: string[],
+  dependencies: BindCommandDependencies = {},
+): Promise<void> {
+  // Refuse before parsing credentials, reading host bindings, or touching the network.
+  if ((dependencies.isAgentContext ?? isManagedAgentHostCommandContext)()) {
+    console.error('❌ botmux bind 只能在宿主终端执行；AI CLI 会话不能消费绑定凭证或修改机器归属。');
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    if (args[0] === 'list' || args.includes('--list')) {
+      const json = args.includes('--json');
+      if (args.some(arg => !['list', '--list', '--json'].includes(arg))) throw new BindFailure('bind list 仅支持 --json。');
+      const snapshot = readPlatformBindingSnapshot();
+      const bindings = snapshot.bindings;
+      const primary = snapshot.primary?.platformUrl ?? null;
+      if (json) {
+        console.log(JSON.stringify({
+          primary,
+          bindings: bindings.map(({ platformUrl, machineId, name, teams }) => ({ platformUrl, machineId, name, teams })),
+        }, null, 2));
+      } else {
+        printBindings(bindings, primary);
+      }
+      return;
+    }
+    if (args[0] === 'default') {
+      if (args.length !== 2 || !args[1]) throw new BindFailure('用法: botmux bind default <平台地址>');
+      const binding = setPrimaryPlatformBinding(args[1]);
+      console.log(`✓ 主平台已切换为 ${binding.platformUrl}`);
+      const notification = await notifyPlatformRebind(dependencies);
+      if (notification.ok) console.log('  已通知运行中的 botmux 刷新平台隧道 ✓（无需重启）');
+      else {
+        warnHardRebindFailure(notification, '主平台已在本地切换');
+        if (!isHardRebindFailure(notification)) {
+          console.log('  未确认运行中的 botmux；在线 dashboard 会在 30 秒内对账，离线时下次启动生效。');
+        }
+      }
+      return;
+    }
+
+    let credential = '';
+    let platformOverride: string | undefined;
+    let makePrimary = false;
+    let noOpen = false;
+    let name: string | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--primary' || arg === '--default') makePrimary = true;
+      else if (arg === '--no-open') noOpen = true;
+      else if (arg === '--name') {
+        name = args[++i];
+        if (!name) throw new BindFailure('--name 需要一个非空机器名。');
+      } else if (arg.startsWith('--name=')) {
+        name = arg.slice('--name='.length);
+        if (!name) throw new BindFailure('--name 需要一个非空机器名。');
+      } else if (arg === '--platform' || arg === '-p') {
+        platformOverride = args[++i];
+        if (!platformOverride) throw new BindFailure(`${arg} 需要平台地址。`);
+      } else if (arg.startsWith('--platform=')) platformOverride = arg.slice('--platform='.length);
+      else if (arg.startsWith('-')) throw new BindFailure(`未知参数: ${arg}`);
+      else if (!credential) credential = arg;
+      else throw new BindFailure(`多余参数: ${arg}`);
+    }
+    if (!credential) {
+      bindUsage();
+      process.exitCode = 1;
+      return;
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(credential)) {
+      const platformUrl = normalizePlatformUrl(credential);
+      await bindWithUrlLogin(platformUrl, makePrimary, noOpen, name, dependencies);
+    } else {
+      await bindWithCredential(credential, platformOverride, makePrimary, name, dependencies);
+    }
+  } catch (error) {
+    console.error(`❌ ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = error instanceof BindFailure ? error.exitCode : 1;
+  }
+}
+
+export async function cmdUnbind(
+  argsOrDependencies: string[] | BindCommandDependencies = [],
+  maybeDependencies: BindCommandDependencies = {},
+): Promise<void> {
+  const args = Array.isArray(argsOrDependencies) ? argsOrDependencies : [];
+  const dependencies = Array.isArray(argsOrDependencies) ? maybeDependencies : argsOrDependencies;
+  if ((dependencies.isAgentContext ?? isManagedAgentHostCommandContext)()) {
+    console.error('❌ botmux unbind 只能在宿主终端执行。');
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    if (args.length > 1 || (args[0] === '--all' && args.length !== 1)) {
+      throw new BindFailure('用法: botmux unbind [平台地址 | --all]');
+    }
+    const bindings = readPlatformBindings();
+    let target: string | undefined;
+    if (args[0] === '--all') target = undefined;
+    else if (args[0]) target = normalizePersistedPlatformUrl(args[0]);
+    else if (bindings.length > 1) {
+      console.error('当前绑定了多个平台；为避免误删，请指定 <平台地址> 或 --all：');
+      printBindings(bindings, readPlatformBinding()?.platformUrl ?? null);
+      process.exitCode = 1;
+      return;
+    } else if (bindings.length === 0) {
+      console.log('当前没有已绑定的平台。');
+      return;
+    } else {
+      target = bindings[0].platformUrl;
+    }
+
+    const result = removePlatformBinding(target);
+    if (args[0] && args[0] !== '--all' && result.removed.length === 0) {
+      throw new BindFailure(`平台尚未绑定: ${target}`);
+    }
+    console.log(target
+      ? `✓ 已解除平台绑定 ${target}`
+      : '✓ 已解除全部平台绑定');
+    console.log('  平台下发的客户端默认值已按需清理，用户 config.json 保持不变');
+    const notification = await notifyPlatformRebind(dependencies);
+    if (notification.ok) console.log('  已通知运行中的 botmux 热切平台隧道 ✓（无需重启）');
+    else {
+      warnHardRebindFailure(notification, '本地绑定已解除');
+      if (!isHardRebindFailure(notification)) {
+        console.log('  未确认运行中的 dashboard；在线时会在 30 秒内对账，离线时下次启动使用最新绑定。');
+      }
+    }
+  } catch (error) {
+    console.error(`❌ ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = error instanceof BindFailure ? error.exitCode : 1;
   }
 }

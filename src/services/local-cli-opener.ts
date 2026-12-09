@@ -4,11 +4,19 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CliAdapter, CliId } from '../adapters/cli/types.js';
+import { decorateResumeForCliLaunchMode } from '../core/cli-launch-mode.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
+import { getBot } from '../bot-registry.js';
+import { config } from '../config.js';
 import { localTerminalCapable } from '../core/local-terminal-opener.js';
 import type { DaemonSession } from '../core/types.js';
 import { getSessionPersistentBackendType, persistentBackendTargetForSession } from '../core/persistent-backend.js';
 import { readGlobalConfig, type LocalCliOpenMode } from '../global-config.js';
+import { resolveCliSpawn } from '../core/self-spawn.js';
+import { probeHcAvailability } from '../setup/ensure-hc.js';
+import { atomcodeLocalResumeHomeForSession } from './atomcode-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from './qoder-launch-home.js';
 
 export const LOCAL_CLI_IDS = [
   'claude-code',
@@ -21,6 +29,7 @@ export const LOCAL_CLI_IDS = [
   'genius',
   'opencode',
   'opencode2',
+  'mimocode',
   'antigravity',
   'mtr',
   'hermes',
@@ -30,6 +39,11 @@ export const LOCAL_CLI_IDS = [
   'oh-my-pi',
   'kimi',
   'grok',
+  'zcode',
+  'doubao',
+  'codebuddy',
+  'qodercli',
+  'atomcode',
 ] as const satisfies readonly CliId[];
 
 export type LocalCliId = typeof LOCAL_CLI_IDS[number];
@@ -47,14 +61,21 @@ const RESUME_COMMAND_PREFIXES: Record<Exclude<LocalCliId, 'oh-my-pi'>, string> =
   'genius': 'genius --resume',
   'opencode': 'opencode -s',
   'opencode2': 'opencode2 -s',
+  'mimocode': 'mimo -s',
   'antigravity': 'agy --conversation',
   'mtr': 'mtr --session',
   'hermes': 'hermes --resume',
   'traex': 'traex resume',
   'pi': 'pi --session-id',
   'copilot': 'copilot --resume',
-  'kimi': 'kimi --resume',
+  // Kimi 0.31 has no --resume; -S/--session resumes an existing session_<uuid>.
+  'kimi': 'kimi --session',
   'grok': 'grok --resume',
+  'zcode': 'zcode --resume',
+  'doubao': 'doubao --resume',
+  'codebuddy': 'codebuddy --resume',
+  'qodercli': 'qodercli --resume',
+  'atomcode': 'atomcode resume',
 };
 
 type AdoptedMetadata = NonNullable<DaemonSession['adoptedFrom']> | NonNullable<DaemonSession['session']['adoptedFrom']>;
@@ -77,7 +98,9 @@ export type LocalCliPreflightResult = LocalCliOpenResult;
 export interface LocalCliOpenerDeps {
   platform?: NodeJS.Platform;
   mode?: LocalCliOpenMode;
-  adapterFactory?: (cliId: LocalCliId) => Pick<CliAdapter, 'buildResumeCommand'>;
+  adapterFactory?: (
+    cliId: LocalCliId,
+  ) => Pick<CliAdapter, 'buildResumeCommand' | 'buildResumeCommandEnv' | 'buildResumeCommandEnvUnset'>;
   runOsascript?: (args: string[]) => Promise<{ ok: boolean; stderr?: string }>;
   /** Launch-Services fallback: opens a .command file with a terminal app.
    *  Used when AppleScript is blocked by missing Automation permission
@@ -198,6 +221,44 @@ function quoteKnownResumeCommand(cliId: LocalCliId, raw: string): string | null 
     };
     return decodePath(match[1]) !== null && decodePath(match[2]) !== null ? raw : null;
   }
+  if (cliId === 'pi' && raw.includes(' --session-dir ')) {
+    // A session that keeps its history in its own dir (it ran under the file
+    // sandbox): both values come quoted from the adapter.
+    const quoted = String.raw`'(?:[^']|'\\'')*'`;
+    const match = new RegExp(`^pi --session-id (${quoted}) --session-dir (${quoted})(?![\\s\\S])`).exec(raw);
+    if (!match) return null;
+    const decode = (token: string): string => token.slice(1, -1).split("'\\''").join("'");
+    const dir = decode(match[2]);
+    return decode(match[1]) && isAbsolute(dir) && shellQuote(dir) === match[2] ? raw : null;
+  }
+  if (cliId === 'qodercli') {
+    const quoted = String.raw`'(?:[^']|'\\'')*'`;
+    const quotedMatch = new RegExp(`^qodercli --resume([= ])(${quoted})(?![\\s\\S])`).exec(raw);
+    if (quotedMatch) {
+      const sid = quotedMatch[2].slice(1, -1).split("'\\''").join("'");
+      return sid && shellQuote(sid) === quotedMatch[2] ? raw : null;
+    }
+    const spacePrefix = `${RESUME_COMMAND_PREFIXES.qodercli} `;
+    if (!raw.startsWith(spacePrefix)) return null;
+    const sid = raw.slice(spacePrefix.length).trim();
+    // Reject malformed/trailing-payload single-quoted forms (e.g. `'sid'; pwn`).
+    if (!sid || sid.startsWith("'")) return null;
+    return `${RESUME_COMMAND_PREFIXES.qodercli} ${shellQuote(sid)}`;
+  }
+  if (cliId === 'atomcode') {
+    const quoted = String.raw`'(?:[^']|'\\'')*'`;
+    const quotedMatch = new RegExp(`^atomcode resume (${quoted})(?![\\s\\S])`).exec(raw);
+    if (quotedMatch) {
+      const sid = quotedMatch[1].slice(1, -1).split("'\\''").join("'");
+      return sid && shellQuote(sid) === quotedMatch[1] ? raw : null;
+    }
+    const spacePrefix = `${RESUME_COMMAND_PREFIXES.atomcode} `;
+    if (!raw.startsWith(spacePrefix)) return null;
+    const sid = raw.slice(spacePrefix.length).trim();
+    // Reject malformed/trailing-payload single-quoted forms (e.g. `'sid'; pwn`).
+    if (!sid || sid.startsWith("'")) return null;
+    return `${RESUME_COMMAND_PREFIXES.atomcode} ${shellQuote(sid)}`;
+  }
   const prefix = `${RESUME_COMMAND_PREFIXES[cliId]} `;
   if (!raw.startsWith(prefix)) return null;
   const sid = raw.slice(prefix.length).trim();
@@ -264,7 +325,12 @@ function buildManagedAttachCommand(ds: DaemonSession): LocalCliOpenResult {
     return fail('missing_attach_target', 'This session has no persistent backend attach target.');
   }
   if (backendType === 'tmux') {
-    return { ok: true, command: `tmux attach-session -t ${shellQuote(`=${target.sessionName}`)}` };
+    // A session created after the dedicated socket lives on `-L <socketName>`;
+    // older rows (no socketName) stay on the default server.
+    const socket = target.backendType === 'tmux' && target.socketName !== undefined
+      ? ` -L ${shellQuote(target.socketName)}`
+      : '';
+    return { ok: true, command: `tmux${socket} attach-session -t ${shellQuote(`=${target.sessionName}`)}` };
   }
   if (backendType === 'herdr') {
     if (target.backendType === 'herdr' && target.agentName) {
@@ -275,23 +341,43 @@ function buildManagedAttachCommand(ds: DaemonSession): LocalCliOpenResult {
     }
     return { ok: true, command: `herdr session attach ${shellQuote(target.sessionName)}` };
   }
-  if (backendType === 'zmx') {
-    const socketEnv = ['ZMX_DIR', 'XDG_RUNTIME_DIR', 'TMPDIR']
+  if (target.backendType === 'zmx') {
+    const socketEnv = (target.socketDir === undefined ? ['ZMX_DIR', 'XDG_RUNTIME_DIR', 'TMPDIR'] : [])
       .flatMap((key) => process.env[key] ? [`export ${key}=${shellQuote(process.env[key]!)}`] : []);
     const prelude = [
       'unset ZMX_SESSION ZMX_SESSION_PREFIX',
       ...socketEnv,
     ].join('; ');
-    const helper = [
-      shellQuote(process.execPath),
-      shellQuote(CLI_ENTRYPOINT),
+    const attach = resolveCliSpawn(CLI_ENTRYPOINT, [
       '__zmx-attach-managed',
-      shellQuote(target.sessionName),
-      shellQuote(ds.session.sessionId),
-    ].join(' ');
+      target.sessionName,
+      ds.session.sessionId,
+      ...(target.socketDir !== undefined ? [target.socketDir] : []),
+    ]);
+    const helper = [attach.command, ...attach.args].map(shellQuote).join(' ');
     return {
       ok: true,
       command: `${prelude}; exec ${helper}`,
+    };
+  }
+  if (target.backendType === 'hc') {
+    if (!target.socket || !target.hcSession.trim()) {
+      return fail('missing_attach_target', 'This hc session has no recorded hc core socket.');
+    }
+    // The helper verifies the labels and attaches by address; pinning the binary
+    // this daemon drives keeps a login shell's PATH from picking another hc.
+    const hc = probeHcAvailability();
+    const attach = resolveCliSpawn(CLI_ENTRYPOINT, [
+      '__hc-attach-managed',
+      target.sessionName,
+      ds.session.sessionId,
+      target.hcSession,
+      target.socket,
+    ]);
+    const helper = [attach.command, ...attach.args].map(shellQuote).join(' ');
+    return {
+      ok: true,
+      command: hc.ok ? `export BOTMUX_HC_BIN=${shellQuote(hc.bin)}; exec ${helper}` : `exec ${helper}`,
     };
   }
   return fail('unsupported_backend', 'This session backend does not provide a safe local attach command.');
@@ -340,7 +426,10 @@ function buildLocalCliResumeCommand(
   if (!workingDir) return fail('missing_working_dir', 'Session working directory is missing.');
 
   const runtimeExecutable = frozenRuntimeExecutable(ds, cliId);
-  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable);
+  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable, {
+    configDir: ds.session.adoptedFrom || ds.adoptedFrom ? undefined : ds.session.cliConfigDir
+      ?? (cliId === 'codex' ? ds.session.codexProfileHome : undefined),
+  });
   const rawResume = adapter.buildResumeCommand?.({
     sessionId: ds.session.sessionId,
     cliSessionId: nativeResumeId(ds),
@@ -350,8 +439,81 @@ function buildLocalCliResumeCommand(
   const quotedResumeCommand = quoteKnownResumeCommand(cliId, rawResume);
   if (!quotedResumeCommand) return fail('missing_resume_id', `${cliId} returned an unsupported resume command.`);
   const resumeCommand = replaceFrozenResumeExecutable(cliId, quotedResumeCommand, runtimeExecutable);
+  const launchMode = ds.session.cliLaunchMode ?? ds.initConfig?.cliLaunchMode;
+  const decoratedResumeCommand = decorateResumeForCliLaunchMode(resumeCommand, launchMode);
 
-  return { ok: true, command: `cd ${shellQuote(workingDir)} && ${resumeCommand}` };
+  let botCfg: {
+    env?: Record<string, string>;
+    envUnset?: readonly string[];
+    wrapperCli?: string;
+    readIsolation?: boolean;
+  } | undefined;
+  try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
+  const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
+  const configuredEnv = ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env);
+  const configuredEnvUnset = ds.initConfig?.envUnset ?? botCfg?.envUnset;
+  const sessionDataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
+  const localAtomcodeHome = cliId === 'atomcode'
+    ? atomcodeLocalResumeHomeForSession({
+        larkAppId: ds.larkAppId,
+        session: ds.session,
+        initConfig: ds.initConfig,
+        cliId,
+        // Uniform live-bot fallback across all three surfaces; the resolver
+        // honors explicit initConfig.readIsolation:false precedence itself.
+        botReadIsolation: botCfg?.readIsolation,
+        botWrapperCli: botCfg?.wrapperCli,
+        sessionDataDir,
+        env: configuredEnv,
+        envUnset: configuredEnvUnset,
+        // Use the same adopt-aware id/cwd the raw resume command and `cd` use.
+        cliSessionIdOverride: nativeResumeId(ds),
+        workingDirOverride: workingDir,
+      })
+    : undefined;
+  // A redirected AtomCode session with an unsafe path chain or unconstructible
+  // isolated root must not emit an exact-resume against the host default root.
+  if (localAtomcodeHome === null) {
+    return fail('missing_resume_id', 'AtomCode isolated resume root is unavailable or unsafe; exact resume suppressed.');
+  }
+  const localQoderHome = cliId === 'qodercli'
+    ? qoderLocalResumeConfigDirForSession({
+        larkAppId: ds.larkAppId,
+        session: ds.session,
+        initConfig: ds.initConfig,
+        cliId,
+        // Uniform live-bot fallback across all three surfaces; the resolver
+        // honors explicit initConfig.readIsolation:false precedence itself.
+        botReadIsolation: botCfg?.readIsolation,
+        botWrapperCli: botCfg?.wrapperCli,
+        sessionDataDir,
+        env: configuredEnv,
+        envUnset: configuredEnvUnset,
+        // Use the same adopt-aware id/cwd the raw resume command and `cd` use.
+        cliSessionIdOverride: nativeResumeId(ds),
+        workingDirOverride: workingDir,
+      })
+    : undefined;
+  // A redirected Qoder session with an unsafe path chain or no conclusively
+  // valid target must not emit an exact-resume against the host default root.
+  if (localQoderHome === null) {
+    return fail('missing_resume_id', 'Qoder isolated resume root is unavailable or unsafe; exact resume suppressed.');
+  }
+  const envOpts = {
+    env: localAtomcodeHome
+      ? { ...configuredEnv, ATOMCODE_HOME: localAtomcodeHome }
+      : localQoderHome
+        ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
+        : configuredEnv,
+    envUnset: configuredEnvUnset,
+  };
+  const finalResumeCommand = withResumeCommandEnv(
+    decoratedResumeCommand,
+    adapter.buildResumeCommandEnv?.(envOpts),
+    adapter.buildResumeCommandEnvUnset?.(envOpts),
+  );
+
+  return { ok: true, command: `cd ${shellQuote(workingDir)} && ${finalResumeCommand}` };
 }
 
 /** Pure preflight for local CLI opening. It performs the same attach/resume

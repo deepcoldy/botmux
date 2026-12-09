@@ -1,19 +1,49 @@
+import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+
+function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | null {
+  try { return normalizeOncallSelfImprovementConfig(raw) ?? null; }
+  catch { return null; }
+}
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
-import { normalizeUsageDisplay } from '../bot-registry.js';
-import { normalizeHiddenStreamingCardButtons } from '../im/lark/streaming-card-buttons.js';
+import { normalizeReplyFooter } from '../services/reply-footer.js';
+import { readReactionEmoji } from '../core/reaction-emoji.js';
+import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
+import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
+import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { GRANT_DURATION_OPTIONS } from '../services/grant-policy.js';
 import { normalizeSparseReplyStyleConfig } from './reply-style.js';
-import { parseTriggerUserAuthConfig, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { normalizeAskOptionLayout } from '../im/lark/ask-option-layout.js';
+import { parseTriggerUserAuthConfig, capabilitiesOf, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import type { NativeSubagentRuntimePolicy } from '../services/native-subagent-runtime-policy.js';
+import type { CodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeQuotaFallbackBotConfig } from '../services/quota-fallback.js';
+import { normalizeLongTaskReminderConfig } from '../services/long-task-reminder-policy.js';
+import { normalizeSessionTagConfig } from '../services/session-tag-config-validation.js';
+import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
+import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
+import { readGlobalConfig } from '../global-config.js';
+import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
+import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
+import { normalizeSessionOwnerReminderConfig } from '../core/session-owner-reminder.js';
+import type { SessionOwnerReminderConfig } from '../core/session-owner-reminder-config.js';
+
+/** Shared parser so a malformed payload can't reach the selector half-shaped;
+ *  anything invalid degrades to the registry default (`inherit`). */
+function envPolicyForClient(raw: unknown): EnvPolicy {
+  try { return normalizeEnvPolicy(raw) ?? { mode: 'inherit' }; }
+  catch { return { mode: 'inherit' }; }
+}
 
 export interface DashboardBotDescriptor {
   larkAppId: string;
   botName?: string | null;
   botAvatarUrl?: string;
   cliId?: string;
+  /** True for local/core-only bots with no Feishu transport. */
+  apiOnly?: boolean;
   /** 租户品牌（bots.json 的 BotConfig.brand）。决定飞书后台深链 host。
    *  缺省 → 前端 normalizeBrand 兜底 feishu，向后兼容旧 payload。 */
   brand?: string;
@@ -21,16 +51,23 @@ export interface DashboardBotDescriptor {
   /** Legacy executable override. Private Bot Defaults payload only. */
   cliPathOverride?: string;
   wrapperCli?: string;
+  cliLaunchMode?: CliLaunchMode;
   model?: string;
+  traexAutoModel?: TraexAutoModelConfig;
+  codexRpcInput?: boolean;
   modelBackendVariant?: 'standard' | 'max';
   reasoningEffort?: string;
+  codexProfile?: string | null;
+  serviceTier?: CodexServiceTier;
   nativeSubagentRuntime?: NativeSubagentRuntimePolicy;
-  /** dsh runner turn timeout (ms); dashboard exposes it for the dsh CLI only. */
+  /** dsh / MiniMax runner turn budget (ms). */
   turnTimeoutMs?: number;
   /** dsh runtime variant ('official' | 'tui'); dashboard exposes it for the dsh CLI only. */
   dshRuntime?: 'official' | 'tui' | null;
   /** dsh profile name; dashboard exposes it for the dsh CLI only. */
   dshProfile?: string | null;
+  /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
+  cliConfigDir?: string | null;
 }
 
 /**
@@ -62,7 +99,16 @@ export function brandMapByAppId(
  * builds every bot row, so one bad policy must not take the whole page down.
  */
 function normalizeTriggerUserAuthForClient(raw: unknown): TriggerUserAuthConfig | null {
-  try { return parseTriggerUserAuthConfig(raw); } catch { return null; }
+  try {
+    const parsed = parseTriggerUserAuthConfig(raw);
+    // The page edits capabilities, whichever form the config was stored in; `legacyCapabilities`
+    // says they were derived from `tools`, so the page does not describe them as an explicit choice.
+    return parsed && {
+      ...parsed,
+      capabilities: parsed.capabilities ?? [...capabilitiesOf({ ...parsed, enabled: true })],
+      ...(parsed.capabilities ? {} : { legacyCapabilities: true }),
+    };
+  } catch { return null; }
 }
 
 export function botSummaryPayload(bot: DashboardBotDescriptor) {
@@ -75,26 +121,78 @@ export function botSummaryPayload(bot: DashboardBotDescriptor) {
   };
 }
 
+/**
+ * Positive allow-list for the scoped `status:read` `/api/bots` projection.
+ * Applied to the ALREADY-AGGREGATED online + offline rows so neither path can
+ * leak Bot Defaults. Keep this to identity/roster and runtime counts: working
+ * directories, prompts, startup commands, sandbox/network rules and env key
+ * names all remain in the legacy management payload below.
+ */
+export function botStatusPayload(bot: DashboardBotDescriptor & {
+  botIndex?: number;
+  online?: boolean;
+  logicalSessionCount?: number;
+  residentSessionCount?: number;
+  dormantSessionCount?: number;
+}) {
+  const count = (value: number | undefined): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const logicalSessionCount = count(bot.logicalSessionCount);
+  const residentSessionCount = count(bot.residentSessionCount);
+  const dormantSessionCount = count(bot.dormantSessionCount);
+  return {
+    ...botSummaryPayload(bot),
+    apiOnly: bot.apiOnly === true,
+    online: bot.online === true,
+    ...(typeof bot.botIndex === 'number' && Number.isFinite(bot.botIndex) ? { botIndex: bot.botIndex } : {}),
+    ...(logicalSessionCount !== undefined ? { logicalSessionCount } : {}),
+    ...(residentSessionCount !== undefined ? { residentSessionCount } : {}),
+    ...(dormantSessionCount !== undefined ? { dormantSessionCount } : {}),
+  };
+}
+
 export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?: string) {
+  const rpcOverride = typeof j?.codexRpcInput === 'boolean' ? j.codexRpcInput
+    : j && Object.prototype.hasOwnProperty.call(j, 'codexRpcInput') ? undefined : bot.codexRpcInput;
+  const rpcDefault = typeof j?.codexRpcInputDefault === 'boolean'
+    ? j.codexRpcInputDefault : readGlobalConfig().dashboard?.codexRpcInput === true;
+  const auto = j && Object.prototype.hasOwnProperty.call(j, 'traexAutoModel') ? j.traexAutoModel : bot.traexAutoModel;
+  const rpcCliId = j?.cliId ?? bot.cliId;
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
+    apiOnly: bot.apiOnly === true || j?.apiOnly === true,
     ...(bot.cliId ? { cliId: bot.cliId } : {}),
     ...(bot.brand ? { brand: bot.brand } : {}),
     ...(bot.cliRuntime ? { cliRuntime: bot.cliRuntime } : {}),
     ...(bot.cliPathOverride ? { cliPathOverride: bot.cliPathOverride } : {}),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
+    localLauncherConfigSupported: j?.localLauncherConfigSupported === true,
+    antigravityTransport: j?.antigravityTransport === 'acp' ? 'acp' : 'terminal',
+    ...(bot.cliLaunchMode ? { cliLaunchMode: bot.cliLaunchMode } : {}),
     ...(bot.model ? { model: bot.model } : {}),
+    ...(bot.traexAutoModel ? { traexAutoModel: bot.traexAutoModel } : {}),
+    codexRpcInput: rpcOverride ?? null,
+    codexRpcInputDefault: rpcDefault,
+    codexRpcInputEffective: resolveBotCodexRpcInput({
+      cliId: rpcCliId, model: j?.model ?? bot.model, traexAutoModel: auto, codexRpcInput: rpcOverride,
+      wrapperCli: j && Object.prototype.hasOwnProperty.call(j, 'wrapperCli') ? j.wrapperCli : bot.wrapperCli,
+      cliLaunchMode: j && Object.prototype.hasOwnProperty.call(j, 'cliLaunchMode') ? j.cliLaunchMode : bot.cliLaunchMode,
+    }, rpcDefault),
+    traexAutoModelBlockedReason: null,
     ...(bot.modelBackendVariant ? { modelBackendVariant: bot.modelBackendVariant } : {}),
     ...(bot.reasoningEffort ? { reasoningEffort: bot.reasoningEffort } : {}),
+    ...(bot.codexProfile ? { codexProfile: bot.codexProfile } : {}),
+    ...(bot.serviceTier ? { serviceTier: bot.serviceTier } : {}),
     ...(bot.nativeSubagentRuntime ? { nativeSubagentRuntime: bot.nativeSubagentRuntime } : {}),
     ...(typeof bot.turnTimeoutMs === 'number' ? { turnTimeoutMs: bot.turnTimeoutMs } : {}),
     ...(bot.dshRuntime ? { dshRuntime: bot.dshRuntime } : {}),
     ...(bot.dshProfile ? { dshProfile: bot.dshProfile } : {}),
+    ...(bot.cliConfigDir ? { cliConfigDir: bot.cliConfigDir } : {}),
     // 「修改 CLI」下拉的当前选中项（cliId+wrapperCli → 选择键），wrapper 网关形态
     // （aiden×claude / ttadk×codex 等）据此才能高亮回对应选项，否则前端回落到裸
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
-    ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli) } : {}),
+    ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli, bot.cliLaunchMode) } : {}),
     online: true,
   };
   if (error) return { ...base, error };
@@ -117,12 +215,47 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // 克隆弹窗要用它判断源 Bot 是哪种目录形态，才能预填出与克隆结果一致的表单。
     workingDir: typeof j?.workingDir === 'string' ? j.workingDir : null,
     defaultWorkingDirAutoWorktree: j?.defaultWorkingDirAutoWorktree === true,
+    defaultWorkingDirAutoWorktreeNotify: j?.defaultWorkingDirAutoWorktreeNotify !== false,
+    // Older daemons omit these fields: preserve unknown so modified-only can fail open.
+    commandTriggersConfigured: typeof j?.commandTriggersConfigured === 'boolean' ? j.commandTriggersConfigured : undefined,
+    blockedUsersConfigured: typeof j?.blockedUsersConfigured === 'boolean' ? j.blockedUsersConfigured : undefined,
     autoboundChatCount: j?.autoboundChatCount ?? 0,
+    // 当前 oncall 绑定数。旧 daemon 不回这个字段 → null，页面只显示自动绑定过的数量。
+    oncallChatCount: typeof j?.oncallChatCount === 'number' ? j.oncallChatCount : null,
+    // Shared-bot sandbox advice inputs (daemon computes; old daemon → null).
+    allowedUsersCount: typeof j?.allowedUsersCount === 'number' ? j.allowedUsersCount : null,
+    oncallSharedChatCount: typeof j?.oncallSharedChatCount === 'number' ? j.oncallSharedChatCount : null,
+    allowedChatGroupsCount: typeof j?.allowedChatGroupsCount === 'number' ? j.allowedChatGroupsCount : null,
+    localSandboxApplies: typeof j?.localSandboxApplies === 'boolean' ? j.localSandboxApplies : null,
+    sandboxCapable: typeof j?.sandboxCapable === 'boolean' ? j.sandboxCapable : null,
+    sandboxEnvForce: j?.sandboxEnvForce === 'oncall' || j?.sandboxEnvForce === 'scratch' ? j.sandboxEnvForce : null,
+    effectiveSandboxMode: j?.effectiveSandboxMode === 'off' || j?.effectiveSandboxMode === 'oncall' || j?.effectiveSandboxMode === 'scratch'
+      ? j.effectiveSandboxMode
+      : null,
     brandLabel: j?.brandLabel ?? null,
     // Private Bot Defaults payload only. Keep the persisted shape sparse and
     // drop malformed hand edits field-by-field before they reach form state.
     replyStyle: normalizeSparseReplyStyleConfig(j?.replyStyle).config ?? null,
-    sandbox: j?.sandbox === true,
+    // 同上：非法手改值 fail-soft 丢掉，缺省（compact）以 null 表达。
+    askOptionLayout: normalizeAskOptionLayout(j?.askOptionLayout).layout ?? null,
+    sandbox: j?.sandbox === true || j?.sandbox === 'oncall' || j?.sandbox === 'scratch',
+    sandboxMode: j?.sandboxMode === 'off' || j?.sandboxMode === 'oncall' || j?.sandboxMode === 'scratch'
+      ? j.sandboxMode
+      : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
+    scratchStorage: j?.scratchStorage === 'disk' || j?.scratchStorage === 'tmpfs' ? j.scratchStorage : null,
+    // tmpfs-vs-disk selection exists only on Linux (full-root overlay). On
+    // macOS scratch is always APFS clonefile COW (disk-backed, swap-backed);
+    // the UI hides the storage segmented control there.
+    scratchStorageSelectable: process.platform === 'linux',
+    scratchTmpfsSizeMb: typeof j?.scratchTmpfsSizeMb === 'number' ? j.scratchTmpfsSizeMb : null,
+    scratchDenyPaths: Array.isArray(j?.scratchDenyPaths) ? j.scratchDenyPaths.filter((x: unknown) => typeof x === 'string') : null,
+    scratchSupported: j?.scratchSupported === true,
+    // Older daemons do not send it → null (the page shows no capability note).
+    scratchCapability: j?.scratchCapability && typeof j.scratchCapability === 'object' ? j.scratchCapability : null,
+    sandboxNetworkPolicy: j?.sandboxNetworkPolicy ?? null,
+    sandboxNetworkPolicyPlatform: j?.sandboxNetworkPolicyPlatform ?? null,
+    sandboxNetworkHostDns: Array.isArray(j?.sandboxNetworkHostDns) ? j.sandboxNetworkHostDns.filter((ip: unknown) => typeof ip === 'string') : [],
+    sandboxNetworkProxyEnv: Array.isArray(j?.sandboxNetworkProxyEnv) ? j.sandboxNetworkProxyEnv.filter((key: unknown) => typeof key === 'string') : [],
     sandboxPaths: (j?.sandboxPaths && typeof j.sandboxPaths === 'object' && !Array.isArray(j.sandboxPaths))
       ? {
           readWrite: Array.isArray(j.sandboxPaths.readWrite) ? j.sandboxPaths.readWrite.filter((x: unknown) => typeof x === 'string') : [],
@@ -130,29 +263,87 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
           deny: Array.isArray(j.sandboxPaths.deny) ? j.sandboxPaths.deny.filter((x: unknown) => typeof x === 'string') : [],
         }
       : null,
+    readIsolation: j?.readIsolation === true,
+    sandboxPathsForbiddenReadWrite: Array.isArray(j?.sandboxPathsForbiddenReadWrite)
+      ? j.sandboxPathsForbiddenReadWrite
+        .filter((x: any) => x && typeof x.path === 'string')
+        .map((x: any) => String(x.path))
+      : [],
+    sandboxPathsReadOnlyRoot: Array.isArray(j?.sandboxPathsReadOnlyRoot)
+      ? j.sandboxPathsReadOnlyRoot.filter((x: unknown) => typeof x === 'string')
+      : [],
     readIsolationSupported: j?.readIsolationSupported === true,
     backendType: typeof j?.backendType === 'string' ? j.backendType : null,
+    hcHerdrTabs: j?.hcHerdrTabs === true,
+    defaultBackendType: typeof j?.defaultBackendType === 'string' && j.defaultBackendType ? j.defaultBackendType : null,
+    ...normalizeReplyFooter(j),
+    showReplyTiming: j?.showReplyTiming === true,
     usageDisplay: normalizeUsageDisplay(j ?? {}),
+    showUsageQuota: j?.showUsageQuota !== false,
     usageSupported: j?.usageSupported === true,
+    usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
+    streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
+    claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
+    claudeAdvisorButton: j?.claudeAdvisorButton === true,
+    streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
+    // An older daemon omits these fields. Only explicit null means the default.
+    receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
+    doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
+    suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
+    hideClosedCardWorkingDir: j?.hideClosedCardWorkingDir === true,
+    hideClosedCardResumeCommand: j?.hideClosedCardResumeCommand === true,
+    cardVisibilityWritePending: typeof j?.cardVisibilityWritePending === 'boolean' ? j.cardVisibilityWritePending : undefined,
     codexAppCleanInput: j?.codexAppCleanInput === true,
+    codexBrowser: j?.codexBrowser === true
+      || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
+    codexBrowserAutoApproveOrigins: j?.codexBrowserAutoApproveOrigins === true,
     writableTerminalLinkInCard: j?.writableTerminalLinkInCard === true,
+    goalStatusCard: j?.goalStatusCard === true,
+    followUpReply: j?.followUpReply === true,
+    foldBackgroundUpdates: j?.foldBackgroundUpdates === true,
     privateCard: j?.privateCard === true,
-    thinkingCard: j?.thinkingCard !== false,
-    thinkingCardToolResult: j?.thinkingCardToolResult !== false,
+    replyCardActions: j?.replyCardActions === true,
+    replyCardNextStep: j?.replyCardNextStep === true,
+    replyCardRecap: j?.replyCardRecap === true,
+    taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
+    taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'
+      && Number.isFinite(j.taskProgressMinSteps)
+      && j.taskProgressMinSteps >= 2 && j.taskProgressMinSteps <= 10
+      ? Math.round(j.taskProgressMinSteps)
+      : null,
+    taskProgressMinStepsDefault: readGlobalConfig().dashboard?.taskProgressMinSteps ?? 3,
+    // Tri-state bot-to-bot serial queue: explicit per-bot boolean or null
+    // (inherit); the default shown in the inherit option is the resolved
+    // global effective value (global key absent ⇒ ON).
+    botToBotSerialInput: typeof j?.botToBotSerialInput === 'boolean' ? j.botToBotSerialInput : null,
+    botToBotSerialInputDefault: resolveBotToBotSerialInput(undefined, readGlobalConfig()),
+    cotEnabled: normalizeCotEnabled(j),
+    replyCardShowTools: j?.replyCardShowTools !== false,
+    replyCardNativeCot: j?.replyCardNativeCot === true,
     senderTag: j?.senderTag !== false,
+    senderTagHideEmail: j?.senderTagHideEmail === true,
+    hideLocalAddresses: j?.hideLocalAddresses === true,
     overloadAlert: j?.overloadAlert === true,
     botToBotSameDir: j?.botToBotSameDir !== false,
     quotaFallbackBot: normalizeQuotaFallbackBotConfig(j?.quotaFallbackBot, bot.larkAppId).config ?? null,
+    quotaFallbackChain: j?.quotaFallbackChain ?? null,
+    autoInviteOwnerOnGroupAdd: j?.autoInviteOwnerOnGroupAdd !== false,
     autoStartOnGroupJoin: j?.autoStartOnGroupJoin === true,
     autoStartOnGroupJoinPrompt: typeof j?.autoStartOnGroupJoinPrompt === 'string' ? j.autoStartOnGroupJoinPrompt : '',
     autoStartOnGroupJoinSeed: typeof j?.autoStartOnGroupJoinSeed === 'string' ? j.autoStartOnGroupJoinSeed : '',
     autoStartOnGroupJoinSeedDefault: typeof j?.autoStartOnGroupJoinSeedDefault === 'string' ? j.autoStartOnGroupJoinSeedDefault : '',
+    groupJoinCommandEnabled: j?.groupJoinCommandEnabled === true,
+    groupJoinCommand: typeof j?.groupJoinCommand === 'string' ? j.groupJoinCommand : '',
     autoStartOnNewTopic: j?.autoStartOnNewTopic === true,
+    chatManagerEnabled: j?.chatManagerEnabled === true,
+    chatManagerSharedTopic: j?.chatManagerSharedTopic === true,
+    autoStartExcludedChats: Array.isArray(j?.autoStartExcludedChats) ? j.autoStartExcludedChats : [],
     summaryRange: j?.summaryRange
       ?? summaryRangeFromLegacyContentTriggers(j?.contentTriggers)
       ?? defaultSummaryRangePrefs(),
@@ -166,40 +357,260 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       : 'always',
     docSubscribeDefaultMode: j?.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
     substituteMode: j?.substituteMode && typeof j.substituteMode === 'object' ? j.substituteMode : null,
+    substituteIntentPlugin: typeof j?.substituteIntentPlugin === 'string' && j.substituteIntentPlugin.trim()
+      ? j.substituteIntentPlugin
+      : null,
+    substituteTopicSessions: j?.substituteTopicSessions === true,
     feedback: j?.feedback && typeof j.feedback === 'object' ? j.feedback : null,
+    oncallGroup: j?.oncallGroup && typeof j.oncallGroup === 'object' ? j.oncallGroup : null,
+    steward: j?.steward && typeof j.steward === 'object' ? j.steward : null,
+    taskRouting: (() => {
+      const parsed = normalizeBotTaskRoutingConfig(j?.taskRouting);
+      return parsed.ok ? parsed.value : null;
+    })(),
+    oncallSelfImprovement: oncallImprovementConfig(j?.oncallSelfImprovement),
+    ownerGroupFollow: j?.ownerGroupFollow && typeof j.ownerGroupFollow === 'object' ? j.ownerGroupFollow : null,
+    noProgressNotify: j?.noProgressNotify && typeof j.noProgressNotify === 'object' ? j.noProgressNotify : null,
+    executionConcurrency: j?.executionConcurrency && typeof j.executionConcurrency === 'object' ? j.executionConcurrency : null,
+    promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
+    providerRecovery: j?.providerRecovery && typeof j.providerRecovery === 'object' ? j.providerRecovery : null,
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
+    allowArbitraryMention: j?.allowArbitraryMention === true,
+    scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
+    workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
+    autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
+    grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
+    trustSameOwnerBots: j?.trustSameOwnerBots !== false,
+    grantDelegateBots: Array.isArray(j?.grantDelegateBots)
+      ? j.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string')
+      : [],
     grantDefaultDurationMs: typeof j?.grantDefaultDurationMs === 'number'
       && GRANT_DURATION_OPTIONS.includes(j.grantDefaultDurationMs as (typeof GRANT_DURATION_OPTIONS)[number])
       ? j.grantDefaultDurationMs
       : null,
     messageQuotaDefaultLimit: typeof j?.messageQuotaDefaultLimit === 'number' ? j.messageQuotaDefaultLimit : null,
     p2pMode: j?.p2pMode === 'thread' ? 'thread' : j?.p2pMode === 'group' ? 'group' : 'chat',
-    envelopeInjection: j?.envelopeInjection === 'auto' ? 'auto' : 'off',
+    // Read-only compatibility field for stale Dashboard chunks: hook injection is now default-on.
+    envelopeInjection: 'auto',
+    topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
+    replyDelivery: j?.replyDelivery === 'transcript' ? 'transcript' : 'send',
+    promptInjection: j?.promptInjection === 'none' ? 'none' : 'default',
+    replyDeliveryDefault: j?.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send',
+    replyDeliverySupported: j?.replyDeliverySupported === true,
     codexAuthSync: j?.codexAuthSync === 'isolated' ? 'isolated' : 'shared',
+    // Per-bot 关闭/清理时原生归档 Codex 的覆盖：null = 继承全局。全局当前值随行下发，
+    // 页面在「跟随全局」里直接写出它，避免看不出本 Bot 实际会不会归档。
+    archiveCodex: typeof j?.archiveCodex === 'boolean' ? j.archiveCodex : null,
+    archiveCodexDefault: readGlobalConfig().sessionCleanup?.archiveCodex === true,
     // Trigger-user CLI auth policy. No secrets in it — just which tools it
     // covers and what to do when the sender has not authorized. Run through the
     // SHARED parser so this door cannot drift from bots.json / /botconfig: a
     // malformed hand edit degrades to null (feature off) instead of reaching
     // form state as a half-shaped policy the toggle would misrender.
     triggerUserAuth: normalizeTriggerUserAuthForClient(j?.triggerUserAuth),
+    larkToolBinding: j?.larkToolBinding !== false,
+    larkUserOwnerFallback: j?.larkUserOwnerFallback !== false,
+    autoAvoidApproval: j?.autoAvoidApproval !== false,
     skillInjection: (j?.skillInjection === 'global' || j?.skillInjection === 'prompt' || j?.skillInjection === 'off') ? j.skillInjection : null,
     skillInjectionDefault: (j?.skillInjectionDefault === 'global' || j?.skillInjectionDefault === 'off') ? j.skillInjectionDefault : 'prompt',
     skillInjectionSupport: (j?.skillInjectionSupport === 'dynamic' || j?.skillInjectionSupport === 'global') ? j.skillInjectionSupport : 'none',
     maxLiveWorkers: typeof j?.maxLiveWorkers === 'number' ? j.maxLiveWorkers : null,
+    idleSuspendMinutes: typeof j?.idleSuspendMinutes === 'number' ? j.idleSuspendMinutes : null,
     logicalSessionCount: typeof j?.logicalSessionCount === 'number' ? j.logicalSessionCount : 0,
     residentSessionCount: typeof j?.residentSessionCount === 'number' ? j.residentSessionCount : 0,
     dormantSessionCount: typeof j?.dormantSessionCount === 'number' ? j.dormantSessionCount : 0,
     sessionOwnerReminder: j?.sessionOwnerReminder && typeof j.sessionOwnerReminder === 'object'
       ? j.sessionOwnerReminder
       : null,
+    longTaskReminder: normalizeLongTaskReminderConfig(j?.longTaskReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
+    disabledPassthroughCommands: typeof j?.disabledPassthroughCommands === 'string' ? j.disabledPassthroughCommands : '',
+    defaultPassthroughCommands: Array.isArray(j?.defaultPassthroughCommands)
+      ? j.defaultPassthroughCommands.filter((command: unknown): command is string => typeof command === 'string' && command.startsWith('/'))
+      : undefined,
     canTalkDaemonCommands: typeof j?.canTalkDaemonCommands === 'string' ? j.canTalkDaemonCommands : '',
+    bareRenamePassthrough: j?.bareRenamePassthrough === true,
     launchShell: typeof j?.launchShell === 'string' ? j.launchShell : '',
     env: typeof j?.env === 'string' ? j.env : '',
+    // env 值只写不读，变量名是刷新后唯一能证明「已保存」的信号——漏掉它，
+    // 页面刷新即显示 ∅，看起来像没存上（而空白再保存会真的清掉）。
+    envRevision: typeof j?.envRevision === 'string' ? j.envRevision : undefined,
+    envKeys: Array.isArray(j?.envKeys) ? j.envKeys.filter((k: unknown): k is string => typeof k === 'string') : [],
+    envPolicy: envPolicyForClient(j?.envPolicy),
     riff: j?.riff && typeof j.riff === 'object' ? j.riff : null,
+    remoteRunner: j?.remoteRunner && typeof j.remoteRunner === 'object' ? j.remoteRunner : null,
+    herdr: j?.herdr && typeof j.herdr === 'object' && !Array.isArray(j.herdr) ? j.herdr : null,
     skills: j?.skills && typeof j.skills === 'object' ? j.skills : null,
+  };
+}
+
+/**
+ * Sparse `botDefaultsPayload` overrides lifted verbatim from a raw bots.json
+ * entry, used by the offline recovery rows (configuredBotDefaultsRecoveryRows
+ * in dashboard.ts): when the bot's daemon is down the dashboard cannot GET
+ * /api/bot-default-oncall, so fields whose saved value would otherwise be
+ * misread as their default have to come from disk here. Only fields that need
+ * that fidelity belong in this map; everything else keeps the payload layer's
+ * normalization. `larkToolBinding` in particular is default-on, so an explicit
+ * `false` dropped here renders a disabled binding back as enabled.
+ */
+export function sparseOverridesFromRawBotConfig(rawEntry: any): {
+  defaultWorkingDirAutoWorktreeNotify: boolean;
+  quotaFallbackBot: any;
+  autoInviteOwnerOnGroupAdd: any;
+  apiOnly: boolean;
+  larkToolBinding: boolean | undefined;
+  larkUserOwnerFallback: boolean | undefined;
+  autoAvoidApproval: boolean | undefined;
+  allowArbitraryMention: boolean;
+  autoApprovePermissionRequests: boolean | undefined;
+  disableStreamingCard: boolean;
+  replyCardMode: 'legacy' | 'unified';
+  streamingCardFoldedLayout: boolean | undefined;
+  streamingCardAutoTitle: boolean | undefined;
+  foldBackgroundUpdates: boolean | undefined;
+  suppressResumeSuccessNotice: boolean | undefined;
+  receivedReactionEmoji: string | null;
+  doneReactionEmoji: string | null;
+  hideClosedCardWorkingDir: boolean | undefined;
+  hideClosedCardResumeCommand: boolean | undefined;
+  askOptionLayout: any;
+  trustSameOwnerBots: boolean | undefined;
+  grantDelegateBots: string[] | undefined;
+  archiveCodex: boolean | undefined;
+  taskProgressInCard: boolean | undefined;
+  taskProgressMinSteps: number | undefined;
+  botToBotSerialInput: boolean | undefined;
+  taskRouting: unknown;
+  oncallSelfImprovement: OncallSelfImprovementConfig | null;
+  sessionOwnerReminder: SessionOwnerReminderConfig | null;
+  sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
+} {
+  return {
+    defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
+    quotaFallbackBot: rawEntry?.quotaFallbackBot,
+    autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,
+    apiOnly: rawEntry?.apiOnly === true,
+    larkToolBinding: typeof rawEntry?.larkToolBinding === 'boolean' ? rawEntry.larkToolBinding : undefined,
+    // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
+    larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
+    autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
+    autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
+      ? rawEntry.autoApprovePermissionRequests : undefined,
+    // The privacy controls depend on this master switch, including offline
+    // rows. Match the loader's migration of the retired final-only mode.
+    disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
+    replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
+    streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
+      ? rawEntry.streamingCardFoldedLayout : undefined,
+    streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
+      ? rawEntry.streamingCardAutoTitle : undefined,
+    foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
+      ? rawEntry.foldBackgroundUpdates : undefined,
+    // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
+    // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
+    suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
+      ? rawEntry.suppressResumeSuccessNotice : undefined,
+    receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
+    doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
+    hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'
+      ? rawEntry.hideClosedCardWorkingDir : undefined,
+    hideClosedCardResumeCommand: typeof rawEntry?.hideClosedCardResumeCommand === 'boolean'
+      ? rawEntry.hideClosedCardResumeCommand : undefined,
+    askOptionLayout: rawEntry?.askOptionLayout,
+    // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
+    trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,
+    // 默认空：已配置的名单不从这里带回，离线行会显示成「未配置」。
+    grantDelegateBots: Array.isArray(rawEntry?.grantDelegateBots)
+      ? rawEntry.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string')
+      : undefined,
+    // 显式开/关原样带回（否则 daemon 离线时会显示成「跟随全局」）；缺省或非法值不带，按跟随全局显示。
+    archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
+    taskProgressInCard: typeof rawEntry?.taskProgressInCard === 'boolean' ? rawEntry.taskProgressInCard : undefined,
+    taskProgressMinSteps: typeof rawEntry?.taskProgressMinSteps === 'number'
+      && Number.isFinite(rawEntry.taskProgressMinSteps)
+      && rawEntry.taskProgressMinSteps >= 2 && rawEntry.taskProgressMinSteps <= 10
+      ? Math.round(rawEntry.taskProgressMinSteps)
+      : undefined,
+    // 离线 bot 也原样带回显式三态值（true/false）；缺省/非法不带，按跟随全局显示。
+    botToBotSerialInput: typeof rawEntry?.botToBotSerialInput === 'boolean'
+      ? rawEntry.botToBotSerialInput
+      : undefined,
+    // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
+    taskRouting: rawEntry?.taskRouting,
+    oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
+    // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
+    sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
+  };
+}
+
+export type ConfiguredBotAgentFields = Partial<Pick<BotConfig,
+  'cliRuntime' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'model'
+  | 'modelBackendVariant' | 'reasoningEffort' | 'codexProfile' | 'serviceTier' | 'nativeSubagentRuntime'
+  | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'cliConfigDir' | 'apiOnly'
+>> & { cliId?: string };
+
+/** Merge registry descriptors with config fallbacks without losing transport identity. */
+export function withConfiguredCliId<T extends { larkAppId: string } & ConfiguredBotAgentFields>(
+  bot: T,
+  ids: Map<string, string> | Map<string, ConfiguredBotAgentFields>,
+): T & ConfiguredBotAgentFields {
+  const raw = ids.get(bot.larkAppId);
+  const fallback: ConfiguredBotAgentFields | undefined = typeof raw === 'string' ? { cliId: raw } : raw;
+  return {
+    ...bot,
+    cliId: bot.cliId || fallback?.cliId,
+    apiOnly: bot.apiOnly ?? fallback?.apiOnly,
+    cliRuntime: bot.cliRuntime || fallback?.cliRuntime,
+    cliPathOverride: bot.cliPathOverride || fallback?.cliPathOverride,
+    wrapperCli: bot.wrapperCli || fallback?.wrapperCli,
+    cliLaunchMode: bot.cliLaunchMode || fallback?.cliLaunchMode,
+    model: bot.model || fallback?.model,
+    traexAutoModel: bot.traexAutoModel ?? fallback?.traexAutoModel,
+    modelBackendVariant: bot.modelBackendVariant ?? fallback?.modelBackendVariant,
+    reasoningEffort: bot.reasoningEffort || fallback?.reasoningEffort,
+    codexProfile: bot.codexProfile ?? fallback?.codexProfile,
+    serviceTier: bot.serviceTier || fallback?.serviceTier,
+    nativeSubagentRuntime: bot.nativeSubagentRuntime ?? fallback?.nativeSubagentRuntime,
+    turnTimeoutMs: bot.turnTimeoutMs ?? fallback?.turnTimeoutMs,
+    dshRuntime: bot.dshRuntime ?? fallback?.dshRuntime,
+    dshProfile: bot.dshProfile ?? fallback?.dshProfile,
+    cliConfigDir: bot.cliConfigDir ?? fallback?.cliConfigDir,
+  };
+}
+
+/**
+ * Merge a live daemon's `/api/bot-default-oncall` JSON (`j`) over the registry
+ * descriptor (`d`) for GET /api/bots. Presence-sensitive fields honor an
+ * explicit null from a new daemon; when the key is absent (old daemon) the
+ * bots.json value survives. codexProfile MUST follow the same rule — a missing
+ * key must not erase a saved profile into "no profile" on page reload.
+ */
+export function mergeBotOncallFields(d: DashboardBotDescriptor, j: Record<string, any>): DashboardBotDescriptor {
+  const own = (key: string) => Object.prototype.hasOwnProperty.call(j, key);
+  return {
+    ...d,
+    botName: d.botName ?? j.botName,
+    apiOnly: own('apiOnly') ? j.apiOnly === true : d.apiOnly === true,
+    cliId: (j.cliId || d.cliId) as DashboardBotDescriptor['cliId'],
+    cliRuntime: own('cliRuntime') ? j.cliRuntime ?? undefined : d.cliRuntime,
+    cliPathOverride: own('cliPathOverride') ? j.cliPathOverride ?? undefined : d.cliPathOverride,
+    wrapperCli: j.wrapperCli || d.wrapperCli,
+    cliLaunchMode: own('cliLaunchMode') ? j.cliLaunchMode ?? undefined : d.cliLaunchMode,
+    model: j.model || d.model,
+    traexAutoModel: own('traexAutoModel') ? j.traexAutoModel ?? undefined : d.traexAutoModel,
+    modelBackendVariant: own('modelBackendVariant') ? j.modelBackendVariant ?? undefined : d.modelBackendVariant,
+    reasoningEffort: (j.reasoningEffort || d.reasoningEffort) as DashboardBotDescriptor['reasoningEffort'],
+    codexProfile: own('codexProfile') ? (j.codexProfile ?? undefined) as DashboardBotDescriptor['codexProfile'] : d.codexProfile,
+    serviceTier: (j.serviceTier || d.serviceTier) as DashboardBotDescriptor['serviceTier'],
+    nativeSubagentRuntime: own('nativeSubagentRuntime') ? j.nativeSubagentRuntime ?? undefined : d.nativeSubagentRuntime,
+    turnTimeoutMs: typeof j.turnTimeoutMs === 'number' ? j.turnTimeoutMs : d.turnTimeoutMs,
+    dshRuntime: (typeof j.dshRuntime === 'string' ? j.dshRuntime : d.dshRuntime) as DashboardBotDescriptor['dshRuntime'],
   };
 }

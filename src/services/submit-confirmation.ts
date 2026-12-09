@@ -7,11 +7,76 @@ export interface SubmitEvidenceIdentity {
   dispatchAttempt?: number;
 }
 
+export interface SubmitStructuredTurnEvidence extends SubmitEvidenceIdentity {
+  /** Optional explicit full-content flag; when explicitly false, partial/prefix
+   *  or uncorroborated starts are rejected as authoritative submit proof. */
+  fullInputMatch?: boolean;
+}
+
+export interface SubmitSendMarkerEvidence extends SubmitEvidenceIdentity {
+  sessionId?: string;
+  sentAtMs?: number;
+  terminalIndependent?: boolean;
+}
+
 export interface SubmitActivityEvidenceInput {
   target?: SubmitEvidenceIdentity;
+  sessionId?: string;
+  sinceMs?: number;
+  retainedReceipt?: { evidence: 'structured-transcript' | 'botmux-send' };
   ptyActive: boolean;
-  structuredTurns: readonly SubmitEvidenceIdentity[];
-  sendMarkers: readonly SubmitEvidenceIdentity[];
+  structuredTurns: readonly SubmitStructuredTurnEvidence[];
+  sendMarkers: readonly SubmitSendMarkerEvidence[];
+}
+
+export function isAuthoritativeClaudeTranscriptTurn(turn: {
+  started?: boolean;
+  fullContentMatch?: boolean;
+  exactContentMatch?: boolean;
+  isLocal?: boolean;
+  isScheduled?: boolean;
+  restoredFromJournal?: boolean;
+}): boolean {
+  const matched = turn.exactContentMatch !== undefined
+    ? turn.exactContentMatch === true
+    : turn.fullContentMatch === true;
+  return turn.started === true
+    && matched
+    && !turn.isLocal
+    && !turn.isScheduled
+    && !turn.restoredFromJournal;
+}
+
+export function isAuthoritativeStructuredTranscriptTurn(turn: {
+  started?: boolean;
+  provisionalTaskStartedAtMs?: number;
+  exactUserInputMatch?: boolean;
+  isLocal?: boolean;
+  restoredFromJournal?: boolean;
+}): boolean {
+  return turn.started === true
+    && turn.provisionalTaskStartedAtMs === undefined
+    && turn.exactUserInputMatch === true
+    && !turn.isLocal
+    && !turn.restoredFromJournal;
+}
+
+export function isAuthoritativeSubmitSendMarker(
+  marker: SubmitSendMarkerEvidence,
+  target: SubmitEvidenceIdentity,
+  opts?: { sessionId?: string; sinceMs?: number },
+): boolean {
+  if (!matchesExactEvidence(target, marker)) return false;
+  if (marker.terminalIndependent === true) return false;
+  if (opts?.sessionId !== undefined && marker.sessionId !== undefined
+    && marker.sessionId !== opts.sessionId) {
+    return false;
+  }
+  if (opts?.sinceMs !== undefined) {
+    if (typeof marker.sentAtMs !== 'number' || !Number.isFinite(marker.sentAtMs)) return false;
+    if (marker.sentAtMs < opts.sinceMs) return false;
+  }
+  return true;
 }
 
 function matchesExactEvidence(
@@ -28,10 +93,16 @@ export function selectSubmitActivityEvidence(
 ): SubmitActivityEvidence | undefined {
   const target = input.target;
   if (target) {
-    if (input.structuredTurns.some(turn => matchesExactEvidence(target, turn))) {
+    if (target.turnId !== undefined && input.retainedReceipt) {
+      return input.retainedReceipt.evidence;
+    }
+    if (input.structuredTurns.some(turn => turn.fullInputMatch !== false && matchesExactEvidence(target, turn))) {
       return 'structured-transcript';
     }
-    if (input.sendMarkers.some(marker => matchesExactEvidence(target, marker))) {
+    if (input.sendMarkers.some(marker => isAuthoritativeSubmitSendMarker(marker, target, {
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      ...(input.sinceMs !== undefined ? { sinceMs: input.sinceMs } : {}),
+    }))) {
       return 'botmux-send';
     }
   }
@@ -68,13 +139,32 @@ export function decideSubmitConfirmationAction(input: SubmitConfirmationDecision
 
 export interface StructuredSubmitLifecycleController {
   hasPendingTurn(turnId: string, dispatchAttempt?: number): boolean;
-  confirmPendingTurn(turnId: string, confirmedAtMs?: number, dispatchAttempt?: number): boolean;
+  /** The exact attempt is still queued but already closed by its native
+   *  terminal (e.g. FIFO-held behind an unfinished predecessor). */
+  hasTerminalTurn(turnId: string, dispatchAttempt?: number): boolean;
+  /** Stronger variant: the closed turn also proved whole-input receipt (never
+   *  provisional task_started or prefix-only partial match). Optional for
+   *  backwards compatibility with test doubles. */
+  hasExactTerminalTurn?(
+    turnId: string,
+    dispatchAttempt?: number,
+    expectedSourceSessionId?: string,
+  ): boolean;
+  confirmPendingTurn(
+    turnId: string,
+    confirmedAtMs?: number,
+    dispatchAttempt?: number,
+    options?: { weak?: boolean },
+  ): boolean;
   finishSubmitVerification(turnId: string, finishedAtMs?: number, dispatchAttempt?: number): boolean;
 }
 
 export interface DeferredSubmitConfirmationInput {
   turnId?: string;
   dispatchAttempt?: number;
+  /** Observed native session id for this worker generation, used to reject
+   *  foreign-session closed terminals. */
+  expectedSourceSessionId?: string;
   /** True only when turnId names a CodexBridgeQueue mark. Claude fallback
    *  turns use BridgeTurnQueue IDs, so treating every bridge ID as a
    *  structured target would incorrectly discard every Claude recheck. */
@@ -91,6 +181,13 @@ export interface CurrentDeferredSubmitConfirmationSettlement {
   stale: false;
   action: SubmitConfirmationAction;
   cliSessionId?: string;
+  /** Positive native ownership reported by the recheck, when the adapter can prove it. */
+  ownershipProven?: boolean;
+  /** Not-yet-owned session id candidate reported by the recheck (see SubmitRecheckResult). */
+  unprovenCliSessionId?: string;
+  /** Deferred consumption probe reported by the recheck (see SubmitRecheckResult). */
+  proveConsumed?: () => { cliSessionId?: string } | undefined;
+  settleConsumed?: () => void;
   recheckError?: unknown;
   lifecycle: 'confirmed' | 'verification-finished' | 'unchanged';
 }
@@ -134,13 +231,25 @@ export async function settleDeferredSubmitConfirmation(
   controller: StructuredSubmitLifecycleController,
   input: DeferredSubmitConfirmationInput,
 ): Promise<DeferredSubmitConfirmationSettlement> {
+  const closedButUndrained = (): boolean => !!input.structuredTarget && !!input.turnId
+    && controller.hasTerminalTurn(input.turnId, input.dispatchAttempt);
+  const exactClosedButUndrained = (): boolean => !!input.structuredTarget && !!input.turnId
+    && (controller.hasExactTerminalTurn
+      ? controller.hasExactTerminalTurn(input.turnId, input.dispatchAttempt, input.expectedSourceSessionId)
+      : controller.hasTerminalTurn(input.turnId, input.dispatchAttempt));
   const targetStillCurrent = (): StaleDeferredSubmitConfirmationSettlement | undefined => {
     if (input.isCurrent && !input.isCurrent()) {
       return { stale: true, staleReason: 'generation', lifecycle: 'unchanged' };
     }
+    // Only a missing exact attempt (pruned, or replaced by attempt N+1) is
+    // stale. A closed-but-undrained attempt is the same delivery with a native
+    // terminal: discarding its recheck would drop the input-delivery
+    // quarantine's only release while that terminal waits behind its FIFO
+    // predecessor, holding every later input in BotMux (#2642).
     if (input.structuredTarget
       && input.turnId
-      && !controller.hasPendingTurn(input.turnId, input.dispatchAttempt)) {
+      && !controller.hasPendingTurn(input.turnId, input.dispatchAttempt)
+      && !closedButUndrained()) {
       return { stale: true, staleReason: 'attempt', lifecycle: 'unchanged' };
     }
     return undefined;
@@ -150,16 +259,41 @@ export async function settleDeferredSubmitConfirmation(
   // function is called. Never run its old adapter closure against a new CLI.
   const staleBeforeRecheck = targetStillCurrent();
   if (staleBeforeRecheck) return staleBeforeRecheck;
+  // Its native terminal with whole-input match already proves the submit, and
+  // the FIFO drain owns its final/terminal. Settle as structured success
+  // without the adapter recheck: a missed receipt plus usage-limit/no-activity
+  // must not fail or drop a turn that has already answered.
+  if (exactClosedButUndrained()) {
+    return {
+      stale: false,
+      action: { kind: 'suppress-active', evidence: 'structured-transcript' },
+      lifecycle: 'unchanged',
+    };
+  }
 
   let recheckSubmitted = false;
   let cliSessionId: string | undefined;
+  let unprovenCliSessionId: string | undefined;
+  let ownershipProven = false;
+  let proveConsumed: (() => { cliSessionId?: string } | undefined) | undefined;
+  let settleConsumed: (() => void) | undefined;
   let recheckError: unknown;
   if (input.recheck) {
     try {
       const result = await input.recheck();
       recheckSubmitted = typeof result === 'boolean' ? result : result.submitted === true;
+      ownershipProven = typeof result === 'object' && !!result && result.ownershipProven === true;
       cliSessionId = typeof result === 'object' && result && typeof result.cliSessionId === 'string'
         ? result.cliSessionId
+        : undefined;
+      unprovenCliSessionId = typeof result === 'object' && result && typeof result.unprovenCliSessionId === 'string'
+        ? result.unprovenCliSessionId
+        : undefined;
+      proveConsumed = typeof result === 'object' && result && !ownershipProven && typeof result.proveConsumed === 'function'
+        ? result.proveConsumed
+        : undefined;
+      settleConsumed = proveConsumed && typeof result === 'object' && typeof result.settleConsumed === 'function'
+        ? result.settleConsumed
         : undefined;
     } catch (err) {
       recheckError = err;
@@ -180,7 +314,10 @@ export async function settleDeferredSubmitConfirmation(
   let lifecycle: DeferredSubmitConfirmationSettlement['lifecycle'] = 'unchanged';
   if (input.structuredTarget && input.turnId) {
     if (action.kind === 'suppress-confirmed' || action.kind === 'suppress-active') {
-      if (controller.confirmPendingTurn(input.turnId, undefined, input.dispatchAttempt)) {
+      const confirmOptions = action.kind === 'suppress-active' && action.evidence === 'pty-output'
+        ? { weak: true }
+        : undefined;
+      if (controller.confirmPendingTurn(input.turnId, undefined, input.dispatchAttempt, confirmOptions)) {
         lifecycle = 'confirmed';
       } else if (controller.finishSubmitVerification(input.turnId, undefined, input.dispatchAttempt)) {
         lifecycle = 'verification-finished';
@@ -194,6 +331,10 @@ export async function settleDeferredSubmitConfirmation(
     stale: false,
     action,
     ...(cliSessionId ? { cliSessionId } : {}),
+    ...(ownershipProven ? { ownershipProven: true } : {}),
+    ...(unprovenCliSessionId ? { unprovenCliSessionId } : {}),
+    ...(proveConsumed ? { proveConsumed } : {}),
+    ...(settleConsumed ? { settleConsumed } : {}),
     ...(recheckError !== undefined ? { recheckError } : {}),
     lifecycle,
   };

@@ -1,6 +1,18 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localCliCommandForSession, localTerminalCapable, terminalLaunchArgs } from '../src/core/local-terminal-opener.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+
+const originalPath = process.env.PATH;
+
+afterEach(() => {
+  if (originalPath === undefined) delete process.env.PATH;
+  else process.env.PATH = originalPath;
+});
 
 function session(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -33,6 +45,63 @@ function session(overrides: Partial<DaemonSession> = {}): DaemonSession {
 }
 
 describe('localCliCommandForSession', () => {
+  it('executes the frozen Codex Home with a custom binary after bot config changes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'resume-codex-home-'));
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, "home with ' quote");
+      const ds = session();
+      ds.workingDir = dir;
+      Object.assign(ds.session, { cliConfigDir: home, agentFrozen: true, cliPathOverride: bin });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const child = spawnSync('/bin/sh', ['-c', result.command], { encoding: 'utf8', env: { ...process.env, CODEX_HOME: '/wrong-home' } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|resume codex-native-session`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('inherits the Bot Codex Home for an unfrozen fresh local launch and prefixes CODEX_HOME', () => {
+    // Kimi R2 blocking finding: a session without a native id yet goes through the
+    // fresh-launch path; effectiveCliConfig must fall back to the live Bot
+    // cliConfigDir so the detached terminal does not read the ambient/default Home.
+    const dir = mkdtempSync(join(tmpdir(), 'resume-codex-fresh-'));
+    const appId = 'codex-fresh-bot-home';
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, 'bot home A');
+      registerBot({
+        larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'codex', allowedUsers: [], cliConfigDir: home,
+      } as Parameters<typeof registerBot>[0]);
+      const ds = session({
+        larkAppId: appId,
+        workingDir: dir,
+        session: {
+          ...session().session,
+          cliId: 'codex',
+          cliPathOverride: bin,
+          cliSessionId: undefined,
+          cliConfigDir: undefined,
+          agentFrozen: false,
+        },
+      });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.mode).toBe('launch');
+      expect(result.command).toContain(home);
+      const child = spawnSync('/bin/sh', ['-c', result.command], { encoding: 'utf8', env: { ...process.env, CODEX_HOME: '/wrong-home' } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|`);
+    } finally {
+      __testOnly_resetBotRegistry();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('builds a native CLI resume command instead of attaching botmux tmux', () => {
     const result = localCliCommandForSession(session());
 
@@ -69,6 +138,33 @@ describe('localCliCommandForSession', () => {
     }
   });
 
+  it('decorates TraeX resume commands with Forge launch mode', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-local-terminal-'));
+    try {
+      writeFileSync(join(dir, 'forge'), '#!/bin/sh\nexit 0\n');
+      chmodSync(join(dir, 'forge'), 0o755);
+      process.env.PATH = originalPath ? `${dir}:${originalPath}` : dir;
+
+      const result = localCliCommandForSession(session({
+        session: {
+          ...session().session,
+          cliId: 'traex',
+          cliPathOverride: undefined,
+          cliLaunchMode: 'forge-traex',
+          cliSessionId: 'trae-session',
+        },
+      }));
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.executable).toBe('forge');
+        expect(result.command).toContain("exec forge run --agent traex --agent-args 'resume trae-session'");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reports a missing local CLI executable', () => {
     const result = localCliCommandForSession(session({
       session: { ...session().session, cliId: 'traex', cliPathOverride: '/definitely/missing/traex', cliSessionId: 'trae-session' },
@@ -79,6 +175,179 @@ describe('localCliCommandForSession', () => {
       error: 'cli_unavailable',
       cliId: 'traex',
       executable: '/definitely/missing/traex',
+    });
+  });
+
+  it('fails structured instead of fresh-launching when the NCA resume home resolves to the filesystem root', () => {
+    vi.stubEnv('NCA_DATA_HOME', '/');
+    vi.stubEnv('CLI_EXTRA_ARGS', undefined);
+    try {
+      const result = localCliCommandForSession(session({
+        session: {
+          ...session().session,
+          cliId: 'nca',
+          cliPathOverride: '/bin/echo',
+          cliSessionId: '01a2182c-5933-72f2-8087-38b0469d1e05',
+        },
+      }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toBe('adapter_error');
+        expect(result.detail).toContain('filesystem root');
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('resumes an AtomCode session via native atomcode resume command without acp- prefix', () => {
+    const result = localCliCommandForSession(session({
+      session: {
+        ...session().session,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/echo',
+        cliSessionId: 'acp-01a2182c-5933-72f2-8087-38b0469d1e05',
+      },
+    }));
+    expect(result).toEqual({
+      ok: true,
+      mode: 'resume',
+      executable: '/bin/echo',
+      command: "cd '/tmp/project with space' && exec '/bin/echo' resume '01a2182c-5933-72f2-8087-38b0469d1e05'",
+    });
+  });
+
+  it('pins only the custom AtomCode home after rewriting the local executable', () => {
+    const result = localCliCommandForSession(session({
+      session: {
+        ...session().session,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/echo',
+        cliSessionId: 'acp-custom-home',
+      },
+      initConfig: {
+        env: { ATOMCODE_HOME: "/srv/atomcode bot's", SECRET_TOKEN: 'do-not-leak' },
+      } as DaemonSession['initConfig'],
+    }));
+    const assignment = String.raw`ATOMCODE_HOME='/srv/atomcode bot'\''s'`;
+    expect(result).toEqual({
+      ok: true,
+      mode: 'resume',
+      executable: '/bin/echo',
+      command: `cd '/tmp/project with space' && ${assignment} exec '/bin/echo' resume 'custom-home'`,
+    });
+    expect(result.ok && result.command).not.toContain('do-not-leak');
+  });
+
+  it('does not export an ambient AtomCode home removed by envUnset', () => {
+    vi.stubEnv('ATOMCODE_HOME', '/srv/ambient-atomcode');
+    try {
+      const result = localCliCommandForSession(session({
+        session: {
+          ...session().session,
+          cliId: 'atomcode', cliPathOverride: '/bin/echo', cliSessionId: 'acp-unset-home',
+        },
+        initConfig: { env: {}, envUnset: ['ATOMCODE_HOME'] } as DaemonSession['initConfig'],
+      }));
+      expect(result).toEqual({
+        ok: true,
+        mode: 'resume',
+        executable: '/bin/echo',
+        command: "cd '/tmp/project with space' && exec env -u ATOMCODE_HOME '/bin/echo' resume 'unset-home'",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not reapply the bot AtomCode home to a /cli-selected session resume', () => {
+    const appId = 'atomcode-cli-resume';
+    registerBot({
+      larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'atomcode', allowedUsers: [],
+      env: { ATOMCODE_HOME: '/srv/bot-default-atomcode' },
+    });
+    vi.stubEnv('ATOMCODE_HOME', undefined);
+    try {
+      const result = localCliCommandForSession(session({
+        larkAppId: appId,
+        session: {
+          ...session().session,
+          cliId: 'atomcode', cliPathOverride: '/bin/echo', cliSessionId: 'acp-cli-home',
+          cliLaunchSnapshot: { version: 1, state: 'resolved', entryId: 'atomcode', cliId: 'atomcode' },
+        },
+      }));
+      expect(result).toEqual({
+        ok: true,
+        mode: 'resume',
+        executable: '/bin/echo',
+        command: "cd '/tmp/project with space' && exec '/bin/echo' resume 'cli-home'",
+      });
+    } finally {
+      __testOnly_resetBotRegistry();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('executes the full resume command without ambient ATOMCODE_HOME and lets explicit env win', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-resume-shell-'));
+    const executable = join(dir, 'atomcode');
+    const ambient = join(dir, 'ambient');
+    const explicit = join(dir, 'explicit');
+    try {
+      writeFileSync(executable, `#!/bin/sh
+if [ "\${ATOMCODE_HOME+x}" = x ]; then
+  printf 'ATOMCODE_HOME=%s\\n' "$ATOMCODE_HOME"
+else
+  printf 'ATOMCODE_HOME_UNSET\\n'
+fi
+`, { mode: 0o700 });
+      chmodSync(executable, 0o700);
+      const commandFor = (env: Record<string, string>, cwd = dir) => {
+        const result = localCliCommandForSession(session({
+          session: {
+            ...session().session,
+            cliId: 'atomcode', cliPathOverride: executable, cliSessionId: 'acp-shell-home', workingDir: cwd,
+          },
+          workingDir: cwd,
+          initConfig: { env, envUnset: ['ATOMCODE_HOME'] } as DaemonSession['initConfig'],
+        }));
+        expect(result.ok).toBe(true);
+        return result.ok ? result.command : '';
+      };
+      const run = (command: string) => spawnSync('/bin/sh', ['-c', command], {
+        env: { ...process.env, ATOMCODE_HOME: ambient }, encoding: 'utf8',
+      });
+
+      const unset = run(commandFor({}));
+      expect(unset.status).toBe(0);
+      expect(unset.stdout.trim()).toBe('ATOMCODE_HOME_UNSET');
+
+      const overridden = run(commandFor({ ATOMCODE_HOME: explicit }));
+      expect(overridden.status).toBe(0);
+      expect(overridden.stdout.trim()).toBe(`ATOMCODE_HOME=${explicit}`);
+
+      const missingCwd = run(commandFor({}, join(dir, 'deleted-project')));
+      expect(missingCwd.status).not.toBe(0);
+      expect(missingCwd.stdout).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to launching atomcode binary when no cliSessionId exists yet', () => {
+    const result = localCliCommandForSession(session({
+      session: {
+        ...session().session,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/echo',
+        cliSessionId: undefined,
+      },
+    }));
+    expect(result).toEqual({
+      ok: true,
+      mode: 'launch',
+      executable: '/bin/echo',
+      command: "cd '/tmp/project with space' && exec '/bin/echo'",
     });
   });
 });

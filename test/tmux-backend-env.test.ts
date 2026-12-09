@@ -30,6 +30,9 @@ import { join } from 'node:path';
 import * as tmuxBackend from '../src/adapters/backend/tmux-backend.js';
 import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
 import { isBunRuntime } from './helpers/ts-runner.js';
+import { buildWrappedLaunch } from '../src/setup/cli-selection.js';
+import { installAidenCodexShim } from '../src/services/aiden-codex-shim.js';
+import { ALL_CLI_IDS, createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import {
   buildBotmuxEnvAssignments,
   buildDebugKeepShellScript,
@@ -41,8 +44,169 @@ import {
   shellLaunchArgv,
   shellCommandArgv,
 } from '../src/adapters/backend/tmux-backend.js';
+import { tmuxEnv } from '../src/setup/ensure-tmux.js';
+import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
+
+describe('host session scope reaches the pane', () => {
+  it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
+    const dir = mkdtempSync(join(tmpdir(), 'session-scope-pane-'));
+    try {
+      const result = spawnSync('/bin/sh', [
+        '-c', shellWrapperScript(dir), '_', dir,
+        ...buildBotmuxEnvAssignments(
+          { BOTMUX_SESSION_ID: 'fresh-session', BOTMUX_SESSION_SCOPE: scope },
+          { BOTMUX_SESSION_SCOPE: 'configured-stale' },
+        ),
+        '/bin/sh', '-c', 'printf "%s\\n%s\\n" "${BOTMUX_SESSION_SCOPE-unset}" "$BOTMUX_SESSION_ID"',
+      ], {
+        encoding: 'utf8',
+        env: { PATH: '/usr/bin:/bin', BOTMUX_SESSION_SCOPE: 'inherited-stale', BOTMUX_SESSION_ID: 'old-session' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe(`${scope ?? 'unset'}\nfresh-session\n`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const hasTmux = !spawnSync('tmux', ['-V']).error;
+  it.skipIf(!hasTmux)('replaces stale server scope for thread and chat panes and clears it for an unscoped pane', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'session-scope-tmux-'));
+    const socket = `bmx-scope-${process.pid}-${Date.now()}`;
+    // Keep the fence's private socket root: a hand-built env without
+    // TMUX_TMPDIR puts this server in the HOST socket directory.
+    const clientEnv = { PATH: process.env.PATH, HOME: dir, TMUX_TMPDIR: process.env.TMUX_TMPDIR };
+    const runTmux = (args: string[], env: NodeJS.ProcessEnv = clientEnv) => {
+      const result = spawnSync('tmux', ['-L', socket, ...args], { env, encoding: 'utf8', timeout: 10_000 });
+      expect(result.status, result.stderr || String(result.error ?? '')).toBe(0);
+    };
+    try {
+      runTmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'holder', '/bin/sleep', '60'],
+        { ...clientEnv, BOTMUX_SESSION_SCOPE: 'stale-server' });
+      const probe = join(dir, 'probe');
+      writeFileSync(probe, '#!/bin/sh\nprintf "%s\\n%s\\n" "${BOTMUX_SESSION_SCOPE-unset}" "$BOTMUX_SESSION_ID" > "$1"\ntmux -L "$2" wait-for -S "$3"\n', { mode: 0o755 });
+      for (const [index, scope] of ['thread', 'chat', undefined].entries()) {
+        const resultPath = join(dir, `result-${index}`);
+        const signal = `done-${index}`;
+        runTmux(['new-session', '-d', '-s', `probe-${index}`,
+          ...shellCommandArgv({ shell: '/bin/sh', flags: [] }, shellWrapperScript(dir), [
+            dir,
+            ...buildBotmuxEnvAssignments({ BOTMUX_SESSION_ID: `session-${index}`, BOTMUX_SESSION_SCOPE: scope }),
+            probe, resultPath, socket, signal,
+          ]),
+        ]);
+        runTmux(['wait-for', signal]);
+        expect(readFileSync(resultPath, 'utf8')).toBe(`${scope ?? 'unset'}\nsession-${index}\n`);
+      }
+    } finally {
+      spawnSync('tmux', ['-L', socket, 'kill-server'], { env: clientEnv, timeout: 10_000 });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('Aiden Codex pane launch', () => {
+  it.each(['high', 'xhigh', 'max', 'ultra'])('carries %s through wrapper selection, pane env and the executable shim', (effort) => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiden-pane-'));
+    try {
+      const realBin = join(dir, 'real codex');
+      writeFileSync(realBin, '#!/bin/sh\nprintf "%s\\n" "$@"\nprintf "shim-env=%s/%s/%s\\n" "${BOTMUX_AIDEN_CODEX_REAL_BIN-unset}" "${BOTMUX_AIDEN_CODEX_REASONING_EFFORT-unset}" "${BOTMUX_AIDEN_CODEX_PARENT_PATH-unset}"\nprintf "path=%s\\n" "$PATH"\n', { mode: 0o755 });
+      const shimDir = installAidenCodexShim(join(dir, 'shim with spaces'));
+      const fakeAiden = join(dir, 'aiden');
+      writeFileSync(fakeAiden, '#!/bin/sh\nshift 2\nexec codex \"$@\"\n', { mode: 0o755 });
+      const launch = buildWrappedLaunch('aiden x codex', ['--model', 'gpt-5.6-sol', '-c', `model_reasoning_effort="${effort}"`], b => b === 'aiden' ? fakeAiden : b, {
+        aidenCodexRealBin: realBin, aidenCodexShimDir: shimDir, childPath: '/usr/bin:/bin',
+      });
+      const result = spawnSync('/bin/sh', ['-c', shellWrapperScript(dir), '_', dir,
+        ...buildBotmuxEnvAssignments(launch.env), launch.bin, ...launch.args], {
+        encoding: 'utf8', env: { PATH: '/usr/bin:/bin', BOTMUX_AIDEN_CODEX_REAL_BIN: '/stale/codex', BOTMUX_AIDEN_CODEX_REASONING_EFFORT: 'low' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.trim().split('\n');
+      expect(lines.slice(0, 5)).toEqual(['-c', `model_reasoning_effort="${effort}"`, '--model', 'gpt-5.6-sol', 'shim-env=unset/unset/unset']);
+      expect(lines[5]).toMatch(/^path=.+/);
+      expect(lines[5]).not.toContain(shimDir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('delivers shell-env config overrides to the real codex through the pane env and shim', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiden-pane-cfg-'));
+    try {
+      const realBin = join(dir, 'real codex');
+      writeFileSync(realBin, '#!/bin/sh\ni=0\nfor a in "$@"; do printf "argv[%s]=<%s>\\n" "$i" "$a"; i=$((i+1)); done\n',
+        { mode: 0o755 });
+      const shimDir = installAidenCodexShim(join(dir, 'shim'));
+      // Simulate the worker's writeAidenShellConfigs persistence callback.
+      const cfgFile = join(shimDir, 'shell-configs');
+      writeFileSync(cfgFile, [
+        'shell_environment_policy.set.SESSION_DATA_DIR="/data dir/x"',
+        'shell_environment_policy.set.ZDOTDIR="/data/x/shell"',
+        'shell_environment_policy.set.BASH_ENV="/data/x/bash_env.sh"',
+      ].join('\n') + '\n', { mode: 0o600 });
+      const fakeAiden = join(dir, 'aiden');
+      writeFileSync(fakeAiden, '#!/bin/sh\nshift 2\nexec codex "$@"\n', { mode: 0o755 });
+      const launch = buildWrappedLaunch(
+        'aiden x codex',
+        [
+          '--no-alt-screen',
+          '-c', 'shell_environment_policy.set.SESSION_DATA_DIR="/data dir/x"',
+          '-c', 'shell_environment_policy.set.ZDOTDIR="/data/x/shell"',
+          '-c', 'shell_environment_policy.set.BASH_ENV="/data/x/bash_env.sh"',
+          'resume', 'cid',
+        ],
+        b => b === 'aiden' ? fakeAiden : b,
+        {
+          aidenCodexRealBin: realBin,
+          aidenCodexShimDir: shimDir,
+          writeAidenShellConfigs: () => cfgFile,
+        },
+      );
+      // The config file PATH rides the same pane-env allowlist as the other
+      // shim settings.
+      const assigns = buildBotmuxEnvAssignments(launch.env)
+        .filter(a => a.startsWith('BOTMUX_AIDEN_CODEX_'));
+      expect(assigns.some(a => a.startsWith('BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE='))).toBe(true);
+      const result = spawnSync('/bin/sh', ['-c', shellWrapperScript(dir), '_', dir,
+        ...buildBotmuxEnvAssignments(launch.env), launch.bin, ...launch.args], {
+        encoding: 'utf8',
+        env: { PATH: '/usr/bin:/bin' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.trim().split('\n');
+      // All -c overrides are prepanded ahead of the resume subcommand; order of
+      // the distinct keys is reversed by the prepend but irrelevant to codex.
+      expect(lines.slice(0, 6)).toEqual([
+        'argv[0]=<-c>',
+        'argv[1]=<shell_environment_policy.set.BASH_ENV="/data/x/bash_env.sh">',
+        'argv[2]=<-c>',
+        'argv[3]=<shell_environment_policy.set.ZDOTDIR="/data/x/shell">',
+        'argv[4]=<-c>',
+        'argv[5]=<shell_environment_policy.set.SESSION_DATA_DIR="/data dir/x">',
+      ]);
+      expect(lines.slice(6)).toEqual([
+        'argv[6]=<--no-alt-screen>',
+        'argv[7]=<resume>',
+        'argv[8]=<cid>',
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears stale shim settings for unrelated panes', () => {
+    const result = spawnSync('/bin/sh', ['-c', shellWrapperScript('/tmp'), '_', tmpdir(), '/bin/sh', '-c',
+      'printf "%s/%s" "${BOTMUX_AIDEN_CODEX_REAL_BIN-unset}" "${BOTMUX_AIDEN_CODEX_REASONING_EFFORT-unset}"'], {
+      encoding: 'utf8', env: { PATH: '/usr/bin:/bin', BOTMUX_AIDEN_CODEX_REAL_BIN: '/stale/codex', BOTMUX_AIDEN_CODEX_REASONING_EFFORT: 'low' },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('unset/unset');
+  });
+});
 type ShellWrapperScriptForKind = (binDir: string, kind?: ShellKindUnderTest) => string;
 type DebugKeepShellScriptForKind = (shellPath: string, binDir: string, kind?: ShellKindUnderTest) => string;
 
@@ -136,14 +300,76 @@ describe('buildBotmuxEnvAssignments()', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('BOTMUX_OWNER_OPEN_ID='))).toBe(false);
   });
 
+  it('forwards BOTMUX_RUNTIME_BINDING_ID so a restarted CLI can prove its runtime scope (2026-11-23)', () => {
+    // spawnCli sets this per launch on childEnv, which only the pty backend
+    // inherits wholesale. On tmux it reaches the CLI solely through this
+    // allowlist, and the session-scoped hooks (`botmux session-ready`,
+    // `botmux __turn-idle-v2`) carry it back as the proof of WHICH runtime is
+    // signalling. Missing here, the daemon took nativeSignal()'s unbound path,
+    // which refuses an unsettled runtime: every `/restart` lost its SessionStart
+    // readiness signal, waited out the worker's 45s ready-gate fallback, and
+    // reported a restart timeout for a CLI that was already at its prompt.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_RUNTIME_BINDING_ID: '7b1d2f64-0c2a-4d7e-9a11-5c0e2f8b3a44',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_RUNTIME_BINDING_ID=7b1d2f64-0c2a-4d7e-9a11-5c0e2f8b3a44');
+    // A launch with no binding (contract-less worker) must not forward a key at
+    // all: an empty or stale id would be a FALSE scope claim, worse than none.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('BOTMUX_RUNTIME_BINDING_ID='))).toBe(false);
+  });
+
+  it('forwards the host-resolved dispatch task-tree card switch into panes', () => {
+    // The file-sandboxed CLI cannot read ~/.botmux/config.json; the daemon
+    // projects the resolved value and it reaches the pane only because it is on
+    // the injected-keys allowlist. Removing it from the allowlist drops this.
+    const on = buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'true' });
+    expect(on).toContain('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED=true');
+    const off = buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'false' });
+    expect(off).toContain('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED=false');
+    // A non-allowlisted BOTMUX_* knob is not forwarded just by sharing the prefix.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_NOT_A_REAL_KNOB: 'x' }))
+      .not.toContain('BOTMUX_NOT_A_REAL_KNOB=x');
+  });
+
+  it('re-publishes the fenced-run marker so a tmux-family pane cannot derive the host user bus (issue #3174)', () => {
+    // tmuxEnv() strips EVERY BOTMUX* key from the tmux client/server env and the
+    // marker is not in BOTMUX_INJECTED_ENV_KEYS, so the pane can only recover it
+    // through this per-pane env(1) assignment.
+    const fencedWorkerEnv = { PATH: '/usr/bin', HOME: '/tmp/u', BOTMUX_FENCED_RUN: '1' };
+    const stripped = tmuxEnv(fencedWorkerEnv);
+    expect(stripped.BOTMUX_FENCED_RUN).toBeUndefined();
+    const assignments = buildBotmuxEnvAssignments(fencedWorkerEnv);
+    expect(assignments).toContain('BOTMUX_FENCED_RUN=1');
+
+    // Reconstruct the pane env the shell wrapper actually sees: the tmux server
+    // global (marker stripped) overlaid with the per-pane KEY=VAL assignments.
+    const paneEnv: NodeJS.ProcessEnv = { ...stripped };
+    for (const assignment of assignments) {
+      const eq = assignment.indexOf('=');
+      if (eq > 0) paneEnv[assignment.slice(0, eq)] = assignment.slice(eq + 1);
+    }
+    expect(paneEnv.BOTMUX_FENCED_RUN).toBe('1');
+    // Marker restored: no canonical /run/user/<uid>/bus derivation and no socket
+    // probe even when a host bus socket exists.
+    expect(userSystemdBusEnv({ env: paneEnv, isSocket: () => true })).toBeUndefined();
+
+    // Unfenced production panes never emit the marker.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1', PATH: '/usr/bin' })
+      .some(s => s.startsWith('BOTMUX_FENCED_RUN='))).toBe(false);
+  });
+
   it('forwards the reply-card usage visibility into persistent CLI panes', () => {
     const out = buildBotmuxEnvAssignments({
       BOTMUX: '1',
       BOTMUX_USAGE_DISPLAY: 'footer',
+      BOTMUX_SHOW_USAGE_QUOTA: 'false',
       BOTMUX_REPLY_STYLE: JSON.stringify({ layout: false, theme: 'minimal' }),
       PATH: '/usr/bin',
     });
     expect(out).toContain('BOTMUX_USAGE_DISPLAY=footer');
+    expect(out).toContain('BOTMUX_SHOW_USAGE_QUOTA=false');
     expect(out).toContain('BOTMUX_REPLY_STYLE={"layout":false,"theme":"minimal"}');
     expect(out).not.toContain('PATH=/usr/bin');
   });
@@ -197,6 +423,18 @@ describe('buildBotmuxEnvAssignments()', () => {
     ]));
   });
 
+  // 适配器 spawnEnv 只写进 worker 的 childEnv；tmux / zellij / zmx 的 pane 不继承
+  // childEnv，只认这条白名单注入。漏登记 = 只有 PTY 后端生效：豆包的
+  // DOUBAO_CLI_NO_UPDATE_CHECK 曾因此在默认的 tmux 后端失效，每次启动都卡在
+  // 启动器的 `Update now? [Y/N]`，只能打开 Web 终端手动输 N。
+  it.each(ALL_CLI_IDS)('forwards every spawnEnv key of the %s adapter into the pane', (id) => {
+    const spawnEnv = createCliAdapterSync(id, '/usr/bin/true').spawnEnv ?? {};
+    const out = buildBotmuxEnvAssignments({ BOTMUX: '1', ...spawnEnv });
+    for (const [key, value] of Object.entries(spawnEnv)) {
+      expect(out).toContain(`${key}=${value}`);
+    }
+  });
+
   it('forwards list-bots API discovery flags so CLI bots list matches daemon behavior', () => {
     const out = buildBotmuxEnvAssignments({
       BOTMUX: '1',
@@ -216,6 +454,16 @@ describe('buildBotmuxEnvAssignments()', () => {
       PATH: '/usr/bin',
     });
     expect(out).toContain('BOTMUX_READY_COMMAND="/usr/local/bin/node" "/opt/botmux/dist/cli.js" session-ready');
+    expect(out).not.toContain('PATH=/usr/bin');
+  });
+
+  it('forwards BOTMUX_STATUSLINE_CHAIN so `botmux statusline` inside the pane can chain the user statusLine', () => {
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_STATUSLINE_CHAIN: 'bash ~/.claude/statusline.sh',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_STATUSLINE_CHAIN=bash ~/.claude/statusline.sh');
     expect(out).not.toContain('PATH=/usr/bin');
   });
 
@@ -316,6 +564,38 @@ describe('buildBotmuxEnvAssignments()', () => {
     // The per-bot value must come last so env(1) applies it last.
     expect(out.indexOf('HTTPS_PROXY=http://bot-proxy:3128'))
       .toBeGreaterThan(out.indexOf('HTTPS_PROXY=http://daemon-proxy:8080'));
+  });
+
+  // ── Workflow (v3 goal-mode) env forwarding (WORKFLOW_WORKER_ENV_KEYS) ──────
+  it('forwards workflow identity (BOTMUX_WORKFLOW / BOTMUX_GOAL_*) so a v3 worker on tmux sees the goal', () => {
+    // The PTY backend passed the full env, so it never needed this; the tmux
+    // backend forwards only allowlisted keys, and these live on their own table
+    // (not BOTMUX_INJECTED_ENV_KEYS). Without this loop a v3 worker on tmux
+    // loses its whole workflow env and the CLI can't see the goal.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_WORKFLOW: '1',
+      BOTMUX_WORKFLOW_RUN_ID: 'run-123',
+      BOTMUX_GOAL_PATH: '/runs/run-123/goal.md',
+      BOTMUX_GOAL_ATTEMPT_DIR: '/runs/run-123/architect/attempts/001',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_WORKFLOW=1');
+    expect(out).toContain('BOTMUX_WORKFLOW_RUN_ID=run-123');
+    expect(out).toContain('BOTMUX_GOAL_PATH=/runs/run-123/goal.md');
+    expect(out).toContain('BOTMUX_GOAL_ATTEMPT_DIR=/runs/run-123/architect/attempts/001');
+    // Non-allowlisted env (PATH) still never leaks in.
+    expect(out).not.toContain('PATH=/usr/bin');
+  });
+
+  it('skips workflow keys whose value is undefined (a normal, non-workflow pane)', () => {
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      SESSION_DATA_DIR: '/d',
+      // No BOTMUX_WORKFLOW / BOTMUX_GOAL_* set at all.
+    });
+    expect(out).toEqual(['BOTMUX=1', 'SESSION_DATA_DIR=/d']);
+    expect(out.some(s => /^(BOTMUX_WORKFLOW|BOTMUX_GOAL_|BOTMUX_V3_GOAL)/.test(s))).toBe(false);
   });
 
   it('preserves values with spaces, quotes, equals, newlines (argv array, no shell parsing)', () => {

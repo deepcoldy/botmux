@@ -17,7 +17,6 @@ import {
   normalizeWorkbenchLayout,
   paneTreeForLayout,
   parseWorkbenchHash,
-  safeWorkbenchReturnTo,
   workbenchExternalTerminalHref,
   workbenchListItemHeight,
   workbenchPreviewHref,
@@ -47,8 +46,6 @@ describe('Agent Workbench pure model', () => {
     expect(parseWorkbenchHash('#/agent-workbench/a%2Fb%20c')).toEqual({ surface: 'main', sessionId: 'a/b c' });
     expect(parseWorkbenchHash('#/agent-workbench-dock/a%2Fb%20c')).toEqual({ surface: 'dock', sessionId: 'a/b c' });
     expect(parseWorkbenchHash('#/agent-workbench/%E0%A4%A')).toBeNull();
-    expect(safeWorkbenchReturnTo('/#/agent-workbench-dock/a%2Fb')).toBe('/#/agent-workbench-dock/a%2Fb');
-    expect(safeWorkbenchReturnTo('/#/settings')).toBe('/');
   });
 
   it('keeps a 200px default rail, clamps persistence, and limits the pane tree to Terminal/Web', () => {
@@ -89,7 +86,7 @@ describe('Agent Workbench pure model', () => {
       session(1, { agentAttention: { reason: 'Approve migration', at: 1_800_000_000_030 } }),
       session(2, { pendingRepo: true }),
       session(3),
-      session(4, { status: 'dormant' }),
+      session(4, { status: 'dormant', chatId: 'oc_duty_example', chatDisplayName: '值班示例群' }),
       session(5, { status: 'closed' }),
     ];
     const groups = groupWorkbenchSessions(rows);
@@ -99,6 +96,9 @@ describe('Agent Workbench pure model', () => {
     expect(attentionSummary(rows[0])).toBe('Approve migration');
     expect(classifyWorkbenchSession(rows[4])).toBe('recent');
     expect(groupWorkbenchSessions(rows, 'searchable title 4').recent.map(row => row.sessionId)).toEqual(['session-4']);
+    for (const query of ['oc_duty_example', '值班示例群']) {
+      expect(groupWorkbenchSessions(rows, query).recent.map(row => row.sessionId)).toEqual(['session-4']);
+    }
     expect(flattenWorkbenchGroups(groups).filter(item => item.kind === 'header')).toHaveLength(3);
   });
 
@@ -326,7 +326,7 @@ describe('Agent Workbench 六维分组', () => {
       expect(idsIn(perDimension, 'needs-you'), option.value).toEqual(['session-4', 'session-2']);
     }
     expect(WORKBENCH_GROUP_DIMENSIONS.map(option => option.value))
-      .toEqual(['status', 'bot', 'chat', 'kind', 'cli', 'time']);
+      .toEqual(['status', 'bot', 'chat', 'kind', 'cli', 'time', 'worktree']);
     expect(WORKBENCH_GROUP_DIMENSIONS.every(option => isWorkbenchGroupDimension(option.value))).toBe(true);
     for (const bad of ['repo', '', 'STATUS', null, 42, ['bot']]) {
       expect(isWorkbenchGroupDimension(bad), String(bad)).toBe(false);

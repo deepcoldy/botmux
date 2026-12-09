@@ -207,6 +207,23 @@ describe('Feishu H5 passwordless dashboard auth', () => {
     ]);
   });
 
+  it('mints a result-only identity for the bound result flow without granting dashboard access', async () => {
+    const { base, sessions } = await startController('ou_unused', undefined, {
+      exchanger: { exchange: async () => ({ openId: 'ou_stranger', unionId: 'on_result_owner123' }) },
+    });
+    const response = await fetch(`${base}/auth/feishu/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'result-only-code', resultOnly: true }),
+    });
+    expect(response.status).toBe(200);
+    const cookie = cookiePair(response.headers.get('set-cookie') ?? '');
+    const token = parseNamedCookie(cookie, DASHBOARD_SESSION_COOKIE);
+    expect(sessions.resolveToken(token)).toMatchObject({
+      userId: 'ou_stranger', unionId: 'on_result_owner123', resultOnly: true,
+    });
+  });
+
   it('rejects simple cross-origin form media types before exchanging a code', async () => {
     const { base, audit } = await startController('ou_allowed');
     const response = await fetch(`${base}/auth/feishu/exchange`, {
@@ -298,6 +315,29 @@ describe('Feishu H5 passwordless dashboard auth', () => {
     expect(calls[1].url).toContain('/authen/v1/access_token');
     expect(JSON.stringify(result)).not.toContain('app-provider-token');
     expect(JSON.stringify(result)).not.toContain('user-provider-token');
+  });
+
+  it('resolves the current OpenAPI origin on every exchange so a hot-switched base is used', async () => {
+    // R2 #5：exchanger 曾在创建时冻结一次 base，配置热切后下一次 H5 登录仍打旧域。
+    const seen: string[] = [];
+    const fakeFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.endsWith('/auth/v3/app_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, app_access_token: 'app-token' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: { open_id: 'ou_allowed' } }), { status: 200 });
+    });
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-a.example.com');
+    const exchanger = createFeishuH5CodeExchanger(config, { fetchImpl: fakeFetch as typeof fetch });
+    // 控制器创建后、交换前配置被热切到 B（模拟全局/config/平台基址变化）。
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-b.example.com');
+    const result = await exchanger.exchange('mock-code-hot');
+    expect(result).toEqual({ openId: 'ou_allowed' });
+    expect(seen[0]).toBe('https://env-b.example.com/open-apis/auth/v3/app_access_token/internal');
+    expect(seen[1]).toBe('https://env-b.example.com/open-apis/authen/v1/access_token');
+    expect(seen.some(url => url.startsWith('https://env-a.example.com'))).toBe(false);
+    vi.unstubAllEnvs();
   });
 
   it('normalizes only Workbench appCenter/Dock return routes', () => {

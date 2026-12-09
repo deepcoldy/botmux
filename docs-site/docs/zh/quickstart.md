@@ -1,84 +1,85 @@
-# 5 分钟快速接入
+# 快速上手
 
-> 💡 **TL;DR**：`curl -fsSL .../install.sh | sh` → `botmux setup`（**一次飞书扫码**连续建应用 + 配全权限 + 发版）→ `botmux start` → `botmux autostart enable` → 拉机器人进群开聊。
+<video src="img/video-v1-quickstart.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
 
-**开始前**：先确认 [前置要求](/prerequisites)（目标 CLI 已装并登录、tmux）——这里缺件是「装完连不上」最常见的原因。
+跟着下面 3 步，把第一个 AI 机器人拉进飞书。只是在别人已经搭好的群里使用机器人，则不需要安装任何东西。
 
-## Step 1 · 安装
+## 开始前
+
+准备一台 Linux / macOS 机器、一个飞书账号，以及一种**已安装、登录并能在终端正常对话的 AI CLI**（如 Claude Code、Codex）。tmux 等准备项见[前置要求](/prerequisites)。
+
+## 第 1 步 · 安装
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | sh
 ```
 
-botmux 是**自包含单文件二进制**，运行时已嵌在里面——**装它和跑它都不需要机器上有 Node**。装到 `~/.botmux/bin/botmux`（`BOTMUX_INSTALL_DIR` 可改），按 OS/arch 自动选二进制、校验 SHA-256，并把 `~/.botmux/bin` 写进你当前 shell 的启动文件（zsh / bash / fish 各写对的那个），**开个新终端就能用**。支持 linux / macOS × x64 / arm64（Alpine 等 musl 环境自动选 musl 版）；**Windows 请在 WSL2 里装**。
+装完**开一个新终端**，让 `botmux` 命令生效。安装的是自包含程序，运行不需要 Node；Windows 请在 WSL2 中使用。
 
-> 🔁 **升级**：`botmux upgrade`（原地换二进制），或重跑一遍上面那条 curl 命令——同样原地升级，不会重复往启动文件追加 PATH。装指定版本：`BOTMUX_VERSION=v3.18.8 curl … | sh`。
+也可以执行 `npm install -g botmux`（安装本身需要 Node ≥ 22），两种安装方式得到的是同一个程序。
 
-> 📦 **也可以走 npm**（`npm install -g botmux`，需 Node ≥ 22 才能执行安装本身）：npm 包内带的是**同一个自包含二进制**（实测与 GitHub Release 资产 SHA-256 逐字节相同，按 os/arch 只装匹配的那一个），postinstall 把 `~/.botmux/bin/botmux` 指向它并同样写 PATH。区别只在**谁来装、以后谁来升**：npm 路径需要 Node，升级交回 `npm i -g botmux@latest`；curl 路径全程不碰 Node。跑起来之后两者完全一致。
+> **Mac 桌面版**：[GitHub Releases](https://github.com/deepcoldy/botmux/releases) 提供已签名、公证的 DMG。当前版本完全没配过机器人时，仍需先按本页第 1、2 步用命令行完成一次初始化，再回 App 点「启动」；已有 `~/.botmux` 配置可以直接打开。详见 [macOS 桌面版](/desktop)。
 
-跑 botmux 本身不需要 Node，但**本地要装好并登录至少一种 AI 编程 CLI**（`claude` / `codex` / `cursor-agent` / `gemini` / `opencode` / `coco` / `agy` 等，它们各自的运行时要求另算）。**默认会话后端是 tmux（≥3.x），需装好**——不可用时会硬拦截弹卡、不再自动降级 pty；确需无 tmux 环境才用 `BACKEND_TYPE=pty` 或 per-bot `backendType`（`pty`/`herdr`/`zellij`）等显式后端（riff 是云 Agent，不占本地后端）。
-
-## Step 2 · 配置（`botmux setup`）
+## 第 2 步 · 扫码配置机器人
 
 ```bash
 botmux setup
 ```
 
-交互式向导，跟着选即可：
+用方向键选择、回车确认，依次完成：
 
-1. **新建配置**：输入 `1` 回车。（已有配置时输入 `2` 添加机器人）
-2. **创建机器人**：
-   - 输入 `1` → **扫码创建**（推荐）：飞书扫码，自动建出 PersonalAgent 应用并落盘 AppID/AppSecret，事件订阅 + bot 能力默认已配好。
-   - 输入 `2` → **手动创建**：去 [飞书开放平台](https://open.larkoffice.com/app) 建企业自建应用，粘 AppID/AppSecret。
-3. **选择 CLI**：选本次要接入的 CLI（如接 Claude Code 就选 `1`）。
-4. **默认工作目录**：通常填 git 项目的**父级目录**（如 `~/projects`），最多向下查找 3 层。尽量别填 `~`（要遍历太多文件夹）。
+1. **创建飞书应用**：选择「一次扫码创建新应用」，给机器人起名字，再用飞书扫码。botmux 会自动配置权限并发布应用，扫码人自动成为管理员。
+2. **选择 CLI**：选这个机器人要使用的 AI CLI，可以输入文字搜索。
+3. **选择工作目录**：第一次建议选「固定默认目录」，填一个已存在的项目目录，例如 `~/projects/my-app`。之后新话题会直接在这里启动。
 
-> ✅ **飞书 (feishu.cn) 与 Lark 国际版 (larksuite.com) 均支持**：扫码建应用时自动识别租户类型，手动粘贴时可选。同机可混跑两种。
+已经有飞书应用，也可以选择已有应用或手动输入凭证。自动配置未完成时，按向导提示处理，详见 [FAQ · 手动补全开放平台配置](/faq#manual-open-platform-setup)。
 
-> 🔧 **扫码创建会自动配好全部权限并发版**，无需手动操作。只有加 `botmux setup --no-open-platform-auto`（跳过自动配置）或手动建应用时，才需自己去开放平台导入权限 JSON（setup 会把完整权限写到 `~/.botmux/lark-scopes.json` 并打印一键复制命令）并创建发布版本，可用性范围选「仅自己可见」自动通过。
+> 按 `Esc` 会取消本次 setup，不写入配置。扫码登录状态会留在本机，下次添加机器人通常只需确认账号。
 
-## Step 3 · 启动
+## 第 3 步 · 启动并开聊
 
 ```bash
-botmux start            # 启动 daemon
-botmux autostart enable # 开机自启（推荐，重启机器不丢，无需 sudo）
+botmux start
 ```
 
-## Step 4 · 建群开聊
+第一次启动若询问「反馈存储」，**直接回车使用默认的 SQLite**。然后在飞书里：
 
-1. 飞书里创建一个**话题群**（普通群也支持）。
-2. 群设置 → 群机器人 → 添加你刚建的机器人。
-3. 群里直接发消息，机器人自动响应——它会弹一张仓库选择卡片，选项目后 CLI 就在该目录启动。
+1. 建一个话题群（普通群也可以），在「群设置 → 群机器人」中添加刚配置的机器人。
+2. **@ 机器人**发一条消息，例如「@机器人 看看这个项目怎么构建，并跑一下测试」。
+3. 等它返回一张实时更新的卡片；完成后，在同一会话里继续追问即可。
 
-也可以**私聊机器人**直接开聊，或用 `botmux dashboard` 切到 Group Tab 一键拉群。
+![回复卡片：处理中与完成后](/img/unified-reply-card-preview.png)
 
-## 收不到消息？自查
+- **每次都要 @ 吗？** 群里默认需要 @；已开始的话题里，满足条件时可以接着聊。详见 [@ 策略](/mention-mode)。
+- **不想建群？** 直接私聊机器人。
+- **想让机器重启后自动运行？** 跑通后再执行 `botmux autostart enable`；细节见[开机自启](/cli-commands#autostart)。
 
-绝大多数"收不到消息"是**本地配置或网络问题**，不是 botmux 的 bug。botmux 本就接了 AI agent——**用你的 CLI 跑一条 headless 自查命令**，让它读日志、查配置、直接给结论。
+## 跑通之后
 
-先把排查任务存成变量（单行，省得重复粘）：
+试着把这些日常任务交给它：
+
+- 「帮我修复这个报错，并补上测试。」
+- 「总结一下这个项目最近一周的改动。」
+- 「每个工作日早上汇报这个群的待办和风险。」（[定时任务](/schedule)）
+
+更多玩法见[文档首页的日常场景](/#日常能怎么用)。
+
+## 没反应？先看这两项
 
 ```bash
-DIAG='botmux 在飞书群收不到消息，请只读排查（别改任何东西），依次执行并给出最可能原因+修复步骤：botmux status（daemon 在跑吗）；botmux logs --lines 150（找 WebSocket 连接失败、token 鉴权、权限报错 401/403/411/400、CLI spawn 失败）；cat ~/.botmux/bots.json（确认 AppID/Secret/CLI 配置）；判断长连接是否被公司网/代理/防火墙挡住。最后给结论。'
+botmux status   # 服务是否在运行
+botmux logs     # 查看连接、权限和 CLI 启动错误
 ```
 
-按你装的 CLI 选一条（都是非交互模式，跑完直接打印结论）：
+群里发消息要 @ 机器人；改过配置后执行 `botmux restart`。完整排查见 [FAQ · 机器人不回复](/faq#机器人不回复怎么排查)和[常见踩坑](/pitfalls)。
 
-```bash
-claude -p "$DIAG" --allowedTools "Bash"   # Claude Code
-codex exec "$DIAG"                         # Codex
-gemini -p "$DIAG" --yolo                   # Gemini
-coco  -p "$DIAG" --yolo                    # Trae / CoCo（别名 trae-agent / ta）
-cursor-agent -p "$DIAG"                    # Cursor
-```
+## 需要时再查：进阶配置
 
-> 末尾那些 flag（`--allowedTools` / `--yolo` 等）是让 agent 能真正执行命令读日志——纯只读排查。`botmux logs` 几乎能定位所有问题，是排查金标准。
-
-仍没头绪时手动核对（多为本地侧）：
-
-- **daemon 没跑 / 改了配置没重启** → `botmux status` 看状态，`botmux restart` 重启。
-- **机器人权限不全 / 复用了旧应用创建的机器人**（最常见）→ 见 [常见踩坑](/pitfalls)，用最新 `botmux setup` 扫码重建。
-- **事件订阅 / 机器人能力**（仅手动建应用需查）：开放平台订阅 `im.message.receive_v1` + `card.action.trigger`（长连接 WebSocket）、应用功能 → 机器人 已开通。
-- **网络**：长连接 WebSocket 出不去（公司网络 / 代理 / 防火墙）→ agent 在 logs 里能看到连接错误。
-
-确认后 `botmux restart`。更多见 [FAQ / 排错](/faq)。
+| 需求 | 参考页 |
+|---|---|
+| 脚本化添加机器人、仅本地使用 | [CLI 命令 · 脚本化配置](/cli-commands#scripted-setup) |
+| 添加内置清单之外的权限 | [CLI 命令 · 额外权限](/cli-commands#extra-scopes) |
+| 设置首次上线欢迎语 | [bots.json · 上线欢迎语](/bots-json#welcome-message) |
+| 手动补全应用配置、可选事件 | [FAQ · 手动配置](/faq#manual-open-platform-setup) · [可选事件](/faq#optional-events) |
+| 升级、安装指定版本、源码更新 | [CLI 命令 · 升级](/cli-commands#upgrade) |
+| 更换反馈存储 | [反馈数据存储与迁移](/feedback-storage) |

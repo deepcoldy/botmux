@@ -24,6 +24,11 @@
  *   rollback <snapshotId>                restore a snapshot (non-destructive)
  *   export [--name <n>] [--out <file>]   write a portable bundle
  *   import <file|-> [--yes]              preview a bundle diff; apply with --yes
+ *
+ * Inside a native IM gateway's core service (core/native-gateway-session.ts) —
+ * a WeCom session's shell — every subcommand refuses: that channel's prompts
+ * live in its own store, managed on the Dashboard, and the store this command
+ * would read or write here is one nothing renders from.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Locale } from '../../i18n/types.js';
@@ -37,13 +42,15 @@ import {
   setConditionalLine,
   setSkillOverrideBody,
   setSkillDisabled,
-  readSkillOverrideBody,
   resetAllToFactory,
   rollbackToSnapshot,
   listSnapshots,
 } from '../../services/customization-store.js';
 import {
   PROMPT_FRAGMENTS,
+  PROMPT_STAGES,
+  BLOCK_META,
+  fragmentStages,
   getFragmentSpec,
   validateFragmentOverride,
 } from '../../skills/prompt-fragments.js';
@@ -57,6 +64,12 @@ import {
   serializeBundle,
   BundleError,
 } from '../../skills/customization-bundle.js';
+import { inNativeGatewaySession } from '../native-gateway-session.js';
+import {
+  WECOM_SESSION_CUSTOMIZE_REFUSAL,
+  customizationBundleScopeRejection,
+  feishuStoreKeyRejection,
+} from '../../im/wecom/contract/customization.js';
 
 export interface CustomizeCommandResult {
   code: number;
@@ -79,8 +92,9 @@ function resolveLocale(args: string[]): Locale {
   return 'zh';
 }
 
-export function runCustomizeCommand(args: string[]): CustomizeCommandResult {
+export function runCustomizeCommand(args: string[], env: NodeJS.ProcessEnv = process.env): CustomizeCommandResult {
   const [sub, ...rest] = args;
+  if (inNativeGatewaySession(env)) return err(WECOM_SESSION_CUSTOMIZE_REFUSAL);
   try {
     switch (sub) {
       case undefined:
@@ -131,17 +145,33 @@ function cmdPrompt(args: string[]): CustomizeCommandResult {
   switch (action) {
     case undefined:
     case 'list': {
-      const lines = PROMPT_FRAGMENTS.map((f) => {
-        const ov = state.promptOverrides?.[locale]?.[f.key];
-        const cond = f.kind === 'conditional' ? (state.conditionalLines?.[f.key]) : undefined;
-        const tags: string[] = [];
-        if (ov !== undefined) tags.push('已改');
-        if (f.kind === 'placeholder') tags.push(`占位符:${(f.placeholders ?? []).join(',')}`);
-        if (f.kind === 'conditional') tags.push(cond === undefined ? '条件行:跟随默认' : `条件行:强制${cond ? '开' : '关'}`);
-        const tag = tags.length ? `  [${tags.join(' ')}]` : '';
-        return `${f.key}\t(${f.block}) ${f.label}${tag}`;
-      });
-      return ok(`# prompt 片段（locale=${locale}）\n` + lines.join('\n'));
+      const stageLabel = new Map(PROMPT_STAGES.map((s) => [s.id, s.label]));
+      const out: string[] = [`# prompt 片段（locale=${locale}）`];
+      for (const stage of PROMPT_STAGES) {
+        const frags = PROMPT_FRAGMENTS.filter((f) => f.stage === stage.id);
+        if (frags.length === 0) continue;
+        out.push('', `## 阶段：${stage.label}（${stage.id}）`);
+        let lastBlock = '';
+        for (const f of frags) {
+          if (f.block !== lastBlock) {
+            const meta = BLOCK_META[f.block];
+            out.push(` [${meta?.label ?? f.block}]`);
+            lastBlock = f.block;
+          }
+          const ov = state.promptOverrides?.[locale]?.[f.key];
+          const cond = f.kind === 'conditional' ? (state.conditionalLines?.[f.key]) : undefined;
+          const tags: string[] = [];
+          if (ov !== undefined) tags.push('已改');
+          if (f.stages && f.stages.length > 0) {
+            tags.push(`也注入:${f.stages.map((s) => stageLabel.get(s) ?? s).join(',')}`);
+          }
+          if (f.kind === 'placeholder') tags.push(`占位符:${(f.placeholders ?? []).join(',')}`);
+          if (f.kind === 'conditional') tags.push(cond === undefined ? '条件行:跟随默认' : `条件行:强制${cond ? '开' : '关'}`);
+          const tag = tags.length ? `  [${tags.join(' ')}]` : '';
+          out.push(`  ${f.key}  ${f.label}${tag}`);
+        }
+      }
+      return ok(out.join('\n'));
     }
     case 'show': {
       const key = rest[0];
@@ -152,8 +182,11 @@ function cmdPrompt(args: string[]): CustomizeCommandResult {
       const shipped = shippedText(key, locale);
       const lines = [
         `key: ${key}`,
-        spec ? `block: ${spec.block}  label: ${spec.label}  kind: ${spec.kind}` : 'block: (未在目录中，仍可覆盖)',
+        spec
+          ? `stage: ${fragmentStages(spec).join('+')}  block: ${spec.block}（${BLOCK_META[spec.block]?.label ?? spec.block}）  label: ${spec.label}  kind: ${spec.kind}`
+          : 'block: (未在目录中，仍可覆盖)',
       ];
+      if (spec?.gateLabel) lines.push(`注入条件: ${spec.gateLabel}`);
       if (ov !== undefined) {
         lines.push('--- 你的覆盖（当前生效） ---', effective, '--- 出厂默认 ---', shipped);
       } else {
@@ -164,6 +197,9 @@ function cmdPrompt(args: string[]): CustomizeCommandResult {
     case 'set': {
       const key = rest[0];
       if (!key) return err('用法：botmux customize prompt set <key> <value> [--locale zh|en]（value 省略则从 stdin 读取）', 2);
+      // This command writes the Feishu store; WeCom-only keys never go there.
+      const keyRejection = feishuStoreKeyRejection(key);
+      if (keyRejection) return err(keyRejection, 2);
       // Value = 2nd positional, or stdin when omitted.
       let value = rest[1] && !rest[1].startsWith('--') ? rest[1] : undefined;
       if (value === undefined) value = readStdin();
@@ -186,6 +222,8 @@ function cmdPrompt(args: string[]): CustomizeCommandResult {
 function cmdCondition(args: string[]): CustomizeCommandResult {
   const [key, val] = args;
   if (!key || !val) return err('用法：botmux customize condition <key> <on|off|reset>', 2);
+  const keyRejection = val === 'on' || val === 'off' ? feishuStoreKeyRejection(key) : undefined;
+  if (keyRejection) return err(keyRejection, 2);
   if (val === 'on') setConditionalLine(key, true);
   else if (val === 'off') setConditionalLine(key, false);
   else if (val === 'reset') setConditionalLine(key, null);
@@ -283,6 +321,9 @@ function cmdImport(args: string[]): CustomizeCommandResult {
   let bundle;
   try { bundle = parseBundle(raw); }
   catch (e) { return err(`bundle 校验失败：${e instanceof BundleError ? e.message : String(e)}`, 2); }
+  // This command writes the Feishu store only; a WeCom export is refused here.
+  const scopeRejection = customizationBundleScopeRejection(bundle, 'feishu');
+  if (scopeRejection) return err(`bundle 校验失败：${scopeRejection}`, 2);
 
   const { diff, summary } = previewBundleImport(bundle);
   const diffLines = diff.map((d) => {

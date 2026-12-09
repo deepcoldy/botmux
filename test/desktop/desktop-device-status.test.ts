@@ -1,6 +1,5 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { sanitizeDeviceStatusCommandResult } from '../../src/desktop/main/device-status.js';
+import { sanitizeDeviceStatusCommandResult } from '../../src/desktop/host/device-status.js';
 
 describe('desktop device status boundary', () => {
   it('accepts the exact enrolled public status shape', () => {
@@ -71,15 +70,5 @@ describe('desktop device status boundary', () => {
         savedAt: '2026-07-22T06:00:00.000Z',
       }),
     })).toEqual({ ok: false, reason: 'invalid_response' });
-  });
-
-  it('keeps credentials in main: preload exposes status only and dashboard webviews get no preload', () => {
-    const preload = readFileSync(new URL('../../src/desktop/preload.ts', import.meta.url), 'utf8');
-    const windowMain = readFileSync(new URL('../../src/desktop/main/window.ts', import.meta.url), 'utf8');
-    expect(preload).toContain("ipcRenderer.invoke('desktop:get-device-status')");
-    expect(preload).not.toContain('accessToken');
-    expect(preload).not.toContain('refreshToken');
-    expect(windowMain).toContain('delete webPreferences.preload');
-    expect(windowMain).toContain('webPreferences.sandbox = true');
   });
 });

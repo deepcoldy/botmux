@@ -1,10 +1,13 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
 import { chmodSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexRpcEngine } from '../src/codex-rpc-engine.js';
+import { isLinuxZombie } from '../src/utils/process-identity.js';
+import { OrdinaryTurnRecoveryCoordinator } from '../src/services/ordinary-turn-recovery.js';
+import { CODEX_CONNECTION_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE } from '../src/services/codex-transcript.js';
 
 const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -14,22 +17,418 @@ beforeAll(() => { chmodSync(FIXTURE, 0o755); });
 
 type EngineDependencies = NonNullable<ConstructorParameters<typeof CodexRpcEngine>[1]>;
 
+// The fixture is spawned `detached` + `unref()`ed, so only engine.stop() kills it.
+// Tests call stop() on their last line; if an assertion throws first, the fake
+// app-server outlives vitest as an orphan holding a port. Stop every engine after
+// each test regardless of outcome (stop() is idempotent).
+const liveEngines = new Set<CodexRpcEngine>();
+afterEach(() => {
+  for (const engine of liveEngines) engine.stop();
+  liveEngines.clear();
+});
+
 function makeEngine(
   over: Partial<ConstructorParameters<typeof CodexRpcEngine>[0]> = {},
   dependencies?: EngineDependencies,
 ) {
-  return new CodexRpcEngine({
+  const engine = new CodexRpcEngine({
     cliBin: FIXTURE, cwd: tmpdir(), env: process.env,
     sessionId: `test-${Math.round(performance.now())}-${over.sessionId ?? ''}`,
     ...over,
   }, dependencies);
+  liveEngines.add(engine);
+  return engine;
 }
 const owner = (turnId: string, dispatchAttempt?: number) => ({
   turnId,
   ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
 });
 
+// Feed a real RPC engine terminal code into the same recovery coordinator the
+// daemon attaches for Codex sessions (transient ladder). The scheduling callback
+// is captured and fired deterministically, so no real/fake timers are needed.
+function assertRpcTerminalDrivesContinuation(errorCode: string) {
+  const scheduled: Array<{ delayMs: number; run: () => void }> = [];
+  const enqueue = vi.fn(() => true);
+  const coordinator = new OrdinaryTurnRecoveryCoordinator({
+    schedule: (delayMs, run) => { scheduled.push({ delayMs, run }); return run; },
+    cancel: vi.fn(),
+    persist: vi.fn(),
+    enqueue,
+    warn: vi.fn(),
+    now: () => 1_000,
+    randomId: () => 'rpc-recovery-one',
+    recoverableErrorCodes: [CODEX_UPSTREAM_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE],
+    backoffMs: [15_000, 30_000, 60_000, 120_000, 240_000],
+    continuationsEnabled: () => true,
+  });
+  const next = coordinator.onTerminal({
+    logicalTurnId: 'om_rpc', currentTurnId: 'om_rpc', continuationsStarted: 0, status: 'running',
+  }, { turnId: 'om_rpc', status: 'failed', errorCode });
+  expect(next.status).toBe('backoff');
+  expect(scheduled).toHaveLength(1);
+  expect(scheduled[0].delayMs).toBe(15_000);
+  scheduled[0].run();
+  expect(enqueue).toHaveBeenCalledTimes(1);
+  expect(enqueue.mock.calls[0][0]).toMatchObject({
+    logicalTurnId: 'om_rpc', continuation: 1, turnId: 'bmx-recovery-rpc-recovery-one',
+  });
+  return enqueue;
+}
+
 describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', () => {
+  it('captures launch identity only after asynchronous preparation finishes', async () => {
+    let release!: (result: { ok: true }) => void;
+    let entered!: () => void;
+    const gate = new Promise<{ ok: true }>(resolve => { release = resolve; });
+    const began = new Promise<void>(resolve => { entered = resolve; });
+    const beforeSpawn = vi.fn();
+    const engine = makeEngine({ beforeSpawn }, {
+      validateServiceTier: () => { entered(); return gate; },
+      spawnProcess: (command, args, options) => spawn(command, args, options),
+    });
+    const starting = engine.start();
+    await began;
+    expect(beforeSpawn).not.toHaveBeenCalled();
+    release({ ok: true });
+    await starting;
+    expect(beforeSpawn).toHaveBeenCalledOnce();
+    await engine.stopAndWait();
+  });
+
+  it('does not spawn after stop wins a pre-spawn service-tier wait', async () => {
+    let release!: (result: { ok: true }) => void;
+    let entered!: () => void;
+    const gate = new Promise<{ ok: true }>(resolve => { release = resolve; });
+    const began = new Promise<void>(resolve => { entered = resolve; });
+    const spawnProcess = vi.fn();
+    const engine = makeEngine({}, {
+      validateServiceTier: () => { entered(); return gate; },
+      spawnProcess: spawnProcess as any,
+    });
+    const starting = engine.start();
+    await began;
+    engine.stop();
+    release({ ok: true });
+    await expect(starting).rejects.toThrow('start cancelled');
+    expect(spawnProcess).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform !== 'linux')('waits for an ordinary tool descendant after its app-server leader exits', async () => {
+    const childFile = join(tmpdir(), `rpc-ordinary-tool-${process.pid}-${Date.now()}`);
+    const sid = `ordinary-tool-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    const engine = makeEngine({ sessionId: sid, env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile } });
+    let leader: number | undefined;
+    let tool: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      expect(readFileSync(`/proc/${tool}/cmdline`, 'utf8')).not.toContain('app-server');
+      await expect(engine.stopAndWait()).resolves.toBe(true);
+      await vi.waitFor(() => expect(isAlive(tool!) && !isLinuxZombie(tool!)).toBe(false));
+      expect(existsSync(marker)).toBe(false);
+      const successor = makeEngine({ sessionId: sid });
+      await successor.start();
+      await successor.stopAndWait();
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 10_000);
+
+  it.skipIf(process.platform !== 'linux')('recovers a retained marker with an ordinary descendant after the leader dies', async () => {
+    const childFile = join(tmpdir(), `rpc-stale-tool-${process.pid}-${Date.now()}`);
+    const sid = `stale-tool-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    const engine = makeEngine({ sessionId: sid, env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile } });
+    let leader: number | undefined;
+    let tool: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      expect(JSON.parse(readFileSync(marker, 'utf8').split('\n')[2]).members
+        .some((member: { pid: number }) => member.pid === tool)).toBe(true);
+      process.kill(leader, 'SIGKILL');
+      await vi.waitFor(() => expect(isAlive(leader!)).toBe(false));
+      expect(existsSync(marker)).toBe(true);
+      const successor = makeEngine({ sessionId: sid });
+      await successor.start();
+      expect(isAlive(tool!) && !isLinuxZombie(tool!)).toBe(false);
+      expect(readFileSync(marker, 'utf8').split('\n')[0]).toBe(String(successor.appServerPid));
+      await successor.stopAndWait();
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 10_000);
+
+  it.skipIf(process.platform !== 'linux')('starts past a legacy marker whose leader died and whose group cannot be verified', async () => {
+    const markerDir = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers');
+    mkdirSync(markerDir, { recursive: true });
+    const sid = `legacy-orphan-${process.pid}-${Date.now()}`;
+    const marker = join(markerDir, sid + '.pid');
+    const childFile = join(tmpdir(), `legacy-orphan-child-${process.pid}-${Date.now()}`);
+    // A detached leader exits after spawning an ordinary child that inherited
+    // the group: the marker names a dead pid whose group is still alive, and a
+    // legacy marker carries no member identity.
+    const orphan = spawn(process.execPath, ['-e',
+      `const {spawn}=require('node:child_process');const fs=require('node:fs');`
+      + `const c=spawn(process.execPath,['-e','process.on("SIGTERM",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'});`
+      + `fs.writeFileSync(${JSON.stringify(childFile)},String(c.pid));setTimeout(()=>process.exit(0),50);`,
+    ], { detached: true, stdio: 'ignore' });
+    const groupPid = orphan.pid!;
+    let tool: number | undefined;
+    try {
+      await vi.waitFor(() => expect(isAlive(groupPid)).toBe(false));
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      writeFileSync(marker, `${groupPid}\nws://127.0.0.1:1`, { mode: 0o600 });
+
+      const engine = makeEngine({ sessionId: sid });
+      await engine.start();
+      expect(readFileSync(marker, 'utf8').split('\n')[0]).toBe(String(engine.appServerPid));
+      // Unverifiable evidence means "never signal": the orphan survives, but the
+      // session is not permanently blocked from engaging RPC.
+      expect(isAlive(tool!) && !isLinuxZombie(tool!)).toBe(true);
+      await engine.stopAndWait();
+    } finally {
+      try { process.kill(-groupPid, 'SIGKILL'); } catch { /* gone */ }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 15_000);
+
+  it.skipIf(process.platform !== 'linux')('does not fail teardown when a post-start child is outside the recorded identity', async () => {
+    const childFile = join(tmpdir(), `rpc-late-tool-${process.pid}-${Date.now()}`);
+    const sid = `late-tool-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    const engine = makeEngine({
+      sessionId: sid,
+      env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile, FAKE_GROUP_CHILD_ON_SIGNAL: '1' },
+    });
+    let leader: number | undefined;
+    let tool: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      process.kill(leader, 'SIGUSR2');
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      }, { timeout: 10_000 });
+      const captured = JSON.parse(readFileSync(marker, 'utf8').split('\n')[2]);
+      expect(captured.members.some((member: { pid: number }) => member.pid === tool)).toBe(false);
+      process.kill(leader, 'SIGKILL');
+      await vi.waitFor(() => expect(isAlive(leader!)).toBe(false));
+
+      // A child spawned after the identity snapshot cannot be proven to belong
+      // to this app-server: teardown must fail closed (leave the marker) without
+      // throwing, so the next incarnation can still start.
+      await expect(engine.stopAndWait()).resolves.toBe(false);
+      expect(existsSync(marker)).toBe(true);
+      const successor = makeEngine({ sessionId: sid });
+      await successor.start();
+      expect(readFileSync(marker, 'utf8').split('\n')[0]).toBe(String(successor.appServerPid));
+      await successor.stopAndWait();
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 20_000);
+
+  it.skipIf(process.platform !== 'linux')('refreshes the recorded group identity at turn boundaries for late tool children', async () => {
+    const childFile = join(tmpdir(), `rpc-turn-refresh-${process.pid}-${Date.now()}`);
+    const sid = `turn-refresh-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    const engine = makeEngine({
+      sessionId: sid,
+      env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile, FAKE_GROUP_CHILD_ON_SIGNAL: '1' },
+    });
+    let leader: number | undefined;
+    let tool: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      process.kill(leader, 'SIGUSR2');
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      }, { timeout: 10_000 });
+      // The start()-time snapshot predates the explicitly released tool child.
+      expect(JSON.parse(readFileSync(marker, 'utf8').split('\n')[2]).members
+        .some((member: { pid: number }) => member.pid === tool)).toBe(false);
+      await engine.startThread();
+      await engine.sendTurn('refresh identity at the turn boundary', owner('turn-refresh-1', 1));
+      // The turn/start ack (and turn completion) must re-snapshot membership so a
+      // later leader crash still leaves the successor provable group members.
+      expect(JSON.parse(readFileSync(marker, 'utf8').split('\n')[2]).members
+        .some((member: { pid: number }) => member.pid === tool)).toBe(true);
+      await engine.stopAndWait();
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 20_000);
+
+  it.skipIf(process.platform !== 'linux')('fails start when a verified stale group survives its bounded cleanup', async () => {
+    const childFile = join(tmpdir(), `rpc-unkillable-${process.pid}-${Date.now()}`);
+    const sid = `unkillable-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    const engine = makeEngine({ sessionId: sid, env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile } });
+    let leader: number | undefined;
+    let tool: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      // Leader crash with a verified ordinary descendant keeping the group alive.
+      process.kill(leader, 'SIGKILL');
+      await vi.waitFor(() => expect(isAlive(leader!)).toBe(false));
+      expect(existsSync(marker)).toBe(true);
+      const successor = makeEngine({ sessionId: sid }, {
+        // Simulate a group SIGKILL cannot remove: identity is verified, so the
+        // reaper must treat survival after bounded cleanup as fatal, not silently
+        // drop the marker and spawn a second app-server on top of the survivor.
+        killProcessGroup: () => { /* signal swallowed */ },
+      });
+      await expect(successor.start()).rejects.toThrow(/still alive after bounded cleanup/);
+      expect(existsSync(marker)).toBe(true);
+      expect(isAlive(tool!) && !isLinuxZombie(tool!)).toBe(true);
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 15_000);
+
+  it.skipIf(process.platform !== 'linux')('refreshes group identity on the FIRST turn ack before any turn/completed event', async () => {
+    const childFile = join(tmpdir(), `rpc-first-turn-${process.pid}-${Date.now()}`);
+    const sid = `first-turn-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    // The tool child appears only after the start()-time identity snapshot, and
+    // the leader is killed before any turn/completed event can fire: the
+    // sendFirstTurn ack path is the last chance to record it.
+    const engine = makeEngine({
+      sessionId: sid,
+      env: {
+        ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile,
+        FAKE_GROUP_CHILD_ON_SIGNAL: '1', FAKE_NO_TURN_TERMINAL: '1',
+      },
+    });
+    let leader: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      process.kill(leader, 'SIGUSR2');
+      await vi.waitFor(() => {
+        const tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      const tool = Number(readFileSync(childFile, 'utf8').trim());
+      const recordedPids = () => JSON.parse(readFileSync(marker, 'utf8').split('\n')[2]).members
+        .map((member: { pid: number }) => member.pid);
+      expect(recordedPids()).not.toContain(tool);
+      await engine.startThread();
+      const outcome = await engine.sendFirstTurn('first turn', owner('first-turn-1', 1), async () => false);
+      expect(outcome.outcome).toBe('accepted');
+      expect(recordedPids()).toContain(tool);
+      await engine.stopAndWait();
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 20_000);
+
+  it.skipIf(process.platform !== 'linux')('fails start and keeps the marker when signalling a verified stale group throws', async () => {
+    const childFile = join(tmpdir(), `rpc-eperm-${process.pid}-${Date.now()}`);
+    const sid = `eperm-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    const engine = makeEngine({ sessionId: sid, env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile } });
+    let leader: number | undefined;
+    let tool: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      await vi.waitFor(() => {
+        tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      process.kill(leader, 'SIGKILL');
+      await vi.waitFor(() => expect(isAlive(leader!)).toBe(false));
+      expect(existsSync(marker)).toBe(true);
+      const successor = makeEngine({ sessionId: sid }, {
+        spawnProcess: (command, args, options) => spawn(command, args, options),
+        // Identity is verified first; the subsequent group signal then fails the
+        // way an EPERM would against a peer-owned group. The reaper must fail
+        // closed rather than swallow the error and overwrite the live marker.
+        killProcessGroup: () => {
+          const error = new Error('kill Eperm') as Error & { code?: string };
+          error.code = 'EPERM';
+          throw error;
+        },
+      });
+      await expect(successor.start()).rejects.toThrow(/EPERM|Eperm/);
+      // No second app-server was spawned and the orphan's marker is retained.
+      expect(successor.appServerPid).toBeUndefined();
+      expect(Number(readFileSync(marker, 'utf8').split('\n')[0])).toBe(leader);
+      expect(isAlive(tool!) && !isLinuxZombie(tool!)).toBe(true);
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 15_000);
+
+  it('passes the permitted hook-trust flag before the app-server subcommand', async () => {
+    const launches: string[][] = [];
+    const engine = makeEngine({ bypassHookTrust: true }, {
+      spawnProcess(command, args, options) {
+        launches.push([...args]);
+        return spawn(command, args, options);
+      },
+    });
+    await engine.start();
+    expect(launches[0].slice(0, 2)).toEqual(['--dangerously-bypass-hook-trust', 'app-server']);
+    await engine.stopAndWait();
+  });
+
+  it('runs a strict app-server with approved auth and identity but no unknown host credential', async () => {
+    const { buildSessionChildEnv, botInjectedEnv } = await import('../src/core/env-policy.js');
+    const { applySessionOwnerEnv } = await import('../src/utils/child-env.js');
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'rpc-env-probe-'));
+    const path = join(dir, 'report');
+    const policy = { mode: 'strict' as const };
+    const env = { ...buildSessionChildEnv({ PATH: process.env.PATH, HOME: dir, UNLISTED_CLOUD_CREDENTIAL: 'host-sentinel' }, policy),
+      ...botInjectedEnv({ OPENAI_API_KEY: 'rpc-sentinel' }, policy), CODEX_HOME: '/test/rpc/codex', FAKE_ENV_PROBE_PATH: path };
+    applySessionOwnerEnv(env, 'ou_rpc');
+    const engine = makeEngine({ env });
+    try {
+      await engine.start();
+      for (const [key, ok] of Object.entries(JSON.parse(readFileSync(path, 'utf8')))) expect(ok, key).toBe(true);
+    } finally { engine.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('passes exact argv and env to the model-owning app-server through a portable spawn seam', async () => {
     const launches: Array<{ command: string; args: string[]; options: SpawnOptions }> = [];
     const childEnv = { ...process.env, BOTMUX_SESSION_ID: 'rpc-spawn-capture' };
@@ -67,6 +466,30 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
       });
     } finally {
       engine.stop();
+    }
+  }, 20_000);
+
+  it('keeps the same runtime authority on every turn in one thread', async () => {
+    const turnFile = join(tmpdir(), `fake-turn-cfg-${Math.round(performance.now())}.jsonl`);
+    const engine = makeEngine({
+      env: { ...process.env, FAKE_TURN_CONFIG_FILE: turnFile },
+    });
+    await engine.start();
+    await engine.startThread();
+    await engine.sendTurn('continue with inherited authority', owner('continuation-1', 1));
+    await engine.sendTurn('ordinary user turn', owner('ordinary-2', 2));
+    engine.stop();
+    const turns = readFileSync(turnFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    rmSync(turnFile, { force: true });
+    for (const turn of turns) {
+      expect(turn).toMatchObject({
+      approvalPolicy: 'never',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+      });
+      expect(turn.environments).toBeUndefined();
+      expect(turn.runtimeWorkspaceRoots).toBeUndefined();
+      expect(turn.capabilities).toBeUndefined();
+      expect(turn.multiAgentMode).toBeUndefined();
     }
   }, 20_000);
 
@@ -128,6 +551,50 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     expect(params.config?.model).toBe('gpt-5.6-terra');
     expect(params.config?.model_reasoning_effort).toBe('ultra');
   }, 20_000);
+
+  it('forwards serviceTier top-level on start AND resume while resume still suppresses model/effort', async () => {
+    const startFile = join(tmpdir(), `fake-tier-start-${Math.round(performance.now())}.json`);
+    const resumeFile = join(tmpdir(), `fake-tier-resume-${Math.round(performance.now())}.json`);
+    const engine = makeEngine({
+      sessionId: 'tier-wiring',
+      model: 'gpt-5.6-terra',
+      reasoningEffort: 'xhigh',
+      serviceTier: 'priority',
+      env: { ...process.env, FAKE_THREAD_CONFIG_FILE: startFile, FAKE_RESUME_CONFIG_FILE: resumeFile },
+    }, {
+      spawnProcess: spawn,
+      validateServiceTier: async input => {
+        expect(input).toMatchObject({ cliBin: FIXTURE, model: 'gpt-5.6-terra', serviceTier: 'priority' });
+        return { ok: true };
+      },
+    });
+    await engine.start();
+    await engine.startThread();
+    await engine.resumeThread('thread-fake-1');
+    engine.stop();
+    const startParams = JSON.parse(readFileSync(startFile, 'utf8'));
+    const resumeParams = JSON.parse(readFileSync(resumeFile, 'utf8'));
+    rmSync(startFile, { force: true });
+    rmSync(resumeFile, { force: true });
+    // serviceTier is a thread-level field: top-level on both request shapes.
+    expect(startParams.serviceTier).toBe('priority');
+    expect(startParams.config?.serviceTier).toBeUndefined();
+    expect(resumeParams.serviceTier).toBe('priority');
+    // Carrying the tier must not reopen the model/effort resume-drift hole.
+    expect(resumeParams.config?.model).toBeUndefined();
+    expect(resumeParams.config?.model_reasoning_effort).toBeUndefined();
+  }, 20_000);
+
+  it('fails closed before spawning when the model does not support serviceTier', async () => {
+    const engine = makeEngine({ model: 'gpt-5.6-terra', serviceTier: 'priority' }, {
+      spawnProcess(): ChildProcess {
+        throw new Error('spawn must not run');
+      },
+      validateServiceTier: async () => ({ ok: false, error: 'not_supported_by_model' }),
+    });
+    await expect(engine.start()).rejects.toThrow('Codex service tier rejected: not_supported_by_model');
+    engine.stop();
+  });
 
   it('forwards backend variant on fresh thread/start and suppresses it on resume', async () => {
     const startFile = join(tmpdir(), `fake-variant-start-${Math.round(performance.now())}.json`);
@@ -228,6 +695,55 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     expect(resumeParams.config?.shell_environment_policy).toBeTruthy();
   }, 20_000);
 
+  it('applies three explicit model changes to the same resumed thread without sending chat input', async () => {
+    const requestsFile = join(tmpdir(), `rpc-model-pin-${process.pid}-${performance.now()}.jsonl`);
+    const engine = makeEngine({
+      model: 'process-default', reasoningEffort: 'low',
+      env: { ...process.env, FAKE_RPC_REQUESTS_FILE: requestsFile },
+    });
+    try {
+      await engine.start();
+      for (const [model, reasoningEffort] of [['gpt-6.1-sol', 'high'], ['gpt-6.1-terra', 'medium'], ['gpt-6.1-sol', 'xhigh']] as const) {
+        const pin = { model, reasoningEffort, setAt: new Date().toISOString() };
+        await expect(engine.resumeThread('original-thread', pin)).resolves.toBe('original-thread');
+        expect(engine.appliedModelPin).toEqual({ ...pin, nativeSessionId: 'original-thread' });
+      }
+      // A later ordinary resume has no authority to reapply the last card choice.
+      await engine.resumeThread('original-thread');
+      expect(engine.appliedModelPin).toBeUndefined();
+      const requests = readFileSync(requestsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(requests.filter(request => request.method === 'thread/settings/update').map(request => request.params)).toEqual([
+        { threadId: 'original-thread', model: 'gpt-6.1-sol', effort: 'high' },
+        { threadId: 'original-thread', model: 'gpt-6.1-terra', effort: 'medium' },
+        { threadId: 'original-thread', model: 'gpt-6.1-sol', effort: 'xhigh' },
+      ]);
+      expect(requests.filter(request => request.method !== 'initialize').map(request => request.method)).toEqual([
+        'thread/resume', 'thread/settings/update', 'thread/resume', 'thread/settings/update',
+        'thread/resume', 'thread/settings/update', 'thread/resume',
+      ]);
+      for (const request of requests.filter(request => request.method === 'thread/resume')) {
+        expect(request.params.config.model).toBeUndefined();
+        expect(request.params.config.model_reasoning_effort).toBeUndefined();
+      }
+    } finally { await engine.stopAndWait(); rmSync(requestsFile, { force: true }); }
+  }, 20_000);
+
+  it('does not acknowledge a model pin when the native settings update rejects it', async () => {
+    const engine = makeEngine({ env: { ...process.env, FAKE_SETTINGS_ERROR: 'unsupported model' } });
+    await engine.start();
+    await expect(engine.resumeThread('original-thread', { model: 'invalid', setAt: 'pin-1' }))
+      .rejects.toThrow('unsupported model');
+    expect(engine.appliedModelPin).toBeUndefined();
+  }, 20_000);
+
+  it('refuses to apply a pin to a replacement native thread', async () => {
+    const engine = makeEngine({ env: { ...process.env, FAKE_RESUME_THREAD_ID: 'different-thread' } });
+    await engine.start();
+    await expect(engine.resumeThread('original-thread', { model: 'gpt-6.1-sol', setAt: 'pin-1' }))
+      .rejects.toThrow('changed the native thread');
+    expect(engine.appliedModelPin).toBeUndefined();
+  }, 20_000);
+
   it('waits for resumed-thread metadata to advance before restoring its title', async () => {
     const engine = makeEngine({
       sessionId: 'resume-title',
@@ -259,7 +775,7 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     let resolveReceived!: () => void;
     const receivedPromise = new Promise<void>(resolve => { resolveReceived = resolve; });
     const engine = makeEngine({
-      env: { ...process.env, FAKE_REQUEST_USER_INPUT: '1' },
+      env: { ...process.env, FAKE_REQUEST_USER_INPUT: '1', FAKE_USER_INPUT_STRING_ID: '1' },
       appServerFeatures: ['default_mode_request_user_input'],
       onRequestUserInput: async params => {
         received = params;
@@ -276,6 +792,47 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     });
     engine.stop();
   }, 20_000);
+
+  it('does not spend the transport timeout while waiting for a human before the turn/start response', async () => {
+    let ready!: () => void;
+    const asked = new Promise<void>(resolve => { ready = resolve; });
+    let answer!: (value: unknown) => void;
+    const engine = makeEngine({ env: { ...process.env, FAKE_REQUEST_USER_INPUT: '1' },
+      requestTimeoutMs: 300,
+      onRequestUserInput: async () => { ready(); return new Promise(resolve => { answer = resolve; }); },
+    });
+    await engine.start(); await engine.startThread();
+    const turn = engine.sendTurn('ask me', owner('human-wait', 1));
+    await asked;
+    await new Promise(resolve => setTimeout(resolve, 650));
+    answer({ answers: { choice: { answers: ['Yes'] } } });
+    await expect(turn).resolves.toEqual({ nativeTurnId: 'turn-fake-1' });
+  }, 20_000);
+
+  it.each(['completed', 'stopped', 'dead'] as const)('cancels native question waiters on %s and ignores late answers', async event => {
+    let signal!: AbortSignal;
+    let resolveAnswer!: (answer: unknown) => void;
+    const engine = makeEngine({ onRequestUserInput: async (_params, abortSignal) => {
+      signal = abortSignal;
+      return new Promise(resolve => { resolveAnswer = resolve; });
+    } });
+    const sent: unknown[] = [];
+    (engine as any).respond = (_id: number, answer: unknown) => { sent.push(answer); };
+    (engine as any).handleOrdinaryServerRequest({ id: 'native-question', method: 'item/tool/requestUserInput',
+      params: { turnId: 'question-turn' } });
+    await Promise.resolve();
+    expect(signal.aborted).toBe(false);
+    // A different turn's completion must not dismiss this question.
+    (engine as any).onMessage(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'other-turn' } } }));
+    expect(signal.aborted).toBe(false);
+    if (event === 'completed') (engine as any).onMessage(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'question-turn' } } }));
+    else if (event === 'stopped') engine.stop();
+    else (engine as any).failAll(new Error('connection lost'));
+    expect(signal.aborted).toBe(true);
+    resolveAnswer({ answers: { choice: { answers: ['Yes'] } } });
+    await Promise.resolve(); await Promise.resolve();
+    expect(sent).toEqual([]);
+  });
 
   it('interrupts the turn (not a benign reply) when the input bridge rejects', async () => {
     // The blocker fix. Verified against real traex 0.200.19: replying to
@@ -417,6 +974,44 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
 });
 
 describe('CodexRpcEngine — failure/recovery paths', () => {
+  it('runs onDispatch only once the turn/start frame is on the socket', async () => {
+    const engine = makeEngine({ sessionId: 'turn-dispatch-hook' });
+    await engine.start();
+    await engine.startThread();
+    const onDispatch = vi.fn();
+    await expect(engine.sendTurn('hello', owner('om_dispatched', 1), { onDispatch }))
+      .resolves.toEqual({ nativeTurnId: 'turn-fake-1' });
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+
+    const notDispatched = vi.fn();
+    (engine as any).ws = undefined; // send() throws before the frame leaves
+    await expect(engine.sendTurn('never left', owner('om_not_dispatched', 1), { onDispatch: notDispatched }))
+      .rejects.toMatchObject({ deliveryDisposition: 'not_sent' });
+    expect(notDispatched).not.toHaveBeenCalled();
+    engine.stop();
+  }, 20_000);
+
+  it('reports native context compaction for the thread, ignoring other items', () => {
+    const onContextCompacted = vi.fn();
+    const engine = makeEngine({ sessionId: 'context-compaction', onContextCompacted });
+    (engine as any).threadId = 'thread-compacting';
+    const notify = (method: string, params: unknown) =>
+      (engine as any).onMessage(JSON.stringify({ jsonrpc: '2.0', method, params }));
+    notify('thread/compacted', { threadId: 'thread-compacting', turnId: 'native-9' });
+    notify('item/completed', { threadId: 'thread-compacting', turnId: 'native-9', item: { type: 'contextCompaction', id: 'c1' } });
+    notify('item/completed', { threadId: 'thread-compacting', turnId: 'native-9', item: { type: 'agentMessage', id: 'm1' } });
+    expect(onContextCompacted.mock.calls).toEqual([['thread-compacting'], ['thread-compacting']]);
+    engine.stop();
+  });
+
+  it('classifies a call before thread start as definitely not sent', async () => {
+    const engine = makeEngine();
+    await expect(engine.sendTurn('never dispatched', owner('om_no_thread', 1))).rejects.toMatchObject({
+      name: 'CodexRpcDeliveryError', code: 'rpc_turn_start_not_sent', deliveryDisposition: 'not_sent',
+    });
+    engine.stop();
+  });
+
   it('P1-5: a wedged turn/start times out → onDead fires (fatal recovery, not a silent hang)', async () => {
     let deadCount = 0;
     const engine = makeEngine({
@@ -586,6 +1181,84 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     engine.stop();
   }, 20_000);
 
+  it('keeps an acked first turn accepted (and its nativeTurnId) when identity capture fails', async () => {
+    let probed = false;
+    const engine = makeEngine({ sessionId: 'first-ack-capture-fault' }, {
+      spawnProcess: (command, args, options) => spawn(command, args, options),
+      groupIdentityScanError: Object.assign(new Error('EACCES reading /proc'), { code: 'EACCES' }),
+    });
+    await engine.start();
+    await engine.startThread();
+    const outcome = await engine.sendFirstTurn('hello', owner('turn-1', 1), async () => { probed = true; return false; });
+    // A clean ack is already accepted: a bookkeeping fault must not reroute it
+    // into the lost-ack branch (which would consult rollout and downgrade to
+    // ambiguous), nor drop the bound native turn id.
+    expect(outcome).toEqual({ outcome: 'accepted', nativeTurnId: 'turn-fake-1' });
+    expect(probed).toBe(false);
+    engine.stop();
+  }, 20_000);
+
+  it('stays accepted without escaping to paste fallback when capture fails after a rollout hit', async () => {
+    let probed = false;
+    const engine = makeEngine(
+      {
+        sessionId: 'first-rollout-capture-fault',
+        env: { ...process.env, FAKE_HANG_TURN: '1' },
+        requestTimeoutMs: 400,
+      },
+      {
+        spawnProcess: (command, args, options) => spawn(command, args, options),
+        groupIdentityScanError: Object.assign(new Error('EACCES reading /proc'), { code: 'EACCES' }),
+      },
+    );
+    await engine.start();
+    await engine.startThread();
+    // The frame is dispatched, the ack is lost, and rollout positively proves it
+    // persisted. An escaping capture throw here previously made engageCodexRpc
+    // fall back to paste and re-submit the persisted prompt; sendFirstTurn must
+    // instead resolve accepted (the worker only pastes on not-engaged/ambiguous).
+    const outcome = await engine.sendFirstTurn('hello', owner('turn-1', 1), async () => { probed = true; return true; });
+    expect(probed).toBe(true);
+    expect(outcome).toEqual({ outcome: 'accepted' });
+    engine.stop();
+  }, 20_000);
+
+  it.skipIf(process.platform !== 'linux')('records a late tool child on the rollout-hit accepted path before any ack', async () => {
+    const childFile = join(tmpdir(), `rpc-rollout-refresh-${process.pid}-${Date.now()}`);
+    const sid = `rollout-refresh-${process.pid}-${Date.now()}`;
+    const marker = join(homedir(), '.botmux', 'data', 'codex-rpc-app-servers', sid + '.pid');
+    // Hanging turn/start means no turn/completed terminal fires, so the rollout
+    // branch's capture is the only remaining chance to record this tool child.
+    const engine = makeEngine({
+      sessionId: sid,
+      env: { ...process.env, FAKE_GROUP_CHILD_PID_FILE: childFile, FAKE_GROUP_CHILD_ON_SIGNAL: '1', FAKE_HANG_TURN: '1' },
+      requestTimeoutMs: 400,
+    });
+    let leader: number | undefined;
+    try {
+      await engine.start();
+      leader = engine.appServerPid!;
+      process.kill(leader, 'SIGUSR2');
+      await vi.waitFor(() => {
+        const tool = Number(readFileSync(childFile, 'utf8').trim());
+        expect(tool).toBeGreaterThan(0);
+      });
+      const tool = Number(readFileSync(childFile, 'utf8').trim());
+      const recordedPids = () => JSON.parse(readFileSync(marker, 'utf8').split('\n')[2]).members
+        .map((member: { pid: number }) => member.pid);
+      expect(recordedPids()).not.toContain(tool); // start() snapshot predates the tool
+      await engine.startThread();
+      const outcome = await engine.sendFirstTurn('hello', owner('rollout-1', 1), async () => true);
+      expect(outcome).toEqual({ outcome: 'accepted' });
+      expect(recordedPids()).toContain(tool);
+      engine.stop();
+    } finally {
+      if (leader) { try { process.kill(-leader, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(childFile, { force: true });
+      rmSync(marker, { force: true });
+    }
+  }, 20_000);
+
   it.each([
     ['aborted', 'aborted', undefined],
     ['failed', 'failed', 'fake_failed'],
@@ -606,6 +1279,49 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
       ...(errorCode ? { errorCode } : {}),
     })]);
     engine.stop();
+  }, 20_000);
+
+  it('recognises the exact output-limit message even when a generic code is also present', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'terminal-output-limit',
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: 'generic_turn_failed',
+        FAKE_TURN_ERROR_MESSAGE: 'model output limit exceeded: max_output_tokens',
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    await engine.start();
+    await engine.startThread();
+    await engine.sendTurn('output limit', owner('turn-output-limit', 7));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(terminals).toEqual([expect.objectContaining({
+      identity: { turnId: 'turn-output-limit', dispatchAttempt: 7 },
+      status: 'failed',
+      errorCode: 'codex_output_limit_exceeded',
+    })]);
+    engine.stop();
+  }, 20_000);
+
+  it('classifies a native capacity failure independently of a generic error code', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'terminal-capacity',
+      env: { ...process.env, FAKE_TURN_STATUS: 'failed', FAKE_TURN_ERROR_CODE: 'generic_turn_failed',
+        FAKE_TURN_ERROR_MESSAGE: 'Selected model is at capacity. Please try a different model.' },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('continue task', owner('turn-capacity', 7));
+      await vi.waitFor(() => expect(terminals).toEqual([expect.objectContaining({
+        identity: { turnId: 'turn-capacity', dispatchAttempt: 7 },
+        status: 'failed', errorCode: 'codex_capacity_exceeded',
+      })]));
+    } finally { engine.stop(); }
   }, 20_000);
 
   it('P1-1 sendFirstTurn: dispatched, no ack, NO rollout evidence → ambiguous (never downgraded to safe)', async () => {
@@ -697,5 +1413,65 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     await new Promise(resolve => setTimeout(resolve, 1500));
     expect(order).toEqual(['terminal:active-dead:engine-dead', 'dead']);
     engine.stop();
+  }, 20_000);
+});
+
+describe('CodexRpcEngine — transient failure taxonomy reaches recovery', () => {
+  it.each([
+    ['503 with a generic stream_error code', 'stream_error',
+      'unexpected status 503 Service Unavailable: Service temporarily unavailable', CODEX_UPSTREAM_ERROR_CODE],
+    ['ECONNRESET with a generic stream_error code', 'stream_error',
+      'ECONNRESET: connection reset by peer', CODEX_CONNECTION_ERROR_CODE],
+  ])('promotes native %s to the stable recovery code and drives a continuation',
+    async (_label, nativeCode, message, expectedCode) => {
+      const terminals: any[] = [];
+      const engine = makeEngine({
+        sessionId: `rpc-transient-${expectedCode.slice(-6)}`,
+        env: {
+          ...process.env,
+          FAKE_TURN_STATUS: 'failed',
+          FAKE_TURN_ERROR_CODE: nativeCode,
+          FAKE_TURN_ERROR_MESSAGE: message,
+        },
+        onTurnTerminal: terminal => terminals.push(terminal),
+      });
+      try {
+        await engine.start();
+        await engine.startThread();
+        await engine.sendTurn('continue after a gateway transient failure', owner(`turn-rpc-${expectedCode.slice(-6)}`, 8));
+        await vi.waitFor(() => expect(terminals).toHaveLength(1));
+        // The generic native code must not shadow the transient message.
+        expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: expectedCode }));
+        // The real RPC terminal code must be claimable by the recovery coordinator.
+        const enqueue = assertRpcTerminalDrivesContinuation(terminals[0].errorCode);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+      } finally {
+        engine.stop();
+      }
+    }, 20_000);
+
+  it('keeps the native code/message fallback for non-transient RPC errors', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'rpc-auth-fallback',
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: 'unauthorized',
+        FAKE_TURN_ERROR_MESSAGE: '401 Unauthorized: invalid api key',
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('continue', owner('turn-rpc-auth', 9));
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      // Auth/rate/invalid/unknown errors keep the historical raw-code fallback
+      // instead of being rewritten into the recovery taxonomy.
+      expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: 'unauthorized' }));
+    } finally {
+      engine.stop();
+    }
   }, 20_000);
 });

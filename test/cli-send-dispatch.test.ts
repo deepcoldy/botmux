@@ -5,9 +5,11 @@ import {
   dispatchPrimaryMessage,
   findStdinAliasAttachment,
   normalizeInteractiveCardInput,
+  primaryCardBodyMissing,
   sendFileAttachments,
   sendVideoAttachments,
   shouldSendAsPureVideo,
+  validateSlashSend,
   validateVideoAttachments,
 } from '../src/cli/send-dispatch.js';
 
@@ -51,6 +53,24 @@ describe('dispatchPrimaryMessage hook context wiring', () => {
     },
     MessageWithdrawnError,
   };
+
+  it.each([false, true])('keeps the exact native author on a quote and withdrawn fallback=%s', async withdrawn => {
+    const groupContextAuthorOrigin = {
+      appId: 'cli_app', chatId: 'oc_chat', sessionId: 'sid_1', turnId: 'om_turn', epoch: 'native_epoch',
+    };
+    const replyMessage = vi.fn(async () => {
+      if (withdrawn) throw new MessageWithdrawnError('withdrawn');
+      return 'om_reply';
+    });
+    const sendMessage = vi.fn(async () => 'om_send');
+    await dispatchPrimaryMessage({ replyMessage, sendMessage }, {
+      ...baseOptions, quoteTargetId: 'om_quote', content: 'Authored answer', msgType: 'text',
+      groupContextAuthorOrigin, suppressHook: true, dispatch: vi.fn(async () => 'unused'),
+    });
+    expect(replyMessage.mock.calls[0]?.at(-1)).toEqual({ suppressHook: true, groupContextAuthorOrigin });
+    if (withdrawn) expect(sendMessage.mock.calls[0]?.at(-1)).toEqual({ suppressHook: true, groupContextAuthorOrigin });
+    else expect(sendMessage).not.toHaveBeenCalled();
+  });
 
   it('passes hookContext when quote reply succeeds', async () => {
     const replyMessage = vi.fn(async () => 'om_reply');
@@ -295,6 +315,32 @@ describe('shouldSendAsPureVideo', () => {
   });
 });
 
+describe('primaryCardBodyMissing (no reply card without a body)', () => {
+  const none = { hasBodyText: false, imageCount: 0, fileCount: 0, videoCount: 0, mentionCount: 0 };
+
+  it('lets the media-primary shapes go without a body', () => {
+    // One file, nothing else: the file message is the primary message.
+    expect(primaryCardBodyMissing({ ...none, fileCount: 1 })).toBe(false);
+    // Videos only: the first video is the primary message.
+    expect(primaryCardBodyMissing({ ...none, videoCount: 2 })).toBe(false);
+  });
+
+  it('needs a body whenever the attachments would trail a reply card', () => {
+    expect(primaryCardBodyMissing({ ...none, fileCount: 2 })).toBe(true);
+    expect(primaryCardBodyMissing({ ...none, fileCount: 1, videoCount: 1 })).toBe(true);
+    // A mention can only live on a card, never on a media message.
+    expect(primaryCardBodyMissing({ ...none, fileCount: 1, mentionCount: 1 })).toBe(true);
+    expect(primaryCardBodyMissing({ ...none, videoCount: 1, mentionCount: 1 })).toBe(true);
+    expect(primaryCardBodyMissing(none)).toBe(true);
+  });
+
+  it('treats text or an inline image as card content', () => {
+    expect(primaryCardBodyMissing({ ...none, fileCount: 2, mentionCount: 1, hasBodyText: true })).toBe(false);
+    expect(primaryCardBodyMissing({ ...none, fileCount: 2, mentionCount: 1, imageCount: 1 })).toBe(false);
+    expect(primaryCardBodyMissing({ ...none, imageCount: 1 })).toBe(false);
+  });
+});
+
 describe('validateVideoAttachments', () => {
   it('accepts repeated mp4 videos with matching image covers', () => {
     expect(validateVideoAttachments(['/tmp/a.mp4', '/tmp/b.MP4'], ['/tmp/a.png', '/tmp/b.JPG'])).toEqual({
@@ -330,6 +376,23 @@ describe('validateVideoAttachments', () => {
 });
 
 describe('normalizeInteractiveCardInput', () => {
+  it('rejects a forged completion proposal callback from a custom card', () => {
+    const res = normalizeInteractiveCardInput(JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'button',
+        text: { tag: 'plain_text', content: '继续处理' },
+        behaviors: [{ type: 'callback', value: {
+          action: 'completion_proposal_decide',
+          proposal_id: 'cp_0123456789abcdef0123456789abcdef',
+          decision: 'accept',
+        } }],
+      }] },
+    }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain('callback');
+  });
+
   const card = {
     schema: '2.0',
     body: {
@@ -762,5 +825,23 @@ describe('sendVideoAttachments (best-effort media messages)', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(res.sent).toEqual(['primary:{"file_key":"file:/tmp/b.mp4","image_key":"image:/tmp/b.png","duration":0}']);
     expect(res.failed).toEqual([{ path: '/tmp/a.mp4', coverPath: '/tmp/a.png', error: 'upload failed' }]);
+  });
+});
+
+describe('validateSlashSend', () => {
+  it('accepts bare commands, arguments, and surrounding whitespace', () => {
+    expect(validateSlashSend('/clear')).toEqual({ ok: true, command: '/clear' });
+    expect(validateSlashSend('/model opus')).toEqual({ ok: true, command: '/model opus' });
+    expect(validateSlashSend('  /compact \n')).toEqual({ ok: true, command: '/compact' });
+    expect(validateSlashSend('/clear\n')).toEqual({ ok: true, command: '/clear' });
+  });
+
+  it('rejects empty, non-slash, leading-mention, and multi-line inputs', () => {
+    for (const bad of ['', '   ', '\n\n', '@Bot /clear', '/clear\nextra line', '/clear\r\nextra']) {
+      expect(validateSlashSend(bad), JSON.stringify(bad)).toMatchObject({ ok: false });
+    }
+    const r = validateSlashSend('clear');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain('/');
   });
 });

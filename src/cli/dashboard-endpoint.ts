@@ -30,7 +30,13 @@ import { loopbackFetchImpl } from '../core/loopback-fetch.js';
  *    self-heal `.dashboard-port`.
  */
 
-export type DashboardEndpoint = '/__cli/rotate' | '/__cli/ensure' | '/__cli/current' | '/__cli/reload-binding';
+export type DashboardEndpoint =
+  | '/__cli/rotate'
+  | '/__cli/ensure'
+  | '/__cli/current'
+  | '/__cli/reload-binding'
+  | '/__cli/platform-rebind'
+  | '/__cli/sync-api-tokens';
 
 export type DashboardFailReason =
   | 'no-secret'
@@ -164,8 +170,8 @@ export async function requestDashboardAt(opts: {
     if (!res.ok) {
       return { ok: false, reason: 'http-error', detail: `${res.status} ${raw}` };
     }
-    // reload-binding 不返回 url，200 即成功（仅用于「捅一下 daemon 重连」）
-    if (path === '/__cli/reload-binding') return { ok: true, url: '' };
+    // binding reload / token sync endpoints do not return a URL; 200 is success.
+    if (path === '/__cli/reload-binding' || path === '/__cli/platform-rebind' || path === '/__cli/sync-api-tokens') return { ok: true, url: '' };
     let body: { url?: string; localUrl?: string; platformHosted?: unknown } = {};
     try {
       body = JSON.parse(raw) as { url?: string; localUrl?: string; platformHosted?: unknown };
@@ -277,6 +283,9 @@ export async function callDashboard(opts: {
   requestTimeoutMs?: number;
   /** Override the whole-scan budget (default DISCOVERY_TOTAL_BUDGET_MS). */
   discoveryBudgetMs?: number;
+  /** The actual loopback transport port, never a host/port from response URLs.
+   * Consumers of local management APIs must keep credentials on this port. */
+  onDashboardPort?: (port: number) => void;
 }): Promise<DashboardResult> {
   const host = opts.host ?? '127.0.0.1';
   const probeSpan = opts.probeSpan ?? 20;
@@ -316,7 +325,10 @@ export async function callDashboard(opts: {
     host, port: candidate, path: opts.path, secret, fetchImpl,
     ...(firstTimeoutMs === undefined ? {} : { timeoutMs: firstTimeoutMs }),
   });
-  if (reachedDashboard(first)) return first;
+  if (reachedDashboard(first)) {
+    if (first.ok) opts.onDashboardPort?.(candidate);
+    return first;
+  }
 
   // 2. Rediscover when the recorded port provably cannot be the dashboard:
   //    something answered but failed identity checks (wrong-service 404 /
@@ -366,9 +378,11 @@ export async function callDashboard(opts: {
       // Found the dashboard — perform the actually-requested op on its port. The
       // real request gets its own fresh timeout: it is not discovery, and it must
       // not inherit whatever the scan already spent.
-      return requestDashboardAt({
+      const result = await requestDashboardAt({
         host, port: p, path: opts.path, secret, fetchImpl, timeoutMs: probeTimeoutMs,
       });
+      if (result.ok) opts.onDashboardPort?.(p);
+      return result;
     }
   }
   // No dashboard found in the probe range; surface the original failure

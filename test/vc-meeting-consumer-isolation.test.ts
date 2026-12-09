@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateVcMeetingConsumerIsolation } from '../src/services/vc-meeting-consumer-isolation.js';
 
 describe('VC meeting consumer managed side-effect isolation (plan B: operator owns sandbox)', () => {
-  it.each(['pty', 'tmux'] as const)(
+  it.each(['pty', 'tmux', 'hc'] as const)(
     'reports a real boundary for a Linux sandbox on the %s backend',
     (backendType) => {
       expect(evaluateVcMeetingConsumerIsolation({
@@ -59,5 +59,20 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
       platform: 'darwin',
       backendType: 'pty',
     })).toEqual({ ok: true, isolated: false });
+  });
+
+  it('treats scratch as NOT credential-isolated (write-COW is not a secret boundary)', () => {
+    // scratch reads the real fs / own CLI credential stores; it must not be
+    // reported as isolated to an untrusted multi-party VC consumer.
+    expect(evaluateVcMeetingConsumerIsolation({
+      sandbox: 'scratch',
+      platform: 'linux',
+      backendType: 'pty',
+    })).toEqual({ ok: true, isolated: false });
+    expect(evaluateVcMeetingConsumerIsolation({
+      sandbox: 'oncall',
+      platform: 'linux',
+      backendType: 'pty',
+    })).toEqual(expect.objectContaining({ ok: true, isolated: true }));
   });
 });

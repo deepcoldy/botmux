@@ -28,18 +28,14 @@
  * Callers still gate on `status === 'active'`.
  */
 import type { Session } from '../types.js';
-import { isRealManagedSession } from '../cli/session-list-liveness.js';
+import { pidExistsEpermAlive } from '../utils/process-alive.js';
+import { isPruneProtectedSession } from '../cli/session-list-liveness.js';
 
 /** Liveness check for an arbitrary pid without signalling it (signal 0). */
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: any) {
-    // EPERM = exists but not ours to signal (still alive); ESRCH = gone.
-    return err?.code === 'EPERM';
-  }
+  // EPERM = exists but not ours to signal (still alive); ESRCH = gone.
+  return pidExistsEpermAlive(pid);
 }
 
 function adoptedCliPid(s: Session): number | undefined {
@@ -69,10 +65,13 @@ export function isSessionStopped(s: Session): boolean {
   // to reclaim memory): the marker beats the heuristic. Subsumed by the
   // real-managed check below, but kept explicit as the authoritative signal.
   if (s.suspendedColdResume === true) return false;
-  // No live process. A real managed session is dormant-recoverable (transcript
-  // on disk), NOT a closeable zombie — regardless of backend or whether its
-  // multiplexer pane survived. Only a scratch that never became a real CLI
-  // session is a true stop. This is the host-reboot fix: `restoreActiveSessions`
-  // keeps these rows, and the sweep must not re-close them.
-  return !isRealManagedSession(s);
+  // No live process. A prune-protected session (a transcript-backed managed
+  // session that is dormant-recoverable, OR a row carrying a pending /cli
+  // launch selection) is not a closeable zombie — regardless of backend or
+  // whether its multiplexer pane survived. Only a scratch that never became a
+  // real CLI session or committed launch intent is a true stop. This is the
+  // host-reboot fix: `restoreActiveSessions` keeps these rows, and the sweep
+  // must not re-close them. The picker wake path intentionally uses the
+  // narrower isRealManagedSession instead (a pending snapshot has no target).
+  return !isPruneProtectedSession(s);
 }

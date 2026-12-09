@@ -27,7 +27,8 @@ async function freshModules() {
   const botConfigStore = await import('../src/services/bot-config-store.js');
   const store = await import('../src/services/card-prefs-store.js');
   const pinStreamingCardChange = await import('../src/services/pin-streaming-card-change.js');
-  return { registry, botConfigStore, store, pinStreamingCardChange };
+  const awaySummaryFocusRevocation = await import('../src/services/away-summary-focus-revocation.js');
+  return { registry, botConfigStore, store, pinStreamingCardChange, awaySummaryFocusRevocation };
 }
 
 async function freshModulesWithConfigStoreMock(
@@ -44,7 +45,8 @@ async function freshModulesWithConfigStoreMock(
   const botConfigStore = await import('../src/services/bot-config-store.js');
   const store = await import('../src/services/card-prefs-store.js');
   const pinStreamingCardChange = await import('../src/services/pin-streaming-card-change.js');
-  return { registry, botConfigStore, store, pinStreamingCardChange };
+  const awaySummaryFocusRevocation = await import('../src/services/away-summary-focus-revocation.js');
+  return { registry, botConfigStore, store, pinStreamingCardChange, awaySummaryFocusRevocation };
 }
 
 function deferred<T = void>() {
@@ -84,6 +86,87 @@ describe('card-prefs store — 主动开工 fields', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  it('publishes recap revocation to live config before a queued card settlement', async () => {
+    writeConfig({ replyCardRecap: true });
+    const { registry, store, awaySummaryFocusRevocation } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const { noteRecapCard, noteRecapTurnStarted } = await import('../src/core/turn-recap-state.js');
+    const events: string[] = [];
+    const ds = { session: { sessionId: 'sess-card-prefs-race' }, larkAppId: 'app_default' } as any;
+    noteRecapTurnStarted(ds, 'turn1');
+    const io = {
+      enabled: () => registry.getBot('app_default').config.replyCardRecap === true,
+      awaySummaryWanted: () => true,
+      requestAwaySummary: () => { events.push('request'); },
+      locale: () => 'zh' as const,
+      readCard: async () => undefined,
+      cardId: async () => 'card',
+      insert: async () => {},
+      replace: async () => {},
+      now: () => Date.now(),
+      warn: () => {},
+    };
+    const dispose = awaySummaryFocusRevocation.registerAwaySummaryFocusRevocationHandler(() => {
+      events.push('cancel');
+      queueMicrotask(() => noteRecapCard(ds, 'turn1', { kind: 'legacy', messageId: 'card1' }, io));
+    });
+    try {
+      await store.updateBotCardPrefs('app_default', { replyCardRecap: false });
+      await Promise.resolve();
+      expect(events).toEqual(['cancel']);
+      expect(registry.getBot('app_default').config.replyCardRecap).not.toBe(true);
+      expect(readConfig().replyCardRecap).not.toBe(true);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('preserves legacy CoT opt-out across unrelated edits and migrates only an explicit toggle', async () => {
+    writeConfig({ thinkingCard: false });
+    const { registry, store, botConfigStore } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(store.getBotCardPrefs('app_default').cotEnabled).toBe(false);
+    const unrelated = await store.updateBotCardPrefs('app_default', { privateCard: true });
+    expect(unrelated).toMatchObject({ ok: true, prefs: { cotEnabled: false } });
+    expect(readConfig().thinkingCard).toBe(false);
+    const on = await store.updateBotCardPrefs('app_default', { cotEnabled: true });
+    expect(on).toMatchObject({ ok: true, prefs: { cotEnabled: true } });
+    expect(readConfig().thinkingCard).toBeUndefined();
+    expect(registry.loadBotConfigs()[0].cotEnabled).not.toBe(false);
+    // Old command syntax remains usable and writes the canonical preference.
+    await botConfigStore.applyConfigField('app_default', botConfigStore.findConfigField('thinkingCard')!, false);
+    expect(registry.loadBotConfigs()[0].cotEnabled).toBe(false);
+  });
+
+  it('canonical CoT booleans override legacy values and config enable survives cold loading', async () => {
+    writeConfig({ thinkingCard: false, cotEnabled: true });
+    const { registry, botConfigStore } = await freshModules();
+    expect(registry.loadBotConfigs()[0].cotEnabled).not.toBe(false);
+    writeConfig({ thinkingCard: false });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    await botConfigStore.applyConfigField('app_default', botConfigStore.findConfigField('cotEnabled')!, true);
+    expect(readConfig().thinkingCard).toBeUndefined();
+    expect(registry.loadBotConfigs()[0].cotEnabled).not.toBe(false);
+    writeConfig({ thinkingCard: true, cotEnabled: false });
+    expect(registry.loadBotConfigs()[0].cotEnabled).toBe(false);
+  });
+
+  it('persists per-bot exclusions, keeps them on unrelated saves, and clears them', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(store.getBotCardPrefs('app_default').autoStartExcludedChats).toEqual([]);
+    await store.updateBotCardPrefs('app_default', { autoStartExcludedChats: ['oc_quiet'] });
+    await store.updateBotCardPrefs('app_default', { autoStartOnNewTopic: true });
+    expect(readConfig().autoStartExcludedChats).toEqual(['oc_quiet']);
+    expect(registry.loadBotConfigs()[0].autoStartExcludedChats).toEqual(['oc_quiet']);
+    expect(registry.getBot('app_default').config.autoStartExcludedChats).toEqual(['oc_quiet']);
+    expect(store.getBotCardPrefs('app_default').autoStartExcludedChats).toEqual(['oc_quiet']);
+    await store.updateBotCardPrefs('app_default', { autoStartExcludedChats: [] });
+    expect(readConfig().autoStartExcludedChats).toBeUndefined();
+    expect(store.getBotCardPrefs('app_default').autoStartExcludedChats).toEqual([]);
+  });
+
   it('defaults to false/empty when unset (FR-10)', async () => {
     writeConfig();
     const { registry, store } = await freshModules();
@@ -98,18 +181,20 @@ describe('card-prefs store — 主动开工 fields', () => {
     expect(prefs.codexAppCleanInput).toBe(false);
     expect(prefs.autoStartOnGroupJoinPrompt).toBe('');
     expect(prefs.autoStartOnGroupJoinSeed).toBe('');
+    expect(prefs.groupJoinCommandEnabled).toBe(false);
+    expect(prefs.groupJoinCommand).toBe('');
     expect(prefs.regularGroupReplyMode).toBe('chat-topic');
     expect(prefs.regularGroupMentionMode).toBe('always');
   });
 
   it('persists reply mode through registry reload without changing other card preferences', async () => {
-    writeConfig({ thinkingCard: false, pinStreamingCard: true, noCardChats: ['oc_quiet'] });
+    writeConfig({ cotEnabled: false, pinStreamingCard: true, noCardChats: ['oc_quiet'] });
     const { registry, store } = await freshModules();
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
     expect((await store.updateBotCardPrefs('app_default', { replyCardMode: 'unified' })).ok).toBe(true);
     expect(store.getBotCardPrefs('app_default').replyCardMode).toBe('unified');
     expect(registry.loadBotConfigs()[0].replyCardMode).toBe('unified');
-    expect(readConfig()).toMatchObject({ thinkingCard: false, pinStreamingCard: true, noCardChats: ['oc_quiet'] });
+    expect(readConfig()).toMatchObject({ cotEnabled: false, pinStreamingCard: true, noCardChats: ['oc_quiet'] });
     await store.updateBotCardPrefs('app_default', { replyCardMode: 'legacy' });
     expect(readConfig().replyCardMode).toBeUndefined();
   });
@@ -119,7 +204,7 @@ describe('card-prefs store — 主动开工 fields', () => {
     const { registry, store } = await freshModules();
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
     expect(store.getBotCardPrefs('app_default')).toMatchObject({ replyCardMode: 'unified', disableStreamingCard: true });
-    await store.updateBotCardPrefs('app_default', { thinkingCard: false });
+    await store.updateBotCardPrefs('app_default', { cotEnabled: false });
     expect(readConfig()).toMatchObject({ replyCardMode: 'unified', disableStreamingCard: true });
     await store.updateBotCardPrefs('app_default', { replyCardMode: 'unified' });
     expect(store.getBotCardPrefs('app_default').disableStreamingCard).toBe(true);
@@ -168,6 +253,28 @@ describe('card-prefs store — 主动开工 fields', () => {
     expect(cfg.regularGroupMentionMode).toBe('never');
   });
 
+  it('group-join command round-trips (trimmed) and clears to absent keys', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const on = await store.updateBotCardPrefs('app_default', {
+      groupJoinCommandEnabled: true,
+      groupJoinCommand: '  bash /opt/on-join.sh --fast ',
+    });
+    expect(on.ok && on.prefs).toMatchObject({ groupJoinCommandEnabled: true, groupJoinCommand: 'bash /opt/on-join.sh --fast' });
+    expect(readConfig()).toMatchObject({ groupJoinCommandEnabled: true, groupJoinCommand: 'bash /opt/on-join.sh --fast' });
+    const cfg = registry.getBot('app_default').config;
+    expect(cfg.groupJoinCommandEnabled).toBe(true);
+    expect(cfg.groupJoinCommand).toBe('bash /opt/on-join.sh --fast');
+    expect(registry.loadBotConfigs()[0]).toMatchObject({ groupJoinCommandEnabled: true, groupJoinCommand: 'bash /opt/on-join.sh --fast' });
+
+    await store.updateBotCardPrefs('app_default', { groupJoinCommandEnabled: false, groupJoinCommand: '   ' });
+    expect(readConfig().groupJoinCommandEnabled).toBeUndefined();
+    expect(readConfig().groupJoinCommand).toBeUndefined();
+    expect(registry.getBot('app_default').config.groupJoinCommand).toBeUndefined();
+  });
+
   it('silentTurnReactions round-trips through the dashboard card-prefs store', async () => {
     writeConfig();
     const { registry, store } = await freshModules();
@@ -209,6 +316,28 @@ describe('card-prefs store — 主动开工 fields', () => {
     expect(clear.ok && clear.prefs.hiddenStreamingCardButtons).toEqual([]);
     expect(readConfig().hiddenStreamingCardButtons).toBeUndefined();
     expect(registry.getBot('app_default').config.hiddenStreamingCardButtons).toBeUndefined();
+  });
+
+  it('persists classic layout, hot-updates it, and restores the default without changing other preferences', async () => {
+    writeConfig({ hiddenStreamingCardButtons: ['close'], replyCardMode: 'unified', model: 'model-to-preserve' });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const before = readConfig();
+    expect(store.getBotCardPrefs('app_default').streamingCardFoldedLayout).toBe(true);
+    expect(store.getBotCardPrefs('missing-bot').streamingCardFoldedLayout).toBe(true);
+
+    const off = await store.updateBotCardPrefs('app_default', { streamingCardFoldedLayout: false });
+    expect(off.ok && off.prefs.streamingCardFoldedLayout).toBe(false);
+    expect(readConfig()).toEqual({ ...before, streamingCardFoldedLayout: false });
+    expect(registry.getBot('app_default').config.streamingCardFoldedLayout).toBe(false);
+    expect(registry.loadBotConfigs()[0]!.streamingCardFoldedLayout).toBe(false);
+
+    await store.updateBotCardPrefs('app_default', { privateCard: true });
+    expect(readConfig().streamingCardFoldedLayout).toBe(false);
+    const on = await store.updateBotCardPrefs('app_default', { streamingCardFoldedLayout: true });
+    expect(on.ok && on.prefs.streamingCardFoldedLayout).toBe(true);
+    expect(readConfig()).toEqual({ ...before, privateCard: true });
+    expect(registry.getBot('app_default').config.streamingCardFoldedLayout).toBeUndefined();
   });
 
   it('autoStartOnGroupJoinSeed round-trips; blank clears back to the built-in i18n fallback', async () => {

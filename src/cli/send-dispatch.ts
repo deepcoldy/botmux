@@ -1,10 +1,14 @@
 import { extname } from 'node:path';
 import { formatLarkError } from '../bot-registry.js';
 import {
-  findDisallowedCardCallback,
-  type InteractiveCardCallbackPolicy,
-} from '../core/card-callback-policy.js';
+  contentAuditSendRemediation,
+  isLarkContentAuditError,
+  larkErrorCode,
+} from '../im/lark/content-audit.js';
+export { normalizeInteractiveCardInput, type NormalizedInteractiveCardResult } from '../core/interactive-card-input.js';
 import type { ManagedHookOrigin } from '../services/hook-runner.js';
+import type { OutboundMessageOptions } from '../im/lark/client.js';
+import type { GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 
 export type SendMessageFn = (
   larkAppId: string,
@@ -13,7 +17,7 @@ export type SendMessageFn = (
   msgType?: string,
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: { suppressHook?: boolean; beforeHook?: () => void | Promise<void>; hookOrigin?: ManagedHookOrigin },
+  options?: OutboundMessageOptions,
 ) => Promise<string>;
 
 export type ReplyMessageFn = (
@@ -24,7 +28,7 @@ export type ReplyMessageFn = (
   replyInThread?: boolean,
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: { suppressHook?: boolean; beforeHook?: () => void | Promise<void>; hookOrigin?: ManagedHookOrigin },
+  options?: OutboundMessageOptions,
 ) => Promise<string>;
 
 export type DispatchPrimaryDeps = {
@@ -32,10 +36,16 @@ export type DispatchPrimaryDeps = {
   replyMessage: ReplyMessageFn;
 };
 
-/** Keep provider details visible without leaking Axios config or headers. */
+/** Keep provider details visible without leaking Axios config or headers.
+ *  Content-audit rejections are permanent and content-specific: append an
+ *  actionable remediation line so the model in the worker PTY corrects the
+ *  payload instead of resending verbatim (which fails identically). */
 export function describeSendFailure(err: unknown): string {
-  return formatLarkError(err)
+  const detail = formatLarkError(err)
     ?? (err instanceof Error && err.message ? err.message : String(err));
+  return isLarkContentAuditError(err)
+    ? `${detail}\n${contentAuditSendRemediation(larkErrorCode(err))}`
+    : detail;
 }
 
 /**
@@ -95,11 +105,13 @@ export type SendFileAttachmentsDeps = {
   uploadFile: (appId: string, path: string) => Promise<string>;
   dispatch: (content: string, msgType: string) => Promise<string>;
   beforeEffect?: () => void | Promise<void>;
+  onResult?: (index: number, outcome: { messageId: string } | { failed: true }) => void | Promise<void>;
 };
 
 export type SendFileAttachmentsResult = {
   sent: string[];                              // message ids of delivered attachments
   failed: { path: string; error: string }[];  // attachments that failed to upload/send
+  trackingErrors?: { index: number; error: string }[];
 };
 
 /**
@@ -117,17 +129,24 @@ export async function sendFileAttachments(
 ): Promise<SendFileAttachmentsResult> {
   const sent: string[] = [];
   const failed: { path: string; error: string }[] = [];
-  for (const fp of files) {
+  const trackingErrors: { index: number; error: string }[] = [];
+  for (const [index, fp] of files.entries()) {
+    let outcome: { messageId: string } | { failed: true };
     try {
       await deps.beforeEffect?.();
       const fileKey = await deps.uploadFile(appId, fp);
       await deps.beforeEffect?.();
-      sent.push(await deps.dispatch(JSON.stringify({ file_key: fileKey }), 'file'));
+      const messageId = await deps.dispatch(JSON.stringify({ file_key: fileKey }), 'file');
+      sent.push(messageId);
+      outcome = { messageId };
     } catch (err: unknown) {
       failed.push({ path: fp, error: describeSendFailure(err) });
+      outcome = { failed: true };
     }
+    try { await deps.onResult?.(index, outcome); }
+    catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
   }
-  return { sent, failed };
+  return { sent, failed, ...(trackingErrors.length ? { trackingErrors } : {}) };
 }
 
 const VIDEO_EXTENSIONS = new Set(['.mp4']);
@@ -154,6 +173,47 @@ export function shouldSendAsPureVideo(input: {
     && input.fileCount === 0
     && input.videoCount > 0
     && input.mentionCount === 0;
+}
+
+type PrimaryShapeInput = Parameters<typeof shouldSendAsPureVideo>[0];
+
+/**
+ * A "pure file" send: exactly one `--files` attachment and nothing else, so the
+ * file message itself is the primary message. Same `<at>` constraint as
+ * {@link shouldSendAsPureVideo}: a requested mention needs the card path.
+ */
+export function shouldSendAsPureFile(input: PrimaryShapeInput): boolean {
+  return !input.hasBodyText
+    && input.imageCount === 0
+    && input.fileCount === 1
+    && input.videoCount === 0
+    && input.mentionCount === 0;
+}
+
+/**
+ * True when the primary message would be the standard reply card with nothing
+ * in its body: no text and no image. Attachments would then trail a card that
+ * shows at most a footer (and none at all for a `--no-mention` progress send,
+ * which Feishu rejects with 230099 so the attachments never go out either).
+ * Only the media-primary shapes (pure file / pure video) may omit the body.
+ *
+ * Callers exclude primaries that are not this card (custom/diff card, voice,
+ * slash) and bodies synthesized from flags (`--as`).
+ */
+export function primaryCardBodyMissing(input: PrimaryShapeInput): boolean {
+  return !input.hasBodyText
+    && input.imageCount === 0
+    && !shouldSendAsPureFile(input)
+    && !shouldSendAsPureVideo(input);
+}
+
+/** Refusal for {@link primaryCardBodyMissing}; `reason` says where the body
+ *  was looked for (stdin shape, empty --content-file, …). */
+export function sendBodyRequiredMessage(reason: string): string {
+  return `botmux send: 这次发送需要正文，但${reason}。`
+    + '多个附件、视频和文件一起发、或带 @（--mention / --mention-back）时，附件前要先发一张正文卡片，不能发空卡片；本次什么都没发。\n'
+    + '请把正文写成位置参数（botmux send --files a --files b --no-mention "说明"），或用 --content-file <文件>；'
+    + "正文由较慢的管道产生时加 '-'，让 botmux 等 stdin 写完。只发一个文件且不 @ 人时可以不写正文。";
 }
 
 export type VideoAttachmentInput = {
@@ -200,93 +260,6 @@ export function validateVideoAttachments(
   return { ok: true, videos: out };
 }
 
-export type NormalizedInteractiveCardResult =
-  | { ok: true; card: Record<string, unknown>; cardJson: string }
-  | { ok: false; error: string };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function parseJson(raw: string, label: string): { ok: true; value: unknown } | { ok: false; error: string } {
-  try {
-    return { ok: true, value: JSON.parse(raw) };
-  } catch (err: any) {
-    return { ok: false, error: `${label} 不是合法 JSON: ${err?.message ?? String(err)}` };
-  }
-}
-
-function cardObjectFromValue(value: unknown, label: string): { ok: true; card: Record<string, unknown> } | { ok: false; error: string } {
-  let card = value;
-  if (typeof card === 'string') {
-    const parsed = parseJson(card, label);
-    if (!parsed.ok) return parsed;
-    card = parsed.value;
-  }
-  if (!isRecord(card)) {
-    return { ok: false, error: `${label} 必须是 JSON object` };
-  }
-  return { ok: true, card };
-}
-
-/**
- * Normalize user-supplied Lark/Feishu interactive card JSON into the raw card
- * body expected by the Lark send/reply APIs. Accepts either:
- *   - direct card JSON: {"schema":"2.0", ...}
- *   - webhook/openapi-style wrapper: {"msg_type":"interactive","card":{...}}
- *   - wrapper with string/object content: {"msg_type":"interactive","content":"{...}"}
- *
- * Rejects callback actions by default. botmux owns a broad card-action
- * namespace (close/restart/ask/relay/dashboard/etc.); arbitrary callbacks from
- * a CLI-created card would be routed through those handlers with host-side
- * privileges after a user clicks. An explicit callbackPolicy may admit only
- * actions that resolve to one selected, enabled plugin; built-in key/root
- * discriminators remain sealed. Display cards and open-url buttons still work.
- */
-export function normalizeInteractiveCardInput(
-  raw: string,
-  options: { callbackPolicy?: InteractiveCardCallbackPolicy } = {},
-): NormalizedInteractiveCardResult {
-  if (!raw.trim()) return { ok: false, error: '自定义卡片 JSON 不能为空' };
-
-  const parsed = parseJson(raw, '自定义卡片 JSON');
-  if (!parsed.ok) return parsed;
-
-  let cardSource = parsed.value;
-  if (isRecord(parsed.value)) {
-    const msgType = typeof parsed.value.msg_type === 'string'
-      ? parsed.value.msg_type
-      : typeof parsed.value.msgType === 'string'
-        ? parsed.value.msgType
-        : undefined;
-    if (msgType !== undefined) {
-      if (msgType !== 'interactive') {
-        return { ok: false, error: `自定义卡片 wrapper 的 msg_type 必须是 interactive（当前: ${msgType}）` };
-      }
-      if ('card' in parsed.value) cardSource = parsed.value.card;
-      else if ('content' in parsed.value) cardSource = parsed.value.content;
-      else return { ok: false, error: 'interactive wrapper 必须包含 card 或 content 字段' };
-    }
-  }
-
-  const normalized = cardObjectFromValue(cardSource, '自定义卡片');
-  if (!normalized.ok) return normalized;
-
-  const callbackPath = findDisallowedCardCallback(
-    normalized.card,
-    'card',
-    options.callbackPolicy,
-  );
-  if (callbackPath) {
-    return {
-      ok: false,
-      error: `自定义卡片暂不允许 callback 行为（${callbackPath}），请改用 open_url 等展示/跳转能力`,
-    };
-  }
-
-  return { ok: true, card: normalized.card, cardJson: JSON.stringify(normalized.card) };
-}
-
 export type SendVideoAttachmentsDeps = {
   uploadFile: (appId: string, path: string) => Promise<string>;
   uploadImage: (appId: string, path: string) => Promise<string>;
@@ -303,11 +276,13 @@ export type SendVideoAttachmentsDeps = {
    * action/provider identity; later bare media sends would duplicate on replay. */
   maxMessages?: number;
   beforeEffect?: () => void | Promise<void>;
+  onResult?: (index: number, outcome: { messageId: string } | { failed: true }) => void | Promise<void>;
 };
 
 export type SendVideoAttachmentsResult = {
   sent: string[];
   failed: { path: string; coverPath: string; error: string }[];
+  trackingErrors?: { index: number; error: string }[];
 };
 
 export async function sendVideoAttachments(
@@ -322,11 +297,13 @@ export async function sendVideoAttachments(
   }
   const sent: string[] = [];
   const failed: { path: string; coverPath: string; error: string }[] = [];
+  const trackingErrors: { index: number; error: string }[] = [];
   // The first video that actually goes out uses `primaryDispatch` (quote chain);
   // every later one uses plain `dispatch`. Tracked on success only, so if the
   // first video's upload fails the next one inherits the primary slot.
   let primaryUsed = false;
-  for (const video of videos) {
+  for (const [index, video] of videos.entries()) {
+    let outcome: { messageId: string } | { failed: true };
     try {
       await deps.beforeEffect?.();
       const fileKey = await deps.uploadFile(appId, video.videoPath);
@@ -342,15 +319,19 @@ export async function sendVideoAttachments(
       const messageId = await send(content, 'media');
       primaryUsed = true;
       sent.push(messageId);
+      outcome = { messageId };
     } catch (err: unknown) {
       failed.push({
         path: video.videoPath,
         coverPath: video.coverPath,
         error: describeSendFailure(err),
       });
+      outcome = { failed: true };
     }
+    try { await deps.onResult?.(index, outcome); }
+    catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
   }
-  return { sent, failed };
+  return { sent, failed, ...(trackingErrors.length ? { trackingErrors } : {}) };
 }
 
 export type DispatchPrimaryOptions = {
@@ -369,9 +350,12 @@ export type DispatchPrimaryOptions = {
   /** Revalidate immediately before the distinct post-provider hook effect. */
   beforeHook?: () => void | Promise<void>;
   hookOrigin?: ManagedHookOrigin;
+  groupContextAuthorOrigin?: GroupContextDeliveryBinding;
   /** Revalidate any side-effect authority after an awaited quote failure and
    * immediately before the fallback creates a top-level message. */
   beforeQuoteFallback?: () => void | Promise<void>;
+  /** Passed into the transport gate, including its queued retries. */
+  beforeWrite?: () => void | Promise<void>;
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
   onQuoteWithdrawn?: (messageId: string) => void;
@@ -396,6 +380,16 @@ export async function dispatchPrimaryMessage(
     };
   }
 
+  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin || opts.beforeWrite
+    ? {
+        ...(opts.suppressHook ? { suppressHook: true } : opts.beforeHook ? {
+          beforeHook: opts.beforeHook,
+          ...(opts.hookOrigin ? { hookOrigin: opts.hookOrigin } : {}),
+        } : {}),
+        ...(opts.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
+        ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
+      }
+    : undefined;
   try {
     await opts.beforeEffect?.();
     const args = [
@@ -407,14 +401,6 @@ export async function dispatchPrimaryMessage(
       opts.uuid,
       opts.hookContext,
     ] as const;
-    const hookOptions = opts.suppressHook
-      ? { suppressHook: true as const }
-      : opts.beforeHook
-        ? {
-            beforeHook: opts.beforeHook,
-            ...(opts.hookOrigin ? { hookOrigin: opts.hookOrigin } : {}),
-          }
-        : undefined;
     const messageId = hookOptions
       ? await deps.replyMessage(...args, hookOptions)
       : await deps.replyMessage(...args);
@@ -429,7 +415,7 @@ export async function dispatchPrimaryMessage(
       else await opts.beforeEffect?.();
       opts.onQuoteWithdrawn?.(opts.quoteTargetId);
       return {
-        messageId: await (opts.suppressHook
+        messageId: await (hookOptions
           ? deps.sendMessage(
               opts.appId,
               opts.targetChatId,
@@ -437,29 +423,16 @@ export async function dispatchPrimaryMessage(
               opts.msgType,
               opts.uuid,
               opts.hookContext,
-              { suppressHook: true },
+              hookOptions,
             )
-          : opts.beforeHook
-            ? deps.sendMessage(
-                opts.appId,
-                opts.targetChatId,
-                opts.content,
-                opts.msgType,
-                opts.uuid,
-                opts.hookContext,
-                {
-                  beforeHook: opts.beforeHook,
-                  ...(opts.hookOrigin ? { hookOrigin: opts.hookOrigin } : {}),
-                },
-              )
-            : deps.sendMessage(
-                opts.appId,
-                opts.targetChatId,
-                opts.content,
-                opts.msgType,
-                opts.uuid,
-                opts.hookContext,
-              )),
+          : deps.sendMessage(
+              opts.appId,
+              opts.targetChatId,
+              opts.content,
+              opts.msgType,
+              opts.uuid,
+              opts.hookContext,
+            )),
         primaryQuotedId: null,
       };
     }

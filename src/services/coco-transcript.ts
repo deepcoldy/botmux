@@ -13,17 +13,15 @@
  * user messages whose `extra.is_original_user_input === true` so a Lark
  * turn fingerprints against the user's prompt, not injected context.
  */
-import { existsSync, statSync, readdirSync, readlinkSync } from 'node:fs';
-import { execSync } from 'node:child_process';
-import { platform } from 'node:os';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { cocoCacheRoot } from './coco-paths.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { logger } from '../utils/logger.js';
+import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 const COCO_SESSIONS_ROOT = join(cocoCacheRoot(), 'sessions');
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const IS_LINUX = platform() === 'linux';
 // substring anchor —— 同时匹配 Linux 的 `/.cache/coco/sessions/` 和 macOS 的
 // `/Library/Caches/coco/sessions/` 两种路径形态。anchor 后紧跟一段 UUID 才认
 // 账（matchCocoSessionPath 里 SESSION_UUID_RE 校验），避免误命中。
@@ -50,6 +48,11 @@ export function cocoEventsPathForSession(sessionId: string): string {
   return join(COCO_SESSIONS_ROOT, sessionId, 'events.jsonl');
 }
 
+/** A saved ID is reused both as a cache directory name and in a printable resume command. */
+export function cocoResumeSessionId(adapterSessionId: string, cliSessionId?: string): string {
+  return cliSessionId && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(cliSessionId) ? cliSessionId : adapterSessionId;
+}
+
 /** Find which CoCo session a running CoCo process is bound to by scanning
  *  its open file handles. Unlike Codex (which keeps its rollout fd open
  *  continuously), CoCo opens-writes-closes `events.jsonl` per event, so we
@@ -59,54 +62,62 @@ export function cocoEventsPathForSession(sessionId: string): string {
  *
  *  Linux: `/proc/<pid>/fd` 快路径，procfs 会把 unlinked-but-open 的 fd 标
  *  ` (deleted)`，跳过它们以免读到失效 inode（曾被 e2e 清理触发）。
- *  macOS / BSD: `lsof -p <pid> -Fn` 兜底。macOS 上 lsof 不给 deleted 标记，
- *  但 worker 端在 `codexBridgeAttach` 之前还有 `existsSync(sessionDir)` 的
- *  二次校验，所以这里不会让一个失效 sid 跑死循环。 */
+ *  macOS / BSD: `lsof -p <pid> -Fn` 兜底。普通发现可识别其他缓存中的会话。
+ *  重新连接会持久化会话 ID，因此要求 fd 的目录与 worker 缓存中的目录一致。 */
 export function findCocoSessionByPid(
   pid: number,
+  options?: { requireWorkerCache?: boolean },
 ): { sessionId: string; eventsPath: string } | undefined {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  if (IS_LINUX) {
-    const fdDir = `/proc/${pid}/fd`;
-    if (existsSync(fdDir)) {
-      let entries: string[];
-      try { entries = readdirSync(fdDir); } catch { return undefined; }
-      for (const fd of entries) {
-        let target: string;
-        try { target = readlinkSync(join(fdDir, fd)); } catch { continue; }
-        // procfs 标 deleted 的 fd 跳过 —— 后面 lsof 路径上没这个保护，因
-        // 为 macOS lsof 不给标记；worker 端 sessionDir existsSync 兜底。
-        if (target.endsWith(' (deleted)')) continue;
-        const hit = matchCocoSessionPath(target);
-        if (hit) return hit;
-      }
-      return undefined;
-    }
-  }
-  let out: string;
-  try {
-    out = execSync(`lsof -p ${pid} -Fn`, {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-  } catch {
-    return undefined;
-  }
-  for (const line of out.split('\n')) {
-    if (!line.startsWith('n/')) continue;
-    const target = line.slice(1);
+  const targets = listProcessOpenFiles(pid, { skipDeleted: true });
+  if (!targets) return undefined;
+  let sessionId: string | undefined;
+  for (const target of targets) {
     const hit = matchCocoSessionPath(target);
-    if (hit) return hit;
+    if (!hit) continue;
+    if (sessionId && sessionId !== hit.sessionId) return undefined;
+    if (options?.requireWorkerCache && !isWorkerSessionDirectory(hit.directory, hit.sessionId)) return undefined;
+    sessionId = hit.sessionId;
   }
-  return undefined;
+  return sessionId ? { sessionId, eventsPath: cocoEventsPathForSession(sessionId) } : undefined;
 }
 
-function matchCocoSessionPath(target: string): { sessionId: string; eventsPath: string } | undefined {
+function matchCocoSessionPath(target: string): { sessionId: string; directory: string } | undefined {
   const idx = target.indexOf(COCO_SESSIONS_ANCHOR);
   if (idx < 0) return undefined;
   const sid = target.slice(idx + COCO_SESSIONS_ANCHOR.length).split('/')[0];
   if (!sid || !SESSION_UUID_RE.test(sid)) return undefined;
-  return { sessionId: sid, eventsPath: cocoEventsPathForSession(sid) };
+  return { sessionId: sid, directory: target.slice(0, idx + COCO_SESSIONS_ANCHOR.length + sid.length) };
+}
+
+function isWorkerSessionDirectory(observedDir: string, sessionId: string): boolean {
+  // lsof and procfs can name the same directory through different mount or
+  // symlink paths. The live session need not have written its first event yet.
+  try {
+    const observed = statSync(observedDir, { bigint: true });
+    const worker = statSync(join(COCO_SESSIONS_ROOT, sessionId), { bigint: true });
+    return worker.isDirectory() && observed.dev === worker.dev && observed.ino === worker.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** A live pane may have switched native conversations since the worker last saved its ID. */
+export function resolveCocoSpawnTranscript(input: {
+  adapterSessionId: string;
+  cliSessionId?: string;
+  resume: boolean;
+  reattached: boolean;
+  cliPid?: number;
+}): { eventsPath: string; mode: 'baseline-existing' | 'fresh-empty'; observedSessionId?: string } {
+  if (input.reattached && input.cliPid !== undefined) {
+    const live = findCocoSessionByPid(input.cliPid, { requireWorkerCache: true });
+    if (live) return { eventsPath: live.eventsPath, mode: 'baseline-existing', observedSessionId: live.sessionId };
+  }
+  if (input.resume || input.reattached) {
+    const sessionId = cocoResumeSessionId(input.adapterSessionId, input.cliSessionId);
+    return { eventsPath: cocoEventsPathForSession(sessionId), mode: 'baseline-existing' };
+  }
+  return { eventsPath: cocoEventsPathForSession(input.adapterSessionId), mode: 'fresh-empty' };
 }
 
 function messageText(content: unknown): string {

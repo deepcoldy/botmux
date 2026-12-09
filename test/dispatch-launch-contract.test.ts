@@ -4,7 +4,6 @@ import {
   DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION,
   DISPATCH_LAUNCH_CONTROL_LIMITS,
   DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION,
-  DISPATCH_LAUNCH_OVERRIDE_SCHEMA_VERSION,
   DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
   DISPATCH_LAUNCH_KICKOFF_LIMITS,
   canonicalizeDispatchLaunchKickoff,
@@ -14,7 +13,6 @@ import {
   normalizeDispatchLaunchPolicy,
   parseDispatchLaunchAdmissionReceipt,
   parseDispatchLaunchOperation,
-  parseDispatchLaunchOverrideSnapshot,
   parseDispatchLaunchPrepareRequest,
   resolveDispatchLaunchOverride,
   type DispatchLaunchIdentityV1,
@@ -208,65 +206,10 @@ describe('dispatch launch versioned codecs', () => {
     expect(() => parseDispatchLaunchOperation(tampered)).toThrow('canonicalization mismatch');
   });
 
-  it('requires same-turn, same-generation proof before success', () => {
-    expect(() => parseDispatchLaunchOperation({ ...operation(), state: 'succeeded' })).toThrow('Required');
-    const mismatched = {
-      ...operation(),
-      state: 'succeeded',
-      rootMessageId: 'root',
-      targetSessionId: 's',
-      kickoffTurnId: 't',
-      workerGeneration: 3,
-      proof: {
-        inputCommitted: { sessionId: 's', kickoffTurnId: 't', workerGeneration: 3, observedAt: NOW },
-        runtimeObserved: {
-          sessionId: 's', kickoffTurnId: 'other', workerGeneration: 3, observedAt: NOW, model: 'gpt-5.6-sol',
-          reasoningEffort: 'high',
-        },
-      },
-    };
-    expect(() => parseDispatchLaunchOperation(mismatched)).toThrow('same session, kickoff turn and worker generation');
-
-    const succeeded = {
-      ...mismatched,
-      proof: {
-        ...mismatched.proof,
-        runtimeObserved: {
-          ...mismatched.proof.runtimeObserved,
-          kickoffTurnId: 't',
-        },
-      },
-    };
-    expect(parseDispatchLaunchOperation(succeeded).state).toBe('succeeded');
-    expect(() => parseDispatchLaunchOperation({ ...succeeded, kickoffTurnId: 'other' }))
-      .toThrow('proof does not match operation launch identity');
-  });
-
-  it.each([
-    ['model mismatch', { model: 'wrong-model', reasoningEffort: 'high' }],
-    ['effort missing', { model: 'gpt-5.6-sol' }],
-    ['effort mismatch', { model: 'gpt-5.6-sol', reasoningEffort: 'low' }],
-  ])('rejects succeeded runtime proof with %s', (_label, runtime) => {
+  it('rejects the removed succeeded/proof operation state', () => {
     const base = operation();
     expect(() => parseDispatchLaunchOperation({
       ...base,
-      state: 'succeeded',
-      rootMessageId: 'root', targetSessionId: 's', kickoffTurnId: 't', workerGeneration: 1,
-      proof: {
-        inputCommitted: { sessionId: 's', kickoffTurnId: 't', workerGeneration: 1, observedAt: NOW },
-        runtimeObserved: {
-          sessionId: 's', kickoffTurnId: 't', workerGeneration: 1, observedAt: NOW, ...runtime,
-        },
-      },
-    })).toThrow('runtime proof does not match effective override');
-  });
-
-  it('rejects an observed effort when the effective tuple has none', () => {
-    const base = operation();
-    expect(() => parseDispatchLaunchOperation({
-      ...base,
-      requestedOverride: { model: 'gpt-5.6-sol' },
-      effectiveOverride: { model: 'gpt-5.6-sol' },
       state: 'succeeded',
       rootMessageId: 'root', targetSessionId: 's', kickoffTurnId: 't', workerGeneration: 1,
       proof: {
@@ -276,24 +219,12 @@ describe('dispatch launch versioned codecs', () => {
           model: 'gpt-5.6-sol', reasoningEffort: 'high',
         },
       },
-    })).toThrow('runtime proof does not match effective override');
+    })).toThrow();
   });
 
-  it('accepts a fully matching tuple with no explicit effort', () => {
-    const base = operation();
-    expect(parseDispatchLaunchOperation({
-      ...base,
-      requestedOverride: { model: 'gpt-5.6-sol' },
-      effectiveOverride: { model: 'gpt-5.6-sol' },
-      state: 'succeeded',
-      rootMessageId: 'root', targetSessionId: 's', kickoffTurnId: 't', workerGeneration: 1,
-      proof: {
-        inputCommitted: { sessionId: 's', kickoffTurnId: 't', workerGeneration: 1, observedAt: NOW },
-        runtimeObserved: {
-          sessionId: 's', kickoffTurnId: 't', workerGeneration: 1, observedAt: NOW, model: 'gpt-5.6-sol',
-        },
-      },
-    }).state).toBe('succeeded');
+  it('round-trips a launch identity frozen on an hc target bot', () => {
+    const hcOperation = { ...operation(), launchIdentity: { ...identity, backendType: 'hc' as const } };
+    expect(parseDispatchLaunchOperation(hcOperation).launchIdentity.backendType).toBe('hc');
   });
 
   it('rejects requested/effective drift, unsupported identity, and invalid generations', () => {
@@ -302,10 +233,13 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('effective override does not satisfy requested override');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, cliId: 'traex' },
-    })).toThrow('Invalid literal value');
+    })).toThrow('invalid target-default topic launch');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, codexRpcInput: true },
-    })).toThrow('Invalid literal value');
+    })).toThrow('invalid target-default topic launch');
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, backendType: 'riff' },
+    })).toThrow('Invalid enum value');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), state: 'awaiting_proof', rootMessageId: 'r', targetSessionId: 's',
       kickoffTurnId: 't', workerGeneration: 0,
@@ -314,6 +248,51 @@ describe('dispatch launch versioned codecs', () => {
       ...operation(), state: 'awaiting_proof', rootMessageId: 'r', targetSessionId: 's',
       kickoffTurnId: 't', workerGeneration: Number.MAX_SAFE_INTEGER + 1,
     })).toThrow('less than or equal');
+  });
+
+  it('pins target-default invariants: null override requires a topic start without caller delegation', () => {
+    const topicKickoff = canonicalizeDispatchLaunchKickoff({
+      title: 'Task', brief: 'Do the work', sourceDisplay: 'Coordinator', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'om_root', workingDir: '/work' },
+    });
+    const defaultsOperation = {
+      ...operation(),
+      owner: 'target' as const,
+      kickoff: topicKickoff,
+      requestedOverride: null,
+      effectiveOverride: null,
+      launchIdentity: { ...identity, cliId: 'claude-code' as const },
+    };
+    expect(parseDispatchLaunchOperation(defaultsOperation)).toMatchObject({
+      requestedOverride: null, effectiveOverride: null,
+      launchIdentity: { cliId: 'claude-code' },
+    });
+
+    // A Claude identity is only legal on the target-default (null override) shape.
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, cliId: 'claude-code' },
+    })).toThrow('invalid target-default topic launch');
+    // Null override on a non-topic kickoff is rejected by the cross-field refine.
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), requestedOverride: null, effectiveOverride: null,
+    })).toThrow('invalid target-default topic launch');
+
+    const prepareRequest = {
+      schemaVersion: 1,
+      protocol: 'v1' as const,
+      dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: 'cli_target',
+      chatId: 'oc_chat',
+      kickoff: topicKickoff,
+      requestedOverride: null,
+      expiresAt: LATER,
+    };
+    expect(parseDispatchLaunchPrepareRequest(prepareRequest)).toMatchObject({ requestedOverride: null });
+    expect(() => parseDispatchLaunchPrepareRequest({
+      ...prepareRequest,
+      source: { ...prepareRequest.source, callerUnionId: 'on_delegated' },
+    })).toThrow('target defaults require a topic start without delegated caller identity');
   });
 
   it('enforces state-specific required and forbidden fields', () => {
@@ -386,6 +365,37 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('target identity mismatch');
   });
 
+  it('binds the topicStart root and directory to the kickoff digest', () => {
+    const topicStart = { rootMessageId: 'om_topic_root_0123456789', workingDir: '/workspace/project b' };
+    const kickoff = canonicalizeDispatchLaunchKickoff({
+      title: '话题任务', brief: 'Do the work', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+      topicStart,
+    });
+    const request = {
+      schemaVersion: 1, protocol: 'v1', dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 's', turnId: 't' },
+      targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff,
+      requestedOverride: { model: 'gpt-5.6-sol' }, expiresAt: LATER,
+    };
+    const parsed = parseDispatchLaunchPrepareRequest(request);
+    expect(parsed.kickoff.payload.topicStart).toEqual(topicStart);
+
+    const tamperedParse = (patch: Partial<typeof topicStart>) => () => parseDispatchLaunchPrepareRequest({
+      ...request,
+      kickoff: {
+        ...kickoff,
+        payload: { ...kickoff.payload, topicStart: { ...topicStart, ...patch } },
+      },
+    });
+    expect(tamperedParse({ workingDir: '/etc' })).toThrow('kickoff canonicalization mismatch');
+    expect(tamperedParse({ rootMessageId: 'om_other_root' })).toThrow('kickoff canonicalization mismatch');
+
+    expect(() => canonicalizeDispatchLaunchKickoff({
+      title: 't', brief: 'b', sourceDisplay: 's', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'not-an-om-id', workingDir: '/workspace/x' },
+    })).toThrow();
+  });
+
   it('validates prepare target binding, admission settlement and fork provenance', () => {
     const base = operation();
     expect(parseDispatchLaunchPrepareRequest({
@@ -418,15 +428,5 @@ describe('dispatch launch versioned codecs', () => {
       talkAuthorizationReceiptId: 'talk', quotaReceiptId: 'quota', workingDir: '/repo',
       capacityReservationId: 'slot', createdAt: NOW, committedAt: LATER,
     })).toThrow('authorized receipt must be unsettled');
-
-    expect(() => parseDispatchLaunchOverrideSnapshot({
-      schemaVersion: DISPATCH_LAUNCH_OVERRIDE_SCHEMA_VERSION,
-      provenanceId: 'provenance',
-      dispatchId: base.dispatchId,
-      inheritedFromDispatchId: base.dispatchId,
-      effective: base.effectiveOverride,
-      launchIdentity: identity,
-      createdAt: NOW,
-    })).toThrow('exactly one');
   });
 });

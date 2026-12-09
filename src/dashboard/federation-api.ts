@@ -28,6 +28,7 @@ import {
   setTeamBoardEntry,
 } from '../services/team-board-store.js';
 import { findMembershipByDelegationToken } from '../services/federation-membership-store.js';
+
 import { buildTeamRoster, type LiveBot } from '../services/team-roster.js';
 import { getDeploymentIdentity } from '../services/deployment-identity.js';
 import {
@@ -37,19 +38,12 @@ import {
   type TeamGroupOwnerTransferResult,
 } from './federated-group-core.js';
 import { addUsersToChatByUnionId } from '../services/groups-store.js';
-import { loadBotConfigs, registerBot, getBot } from '../bot-registry.js';
+import { ensureDashboardLarkClient } from './lark-client.js';
 
-/** Ensure a Lark client exists for larkAppId in THIS (dashboard) process, which
- *  has no bot registry — register on demand from bots.json (carries the secret).
- *  Used by delegate-add-owner so it can add a user via a specific local bot. */
+/** Ensure a Lark client exists for larkAppId in THIS (dashboard) process. The
+ * shared helper lazily registers new bots and refuses stale/invalid config. */
 function ensureLocalClient(larkAppId: string): boolean {
-  try { getBot(larkAppId); return true; } catch { /* not registered yet */ }
-  try {
-    const cfg = loadBotConfigs().find(c => c.larkAppId === larkAppId);
-    if (!cfg) return false;
-    registerBot(cfg);
-    return true;
-  } catch { return false; }
+  try { ensureDashboardLarkClient(larkAppId); return true; } catch { return false; }
 }
 
 const MAX_BOTS = 200;
@@ -117,6 +111,13 @@ function sanitizeBots(input: unknown): FederatedBot[] {
       botName: typeof r.botName === 'string' ? r.botName : r.larkAppId,
       cliId: typeof r.cliId === 'string' ? r.cliId : '',
       botUnionId: typeof r.botUnionId === 'string' ? r.botUnionId : undefined,
+      adminUnionIds: Array.isArray(r.adminUnionIds) && r.adminUnionIds.length > 0
+        && r.adminUnionIds.every(admin => typeof admin === 'string' && admin.startsWith('on_'))
+        ? [...new Set(r.adminUnionIds)] as string[] : undefined,
+      dispatchAdminUnionIds: r.dispatchAdminUnionIds === undefined ? undefined
+        : Array.isArray(r.dispatchAdminUnionIds)
+          && r.dispatchAdminUnionIds.every(admin => typeof admin === 'string' && admin.startsWith('on_'))
+          ? [...new Set(r.dispatchAdminUnionIds)] as string[] : [],
       capability: typeof r.capability === 'string' ? r.capability : null,
       hasTeamRole: !!r.hasTeamRole,
       // Preserve the remote's transport capability. ABSENT (pre-capability spoke)

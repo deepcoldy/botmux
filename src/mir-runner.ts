@@ -35,7 +35,13 @@ import {
   type MiramcpAutostartResult,
 } from './mir-local-runtime.js';
 import { normalizeMircliPrompt } from './mir-prompt.js';
+import { resolveMirRunnerTimeoutMs } from './mir-runner-config.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
+import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
+import { t } from './i18n/index.js';
+import { errorMessage } from './utils/error-message.js';
+import { createRunnerTerminal, parseRunnerFlags } from './runner-common.js';
 
 interface Args {
   sessionId: string;
@@ -43,11 +49,12 @@ interface Args {
   botOpenId?: string;
   locale?: string;
   mircliBin?: string;
+  noTransport?: boolean;
 }
 
 const output = new RunnerControlWriter();
+const { emitMarker, writeLine, prompt } = createRunnerTerminal(output);
 const DEFAULT_QUERY_TIMEOUT = '10m';
-const DEFAULT_RUNNER_TIMEOUT_MS = 12 * 60 * 1000;
 const MARKER_PREFIX = '::botmux-mir:';
 // Backend Claude-harness builtin tools that route to the cloud sandbox; mircli's
 // own local tools are the lowercase equivalents. Optionally hard-disallow these
@@ -57,34 +64,16 @@ const BUILTIN_SANDBOX_TOOLS = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'];
 
 function parseArgs(argv: string[]): Args {
   const out: Args = { sessionId: '' };
-  for (let i = 0; i < argv.length; i++) {
-    const key = argv[i];
-    const val = argv[i + 1];
-    if (key === '--session-id' && val !== undefined) { out.sessionId = val; i++; }
-    else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
-    else if (key === '--bot-open-id' && val !== undefined) { out.botOpenId = val; i++; }
-    else if (key === '--locale' && val !== undefined) { out.locale = val; i++; }
-    else if (key === '--mircli-bin' && val !== undefined) { out.mircliBin = val; i++; }
-  }
+  parseRunnerFlags(argv, out, {
+    '--session-id': 'sessionId',
+    '--bot-name': 'botName',
+    '--bot-open-id': 'botOpenId',
+    '--locale': 'locale',
+    '--mircli-bin': 'mircliBin',
+  });
+  out.noTransport = argv.includes('--no-transport');
   if (!out.sessionId) throw new Error('--session-id is required');
   return out;
-}
-
-function emitMarker(kind: string, payload: unknown): void {
-  output.marker(kind, payload);
-}
-
-function writeLine(text = ''): void {
-  output.line(text);
-}
-
-function prompt(): void {
-  output.display('› ');
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
 }
 
 function logMiramcpAutostart(result: MiramcpAutostartResult): void {
@@ -157,6 +146,14 @@ function runtimeSystemPrompt(): string {
     'Do not say the local MCP bridge is disconnected, that only a cloud sandbox is available, or that the operation is cancelled unless a concrete local tool invocation actually returned that error.',
     'If a local tool invocation fails, report the exact failed operation and error concisely, then stop or ask for the missing input.',
   );
+  if (!args.noTransport) {
+    const locale = args.locale === 'en' ? 'en' : 'zh';
+    lines.push(`Response formatting: ${t('ai.followup.feishu_safe_emphasis', undefined, locale)}`);
+    // #4068: the conditional no_local_addresses instruction line was removed
+    // with the prompt rule; address safety is owned by deterministic sanitization.
+  }
+  const larkPrompt = larkToolPromptFromEnv(args.locale);
+  if (larkPrompt) lines.push(larkPrompt);
   return [
     ...lines,
   ].join('\n');
@@ -243,25 +240,23 @@ class MircliClient {
 
       let stdout = '';
       let stderr = '';
-      const timeoutMs = Number(process.env.MIRCLI_RUNNER_TIMEOUT_MS || DEFAULT_RUNNER_TIMEOUT_MS);
-      const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? setTimeout(() => {
-          timedOut = true;
-          child.kill('SIGTERM');
-          setTimeout(() => { if (!closed) child.kill('SIGKILL'); }, 5_000).unref();
-        }, timeoutMs)
-        : undefined;
-      timer?.unref();
+      const timeoutMs = resolveMirRunnerTimeoutMs(process.env.MIRCLI_RUNNER_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGTERM');
+        setTimeout(() => { if (!closed) child.kill('SIGKILL'); }, 5_000).unref();
+      }, timeoutMs);
+      timer.unref();
 
       child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
       child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
       child.on('error', err => {
-        if (timer) clearTimeout(timer);
+        clearTimeout(timer);
         reject(new Error(`Failed to start mircli (${bin}): ${errorMessage(err)}. Install mircli (see the mir/mircli internal docs) or set MIRCLI_BIN.`));
       });
       child.on('close', (code, signal) => {
         closed = true;
-        if (timer) clearTimeout(timer);
+        clearTimeout(timer);
         const cleanStdout = stripAnsi(stdout).trim();
         const cleanStderr = stripAnsi(stderr).trim();
         if (code === 0) { resolve(cleanStdout || cleanStderr); return; }
@@ -374,6 +369,7 @@ function handleInput(data: Buffer): void {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   await client.ensureSession();
   writeLine('Mir CLI runner ready.');
   if (process.stdin.isTTY) process.stdin.setRawMode(true);

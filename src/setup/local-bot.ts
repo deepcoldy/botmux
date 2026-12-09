@@ -1,0 +1,225 @@
+import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
+import type { CliId } from '../adapters/cli/types.js';
+import type { CliLaunchMode } from '../core/cli-launch-mode.js';
+import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+
+/**
+ * Persisted local bots: a fleet entry with no Feishu app.
+ *
+ * `larkAppId` stays the historical daemon / dashboard / session key, but for
+ * these bots it is a stable local identity (`local_<slug>`), not a Feishu
+ * `cli_` app id. `apiOnly` is what actually turns Feishu transport off;
+ * `localIdentity` records that the id was minted for that purpose.
+ */
+export const LOCAL_BOT_ID_RE = /^local_[A-Za-z0-9._-]{1,80}$/;
+
+export function isLocalBotId(id: unknown): id is string {
+  return typeof id === 'string' && LOCAL_BOT_ID_RE.test(id);
+}
+
+/**
+ * Fleet `botmux start` must not call Feishu for these bots. A truthy but
+ * malformed `clientAssertion` does NOT qualify: the preflight rejects the entry
+ * (the daemon would fail config normalization later anyway) instead of silently
+ * skipping every structural check.
+ */
+export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown; clientAssertion?: unknown } | null | undefined): boolean {
+  if (bot?.apiOnly === true) return true;
+  return normalizeLarkClientAssertionConfig(bot?.clientAssertion) !== undefined;
+}
+
+export function allocateLocalBotId(displayName: string | undefined, taken: Iterable<string>): string {
+  const used = new Set(taken);
+  const base = slugForLocalId(displayName);
+  const first = `local_${base}`;
+  if (!used.has(first)) return first;
+  for (let n = 2; n < 1000; n++) {
+    const candidate = `local_${base}_${n}`;
+    if (!used.has(candidate) && isLocalBotId(candidate)) return candidate;
+  }
+  throw new Error('无法分配本地机器人 id');
+}
+
+/** Re-run allocation against the locked, latest fleet snapshot before an append. */
+export function reallocateLocalBotId<T extends {
+  larkAppId?: string;
+  displayName?: string;
+  name?: string;
+}>(record: T, taken: Iterable<string>): T & { larkAppId: string } {
+  return {
+    ...record,
+    larkAppId: allocateLocalBotId(record.displayName ?? record.name, taken),
+  };
+}
+
+export interface LocalBotDraft {
+  displayName?: string;
+  cliId: CliId;
+  wrapperCli?: string;
+  cliLaunchMode?: CliLaunchMode;
+  cliPathOverride?: string;
+  cliRuntime?: CliRuntimeConfig;
+  workingDir?: string;
+  defaultWorkingDir?: string;
+  model?: string;
+  backendType?: string;
+  lang?: string;
+  name?: string;
+  existingIds: Iterable<string>;
+}
+
+export interface LocalBotRecord {
+  larkAppId: string;
+  apiOnly: true;
+  localIdentity: true;
+  cliId: CliId;
+  displayName?: string;
+  name?: string;
+  wrapperCli?: string;
+  cliLaunchMode?: CliLaunchMode;
+  cliPathOverride?: string;
+  cliRuntime?: CliRuntimeConfig;
+  workingDir?: string;
+  defaultWorkingDir?: string;
+  model?: string;
+  backendType?: string;
+  lang?: 'zh' | 'en';
+}
+
+/** JSON object written to bots.json. No app secret and no Feishu owner. */
+export function buildLocalBotRecord(draft: LocalBotDraft): LocalBotRecord {
+  const displayName = draft.displayName?.trim() || undefined;
+  const larkAppId = allocateLocalBotId(displayName ?? draft.name, draft.existingIds);
+  const record: LocalBotRecord = {
+    larkAppId,
+    apiOnly: true,
+    localIdentity: true,
+    cliId: draft.cliId,
+  };
+  if (displayName) record.displayName = displayName;
+  if (draft.name?.trim()) record.name = draft.name.trim();
+  else if (displayName) record.name = displayName;
+  if (draft.wrapperCli) record.wrapperCli = draft.wrapperCli;
+  if (draft.cliLaunchMode) record.cliLaunchMode = draft.cliLaunchMode;
+  if (draft.cliPathOverride) record.cliPathOverride = draft.cliPathOverride;
+  if (draft.cliRuntime) record.cliRuntime = draft.cliRuntime;
+  if (draft.workingDir) record.workingDir = draft.workingDir;
+  if (draft.defaultWorkingDir) record.defaultWorkingDir = draft.defaultWorkingDir;
+  if (draft.model?.trim()) record.model = draft.model.trim();
+  if (draft.backendType) record.backendType = draft.backendType;
+  if (draft.lang === 'zh' || draft.lang === 'en') record.lang = draft.lang;
+  return record;
+}
+
+export interface FleetCredentialBot {
+  larkAppId?: string;
+  larkAppSecret?: string;
+  apiOnly?: boolean;
+  /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
+   *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
+  openApiBaseUrl?: string;
+  clientAssertion?: LarkClientAssertionConfig | null;
+}
+
+/**
+ * The credential half of `botmux start`. Local / apiOnly / keyless clientAssertion bots are skipped
+ * before any appSecret check or `tenant_access_token` call. A normal Feishu bot
+ * with a missing secret still fails closed. Network/unknown validation errors
+ * stay warnings (the daemon retries) and do not land in the returned list.
+ */
+export async function findInvalidFleetCredentials(
+  bots: FleetCredentialBot[],
+  opts: {
+    blockedBotIds?: ReadonlySet<string>;
+    validate: (
+      appId: string,
+      secret: string,
+      brand: 'feishu' | 'lark',
+      openApiBaseUrl?: string,
+    ) => Promise<{ ok: true } | { ok: false; error: string; message: string }>;
+    brandOf: (bot: FleetCredentialBot) => 'feishu' | 'lark';
+    warn?: (line: string) => void;
+  },
+): Promise<Array<{ appId: string; reason: string }>> {
+  const invalid: Array<{ appId: string; reason: string }> = [];
+  for (const bot of bots) {
+    if (!bot || typeof bot !== 'object' || Array.isArray(bot)) {
+      invalid.push({ appId: '(无效条目)', reason: 'bots.json 条目必须是对象' });
+      continue;
+    }
+    const rawAppId = typeof bot.larkAppId === 'string' ? bot.larkAppId : '';
+    const rawAppSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
+    if (rawAppId && opts.blockedBotIds?.has(rawAppId)) continue;
+    // appId is required for every real entry — including local/apiOnly/keyless
+    // bots — and must not carry whitespace: bot-registry passes raw strings to
+    // the daemon, so a padded id would resolve a different app.
+    if (!rawAppId.trim()) {
+      invalid.push({ appId: rawAppId.trim() || '(空 appId)', reason: 'larkAppId 缺失' });
+      continue;
+    }
+    if (rawAppId !== rawAppId.trim()) {
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId 包含首尾空白字符' });
+      continue;
+    }
+    // A present but unparseable clientAssertion fails the preflight here rather
+    // than skipping the whole record (and the appId/whitespace gates above).
+    const assertionConfig = normalizeLarkClientAssertionConfig(bot.clientAssertion);
+    if (bot.clientAssertion !== undefined && bot.clientAssertion !== null && !assertionConfig) {
+      invalid.push({
+        appId: rawAppId.trim(),
+        reason: 'clientAssertion 配置非法：必须是 { command: string, args?: string[] } 或 { tsp: { psm: string, ... } }',
+      });
+      continue;
+    }
+    // clientAssertion 的 OAuth/aud 链仅适配官方域名；自定义 OpenAPI 基址组合
+    // （含 brand env / 用户配置 / 平台默认层注入的有效域）尚未适配 oauthBaseUrl，
+    // 启动预检按有效域直接拒绝并给出可操作原因（R13/R14）。
+    const effectiveOpenApiOrigin = larkHosts(
+      normalizeBrand(opts.brandOf(bot)),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    ).openApi;
+    if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
+      invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
+      continue;
+    }
+    if (botSkipsFeishuCredentialCheck(bot)) continue;
+    if (!rawAppSecret.trim()) {
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 缺失' });
+      continue;
+    }
+    if (rawAppSecret !== rawAppSecret.trim()) {
+      // bot-registry passes raw strings to the daemon; reject leading/trailing
+      // whitespace instead of validating trimmed values that differ at runtime.
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppSecret 包含首尾空白字符' });
+      continue;
+    }
+    const verdict = await opts.validate(
+      rawAppId,
+      rawAppSecret,
+      opts.brandOf(bot),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    );
+    if (verdict.ok) continue;
+    if (verdict.error === 'invalid_credentials') {
+      invalid.push({ appId: rawAppId, reason: verdict.message });
+      continue;
+    }
+    opts.warn?.(`⚠️  [${rawAppId}] 启动前凭证验证未成功（${verdict.error}）: ${verdict.message}`);
+    opts.warn?.('   daemon 仍会启动；启动后 dispatcher 会自行重试。');
+  }
+  return invalid;
+}
+
+function slugForLocalId(displayName: string | undefined): string {
+  const ascii = (displayName ?? '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  const base = ascii || 'bot';
+  return isLocalBotId(`local_${base}`) ? base : 'bot';
+}

@@ -138,7 +138,8 @@ export function stripAllSchedulePreconditionMaterial(schedule: unknown): unknown
 }
 
 /** Drop `prompt` (business instructions), `workingDir` (repo/customer path),
- *  and every executable/authority-bearing precondition field from
+ *  the until-done completion note, the run-as identity fields, and every
+ *  executable/authority-bearing precondition field from
  *  `/api/schedules` rows for anonymous visitors. The supported list projection
  *  may carry only `hasPrecondition` / `preconditionEnabled`; source/path/script/
  *  ref/hash are stripped defensively even though authenticated management rows
@@ -152,13 +153,25 @@ export function redactSchedulesForPublic(schedules: unknown[]): unknown[] {
     const {
       prompt: _prompt,
       workingDir: _workingDir,
+      // Who a task runs as is personal data. Rows never carry it; strip it from
+      // event patches too in case a write path ever includes it.
+      ownerOpenId: _ownerOpenId,
+      ownerUnionId: _ownerUnionId,
+      runAsClaim: _runAsClaim,
       ...rest
     } = projected as Record<string, unknown>;
+    // An until-done completion note is free text the model wrote about the
+    // business result, as sensitive as the prompt; status/deadline stay.
+    if (rest.untilDone && typeof rest.untilDone === 'object') {
+      const { doneNote: _doneNote, ...untilDone } = rest.untilDone as Record<string, unknown>;
+      return { ...rest, untilDone };
+    }
     return rest;
   });
 }
 
 const PRIVATE_SESSION_FIELDS = new Set([
+  'workspace',
   'gitBranch',
   'riffAccessUrl',
   // Concrete distribution identity is operator configuration, not anonymous
@@ -166,6 +179,8 @@ const PRIVATE_SESSION_FIELDS = new Set([
   // sufficient for the existing fallback label.
   'runtimeId',
   'runtimeDisplayName',
+  'runtimeMode',
+  'qoderAvailableCommands',
   'previewUserText',
   'previewBotText',
   'previewUserFullText',
@@ -176,6 +191,9 @@ const PRIVATE_SESSION_FIELDS = new Set([
   // openTodos.items[].text 是从 CLI transcript 读出的任务明文，等同 preview 内容，
   // 匿名看板不得透传。整字段进黑名单（列归属靠运行态即可，匿名侧不显示 TODO 徽标）。
   'openTodos',
+  'turnReplyContexts',
+  'quoteTargetSenderIsBot',
+  'lastCallerOpenId',
 ]);
 
 /** The one field an AUTHENTICATED Workbench identity still does not get.
@@ -226,7 +244,7 @@ type SessionFieldFilter = (key: string) => boolean;
 /** Anonymous rule: named blacklist PLUS a `preview*` prefix sweep, so a future
  *  preview-prefixed field is private by default (fail-closed). */
 const isPrivateForAnonymous: SessionFieldFilter = key =>
-  PRIVATE_SESSION_FIELDS.has(key) || key.startsWith('preview');
+  key === 'modelPin' || PRIVATE_SESSION_FIELDS.has(key) || key.startsWith('preview');
 
 const isPrivateForWorkbench: SessionFieldFilter = key =>
   WORKBENCH_PRIVATE_SESSION_FIELDS.has(key);
@@ -237,13 +255,42 @@ function sessionFieldFilterFor(audience: SessionBoardAudience): SessionFieldFilt
   return audience === 'workbench' ? isPrivateForWorkbench : isPrivateForAnonymous;
 }
 
+function redactTurnDeliveryBlocks(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [turnId, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const block = entry as Record<string, unknown>;
+    const safe: Record<string, unknown> = {};
+    for (const key of ['at', 'dispatchAttempt', 'terminalStatus', 'resolvedAt', 'resolvedByHuman'] as const) {
+      if (block[key] !== undefined) safe[key] = block[key];
+    }
+    // Preserve only the resolved fact needed by status derivation, never the
+    // provider message id or human/result prose behind it.
+    if (typeof block.resolvedBy === 'string' && block.resolvedBy) safe.resolvedBy = 'redacted';
+    out[turnId] = safe;
+  }
+  return out;
+}
+
 function omitSessionFields(
   record: Record<string, unknown>,
   isPrivate: SessionFieldFilter,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
-    if (!isPrivate(key)) out[key] = value;
+    if (isPrivate(key)) continue;
+    if (key === 'turnDeliveryBlocks' && isPrivate === isPrivateForAnonymous) {
+      out[key] = redactTurnDeliveryBlocks(value);
+      continue;
+    }
+    // lastTurn.summary 是最终回复的正文第一行，等同 preview；结果和时间本身可以公开。
+    if (key === 'lastTurn' && isPrivate === isPrivateForAnonymous && value && typeof value === 'object') {
+      const { summary: _summary, ...turn } = value as Record<string, unknown>;
+      out[key] = turn;
+      continue;
+    }
+    out[key] = value;
   }
   return out;
 }
@@ -269,6 +316,15 @@ function projectSessionEvent(type: string, body: unknown, isPrivate: SessionFiel
       ...eventBody,
       patch: omitSessionFields(eventBody.patch as Record<string, unknown>, isPrivate),
     };
+  }
+  // Defense in depth for a frame the SSE stream already drops for these
+  // audiences. `senderOpenId` is a new per-turn identity; `chatId` says which
+  // group just finished. Management never reaches this branch.
+  if (type === 'turn.finished') {
+    const projected = { ...eventBody };
+    delete projected.senderOpenId;
+    delete projected.chatId;
+    return projected;
   }
   return body;
 }
@@ -318,10 +374,17 @@ export function redactSessionEventForPublic(type: string, body: unknown): unknow
 }
 
 /** 匿名只读面板不展示外部 Codex 活动、目标 Bot 或投递运行态,也不展示过载
- *  告警的目标 Bot / 收件人提示。 */
+ *  告警的目标 Bot / 收件人提示、机器人调度授权（群、控制管理员身份）与任务分配策略。 */
 export function redactSettingsForPublic(settings: unknown): unknown {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
   const source = settings as Record<string, unknown>;
-  const { codexNotifier: _privateNotifier, hostOverloadAlert: _privateOverload, ...publicSettings } = source;
+  // httpProxy may embed `user:pass@` credentials.
+  const {
+    codexNotifier: _privateNotifier, hostOverloadAlert: _privateOverload, httpProxy: _privateProxy,
+    larkOpenApiBaseUrls: _privateOpenApiBaseUrls,
+    scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting,
+    // Per-initiator execution limits contain app-scoped user/bot identities.
+    executionConcurrency: _privateExecutionConcurrency, ...publicSettings
+  } = source;
   return publicSettings;
 }

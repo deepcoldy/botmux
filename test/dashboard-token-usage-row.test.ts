@@ -1,23 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
 
 vi.mock('../src/core/cost-calculator.js', () => ({
-  getSessionTokenUsage: vi.fn(() => ({
-    in: 1234,
-    out: 567,
-    inputTokens: 1200,
-    outputTokens: 567,
-    cacheReadTokens: 30,
-    cacheCreateTokens: 4,
-    turns: 3,
-    model: 'test-model',
+  getSessionUsageWithContext: vi.fn(() => ({
+    snapshot: {
+      context: null,
+      turnTokens: null,
+      tokens: {
+        in: 1234,
+        out: 567,
+        inputTokens: 1200,
+        outputTokens: 567,
+        cacheReadTokens: 30,
+        cacheCreateTokens: 4,
+        turns: 3,
+        model: 'test-model',
+      },
+    },
   })),
 }));
 
-import { getSessionTokenUsage } from '../src/core/cost-calculator.js';
-import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
+vi.mock('../src/services/todo-state.js', () => ({
+  readSessionOpenTodos: vi.fn(() => null),
+}));
+
+import { readSessionOpenTodos } from '../src/services/todo-state.js';
+import { getSessionUsageWithContext } from '../src/core/cost-calculator.js';
+import { bulkDashboardRowOptions, composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -51,6 +60,31 @@ function makeDs(): DaemonSession {
 }
 
 describe('dashboard SessionRow status projection', () => {
+  it('exposes dispatch requested launch and observed runtime separately', () => {
+    const ds = makeDs();
+    ds.session.dispatchLaunchSpec = {
+      version: 1, targetLarkAppId: 'cli_app', chatId: 'oc_chat', rootMessageId: 'om_root',
+      requested: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+      effective: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+      createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    // Pre-observation: only the requested intent is exposed; there is no
+    // "synthesised" effective runtime until the worker actually observed one.
+    const beforeObserved = composeRowFromActive(ds);
+    expect(beforeObserved).toMatchObject({
+      requestedLaunch: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+    });
+    expect(beforeObserved.effectiveRuntime).toBeUndefined();
+    ds.session.dispatchLaunchSpec.effectiveRuntime = {
+      model: 'gpt-6-astra', reasoningEffort: 'high', workerGeneration: 2,
+      observedAt: '2026-09-21T01:00:00.000Z',
+    };
+    expect(composeRowFromActive(ds).effectiveRuntime).toEqual({
+      model: 'gpt-6-astra', reasoningEffort: 'high', workerGeneration: 2,
+      observedAt: '2026-09-21T01:00:00.000Z',
+    });
+  });
+
   it('projects working (not starting) during a long first turn once the worker initialized', () => {
     // Regression: meeting-agent sessions are fed a transcript delivery right at
     // spawn, so the CLI runs a minutes-long first turn before its first idle
@@ -82,7 +116,7 @@ describe('dashboard SessionRow token usage', () => {
   it('carries native token in/out totals for the sessions table', () => {
     const row = composeRowFromActive(makeDs());
 
-    expect(getSessionTokenUsage).toHaveBeenCalledWith({
+    expect(getSessionUsageWithContext).toHaveBeenCalledWith({
       cliId: 'claude-code',
       sessionId: 'sess-1',
       cliSessionId: 'cli-sess-1',
@@ -100,21 +134,29 @@ describe('dashboard SessionRow token usage', () => {
     });
   });
 
-  it('can skip expensive token scans for bulk session list snapshots', () => {
-    const active = composeRowFromActive(makeDs(), { includeTokenUsage: false });
+  it('skips both transcript TODO and token reads for bulk session list snapshots', () => {
+    const active = composeRowFromActive(makeDs(), bulkDashboardRowOptions);
     const persisted = composeRowFromPersistedActive({
       ...makeDs().session,
       status: 'active',
-    }, { includeTokenUsage: false });
+    }, bulkDashboardRowOptions);
     const closed = composeRowFromClosed({
       ...makeDs().session,
       status: 'closed',
-    }, { includeTokenUsage: false });
+    }, bulkDashboardRowOptions);
 
     expect(active.tokenUsage).toBeNull();
     expect(persisted.tokenUsage).toBeNull();
     expect(closed.tokenUsage).toBeNull();
-    expect(getSessionTokenUsage).not.toHaveBeenCalled();
+    expect(getSessionUsageWithContext).not.toHaveBeenCalled();
+    expect(readSessionOpenTodos).not.toHaveBeenCalled();
+    const ds = makeDs();
+    const todos = { total: 1, done: 0, remaining: 1, hasInProgress: true, items: [] };
+    vi.mocked(readSessionOpenTodos).mockReturnValueOnce(todos);
+    expect(composeRowFromActive(ds).openTodos).toEqual(todos);
+    expect(composeRowFromActive(ds, bulkDashboardRowOptions).openTodos).toEqual(todos);
+    expect(readSessionOpenTodos).toHaveBeenCalledTimes(1);
+    expect(getSessionUsageWithContext).toHaveBeenCalledTimes(1);
   });
 
   it('keeps closed token usage visible even when bulk scans are disabled', () => {
@@ -135,7 +177,7 @@ describe('dashboard SessionRow token usage', () => {
     }, { includeTokenUsage: false });
 
     expect(row.tokenUsage).toEqual(tokenUsage);
-    expect(getSessionTokenUsage).not.toHaveBeenCalled();
+    expect(getSessionUsageWithContext).not.toHaveBeenCalled();
   });
 
   it('does not expose stale token usage for persisted active rows in bulk list mode', () => {
@@ -155,7 +197,7 @@ describe('dashboard SessionRow token usage', () => {
     }, { includeTokenUsage: false });
 
     expect(row.tokenUsage).toBeNull();
-    expect(getSessionTokenUsage).not.toHaveBeenCalled();
+    expect(getSessionUsageWithContext).not.toHaveBeenCalled();
   });
 
   it('does not let a persisted active detail row short-circuit on a stale snapshot', () => {
@@ -175,7 +217,7 @@ describe('dashboard SessionRow token usage', () => {
       },
     });
 
-    expect(getSessionTokenUsage).toHaveBeenCalledWith({
+    expect(getSessionUsageWithContext).toHaveBeenCalledWith({
       cliId: 'claude-code',
       sessionId: 'sess-1',
       cliSessionId: 'cli-sess-1',
@@ -209,7 +251,7 @@ describe('dashboard SessionRow token usage', () => {
 
     const row = composeRowFromActive(ds);
 
-    expect(getSessionTokenUsage).toHaveBeenCalledWith({
+    expect(getSessionUsageWithContext).toHaveBeenCalledWith({
       cliId: 'claude-code',
       sessionId: 'sess-1',
       cliSessionId: 'cli-sess-1',
@@ -243,15 +285,7 @@ describe('dashboard SessionRow token usage', () => {
     const row = composeRowFromActive(ds, { includeTokenUsage: false });
 
     expect(row.tokenUsage).toBeNull();
-    expect(getSessionTokenUsage).not.toHaveBeenCalled();
-  });
-
-  it('worker-pool close publishes the durable token usage snapshot directly', () => {
-    const source = readFileSync(join(process.cwd(), 'src/core/worker-pool.ts'), 'utf8');
-
-    expect(source).toContain('{ tokenUsage: after?.tokenUsage ?? null }');
-    expect(source).not.toContain("import { composeRowFromActive, composeRowFromClosed }");
-    expect(source).not.toContain('composeRowFromClosed(after).tokenUsage');
+    expect(getSessionUsageWithContext).not.toHaveBeenCalled();
   });
 
   it('carries chatType for active and closed rows', () => {

@@ -163,11 +163,11 @@ describe('parseBotConfigsFromText · customPassthroughCommands', () => {
     expect(cfg.customPassthroughCommands).toEqual(['/status', '/export']);
   });
 
-  it('drops malformed entries (spaces, bad chars, non-strings)', () => {
+  it('joins internal whitespace with "-" and drops bad chars / non-strings', () => {
     const [cfg] = parseBotConfigsFromText(
-      JSON.stringify([{ ...base, customPassthroughCommands: ['/ok-cmd', '/bad cmd', '/!nope', 42, '/UPPER:lower'] }]),
+      JSON.stringify([{ ...base, customPassthroughCommands: ['/ok-cmd', '/Ultra Goal', '/bad@cmd', 42, '/UPPER:lower'] }]),
     );
-    expect(cfg.customPassthroughCommands).toEqual(['/ok-cmd', '/upper:lower']);
+    expect(cfg.customPassthroughCommands).toEqual(['/ok-cmd', '/ultra-goal', '/upper:lower']);
   });
 
   it('is undefined when unset or all-invalid', () => {
@@ -175,5 +175,28 @@ describe('parseBotConfigsFromText · customPassthroughCommands', () => {
     expect(a.customPassthroughCommands).toBeUndefined();
     const [b] = parseBotConfigsFromText(JSON.stringify([{ ...base, customPassthroughCommands: ['  ', '/!@#'] }]));
     expect(b.customPassthroughCommands).toBeUndefined();
+  });
+});
+
+describe('parseBotConfigsFromText · disabledPassthroughCommands', () => {
+  const base = { larkAppId: 'cli_x', larkAppSecret: 's' };
+
+  it('normalizes with SLASH_COMMAND_SHAPE: lowercases, prepends "/", joins spaces, dedupes, drops junk', () => {
+    const [cfg] = parseBotConfigsFromText(
+      JSON.stringify([{
+        ...base,
+        disabledPassthroughCommands: ['Usage', '/DIFF', '/usage', '/Ultra Goal', '/foo:bar', '/1cmd', '/bad@cmd', 42],
+      }]),
+    );
+    expect(cfg.disabledPassthroughCommands).toEqual(['/usage', '/diff', '/ultra-goal', '/foo:bar', '/1cmd']);
+  });
+
+  it('is undefined when unset, empty, or all-invalid (backward compatible)', () => {
+    const [a] = parseBotConfigsFromText(JSON.stringify([{ ...base }]));
+    expect(a.disabledPassthroughCommands).toBeUndefined();
+    const [b] = parseBotConfigsFromText(JSON.stringify([{ ...base, disabledPassthroughCommands: [] }]));
+    expect(b.disabledPassthroughCommands).toBeUndefined();
+    const [c] = parseBotConfigsFromText(JSON.stringify([{ ...base, disabledPassthroughCommands: ['  ', '/!@#'] }]));
+    expect(c.disabledPassthroughCommands).toBeUndefined();
   });
 });

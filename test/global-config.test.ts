@@ -1,23 +1,35 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   clearWorkerConfig,
+  configuredProtectedMcpEnvKeys,
   GROUP_NAME_PREFIX_MAX_LENGTH,
   globalVcMeetingAgentListenerBotAppId,
   globalConfigPath,
+  globalTerminalEffortWritebackConfigLive,
+  installGlobalConfigReadSnapshot,
   isGlobalVcMeetingAgentEnabled,
   invalidateGlobalConfigCache,
+  isMultiTopicOrchestrationEnabled,
+  isDispatchTaskTreeCardEnabled,
   isWorkflowFeatureEnabled,
   mergeDashboardConfig,
   mergeGlobalConfig,
+  normalizeGlobalConfig,
+  paneSwitchEnv,
   mergeWorkerConfig,
   readGlobalConfig,
+  readGlobalTaskRoutingConfigLive,
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
+  writeScheduleBotGrantConfig,
+  ignoredScheduleBotGrantCount,
 } from '../src/global-config.js';
 import { resolveCodexNotifierConfig } from '../src/features/codex-notifier/config.js';
+import { protectedMcpIsolationPolicy } from '../src/core/protected-mcp-capabilities.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 describe('global dashboard config', () => {
   let home: string;
@@ -25,13 +37,93 @@ describe('global dashboard config', () => {
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'botmux-global-config-'));
     vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(home, 'config.json'));
+    vi.stubEnv('BOTS_CONFIG', join(home, 'bots.json'));
     vi.stubEnv('BOTMUX_WORKFLOW_ENABLED', '');
+    vi.stubEnv('BOTMUX_MULTI_TOPIC_ENABLED', '');
     mkdirSync(dirname(globalConfigPath()), { recursive: true });
+  });
+
+  it.each([
+    [{ volcengine: null }, { volcengine: null }],
+    [{ volcengine: { mode: 'typo' }, asr: { enabled: true } }, { volcengine: null, asr: { enabled: true } }],
+    [{ engine: 'volcengine', volcengine: { mode: 'agent-plan', apiKey: ' P ' } },
+      { engine: 'volcengine', volcengine: { mode: 'agent-plan', apiKey: 'P' } }],
+    [{ volcengine: { apiKey: '' } }, { volcengine: { apiKey: '' } }],
+    [{ rate: 1.2 }, { rate: 1.2 }],
+    [{ speaker: 'custom' }, { speaker: 'custom' }],
+  ])('retains Volcengine denial and scalar overrides on disk, row %#', (voice, expected) => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ voice }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().voice).toEqual(expected);
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['botmux：', 'botmux：'],
+    ['[BotMux] ', '[BotMux] '],
+    ['🧰'.repeat(24), '🧰'.repeat(24)],
+    [' ', undefined],
+    ['bad\nlabel', undefined],
+    ['x'.repeat(25), undefined],
+    ['bad\ud800label', undefined],
+    [true, undefined],
+  ])('reads the global Codex App title prefix without changing separators, row %#', (value, expected) => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ codexAppTitlePrefix: value, lang: 'zh' }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig()).toMatchObject({ lang: 'zh' });
+    expect(readGlobalConfig().codexAppTitlePrefix).toBe(expected);
+  });
+
+  it('defaults terminal effort writeback off and preserves unrelated keys when toggled', () => {
+    expect(readGlobalConfig().dashboard?.terminalEffortWriteback === true).toBe(false);
+    mergeGlobalConfig({ dashboard: { publicReadOnly: false, noVisibleOutputHint: true } });
+    const enabled = mergeDashboardConfig({ terminalEffortWriteback: true });
+    expect(enabled).toMatchObject({ terminalEffortWriteback: true, terminalEffortWritebackEpoch: 1,
+      publicReadOnly: false, noVisibleOutputHint: true });
+    expect(enabled.terminalEffortWritebackEnabledAtMs).toBeGreaterThan(0);
+    mergeDashboardConfig({ terminalEffortWriteback: false });
+    const again = mergeDashboardConfig({ terminalEffortWriteback: true });
+    expect(again.terminalEffortWritebackEpoch).toBe(3);
+    expect(mergeDashboardConfig({ terminalEffortWriteback: true }).terminalEffortWritebackEpoch).toBe(3);
+    expect(globalTerminalEffortWritebackConfigLive()).toMatchObject({ enabled: true, epoch: 3 });
+    mergeDashboardConfig({ terminalEffortWriteback: false });
+    mergeDashboardConfig({ terminalEffortWriteback: true });
+    expect(globalTerminalEffortWritebackConfigLive()).toMatchObject({ enabled: true, epoch: 5 });
+  });
+
+  it('round-trips model queue notification while preserving other dashboard preferences', () => {
+    expect(readGlobalConfig().dashboard?.modelQueueNotify === true).toBe(false);
+    mergeDashboardConfig({ publicReadOnly: true, modelQueueNotify: true });
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toMatchObject({ publicReadOnly: true, modelQueueNotify: true });
+    mergeDashboardConfig({ modelQueueNotify: false });
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toMatchObject({ publicReadOnly: true, modelQueueNotify: false });
+  });
+
+  it('ignores non-boolean model queue notification on disk and keeps the default off', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ dashboard: { modelQueueNotify: 'true' } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard?.modelQueueNotify === true).toBe(false);
+  });
+
+  it('keeps unrelated settings and the kill switch when meeting policy is malformed', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ lang: 'zh', vcMeetingAgent: { enabled: false, listenerPolicy: { rawMessages: 'false' } } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().vcMeetingAgent).toEqual({ enabled: false, listenerPolicy: { rawMessages: false, finalSummary: false, allowSummarySharing: false } });
+  });
+
+  it('round-trips global meeting listener defaults without changing consumer selection', () => {
+    const listenerPolicy = { rawMessages: false, finalSummary: true, allowSummarySharing: true };
+    writeFileSync(globalConfigPath(), JSON.stringify({ vcMeetingAgent: { enabled: true, listenerPolicy } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().vcMeetingAgent).toEqual({ enabled: true, listenerPolicy });
   });
 
   it('reads only boolean dashboard settings', () => {
@@ -51,6 +143,316 @@ describe('global dashboard config', () => {
     });
   });
 
+  it('validates idle auto-compaction dashboard settings', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: {
+        autoCompactEnabled: true,
+        autoCompactThreshold: 75.4,
+      },
+    }));
+    invalidateGlobalConfigCache();
+
+    expect(readGlobalConfig().dashboard).toEqual({
+      autoCompactEnabled: true,
+      autoCompactThreshold: 75,
+    });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { autoCompactEnabled: false, autoCompactThreshold: 101 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: false });
+  });
+
+  it('uses an absolute operator-provided global config path', () => {
+    const shared = join(home, 'control', 'config.json');
+    mkdirSync(dirname(shared), { recursive: true });
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', shared);
+    writeFileSync(shared, JSON.stringify({ repoPickerMode: 'repos' }));
+    invalidateGlobalConfigCache();
+    expect(globalConfigPath()).toBe(shared);
+    expect(readGlobalConfig().repoPickerMode).toBe('repos');
+  });
+
+  it('rejects a relative operator-provided global config path', () => {
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', 'control/config.json');
+    expect(() => globalConfigPath()).toThrow(/must be absolute/);
+  });
+
+  it('reads protected MCP capabilities from machine-wide config with writes default-off', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      protectedMcpCapabilities: {
+        'fixture.secret.v1': {
+          allowedPluginIds: ['fixture-plugin', 'fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/mcp-secret' },
+          principal: 'verified-human-email',
+          containmentProfile: 'local-stdio-secret-v1',
+          isolation: {
+            protectedHomePaths: ['.fixture-credential', '.fixture-credential'],
+            redactEnv: ['FIXTURE_TOKEN', 'FIXTURE_TOKEN'],
+          },
+        },
+      },
+    }));
+    invalidateGlobalConfigCache();
+
+    expect(readGlobalConfig().protectedMcpCapabilities).toEqual({
+      'fixture.secret.v1': {
+        enabled: false,
+        allowedPluginIds: ['fixture-plugin'],
+        secret: { source: 'file', path: '.secrets/mcp-secret' },
+        principal: 'verified-human-email',
+        containmentProfile: 'local-stdio-secret-v1',
+        isolation: {
+          protectedHomePaths: ['.fixture-credential'],
+          redactEnv: ['FIXTURE_TOKEN'],
+        },
+      },
+    });
+  });
+
+  it('accepts the fixed egress-guard containment profile in machine-wide config', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      protectedMcpCapabilities: {
+        'fixture.actor-write.v1': {
+          enabled: false,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/mcp-secret' },
+          principal: 'verified-human-email',
+          containmentProfile: 'local-stdio-secret-egress-guard-v1',
+        },
+      },
+    }));
+    invalidateGlobalConfigCache();
+
+    expect(readGlobalConfig().protectedMcpCapabilities).toEqual({
+      'fixture.actor-write.v1': {
+        enabled: false,
+        allowedPluginIds: ['fixture-plugin'],
+        secret: { source: 'file', path: '.secrets/mcp-secret' },
+        principal: 'verified-human-email',
+        containmentProfile: 'local-stdio-secret-egress-guard-v1',
+      },
+    });
+  });
+
+  it('drops malformed protected MCP capability entries without widening access', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      protectedMcpCapabilities: {
+        '../escape': {
+          enabled: true,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/mcp-secret' },
+          containmentProfile: 'local-stdio-secret-v1',
+        },
+        'fixture.absolute-path.v1': {
+          enabled: true,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/mcp-secret' },
+          containmentProfile: 'local-stdio-secret-v1',
+          isolation: { protectedHomePaths: ['/tmp/credential'] },
+        },
+        'fixture.bad-env.v1': {
+          enabled: true,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'env', name: 'BAD-NAME' },
+          containmentProfile: 'local-stdio-secret-v1',
+        },
+        'fixture.unknown-profile.v1': {
+          enabled: true,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/mcp-secret' },
+          containmentProfile: 'operator-composed-profile',
+        },
+      },
+    }));
+    invalidateGlobalConfigCache();
+
+    expect(readGlobalConfig().protectedMcpCapabilities).toBeUndefined();
+  });
+
+  it('drops protected MCP capability records whose enabled flag is not boolean', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      protectedMcpCapabilities: {
+        'fixture.string-enabled.v1': {
+          enabled: 'true',
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/string-secret' },
+          isolation: { redactEnv: ['FIXTURE_STRING_SECRET'] },
+          containmentProfile: 'local-stdio-secret-v1',
+        },
+        'fixture.numeric-enabled.v1': {
+          enabled: 1,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/numeric-secret' },
+          isolation: { redactEnv: ['FIXTURE_NUMERIC_SECRET'] },
+          containmentProfile: 'local-stdio-secret-v1',
+        },
+        'fixture.boolean-enabled.v1': {
+          enabled: false,
+          allowedPluginIds: ['fixture-plugin'],
+          secret: { source: 'file', path: '.secrets/boolean-secret' },
+          isolation: { redactEnv: ['FIXTURE_BOOLEAN_SECRET'] },
+          containmentProfile: 'local-stdio-secret-v1',
+        },
+      },
+    }));
+    invalidateGlobalConfigCache();
+
+    expect(readGlobalConfig().protectedMcpCapabilities).toEqual({
+      'fixture.boolean-enabled.v1': {
+        enabled: false,
+        allowedPluginIds: ['fixture-plugin'],
+        secret: { source: 'file', path: '.secrets/boolean-secret' },
+        isolation: { redactEnv: ['FIXTURE_BOOLEAN_SECRET'] },
+        containmentProfile: 'local-stdio-secret-v1',
+      },
+    });
+    expect(configuredProtectedMcpEnvKeys()).toEqual([
+      'FIXTURE_STRING_SECRET',
+      'FIXTURE_NUMERIC_SECRET',
+      'FIXTURE_BOOLEAN_SECRET',
+    ]);
+  });
+
+  it('commits protected MCP env keys only after the complete candidate is accepted', () => {
+    const capability = (redactEnv: string) => ({
+      allowedPluginIds: ['fixture-plugin'],
+      secret: { source: 'file', path: '.secrets/mcp-secret' },
+      containmentProfile: 'local-stdio-secret-v1',
+      isolation: { redactEnv: [redactEnv] },
+    });
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      lang: 'en',
+      executionConcurrency: { enabled: true, totalPerBot: 1 },
+      protectedMcpCapabilities: { accepted: capability('ACCEPTED_SECRET') },
+    }));
+    invalidateGlobalConfigCache();
+    const accepted = readGlobalConfig({ fresh: true });
+    expect(configuredProtectedMcpEnvKeys()).toEqual(['ACCEPTED_SECRET']);
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      lang: 'zh',
+      executionConcurrency: { enabled: true, totalPerBot: -1 },
+      protectedMcpCapabilities: { rejected: capability('REJECTED_SECRET') },
+    }));
+    invalidateGlobalConfigCache();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(readGlobalConfig({ fresh: true })).toEqual(accepted);
+      expect(configuredProtectedMcpEnvKeys()).toEqual(['ACCEPTED_SECRET']);
+      expect(() => readGlobalConfig({ strict: true, fresh: true })).toThrow();
+      expect(configuredProtectedMcpEnvKeys()).toEqual(['ACCEPTED_SECRET']);
+    } finally {
+      warn.mockRestore();
+    }
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      lang: 'zh',
+      executionConcurrency: { enabled: true, totalPerBot: 2 },
+      protectedMcpCapabilities: { next: capability('NEXT_SECRET') },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig({ fresh: true })).toMatchObject({
+      lang: 'zh',
+      executionConcurrency: { enabled: true, totalPerBot: 2 },
+    });
+    expect(configuredProtectedMcpEnvKeys()).toEqual(['NEXT_SECRET']);
+  });
+
+  it.skipIf(process.platform === 'win32')('strict reads fail closed when an existing config cannot be traversed', () => {
+    const path = globalConfigPath();
+    writeFileSync(path, JSON.stringify({ lang: 'zh' }), { mode: 0o600 });
+    chmodSync(home, 0);
+    let cacheDir: string | undefined;
+    try {
+      if (process.getuid?.() !== 0) {
+        let readCode: string | undefined;
+        try { readFileSync(path, 'utf8'); } catch (error) { readCode = (error as NodeJS.ErrnoException).code; }
+        expect({ exists: existsSync(path), readCode }).toEqual({ exists: false, readCode: 'EACCES' });
+        let strictCode: string | undefined;
+        let value: unknown;
+        try { value = readGlobalConfig({ strict: true, fresh: true }); }
+        catch (error) { strictCode = (error as NodeJS.ErrnoException).code; }
+        expect(value).toBeUndefined();
+        expect(strictCode).toBe('EACCES');
+      } else {
+        // Root bypasses mode bits, so perform the real filesystem reads in a
+        // dropped-privilege child. TSX needs a cache that child can traverse.
+        cacheDir = mkdtempSync('/tmp/botmux-global-config-tsx-');
+        chmodSync(cacheDir, 0o777);
+        const moduleUrl = new URL('../src/global-config.ts', import.meta.url).href;
+        const child = spawnSyncTsEvalWithRepoImports(`
+          import { existsSync, readFileSync } from 'node:fs';
+          const path = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+          let readCode;
+          try { readFileSync(path, 'utf8'); } catch (error) { readCode = error.code; }
+          const globalConfig = await import(${JSON.stringify(moduleUrl)});
+          let value;
+          let strictCode;
+          try { value = globalConfig.readGlobalConfig({ strict: true, fresh: true }); }
+          catch (error) { strictCode = error.code; }
+          console.log(JSON.stringify({ exists: existsSync(path), readCode, value, strictCode }));
+        `, {
+          encoding: 'utf8',
+          env: { ...process.env, BOTMUX_GLOBAL_CONFIG_FILE: path, TMPDIR: cacheDir, HOME: cacheDir, USERPROFILE: cacheDir },
+          uid: 65534,
+          gid: 65534,
+        });
+        expect(child.error).toBeUndefined();
+        expect(child.status, String(child.stderr)).toBe(0);
+        const report = JSON.parse(String(child.stdout).trim()) as {
+          exists?: boolean;
+          readCode?: string;
+          value?: unknown;
+          strictCode?: string;
+        };
+        expect(report).toMatchObject({ exists: false, readCode: 'EACCES', strictCode: 'EACCES' });
+        expect(report.value).toBeUndefined();
+      }
+    } finally {
+      chmodSync(home, 0o700);
+      if (cacheDir) {
+        chmodSync(cacheDir, 0o700);
+        rmSync(cacheDir, { recursive: true, force: true });
+      }
+    }
+
+    // Only ENOENT is an empty first-read document; this control must stay valid.
+    rmSync(path);
+    expect(readGlobalConfig({ strict: true, fresh: true })).toEqual({});
+  });
+
+  it('keeps matching protected MCP isolation active while the capability is disabled', () => {
+    const config = {
+      'fixture.secret.v1': {
+        enabled: false,
+        allowedPluginIds: ['fixture-plugin'],
+        secret: { source: 'file' as const, path: '.secrets/mcp-secret' },
+        containmentProfile: 'local-stdio-secret-v1' as const,
+        isolation: {
+          protectedHomePaths: ['.fixture-credential'],
+          redactEnv: ['FIXTURE_TOKEN'],
+        },
+      },
+    };
+
+    expect(protectedMcpIsolationPolicy(['fixture-plugin'], config)).toEqual({
+      protectedHomePaths: ['.secrets/mcp-secret', '.fixture-credential'],
+      redactEnv: ['FIXTURE_TOKEN'],
+    });
+    expect(protectedMcpIsolationPolicy(['other-plugin'], config)).toEqual({
+      protectedHomePaths: ['.secrets/mcp-secret'],
+      redactEnv: [],
+    });
+  });
+
+  it('rejects an uncoordinated global config write in primary mode', () => {
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    expect(() => mergeGlobalConfig({ repoPickerMode: 'repos' }))
+      .toThrow('durable_config_coordinator_required');
+  });
+
   it('drops invalid dashboard.localCliOpenMode values', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       dashboard: {
@@ -68,6 +470,35 @@ describe('global dashboard config', () => {
     }));
 
     expect(readGlobalConfig().dashboard).toEqual({ chatBotDiscovery: false });
+  });
+
+  it('reads a MiniMax voice engine configuration', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      voice: {
+        engine: 'minimax',
+        speaker: 'voice-id',
+        minimax: { apiKey: 'key', model: 'speech-2.8-hd', region: 'cn' },
+      },
+    }));
+    invalidateGlobalConfigCache();
+
+    expect(readGlobalConfig().voice).toEqual({
+      engine: 'minimax',
+      speaker: 'voice-id',
+      minimax: { apiKey: 'key', model: 'speech-2.8-hd', region: 'cn' },
+    });
+  });
+
+  it('sanitizes a mistyped MiniMax region instead of routing on it', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      voice: { engine: 'minimax', minimax: { apiKey: 'key', region: 'cnn' } },
+    }));
+    invalidateGlobalConfigCache();
+
+    // 'cnn' 既不是 'cn' 也不是 'global'：丢弃该字段（适配器兜底 global），
+    // 而不是把脏值原样保留、静默打到海外端点。
+    expect(readGlobalConfig().voice?.minimax).toEqual({ apiKey: 'key' });
+    expect(readGlobalConfig().voice?.minimax?.region).toBeUndefined();
   });
 
   it('reads dashboard.noVisibleOutputHint as a boolean (on)', () => {
@@ -106,18 +537,6 @@ describe('global dashboard config', () => {
     });
   });
 
-  it('reads the review-only legacy spec as source/ref for compatibility', () => {
-    writeFileSync(globalConfigPath(), JSON.stringify({
-      dashboard: { herdrTraexPlugin: { enabled: true, spec: ' owner/repo#tag ' } },
-    }));
-
-    expect(readGlobalConfig().dashboard?.herdrTraexPlugin).toEqual({
-      enabled: true,
-      source: 'owner/repo',
-      ref: 'tag',
-    });
-  });
-
   it('reads repoPickerMode as a top-level global enum', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       repoPickerMode: 'repos',
@@ -127,6 +546,22 @@ describe('global dashboard config', () => {
     }));
 
     expect(readGlobalConfig().repoPickerMode).toBe('repos');
+  });
+
+  it('reads worktreeRoot as a trimmed absolute or ~/-prefixed path', () => {
+    for (const worktreeRoot of ['/data00/worktrees', '~/wts']) {
+      writeFileSync(globalConfigPath(), JSON.stringify({ worktreeRoot: ` ${worktreeRoot} ` }));
+      invalidateGlobalConfigCache();
+      expect(readGlobalConfig().worktreeRoot).toBe(worktreeRoot);
+    }
+  });
+
+  it('ignores relative or non-string worktreeRoot values', () => {
+    for (const worktreeRoot of ['wts', '~other/wts', '   ', 42]) {
+      writeFileSync(globalConfigPath(), JSON.stringify({ worktreeRoot }));
+      invalidateGlobalConfigCache();
+      expect(readGlobalConfig().worktreeRoot).toBeUndefined();
+    }
   });
 
   it('preserves separator whitespace in groupNamePrefix', () => {
@@ -260,6 +695,27 @@ describe('global dashboard config', () => {
     expect(isWorkflowFeatureEnabled()).toBe(false);
     vi.stubEnv('BOTMUX_WORKFLOW_ENABLED', '');
     expect(isWorkflowFeatureEnabled()).toBe(true); // blank ⇒ fall through to config (enabled)
+  });
+
+  it('multi-topic orchestration defaults ON and supports config/env opt-out', () => {
+    expect(isMultiTopicOrchestrationEnabled()).toBe(true);
+    expect(readGlobalConfig().multiTopic).toBeUndefined();
+
+    mergeGlobalConfig({ multiTopic: { enabled: false } });
+    expect(readGlobalConfig().multiTopic).toEqual({ enabled: false });
+    expect(isMultiTopicOrchestrationEnabled()).toBe(false);
+
+    vi.stubEnv('BOTMUX_MULTI_TOPIC_ENABLED', 'true');
+    expect(isMultiTopicOrchestrationEnabled()).toBe(true);
+    vi.stubEnv('BOTMUX_MULTI_TOPIC_ENABLED', 'false');
+    expect(isMultiTopicOrchestrationEnabled()).toBe(false);
+  });
+
+  it('ignores a non-boolean multiTopic.enabled and preserves the default ON', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ multiTopic: { enabled: 'no' } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().multiTopic).toBeUndefined();
+    expect(isMultiTopicOrchestrationEnabled()).toBe(true);
   });
 
   it('keeps codexNotifier strictly disabled by default', () => {
@@ -424,6 +880,14 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().plugins).toEqual(['agent-chrome', 'gitlab']);
   });
 
+  it('reads a valid MCP Gateway timeout ceiling and drops unsafe values', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ mcpGatewayMaxToolTimeoutMs: 900_000 }));
+    expect(readGlobalConfig().mcpGatewayMaxToolTimeoutMs).toBe(900_000);
+    invalidateGlobalConfigCache();
+    writeFileSync(globalConfigPath(), JSON.stringify({ mcpGatewayMaxToolTimeoutMs: 2_147_483_648 }));
+    expect(readGlobalConfig().mcpGatewayMaxToolTimeoutMs).toBeUndefined();
+  });
+
   it('readGlobalConfig sees fresh values immediately after a merge (cache invalidation)', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({ dashboard: { publicReadOnly: true } }));
     expect(readGlobalConfig().dashboard?.publicReadOnly).toBe(true); // primes the TTL cache
@@ -432,15 +896,90 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().dashboard?.publicReadOnly).toBe(false);
   });
 
-  it('httpProxy survives a merge→read roundtrip (HD2D office download proxy)', () => {
-    // Regression: readGlobalConfig() used to drop httpProxy, so the office-tab
-    // proxy persisted by mergeGlobalConfig was never read back by the downloader.
+  it('httpProxy survives a merge→read roundtrip (binary self-update download proxy)', () => {
+    // Regression: readGlobalConfig() used to drop httpProxy, so a proxy persisted
+    // by mergeGlobalConfig was never read back by the downloader.
     expect(readGlobalConfig().httpProxy).toBeUndefined();
     mergeGlobalConfig({ httpProxy: 'http://127.0.0.1:7890' });
     expect(readGlobalConfig().httpProxy).toBe('http://127.0.0.1:7890');
     // Clearing (null) removes it again.
     mergeGlobalConfig({ httpProxy: null });
     expect(readGlobalConfig().httpProxy).toBeUndefined();
+  });
+
+  it('loads explicit bot scheduling scopes without accepting malformed or ambiguous grants', () => {
+    const grant = { id: 'team', sourceAppId: 'cli_source', targetAppIds: ['cli_target', 'cli_target'],
+      chatIds: ['oc_team'], controllerUnionId: 'on_admin' };
+    writeFileSync(globalConfigPath(), JSON.stringify({ scheduleDelegation: { botGrants: [
+      grant, { ...grant, id: 'bad', controllerUnionId: 'ou_app_scoped' },
+      { ...grant, id: 'duplicate' }, { ...grant, id: 'duplicate' },
+    ] } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation?.botGrants).toEqual([{ ...grant, targetAppIds: ['cli_target'] }]);
+    // The Dashboard is told how many hand-edited entries it cannot show.
+    expect(ignoredScheduleBotGrantCount()).toBe(3);
+  });
+  it('writes the Dashboard bot-grant entry without storing defaults or touching other delegation keys', () => {
+    const grant = { id: 'team', sourceAppId: 'cli_source', targetAppIds: ['cli_target', 'cli_target'],
+      chatIds: ['oc_team'], controllerUnionId: 'on_admin' };
+    const disk = () => JSON.parse(readFileSync(globalConfigPath(), 'utf8'));
+    writeFileSync(globalConfigPath(), JSON.stringify({ lang: 'zh' }));
+    // Turning things off on a host that never had them leaves the file as it was.
+    writeScheduleBotGrantConfig({ createEnabled: false, selfManageEnabled: false,
+      childOneShotEnabled: false, botGrants: [] });
+    expect(disk()).toEqual({ lang: 'zh' });
+
+    writeScheduleBotGrantConfig({ createEnabled: true, childOneShotEnabled: true, botGrants: [grant] });
+    expect(disk().scheduleDelegation).toEqual({ createEnabled: true, childOneShotEnabled: true,
+      botGrants: [{ ...grant, targetAppIds: ['cli_target'] }] });
+
+    // Hand-edited keys this entry does not own survive every write.
+    writeFileSync(globalConfigPath(), JSON.stringify({ scheduleDelegation: {
+      ...disk().scheduleDelegation, runEnabled: false, runScopes: ['bytedcli'], futureKey: 1 } }));
+    writeScheduleBotGrantConfig({ selfManageEnabled: true });
+    writeScheduleBotGrantConfig({ createEnabled: false, childOneShotEnabled: false, botGrants: [] });
+    expect(disk().scheduleDelegation).toEqual({ selfManageEnabled: true, runEnabled: false,
+      runScopes: ['bytedcli'], futureKey: 1 });
+
+    // Back to every default: the whole block goes.
+    writeFileSync(globalConfigPath(), JSON.stringify({ lang: 'zh', scheduleDelegation: { selfManageEnabled: true } }));
+    writeScheduleBotGrantConfig({ selfManageEnabled: false });
+    expect(disk()).toEqual({ lang: 'zh' });
+    expect(readGlobalConfig().scheduleDelegation).toBeUndefined();
+  });
+  it('keeps schedule delegation issuance and execution revocation independent', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      scheduleDelegation: { createEnabled: true, runEnabled: false,
+        defaultOnDispatchFromBotAppIds: ['cli_orchestrator', 'bad', 'cli_orchestrator'],
+        maxTasksPerTurn: 128, runScopes: ['bytedcli', 'lark-cli', 'unknown', 'bytedcli'],
+        selfManageEnabled: true, childOneShotEnabled: true,
+        childOneShotMaxDelayMinutes: 99_999,
+        childOneShotMaxTasksPerTurn: 99, ignored: true },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toEqual({
+      createEnabled: true,
+      runEnabled: false,
+      defaultOnDispatchFromBotAppIds: ['cli_orchestrator'],
+      maxTasksPerTurn: 128,
+      runScopes: ['bytedcli'],
+      selfManageEnabled: true,
+      childOneShotEnabled: true,
+      childOneShotMaxDelayMinutes: 7 * 24 * 60,
+      childOneShotMaxTasksPerTurn: 16,
+    });
+  });
+
+  it('uses conservative defaults for enabled scheduled one-shot children', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      scheduleDelegation: { childOneShotEnabled: true },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toMatchObject({
+      childOneShotEnabled: true,
+      childOneShotMaxDelayMinutes: 24 * 60,
+      childOneShotMaxTasksPerTurn: 1,
+    });
   });
 
   it('ignores a non-string / blank httpProxy', () => {
@@ -489,5 +1028,174 @@ describe('global dashboard config', () => {
     expect(raw.dashboard.publicReadOnly).toBe(false);
     expect(raw.dashboard.openTerminalInFeishu).toBe(true);
     expect(raw.dashboard.localCliOpenMode).toBe('attach');
+  });
+});
+
+describe('global sessionCleanup config', () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'botmux-session-cleanup-config-'));
+    vi.stubEnv('HOME', home);
+    mkdirSync(dirname(globalConfigPath()), { recursive: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('strictly reads the opt-in Codex archive flag', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ sessionCleanup: { archiveCodex: true } }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ archiveCodex: true });
+    writeFileSync(globalConfigPath(), JSON.stringify({ sessionCleanup: { archiveCodex: 'true' } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().sessionCleanup).toBeUndefined();
+  });
+
+  it('reads a full sessionCleanup block', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({
+      enabled: true, olderThanHours: 72, intervalMinutes: 30,
+    });
+  });
+
+  it('drops an unsupported olderThanHours but keeps the rest', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 12, intervalMinutes: 15 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, intervalMinutes: 15 });
+  });
+
+  it('drops a sub-floor intervalMinutes and floors a fractional one', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, intervalMinutes: 1 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, intervalMinutes: 90.7 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, intervalMinutes: 90 });
+  });
+
+  it('ignores a non-object sessionCleanup', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ sessionCleanup: 'nope' }));
+    expect(readGlobalConfig().sessionCleanup).toBeUndefined();
+  });
+
+  it('drops a non-boolean enabled', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: 'yes', olderThanHours: 24 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ olderThanHours: 24 });
+  });
+});
+
+describe('dispatch task-tree card switch (multiTopic.taskTreeCard)', () => {
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'botmux-global-config-tree-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(home, 'config.json'));
+    vi.stubEnv('BOTS_CONFIG', join(home, 'bots.json'));
+    vi.stubEnv('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED', '');
+    mkdirSync(dirname(globalConfigPath()), { recursive: true });
+    invalidateGlobalConfigCache();
+  });
+  afterEach(() => invalidateGlobalConfigCache());
+
+  const writeConfig = (obj: unknown) => { writeFileSync(globalConfigPath(), JSON.stringify(obj)); invalidateGlobalConfigCache(); };
+
+  it('defaults OFF with no config and when the field is absent', () => {
+    expect(isDispatchTaskTreeCardEnabled()).toBe(false);
+    writeConfig({ multiTopic: { enabled: true } });
+    expect(isDispatchTaskTreeCardEnabled()).toBe(false);
+  });
+
+  it('is ON only when multiTopic.taskTreeCard === true', () => {
+    writeConfig({ multiTopic: { enabled: true, taskTreeCard: true } });
+    expect(isDispatchTaskTreeCardEnabled()).toBe(true);
+    writeConfig({ multiTopic: { enabled: true, taskTreeCard: false } });
+    expect(isDispatchTaskTreeCardEnabled()).toBe(false);
+  });
+
+  it('lets the env override win over the saved config', () => {
+    writeConfig({ multiTopic: { enabled: true, taskTreeCard: false } });
+    vi.stubEnv('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED', 'true');
+    expect(isDispatchTaskTreeCardEnabled()).toBe(true);
+    writeConfig({ multiTopic: { enabled: true, taskTreeCard: true } });
+    vi.stubEnv('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED', 'false');
+    expect(isDispatchTaskTreeCardEnabled()).toBe(false);
+  });
+
+  it('env override wins even when the global config file is unreadable/absent (file-sandboxed CLI)', () => {
+    // A file-sandboxed CLI cannot read ~/.botmux/config.json (readRawConfig
+    // silently returns {}); the daemon projects the value via env, which the
+    // reader must honour without needing the file.
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(home, 'does-not-exist.json'));
+    invalidateGlobalConfigCache();
+    expect(isDispatchTaskTreeCardEnabled()).toBe(false);
+    vi.stubEnv('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED', 'true');
+    expect(isDispatchTaskTreeCardEnabled()).toBe(true);
+    vi.stubEnv('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED', 'false');
+    expect(isDispatchTaskTreeCardEnabled()).toBe(false);
+  });
+
+  it('projects the resolved switches into pane env as strings, resolving the card from the passed env', () => {
+    // No config file: defaults (multiTopic ON, card OFF, workflow OFF).
+    const off = paneSwitchEnv({});
+    expect(off).toEqual({
+      BOTMUX_WORKFLOW_ENABLED: 'false',
+      BOTMUX_MULTI_TOPIC_ENABLED: 'true',
+      BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'false',
+    });
+    // Env override (the value the worker actually passes through) flips only
+    // the card — proving paneSwitchEnv projects a true config/env into 'true'.
+    const on = paneSwitchEnv({ BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'true', BOTMUX_MULTI_TOPIC_ENABLED: 'false' });
+    expect(on).toMatchObject({
+      BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'true',
+      BOTMUX_MULTI_TOPIC_ENABLED: 'false',
+    });
+    // Every value must be a literal 'true'/'false' string for env(1).
+    for (const v of Object.values(paneSwitchEnv({ BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: '1' }))) {
+      expect(v === 'true' || v === 'false').toBe(true);
+    }
+  });
+
+  it('normalizes the nested field and keeps it when the parent enabled toggle flips', () => {
+    mergeGlobalConfig({ multiTopic: { enabled: true, taskTreeCard: true } });
+    expect(readGlobalConfig().multiTopic).toEqual({ enabled: true, taskTreeCard: true });
+    mergeGlobalConfig({ multiTopic: { enabled: false, taskTreeCard: true } });
+    expect(readGlobalConfig().multiTopic).toEqual({ enabled: false, taskTreeCard: true });
+  });
+
+  it('serves protected MCP env keys and live routing/effort reads from processReadSnapshot when installed', () => {
+    const raw: Record<string, unknown> = {
+      protectedMcpCapabilities: {
+        demo: { enabled: false, secret: { source: 'env', name: 'SNAP_SECRET_TOKEN' }, isolation: { redactEnv: ['SNAP_EXTRA'] } },
+      },
+      taskRouting: { enabled: true },
+      dashboard: { terminalEffortWriteback: true, terminalEffortWritebackEpoch: 4, terminalEffortWritebackEnabledAtMs: 1234 },
+    };
+    const dispose = installGlobalConfigReadSnapshot({
+      read: () => normalizeGlobalConfig(raw),
+      readRaw: () => raw,
+    });
+    try {
+      expect(configuredProtectedMcpEnvKeys()).toEqual(expect.arrayContaining(['SNAP_SECRET_TOKEN', 'SNAP_EXTRA']));
+      expect(readGlobalTaskRoutingConfigLive()).toMatchObject({ enabled: true });
+      expect(globalTerminalEffortWritebackConfigLive()).toEqual({
+        enabled: true,
+        epoch: 4,
+        enabledAtMs: 1234,
+      });
+    } finally {
+      dispose();
+    }
   });
 });

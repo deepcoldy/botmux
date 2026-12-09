@@ -1,64 +1,256 @@
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+/**
+ * native_input_consumed covers shared group background, so it may only be sent
+ * where the CLI itself evidenced this exact input. Executes the worker's real
+ * Claude transcript boundary (helpers/worker-function-harness.ts). Ordinary IM
+ * receipt / queue-head ordering during init is executed against a real worker
+ * in worker-ordinary-im-init-concurrency.integration.test.ts.
+ */
+import { basename, join } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { describe, expect, it, vi } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
+import { isAuthoritativeStructuredTranscriptTurn } from '../src/services/submit-confirmation.js';
+import {
+  readSessionTurns,
+  recordSessionTurnInput,
+  stageSessionTurnInbound,
+  updateSessionTurnNativeAnchor,
+} from '../src/services/session-turns.js';
 
-const workerSource = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
+type Notify = (
+  turn: { turnId: string; userUuid?: string; isLocal?: boolean; isScheduled?: boolean },
+  evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
+) => void;
 
-function caseRegion(name: 'init' | 'message', next: 'message' | 'raw_input'): string {
-  const start = workerSource.indexOf(`case '${name}': {`);
-  const end = workerSource.indexOf(`case '${next}':`, start + 1);
-  expect(start).toBeGreaterThanOrEqual(0);
-  expect(end).toBeGreaterThan(start);
-  return workerSource.slice(start, end);
+describe('Antigravity transcript turn consumption receipt', () => {
+  function harness(overrides: Record<string, unknown> = {}) {
+    const scope: Record<string, any> = {
+      startupNativeInputSeen: false, sessionId: 'session', cliSpawnGeneration: 1,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      inputDeliveryObservedCliSessionId: 'native-current',
+      codexBridgeRolloutPath: 'transcript',
+      antigravityBridgeReceiptBindingIsAuthoritative: () => true,
+      inflightInputs: { onTurnStarted: vi.fn() }, queuedActivationReceipts: {},
+      isAuthoritativeStructuredTranscriptTurn,
+      inputDeliveryEvidence: { observeAuthoritativeReceipt: vi.fn() },
+      acknowledgeNativeInputConsumed: vi.fn(), ...overrides,
+    };
+    return { scope, observe: loadWorkerFunction<(turn: any, evidence: any) => void>('observeAuthoritativeStructuredTurnStart', scope) };
+  }
+
+  it('acknowledges a fully matched live native user record even while the previous turn owns capture', () => {
+    const h = harness();
+    h.observe({ turnId: 'om_next', dispatchAttempt: 2, userUuid: 'transcript:100', started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_next', 'antigravity_transcript_user_input', 'native-current', 'transcript:100', 2,
+    );
+  });
+
+  it('acknowledges a generation-qualified record after transcript re-anchoring', () => {
+    const h = harness();
+    const userUuid = 'transcript#antigravity-generation-2:100';
+    h.observe({ turnId: 'om_reanchored', dispatchAttempt: 2, userUuid, started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_reanchored', 'antigravity_transcript_user_input', 'native-current', userUuid, 2,
+    );
+  });
+
+  it('withholds consumption while the attached path lacks authoritative identity', () => {
+    const h = harness({ antigravityBridgeReceiptBindingIsAuthoritative: () => false });
+    h.observe({ turnId: 'om_next', dispatchAttempt: 2, userUuid: 'transcript:100', started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ started: true, exactUserInputMatch: false }, {}],
+    [{ started: true, exactUserInputMatch: true, sourceSessionId: 'foreign' }, {}],
+    [{ started: true, exactUserInputMatch: true, isLocal: true }, {}],
+    [{ started: true, exactUserInputMatch: true, restoredFromJournal: true }, {}],
+    [{ started: true, exactUserInputMatch: true, userUuid: 'retired:100' }, {}],
+    [{ started: true, exactUserInputMatch: true }, { lastInitConfig: { cliId: 'antigravity', adoptMode: true } }],
+    [{ started: true, exactUserInputMatch: true }, { lastInitConfig: { cliId: 'codex' } }],
+  ])('does not acknowledge unowned, historical or other-CLI evidence (%j)', (turn, overrides) => {
+    const h = harness(overrides);
+    h.observe({ turnId: 'om_next', ...turn }, { exactUserInputMatch: turn.exactUserInputMatch });
+    expect(h.scope.acknowledgeNativeInputConsumed).not.toHaveBeenCalled();
+  });
+});
+
+function claudeTranscriptHarness(overrides: Record<string, unknown> = {}) {
+  const acknowledgeNativeInputConsumed = vi.fn();
+  const scope: Record<string, unknown> = {
+    cliAdapter: { claudeDataDir: '/home/u/.claude' },
+    lastInitConfig: { cliSessionId: 'configured-session', adoptMode: false },
+    basename,
+    acknowledgeNativeInputConsumed,
+    ...overrides,
+  };
+  const notify = loadWorkerFunction<Notify>('notifyNativeTranscriptConsumedLarkTurn', scope);
+  return { notify, acknowledgeNativeInputConsumed };
 }
 
-describe('ordinary IM worker receipt wiring', () => {
-  it('recognizes both real Lark ids and synthetic recovery ids', () => {
-    expect(workerSource).toContain("msg.turnId?.startsWith('om_') || msg.turnId?.startsWith('bmx-recovery-')");
-  });
+const transcript = '/home/u/.claude/projects/p/0f3c1d2e-aaaa-bbbb-cccc-1234567890ab.jsonl';
 
-  it('claims and ACKs init before any slow startup await', () => {
-    const init = caseRegion('init', 'message');
-    const receipt = init.indexOf('receiveOrdinaryImTurn(ordinaryImTurnId)');
-    const firstStartupAwait = Math.min(
-      ...[
-        init.indexOf('await startWebServer('),
-        init.indexOf('await orchestrateCodexRpcInit('),
-        init.indexOf('await spawnCli('),
-      ].filter(index => index >= 0),
+describe('Claude transcript native input consumption receipt', () => {
+  it('acknowledges a full transcript match with the transcript-derived native session id', () => {
+    const h = claudeTranscriptHarness();
+    h.notify({ turnId: 'om_turn' }, { fullContentMatch: true, sourceJsonlPath: transcript });
+    expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab',
     );
-
-    expect(receipt).toBeGreaterThanOrEqual(0);
-    expect(receipt).toBeLessThan(firstStartupAwait);
   });
 
-  it('claims and ACKs a steady-state turn before crash recovery awaits', () => {
-    const message = caseRegion('message', 'raw_input');
-    const receipt = message.indexOf('receiveOrdinaryImTurn(ordinaryImTurnId)');
-    const crashRestart = message.indexOf('await spawnCli(restartCfg)');
-
-    expect(receipt).toBeGreaterThanOrEqual(0);
-    expect(crashRestart).toBeGreaterThan(receipt);
+  it('forwards userUuid as the native turn anchor when present', () => {
+    const h = claudeTranscriptHarness();
+    h.notify({ turnId: 'om_turn', userUuid: 'user-uuid-1' }, { fullContentMatch: true, sourceJsonlPath: transcript });
+    expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab', 'user-uuid-1',
+    );
   });
 
-  it('queues pre-adapter follow-ups and preserves the init prompt at the head', () => {
-    const sendToPtyStart = workerSource.indexOf('function sendToPty(');
-    const sendToPtyEnd = workerSource.indexOf('// ─── Screen Update Timer', sendToPtyStart);
-    const sendToPty = workerSource.slice(sendToPtyStart, sendToPtyEnd);
-    const backendQueue = sendToPty.indexOf('if (cliRestartInProgress || !backend)');
-    const adapterReject = sendToPty.indexOf('if (!cliAdapter) return false;');
-    const init = caseRegion('init', 'message');
-    const initialPromptQueue = init.indexOf('pendingMessages.unshift(...recoveredAcceptedInputs, {');
-    const flushStart = workerSource.indexOf('async function flushPending()');
-    const flushEnd = workerSource.indexOf('\nfunction sendToPty(', flushStart);
-    const flush = workerSource.slice(flushStart, flushEnd);
+  it('never acknowledges partial matches, local or scheduled turns, adopted or non-Claude sessions', () => {
+    const cases: Array<[Parameters<Notify>, Record<string, unknown>]> = [
+      [[{ turnId: 'om_partial' }, { fullContentMatch: false, sourceJsonlPath: transcript }], {}],
+      [[{ turnId: 'om_local', isLocal: true }, { fullContentMatch: true, sourceJsonlPath: transcript }], {}],
+      [[{ turnId: 'om_scheduled', isScheduled: true }, { fullContentMatch: true, sourceJsonlPath: transcript }], {}],
+      [[{ turnId: 'om_adopted' }, { fullContentMatch: true, sourceJsonlPath: transcript }],
+        { lastInitConfig: { cliSessionId: 'adopted', adoptMode: true } }],
+      [[{ turnId: 'om_codex' }, { fullContentMatch: true, sourceJsonlPath: transcript }], { cliAdapter: {} }],
+    ];
+    for (const [args, overrides] of cases) {
+      const h = claudeTranscriptHarness(overrides);
+      h.notify(...args);
+      expect(h.acknowledgeNativeInputConsumed, args[0].turnId).not.toHaveBeenCalled();
+    }
+  });
+});
 
-    expect(backendQueue).toBeGreaterThanOrEqual(0);
-    expect(adapterReject).toBeGreaterThan(backendQueue);
-    expect(initialPromptQueue).toBeGreaterThanOrEqual(0);
-    expect(flush).toContain('if (initialInputOwnershipPending) return;');
-    expect(init.indexOf('initialInputOwnershipPending = !!msg.prompt;'))
-      .toBeLessThan(init.indexOf('await startWebServer('));
-    expect(init.indexOf('initialInputOwnershipPending = false;'))
-      .toBeGreaterThan(initialPromptQueue);
+describe('consumed input updates addressing without advancing execution', () => {
+  it('publishes only a consumed queued input and preserves every final obligation', () => {
+    const queue = [{ turnId: 'om_b' }, { turnId: 'om_c' }];
+    const snapshots: unknown[] = [];
+    const scope: Record<string, unknown> = {
+      queuedTypeAheadTurns: queue,
+      writeCliPidMarker: () => snapshots.push(structuredClone(queue)),
+      scheduleConsumedQueuedTurnAdvance: vi.fn(),
+      inflightInputs: { onTurnStarted: vi.fn() },
+      lastWrittenCliInput: undefined,
+      send: vi.fn(),
+    };
+    scope.markReplyInputConsumed = loadWorkerFunction('markReplyInputConsumed', scope);
+    const acknowledge = loadWorkerFunction<(id: string, proof: string) => void>('acknowledgeNativeInputConsumed', scope);
+    acknowledge('om_b', 'claude_transcript_user_record');
+    expect(snapshots).toEqual([[{ turnId: 'om_b', inputConsumed: true }, { turnId: 'om_c' }]]);
+    acknowledge('om_b', 'claude_transcript_user_record');
+    acknowledge('om_missing', 'codex_history_match');
+    expect(snapshots).toHaveLength(1);
+    acknowledge('om_c', 'codex_history_match');
+    expect(snapshots).toHaveLength(2);
+    expect(queue.map(t => t.turnId)).toEqual(['om_b', 'om_c']);
+  });
+});
+
+describe('queued activation structured turn receipt', () => {
+  async function expectDeferredReceipt(
+    result: { submitted: boolean; cliSessionId?: string; unprovenCliSessionId?: string },
+    expectedSessionId: string | undefined,
+    allowFallback: boolean,
+  ) {
+    vi.useFakeTimers();
+    const receipts = createQueuedActivationReceiptObserver(20);
+    const recordStructuredInput = vi.fn();
+    const acknowledgeQueuedActivation = vi.fn();
+    const scope: Record<string, unknown> = {
+      backend: {}, cliSpawnGeneration: 1, cliRestartInProgress: false,
+      queuedActivationReceipts: receipts,
+      recordStructuredInput,
+      persistCliSessionId: vi.fn(),
+      codexBridgeFallbackActive: () => false,
+      syncFreshCodexNativeSessionTitle: vi.fn(),
+      queuePostSubmitNativeSessionTitle: vi.fn(),
+      acknowledgeQueuedActivation,
+    };
+    const observe = loadWorkerFunction<(
+      item: { turnId: string; queuedActivationToken: string; structuredSourceTurnIds: string[] },
+      recheck: () => typeof result,
+      submittedText: string,
+    ) => void>('observeQueuedActivationReceipt', scope);
+    try {
+      observe({
+        turnId: 'om_new', queuedActivationToken: 'activation-token',
+        structuredSourceTurnIds: ['om_old', 'om_new'],
+      }, () => result, 'prepared\r\ninput');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(recordStructuredInput).toHaveBeenCalledExactlyOnceWith(
+        'om_new', 'prepared\r\ninput', ['om_old', 'om_new'], expectedSessionId, allowFallback,
+      );
+      expect(acknowledgeQueuedActivation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        turnId: 'om_new', queuedActivationToken: 'activation-token',
+      }));
+    } finally {
+      receipts.clear();
+      vi.useRealTimers();
+    }
+  }
+
+  it('records the exact prepared input when the independent receipt watcher confirms', async () => {
+    await expectDeferredReceipt({ submitted: true, cliSessionId: 'native-thread' }, 'native-thread', true);
+  });
+
+  it('does not inherit an old native session for an unproven deferred candidate', async () => {
+    await expectDeferredReceipt({ submitted: true, unprovenCliSessionId: 'candidate-new-thread' }, undefined, false);
+  });
+});
+
+describe('structured input native session fallback', () => {
+  it('keeps an unproven deferred input unbound until owned proof arrives', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-deferred-native-anchor-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dataDir;
+    const sessionId = 'fixture-session';
+    try {
+      for (const turnId of ['om_default', 'om_unproven']) {
+        stageSessionTurnInbound(dataDir, sessionId, turnId, {
+          via: 'lark', messageId: turnId, text: turnId, placement: { kind: 'chat' },
+        });
+      }
+      const scope: Record<string, unknown> = {
+        sessionId,
+        lastInitConfig: { cliId: 'codex', cliSessionId: 'old-native-thread' },
+        lastSpawnEffectiveCliSessionId: undefined,
+        closeRequested: false,
+        recordSessionTurnInput,
+        log: vi.fn(),
+      };
+      const record = loadWorkerFunction<(
+        turnId: string | undefined,
+        input: string,
+        sourceTurnIds?: string[],
+        cliSessionId?: string,
+        allowCliSessionIdFallback?: boolean,
+      ) => void>('recordStructuredInput', scope);
+      record('om_default', 'default input');
+      record('om_unproven', 'unproven input', undefined, undefined, false);
+
+      const beforeProof = readSessionTurns(dataDir, sessionId, 0, 50).turns;
+      expect(beforeProof.find(turn => turn.turnId === 'om_default')?.anchor?.cliSessionId)
+        .toBe('old-native-thread');
+      expect(beforeProof.find(turn => turn.turnId === 'om_unproven')?.anchor?.cliSessionId)
+        .toBeUndefined();
+
+      updateSessionTurnNativeAnchor(dataDir, sessionId, 'om_unproven', 'candidate-new-thread');
+      expect(readSessionTurns(dataDir, sessionId, 0, 50).turns
+        .find(turn => turn.turnId === 'om_unproven')?.anchor?.cliSessionId)
+        .toBe('candidate-new-thread');
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

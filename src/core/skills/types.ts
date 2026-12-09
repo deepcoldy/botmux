@@ -58,6 +58,9 @@ export interface SkillPackRegistryFile {
 
 export interface ResolvedSkill extends SkillPackage {
   priorityReason: string;
+  /** Set when `rootDir` is this session's snapshot copy (core/skills/snapshot.ts):
+   *  the skill's original source root, for diagnostics only — readers use rootDir. */
+  snapshotOf?: string;
 }
 
 export interface SkillDiagnostic {
@@ -76,4 +79,8 @@ export interface SessionSkillManifest {
   prioritySkills: ResolvedSkill[];
   diagnostics: SkillDiagnostic[];
   generatedAt: string;
+  /** Internal-only exact source paths of unavailable/removed skills. Used to
+   *  redact diagnostics before generic path rules. Never serialized into
+   *  public views (`skill list --json`, prompt injection, text output). */
+  redactionCandidates?: string[];
 }

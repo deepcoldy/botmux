@@ -1,40 +1,65 @@
 # botmux
 
-<p class="lead">把飞书话题群变成 AI 编程 CLI 的遥控器。一条消息，启动一个独立的编程会话。</p>
+<video src="img/video-v0-overview.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
 
-botmux 是一座桥：一个常驻 **daemon** 监听飞书消息，为每个新话题自动启动一个独立的 AI 编程 CLI 进程（Claude Code / Codex / Cursor / Gemini / OpenCode / Antigravity 等），把终端输出实时渲染成飞书**流式卡片**，并提供一个可交互的 **Web 终端**。手机、电脑、飞书三端同步——人在哪儿，编程会话就跟到哪儿。
+<p class="lead">在飞书里像拉同事一样，把 AI 编程工具拉进群干活。</p>
 
-> 项目地址：<https://github.com/deepcoldy/botmux> ｜ 安装：`curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | sh`（自包含二进制，不需要 Node；也可 `npm i -g botmux`）
+让它们写代码、查问题、做评审，或定时汇报进展。手机上随时看进度、追问和打断，回到电脑还能接着处理同一个任务。
 
-## 设计理念：不做 SDK wrapper，直接桥接 CLI
+## 3 步上手
 
-botmux **不重新实现** Agent 能力，而是直接桥接已有的 AI 编程 CLI。记忆、上下文管理、工具调用、权限体系、plan mode、`/` 命令、MCP 生态——这些能力 CLI 本身都在飞速迭代，botmux 选择**站在这个进化之上**，而不是平行重造一套。CLI 每次升级，botmux 零适配自动受益。
+### 1. 安装
 
-同时，botmux 在 daemon 里用 **结构化 prompt 注入**（XML 标签）把用户内容和系统指令隔开后再喂给 CLI——这是模型公认最稳的提示词格式，但日常用户无需也不该手写 XML，你照常发人话即可，封装由 botmux 替你完成。
+```bash
+curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | sh
+```
 
-## 核心优势
+支持 Linux / macOS（x64 / arm64），运行不需要 Node；Windows 请在 WSL2 中使用。
 
-与 OpenClaw 等"基于 Agent SDK 重新构建"的方案相比：
+### 2. 扫码配置第一个机器人
 
-| 特性 | botmux | 基于 SDK 的方案 |
-|------|--------|----------------|
-| 底层架构 | 直接桥接**完整 CLI 进程** | 基于 Agent SDK 重新构建 |
-| CLI 能力 | 完整运行时（hooks / memory / plan mode / Skill / `/` 命令 / MCP） | SDK API 子集，缺失功能需手动补 |
-| CLI 升级 | 零适配自动受益 | 需跟进 SDK 版本变更 |
-| 记忆 / 上下文 | 直接复用 CLI 内建记忆，随 CLI 迭代增强 | 需自建，与 CLI 原生能力重复 |
-| 多 CLI | 6+ 种一键切换 | 绑定单一 SDK |
-| Web 终端 | 可交互完整终端，三端同步 | 通常仅只读输出 |
-| 多机器人协作 | 多 bot 同群 @mention 路由，进程隔离 | 通常单机器人 |
-| 终端直连 | `tmux attach` 进入进程，与本地一致 | 无法操作底层终端 |
+```bash
+botmux setup
+```
 
-## 亮点功能
+按向导用飞书扫码，选择已安装并登录的 CLI，再选一个默认工作目录。应用创建、权限配置和发布会自动完成。
 
-- **实时流式卡片** — 每轮对话一张实时更新的飞书卡片，终端输出渲染为 Markdown
-- **可交互 Web 终端** — 不只是看，还能在浏览器里直接操作 CLI；移动端有悬浮快捷键工具栏
-- **多机器人协作** — 同群放多个不同 CLI 的机器人，@谁谁干活，让 Claude Code 和 Codex 一起 review 代码
-- **tmux 会话常驻** — daemon 重启不中断 CLI 进程
-- **会话接管（Adopt）** — 把本地 tmux 里跑着的 CLI 一键接进飞书，换设备继续
-- **定时任务** — 自然语言配置周期任务，群内默认在群消息顶层执行；显式设置 `--topic` 可在原话题续跑
-- **Oncall 模式** — 把群锚定到一个项目，值班群任何人 @ 即问即答
+### 3. 启动，拉进群开干
 
-➡️ 下一步：[5 分钟快速接入](/quickstart)
+```bash
+botmux start
+```
+
+把机器人拉进飞书群，@ 它说「看看这个项目怎么构建」，或「帮我修复这个报错」。不想建群，直接私聊机器人也可以。
+
+➡️ 第一次安装请看[快速上手](/quickstart)；先确认 CLI、tmux 等准备项见[前置要求](/prerequisites)。
+
+> Mac 也可以直接安装已签名、公证的原生 Swift [Botmux Desktop](/desktop)（支持 Apple Silicon `arm64` 与 Intel `x64`，macOS 13.0+）：双击即可在本地完成扫码配置，无需先在终端初始化，并支持运行时自动更新与 `~/.botmux/bin/botmux` CLI shim。
+
+## 日常能怎么用
+
+| 想做什么 | 可以直接这样说 / 看这里 |
+|---|---|
+| 写代码、修问题 | 「@机器人 修复这个报错，并补上测试。」 · [实时卡片](/cards) |
+| 排查故障、值班答疑 | 「@机器人 看看这段日志，最可能是什么原因？」 · [Oncall 模式](/oncall) |
+| 多个 AI 一起评审 | 让不同机器人独立检查同一个改动 · [多机器人协作](/multi-bot) |
+| 定时汇报 | 「每个工作日早上总结昨天的进展和今天的风险。」 · [定时任务](/schedule) |
+| 在手机上继续跟进 | 随时追问、打断，需要时直接操作 · [Web 终端](/web-terminal) |
+| 接续电脑上已有的任务 | 接入正在运行的会话，或搬到另一个群 · [会话接入](/adopt) · [会话接力](/relay) |
+
+## 按需探索更多能力
+
+- **并行与编排**：[多话题协作](/multi-topic) · [项目进度卡](/project-card) · [决策看板与管家](/decision-board)
+- **团队与自动化**：[角色与团队](/roles) · [Webhook](/webhook) · [无群自动化会话](/headless-session)
+- **管理与个性化**：[Dashboard](/dashboard) · [语音总结](/voice) · [文件沙盒](/sandbox)
+- **多机器协作**：[中心化平台（开源）](/platform)，单机使用不需要部署它
+
+[查看支持的 30+ CLI / Agent](/adapters)，或浏览左侧功能目录找到完整说明。
+
+## 需要进阶信息时
+
+- **配置与命令**：[CLI 命令](/cli-commands) · [斜杠命令](/slash-commands) · [bots.json](/bots-json) · [全局设置](/global-settings) · [最佳实践](/best-practices)
+- **深入原理**：[架构总览](/architecture) · [会话与话题模型](/session-model)
+- **遇到问题**：[FAQ / 排错](/faq) · [常见踩坑](/pitfalls)
+
+> 项目地址：<https://github.com/deepcoldy/botmux>

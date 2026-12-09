@@ -5,16 +5,33 @@ import { loopbackFetchImpl } from '../core/loopback-fetch.js';
 
 type Row = { sessionId: string; larkAppId: string; [k: string]: unknown };
 type Sched = { id: string; [k: string]: unknown };
-const SESSION_PRESENTATION_FIELDS = ['botAvatarUrl', 'repoName', 'gitBranch'] as const;
+const SESSION_PRESENTATION_FIELDS = ['botAvatarUrl', 'repoName', 'gitBranch', 'workspace'] as const;
 
 function mergeSpawnedRow(current: Row | undefined, incoming: Row, larkAppId: string): Row {
   const next: Row = { ...incoming, larkAppId };
-  if (current && current.workingDir === next.workingDir) {
+  if (current && current.workingDir === next.workingDir && current.backendType === next.backendType) {
     for (const field of SESSION_PRESENTATION_FIELDS) {
       if (next[field] === undefined && current[field] !== undefined) {
         next[field] = current[field];
       }
     }
+  }
+  return next;
+}
+
+function mergeSessionPatch(cur: Row, patch: Record<string, unknown>): Row {
+  const next: Row = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
   }
   return next;
 }
@@ -45,20 +62,29 @@ export class Aggregator {
         if (cur) {
           const patch = { ...ev.body.patch };
           if (
-            Object.prototype.hasOwnProperty.call(patch, 'workingDir')
-            && patch.workingDir !== cur.workingDir
+            (Object.prototype.hasOwnProperty.call(patch, 'workingDir') && patch.workingDir !== cur.workingDir)
+            || (Object.prototype.hasOwnProperty.call(patch, 'backendType') && patch.backendType !== cur.backendType)
           ) {
             patch.repoName = null;
             patch.gitBranch = null;
+            patch.workspace = null;
           }
-          this.sessions.set(ev.body.sessionId, { ...cur, ...patch });
+          this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, patch));
           emitted = { ...ev, body: { ...ev.body, patch } };
         }
         break;
       }
       case 'session.exited': {
         const cur = this.sessions.get(ev.body.sessionId);
-        if (cur) this.sessions.set(ev.body.sessionId, { ...cur, status: 'closed' });
+        if (cur) {
+          this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, {
+            status: 'closed',
+            queuedActivationPending: null,
+            queuedActivationTailCount: null,
+            runtimeMode: null,
+            qoderAvailableCommands: null,
+          }));
+        }
         break;
       }
       case 'schedule.created': {
@@ -124,9 +150,21 @@ export class Aggregator {
   /** sessionId → owning bot daemon's terminal reverse-proxy port. Used by the
    *  dashboard `/s/*` bridge to route a terminal request to the right daemon's
    *  proxy (each bot daemon runs its own terminal proxy on proxyBasePort+idx).
-   *  undefined when the session is unknown or its daemon's proxy isn't up. */
+   *  undefined when the session is unknown or its daemon's proxy isn't up.
+   *  A dormant in-memory row keeps its proxyPort on purpose: the daemon proxy
+   *  cold-starts the worker on demand (#2062 F1). */
   terminalProxyPortOf(sessionId: string): number | undefined {
     return this.sessions.get(sessionId)?.proxyPort as number | undefined;
+  }
+
+  /** #2062: whether this replica's row for the Session has a live worker.
+   *  Only primary multi-replica routing asks this, to decide whether a local
+   *  terminal can be served without first consulting the shared owner route. */
+  hasLiveTerminalWorker(sessionId: string): boolean {
+    const row = this.sessions.get(sessionId);
+    return row?.status !== 'closed' && row?.status !== 'dormant'
+      && typeof row?.webPort === 'number' && row.webPort > 0
+      && typeof row.proxyPort === 'number' && row.proxyPort > 0;
   }
 
   /** Whether a session row with this id exists at all in the aggregator,

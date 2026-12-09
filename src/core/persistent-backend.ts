@@ -1,6 +1,6 @@
 /**
  * Shared helpers for sessions backed by a persistent multiplexer
- * (tmux / herdr / zellij / zmx). These backends keep the CLI alive across worker
+ * (tmux / herdr / zellij / zmx / hc). These backends keep the CLI alive across worker
  * exits BY DESIGN (idle-suspend, lazy restore), so several daemon paths must
  * resolve / name / probe / kill the backing session WITHOUT a live worker:
  * the restore-time zombie sweep and terminal wake (session-manager.ts), and
@@ -11,37 +11,52 @@
  * worker-pool and session-manager import it, and those two already form an
  * import cycle with each other.
  */
+import { execFileSync } from 'node:child_process';
 import { getBot } from '../bot-registry.js';
-import { isRemoteBackendId } from './remote-cli-ids.js';
+import { isRemoteBackendId, reconcilePairedBackendId } from './remote-cli-ids.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
+import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from '../adapters/backend/tmux-exact-pane-guard.js';
 import { HerdrBackend } from '../adapters/backend/herdr-backend.js';
 import { ZellijBackend } from '../adapters/backend/zellij-backend.js';
 import { ZmxBackend } from '../adapters/backend/zmx-backend.js';
+import {
+  hcTerminalName,
+  killHcTerminal,
+  probeHcTerminal,
+  probeHcTerminals,
+  type HcTarget,
+} from '../adapters/backend/hc/cli-ops.js';
+import { HC_CORE_SESSION, hcCoreAddress, hcCorePaths, type HcCoreAddress } from '../adapters/backend/hc/core.js';
+import { tmuxEnv } from '../setup/ensure-tmux.js';
+import type { Session } from '../types.js';
+import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget, nativeStatusRelayWitnessServerStillLive, nativeStatusRelayWitnessStillLive, verifyNativeStatusRelayWitness, verifyRetiredNativeStatusRelayWitness } from './native-status-relay-witness.js';
+import { zmxEnv } from '../setup/ensure-zmx.js';
 import type { BackendType, PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
 import type { DaemonSession } from './types.js';
-import type { Session } from '../types.js';
 
-export type PersistentBackendType = Extract<BackendType, 'tmux' | 'herdr' | 'zellij' | 'zmx'>;
+export type PersistentBackendType = Extract<BackendType, 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc'>;
 
 /**
  * Decide whether a post-kill probe still blocks a cold replacement.
  *
- * ZMX owns sessions by labels + frozen PID, so an inconclusive confirmation
- * must remain fail-closed. The older mux backends only have best-effort
- * process/session probes: after a successful kill, `unknown` is not proof that
- * the target survived (notably zellij reports zero live sessions with exit 1).
+ * ZMX owns sessions by labels + frozen PID and hc by labels, so an
+ * inconclusive confirmation must remain fail-closed. The older mux backends
+ * only have best-effort process/session probes: after a successful kill,
+ * `unknown` is not proof that the target survived (notably zellij reports zero
+ * live sessions with exit 1).
  */
 export function shouldRejectPersistentPostKillProbe(
   backendType: PersistentBackendType,
   probe: SessionProbe,
 ): boolean {
-  return probe === 'exists' || (backendType === 'zmx' && probe === 'unknown');
+  return probe === 'exists' || ((backendType === 'zmx' || backendType === 'hc') && probe === 'unknown');
 }
 
 export function isSuspendableBackendType(
   backendType: BackendType | undefined,
 ): backendType is PersistentBackendType {
-  return backendType === 'tmux' || backendType === 'herdr' || backendType === 'zellij' || backendType === 'zmx';
+  return backendType === 'tmux' || backendType === 'herdr' || backendType === 'zellij' || backendType === 'zmx'
+    || backendType === 'hc';
 }
 
 /**
@@ -129,13 +144,10 @@ export function reconcileRiffBackendType(
   resolved: BackendType,
   defaultType: BackendType,
 ): BackendType {
-  // A remote CLI dictates its own backend (same name by construction).
-  if (isRemoteBackendId(cliId)) return cliId as BackendType;
+  // A remote CLI dictates its own backend (same name by construction);
   // defaultType 本身被误配成远端后端时兜底到确定可用的本地后端（pty 无外部依赖）。
-  if (isRemoteBackendType(resolved)) {
-    return !isRemoteBackendType(defaultType) ? defaultType : 'pty';
-  }
-  return resolved;
+  // 规则本体在无依赖的 remote-cli-ids，Dashboard 判断零注入时复用同一份。
+  return reconcilePairedBackendId(cliId, resolved, defaultType) as BackendType;
 }
 
 /** Resolve the frozen/live/default backend precedence and then enforce the
@@ -199,13 +211,33 @@ export function persistentSessionName(backendType: PersistentBackendType, sessio
   if (backendType === 'tmux') return TmuxBackend.sessionName(sessionId);
   if (backendType === 'zellij') return ZellijBackend.sessionName(sessionId);
   if (backendType === 'zmx') return ZmxBackend.sessionName(sessionId);
+  if (backendType === 'hc') return hcTerminalName(sessionId);
   return HerdrBackend.sessionName(sessionId);
+}
+
+/**
+ * This process's botmux hc core, for a row or name that recorded none. A host
+ * that cannot name one gets an empty socket, which every hc operation answers
+ * as unknown.
+ */
+function defaultHcCore(): HcCoreAddress {
+  try {
+    return hcCoreAddress(hcCorePaths(process.env));
+  } catch {
+    return { hcSession: HC_CORE_SESSION, socket: '' };
+  }
+}
+
+function hasRecordedHcCore(target: HcTarget): boolean {
+  return typeof target.socket === 'string' && target.socket.length > 0
+    && typeof target.hcSession === 'string' && target.hcSession.trim().length > 0;
 }
 
 /**
  * Resolve the exact backing resource for daemon lifecycle work. The persisted
  * worker-selected target wins only when it still matches the frozen backend;
- * legacy rows fall back to the historical deterministic whole-session target.
+ * legacy rows fall back to the historical deterministic whole-session target
+ * (for hc: on this process's botmux core).
  */
 export function resolvePersistentBackendTarget(
   backendType: PersistentBackendType,
@@ -213,11 +245,21 @@ export function resolvePersistentBackendTarget(
   persisted?: PersistentBackendTarget,
 ): PersistentBackendTarget {
   if (persisted?.backendType === backendType && persisted.sessionName.trim()) {
-    if (persisted.backendType !== 'herdr' || persisted.agentName === undefined || persisted.agentName.trim()) {
-      return persisted;
+    if (persisted.backendType === 'hc') {
+      if (hasRecordedHcCore(persisted)) return persisted;
+    } else if (persisted.backendType !== 'herdr' || persisted.agentName === undefined || persisted.agentName.trim()) {
+      // Herdr's old exclusive host carries no agent identity. Keep the complete
+      // owner beside the resolved (ephemeral) target so destructive lifecycle
+      // work can distinguish `bmx-<sid8>` from shared/custom host sessions.
+      return persisted.backendType === 'herdr' && persisted.agentName === undefined
+        ? { ...persisted, sessionId }
+        : persisted;
     }
   }
-  return { backendType, sessionName: persistentSessionName(backendType, sessionId) };
+  const sessionName = persistentSessionName(backendType, sessionId);
+  if (backendType === 'herdr') return { backendType, sessionName, sessionId };
+  if (backendType === 'hc') return { backendType, sessionName, ...defaultHcCore() };
+  return { backendType, sessionName };
 }
 
 export function persistentBackendTargetForSession(ds: DaemonSession): PersistentBackendTarget | undefined {
@@ -230,70 +272,173 @@ export function persistentBackendTargetForSession(ds: DaemonSession): Persistent
   );
 }
 
-/** Exact managed resources to remove when a single-bot CLI changes.
- * Adopted panes are user-owned; machine-wide Herdr agents must be returned as
- * agent-scoped targets rather than collapsing to the shared host session. */
-export function managedTargetsForCliChange(
-  backendType: PersistentBackendType,
-  sessions: readonly Pick<Session, 'sessionId' | 'adoptedFrom' | 'persistentBackendTarget'>[],
-): PersistentBackendTarget[] {
-  return sessions
-    .filter(session => !session.adoptedFrom)
-    .map(session => resolvePersistentBackendTarget(
-      backendType,
-      session.sessionId,
-      session.persistentBackendTarget,
-    ));
+/**
+ * The only agent-less Herdr target that Botmux may own as a whole session is
+ * its deterministic legacy host. Shared `botmux` / custom hosts and malformed
+ * rows stay fail-closed even when their names merely resemble a managed name.
+ */
+function isExclusiveAgentlessHerdrTarget(
+  target: Extract<PersistentBackendTarget, { backendType: 'herdr' }>,
+): boolean {
+  return target.agentName === undefined
+    && typeof target.sessionId === 'string'
+    && target.sessionId.length > 0
+    && target.sessionId === target.sessionId.trim()
+    && target.sessionName === persistentSessionName('herdr', target.sessionId);
 }
 
 export function probePersistentBackendTarget(target: PersistentBackendTarget): SessionProbe {
-  if (target.backendType === 'herdr' && target.agentName) {
-    return HerdrBackend.probeAgent(target.sessionName, target.agentName);
+  if (target.backendType === 'tmux' && (target.socketName !== undefined || target.socketRoot !== undefined)) {
+    return target.socketRoot !== undefined
+      ? TmuxBackend.probeSession(target.sessionName, target.socketName, target.socketRoot)
+      : TmuxBackend.probeSession(target.sessionName, target.socketName);
+  }
+  if (target.backendType === 'zmx' && target.socketDir !== undefined) {
+    return ZmxBackend.probeSession(target.sessionName, zmxEnv(process.env, target.socketDir));
+  }
+  if (target.backendType === 'hc') return probeHcTerminal(target);
+  if (target.backendType === 'herdr') {
+    if (target.agentName?.trim()) {
+      return HerdrBackend.probeAgent(target.sessionName, target.agentName);
+    }
+    // Legacy exclusive hosts are safe to probe as a whole session only with
+    // complete ownership proof. Shared/custom/malformed targets stay unknown.
+    return isExclusiveAgentlessHerdrTarget(target)
+      ? HerdrBackend.probeSession(target.sessionName)
+      : 'unknown';
   }
   return probePersistentSession(target.backendType, target.sessionName);
 }
 
 /**
- * `sessionId` is REQUIRED for ZMX: its destruction is identity-verified against
- * the botmux labels stamped on the session, and `killPersistentSession` refuses
- * a name-only ZMX kill rather than risk destroying a same-named user session.
- * Callers that hold the owning session must always pass it through.
+ * hc teardown, fail-closed like ZMX: `bmx-<sid8>` names no owner (every bot
+ * daemon of the uid shares one core), so only the complete session id matching
+ * the terminal's labels allows it, and anything short of a confirmed end or
+ * absence throws.
+ */
+function killHcTarget(target: HcTarget, sessionId: string | undefined): void {
+  const outcome = killHcTerminal(target, sessionId ?? '');
+  if (outcome.result === 'mismatch') {
+    throw new Error(`hc 终端 ${target.sessionName}（${outcome.address}）的所有权标签不匹配，已拒绝删除`);
+  }
+  if (outcome.result === 'unknown') throw new Error(outcome.reason);
+}
+
+/**
+ * `sessionId` is REQUIRED for ZMX and hc: their destruction is identity-verified
+ * against the botmux labels stamped on the session, and `killPersistentSession`
+ * refuses a name-only kill rather than risk destroying a same-named session of
+ * another owner. Callers that hold the owning session must always pass it through.
  */
 export function killPersistentBackendTarget(
   target: PersistentBackendTarget,
   sessionId?: string,
 ): void {
-  if (target.backendType === 'herdr' && target.agentName) {
-    HerdrBackend.killAgent(target.sessionName, target.agentName);
+  if (target.backendType === 'zmx' && target.socketDir !== undefined) {
+    if (!sessionId) throw new Error('ZMX teardown requires the complete owning session id');
+    ZmxBackend.killManagedSession(target.sessionName, sessionId, undefined, zmxEnv(process.env, target.socketDir));
+    return;
+  }
+  if (target.backendType === 'hc') {
+    killHcTarget(target, sessionId);
+    return;
+  }
+  if (target.backendType === 'herdr') {
+    if (target.agentName?.trim()) {
+      HerdrBackend.killAgent(target.sessionName, target.agentName);
+      return;
+    }
+    if (!isExclusiveAgentlessHerdrTarget(target)
+      || (sessionId !== undefined && sessionId !== target.sessionId)) {
+      throw new Error('Herdr whole-session teardown requires an exact exclusive owner target');
+    }
+    HerdrBackend.killSession(target.sessionName);
+    return;
+  }
+  if (target.backendType === 'tmux' && (target.socketName !== undefined || target.socketRoot !== undefined)) {
+    if (target.socketRoot !== undefined) TmuxBackend.killSession(target.sessionName, target.socketName, target.socketRoot);
+    else TmuxBackend.killSession(target.sessionName, target.socketName);
     return;
   }
   killPersistentSession(target.backendType, target.sessionName, sessionId);
 }
 
+/** Daemon-side teardown for a specific owning row. A saved witness makes a
+ * name-only kill unsafe, including when the running pane has disappeared. */
+export function killOwnedPersistentBackendTarget(
+  target: PersistentBackendTarget,
+  session: Pick<Session, 'sessionId' | 'larkAppId' | 'nativeStatusRelayWitness'>,
+): void {
+  const witness = session.nativeStatusRelayWitness;
+  if (target.backendType !== 'tmux' || witness === undefined) {
+    killPersistentBackendTarget(target, session.sessionId);
+    return;
+  }
+  const owner = { larkAppId: session.larkAppId ?? '', sessionId: session.sessionId, target };
+  if (!nativeStatusRelayWitnessMatchesTarget(witness, owner)) {
+    throw new Error('Native tmux relay checkpoint does not match the owning session');
+  }
+  const exactSessionProbe = () => TmuxBackend.probeSessionAtSocket(witness.route.sessionName, witness.route.socketPath);
+  const live = verifyNativeStatusRelayWitness(witness, owner);
+  const retiredCorpse = !live && verifyRetiredNativeStatusRelayWitness(witness, owner);
+  if (!live && !retiredCorpse) {
+    if (nativeStatusRelayProcessRetired(witness) && exactSessionProbe() === 'missing') return;
+    throw new Error('Could not verify the recorded native tmux pane for teardown');
+  }
+  const args = retiredCorpse
+    ? guardedRetiredTmuxPaneKillArgs(witness)
+    : guardedTmuxPaneArgs(witness, [['kill-session', '-t', witness.route.sessionId]]);
+  const birthStillOwned = retiredCorpse
+    ? nativeStatusRelayWitnessServerStillLive(witness) && nativeStatusRelayProcessRetired(witness)
+    : nativeStatusRelayWitnessStillLive(witness);
+  if (!args || !birthStillOwned) {
+    throw new Error('The recorded native tmux pane changed before teardown');
+  }
+  try {
+    const output = execFileSync('tmux', args, {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv(),
+    });
+    readGuardedTmuxPaneOutput(output);
+  } catch {
+    throw new Error('Could not confirm guarded native tmux teardown');
+  }
+  if (probePersistentBackendTargetAfterKill(target, { attempts: 2, probe: exactSessionProbe }) !== 'missing') {
+    throw new Error('The recorded native tmux session is not confirmed absent after teardown');
+  }
+}
+
+/** By name on the backend's default namespace (for hc: this process's botmux core). */
 export function probePersistentSession(backendType: PersistentBackendType, name: string): SessionProbe {
   if (backendType === 'tmux') return TmuxBackend.probeSession(name);
   if (backendType === 'zellij') return ZellijBackend.probeSession(name);
   if (backendType === 'zmx') return ZmxBackend.probeSession(name);
+  if (backendType === 'hc') return probeHcTerminal({ backendType, sessionName: name, ...defaultHcCore() });
   return HerdrBackend.probeSession(name);
 }
 
 /**
  * Take one liveness snapshot for a set of backing-session names.
  *
- * ZMX and Zellij expose all session states in one command, so probing each row
- * separately would repeatedly scan the same control plane (and makes `botmux
- * list` quadratic for ZMX). tmux and Herdr keep their established per-session
- * probes, but duplicate names are still coalesced here.
+ * ZMX, Zellij and hc expose all session states in one command, so probing each
+ * row separately would repeatedly scan the same control plane (and makes
+ * `botmux list` quadratic for ZMX). tmux and Herdr keep their established
+ * per-session probes, but duplicate names are still coalesced here. `socketDir`
+ * is ZMX's; hc names are looked up on this process's botmux core.
  */
 export function probePersistentSessions(
   backendType: PersistentBackendType,
   names: Iterable<string>,
+  socketDir?: string,
 ): ReadonlyMap<string, SessionProbe> {
   const uniqueNames = [...new Set(names)];
   const result = new Map<string, SessionProbe>();
 
+  if (backendType === 'hc') return probeHcTerminals(defaultHcCore(), uniqueNames);
+
   if (backendType === 'zmx') {
-    const snapshot = ZmxBackend.probeSessions();
+    const snapshot = socketDir === undefined
+      ? ZmxBackend.probeSessions()
+      : ZmxBackend.probeSessions(zmxEnv(process.env, socketDir));
     for (const name of uniqueNames) {
       result.set(
         name,
@@ -323,10 +468,79 @@ export function probePersistentSessions(
   return result;
 }
 
+/** Address identity for caches/batches; ownership still requires the session UUID. */
+export function persistentBackendTargetKey(target: PersistentBackendTarget): string {
+  return JSON.stringify([
+    target.backendType,
+    target.sessionName,
+    target.backendType === 'herdr' ? target.agentName ?? '' : '',
+    target.backendType === 'herdr' && target.agentName === undefined ? target.sessionId ?? '' : '',
+    target.backendType === 'zmx' ? target.socketDir ?? '' : '',
+    ...(target.backendType === 'tmux' && target.socketName !== undefined ? [target.socketName] : []),
+    // socketRoot is optional and appended only when present, preserving every
+    // key produced for legacy targets and for targets with only socketName.
+    ...(target.backendType === 'tmux' && target.socketRoot !== undefined ? [target.socketRoot] : []),
+    ...(target.backendType === 'hc' ? [target.hcSession, target.socket] : []),
+  ]);
+}
+
+/** One list per backend namespace, shared by CLI display and daemon restore. */
+export function probePersistentBackendTargets(
+  targets: Iterable<PersistentBackendTarget>,
+): ReadonlyMap<string, SessionProbe> {
+  const result = new Map<string, SessionProbe>();
+  const groups = new Map<string, Map<string, PersistentBackendTarget>>();
+  const hcCores = new Map<string, Map<string, HcTarget>>();
+  for (const target of targets) {
+    const key = persistentBackendTargetKey(target);
+    // Both agent-scoped and legacy exclusive Herdr targets require the same
+    // ownership-aware single-target classifier. Never downgrade either kind to
+    // the name-only batch probe used by whole-session backends.
+    if (target.backendType === 'herdr') {
+      if (!result.has(key)) result.set(key, probePersistentBackendTarget(target));
+      continue;
+    }
+    if (target.backendType === 'tmux' && target.socketName !== undefined) {
+      if (!result.has(key)) result.set(key, probePersistentBackendTarget(target));
+      continue;
+    }
+    if (target.backendType === 'hc') {
+      const coreKey = JSON.stringify([target.hcSession, target.socket]);
+      const core = hcCores.get(coreKey) ?? new Map<string, HcTarget>();
+      core.set(target.sessionName, target);
+      hcCores.set(coreKey, core);
+      continue;
+    }
+    const socketDir = target.backendType === 'zmx' ? target.socketDir : undefined;
+    const groupKey = JSON.stringify([target.backendType, socketDir ?? '']);
+    const group = groups.get(groupKey) ?? new Map<string, PersistentBackendTarget>();
+    group.set(target.sessionName, target);
+    groups.set(groupKey, group);
+  }
+  for (const group of groups.values()) {
+    const target = group.values().next().value!;
+    const probes = probePersistentSessions(
+      target.backendType,
+      group.keys(),
+      target.backendType === 'zmx' ? target.socketDir : undefined,
+    );
+    for (const [name, item] of group) {
+      result.set(persistentBackendTargetKey(item), probes.get(name) ?? 'unknown');
+    }
+  }
+  for (const core of hcCores.values()) {
+    const probes = probeHcTerminals(core.values().next().value!, core.keys());
+    for (const [name, item] of core) {
+      result.set(persistentBackendTargetKey(item), probes.get(name) ?? 'unknown');
+    }
+  }
+  return result;
+}
+
 /**
- * Kill a backing session. ZMX additionally requires the complete botmux UUID:
- * its public name contains only eight UUID characters, so name-only deletion
- * could destroy a different session after a prefix collision.
+ * Kill a backing session. ZMX and hc additionally require the complete botmux
+ * UUID: their public name contains only eight UUID characters, so name-only
+ * deletion could destroy a different session after a prefix collision.
  */
 export function killPersistentSession(
   backendType: PersistentBackendType,
@@ -339,5 +553,51 @@ export function killPersistentSession(
     if (!sessionId) throw new Error(`refusing name-only ZMX kill for ${name}`);
     ZmxBackend.killManagedSession(name, sessionId);
   }
+  else if (backendType === 'hc') killHcTarget({ backendType, sessionName: name, ...defaultHcCore() }, sessionId);
   else HerdrBackend.killSession(name);
+}
+
+/**
+ * {@link probePersistentBackendTarget} for verifying a kill that just went
+ * through. Killing the last session on a tmux server makes that server exit,
+ * and a probe that connects while it is still going down reads "server exited
+ * unexpectedly" — a server-level error, so 'unknown' — although tmux gives its
+ * own answer a moment later. Only 'unknown' is re-probed, with the same short
+ * backoff as {@link TmuxBackend.probeSessionWithRetry} (at most ~0.75s of
+ * sleep over the default three attempts, on top of each probe's own deadline
+ * — 3s for tmux); 'exists' / 'missing' return at once, and a backing that
+ * stays indeterminate is still 'unknown' for the caller to fail closed on.
+ * A target that is unknown by construction is not re-probed at all.
+ */
+export function probePersistentBackendTargetAfterKill(
+  target: PersistentBackendTarget,
+  opts: {
+    attempts?: number;
+    baseDelayMs?: number;
+    /** Test seams. */
+    probe?: (target: PersistentBackendTarget) => SessionProbe;
+    sleep?: (ms: number) => void;
+  } = {},
+): SessionProbe {
+  const attempts = Math.max(1, Math.floor(opts.attempts ?? 3));
+  const baseDelayMs = Math.max(0, Math.floor(opts.baseDelayMs ?? 150));
+  // A shared/custom agentless herdr target is never asked (see
+  // probePersistentBackendTarget): waiting cannot change its answer.
+  if (target.backendType === 'herdr' && !target.agentName?.trim() && !isExclusiveAgentlessHerdrTarget(target)) {
+    return 'unknown';
+  }
+  const probe = opts.probe ?? probePersistentBackendTarget;
+  const sleep = opts.sleep ?? ((ms: number) => {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch { /* SharedArrayBuffer unavailable: retry immediately */ }
+  });
+  let result = probe(target);
+  for (let completed = 1; result === 'unknown' && completed < attempts; completed += 1) {
+    const backoff = baseDelayMs * (2 ** (completed - 1));
+    const jitter = baseDelayMs > 0 ? Math.floor(Math.random() * baseDelayMs) : 0;
+    sleep(backoff + jitter);
+    result = probe(target);
+  }
+  return result;
 }

@@ -13,10 +13,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/substitute-mode-store.js';
+
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/substitute-mode-store.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, store };
 }
 
@@ -24,13 +25,15 @@ describe('substitute-mode store', () => {
   let configPath: string;
 
   beforeEach(() => {
+    registry.__testOnly_resetBotRegistry();
     const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-mode-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
 
   afterEach(() => {
-    delete process.env.BOTS_CONFIG;
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
   });
 
   function writeConfig(entry: Record<string, unknown> = {}) {
@@ -74,6 +77,25 @@ describe('substitute-mode store', () => {
       });
     }
     expect(readConfig().substituteMode).toEqual(registry.getBot('app_default').config.substituteMode);
+  });
+
+  it('saves, reloads, edits and clears keywords while preserving the substitute target', async () => {
+    writeConfig();
+    let { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const config = { enabled: true, targets: [{ openId: 'ou_sub' }] };
+    await store.updateBotSubstituteMode('app_default', { ...config, keywords: [' incident ', '', 'incident'] });
+    expect(readConfig().substituteMode.keywords).toEqual(['incident']);
+
+    ({ registry, store } = await freshModules());
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.substituteMode?.keywords).toEqual(['incident']);
+    await store.updateBotSubstituteMode('app_default', { ...config, enabled: false, keywords: ['oncall'] });
+    expect(registry.getBot('app_default').config.substituteMode).toMatchObject({ enabled: false, keywords: ['oncall'] });
+    await store.updateBotSubstituteMode('app_default', { ...config, keywords: [] });
+    expect(readConfig().substituteMode).not.toHaveProperty('keywords');
+    expect(registry.getBot('app_default').config.substituteMode?.targets).toEqual(config.targets);
+    expect(registry.getBot('app_default').config.substituteMode).not.toHaveProperty('keywords');
   });
 
   it('persists a disabled config with its targets and reloads it', async () => {
@@ -227,5 +249,57 @@ describe('substitute-mode store', () => {
       expect(r2.substituteMode?.topicGroups).toBe(true);
       expect(r2.substituteMode?.topicActiveSessionTrigger).toBe(true);
     }
+  });
+
+  it('persists the intent plugin selection and topic-session switch, and clears them to defaults', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const r = await store.updateBotSubstituteMode('app_default', {
+      enabled: true,
+      targets: [{ openId: 'ou_bob', name: 'Bob' }],
+      substituteIntentPlugin: 'intent-demo',
+      substituteTopicSessions: true,
+    });
+    expect(r.ok).toBe(true);
+    expect(readConfig().substituteIntentPlugin).toBe('intent-demo');
+    expect(readConfig().substituteTopicSessions).toBe(true);
+    expect(registry.getBot('app_default').config.substituteIntentPlugin).toBe('intent-demo');
+    expect(registry.getBot('app_default').config.substituteTopicSessions).toBe(true);
+
+    // 重载后从 bots.json 恢复（证明 Dashboard 载荷链路之外的持久化本身成立）。
+    const reloaded = await freshModules();
+    reloaded.registry.loadBotConfigs().forEach(c => reloaded.registry.registerBot(c));
+    expect(reloaded.registry.getBot('app_default').config.substituteIntentPlugin).toBe('intent-demo');
+    expect(reloaded.registry.getBot('app_default').config.substituteTopicSessions).toBe(true);
+
+    // 保存为「不使用插件 / 关闭独立话题」→ 键从配置删除，内存回到缺省。
+    const r2 = await reloaded.store.updateBotSubstituteMode('app_default', {
+      enabled: true,
+      targets: [{ openId: 'ou_bob', name: 'Bob' }],
+      substituteIntentPlugin: '   ',
+      substituteTopicSessions: false,
+    });
+    expect(r2.ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('substituteIntentPlugin');
+    expect(readConfig()).not.toHaveProperty('substituteTopicSessions');
+    expect(reloaded.registry.getBot('app_default').config.substituteIntentPlugin).toBeUndefined();
+    expect(reloaded.registry.getBot('app_default').config.substituteTopicSessions).toBeUndefined();
+  });
+
+  it('rejects a forged intent plugin id instead of persisting it', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const r = await store.updateBotSubstituteMode('app_default', {
+      enabled: true,
+      targets: [{ openId: 'ou_bob', name: 'Bob' }],
+      substituteIntentPlugin: '../../etc/passwd',
+    });
+    expect(r).toEqual({ ok: false, reason: 'invalid_substitute_intent_plugin' });
+    expect(readConfig()).not.toHaveProperty('substituteIntentPlugin');
+    expect(registry.getBot('app_default').config.substituteIntentPlugin).toBeUndefined();
   });
 });

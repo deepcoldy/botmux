@@ -1,16 +1,44 @@
+import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
+import { renderAskFormBody } from './ask-form-elements.js';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type {
   AskCardDispatcher,
   AskClickOutcome,
   AskResult,
   PendingAsk,
 } from '../../core/ask-types.js';
-import { AskDispatchError } from '../../core/ask-types.js';
-import { getAskSnapshot, submitAsk, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
+import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
-import { replyMessage, sendMessage, updateMessage } from './client.js';
+import {
+  ASK_CARD_ELEMENT_LIMIT, ASK_DENSITIES, askCardConfig, askFooter, askPresentation, askReplyHint, buildAskChoiceBody, buildAskListBody,
+  buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
+  type AskDensity,
+} from './ask-card-look.js';
+import { formValueTypes, parseAskChoiceFormValue } from './ask-choice-form.js';
+import { replyMessage, sendMessage, sendUserMessage, updateMessage, uploadFile } from './client.js';
+import { TRANSIENT_LARK_CODES } from './api-gate.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
+import { larkCodeFromMessage, structuredLarkCode } from './lark-errors.js';
 import { requestGrantForAskClicker } from './ask-grant-request.js';
+import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
+import {
+  isHookPermissionAsk,
+  isPermissionApprovalAsk,
+  PERMISSION_ALLOW_ALWAYS_KEY,
+  permissionAnswerAllowsAlways,
+} from '../../core/ask-hook/types.js';
+import {
+  setBotAutoApprovePermissionRequests,
+  type PermissionAutoApproveWriteResult,
+} from '../../services/permission-auto-approve-store.js';
+import { BoundedMap } from '../../utils/bounded-map.js';
 
 /** 旧单选即答动作（保留兼容旧卡片回调；Task 5 新增 ask_submit 路径）。 */
 export const ASK_SELECT_ACTION = 'ask_select';
@@ -18,10 +46,26 @@ export const ASK_SELECT_ACTION = 'ask_select';
 /** 新多问 Submit 动作（form 内提交按钮携带此 action）。 */
 export const ASK_SUBMIT_ACTION = 'ask_submit';
 
-/** 累积勾选动作。飞书会 silent-drop form + select_static，所以 v0.1.8 用按钮态。 */
+/** 旧 Card 1.0 的累积勾选动作；输入表单使用独立 Card 2.0 提交。 */
 export const ASK_TOGGLE_ACTION = 'ask_toggle';
+export const ASK_FORM_ACTION = 'ask_form_submit';
 
-const MAX_BUTTONS_PER_ACTION_ROW = 4;
+/** One submit for a whole checker form: every checker (`opt_<i>_<j>`) and own-answer input
+ *  (`custom_<i>`) arrives in `form_value`. A new action name, so a daemon that predates it
+ *  ignores the click instead of reading it as an older submit. */
+export const ASK_CHOICE_SUBMIT_ACTION = 'ask_choice_submit';
+
+/** Stateless card action on a settled permission card to turn off per-bot
+ *  `autoApprovePermissionRequests` (binds `lark_app_id`; survives daemon restarts). */
+export const PERMISSION_AUTO_APPROVE_DISABLE_ACTION = 'permission_auto_approve_disable';
+
+import { parseAskCustomFields, supportsAskCustomInput } from '../../core/ask-custom-input.js';
+import { permissionAskSettleStatus } from './ask-permission-status.js';
+
+/** Worst-case placeholder for ask dispatchUuid (ask- + 40 hex = 44 chars,
+ * ask-persist-store.ts dispatchUuidForAsk). Used when an ask lacks a real
+ * dispatchUuid so the byte budget still reflects the wire payload. */
+const ASK_DISPATCH_UUID_WORST_CASE = 'ask-'.padEnd(44, '0');
 
 export interface AskCardActionData {
   context?: { open_message_id?: string };
@@ -35,25 +79,51 @@ export interface AskCardActionData {
 
 export interface AskCardDispatcherDeps {
   sendMessage?: typeof sendMessage;
+  sendUserMessage?: typeof sendUserMessage;
   replyMessage?: typeof replyMessage;
   updateMessage?: typeof updateMessage;
+  uploadFile?: typeof uploadFile;
 }
 
-/** 点击处理的可注入依赖。目前只有「未授权 → 弹授权卡」这一路（供单测替换）。 */
+/** Card message IDs whose 「关闭自动允许」 button was already processed; prevents a
+ *  queued async `onSettle` PATCH from overwriting the grey "已关闭自动允许" card back
+ *  to the green "已开启 + 关闭自动允许" card. */
+const disabledPermissionCards = new BoundedMap<string, number>(256);
+
+/** 点击处理的可注入依赖（供单测替换授权卡、管理员校验与持久化写入）。 */
 export interface AskCardActionDeps {
   requestGrant?: typeof requestGrantForAskClicker;
   larkAppId?: string;
+  isBotAdmin?: (larkAppId: string, openId: string | undefined) => boolean;
+  setAutoApprovePermissionRequests?: (
+    larkAppId: string,
+    enabled: boolean,
+    options?: { expectedEpoch?: number },
+  ) => Promise<PermissionAutoApproveWriteResult>;
 }
 
 export function createLarkAskCardDispatcher(
   deps: AskCardDispatcherDeps = {},
 ): AskCardDispatcher {
   const send = deps.sendMessage ?? sendMessage;
+  const sendUser = deps.sendUserMessage ?? sendUserMessage;
   const reply = deps.replyMessage ?? replyMessage;
   const update = deps.updateMessage ?? updateMessage;
+  // 惰性取用：只有超预算的卡才需要上传附件。
+  const upload: typeof uploadFile = (...args) => (deps.uploadFile ?? uploadFile)(...args);
 
   return {
     async send(ask) {
+      if (ask.chatId.startsWith('doc:') && !ask.deliveryTarget) {
+        throw new AskDispatchError('Confirmation card cannot be delivered: document session has no verified recipient', false);
+      }
+      if (ask.deliveryTarget && (!ask.deliveryTarget.openId.startsWith('ou_')
+        || ask.deliveryTarget.openId !== ask.answererOpenId)) {
+        throw new AskDispatchError('Confirmation card cannot be delivered: invalid document author', false);
+      }
+      if (ask.literalPrompt && (ask.replyCardTarget || ask.questions.some(q => q.input || q.inputMode))) {
+        throw new AskDispatchError('Exact-intent confirmation requires a standalone choice card', false);
+      }
       if (ask.replyCardTarget) {
         try { return { messageId: await publishReplyCardAsk(ask) }; }
         catch (err) {
@@ -61,21 +131,62 @@ export function createLarkAskCardDispatcher(
           throw new AskDispatchError(detail, retryable);
         }
       }
-      const cardJson = buildAskCard(ask);
+      const { json: cardJson, promptTruncated, descriptionsTruncated, fits } = renderAskCard(ask);
+      if (ask.literalPrompt && (promptTruncated || descriptionsTruncated || !fits)) {
+        throw new AskDispatchError('Exact-intent confirmation cannot be shortened', false);
+      }
       // botmux 把 chat-scope session 的 routing anchor 也叫 rootMessageId,
       // 但在 chat-scope 下它实际是 chat_id (oc_...) 而非 message_id (om_...).
       // 飞书 /messages/{id}/reply 只接受 om_ — 用 oc_ 会 400 invalid message_id.
       // 所以这里要按前缀判断是否真的能 reply.
-      const canReplyToRoot =
-        typeof ask.rootMessageId === 'string' && ask.rootMessageId.startsWith('om_');
+      const replyRoot = typeof ask.cardRootMessageId === 'string' && ask.cardRootMessageId.startsWith('om_')
+        ? ask.cardRootMessageId
+        : typeof ask.rootMessageId === 'string' && ask.rootMessageId.startsWith('om_')
+          ? ask.rootMessageId
+          : undefined;
+      const canReplyToRoot = !ask.deliveryTarget && replyRoot !== undefined;
+      const sendToRecipient = (content: string, type: string, uuid?: string) => ask.deliveryTarget
+        ? sendUser(ask.larkAppId, ask.deliveryTarget.openId, content, type, uuid)
+        : send(ask.larkAppId, ask.chatId, content, type, uuid);
       // Pass the ask's stable dispatchUuid as the Feishu message uuid so a
       // re-send after a daemon restart (restart-resume) dedupes server-side and
       // returns the ORIGINAL message_id instead of posting a second card.
       const uuid = ask.dispatchUuid;
+      const truncated = promptTruncated || descriptionsTruncated;
+      // 权限确认卡（hook 权限请求与 Codex App native-permission）批准的是真实
+      // 操作：审批人看不到完整内容时不能发出「允许」按钮。isPermissionApprovalAsk
+      // 是 isHookPermissionAsk 的超集（后者保留 daemon 派生 permissionRequest=false
+      // 时排除 CoCo 普通 allow/deny 提问的语义）；renderAskCard 按真实 UTF-8 线预算
+      // 测量，截到最小仍放不下时附件优先的降级也不安全，整卡不发。
+      const permissionApproval = isPermissionApprovalAsk(ask);
+      if (permissionApproval && truncated && !fits) {
+        throw new AskDispatchError('Permission approval card cannot show the full operation', false);
+      }
+      const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => canReplyToRoot
+        ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
+        : sendToRecipient(content, 'file', fileUuid));
+      const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
+        err instanceof Error ? err.message : String(err)}`);
       try {
+        // 问题正文或选项说明超出整卡预算时卡片内只展示截断版，全文先作为附件发出，
+        // 让审批人始终能看到完整信息（对齐 turn reply card 的 sendOverflow）。
+        // 附件先于卡片发送：瞬时失败整体按同一分类重试，附件 uuid 由 dispatchUuid
+        // 派生，重试/重启重发都会被飞书去重；普通提问卡的确定性附件失败不阻断发卡
+        // （宁可只看到截断版，也不能让提问整张发不出）。权限确认卡（hook 与
+        // native-permission）例外：附件失败或全文不可见就整张不发，由 broker 以
+        // 投递失败结束、bridge 回绝操作。
+        if (truncated && fits) {
+          try { await sendAttachment(); } catch (err) {
+            if (permissionApproval || classifyAskDispatchError(err).retryable) throw err;
+            attachmentFailed(err);
+          }
+        }
         const messageId = canReplyToRoot
-          ? await reply(ask.larkAppId, ask.rootMessageId!, cardJson, 'interactive', true, uuid)
-          : await send(ask.larkAppId, ask.chatId, cardJson, 'interactive', uuid);
+          ? await reply(ask.larkAppId, replyRoot!, cardJson, 'interactive', true, uuid)
+          : await sendToRecipient(cardJson, 'interactive', uuid);
+        // 截到最小仍超预算的卡大概率被飞书拒收：附件改在卡片送达后发，避免话题里只留下一个孤立文件；
+        // 此时卡片已送达，附件失败只记日志。
+        if (truncated && !fits) await sendAttachment().catch(attachmentFailed);
         return { messageId };
       } catch (err) {
         // Re-throw as a typed AskDispatchError so the broker's bounded retry can
@@ -88,6 +199,14 @@ export function createLarkAskCardDispatcher(
     async onSettle(ask, result) {
       if (ask.replyCardTarget) { await publishReplyCardAsk(ask, result); return; }
       if (!ask.cardMessageId) return;
+      if (
+        result.kind === 'answered'
+        && isHookPermissionAsk(ask)
+        && permissionAnswerAllowsAlways(result)
+        && disabledPermissionCards.has(`${ask.larkAppId}:${ask.cardMessageId}`)
+      ) {
+        return;
+      }
       try {
         await update(ask.larkAppId, ask.cardMessageId, buildAskCard(ask, result));
       } catch (err) {
@@ -101,41 +220,6 @@ export function createLarkAskCardDispatcher(
   };
 }
 
-/**
- * Feishu business error codes that mean "the request is transient — retry
- * later", per the official IM v1 send/reply error table + frequency-control
- * guide (codex P1-3). These must be retryable EVEN when the HTTP status is a
- * 4xx (some legacy freq-control surfaces as HTTP 400) or a 2xx-body business
- * error — otherwise a same-uuid partial-success convergence (the second request
- * arriving while the first is still "being sent") is wrongly given up on.
- *
- *   230049  the message is being sent — official "please retry"
- *   230020  message API per-chat rate limit
- *   99991400 generic OpenAPI frequency control (modern = HTTP 429, legacy = 400)
- *
- * NOT included: 11232 / 11233 are the old V4 message API; the current im.v1
- * create/reply path never returns them, so mixing them in would only widen the
- * whitelist without cause.
- *
- * Rate-limit codes (99991400 / HTTP 429) ideally honour `x-ogw-ratelimit-reset`
- * as the retry delay — the broker's short fixed backoff can't outlast a long
- * official reset window. Plumbing that through AskDispatchError.retryAfterMs is
- * a follow-up (see PR notes); 230049/230020 converge within the short backoff.
- */
-const TRANSIENT_LARK_CODES = new Set([230049, 230020, 99991400]);
-
-/** Extract a Lark business code from either error shape:
- *  - axios path A: `response.data.code` / top-level `code` (number)
- *  - 2xx-body path B: a plain Error whose message ends in `(code: NNN)` (the
- *    `res.code !== 0` throws in client.ts embed the code only in the string). */
-function extractLarkCode(e: {
-  response?: { data?: { code?: number } }; code?: number; message?: string;
-} | null | undefined, rawMessage: string): number | undefined {
-  const structured = e?.response?.data?.code ?? e?.code;
-  if (typeof structured === 'number') return structured;
-  const m = /\(code:\s*(\d+)\)/.exec(rawMessage);
-  return m ? Number(m[1]) : undefined;
-}
 
 /**
  * Classify a Feishu card-send failure into "worth retrying" vs "give up now"
@@ -169,7 +253,12 @@ export function classifyAskDispatchError(err: unknown): { retryable: boolean; de
 
   // A whitelisted transient business code is retryable regardless of HTTP
   // status / error shape (codex P1-3) — check it before the status branches.
-  const larkCode = extractLarkCode(e, typeof detail === 'string' ? detail : '');
+  // Structured code first (axios `response.data.code` / top-level `code` /
+  // LarkApiError.code), then the `(code: NNN)` tail of `detail`. NOTE the text
+  // scanned is `detail` (= `response.data.msg || message`, or the bare string
+  // when a string was thrown), NOT api-gate.extractLarkBusinessCode's
+  // `err.message` — a deliberate boundary difference kept from the original.
+  const larkCode = structuredLarkCode(e) ?? larkCodeFromMessage(typeof detail === 'string' ? detail : '');
   if (larkCode !== undefined && TRANSIENT_LARK_CODES.has(larkCode)) {
     return { retryable: true, detail: `lark code ${larkCode} (transient): ${detail}` };
   }
@@ -191,7 +280,46 @@ export function classifyAskDispatchError(err: unknown): { retryable: boolean; de
 }
 
 export function isAskCardAction(action?: string): boolean {
-  return action === ASK_SELECT_ACTION || action === ASK_SUBMIT_ACTION || action === ASK_TOGGLE_ACTION;
+  return action === ASK_SELECT_ACTION || action === ASK_SUBMIT_ACTION || action === ASK_TOGGLE_ACTION || action === ASK_FORM_ACTION
+    || action === ASK_CHOICE_SUBMIT_ACTION || action === PERMISSION_AUTO_APPROVE_DISABLE_ACTION;
+}
+
+/** A draft is kept only when the card that shows it still fits a reply / card request. */
+function askDraftFits(draft: PendingAsk): boolean {
+  return turnReplyCardRequestBytes(buildAskCard(draft), draft.deliveryTarget?.openId ?? draft.chatId,
+    draft.dispatchUuid ?? ASK_DISPATCH_UUID_WORST_CASE) <= TURN_REPLY_CARD_MAX_BYTES - (draft.replyCardTarget ? 4000 : 0);
+}
+
+/** Says which question breaks which rule; the card and the user's ticks stay as they are. */
+function choiceProblemToast(
+  questions: PendingAsk['questions'], selections: ReadonlyArray<ReadonlyArray<string>>, texts: ReadonlyArray<string | null>, locale: Locale,
+): { toast: { type: string; content: string } } | undefined {
+  return problemToast(askChoiceProblem(questions, selections, texts), locale);
+}
+
+function problemToast(problem: AskFormProblem | undefined, locale: Locale): { toast: { type: string; content: string } } | undefined {
+  if (!problem) return undefined;
+  const key = problem.kind === 'too_many' ? 'card.ask.toast.too_many'
+    : problem.kind === 'invalid_input' ? 'card.ask.toast.invalid_input' : 'card.ask.toast.unanswered';
+  return { toast: { type: 'warning', content: t(key, { n: problem.questionIndex + 1 }, locale) } };
+}
+
+function unreadableFormToast(askId: string, fieldTypes: Record<string, string>, locale: Locale): { toast: { type: string; content: string } } {
+  logger.warn(`[ask:${askId}] submitted form has an option field of unknown shape; nothing was answered: ${JSON.stringify(fieldTypes)}`);
+  return { toast: { type: 'warning', content: t('card.ask.toast.unreadable', undefined, locale) } };
+}
+
+/** Input form: turn ticked checkers / dropdown picks into the `q<i>` values the form validator reads. */
+function inputFormValues(ask: PendingAsk, formValue: unknown): ReturnType<typeof parseAskChoiceFormValue> | { kind: 'values'; values: Record<string, unknown> } {
+  const parsed = parseAskChoiceFormValue(ask.questions, formValue);
+  if (parsed.kind !== 'ok') return parsed;
+  const values = { ...parsed.fields };
+  ask.questions.forEach((q, i) => {
+    if (q.input || Object.hasOwn(values, `q${i}`)) return; // an older select_static card sends q<i> itself
+    const keys = parsed.selections[i]!;
+    values[`q${i}`] = q.multiSelect || keys.length !== 1 ? keys : keys[0];
+  });
+  return { kind: 'values', values };
 }
 
 export async function handleAskCardAction(
@@ -201,6 +329,10 @@ export async function handleAskCardAction(
   const value = data.action?.value;
   const action = asString(value?.action);
   if (!isAskCardAction(action)) return undefined;
+
+  if (action === PERMISSION_AUTO_APPROVE_DISABLE_ACTION) {
+    return handleDisablePermissionAutoApproveAction(data, deps);
+  }
 
   const askId = asString(value?.ask_id);
   const nonce = asString(value?.nonce);
@@ -218,9 +350,76 @@ export async function handleAskCardAction(
   /** unauthorized 不再是死胡同：复用对话路径的授权卡向 owner 申请，toast 告诉点击者
    *  「已申请、通过后再点一次」。其余 outcome 原样交给 toastForOutcome。 */
   const outcomeResponse = (outcome: AskClickOutcome) =>
-    outcome === 'unauthorized'
+    outcome === 'unauthorized' && (!pending?.answererOpenId || pending.answererOpenId === by)
       ? escalateUnauthorized(askId, nonce, by, locale, deps)
       : toastForOutcome(outcome, locale);
+
+  if (action === ASK_FORM_ACTION) {
+    const read = pending && hasAskForm(pending.questions) ? inputFormValues(pending, data.action?.form_value) : undefined;
+    if (read?.kind === 'stale') return staleToast(locale);
+    if (read?.kind === 'unreadable') return unreadableFormToast(askId, read.fieldTypes, locale);
+    const outcome = submitAskForm({ askId, nonce, by, values: read?.kind === 'values' ? read.values : data.action?.form_value });
+    if (outcome === 'invalid_form' && pending && read?.kind === 'values') {
+      const checked = checkAskFormValues(pending.questions, read.values);
+      const named = checked.ok ? undefined : problemToast(checked.problem, locale);
+      if (named) return named;
+    }
+    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    const result = getAskSnapshot(askId)?.result;
+    return result ? settledCardResponse(askId, result) : undefined;
+  }
+  // Stale controls from another presentation cannot reset a user's form draft.
+  if (pending && hasAskForm(pending.questions)) return staleToast(locale);
+  if (action === ASK_CHOICE_SUBMIT_ACTION) {
+    if (!pending) return staleToast(locale);
+    const formValue = data.action?.form_value;
+    const read = parseAskChoiceFormValue(pending.questions, formValue);
+    if (read.kind === 'stale') return staleToast(locale);
+    if (read.kind === 'unreadable') return unreadableFormToast(askId, read.fieldTypes, locale);
+    if (!read.sawChoiceField && pending.questions.some(q => q.options.length)) {
+      // Unticked checkers may legitimately be left out; a form that never carries any is the
+      // unverified wire shape going wrong. Field names and types only, never the values.
+      logger.warn(`[ask:${askId}] choice form submitted without any option field: ${JSON.stringify(formValueTypes(formValue))}`);
+    }
+    const prep = needsPermissionAllowAlways(pending, nonce, by, read.selections, Object.keys(read.fields).length === 0)
+      ? await preparePermissionAllowAlways(pending, by, locale, deps)
+      : undefined;
+    if (prep?.kind === 'reject') return prep.response;
+    const outcome = submitAskChoices({ askId, nonce, by, selections: read.selections, fields: read.fields,
+      revision: asNumber(value?.revision), confirmEmpty: value?.confirm_empty === 'true' || value?.confirm_empty === true,
+      canRenderDraft: askDraftFits });
+    if (outcome === 'accepted') {
+      const result = getAskSnapshot(askId)?.result;
+      return result ? settledCardResponse(askId, result) : undefined;
+    }
+    if (prep?.revertOnReject) await prep.revertOnReject();
+    if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
+    if (outcome === 'draft_conflict') {
+      const current = getAskSnapshot(askId);
+      if (current) return refreshedDraftResponse(current, locale, true);
+    }
+    if (outcome === 'invalid_choice') {
+      const texts = supportsAskCustomInput(pending) ? parseAskCustomFields(read.fields, pending.questions) ?? [] : [];
+      return choiceProblemToast(pending.questions, read.selections, texts, locale) ?? toastForOutcome(outcome, locale);
+    }
+    return outcomeResponse(outcome);
+  }
+  if (value?.custom_form === 'v1' && (action === ASK_TOGGLE_ACTION || action === ASK_SUBMIT_ACTION)) {
+    const outcome = applyAskForm({ askId, nonce, by, revision: asNumber(value.revision),
+      fields: data.action?.form_value ?? {},
+      canRenderDraft: askDraftFits,
+      ...(action === ASK_TOGGLE_ACTION ? { toggle: { questionIndex: asNumber(value.question_index), key: asString(value.key) ?? '', custom: value.custom_choice === 'true' } } : {}),
+      confirmEmpty: value.confirm_empty === 'true',
+    });
+    if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
+    const updated = getAskSnapshot(askId);
+    if (outcome === 'accepted') return settledCardResponse(askId, updated?.result!);
+    if ((outcome === 'toggled' || outcome === 'draft_conflict') && updated) {
+      return refreshedDraftResponse(updated, locale, outcome === 'draft_conflict');
+    }
+    if (outcome === 'invalid_custom') return { toast: { type: 'warning', content: t('card.ask.toast.invalid_custom', undefined, locale) } };
+    return outcomeResponse(outcome);
+  }
 
   // 旧单选即答路径：按钮直接携带 key，调用 tryResolveAsk（单问单选便捷封装）。
   // accepted 时直接返回终态卡片，让飞书在回调响应里同步替换——不依赖 onSettle 异步 PATCH
@@ -228,8 +427,15 @@ export async function handleAskCardAction(
   if (action === ASK_SELECT_ACTION) {
     const selected = asString(value?.key);
     if (!selected) return staleToast(locale);
+    const prep = needsPermissionAllowAlways(pending, nonce, by, [[selected]])
+      ? await preparePermissionAllowAlways(pending, by, locale, deps)
+      : undefined;
+    if (prep?.kind === 'reject') return prep.response;
     const outcome = tryResolveAsk({ askId, nonce, selected, by });
-    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    if (outcome !== 'accepted') {
+      if (prep?.revertOnReject) await prep.revertOnReject();
+      return outcomeResponse(outcome);
+    }
     return settledCardResponse(askId, {
       kind: 'answered',
       answers: [[selected]],
@@ -243,7 +449,15 @@ export async function handleAskCardAction(
     const questionIndex = asNumber(value?.question_index);
     const key = asString(value?.key);
     if (!Number.isInteger(questionIndex) || !key) return staleToast(locale);
-    const outcome = toggleAsk({ askId, nonce, questionIndex, key, by });
+    const outcome = pending && supportsAskCustomInput(pending)
+      ? applyAskForm({ askId, nonce, by, revision: 0, fields: {}, toggle: { questionIndex, key },
+        canRenderDraft: draft => turnReplyCardRequestBytes(buildAskCard(draft), draft.chatId, draft.dispatchUuid)
+          <= TURN_REPLY_CARD_MAX_BYTES - (draft.replyCardTarget ? 4000 : 0) })
+      : toggleAsk({ askId, nonce, questionIndex, key, by });
+    if (outcome === 'draft_conflict') {
+      const current = getAskSnapshot(askId);
+      if (current) return refreshedDraftResponse(current, locale, true);
+    }
     if (outcome !== 'toggled') return outcomeResponse(outcome);
     const updated = getAskSnapshot(askId);
     if (!updated) return staleToast(locale);
@@ -263,9 +477,16 @@ export async function handleAskCardAction(
       // 推断问题数量：找最大 qN 的 N+1
       const questionCount = guessQuestionCount(formValue);
       const selections = parseFormSelections(formValue, questionCount);
+      const prep = needsPermissionAllowAlways(pending, nonce, by, selections)
+        ? await preparePermissionAllowAlways(pending, by, locale, deps)
+        : undefined;
+      if (prep?.kind === 'reject') return prep.response;
       const outcome = submitAsk({ askId, nonce, by, selections, confirmEmpty });
-      if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
-      if (outcome !== 'accepted') return outcomeResponse(outcome);
+      if (outcome !== 'accepted') {
+        if (prep?.revertOnReject) await prep.revertOnReject();
+        if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
+        return outcomeResponse(outcome);
+      }
       return settledCardResponse(askId, {
         kind: 'answered',
         answers: selections,
@@ -277,11 +498,28 @@ export async function handleAskCardAction(
     // 累积按钮路径。submitAsk 在鉴权 + nonce + 单选约束全过后，若「全多选且全空」返回
     // needs_empty_confirm（防手滑）——空提交二次确认的判定全在 broker 内，卡片不再自行
     // 预检（否则会绕过 nonce/canTalk，且需重复 mixed-question 规则）。
-    const outcome = submitAsk({ askId, nonce, by, confirmEmpty });
-    if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
-    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    // Pin selections before awaiting allow_always persistence so a concurrent
+    // ASK_TOGGLE_ACTION cannot flip the settled choice from allow_always to deny.
+    const pinnedSelections = pending?.selections?.map(s => [...s]);
+    const prep = needsPermissionAllowAlways(pending, nonce, by, pinnedSelections ?? [])
+      ? await preparePermissionAllowAlways(pending, by, locale, deps)
+      : undefined;
+    if (prep?.kind === 'reject') return prep.response;
+    const outcome = submitAsk({
+      askId,
+      nonce,
+      by,
+      ...(prep ? { selections: pinnedSelections } : {}),
+      confirmEmpty,
+    });
+    if (outcome !== 'accepted') {
+      if (prep?.revertOnReject) await prep.revertOnReject();
+      if (outcome === 'needs_empty_confirm') return armEmptyConfirmResponse(askId, locale);
+      return outcomeResponse(outcome);
+    }
     const updated = getAskSnapshot(askId);
-    const answers = updated?.selections ?? updated?.questions.map(() => []) ?? [];
+    if (updated?.result) return settledCardResponse(askId, updated.result);
+    const answers = (prep ? pinnedSelections : updated?.selections) ?? updated?.questions.map(() => []) ?? [];
     return settledCardResponse(askId, {
       kind: 'answered',
       answers,
@@ -335,147 +573,196 @@ function settledCardResponse(askId: string, result: AskResult): Record<string, u
   return JSON.parse(buildAskCard(updated, result)) as Record<string, unknown>;
 }
 
+function refreshedDraftResponse(ask: PendingAsk, locale: Locale, conflict = false): Record<string, unknown> {
+  const response = ask.replyCardTarget ? inlineAskResponse(ask)
+    : { card: { type: 'raw', data: JSON.parse(buildAskCard(ask)) } };
+  return { ...response, ...(conflict ? { toast: {
+    type: 'warning', content: t('card.ask.toast.draft_conflict', undefined, locale),
+  } } : {}) };
+}
+
 function inlineAskResponse(ask: PendingAsk, result?: AskResult, confirmEmptyArmed = false): Record<string, unknown> {
   return { afterAck: async () => { await publishReplyCardAsk(ask, result, confirmEmptyArmed, true); } };
 }
 
 /**
- * 构建 ask 卡片 JSON 字符串。
+ * 构建 ask 卡片 JSON 字符串（Card JSON 2.0）。
  *
- * 未 settle 时：
- *   - 单问单选：每个选项一个按钮，点击即 settle（旧 ask_select 语义）
- *   - 多问或多选：每个选项一个按钮用于累积勾选，最后用 Submit settle
- *
- * 注意：飞书服务端会 silent-drop `form` 内的 select_static / multi_select_static，
- * 所以这里只使用稳定的 `action` + `button` 结构。
- *
- * 已 settle 时：渲染状态摘要，展示每问的选中标签（answered），或超时/失效信息。
+ * 未 settle：每问一个灰底分区（题型小字、问题、选项行、可选的「自己写答案」输入框），整张卡一个
+ * form、一个「提交」按钮，勾选只在客户端本地生效；单问单选且无自填、无预选的卡保留「点一下即提交」。
+ * 已 settle：保留每问的题型、问题与作答（✓ 选项 / 自填内容 / 输入值），审批人仍能回看问了什么、答了什么。
  */
 export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confirmEmptyArmed?: boolean }): string {
-  const locale = localeForBot(ask.larkAppId);
-  const deadline = new Date(ask.deadlineAt).toLocaleString('zh-CN');
-  const status = result ? settleStatus(result, ask, locale) : undefined;
-  const confirmEmptyArmed = !!opts?.confirmEmptyArmed && !status;
+  return renderAskCard(ask, result, opts).json;
+}
 
-  // 截止时间 + 可答复人 字段行（settled 与 unsettled 均展示）
-  const metaDiv = {
-    tag: 'div',
-    fields: [
-      { is_short: true, text: { tag: 'lark_md', content: `**${t('card.ask.field.deadline', undefined, locale)}**\n${escapeMd(deadline)}` } },
-      { is_short: true, text: { tag: 'lark_md', content: `**${t('card.ask.field.answerable', undefined, locale)}**\n${escapeMd(approverSummary(ask, locale))}` } },
-    ],
-  };
-
-  const elements: Array<Record<string, unknown>> = [metaDiv];
-
-  if (status) {
-    // 已 settle：展示状态摘要，无可交互组件
-    elements.push({ tag: 'hr' });
-    elements.push({
-      tag: 'div',
-      text: { tag: 'lark_md', content: status },
-    });
-  } else {
-    // 未 settle：只用 action/buttons，避免 form+select 被飞书服务端静默丢弃。
-    elements.push({ tag: 'hr' });
-
-    const requiresSubmit = ask.questions.length > 1 || ask.questions.some((q) => q.multiSelect);
-    const selections = ask.selections ?? ask.questions.map(() => []);
-
-    for (let i = 0; i < ask.questions.length; i++) {
-      const q = ask.questions[i]!;
-
-      // 问题标题
-      elements.push({
-        tag: 'div',
-        text: {
-          tag: 'lark_md',
-          content: `**${t('card.ask.question_n', { n: i + 1 }, locale)}**\n${escapeMd(truncate(q.prompt, 512, locale))}`,
-        },
-      });
-
-      const selected = new Set(selections[i] ?? []);
-      const optionButtons = q.options.map((opt) => ({
-        tag: 'button',
-        text: {
-          tag: 'plain_text',
-          content: requiresSubmit ? optionLabel(q.multiSelect, selected.has(opt.key), opt.label) : opt.label,
-        },
-        type: selected.has(opt.key) ? 'primary' : 'default',
-        value: requiresSubmit
-          ? {
-              action: ASK_TOGGLE_ACTION,
-              ask_id: ask.askId,
-              nonce: ask.nonce,
-              question_index: String(i),
-              key: opt.key,
-            }
-          : {
-              action: ASK_SELECT_ACTION,
-              ask_id: ask.askId,
-              nonce: ask.nonce,
-              key: opt.key,
-            },
-      }));
-      appendActionRows(elements, optionButtons);
-    }
-
-    if (requiresSubmit) {
-      elements.push({ tag: 'hr' });
-      // 空提交二次确认：用户一个选项都没勾就点了提交，且至少有一问是多选（多选允许
-      // 「一个都不选」，但极可能是手滑）。第一次拦下来、渲染警示 + 把 Submit 按钮的
-      // value 打上 confirm_empty；用户再点一次才真正 settle 空答案。arm 态只活在按钮
-      // value 里（随卡片走），broker 不留状态，天然对 daemon 重启幂等。
-      if (confirmEmptyArmed) {
-        elements.push({
-          tag: 'div',
-          text: { tag: 'lark_md', content: t('card.ask.empty_warning', undefined, locale) },
-        });
+/**
+ * 按飞书卡片请求体 30KB 上限（与 turn reply card 同一把尺子）与 Card 2.0 每卡 200 个元素的上限渲染 ask 卡：
+ * 先选能放进元素上限的最密排布（每选项一行 → 裸勾选框 → 每问一个下拉框 → 去掉分区与题型小字），
+ * 再在该排布内按字节预算截断：问题正文与选项说明默认完整渲染；整卡超预算时先让选项说明让路（统一截到
+ * 能放下的最大长度），说明全省略仍放不下才截问题正文——批准的效力取决于正文。任一截断（含下拉框排布
+ * 放不下的说明）都由发送方把全文作为文件发出。`fits` 为 false 表示截到最小仍超预算。纯函数、只依赖
+ * ask 本身，首发 / 重绘 / settle PATCH 得到一致的结果。
+ */
+export function renderAskCard(
+  ask: PendingAsk,
+  result?: AskResult,
+  opts?: { confirmEmptyArmed?: boolean },
+): { json: string; promptTruncated: boolean; descriptionsTruncated: boolean; fits: boolean } {
+  const measureUuid = ask.dispatchUuid ?? ASK_DISPATCH_UUID_WORST_CASE;
+  const receiveId = ask.deliveryTarget?.openId ?? ask.chatId;
+  const fits = (json: string) => turnReplyCardRequestBytes(json, receiveId, measureUuid) <= TURN_REPLY_CARD_MAX_BYTES;
+  const longestDescription = Math.max(0, ...ask.questions.flatMap(q => q.options.map(o => o.description?.length ?? 0)));
+  const longestPrompt = Math.max(0, ...ask.questions.map(q => q.prompt.length));
+  type Rendered = { json: string; promptTruncated: boolean; descriptionsTruncated: boolean; fits: boolean };
+  const withinElements = (json: string) => countCardElements(JSON.parse(json)) <= ASK_CARD_ELEMENT_LIMIT;
+  let last: Rendered | undefined;
+  for (const density of ASK_DENSITIES) {
+    const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density);
+    const fitBytes = (): Rendered => {
+      const full = render(Infinity, Infinity);
+      if (fits(full.json)) return { json: full.json, promptTruncated: false, descriptionsTruncated: full.descriptionsTruncated, fits: true };
+      if (longestDescription > 0) {
+        const withoutDescriptions = render(Infinity, 0).json;
+        if (fits(withoutDescriptions)) return { promptTruncated: false, descriptionsTruncated: true, fits: true,
+          json: largestFitting(1, longestDescription - 1, cap => render(Infinity, cap).json, fits) ?? withoutDescriptions };
       }
-      elements.push({
-        tag: 'action',
-        actions: [
-          {
-            tag: 'button',
-            text: {
-              tag: 'plain_text',
-              content: confirmEmptyArmed
-                ? t('card.ask.submit_confirm_empty', undefined, locale)
-                : t('card.ask.submit', undefined, locale),
-            },
-            type: confirmEmptyArmed ? 'danger' : 'primary',
-            value: {
-              action: ASK_SUBMIT_ACTION,
-              ask_id: ask.askId,
-              nonce: ask.nonce,
-              // Feishu 按钮 value 只可靠地保留字符串（布尔/数字会被字符串化，见
-              // settings-card 的 `next_value:'true'` 约定 + toggle 的 `String(i)`）。
-              // 故 arm 标志用字符串 'true'，读取端按字符串判定。
-              ...(confirmEmptyArmed ? { confirm_empty: 'true' } : {}),
-            },
-          },
-        ],
-      });
-    }
-
-    // 自定义回复提示：选项都不满意时，直接在话题里回复一句文字即可当答案。
-    elements.push({ tag: 'hr' });
-    elements.push({
-      tag: 'note',
-      elements: [
-        { tag: 'plain_text', content: t('card.ask.custom_reply_hint', undefined, locale) },
-      ],
-    });
+      const json = largestFitting(0, longestPrompt - 1, cap => render(cap, 0).json, fits);
+      return { json: json ?? render(0, 0).json, promptTruncated: true, descriptionsTruncated: longestDescription > 0, fits: json !== undefined };
+    };
+    // Cutting text never removes an element (a cut prompt may add its notice line), so an
+    // uncut render over the element limit rules this density out before any byte fitting.
+    if (density !== ASK_DENSITIES.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
+    last = fitBytes();
+    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) return last;
   }
+  return last!;
+}
 
-  return JSON.stringify({
-    config: { wide_screen_mode: true },
-    header: {
-      template: result ? templateForResult(result) : 'blue',
-      title: { tag: 'plain_text', content: result ? t('card.ask.title_done', undefined, locale) : t('card.ask.title', undefined, locale) },
-    },
-    elements,
-  });
+/** 二分出 `renderAt(cap)` 仍放得进预算的最大 cap（渲染体积随 cap 单调不减）。 */
+function largestFitting(lo: number, hi: number, renderAt: (cap: number) => string, fits: (json: string) => boolean): string | undefined {
+  let best: string | undefined;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const json = renderAt(mid);
+    if (fits(json)) { best = json; lo = mid + 1; } else hi = mid - 1;
+  }
+  return best;
+}
+
+/** 显式 ask 的 `--mention`：只在待答的群内卡上点名；settle 后的卡和发给文档作者的私聊卡不带。 */
+function askMention(ask: PendingAsk, result: AskResult | undefined): string | undefined {
+  return !result && !ask.deliveryTarget && ask.mentionedOpenId && /^ou_[A-Za-z0-9_-]+$/.test(ask.mentionedOpenId)
+    ? `<at id=${ask.mentionedOpenId}></at>` : undefined;
+}
+
+function capPrompt(prompt: string, cap: number, locale?: Locale): string {
+  if (prompt.length <= cap) return prompt;
+  let head = prompt.slice(0, cap);
+  // 不切断 UTF-16 代理对，避免产生孤立代理导致整卡 JSON 非法。
+  if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+  return `${head}…\n\n${t('card.ask.prompt_truncated', undefined, locale)}`;
+}
+
+/** 完整问题正文与选项说明（附件内容）。 */
+export function askPromptAttachmentText(ask: PendingAsk): string {
+  const locale = localeForBot(ask.larkAppId);
+  const separator = locale === 'en' ? ': ' : '：';
+  return ask.questions.map((q, i) => {
+    const lines = [`## ${t('card.ask.question_n', { n: i + 1 }, locale)}`, '', q.prompt];
+    if (q.options.length) lines.push('', ...q.options.map(o => o.description
+      ? `- ${o.label}${separator}${o.description.replace(/\n/g, '\n  ')}` : `- ${o.label}`));
+    return lines.join('\n');
+  }).join('\n\n') + '\n';
+}
+
+async function sendPromptAttachment(
+  ask: PendingAsk,
+  upload: typeof uploadFile,
+  deliver: (content: string, uuid: string | undefined) => Promise<string>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-ask-'));
+  try {
+    const path = join(dir, `ask-${ask.askId.replace(/[^\w-]/g, '_').slice(0, 40)}-question.md`);
+    writeFileSync(path, askPromptAttachmentText(ask), { mode: 0o600 });
+    const fileKey = await upload(ask.larkAppId, path);
+    const uuid = ask.dispatchUuid
+      ? `askf_${createHash('sha256').update(ask.dispatchUuid).digest('hex').slice(0, 32)}`
+      : undefined;
+    await deliver(JSON.stringify({ file_key: fileKey }), uuid);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function renderAskCardWithCap(
+  ask: PendingAsk,
+  result: AskResult | undefined,
+  opts: { confirmEmptyArmed?: boolean } | undefined,
+  promptCap: number,
+  descriptionCap: number,
+  density: AskDensity,
+): { json: string; descriptionsTruncated: boolean } {
+  const locale = localeForBot(ask.larkAppId);
+  const mention = askMention(ask, result);
+  const presentation = askPresentation(ask);
+  const prompt = (text: string) => (isPermissionApprovalAsk(ask)
+    ? escapeAnswerText
+    : ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
+  const elements: Array<Record<string, unknown>> = [];
+  if (ask.deliveryTarget) {
+    elements.push({ tag: 'markdown', text_size: 'notation', content: t('card.ask.document_origin', {
+      document: ask.deliveryTarget.fileToken, comment: ask.deliveryTarget.commentId,
+    }, locale) });
+  }
+  let header: Record<string, unknown>;
+  let descriptionsTruncated: boolean;
+  if (!result && density === 'list') {
+    // Too large for any control within the element limit: list it, answer by chat reply.
+    const body = buildAskListBody(ask, { locale, prompt, descriptionCap });
+    header = pendingHeader(ask, locale, 'text_reply');
+    if (mention) elements.push({ tag: 'markdown', content: mention });
+    elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
+      ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind) ? askReplyHint(ask, locale) ?? ''
+        : t('card.ask.list_reply_hint', undefined, locale),
+      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+    ]));
+    descriptionsTruncated = body.descriptionsTruncated;
+  } else if (presentation === 'input_form') {
+    const capped = { ...ask, questions: ask.questions.map(q => ({ ...q, prompt: capPrompt(q.prompt, promptCap, locale) })) };
+    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap), { mention, descriptionCap, density });
+    header = result ? settledHeader(ask, result, locale) : pendingHeader(ask, locale, presentation);
+    elements.push(...body.elements);
+    descriptionsTruncated = body.descriptionsTruncated;
+  } else if (result) {
+    const permission = permissionAskSettleStatus(ask, result, locale);
+    const detail = permission?.detail ?? (result.kind !== 'invalidated' ? undefined
+      : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)
+        : result.failureCode === 'answer_undelivered' ? t('card.ask.invalidated_answer_undelivered', undefined, locale)
+          : escapeMd(result.reason));
+    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density });
+    header = settledHeader(ask, result, locale, permission?.headline);
+    elements.push(...body.elements);
+    if (permission?.autoApproveEnabled) {
+      elements.push(buildDisablePermissionAutoApproveElement(ask.larkAppId, locale));
+    }
+    elements.push(askFooter(result.kind === 'answered'
+      ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
+    descriptionsTruncated = body.descriptionsTruncated;
+  } else {
+    const confirmEmptyArmed = !!opts?.confirmEmptyArmed;
+    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed });
+    header = pendingHeader(ask, locale, presentation);
+    if (mention) elements.push({ tag: 'markdown', content: mention });
+    elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
+      askReplyHint(ask, locale) ?? '',
+      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+    ]));
+    descriptionsTruncated = body.descriptionsTruncated;
+  }
+  return { descriptionsTruncated, json: JSON.stringify({
+    schema: '2.0', config: askCardConfig(), header, body: { vertical_spacing: '12px', elements },
+  }) };
 }
 
 /**
@@ -552,13 +839,20 @@ function escalateUnauthorized(
 ): { toast: { type: string; content: string } } {
   const ask = getAskSnapshot(askId);
   if (!ask || ask.settled || ask.nonce !== nonce) return staleToast(locale);
+  // A responder lock is not a missing group grant. Never ask the owner to
+  // grant a forwarded-card clicker access to the document author's decision.
+  if (ask.deliveryTarget) {
+    return { toast: { type: 'warning', content: t('card.ask.toast.unauthorized', undefined, locale) } };
+  }
   const requestGrant = deps.requestGrant ?? requestGrantForAskClicker;
   const outcome = requestGrant(
     {
       larkAppId: ask.larkAppId,
       chatId: ask.chatId,
       cardMessageId: ask.cardMessageId,
-      rootMessageId: ask.rootMessageId,
+      rootMessageId: typeof ask.cardRootMessageId === 'string' && ask.cardRootMessageId.startsWith('om_')
+        ? ask.cardRootMessageId
+        : ask.rootMessageId,
     },
     clickerOpenId,
   );
@@ -586,9 +880,16 @@ function toastForOutcome(outcome: AskClickOutcome, locale?: Locale): { toast: { 
       return { toast: { type: 'info', content: t('card.ask.toast.already_settled', undefined, locale) } };
     case 'stale':
       return staleToast(locale);
+    case 'invalid_custom':
+      return { toast: { type: 'warning', content: t('card.ask.toast.invalid_custom', undefined, locale) } };
+    case 'draft_conflict':
+      return { toast: { type: 'warning', content: t('card.ask.toast.draft_conflict', undefined, locale) } };
     case 'toggled':
       // 累积勾选，不弹 toast
       return undefined;
+    case 'invalid_form':
+    case 'invalid_choice':
+      return { toast: { type: 'warning', content: locale === 'en' ? 'Complete the required fields and check their formats; your draft is unchanged.' : '请补齐必填项并检查格式；已填内容保留，尚未提交。' } };
     case 'needs_empty_confirm':
       // 正常路径由 handleAskCardAction 提前拦成 arm 卡片响应，不会走到这里；
       // 兜底给个 warning toast，避免静默。
@@ -598,51 +899,6 @@ function toastForOutcome(outcome: AskClickOutcome, locale?: Locale): { toast: { 
 
 function staleToast(locale?: Locale): { toast: { type: string; content: string } } {
   return { toast: { type: 'warning', content: t('card.ask.toast.stale', undefined, locale) } };
-}
-
-/**
- * 生成已结束状态的摘要文本。
- *
- * answered：遍历每个问题，把选中的 key 映射为 label 并渲染。
- * timedOut / invalidated：展示对应说明。
- */
-function settleStatus(result: AskResult, ask: PendingAsk, locale?: Locale): string {
-  if (result.kind === 'answered') {
-    // 自定义回复（替代语义）：没有任何选中项、只有一段自定义文字 → 单独渲染。
-    const hasSelection = result.answers.some((keys) => keys.length > 0);
-    if (result.comment && !hasSelection) {
-      return `**${t('card.ask.custom_reply', undefined, locale)}**\n${escapeMd(result.comment)}\n${t('common.operator', { by: escapeMd(short(result.by, 28)) }, locale)}`;
-    }
-    // 每问一行：问题N：<选中标签>
-    const lines = result.answers.map((keys, i) => {
-      const q = ask.questions[i];
-      if (!q) return t('card.ask.q_unparseable', { n: i + 1 }, locale);
-      const labels = keys.map((key) => q.options.find((o) => o.key === key)?.label ?? key);
-      return t('card.ask.q_summary_line', { n: i + 1, labels: labels.join(', ') }, locale);
-    });
-    const summary = lines.join('\n');
-    const commentLine = result.comment ? `\n${t('card.ask.supplement', { comment: escapeMd(result.comment) }, locale)}` : '';
-    return `**${t('card.ask.selected', undefined, locale)}**\n${escapeMd(summary)}${commentLine}\n${t('common.operator', { by: escapeMd(short(result.by, 28)) }, locale)}`;
-  }
-  if (result.kind === 'timedOut') {
-    return `**${t('card.ask.timed_out', undefined, locale)}**`;
-  }
-  return `**${t('card.ask.invalidated', undefined, locale)}**\n${escapeMd(result.reason)}`;
-}
-
-function templateForResult(result: AskResult): string {
-  switch (result.kind) {
-    case 'answered': return 'green';
-    case 'timedOut': return 'orange';
-    case 'invalidated': return 'grey';
-  }
-}
-
-function approverSummary(ask: PendingAsk, locale?: Locale): string {
-  if (ask.answererOpenId) return `<at id=${ask.answererOpenId}></at>`;
-  // 答复权限 = canTalk：谁能在该群跟 bot 说话谁就能答。卡片统一显示「本群可对话成员」，
-  // 不再按 open_id 列名单（鉴权在 broker 点击时按 canTalk 判定）。
-  return t('card.ask.answerable_talk_members', undefined, locale);
 }
 
 function asString(value: unknown): string | undefined {
@@ -655,29 +911,214 @@ function asNumber(value: unknown): number {
   return Number.NaN;
 }
 
-function optionLabel(multiSelect: boolean, selected: boolean, label: string): string {
-  if (multiSelect) return `${selected ? '☑' : '☐'} ${label}`;
-  return `${selected ? '◉' : '○'} ${label}`;
-}
+type AllowAlwaysPrep =
+  | { kind: 'proceed'; revertOnReject?: () => Promise<void> }
+  | { kind: 'reject'; response: { toast: { type: string; content: string } } };
 
-function appendActionRows(elements: Array<Record<string, unknown>>, actions: Array<Record<string, unknown>>): void {
-  for (let i = 0; i < actions.length; i += MAX_BUTTONS_PER_ACTION_ROW) {
-    elements.push({
-      tag: 'action',
-      actions: actions.slice(i, i + MAX_BUTTONS_PER_ACTION_ROW),
-    });
+function needsPermissionAllowAlways(
+  pending: PendingAsk | undefined,
+  nonce: string,
+  by: string,
+  allSelections: ReadonlyArray<ReadonlyArray<string>>,
+  emptyExtraFields = true,
+): pending is PendingAsk {
+  if (!pending || !isHookPermissionAsk(pending) || !emptyExtraFields) {
+    return false;
   }
+  // Strict single-question, single-option arity check: malformed/multi-selection
+  // submissions must be rejected synchronously by the broker without touching disk.
+  if (allSelections.length !== 1 || allSelections[0]?.length !== 1 || allSelections[0][0] !== PERMISSION_ALLOW_ALWAYS_KEY) {
+    return false;
+  }
+  // Stale, settled, expired, origin-changed, or responder-locked asks fall through
+  // to the broker without mutating bots.json so the caller receives the accurate outcome.
+  if (pending.settled || pending.nonce !== nonce) return false;
+  if (!isPermissionAskOriginCurrent(pending.askId)) return false;
+  if (pending.deadlineAt !== 0 && Date.now() >= pending.deadlineAt) return false;
+  if (pending.answererOpenId && pending.answererOpenId !== by) return false;
+  return true;
 }
 
-function truncate(s: string, maxChars: number, locale?: Locale): string {
-  if (s.length <= maxChars) return s || t('common.empty_paren', undefined, locale);
-  return `${s.slice(0, maxChars)}\n\n${t('common.truncated_short', undefined, locale)}`;
+async function preparePermissionAllowAlways(
+  pending: PendingAsk,
+  by: string,
+  locale: Locale,
+  deps: AskCardActionDeps,
+): Promise<AllowAlwaysPrep> {
+  const checkAdmin = deps.isBotAdmin ?? isBotAdmin;
+  if (!checkAdmin(pending.larkAppId, by)) {
+    return {
+      kind: 'reject',
+      response: {
+        toast: {
+          type: 'warning',
+          content: t('card.ask.toast.permission_auto_approve_admin_only', undefined, locale),
+        },
+      },
+    };
+  }
+
+  const setAutoApprove = deps.setAutoApprovePermissionRequests ?? setBotAutoApprovePermissionRequests;
+  let saved: PermissionAutoApproveWriteResult;
+  try {
+    saved = await setAutoApprove(pending.larkAppId, true);
+  } catch (err) {
+    logger.warn(`[ask:${pending.askId}] failed to enable autoApprovePermissionRequests for ${pending.larkAppId}: ${err instanceof Error ? err.message : String(err)}`);
+    return {
+      kind: 'reject',
+      response: {
+        toast: {
+          type: 'error',
+          content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+        },
+      },
+    };
+  }
+  if (!saved.ok) {
+    logger.warn(`[ask:${pending.askId}] failed to enable autoApprovePermissionRequests for ${pending.larkAppId}: ${saved.reason}`);
+    return {
+      kind: 'reject',
+      response: {
+        toast: {
+          type: 'error',
+          content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+        },
+      },
+    };
+  }
+  const savedEpoch = 'epoch' in saved ? saved.epoch : undefined;
+  return {
+    kind: 'proceed',
+    revertOnReject: saved.changed
+      ? async () => {
+          const current = getAskSnapshot(pending.askId);
+          if (current?.result?.kind === 'answered' && permissionAnswerAllowsAlways(current.result)) return;
+          try {
+            const rollback = await setAutoApprove(
+              pending.larkAppId,
+              false,
+              savedEpoch !== undefined ? { expectedEpoch: savedEpoch } : undefined,
+            );
+            if (!rollback.ok) {
+              logger.warn(`[ask:${pending.askId}] failed to rollback autoApprovePermissionRequests for ${pending.larkAppId}: ${rollback.reason}`);
+            }
+          } catch (err) {
+            logger.warn(`[ask:${pending.askId}] failed to rollback autoApprovePermissionRequests for ${pending.larkAppId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      : undefined,
+  };
 }
 
-function escapeMd(s: string): string {
-  return s.replace(/[*_~`\[\]\\]/g, (c) => `\\${c}`);
+function buildDisablePermissionAutoApproveElement(larkAppId: string, locale: Locale): Record<string, unknown> {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [{
+      tag: 'column',
+      width: 'auto',
+      elements: [{
+        tag: 'button',
+        type: 'default',
+        size: 'small',
+        text: { tag: 'plain_text', content: t('card.ask.permission_disable_auto_approve_btn', undefined, locale) },
+        behaviors: [{
+          type: 'callback',
+          value: {
+            action: PERMISSION_AUTO_APPROVE_DISABLE_ACTION,
+            lark_app_id: larkAppId,
+          },
+        }],
+      }],
+    }],
+  };
 }
 
-function short(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n)}…` : s;
+function disabledByLine(by: string, locale: Locale): string {
+  const grey = (text: string) => `<font color='grey'>${text}</font>`;
+  if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
+    const [before = '', after = ''] = t('card.ask.footer.disabled_by', { by: '\u0000' }, locale).split('\u0000');
+    return `${before ? grey(before) : ''}<person id='${by}' show_name=true show_avatar=false style='normal'></person>${after ? grey(after) : ''}`;
+  }
+  const who = escapeAnswerText(by.length > 28 ? `${by.slice(0, 28)}…` : by);
+  return grey(t('card.ask.footer.disabled_by', { by: who }, locale));
+}
+
+/** Terminal Card 2.0 rendered in-place after an admin clicks 「关闭自动允许」. */
+export function buildPermissionAutoApproveDisabledCard(locale: Locale, by?: string): string {
+  const elements: Array<Record<string, unknown>> = [
+    { tag: 'markdown', content: t('card.ask.permission_auto_approve_disabled_detail', undefined, locale) },
+  ];
+  if (by) {
+    elements.push(askFooter(disabledByLine(by, locale)));
+  }
+  return JSON.stringify({
+    schema: '2.0',
+    config: askCardConfig(),
+    header: {
+      title: { tag: 'plain_text', content: t('card.ask.header.permission_auto_approve_disabled', undefined, locale) },
+      template: 'grey',
+      padding: '12px 12px 12px 12px',
+    },
+    body: {
+      vertical_spacing: '12px',
+      elements,
+    },
+  });
+}
+
+async function handleDisablePermissionAutoApproveAction(
+  data: AskCardActionData,
+  deps: AskCardActionDeps,
+): Promise<{ toast: { type: string; content: string } } | Record<string, unknown>> {
+  const targetAppId = asString(data.action?.value?.lark_app_id);
+  const receivingAppId = deps.larkAppId;
+  const by = data.operator?.open_id;
+  const fallbackLocale = localeForBot(receivingAppId ?? targetAppId);
+
+  // Require both a verified receiving app id and an exact match with the button's
+  // target app id — never fall back to an untrusted payload lark_app_id.
+  if (!receivingAppId || !targetAppId || targetAppId !== receivingAppId) {
+    return staleToast(fallbackLocale);
+  }
+  const appId = receivingAppId;
+  const locale = localeForBot(appId);
+
+  const checkAdmin = deps.isBotAdmin ?? isBotAdmin;
+  if (!by || !checkAdmin(appId, by)) {
+    return {
+      toast: {
+        type: 'warning',
+        content: t('card.ask.toast.permission_auto_approve_admin_only_disable', undefined, locale),
+      },
+    };
+  }
+
+  const setAutoApprove = deps.setAutoApprovePermissionRequests ?? setBotAutoApprovePermissionRequests;
+  let saved: PermissionAutoApproveWriteResult;
+  try {
+    saved = await setAutoApprove(appId, false);
+  } catch (err) {
+    logger.warn(`[ask:permission-auto-approve:${appId}] failed to disable autoApprovePermissionRequests: ${err instanceof Error ? err.message : String(err)}`);
+    return {
+      toast: {
+        type: 'error',
+        content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+      },
+    };
+  }
+  if (!saved.ok) {
+    logger.warn(`[ask:permission-auto-approve:${appId}] failed to disable autoApprovePermissionRequests: ${saved.reason}`);
+    return {
+      toast: {
+        type: 'error',
+        content: t('card.ask.toast.permission_auto_approve_save_failed', undefined, locale),
+      },
+    };
+  }
+  const cardMsgId = data.context?.open_message_id ?? data.open_message_id;
+  if (cardMsgId) {
+    disabledPermissionCards.set(`${appId}:${cardMsgId}`, Date.now());
+  }
+  return JSON.parse(buildPermissionAutoApproveDisabledCard(locale, by)) as Record<string, unknown>;
 }

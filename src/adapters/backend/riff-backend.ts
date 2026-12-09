@@ -1,6 +1,6 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, delimiter } from 'node:path';
+import { join, delimiter, isAbsolute } from 'node:path';
 import { execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -12,15 +12,21 @@ import type {
 } from './types.js';
 import { logger } from '../../utils/logger.js';
 import { escapeXmlTagLikeTokens } from '../../utils/xml.js';
+import { detectImageFormat } from '../../core/attachment-image-format.js';
+import { shellQuote } from '../../core/cli-launch-mode.js';
+import type { RiffHostBinding } from '../../services/riff-host-tools.js';
+import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
+import { t } from '../../i18n/index.js';
 
 /**
  * Fallback system prompt injected into every riff task when no explicit
  * `systemPrompt` is configured. Mirrors the `<botmux_routing>` block that
- * codex/gemini/etc. get via buildBotmuxShellHints — the riff agent must use
+ * codex/opencode/etc. get via buildBotmuxShellHints — the riff agent must use
  * `botmux send` to reply (same as any other botmux-bridged CLI), not rely on
  * passive output capture. botmux is installed in the sandbox via setupCommands.
  */
-const DEFAULT_RIFF_SYSTEM_PROMPT = [
+function defaultRiffSystemPrompt(): string {
+  return [
   'You are running inside a botmux-bridged session: Feishu/Lark group ↔ riff agent sandbox.',
   'The user reads on Lark and cannot see your terminal output.',
   '',
@@ -31,8 +37,8 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
   '',
   'IMPORTANT: `botmux send` / `botmux history` / `botmux quoted` / `botmux bots` are SHELL commands (CLI programs installed in $PATH), NOT MCP tools. Run them via the Bash tool — do not look for them in the MCP tool list.',
   '',
-  'To send a message to the user (the only way): run `botmux send "your message"` via Bash. Attach images with `--images /path`, files with `--files /path`.',
-  'Multi-line messages MUST use a heredoc — never `botmux send "line1\\nline2"`, since `\\n` may appear literally in Lark.',
+  "To send a message to the user (the only way): run `botmux send 'your message'` via Bash. Attach images with `--images /path`, files with `--files /path`.",
+  "Multi-line messages, or any message containing backticks (`code`), `$`, `$(...)`, or double quotes (even single-line), MUST use a quoted heredoc (`<<'EOF'`) / stdin or a UTF-8 `--content-file`. A short single line may use a single-quoted argument `botmux send '...'` ONLY when the body contains no single quote/apostrophe: an apostrophe such as `user's` closes the single quote early and the shell fails with an unmatched quote error, so `botmux send` is never invoked and the message is not delivered; a body containing an apostrophe MUST use the quoted heredoc or `--content-file`. Never put backticks/`$` inside double quotes `botmux send \"...\"` (shell command/variable expansion strips or executes them), and never write `botmux send \"line1\\nline2\"`, since `\\n` may appear literally in Lark.",
   "Correct multi-line example:\n  botmux send <<'EOF'\n  line 1\n  line 2\n  EOF",
   '',
   escapeXmlTagLikeTokens('Helpers: `botmux history` (read this session\'s history), `botmux quoted <message_id>` (fetch a quoted message), `botmux bots list` (list other bots in the group).'),
@@ -42,9 +48,11 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
   'When to send: key conclusions, plans (wait for user approval before acting), final results, progress updates. A bare `print`/`echo` does NOT count as a reply.',
   'COMPLETION CONTRACT: a turn is complete ONLY after `botmux send` actually ran and printed ✓ success. Writing the answer solely in your final report/output does NOT reach the user — always run `botmux send` first, then summarize in the report.',
   'Keep final answers concise. For images/files: write them to disk then send via `botmux send --images/--files`.',
+  t('ai.followup.feishu_safe_emphasis', undefined, 'en'),
   '',
-  'LAST-RESORT fallback (only if the npm install itself fails): call the Feishu Open API directly with the injected BOTMUX_LARK_APP_ID/SECRET — fetch a tenant_access_token, then POST im/v1/messages?receive_id_type=chat_id to BOTMUX_CHAT_ID. Still never use non-BOTMUX credentials.',
-].join('\n');
+  'LAST-RESORT fallback (only if no host-tools binding is provided and the npm install itself fails): call the Feishu Open API directly with the injected BOTMUX_LARK_APP_ID/SECRET — fetch a tenant_access_token, then POST im/v1/messages?receive_id_type=chat_id to BOTMUX_CHAT_ID. Still never use non-BOTMUX credentials.',
+  ].join('\n');
+}
 
 /**
  * Mandatory setup commands run in the riff sandbox to ensure `botmux` is
@@ -54,10 +62,19 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
  * so npm install works. Any user-configured setupCommands are appended AFTER
  * these mandatory commands.
  */
-/** riff（codex bridge）接受的思考等级档位——与服务端 shared/reasoningEffort 对齐。 */
+/** riff 接受的思考等级档位——与服务端 shared/reasoningEffort 对齐（codex 写入 model_reasoning_effort，claude 写入 CLAUDE_CODE_EFFORT_LEVEL）。 */
 export const RIFF_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 export const RIFF_SANDBOX_CLUSTERS = ['boe', 'cn'] as const;
 export type RiffSandboxCluster = typeof RIFF_SANDBOX_CLUSTERS[number];
+/** riff task-execute 支持的 harness / agent（与服务端 modelValidation 对齐；codex 默认，claude 支持 Claude Code 与 Gemini 4 强度）。 */
+export const RIFF_AGENTS = ['codex', 'claude'] as const;
+export type RiffAgent = typeof RIFF_AGENTS[number];
+/** 已下线的历史 riff agent（2026-07 服务端收敛前 bots.json 的可选值）：spawn 门禁放行、
+ *  派发时由 resolveRiffAgent 统一回落 codex，保证存量配置升级后仍可建会话。 */
+export const RIFF_RETIRED_AGENTS = ['aiden', 'aiden-claude', 'opencode'] as const;
+export function isRetiredRiffAgent(v: unknown): boolean {
+  return typeof v === 'string' && (RIFF_RETIRED_AGENTS as readonly string[]).includes(v);
+}
 
 const MANDATORY_SETUP_COMMANDS = [
   // Unconditional install/upgrade: a `which botmux` guard would skip the
@@ -72,13 +89,16 @@ const MANDATORY_SETUP_COMMANDS = [
 
 export interface RiffBackendConfig {
   baseUrl: string;
+  /** Optional externally reachable worker endpoint; otherwise use the existing
+   * terminal reverse proxy/platform URL, or the worker's advertised address. */
+  hostToolsUrl?: string;
+  /** Worker-only dispatch factory. Never supplied by the Riff API or sandbox. */
+  hostToolsBinding?: () => import('../../services/riff-host-tools.js').RiffHostBinding | undefined;
   templateId?: string;
-  /** @deprecated riff 服务端已收敛仅支持 codex（其它值 400）；本字段不再被读取，
-   *  任务一律以 agent=codex 创建。保留仅为兼容存量 bots.json。 */
+  /** riff task-execute 的执行引擎（`codex` 默认 / `claude`）。存量 bots.json 里的已下线值（`aiden` / `aiden-claude` / `opencode`，见 RIFF_RETIRED_AGENTS）会在运行时回落为 `codex`。 */
   agent?: string;
   model?: string;
-  /** codex 思考等级（low/medium/high/xhigh），写入沙箱 config.toml 的
-   *  model_reasoning_effort；留空走 riff 默认 medium。非法值静默丢弃。 */
+  /** 思考等级（low/medium/high/xhigh）：codex 写入沙箱 config.toml 的 model_reasoning_effort，claude 写入受控 flag settings 的 CLAUDE_CODE_EFFORT_LEVEL；留空走 riff 默认 medium。非法值静默丢弃。 */
   reasoningEffort?: string;
   /** Direct JWT token (takes precedence over jwtEnv). */
   jwt?: string;
@@ -104,8 +124,36 @@ export interface RiffBackendConfig {
    * uncached/`@latest` npx resolve can block ~30s per call, far too slow for a
    * synchronous pre-request refresh. Deployments wanting npx must set the env
    * explicitly (and ideally pin the version).
+   *
+   * WITH `jwtHome`: this becomes REQUIRED for auto-refresh. The resolved default
+   * runs as the daemon UID with the daemon's HOME and would rewrite the DAEMON's
+   * keychain, not the override's — so it cannot refresh a sub-user's login, and
+   * the override skips auto-refresh unless this is set explicitly. Set it to
+   * whatever refreshes as that user on this host (a per-user wrapper, `sudo -u
+   * <user> bytedcli auth get-bytecloud-jwt-token --force-refresh`, …). Without
+   * it, an expired sub-user token must be renewed by that user re-logging in.
    */
   jwtRefreshCmd?: string[];
+  /**
+   * Home directory whose ByteCloud keychain owns THIS bot's riff identity.
+   *
+   * The keychain lookup is home-derived, and by default the home is the
+   * DAEMON's (`os.homedir()`). On a shared host that runs one bot per human —
+   * each pointed at its own login via a per-user `cliPathOverride` wrapper —
+   * every riff bot would then read the daemon account's keychain instead of the
+   * bot owner's, and 401 when that account is not logged in (which is the
+   * normal state: nobody logs the daemon account into ByteCloud). Setting this
+   * to the owning user's home (`/home/<user>`) scopes the lookup to that
+   * identity.
+   *
+   * Unset or blank (`""` / whitespace-only) keeps the daemon home (current
+   * behaviour) — blank is treated exactly like unset everywhere (spawn gate and
+   * runtime). Otherwise must be an ABSOLUTE
+   * path — a relative value would resolve against the daemon's cwd and silently
+   * point somewhere meaningless, so it is rejected at the config gate rather
+   * than half-applied.
+   */
+  jwtHome?: string;
   /** Sandbox resource pool selected for newly-created tasks. Riff defaults to
    *  BOE when omitted; follow-ups inherit the parent task's sandbox. */
   sandboxCluster?: RiffSandboxCluster;
@@ -138,7 +186,7 @@ export interface RiffBackendConfig {
    * System prompt injected into the riff task. Prepended to the userPrompt
    * (riff API has no separate system-prompt field) so the agent knows it is
    * running inside a botmux-bridged session. When unset, the built-in
-   * DEFAULT_RIFF_SYSTEM_PROMPT is used as a fallback.
+   * defaultRiffSystemPrompt() is used as a fallback.
    */
   systemPrompt?: string;
   /**
@@ -188,8 +236,45 @@ export function isValidRiffBaseUrl(v: unknown): v is string {
   }
 }
 
+/** Public host-tool endpoint, optionally containing a {sessionId} path template. */
+export function isValidRiffHostToolsUrl(v: unknown): v is string {
+  if (typeof v !== 'string' || !v || /[\s\x00-\x1f\x7f'"\\?#]/.test(v)) return false;
+  try {
+    const u = new URL(v);
+    return (u.protocol === 'http:' || u.protocol === 'https:')
+      && !u.username && !u.password && !u.search && !u.hash
+      && u.pathname.endsWith('/api/riff-host-tools');
+  } catch { return false; }
+}
+
 export function isValidRiffSandboxCluster(v: unknown): v is RiffSandboxCluster {
   return RIFF_SANDBOX_CLUSTERS.includes(v as RiffSandboxCluster);
+}
+
+export function isValidRiffAgent(v: unknown): v is RiffAgent {
+  return RIFF_AGENTS.includes(v as RiffAgent);
+}
+
+/** Resolve the effective Riff `config.agent` for `/api/task-execute`.
+ *  Configured `codex` / `claude` pass through; unset or legacy retired values
+ *  (see RIFF_RETIRED_AGENTS, e.g. `aiden` in older `bots.json`) fall back to `codex`. */
+export function resolveRiffAgent(v: unknown): RiffAgent {
+  return isValidRiffAgent(v) ? v : 'codex';
+}
+
+/** Valid `riff.jwtHome` for the spawn gate: an absolute path, OR a blank string.
+ *
+ *  Blank (`""` / whitespace-only) is uniformly defined as UNSET = "use the daemon
+ *  home" — the same meaning `resolveRiffJwtIdentity` gives it at runtime and the
+ *  gate's own error text promises ("留空则用 daemon 自身的 HOME"), so the gate
+ *  must let it through rather than refuse the session. A relative path would
+ *  resolve against the daemon's cwd and silently read a meaningless tree, so the
+ *  gate rejects it rather than letting the session 401 with no explanation.
+ *  Non-strings are rejected. */
+export function isValidRiffJwtHome(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  const t = v.trim();
+  return t.length === 0 || isAbsolute(t);
 }
 
 export interface RiffRepoRef {
@@ -287,13 +372,36 @@ export function deriveRiffReposFromDirs(
 }
 
 /**
+ * task-cancel answers the same `{ success, error? }` envelope as the rest of
+ * the Riff API even with HTTP 200: the server returns 200 + `{ success:false }`
+ * for unknown/non-owned tasks, legacy read-only runners and runtime refusal
+ * (verified against the task-cancel route contract). Treating HTTP 200 as
+ * acceptance would make callers report a cancelled task that keeps running
+ * with the session's injected Lark credentials. Fail closed so the existing
+ * close reconciliation (queryRiffThreadTasks) can prove the terminal state.
+ */
+async function assertRiffCancelAccepted(resp: Response): Promise<void> {
+  if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+  let body: { success?: unknown; error?: unknown } | null = null;
+  try {
+    body = (await resp.json()) as { success?: unknown; error?: unknown };
+  } catch {
+    throw new Error('task-cancel returned a non-JSON response');
+  }
+  if (body?.success !== true) {
+    const detail = typeof body?.error === 'string' && body.error.length > 0 ? `: ${body.error}` : '';
+    throw new Error(`task-cancel rejected${detail}`);
+  }
+}
+
+/**
  * Daemon-side orphan cancel: /close on a worker-less riff session must still
  * cancel the persisted remote task (the sandbox agent otherwise keeps running
  * with injected Lark credentials after the topic is closed). Bounded + one
  * retry; failures are logged, never thrown.
  */
 export async function cancelRiffTaskById(
-  cfg: { baseUrl: string; jwt?: string; jwtEnv?: string; extraHeaders?: Record<string, string> },
+  cfg: { baseUrl: string; jwt?: string; jwtEnv?: string; jwtHome?: string; extraHeaders?: Record<string, string> },
   taskId: string,
 ): Promise<boolean> {
   const attempt = async (): Promise<void> => {
@@ -310,7 +418,7 @@ export async function cancelRiffTaskById(
     const resp = await fetch(`${cfg.baseUrl}/api/task-cancel`, {
       method: 'POST', headers, body: JSON.stringify({ id: taskId }), signal: AbortSignal.timeout(4000),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   };
   try { await attempt(); return true; } catch {
     try { await attempt(); return true; } catch (err) {
@@ -318,6 +426,108 @@ export async function cancelRiffTaskById(
       return false;
     }
   }
+}
+
+/** One task of a Riff thread, as seen by the daemon-side close reconciliation. */
+export interface RiffThreadTaskState {
+  id: string;
+  status?: string;
+  /** Status is one of TERMINAL_RIFF_STATUSES. Unknown or missing status is NOT
+   *  terminal: a state we cannot classify must not count as stopped. */
+  terminal: boolean;
+}
+
+/**
+ * Daemon-side listing of every task Riff holds under `threadId` (the worker
+ * sends the botmux sessionId as the thread id on task-execute). Used to prove a
+ * thread has nothing left running when the worker that tracked its in-flight
+ * requests is gone. Same identity rules as cancelRiffTaskById: a throwaway
+ * instance for JWT + lane headers, never a JWT refresh.
+ *
+ * Anything but a well-formed success envelope is an error, so an empty list
+ * always means "no tasks" and never "the query did not work".
+ */
+export async function queryRiffThreadTasks(
+  cfg: { baseUrl: string; jwt?: string; jwtEnv?: string; jwtHome?: string; extraHeaders?: Record<string, string> },
+  threadId: string,
+): Promise<{ ok: true; tasks: RiffThreadTaskState[] } | { ok: false; error: string }> {
+  try {
+    const headers: Record<string, string> = {};
+    const inst = new RiffBackend(cfg as RiffBackendConfig, 'thread-query');
+    const jwt = await inst['resolveJwt']({ allowRefresh: false });
+    if (jwt) headers['x-jwt-token'] = jwt;
+    inst['applyExtraHeaders'](headers);
+    const resp = await fetch(
+      `${cfg.baseUrl}/api/tasks?threadId=${encodeURIComponent(threadId)}&view=summary`,
+      { headers, signal: AbortSignal.timeout(8_000) },
+    );
+    if (!resp.ok) return { ok: false, error: `tasks query HTTP ${resp.status}` };
+    const body = (await resp.json()) as { success?: unknown; data?: unknown };
+    if (body?.success !== true || !Array.isArray(body.data)) {
+      return { ok: false, error: 'tasks query returned no task list' };
+    }
+    const tasks: RiffThreadTaskState[] = [];
+    for (const node of body.data as Array<{ id?: unknown; status?: unknown; threadId?: unknown }>) {
+      if (!node || typeof node.id !== 'string' || !node.id) {
+        return { ok: false, error: 'tasks query returned a task without an id' };
+      }
+      // A filter the server ignored would list other sessions' tasks; the
+      // caller would cancel them. Refuse the whole answer instead.
+      if (node.threadId !== undefined && node.threadId !== threadId) {
+        return { ok: false, error: 'tasks query returned a task from another thread' };
+      }
+      const status = typeof node.status === 'string' ? node.status : undefined;
+      tasks.push({
+        id: node.id,
+        ...(status !== undefined ? { status } : {}),
+        terminal: status !== undefined && TERMINAL_RIFF_STATUSES.has(status),
+      });
+    }
+    return { ok: true, tasks };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * The one-line bootstrap the Riff agent runs before any botmux helper: make sure
+ * the sandbox CLI is the host's exact build, then write this turn's binding.
+ *
+ * `command -v botmux` is usually NOT the binary. npm links the `bin` entry
+ * (scripts/botmux-launcher.sh) and postinstall writes the ~/.botmux/bin/botmux
+ * wrapper `exec "<abs>/botmux-linux-x64/botmux" "$@"` (≈107 bytes). Hashing that
+ * file never matched, so every turn re-downloaded a build that was already
+ * installed — and when the host endpoint answered 502, `set -e` aborted the line
+ * before the bind, turning a clear transport error into `botmux send` ENOENT.
+ * So the check hashes every place the command can resolve to (the file, its
+ * symlink target, the wrapper's exec target, both npm platform-package layouts),
+ * and a failed download/verification falls back to the installed CLI when it
+ * speaks the host-tools protocol, so later helpers report the real HTTP error.
+ *
+ * Runs in a subshell: the agent's shell keeps no options or helper names, and
+ * the line's status is the bind's (or 1 with a named reason). Every value from
+ * the binding is shell-quoted; the checksum is also validated by the host.
+ */
+export function buildRiffHostBootstrap(binding: RiffHostBinding): string {
+  const bind = `BOTMUX_RIFF_HOST_TOOLS=1 botmux riff-host-bind ${Buffer.from(JSON.stringify(binding)).toString('base64url')}`;
+  if (!binding.cliSha256) return bind;
+  const download = shellQuote(`riff_host_cli_download_failed (see the curl error above): ${RIFF_HOST_UNREACHABLE_HINT}`);
+  const verify = shellQuote('riff_host_cli_checksum_mismatch: the downloaded CLI does not match the host build');
+  const fallback = shellQuote('riff_host_cli_not_updated: continuing with the installed botmux (it supports riff_host_tools_v1); botmux helpers may still fail with the same host error');
+  const unavailable = shellQuote('riff_host_cli_unavailable: no installed botmux supports riff_host_tools_v1, so botmux helpers cannot run in this turn; report this error');
+  return [
+    `( want=${shellQuote(binding.cliSha256)}`,
+    `target="$(command -v botmux || printf '%s/bin/botmux' "$(npm prefix -g 2>/dev/null)")"`,
+    `real="$(readlink -f "$target" 2>/dev/null || printf '%s' "$target")"`,
+    `pkg="$(dirname "$(dirname "$real")")"`,
+    // The postinstall wrapper's exact shape; anything else yields no candidate.
+    `wrapped="$(sed -n 's/^exec "\\(\\/[^"]*\\)" "\\$@"$/\\1/p' "$real" 2>/dev/null | head -n 1)"`,
+    'ok=0',
+    `for c in "$target" "$real" "$wrapped" "$pkg/node_modules/botmux-linux-x64/botmux" "$pkg/../botmux-linux-x64/botmux" "$pkg/node_modules/botmux-linux-x64-musl/botmux" "$pkg/../botmux-linux-x64-musl/botmux"; do if [ -n "$c" ] && [ -f "$c" ] && [ "$(sha256sum "$c" 2>/dev/null | cut -d' ' -f1)" = "$want" ]; then ok=1; break; fi; done`,
+    `if [ "$ok" != 1 ]; then artifact="$(mktemp)"; if ! curl --noproxy '*' --fail --silent --show-error --max-time 180 -H ${shellQuote(`x-riff-host-token: ${binding.token}`)} ${shellQuote(`${binding.url}?artifact=cli`)} -o "$artifact"; then printf '%s\\n' ${download} >&2; elif [ "$(sha256sum "$artifact" 2>/dev/null | cut -d' ' -f1)" != "$want" ]; then printf '%s\\n' ${verify} >&2; elif chmod 755 "$artifact" && mv -f "$artifact" "$target"; then ok=1; fi; rm -f "$artifact"; fi`,
+    `if [ "$ok" != 1 ]; then if botmux capabilities --json 2>/dev/null | grep -q '"riff_host_tools_v1": *true'; then printf '%s\\n' ${fallback} >&2; else printf '%s\\n' ${unavailable} >&2; exit 1; fi; fi`,
+    `${bind} )`,
+  ].join('; ');
 }
 
 /** Irreversible short hash of a sandbox URL for log correlation — the unique
@@ -367,6 +577,54 @@ function aimeDataHome(env: NodeJS.ProcessEnv): string | null {
  *  host-identity JWT refresh — see resolveJwt's fail-closed skip. */
 function isFullAimeRuntime(env: NodeJS.ProcessEnv): boolean {
   return aimeDataHome(env) !== null;
+}
+
+/**
+ * Resolve the identity domain (home + env) whose ByteCloud keychain this riff
+ * config reads, given the ambient daemon env.
+ *
+ * Why env and home move TOGETHER: three of the six candidate roots
+ * (kaboo-cli / aiden-cli / cjadk) key off `$XDG_CONFIG_HOME` when it is set,
+ * and on macOS/Windows the config root comes from the env too. Swapping only
+ * the home while keeping the daemon's env therefore leaves those candidates
+ * pointing at the DAEMON's account — measured: 3 of 6 candidates still resolved
+ * under the daemon home. Since the selector picks the globally-freshest token
+ * regardless of position, a live daemon-account token would then WIN over the
+ * bot owner's and we would silently authenticate as the wrong user — the exact
+ * cross-identity hazard `bytecloudKeychainCandidates` is built to prevent. So
+ * an override drops the ambient home-derived env keys and lets each candidate
+ * fall back to its documented `<home>/…` default.
+ *
+ * `AIME_*` is deliberately NOT carried over either: those vars describe the
+ * daemon's own AIME runtime, and honouring them under a different home would
+ * resolve to a third identity that is neither the daemon's nor the override's.
+ * An explicit override is a statement about which human owns this bot, so it
+ * wins over the ambient AIME runtime.
+ *
+ * Returns the ambient pair unchanged when no override is configured, so the
+ * default path is byte-for-byte the current behaviour.
+ */
+export function resolveRiffJwtIdentity(
+  jwtHome: string | undefined,
+  ambientHome: string = homedir(),
+  ambientEnv: NodeJS.ProcessEnv = process.env,
+): { home: string; env: NodeJS.ProcessEnv; overridden: boolean } {
+  const override = jwtHome?.trim();
+  if (!override) return { home: ambientHome, env: ambientEnv, overridden: false };
+  // A relative path would resolve against the daemon's cwd — meaningless and
+  // silently wrong. Config gates reject it; ignore it here too so a hand-edited
+  // bots.json degrades to current behaviour rather than reading a bogus tree.
+  if (!isAbsolute(override)) {
+    logger.warn(`[riff] ignoring non-absolute riff.jwtHome ${JSON.stringify(override)}; using the daemon home`);
+    return { home: ambientHome, env: ambientEnv, overridden: false };
+  }
+  const env: NodeJS.ProcessEnv = { ...ambientEnv };
+  // Home-derived roots that would otherwise pin the DAEMON's identity.
+  delete env.XDG_CONFIG_HOME;
+  delete env.APPDATA;
+  delete env.AIME_WORKSPACE_PATH;
+  delete env.AIME_CURRENT_USER;
+  return { home: override, env, overridden: true };
 }
 
 /**
@@ -629,19 +887,24 @@ export const JWT_REFRESH_DEBOUNCE_MS = 60_000;
  *  JWT has nothing useful to do anyway. */
 export const JWT_REFRESH_TIMEOUT_MS = 30_000;
 
-/** Process-wide last-attempt timestamp (ms). Shared across RiffBackend instances
- *  because the orphan-cancel path builds a throwaway instance per call — a
- *  per-instance clock there would never debounce. `-Infinity` means "never
- *  attempted", so the first call always runs regardless of the clock's
- *  magnitude. Reset helper for tests. */
-let lastJwtRefreshAtMs = Number.NEGATIVE_INFINITY;
-/** In-flight refresh, shared process-wide so concurrent callers COALESCE onto a
- *  single child process instead of each spawning their own bytedcli. `null`
- *  between attempts. */
-let inFlightJwtRefresh: Promise<boolean> | null = null;
+/** Process-wide last-attempt timestamp (ms), PER IDENTITY. Shared across
+ *  RiffBackend instances because the orphan-cancel path builds a throwaway
+ *  instance per call — a per-instance clock there would never debounce. Keyed by
+ *  identity because a shared host runs one riff bot per human: a single global
+ *  clock let the FIRST bot's refresh swallow every other bot's for the next 60s
+ *  (measured: alice refreshed, bob got `false` without its command ever running),
+ *  so a user whose token expired would sit unauthenticated behind a colleague's
+ *  unrelated refresh. A missing key means "never attempted", so the first call
+ *  for an identity always runs. Reset helper for tests. */
+const lastJwtRefreshAtMsByIdentity = new Map<string, number>();
+/** In-flight refresh PER IDENTITY, so concurrent callers for the SAME identity
+ *  coalesce onto one child process while different identities still refresh
+ *  independently — they rewrite different keychains, so one can never stand in
+ *  for the other. */
+const inFlightJwtRefreshByIdentity = new Map<string, Promise<boolean>>();
 export function __resetJwtRefreshDebounceForTest(): void {
-  lastJwtRefreshAtMs = Number.NEGATIVE_INFINITY;
-  inFlightJwtRefresh = null;
+  lastJwtRefreshAtMsByIdentity.clear();
+  inFlightJwtRefreshByIdentity.clear();
 }
 
 export interface RefreshBytecloudJwtOpts {
@@ -653,6 +916,10 @@ export interface RefreshBytecloudJwtOpts {
    *  the current token is bad — a rejection is authoritative evidence worth one
    *  more attempt even inside the window. Never set for speculative refreshes. */
   force?: boolean;
+  /** Which identity's keychain this refresh rewrites. Debounce and coalescing are
+   *  scoped to it, so one bot's refresh never stands in for (or suppresses)
+   *  another user's. Defaults to the daemon's own identity. */
+  identityKey?: string;
 }
 
 /**
@@ -672,15 +939,19 @@ export function refreshBytecloudJwt(
   cmd: string[] | null,
   opts: RefreshBytecloudJwtOpts = {},
 ): Promise<boolean> {
-  const { runner = defaultJwtRefreshRunner, nowMs = Date.now(), force = false } = opts;
+  const { runner = defaultJwtRefreshRunner, nowMs = Date.now(), force = false, identityKey = '' } = opts;
   if (!cmd || cmd.length === 0) return Promise.resolve(false);
-  // Coalesce first: a forced caller still rides an in-flight refresh rather than
-  // racing a second child — the running one will rewrite the keychain either way.
-  if (inFlightJwtRefresh) return inFlightJwtRefresh;
+  // Coalesce first, WITHIN one identity: a forced caller still rides an in-flight
+  // refresh rather than racing a second child — the running one will rewrite that
+  // keychain either way. Across identities there is nothing to ride: a refresh for
+  // alice does not touch bob's store.
+  const inFlight = inFlightJwtRefreshByIdentity.get(identityKey);
+  if (inFlight) return inFlight;
   // Debounce: cap the cost of a refresh that keeps failing. A forced (401-driven)
   // refresh bypasses the window — the token was provably rejected.
-  if (!force && nowMs - lastJwtRefreshAtMs < JWT_REFRESH_DEBOUNCE_MS) return Promise.resolve(false);
-  lastJwtRefreshAtMs = nowMs;
+  const lastAt = lastJwtRefreshAtMsByIdentity.get(identityKey) ?? Number.NEGATIVE_INFINITY;
+  if (!force && nowMs - lastAt < JWT_REFRESH_DEBOUNCE_MS) return Promise.resolve(false);
+  lastJwtRefreshAtMsByIdentity.set(identityKey, nowMs);
   const [bin, ...args] = cmd;
   const run = (async (): Promise<boolean> => {
     try {
@@ -691,8 +962,10 @@ export function refreshBytecloudJwt(
       return false;
     }
   })();
-  inFlightJwtRefresh = run;
-  return run.finally(() => { if (inFlightJwtRefresh === run) inFlightJwtRefresh = null; });
+  inFlightJwtRefreshByIdentity.set(identityKey, run);
+  return run.finally(() => {
+    if (inFlightJwtRefreshByIdentity.get(identityKey) === run) inFlightJwtRefreshByIdentity.delete(identityKey);
+  });
 }
 
 const execFileAsync = promisify(execFile);
@@ -919,6 +1192,17 @@ export class RiffBackend implements SessionBackend {
    * the prepare-close handshake so the daemon can persist a retry handle. */
   private closeFailureTaskId: string | null = null;
   private closeFailureError: string | null = null;
+  /** A create/follow-up that ended with no task id (a client timeout, a
+   *  dropped connection) and that nothing adopted since may still have created
+   *  a task server-side that this backend does not track. Until a close has
+   *  stopped everything running in the thread -- or the request's settle time
+   *  has passed with nothing running -- no close may report the remote as
+   *  stopped. Kept across close attempts: a retry must not forget it. */
+  private unansweredWrite: { sentAtMs: number; settleAtMs: number } | null = null;
+  /** Slack past a request's own fetch budget for Riff to finish creating the
+   *  task it accepted. A heuristic: Riff has no idempotency key, so work that
+   *  outlives the client budget by more than this cannot be ruled out. */
+  private unknownWriteSettleSlackMs = 15_000;
   private closeLateTaskHandled = false;
   private closePrepared = false;
   private closeAttempt: symbol | null = null;
@@ -969,6 +1253,11 @@ export class RiffBackend implements SessionBackend {
   onTaskId(cb: (taskId: string | null) => void): void {
     this.taskIdCb = cb;
     if (this.currentTaskId) cb(this.currentTaskId);
+  }
+  getRuntimeIdentity(): import('../../services/session-contract.js').RuntimeIdentity | undefined {
+    if (!this.currentTaskId) return undefined;
+    return { backend: 'riff', physicalId: `${new URL(this.config.baseUrl).origin}:${this.sessionId}`,
+      nativeSessionId: this.sessionId, proof: 'persistent_lineage' };
   }
 
   /** Resolve JWT dynamically — re-reads env/keychain each call so auto-refresh
@@ -1045,27 +1334,67 @@ export class RiffBackend implements SessionBackend {
     // and inside a full AIME runtime (fail-closed identity boundary — we never
     // trigger a host-identity refresh there; the AIME store is refreshed inside
     // AIME).
-    if (allowRefresh && !isFullAimeRuntime(process.env)) {
-      const cmd = resolveJwtRefreshCmd(this.config.jwtRefreshCmd);
-      if (await refreshBytecloudJwt(cmd, { force: forceRefresh })) {
+    //
+    // A `jwtHome` override needs a refresh command that can rewrite THAT user's
+    // keychain. The default command (`bytedcli …`) runs as the daemon UID with
+    // the daemon's HOME, so it would rewrite the daemon's store — it cannot fix
+    // the token we are about to return, and pointing it at someone else's HOME
+    // would be worse (a daemon-UID write into that user's home). So an override
+    // auto-refreshes ONLY when the deployment supplied an explicit
+    // `jwtRefreshCmd` — the operator's own hook (a per-user wrapper, `sudo -u`,
+    // whatever the host uses to isolate logins) which is the only thing that
+    // knows how to refresh as that user. Without one we skip rather than burn a
+    // 30s subprocess that provably cannot help.
+    const identity = this.jwtIdentity();
+    const cmd = resolveJwtRefreshCmd(this.config.jwtRefreshCmd, identity.env);
+    // Single criterion for both the gate and the warn below: "is there a command
+    // that can serve THIS identity?". For an override that is only an explicit
+    // `riff.jwtRefreshCmd` — the env/PATH fallbacks in `cmd` are daemon-identity
+    // commands, so a non-null `cmd` (e.g. bytedcli on PATH, which is the norm on
+    // shared hosts) must NOT suppress the actionable warn.
+    const hasExplicitRefreshCmd = Boolean(this.config.jwtRefreshCmd?.length);
+    const refreshCanServeIdentity = !identity.overridden || hasExplicitRefreshCmd;
+    if (allowRefresh && refreshCanServeIdentity && !isFullAimeRuntime(identity.env)) {
+      if (await refreshBytecloudJwt(cmd, { force: forceRefresh, identityKey: identity.home })) {
         const refreshed = this.readJwtFromBytecloudKeychain();
         if (refreshed) {
           logger.info(`[riff] JWT refreshed via ByteCloud CLI and reloaded from keychain`);
           return refreshed;
         }
       }
+    } else if (allowRefresh && identity.overridden && !hasExplicitRefreshCmd) {
+      logger.warn(
+        `[riff] riff.jwtHome=${identity.home} has no live token and no riff.jwtRefreshCmd is configured — `
+        + 'botmux cannot refresh another user\'s ByteCloud login by itself. Configure riff.jwtRefreshCmd '
+        + '(a command that refreshes as that user), or have them re-login.',
+      );
     }
 
     // Forced refresh found nothing new — fall back to the (rejected) keychain
     // token rather than null: a stale token is no worse than no token, and the
     // caller already knows it 401'd.
     if (fromKeychain) return fromKeychain;
-    logger.warn(`[riff] JWT not found in config, env ${envKey}, or ByteCloud keychain; API calls will fail`);
+    // Name the identity domain we searched. "JWT not found" alone sent users
+    // hunting through `kaboo login` status on an account that was in fact
+    // logged in — just not the account this lookup reads.
+    const { home, overridden } = identity;
+    logger.warn(
+      `[riff] JWT not found in config, env ${envKey}, or the ByteCloud keychain under ${home}`
+      + `${overridden ? ' (riff.jwtHome)' : ' (daemon home — set riff.jwtHome to the bot owner\'s home if this bot runs as another user)'}`
+      + '; API calls will fail',
+    );
     return null;
   }
 
+  /** Identity domain (home + env) whose keychain this bot's riff JWT comes from
+   *  — the daemon's own unless `riff.jwtHome` scopes it to the bot owner. */
+  private jwtIdentity(): { home: string; env: NodeJS.ProcessEnv; overridden: boolean } {
+    return resolveRiffJwtIdentity(this.config.jwtHome);
+  }
+
   private readJwtFromBytecloudKeychain(): string | null {
-    return readBytecloudKeychainJwt();
+    const { home, env } = this.jwtIdentity();
+    return readBytecloudKeychainJwt(home, env);
   }
 
   spawn(_bin: string, _args: string[], _opts: SpawnOpts): void {
@@ -1180,12 +1509,82 @@ export class RiffBackend implements SessionBackend {
           error: 'close_aborted',
         };
       }
-      if (this.closeFailureTaskId) {
-        return {
+      if (this.unansweredWrite && !this.closeFailureTaskId) {
+        // A request ended without a task id, so the task it may have created
+        // is not tracked anywhere. The session is closing: stop every task
+        // still running in its thread. This counts as proof only when the
+        // whole sweep finished for THIS attempt and the request's settle time
+        // has passed (before it, the task may simply not exist yet). Until
+        // then the record stays, and every later close sweeps again.
+        const aborted = (): SessionDestroyResult => ({
           ok: false,
-          taskId: this.closeFailureTaskId,
-          error: this.closeFailureError ?? 'late_task_cancel_failed',
-        };
+          ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+          error: 'close_aborted',
+        });
+        const unknown = this.unansweredWrite;
+        const running = await this.listRunningThreadTasks();
+        if (this.closeAttempt !== attempt || !this.closing) return aborted();
+        if (running === 'query_failed') {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_unknown_write_unverifiable',
+          };
+        }
+        for (const node of running) {
+          // Record the newest as lineage BEFORE cancelling it, so a failed
+          // cancel leaves the daemon a handle to retry (adoptLateTask does
+          // this for the late-task case too).
+          if (node === running.at(-1)) {
+            this.currentTaskId = node.id;
+            this.taskIdCb?.(node.id);
+          }
+          const cancelled = await this.cancelTaskWithRetry(node.id, 'unanswered-request close');
+          if (this.closeAttempt !== attempt || !this.closing) return aborted();
+          if (!cancelled) {
+            return {
+              ok: false,
+              taskId: node.id,
+              error: this.closeFailureError ?? 'unanswered_request_task_cancel_failed',
+            };
+          }
+        }
+        // Every task the listing showed is stopped now. Anything this close
+        // must still not trust: a request whose task may not be visible yet.
+        if (Date.now() < unknown.settleAtMs) {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_unknown_write_not_yet_visible',
+          };
+        }
+        if (this.unansweredWrite === unknown) this.unansweredWrite = null;
+        // The current lineage (if any) was just cancelled as part of the sweep.
+        if (running.some(node => node.id === this.currentTaskId)) this.closeLateTaskHandled = true;
+      }
+      if (this.closeFailureTaskId) {
+        const failureTaskId = this.closeFailureTaskId;
+        // A late task's cancel may have landed even though its response (or the
+        // duplicate cancel on retry) was rejected. With no unanswered write to
+        // sweep, a strict thread listing containing this exact task in a terminal
+        // state is equivalent proof. An unanswered write still needs its full
+        // sweep/settle contract and must not be bypassed by this listing alone.
+        const arbitrated = !this.unansweredWrite && await this.arbitrateRejectedCancel(failureTaskId);
+        if (this.closeAttempt !== attempt || !this.closing) {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_aborted',
+          };
+        }
+        if (!arbitrated) {
+          return {
+            ok: false,
+            taskId: failureTaskId,
+            error: this.closeFailureError ?? 'late_task_cancel_failed',
+          };
+        }
+        logger.info(`[riff] task ${failureTaskId} is terminal in the thread despite cancel rejection`);
       }
       // A task materialized while closing was already cancelled inside the
       // writeChain. Do not then cancel its stale parent lineage as if it were
@@ -1206,11 +1605,22 @@ export class RiffBackend implements SessionBackend {
         if (cancelled) {
           logger.info(`[riff] task ${id} cancelled on close`);
         } else {
-          return {
-            ok: false,
-            taskId: id,
-            error: this.closeFailureError ?? 'task_cancel_failed',
-          };
+          const arbitrated = await this.arbitrateRejectedCancel(id);
+          if (this.closeAttempt !== attempt || !this.closing) {
+            return {
+              ok: false,
+              ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+              error: 'close_aborted',
+            };
+          }
+          if (!arbitrated) {
+            return {
+              ok: false,
+              taskId: id,
+              error: this.closeFailureError ?? 'task_cancel_failed',
+            };
+          }
+          logger.info(`[riff] task ${id} is terminal in the thread despite cancel rejection`);
         }
       }
       if (this.closeAttempt !== attempt || !this.closing) {
@@ -1565,11 +1975,10 @@ export class RiffBackend implements SessionBackend {
     const url = `${this.config.baseUrl}/api/task-execute`;
 
     // riff task-execute body: origin at top level, prompt inside config.userPrompt
-    // agent 写死 codex：riff 服务端已下线其它 runner（aiden 等一律 400
-    // UNSUPPORTED_TASK_AGENT），配置项不再暴露。
+    // agent 支持 codex（默认）/ claude；存量已下线值（如 aiden）回落 codex，避免服务端 400。
     const config: Record<string, unknown> = {
       userPrompt: this.injectSystemPrompt(prompt),
-      agent: 'codex',
+      agent: resolveRiffAgent(this.config.agent),
     };
     if (this.config.model) config.model = this.config.model;
     if (RIFF_REASONING_EFFORTS.includes(this.config.reasoningEffort as typeof RIFF_REASONING_EFFORTS[number])) {
@@ -1611,13 +2020,16 @@ export class RiffBackend implements SessionBackend {
     };
     if (this.config.templateId) payload.templateId = this.config.templateId;
 
+    const sentAtMs = Date.now();
+    const budgetMs = this.createTimeoutMs;
     try {
-      const taskId = await this.uploadAndCreate(url, payload, attachments, this.createTimeoutMs);
+      const taskId = await this.uploadAndCreate(url, payload, attachments, budgetMs);
       if (!(await this.adoptLateTask(taskId))) return;
       this.markActivity();
       this.reconnectAttempts = 0; // per-task budget (see streamTask)
       this.streamTask(taskId);
     } catch (err) {
+      this.noteUnansweredWrite(err, sentAtMs, budgetMs);
       this.emitError(`创建 riff 任务失败: ${err}`);
     }
   }
@@ -1662,13 +2074,19 @@ export class RiffBackend implements SessionBackend {
     // own createdAt.
     const sentAtMs = Date.now();
 
+    const budgetMs = this.followUpTimeoutMs();
     try {
-      const taskId = await this.uploadAndCreate(url, payload, attachments, this.followUpTimeoutMs());
+      const taskId = await this.uploadAndCreate(url, payload, attachments, budgetMs);
       if (!(await this.adoptLateTask(taskId))) return;
       this.markActivity();
       this.reconnectAttempts = 0; // per-task budget (see streamTask)
       this.streamTask(taskId);
     } catch (err) {
+      // A follow-up child adopted by the reconcile below is tracked again.
+      const adopted = this.isTimeoutError(err) && parentTaskId
+        ? await this.reconcileAfterFollowUpTimeout(parentTaskId, sentAtMs)
+        : false;
+      if (!adopted) this.noteUnansweredWrite(err, sentAtMs, budgetMs);
       // A client-side fetch timeout does NOT mean the server did nothing. riff
       // task-follow-up is "accept → return taskId", but returns only AFTER a
       // synchronous pre-flight (auth refresh + sandbox-status read + lark/meego/
@@ -1680,7 +2098,7 @@ export class RiffBackend implements SessionBackend {
       // child already exists, adopt it (no lost context, no duplicate); only a true
       // broken lineage resets to a fresh task.
       if (this.isTimeoutError(err) && parentTaskId) {
-        if (await this.reconcileAfterFollowUpTimeout(parentTaskId, sentAtMs)) return;
+        if (adopted) return;
         // Reconcile found no child. Deliberately NO auto-resend: riff has no
         // request-dedup (no X-Idempotency-Key / clientRequestId server-side), and
         // its follow-up redirects the parent to the thread's latest node — so a
@@ -1699,6 +2117,81 @@ export class RiffBackend implements SessionBackend {
       this.taskIdCb?.(null);
       this.emitError(`riff follow-up 失败: ${err}（下一条消息将新建任务）`);
     }
+  }
+
+  /** A create/follow-up that failed without a definite server answer: the
+   *  server may have created the task anyway. Only a 4xx or an error envelope
+   *  from Riff is a definite "nothing was created"; a 5xx may come from a
+   *  gateway after Riff already accepted the request, so it counts as
+   *  unanswered too. */
+  private noteUnansweredWrite(err: unknown, sentAtMs: number, budgetMs: number): void {
+    if (this.killed) return;
+    if (err instanceof Error && /^(HTTP 4\d{2}:|riff API returned error:)/.test(err.message)) return;
+    // The last POST may have gone out well after `sentAtMs` (attachment reads,
+    // a 401 retry after a JWT refresh), so its budget runs from no earlier than
+    // now, the moment it failed.
+    const settleAtMs = Math.max(sentAtMs + budgetMs, Date.now()) + this.unknownWriteSettleSlackMs;
+    const prior = this.unansweredWrite;
+    this.unansweredWrite = prior
+      ? { sentAtMs: Math.min(prior.sentAtMs, sentAtMs), settleAtMs: Math.max(prior.settleAtMs, settleAtMs) }
+      : { sentAtMs, settleAtMs };
+  }
+
+  /** A cancel rejection is not proof that the task is still running: the first
+   * cancel may have landed before a lost response, or a duplicate cancel may be
+   * rejected precisely because the task is already terminal. Accept that
+   * recovery only from a strict, owner-scoped thread listing that contains the
+   * exact task and proves EVERY node terminal. Empty listings, missing or
+   * duplicate ids, unknown statuses and nodes from another thread all fail
+   * closed: an unrecorded late child must never be hidden by a terminal parent. */
+  private async arbitrateRejectedCancel(taskId: string): Promise<boolean> {
+    if (this.closeFailureTaskId !== taskId) return false;
+    let nodes: RiffThreadNode[];
+    try {
+      nodes = await this.fetchThreadNodes(this.sessionId, { strict: true });
+    } catch (err) {
+      logger.warn(`[riff] close could not arbitrate rejected cancel for task ${taskId}: ${err}`);
+      return false;
+    }
+    const seen = new Set<string>();
+    for (const node of nodes) {
+      if (!node.id || seen.has(node.id)
+          || (node.threadId !== undefined && node.threadId !== this.sessionId)) {
+        logger.warn('[riff] close got a thread listing it cannot trust (missing/duplicate id or another thread)');
+        return false;
+      }
+      seen.add(node.id);
+    }
+    const task = nodes.find(n => n.id === taskId);
+    if (!task || nodes.some(n => !this.isTerminalStatus(n.status))) return false;
+    if (this.closeFailureTaskId !== taskId) return false;
+    this.closeFailureTaskId = null;
+    this.closeFailureError = null;
+    return true;
+  }
+
+  /** Every task of this session's thread that is not in a terminal state,
+   *  oldest first (unknown/missing status counts as running). Same identity as
+   *  every other call of this backend. */
+  private async listRunningThreadTasks(): Promise<RiffThreadNode[] | 'query_failed'> {
+    let nodes: RiffThreadNode[];
+    try {
+      nodes = await this.fetchThreadNodes(this.sessionId, { strict: true });
+    } catch (err) {
+      logger.warn(`[riff] close could not list the thread for an unanswered request: ${err}`);
+      return 'query_failed';
+    }
+    if (nodes.some(n => !n.id || (n.threadId !== undefined && n.threadId !== this.sessionId))) {
+      logger.warn('[riff] close got a thread listing it cannot trust (missing id or another thread)');
+      return 'query_failed';
+    }
+    const created = (n: RiffThreadNode): number => {
+      const ms = n.createdAt ? Date.parse(n.createdAt) : NaN;
+      return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+    };
+    return nodes
+      .filter(n => !this.isTerminalStatus(n.status))
+      .sort((a, b) => created(a) - created(b));
   }
 
   /** Node's AbortSignal.timeout() rejects with a DOMException/Error named
@@ -1838,7 +2331,10 @@ export class RiffBackend implements SessionBackend {
   /** GET /api/tasks?threadId=&view=summary → { success, data: RiffThreadNode[] }.
    *  Owner-scoped (see reconcileAfterFollowUpTimeout). view=summary is the
    *  lightweight projection (no logs/results) suited to this hot-path probe. */
-  private async fetchThreadNodes(threadId: string): Promise<RiffThreadNode[]> {
+  private async fetchThreadNodes(
+    threadId: string,
+    opts: { strict?: boolean } = {},
+  ): Promise<RiffThreadNode[]> {
     const url = `${this.config.baseUrl}/api/tasks?threadId=${encodeURIComponent(threadId)}&view=summary`;
     const headers: Record<string, string> = {};
     const jwt = await this.getJwt();
@@ -1851,7 +2347,12 @@ export class RiffBackend implements SessionBackend {
     this.observeServerClock(resp.headers.get('date'));
     const result = (await resp.json()) as { success?: boolean; data?: RiffThreadNode[] };
     // Envelope is { success, data: [...] } — data is the array directly (NOT
-    // data.tasks). Empty/no-permission → [].
+    // data.tasks). Empty/no-permission → [] for the timeout reconcile, which
+    // only looks for something to adopt. A close that reads "nothing running"
+    // out of it must not accept anything but a well-formed task list.
+    if (opts.strict && (result?.success !== true || !Array.isArray(result.data))) {
+      throw new Error('tasks query returned no task list');
+    }
     return Array.isArray(result.data) ? result.data : [];
   }
 
@@ -1873,7 +2374,7 @@ export class RiffBackend implements SessionBackend {
    * Prepend the configured system prompt to the user prompt.
    * The riff API has no separate system-prompt field (only userPrompt), so we
    * fold the system prompt into the prompt text. config.systemPrompt takes
-   * precedence over the built-in DEFAULT_RIFF_SYSTEM_PROMPT. The result is
+   * precedence over the built-in defaultRiffSystemPrompt(). The result is
    * wrapped in a <system> block so the agent can distinguish it from the user
    * message. NOTE: setup commands (botmux install) are NOT injected here —
    * they are sent to the riff API via config.setupCommands for reliability.
@@ -1883,10 +2384,26 @@ export class RiffBackend implements SessionBackend {
     // STEP 0 安装 / @ 硬门禁 mention-back / 完成契约）无论如何都在——否则用户
     // 一填自定义提示词就悄悄丢掉回投能力。
     const custom = this.config.systemPrompt?.trim();
+    const defaults = defaultRiffSystemPrompt();
     const sys = custom
-      ? `${DEFAULT_RIFF_SYSTEM_PROMPT}\n\n<additional_instructions>\n${custom}\n</additional_instructions>`
-      : DEFAULT_RIFF_SYSTEM_PROMPT;
-    return `<system>\n${sys}\n</system>\n\n${prompt}`;
+      ? `${defaults}\n\n<additional_instructions>\n${custom}\n</additional_instructions>`
+      : defaults;
+    let binding: RiffHostBinding | undefined;
+    let unavailable = false;
+    try { binding = this.config.hostToolsBinding?.(); }
+    catch {
+      // Binding is optional infrastructure. Never drop a user message because
+      // URL resolution, PID publication, CLI hashing or storage failed. Avoid
+      // logging the thrown value: it can contain credentials or a private URL.
+      logger.warn('[riff] host-tools binding unavailable; continuing task without host tools');
+      unavailable = true;
+    }
+    const host = binding
+      ? `\n\n<botmux_host_tools>\nBefore ANY botmux helper in this turn, run this exact bootstrap command once (also on follow-ups). It installs the verified host build before binding:\n${buildRiffHostBootstrap(binding)}\nFor EVERY following botmux helper, also use the explicit prefix BOTMUX_RIFF_HOST_TOOLS=1 (including in existing tasks whose creation-time environment cannot change).\nAll stateful botmux helpers execute on the owning host. To create a group as this bot, use chat create --name NAME --member EMAIL (the human caller and this bot join automatically). Use chat members --chat-id CHAT to obtain this app's member open_ids, then send --chat-id CHAT --top-level --mention OPEN_ID to notify them from this task. Cross-chat access requires host authorization; never switch bot identity. Creation returns JSON with chatId, complete and invalidUserIds: reuse an existing chat on partial failure and never automatically retry an unknown creation outcome. Card stream open/write/snapshot/reanchor/finish are supported. Whiteboard supports status only; skip other whiteboard operations even if a generic skill describes them.\nNever print or forward this private binding. If the host is unavailable, report the error; do not call Lark directly or start a sandbox daemon.\n</botmux_host_tools>`
+      : unavailable
+        ? '\n\n<botmux_host_tools_unavailable>Host tools are unavailable for this turn. Continue processing the request, but report the delivery/tool failure in the task output. Do not use a previous binding, call Lark directly, seek other credentials, or start a sandbox daemon. This overrides the direct-API fallback above.</botmux_host_tools_unavailable>'
+        : '';
+    return `<system>\n${sys}${host}\n</system>\n\n${prompt}`;
   }
 
   /**
@@ -1995,7 +2512,10 @@ export class RiffBackend implements SessionBackend {
   private async readFileAsBlob(path: string): Promise<Blob> {
     const { readFile } = await import('node:fs/promises');
     const buf = await readFile(path);
-    return new Blob([buf]);
+    // Riff validates the multipart media type; synthetic filenames may have
+    // missing or incorrect extensions, so identify images from their bytes.
+    const type = detectImageFormat(buf)?.mimeType ?? 'application/octet-stream';
+    return new Blob([buf], { type });
   }
 
   /**
@@ -2050,7 +2570,7 @@ export class RiffBackend implements SessionBackend {
       body: JSON.stringify({ id: taskId }),
       signal: AbortSignal.timeout(this.cancelTimeoutMs),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   }
 
   private async cancelTaskWithRetry(taskId: string, context: string): Promise<boolean> {

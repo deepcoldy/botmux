@@ -10,13 +10,15 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 vi.mock('@larksuiteoapi/node-sdk', () => {
   const scopeListMock = vi.fn();
   const scopeApplyMock = vi.fn();
+  const clientCtor = vi.fn();
   // bun's vi.mock replaces the module but does not surface extra named
   // exports like `__scopeListMock` (measured: scopeListMock is undefined and
   // every `beforeEach` throws). Stash the spies on globalThis so the test
   // body can reset them under both runners.
-  (globalThis as { __botmuxSetupVerifySdkMocks?: { scopeListMock: ReturnType<typeof vi.fn>; scopeApplyMock: ReturnType<typeof vi.fn> } }).__botmuxSetupVerifySdkMocks = {
+  (globalThis as { __botmuxSetupVerifySdkMocks?: { scopeListMock: ReturnType<typeof vi.fn>; scopeApplyMock: ReturnType<typeof vi.fn>; clientCtor: ReturnType<typeof vi.fn> } }).__botmuxSetupVerifySdkMocks = {
     scopeListMock,
     scopeApplyMock,
+    clientCtor,
   };
   class FakeClient {
     application = { scope: { list: scopeListMock, apply: scopeApplyMock } };
@@ -24,7 +26,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
     // 411 guard) instead of the generated scope.list; delegate to the same
     // scopeListMock so existing mockResolved/mockRejected setups still apply.
     request = (...args: unknown[]) => scopeListMock(...args);
-    constructor(_: unknown) {}
+    constructor(options: unknown) { clientCtor(options); }
   }
   return {
     Client: FakeClient,
@@ -47,13 +49,19 @@ import {
   DOC_WATCH_SCOPES,
   VC_MEETING_BOT_EVENTS,
   VC_MEETING_FEATURE_SCOPES,
+  VC_MEETING_REALTIME_VOICE_SCOPES,
+  checkVcMeetingPreflightScopes,
+  APP_SLASH_COMMAND_FEATURE_SCOPES,
+  requiredScopesForBotConfig,
 } from '../src/setup/verify-permissions.js';
+import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../src/utils/user-token.js';
 
-const { scopeListMock, scopeApplyMock } = (globalThis as {
+const { scopeListMock, scopeApplyMock, clientCtor } = (globalThis as {
   __botmuxSetupVerifySdkMocks: {
     scopeListMock: ReturnType<typeof vi.fn>;
     scopeApplyMock: ReturnType<typeof vi.fn>;
+    clientCtor: ReturnType<typeof vi.fn>;
   };
 }).__botmuxSetupVerifySdkMocks;
 
@@ -62,6 +70,7 @@ const fetchMock = vi.fn();
 beforeEach(() => {
   scopeListMock.mockReset();
   scopeApplyMock.mockReset();
+  clientCtor.mockClear();
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -152,6 +161,16 @@ describe('validateCredentials', () => {
     await validateCredentials('cli_x', 'sec', 'lark');
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('open.larksuite.com');
   });
+
+  it('uses a custom OpenAPI origin without changing console deep links', async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 'x' }) });
+    await validateCredentials('cli_x', 'sec', 'feishu', { openApiBaseUrl: 'https://open-api.example.com/' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://open-api.example.com/open-apis/auth/v3/tenant_access_token/internal');
+    expect(buildScopeDeepLink('cli_x', 'im:message', 'feishu')).toBe(
+      'https://open.feishu.cn/app/cli_x/auth?q=im%3Amessage&op_from=openapi&token_type=tenant',
+    );
+    expect(buildEventSubDeepLink('cli_x', 'lark')).toBe('https://open.larksuite.com/app/cli_x/dev-config/event-sub');
+  });
 });
 
 describe('readCriticalScopesFromApplicationInfo', () => {
@@ -184,14 +203,14 @@ describe('readCriticalScopesFromApplicationInfo', () => {
 });
 
 describe('checkRequiredScopes (helper, not in main path)', () => {
-  it('lists granted scopes and computes missing critical/optional via grant_status===2', async () => {
+  it('lists granted scopes and computes missing critical/optional (grant_status 1 OR 2 both granted)', async () => {
     scopeListMock.mockResolvedValue({
       code: 0,
       data: {
         scopes: [
           { scope_name: 'im:message', grant_status: 2 },
-          { scope_name: 'im:resource', grant_status: 1 }, // 已申请未生效, 算 missing
-          { scope_name: 'unrelated:scope', grant_status: 2 },
+          { scope_name: 'im:resource', grant_status: 1 }, // spike: 已开通 scope 返回 1, 算 granted
+          { scope_name: 'unrelated:scope', grant_status: 1 },
         ],
       },
     });
@@ -199,12 +218,30 @@ describe('checkRequiredScopes (helper, not in main path)', () => {
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.granted).toContain('im:message');
-      expect(r.granted).not.toContain('im:resource');
-      // missingCritical 应该包含 im:resource (critical=true, granted_status!=2)
-      expect(r.missingCritical.some(s => s.name === 'im:resource')).toBe(true);
-      // im:message 已 granted, 不应该在 missingCritical 里
+      expect(r.granted).toContain('im:resource');
+      // im:message / im:resource 已 granted, 不应该在 missingCritical 里
+      expect(r.missingCritical.some(s => s.name === 'im:resource')).toBe(false);
       expect(r.missingCritical.some(s => s.name === 'im:message')).toBe(false);
+      // 未出现在 scope.list 里的 critical 项（如 im:chat.members:read）仍算 missing
+      expect(r.missingCritical.some(s => s.name === 'im:chat.members:read')).toBe(true);
     }
+  });
+
+  it('treats grant_status===1 as granted — Lark 国际版真机实证 status=1 的 scope API 直调可用', async () => {
+    // 自建应用已开通的 scope 在 scope.list 返回 grant_status=1（tenant token 直调
+    // im/v1/messages 与 im/v1/chats/{id}/members 均 code 0）。全量 critical scope
+    // 以 status=1 返回时, missingCritical 必须为空, 不能持续误报缺权限。
+    scopeListMock.mockResolvedValue({
+      code: 0,
+      data: {
+        scopes: BOTMUX_REQUIRED_SCOPES
+          .filter(s => s.critical)
+          .map(s => ({ scope_name: s.name, grant_status: 1 })),
+      },
+    });
+    const r = await checkRequiredScopes('cli_x', 'sec', 'feishu');
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.missingCritical).toEqual([]);
   });
 
   it('treats im:chat.members:write_only as CRITICAL (拉群刚需) so its absence is surfaced', async () => {
@@ -225,6 +262,12 @@ describe('checkRequiredScopes (helper, not in main path)', () => {
     const r = await checkRequiredScopes('cli_x', 'sec', 'feishu');
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toBe('need_self_manage');
+  });
+
+  it('passes a custom origin to the SDK domain', async () => {
+    scopeListMock.mockResolvedValue({ code: 0, data: { scopes: [] } });
+    await checkRequiredScopes('cli_x', 'sec', 'lark', 'https://open-api.example.com/');
+    expect(clientCtor).toHaveBeenCalledWith(expect.objectContaining({ domain: 'https://open-api.example.com' }));
   });
 
   it('classifies SDK throw as network', async () => {
@@ -283,6 +326,13 @@ describe('deep-link builders', () => {
     // 主线收敛到 2 步: 权限申请 + 重定向 URL (PersonalAgent 默认配好事件/bot 不再列)
     expect(steps.length).toBe(2);
     for (const s of steps) expect(s.url).toContain('open.larksuite.com');
+    // 手动导入提示里的文件必须与 writeScopesJsonToConfigDir 按品牌写出的路径一致，
+    // 否则混合品牌顺序 setup 后提示会指向被另一品牌覆盖的清单。
+    expect(steps[0].title).toContain('~/.botmux/lark-scopes.lark.json');
+    expect(steps[0].title).not.toContain('~/.botmux/lark-scopes.json');
+    const feishuSteps = buildRemainingSteps('cli_x', 'feishu');
+    expect(feishuSteps[0].title).toContain('~/.botmux/lark-scopes.json');
+    expect(feishuSteps[0].title).not.toContain('lark-scopes.lark.json');
   });
 
   describe('重定向 URL 提示按实际配置生成', () => {
@@ -321,6 +371,49 @@ describe('deep-link builders', () => {
   });
 });
 
+describe('requiredScopesForBotConfig', () => {
+  // batch_get_id（邮箱/手机号 → open_id）需要的飞书 tenant 权限名，外部协议值。
+  const USER_ID_LOOKUP = 'contact:user.id:readonly';
+  const names = (cfg: Parameters<typeof requiredScopesForBotConfig>[0]) =>
+    requiredScopesForBotConfig(cfg).map(scope => scope.name);
+
+  it('keeps the default required list for ou_/on_-only or empty identity configs', () => {
+    for (const cfg of [
+      {},
+      { allowedUsers: [] },
+      { allowedUsers: ['ou_owner', 'on_teammate'] },
+      { allowedUsers: ['on_owner'], blockedUsers: ['ou_blocked', 'on_blocked'] },
+    ]) {
+      expect(names(cfg)).toEqual(BOTMUX_REQUIRED_SCOPES.map(scope => scope.name));
+      expect(names(cfg)).not.toContain(USER_ID_LOOKUP);
+    }
+  });
+
+  it.each([
+    ['email owner', { allowedUsers: ['owner@example.com'] }],
+    ['mainland mobile owner', { allowedUsers: ['13011112222'] }],
+    ['E.164 mobile owner with separators', { allowedUsers: ['+86 130-1111-2222'] }],
+    ['email mixed with on_', { allowedUsers: ['on_owner', 'teammate@example.com'] }],
+    ['email only in blockedUsers', { allowedUsers: ['on_owner'], blockedUsers: ['blocked@example.com'] }],
+  ])('requires the user-id lookup scope as critical for %s', (_label, cfg) => {
+    const scope = requiredScopesForBotConfig(cfg).find(s => s.name === USER_ID_LOOKUP);
+    expect(scope?.critical).toBe(true);
+    // 默认清单里的每一项仍然保留，条件项只是追加。
+    expect(names(cfg)).toEqual(expect.arrayContaining(BOTMUX_REQUIRED_SCOPES.map(s => s.name)));
+  });
+
+  it('the conditional scope can be imported by startup self-heal on both brands', async () => {
+    // 启动自愈只能导入默认 manifest 里的 tenant 权限；Lark 国际版另有不支持导入的清单。
+    const { readFileSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const { dirname, join } = await import('node:path');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(readFileSync(join(here, '..', 'src', 'setup', 'lark-scopes.json'), 'utf-8'));
+    expect(manifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+    expect(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant).not.toContain(USER_ID_LOOKUP);
+  });
+});
+
 describe('BOTMUX_REQUIRED_SCOPES', () => {
   it('contains the critical scopes botmux needs to receive messages', () => {
     const names = BOTMUX_REQUIRED_SCOPES.filter(s => s.critical).map(s => s.name);
@@ -344,6 +437,19 @@ describe('BOTMUX_REQUIRED_SCOPES', () => {
     const scopes = new Map(BOTMUX_REQUIRED_SCOPES.map(scope => [scope.name, scope]));
     expect(scopes.get('im:chat.tabs:read')?.critical).toBe(false);
     expect(scopes.get('im:chat.tabs:write_only')?.critical).toBe(false);
+  });
+
+  it('declares all Buzz channels as optional auto-top-up scopes', () => {
+    for (const name of [
+      'im:message.urgent',
+      'im:message.urgent:sms',
+      'im:message.urgent:phone',
+    ]) {
+      expect(BOTMUX_REQUIRED_SCOPES.find(scope => scope.name === name)).toMatchObject({
+        name,
+        critical: false,
+      });
+    }
   });
 
   it('every required scope exists in lark-scopes.json manifest (no bare names that Lark API would never return)', async () => {
@@ -413,6 +519,29 @@ describe('BOTMUX_REQUIRED_SCOPES', () => {
     expect(VC_MEETING_FEATURE_SCOPES.every(s => !s.critical)).toBe(true);
   });
 
+  it('native slash-command scopes are optional feature scopes: never required, never auto-imported', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const { dirname, join } = await import('node:path');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(readFileSync(join(here, '..', 'src', 'setup', 'lark-scopes.json'), 'utf-8'));
+    const declared = new Set<string>([...(manifest.scopes?.tenant ?? []), ...(manifest.scopes?.user ?? [])]);
+    const names = APP_SLASH_COMMAND_FEATURE_SCOPES.map(s => s.name).sort();
+
+    expect(names).toEqual([
+      'application:app_slash_command:read',
+      'application:app_slash_command:write',
+    ]);
+    expect(APP_SLASH_COMMAND_FEATURE_SCOPES.every(s => !s.critical)).toBe(true);
+    // Not in BOTMUX_REQUIRED_SCOPES: the startup self-check would otherwise
+    // silently top them up and publish a new app version for a gated,
+    // Dashboard-only feature.
+    expect(BOTMUX_REQUIRED_SCOPES.filter(s => names.includes(s.name))).toEqual([]);
+    // Not in the default manifest: tenants outside Lark's gated rollout may not
+    // even have these scopes in their catalog.
+    expect(names.filter(name => declared.has(name))).toEqual([]);
+  });
+
   it('manifest excludes the scopes the tenant auto-rejects (nothing in botmux calls them)', async () => {
     // 2026-09: 飞书把这几项加进了《不开放权限（自动驳回）汇总》，新建应用只要
     // 申请到其中任意一项，「企业自建应用发布申请」就被规则引擎**整批自动拒绝**，
@@ -452,6 +581,50 @@ describe('BOTMUX_REQUIRED_SCOPES', () => {
     expect(declared.has('im:feed_group_v1:write')).toBe(true);
   });
 
+  it('manifest prunes only redundant user scopes and retains tenant document capabilities', async () => {
+    // 2026-11 验收边界：tenant 权限会被 agent 经 lark-cli 用于文档读写和评论操作，
+    // 不能用「botmux src 零调用」判定无用；审批收窄只落在有冗余/按需路径的 user 项。
+    const { readFileSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const { dirname, join } = await import('node:path');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(readFileSync(join(here, '..', 'src', 'setup', 'lark-scopes.json'), 'utf-8'));
+    const tenant = new Set<string>(manifest.scopes?.tenant ?? []);
+    const user = new Set<string>(manifest.scopes?.user ?? []);
+
+    // lark-cli 的更新回复与 fileComment.patch（解决/恢复评论）同时接受 comment:update 和
+    // comment:write_only，而后者仍在 user 桶；块转换没有内置 user 工作流，未来确需时走
+    // extra-scopes / 按需授权。
+    const removedUser = [
+      'docs:document.comment:update',
+      'docx:document.block:convert',
+    ];
+    expect(removedUser.filter(name => user.has(name))).toEqual([]);
+
+    // tenant 文档能力默认保留，包括只有 tenant 桶的 comment:delete。阴性对照同时防止
+    // 读空清单或误删 comment:create / Docx 写入等实际功能也让上面的断言通过。
+    for (const retained of [
+      'contact:contact.base:readonly',
+      'docs:document.comment:create',
+      'docs:document.comment:delete',
+      'docs:document.comment:update',
+      'docs:document.comment:write_only',
+      'docx:document.block:convert',
+      'docx:document:write_only',
+      'im:message',
+    ]) {
+      expect(tenant.has(retained), `应保留 tenant 文档/核心权限 ${retained}`).toBe(true);
+    }
+    for (const retained of [
+      'contact:contact.base:readonly',
+      'docs:document.comment:create',
+      'docs:document.comment:write_only',
+      'docx:document:write_only',
+    ]) {
+      expect(user.has(retained), `应保留实际仍在使用的 user 权限 ${retained}`).toBe(true);
+    }
+  });
+
   it('VC meeting bot event checklist uses the confirmed Open Platform keys', () => {
     expect([...VC_MEETING_BOT_EVENTS]).toEqual([
       'vc.bot.meeting_invited_v1',
@@ -459,5 +632,64 @@ describe('BOTMUX_REQUIRED_SCOPES', () => {
       'vc.bot.meeting_ended_v1',
       'vc.meeting.participant_meeting_joined_v1',
     ]);
+  });
+});
+
+describe('checkVcMeetingPreflightScopes', () => {
+  const feature = VC_MEETING_FEATURE_SCOPES.map(s => s.name);
+  const realtime = VC_MEETING_REALTIME_VOICE_SCOPES.map(s => s.name);
+
+  it('keeps the Feishu results: realtime voice scope checked only when explicitly enabled', () => {
+    const grantedFeature = new Set(feature);
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature))
+      .toEqual({ ok: false, error: `缺少权限: ${realtime.join(', ')}` });
+    expect(checkVcMeetingPreflightScopes('feishu', true, new Set([...feature, ...realtime]))).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', undefined, grantedFeature)).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', false, grantedFeature)).toEqual({ ok: true });
+    expect(checkVcMeetingPreflightScopes('feishu', undefined, new Set()))
+      .toEqual({ ok: false, error: `缺少权限: ${feature.join(', ')}` });
+  });
+
+  it.each([true, undefined])('reports a Lark platform limit, not ready, when realtime voice is on (enabled=%s)', enabled => {
+    const result = checkVcMeetingPreflightScopes('lark', enabled, new Set(feature));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.larkUnavailable).toBe(true);
+    expect(result.error).toContain('vc:meeting.bot.realtime:write');
+    expect(result.error).not.toContain('缺少权限');
+    // 锁定恢复路径（关掉实时语音），不钉具体按钮文案。
+    expect(result.error).toContain('取消勾选');
+    expect(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant).toContain('vc:meeting.bot.realtime:write');
+  });
+
+  it('reports grantable Lark scopes as missing first, without the Lark-absent one', () => {
+    expect(checkVcMeetingPreflightScopes('lark', true, new Set(feature.slice(1))))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+  });
+
+  it('does not report the platform limit if Lark ever grants the scope', () => {
+    expect(checkVcMeetingPreflightScopes('lark', true, new Set([...feature, ...realtime]))).toEqual({ ok: true });
+  });
+
+  it('is ready on Lark when realtime voice is explicitly disabled', () => {
+    expect(checkVcMeetingPreflightScopes('lark', false, new Set(feature))).toEqual({ ok: true });
+  });
+
+  it('skips the realtime scope when the VC agent master switch is explicitly off (R2 P2 regression)', () => {
+    const grantedFeature = new Set(feature);
+    // P2 夹具：Lark bot，vcMeetingAgent.enabled=false，realtimeVoice 未配置，三项基础权限已授予。
+    // 修复前误报 larkUnavailable；修复后与改动前一致返回就绪。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, false)).toEqual({ ok: true });
+    // 父级总开关关闭优先于 realtimeVoice.enabled 的显式 true。
+    expect(checkVcMeetingPreflightScopes('lark', true, grantedFeature, false)).toEqual({ ok: true });
+    // 总开关关闭时三项基础会议权限仍按预检职责核对（按钮是独立的前置配置动作）。
+    expect(checkVcMeetingPreflightScopes('lark', undefined, new Set(feature.slice(1)), false))
+      .toEqual({ ok: false, error: `缺少权限: ${feature[0]}` });
+    // 父级显式开启/未配置时，Lark 未配置实时语音仍走默认开启的平台限制判定。
+    const active = checkVcMeetingPreflightScopes('lark', undefined, grantedFeature, true);
+    expect(active.ok).toBe(false);
+    if (!active.ok) expect(active.larkUnavailable).toBe(true);
+    // 飞书在父开关关闭时同样跳过实时语音核对，即使 realtimeVoice.enabled 显式 true。
+    expect(checkVcMeetingPreflightScopes('feishu', true, grantedFeature, false)).toEqual({ ok: true });
   });
 });

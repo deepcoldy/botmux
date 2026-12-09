@@ -14,16 +14,6 @@ import { tmpdir } from 'node:os';
 
 let tempDir: string;
 
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
 vi.mock('../src/utils/logger.js', () => ({
   logger: {
     info: vi.fn(),
@@ -33,6 +23,8 @@ vi.mock('../src/utils/logger.js', () => ({
   },
 }));
 
+import * as scheduleStore from '../src/services/schedule-store.js';
+
 const BASE_PARAMS = {
   name: 'Daily build',
   schedule: '0 9 * * *',
@@ -40,21 +32,24 @@ const BASE_PARAMS = {
   prompt: 'Run the build pipeline',
   workingDir: '/workspace/project',
   chatId: 'oc_test_chat',
+  owner: { kind: 'ownerless' as const },
 };
 
 const TEST_APP = 'cli_testapp0000000001';
 
 async function freshImport() {
-  vi.resetModules();
-  const mod = await import('../src/services/schedule-store.js');
-  mod.setScheduleScope(TEST_APP);
-  return mod;
+  scheduleStore.__resetScheduleStoreForTest();
+  scheduleStore.setScheduleScope(TEST_APP);
+  return scheduleStore;
 }
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'schedule-store-idem-'));
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 afterEach(() => {
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -109,6 +104,7 @@ describe('createTask — id provided, task exists with identical canonical input
     const id = 'wf_keyorder';
     const a = createTask({
       id,
+      owner: BASE_PARAMS.owner,
       // Order A: name → schedule → parsed → ...
       name: BASE_PARAMS.name,
       schedule: BASE_PARAMS.schedule,
@@ -119,6 +115,7 @@ describe('createTask — id provided, task exists with identical canonical input
     });
     const b = createTask({
       id,
+      owner: BASE_PARAMS.owner,
       // Order B: chatId first
       chatId: BASE_PARAMS.chatId,
       workingDir: BASE_PARAMS.workingDir,
@@ -152,21 +149,67 @@ describe('createTask — id provided, task exists with identical canonical input
     expect(second.repeat?.completed).toBe(1);
   });
 
-  it('keeps creator identity out of the canonical input so the same id stays idempotent', async () => {
-    const { createTask } = await freshImport();
+  it('settles only the run id that currently owns the durable running claim', async () => {
+    const { createTask, getTask, markRun, updateTask } = await freshImport();
+    const id = 'deadbeef';
+    createTask({ ...BASE_PARAMS, id });
+    updateTask(id, {
+      lastStatus: 'running',
+      lastRunId: '11111111-2222-4333-8444-555555555555',
+      lastRunAt: '2026-05-19T10:00:00Z',
+      nextRunAt: undefined,
+    });
+
+    markRun(id, true, undefined, undefined, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');
+    expect(getTask(id)).toMatchObject({
+      enabled: true,
+      lastStatus: 'running',
+      lastRunId: '11111111-2222-4333-8444-555555555555',
+    });
+
+    markRun(id, true, undefined, undefined, '11111111-2222-4333-8444-555555555555');
+    expect(getTask(id)).toMatchObject({ enabled: true, lastStatus: 'ok' });
+  });
+
+  it('atomically rejects a second claim and run-now request while running', async () => {
+    const { claimRun, createTask, requestRunNow } = await freshImport();
+    const id = 'cafefeed';
+    createTask({ ...BASE_PARAMS, id });
+
+    expect(claimRun(id, {
+      lastRunAt: '2026-05-19T10:00:00Z',
+      nextRunAt: undefined,
+      lastRunId: '11111111-2222-4333-8444-555555555555',
+    })).toMatchObject({ ok: true });
+    expect(claimRun(id, {
+      lastRunAt: '2026-05-19T10:00:01Z',
+      nextRunAt: undefined,
+      lastRunId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    })).toEqual({ ok: false, error: 'already_running' });
+    expect(requestRunNow(id)).toEqual({ ok: false, error: 'already_running' });
+  });
+
+  it('treats ownerOpenId as part of the canonical input so a re-create with a different creator conflicts', async () => {
+    const { createTask, IdempotencyConflictError } = await freshImport();
     const id = 'wf_owner_identity';
-    const first = createTask({ ...BASE_PARAMS, id, ownerOpenId: 'ou_old', ownerUnionId: 'on_old' });
-    const second = createTask({ ...BASE_PARAMS, id, ownerOpenId: 'ou_new', ownerUnionId: 'on_new' });
-    // Creator identity is audit metadata, not task input: a re-create with a
-    // different creator must return the existing task untouched rather than
-    // conflict — and must not quietly re-stamp whose identity it runs as.
+    const first = createTask({ ...BASE_PARAMS, id, owner: { kind: 'human', openId: 'ou_old', unionId: 'on_old' } });
+    // The creator open_id is the identity scheduled turns authenticate as, so
+    // the same workflow id re-run by a different creator must not silently
+    // reuse the existing task; it conflicts instead.
+    expect(() => createTask({ ...BASE_PARAMS, id, owner: { kind: 'human', openId: 'ou_new', unionId: 'on_new' } })).toThrow(
+      IdempotencyConflictError,
+    );
+    // Same id + same creator stays idempotent and keeps the stored audit
+    // metadata (ownerUnionId is not part of the canonical input).
+    const second = createTask({ ...BASE_PARAMS, id, owner: { kind: 'human', openId: 'ou_old', unionId: 'on_new' } });
     expect(second.id).toBe(first.id);
+    expect(second.ownerOpenId).toBe('ou_old');
     expect(second.ownerUnionId).toBe('on_old');
   });
 
   it('rehydrates creator identity from disk (it is rebuilt field-by-field on load)', async () => {
     const { createTask } = await freshImport();
-    createTask({ ...BASE_PARAMS, id: 'wf_owner_reload', ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator' });
+    createTask({ ...BASE_PARAMS, id: 'wf_owner_reload', owner: { kind: 'human', openId: 'ou_creator', unionId: 'on_creator' } });
     // Every read path rebuilds the task from the raw JSON, so a field that is
     // written but not copied there survives only until the next reload. Without
     // this the task silently loses its creator on daemon restart.
@@ -174,6 +217,18 @@ describe('createTask — id provided, task exists with identical canonical input
     const task = reload.getTask('wf_owner_reload');
     expect(task?.ownerOpenId).toBe('ou_creator');
     expect(task?.ownerUnionId).toBe('on_creator');
+  });
+
+  it('rehydrates the talker marker from disk and treats it as canonical', async () => {
+    const { createTask, IdempotencyConflictError } = await freshImport();
+    createTask({ ...BASE_PARAMS, id: 'wf_talker_reload', ownerAccess: 'talk',
+      owner: { kind: 'human', openId: 'ou_talker', unionId: 'on_talker' } });
+    const reload = await freshImport();
+    expect(reload.getTask('wf_talker_reload')?.ownerAccess).toBe('talk');
+    // An administrator-shaped request for the same id is a different schedule.
+    expect(() => reload.createTask({ ...BASE_PARAMS, id: 'wf_talker_reload',
+      owner: { kind: 'human', openId: 'ou_talker', unionId: 'on_talker' } })).toThrow(reload.IdempotencyConflictError);
+    void IdempotencyConflictError;
   });
 
   it('treats chatType as canonical because it changes future session semantics', async () => {
@@ -348,4 +403,14 @@ describe('createTask — id namespace isolation', () => {
     expect(a.id).not.toBe(b.id);
     expect(listTasks()).toHaveLength(2);
   });
+});
+
+it('calendar binding is canonical input while lastCalendarCheck is runtime state', async () => {
+  const { createTask, canonicalScheduleInput } = await freshImport();
+  const task = createTask({ ...BASE_PARAMS, id: 'calendar_canonical', calendar: 'demo' });
+  expect(() => createTask({ ...BASE_PARAMS, id: task.id })).toThrow();
+  expect(() => createTask({ ...BASE_PARAMS, id: task.id, calendar: 'other' })).toThrow();
+  expect(() => createTask({ ...BASE_PARAMS, id: task.id, calendar: 'demo', calendarDayType: 'restday' })).toThrow();
+  expect(createTask({ ...BASE_PARAMS, id: task.id, calendar: 'demo', calendarDayType: 'workday' }).id).toBe(task.id);
+  expect(canonicalScheduleInput({ ...task, lastCalendarCheck: { reason: 'rest_date' } } as any)).toEqual(canonicalScheduleInput(task));
 });

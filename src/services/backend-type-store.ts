@@ -14,12 +14,14 @@
  * (auto-detected default).
  */
 import type { BackendType } from '../adapters/backend/types.js';
+import { config } from '../config.js';
+import { zeroPromptBackendChangeError } from './bot-config-invariants.js';
 import { rmwBotEntry } from './config-store.js';
 import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 
 /** Backends an operator may pick from in the dashboard. */
-export const EDITABLE_BACKEND_TYPES: readonly BackendType[] = ['pty', 'tmux', 'herdr', 'zellij', 'zmx'];
+export const EDITABLE_BACKEND_TYPES: readonly BackendType[] = ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'];
 
 export function isEditableBackendType(v: unknown): v is BackendType {
   return typeof v === 'string' && (EDITABLE_BACKEND_TYPES as readonly string[]).includes(v);
@@ -41,12 +43,15 @@ export async function updateBotBackendType(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
 
-  const r = await rmwBotEntry<BackendType | null>(larkAppId, (entry) => {
+  const r = await rmwBotEntry<{ error?: string }>(larkAppId, (entry) => {
+    const error = zeroPromptBackendChangeError(entry, entry.cliId, backendType, config.daemon.backendType);
+    if (error) return { write: false, result: { error } };
     if (backendType) entry.backendType = backendType;
     else delete entry.backendType;  // omit key → "absent = follow daemon default"
-    return { write: true, result: backendType };
+    return { write: true, result: {} };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
+  if (r.result.error) return { ok: false, reason: r.result.error };
 
   bot.config.backendType = backendType ?? undefined;
   logger.info(`[backend-type:${larkAppId}] backendType → ${backendType ?? '(auto)'}`);

@@ -1,5 +1,5 @@
 /**
- * Pure four-state resolution for `GET /api/sessions/:id/trigger-result`
+ * Pure async-state resolution for `GET /api/sessions/:id/trigger-result`
  * (async dispatch design A). Kept free of daemon/registry imports so it can be
  * unit-tested directly; dashboard-ipc-server gathers the three inputs (live
  * session, on-disk session record, persisted async result) and calls this.
@@ -9,6 +9,7 @@
  *  - running:   live session in flight, or a session record still open
  *  - failed:    session record closed with no captured output (no_output; soft
  *               terminal — may be a genuine failure OR a caller-initiated close)
+ *  - interrupted: caller stopped this exact turn while keeping its session open
  *  - not_found: no session record anywhere (never existed / invalid id)
  *
  * Restart guarantee: as long as EITHER a session record OR a persisted result
@@ -77,21 +78,28 @@ export interface AsyncStateInputs {
   chatId?: string;
   /** In-memory async result for the resolved trigger, if the session is live. */
   memResult?: {
-    status: 'pending' | 'completed' | 'failed';
+    status: 'pending' | 'completed' | 'failed' | 'interrupted';
     content?: string;
     completedAt?: number;
     failedAt?: number;
     errorCode?: 'trigger_failed';
     terminalErrorCode?: string;
+    terminalErrorDetail?: string;
+    terminalScreenTail?: string;
     usage?: TurnUsageBuckets;
+    interruptedAt?: number;
   };
+  /** Copy the in-memory failure's raw error text and screen tail onto a
+   *  worker-terminal failure. Off for the HTTP trigger-result route: its
+   *  callers never got terminal text, and must not start to. */
+  includeFailureDiagnostics?: boolean;
   /** triggerId the in-memory result is keyed under (latest or explicit). */
   memTriggerId?: string;
   /** Durable persisted result (survives restart), if any. */
   persisted?: {
     triggerId: string;
     result: {
-      status: 'pending' | 'completed' | 'failed';
+      status: 'pending' | 'completed' | 'failed' | 'interrupted';
       content?: string;
       completedAt?: number;
       usage?: TurnUsageBuckets;
@@ -101,6 +109,7 @@ export interface AsyncStateInputs {
       errorCode?: 'no_output' | 'trigger_failed';
       reason?: 'dispatch_unknown' | 'turn_terminal';
       terminalErrorCode?: string;
+      interruptedAt?: number;
     };
   };
   /** On-disk session record status: 'open' (active), 'closed', or absent. */
@@ -110,6 +119,8 @@ export interface AsyncStateInputs {
   /** triggerId from the request query, if the caller pinned one. */
   requestedTriggerId?: string;
 }
+
+export const HOST_MEMORY_ADMISSION_REJECTED = 'host_memory_admission_rejected';
 
 export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse {
   const { sessionId, chatId } = inp;
@@ -160,11 +171,37 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
     };
   }
 
-  const explicitFailure = inp.memResult?.status === 'failed' && inp.memTriggerId
+  const interrupted = inp.memResult?.status === 'interrupted' && inp.memTriggerId
+    ? { triggerId: inp.memTriggerId, interruptedAt: inp.memResult.interruptedAt }
+    : inp.persisted?.result.status === 'interrupted'
+      ? { triggerId: inp.persisted.triggerId, interruptedAt: inp.persisted.result.interruptedAt }
+      : undefined;
+  if (interrupted) {
+    return {
+      ok: true,
+      state: 'interrupted',
+      triggerId: interrupted.triggerId,
+      target: { kind: 'turn', sessionId, chatId },
+      finishedAt: interrupted.interruptedAt ? new Date(interrupted.interruptedAt).toISOString() : undefined,
+      message: 'async trigger interrupted',
+    };
+  }
+
+  const explicitFailure: {
+    triggerId: string;
+    failedAt?: number;
+    terminalErrorCode?: string;
+    terminalErrorDetail?: string;
+    terminalScreenTail?: string;
+  } | undefined = inp.memResult?.status === 'failed' && inp.memTriggerId
     ? {
         triggerId: inp.memTriggerId,
         failedAt: inp.memResult.failedAt,
         terminalErrorCode: inp.memResult.terminalErrorCode,
+        ...(inp.includeFailureDiagnostics && inp.memResult.terminalErrorDetail
+          ? { terminalErrorDetail: inp.memResult.terminalErrorDetail } : {}),
+        ...(inp.includeFailureDiagnostics && inp.memResult.terminalScreenTail
+          ? { terminalScreenTail: inp.memResult.terminalScreenTail } : {}),
       }
     : inp.persisted?.result.status === 'failed'
       && inp.persisted.result.reason === 'turn_terminal'
@@ -175,17 +212,22 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
         }
       : undefined;
   if (explicitFailure) {
+    const admissionRejected = explicitFailure.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED;
     return {
       ok: true,
       state: 'failed',
       triggerId: explicitFailure.triggerId,
       target: { kind: 'turn', sessionId, chatId },
       errorCode: 'trigger_failed',
-      error: `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
+      terminalErrorCode: explicitFailure.terminalErrorCode,
+      ...(explicitFailure.terminalErrorDetail ? { terminalErrorDetail: explicitFailure.terminalErrorDetail } : {}),
+      ...(explicitFailure.terminalScreenTail ? { terminalScreenTail: explicitFailure.terminalScreenTail } : {}),
+      error: admissionRejected ? 'The worker could not start because of host memory pressure'
+        : `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
       finishedAt: explicitFailure.failedAt
         ? new Date(explicitFailure.failedAt).toISOString()
         : undefined,
-      message: 'async trigger failed (worker terminal)',
+      message: admissionRejected ? 'async trigger rejected before worker startup' : 'async trigger failed (worker terminal)',
     };
   }
 

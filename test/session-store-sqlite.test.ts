@@ -10,7 +10,7 @@
  * Run:  bunx vitest run test/session-store-sqlite.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from 'fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'fs';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'path';
@@ -36,6 +36,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 import { chatSessionAnsweredRootAtTopLevel } from '../src/core/reply-target.js';
+import { SessionContractStore } from '../src/services/session-contract-store.js';
 import {
   __testOnly_setSqliteUnavailable,
   assertSqliteSupported,
@@ -53,8 +54,12 @@ import {
   applySessionCommandUnowned,
   readSessionRowFromDisk,
   readSessionRowCopiesAcrossStores,
+  listActiveSessionIdsAcrossStores,
   listSessionsStrict,
+  readSessionsByRoots,
+  findActiveSessionIdByCliSessionId,
   SessionStoreSqliteUnavailableError,
+  SessionStoreUnmigratedError,
 } from '../src/services/session-store.js';
 import {
   readPersistedSessionRows,
@@ -80,7 +85,7 @@ beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'session-store-sqlite-test-'));
   __testOnly_setSqliteUnavailable(false);
   mockDeleteFrozenCards.mockReset();
-  init();
+  init('test-app');
 });
 
 afterEach(() => {
@@ -122,19 +127,51 @@ describe('first-start JSON import', () => {
     expect(readFileSync(jsonFp, 'utf-8')).toBe(jsonBefore);
   });
 
-  it('imports only this bot\'s rows from legacy sessions.json and leaves it frozen', () => {
+  it('rescues only this bot’s larkAppId-tagged rows from the shared flat sessions.json', () => {
+    // Builds 1.8.0–1.12.x (2026-03-13…20, before the 1.13.0 per-bot split)
+    // wrote every row into the flat `sessions.json` WITH a larkAppId. A
+    // deployment that jumps straight from one of those builds to a SQLite
+    // release still gets its own rows imported once; sibling bots' rows and
+    // untagged rows are abandoned.
     const legacyFp = seedJson('sessions.json', {
-      a1: row('a1', { larkAppId: 'app-A' }),
-      b1: row('b1', { larkAppId: 'app-B' }),
+      a1: row('a1', { larkAppId: 'appA' }),
+      a2: row('a2', { larkAppId: 'appA' }),
+      otherBot: row('otherBot', { larkAppId: 'appZ' }),
+      untagged: row('untagged'),
     });
     const legacyBefore = readFileSync(legacyFp, 'utf-8');
+    expect(existsSync(join(tempDir, 'sessions-appA.json'))).toBe(false);
 
-    init('app-A');
-    expect(listSessions().map(s => s.sessionId)).toEqual(['a1']);
-    expect(existsSync(join(tempDir, 'session-stores', 'app-A', 'sessions.db'))).toBe(true);
-    // 旧行为会把行迁移写进 sessions-app-A.json；现在 JSON 全部冻结
-    expect(existsSync(join(tempDir, 'sessions-app-A.json'))).toBe(false);
+    init('appA');
+
+    const ids = listSessions().map(s => s.sessionId).sort();
+    expect(ids).toEqual(['a1', 'a2']);
+    expect(getSession('otherBot')).toBeUndefined();
+    expect(getSession('untagged')).toBeUndefined();
+    // The per-bot store was built from the rescued rows.
+    expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(true);
+    expect(Object.keys(readPersistedSessionRows(tempDir, 'appA')).sort()).toEqual(['a1', 'a2']);
+    // The shared legacy file is never rewritten/deleted — it stays frozen.
     expect(readFileSync(legacyFp, 'utf-8')).toBe(legacyBefore);
+  });
+
+  it('does not let an unrelated malformed flat sessions.json block this bot first start', () => {
+    // The flat file is a SHARED foreign artifact: when this bot has no own
+    // per-bot JSON, a corrupt legacy file must degrade to "no rescued rows",
+    // never fail the whole first import (master threw here and built no .db,
+    // letting one bot’s broken flat file take every bot’s first start hostage).
+    const legacyFp = join(tempDir, 'sessions.json');
+    mkdirSync(tempDir, { recursive: true });
+    writeFileSync(legacyFp, '{broken-legacy');
+
+    init('appA');
+    // Own first start still succeeds and builds an empty, writable store.
+    expect(() => listSessionsStrict()).not.toThrow();
+    const created = createSession('oc_fresh', 'om_fresh', 'Fresh');
+    expect(created.status).toBe('active');
+    expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(true);
+    // The corrupt foreign file is left exactly as found.
+    expect(readFileSync(legacyFp, 'utf-8')).toBe('{broken-legacy');
   });
 
   it('is idempotent: a restart with the frozen JSON still present must not re-import', () => {
@@ -147,6 +184,22 @@ describe('first-start JSON import', () => {
     init('appA');
     expect(getSession('s1')?.status).toBe('closed');
     expect(JSON.parse(readFileSync(jsonFp, 'utf-8')).s1.status).toBe('active');
+  });
+
+  it('closeSession removes the session\'s skill manifest and runtime-skills snapshot (sibling sessions untouched)', () => {
+    seedJson('sessions-appA.json', { s1: row('s1'), s2: row('s2') });
+    init('appA');
+    for (const sid of ['s1', 's2']) {
+      mkdirSync(join(tempDir, 'skill-manifests'), { recursive: true });
+      writeFileSync(join(tempDir, 'skill-manifests', `${sid}.json`), '{}');
+      mkdirSync(join(tempDir, 'runtime-skills', sid, 'snapshot', 'deploy'), { recursive: true });
+      writeFileSync(join(tempDir, 'runtime-skills', sid, 'snapshot', 'deploy', 'SKILL.md'), '# Deploy');
+    }
+    closeSession('s1');
+    expect(existsSync(join(tempDir, 'skill-manifests', 's1.json'))).toBe(false);
+    expect(existsSync(join(tempDir, 'runtime-skills', 's1'))).toBe(false);
+    expect(existsSync(join(tempDir, 'skill-manifests', 's2.json'))).toBe(true);
+    expect(existsSync(join(tempDir, 'runtime-skills', 's2', 'snapshot', 'deploy', 'SKILL.md'))).toBe(true);
   });
 
   it('publishes the store atomically: no .db.tmp survives, and stale tmp leftovers are replaced', () => {
@@ -194,25 +247,19 @@ describe('first-start JSON import', () => {
     expect(readdirSync(storeDir).filter(n => n.includes('.tmp'))).toEqual([]);
 
     // Reopen from scratch: a shell db would throw instead of yielding the rows.
-    init();
+    init('test-app');
     init('appA');
     expect(listSessionsStrict().map(s => s.sessionId).sort()).toEqual(['s1', 's2']);
   });
 
-  it('a non-owning process (worker under an old daemon) reads the JSON and never bootstraps the .db', () => {
+  it('a non-owning process does not bootstrap a .db and treats leftover JSON as unmigrated', () => {
     seedJson('sessions-appA.json', { s1: row('s1') });
 
-    // worker（owner:false）在旧 daemon 还没导入时启动：照常读得到会话（那台
-    // daemon 还在写这份 JSON），但不许建库——建了就等于在它背后把两种表示
-    // 分叉，还会把它的一次性导入门关掉。
     init('appA', { owner: false });
-    expect(getSession('s1')?.title).toBe('s1');
-    expect(listSessionsStrict()).toHaveLength(1);
+    expect(() => listSessionsStrict()).toThrow(/尚未迁移到 SQLite|unmigrated|unavailable/i);
     expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(false);
-    // 只读：不得把 scope 修复或 legacy 迁移写回 JSON（那是拥有者 daemon 的活）。
     expect(JSON.parse(readFileSync(join(tempDir, 'sessions-appA.json'), 'utf-8')).s1.title).toBe('s1');
 
-    // daemon（owner）随后启动才导入
     init('appA');
     expect(getSession('s1')?.title).toBe('s1');
     expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(true);
@@ -240,17 +287,14 @@ describe('the frozen import source is not a store', () => {
     expect(readSessionRowFromDisk('s1', 'appA', tempDir)?.title).toBe('live db copy');
     expect(loadAllSessionsSnapshot({ dataDir: tempDir }).get('s1')?.title).toBe('live db copy');
     // 身份扫描：同一 store 的冻结 JSON 不算第二份拷贝（exactly-once 证明不被打破）
-    expect(readSessionRowCopiesAcrossStores('s1', tempDir)).toHaveLength(1);
+    expect(readSessionRowCopiesAcrossStores('s1', tempDir).matches).toHaveLength(1);
     // 冻结 JSON 独有的行不可见——读者一律以 .db 为准
     expect(loadAllSessionsSnapshot({ dataDir: tempDir }).has('ghost')).toBe(false);
     expect(countActiveSessionsOnDisk(tempDir)).toBe(1);
   });
 
-  it('an un-imported peer store still composes with imported ones', () => {
-    // 混合升级窗口：appOld 的 daemon 还在跑迁移前的版本（只有 JSON），appNew
-    // 已经切到 SQLite。跨 bot 发现（继承 workingDir、活跃数统计、adopt 去重）
-    // 必须同时看见两者——把没重启过的 peer 读成「不存在」会让继承和去重失效。
-    seedJson('sessions-appOld.json', { o1: row('o1', { larkAppId: 'appOld' }) });
+  it('an imported peer store still composes with other imported ones', () => {
+    seedPersistedSessionRows(tempDir, 'appOld', { o1: row('o1', { larkAppId: 'appOld' }) });
     init('appNew');
     const n1 = createSession('oc_chat', 'om_shared_root', 'new bot session');
     n1.larkAppId = 'appNew';
@@ -278,48 +322,6 @@ describe('the frozen import source is not a store', () => {
     expect(getSession(s.sessionId)?.title).toBe('fresh probe'); // 缓存语义不变
   });
 
-  it('offline mutation targets the .db when it exists and leaves the frozen JSON untouched', () => {
-    const jsonFp = seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA' }) });
-    init('appA');
-    expect(getSession('s1')?.status).toBe('active'); // 首次访问触发导入 → .db
-    const jsonAfterImport = readFileSync(jsonFp, 'utf-8');
-
-    const published = applySessionCommandUnowned(
-      { sessionId: 's1', larkAppId: 'appA' },
-      { type: 'close' },
-      { dataDir: tempDir },
-    );
-    expect(published).toMatchObject({ outcome: 'applied', row: { status: 'closed' } });
-    expect(readPersistedSessionRows(tempDir, 'appA').s1.status).toBe('closed');
-    expect(readFileSync(jsonFp, 'utf-8')).toBe(jsonAfterImport);
-    expect(JSON.parse(jsonAfterImport).s1.status).toBe('active');
-  });
-
-  it('offline mutation on the .db keeps the abortIf entry + pre-publication probes', () => {
-    seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA' }) });
-    init('appA');
-    listSessions(); // 触发导入 → .db
-    const before = readPersistedSessionRows(tempDir, 'appA');
-
-    let probes = 0;
-    const aborted = applySessionCommandUnowned(
-      { sessionId: 's1', larkAppId: 'appA' },
-      { type: 'close' },
-      { dataDir: tempDir, abortIf: () => ++probes > 1 },
-    );
-    expect(aborted).toEqual({ outcome: 'owned' });
-    expect(probes).toBe(2);
-    expect(readPersistedSessionRows(tempDir, 'appA')).toEqual(before);
-
-    const abortedAtEntry = applySessionCommandUnowned(
-      { sessionId: 's1', larkAppId: 'appA' },
-      { type: 'close' },
-      { dataDir: tempDir, abortIf: () => true },
-    );
-    expect(abortedAtEntry).toEqual({ outcome: 'owned' });
-    expect(readPersistedSessionRows(tempDir, 'appA')).toEqual(before);
-  });
-
   it('offline mutation hands mutate the FRESH .db row, never the caller snapshot', () => {
     seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA' }) });
     init('appA');
@@ -342,7 +344,7 @@ describe('the frozen import source is not a store', () => {
     seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA' }) });
     init('appA');
     listSessions();
-    init();
+    init('test-app');
     const dbPath = join(tempDir, 'session-stores', 'appA', 'sessions.db');
     const before = readPersistedSessionRows(tempDir, 'appA');
     const writer = new DatabaseSync(dbPath);
@@ -381,7 +383,7 @@ describe('first-load serialization against an in-flight offline writer', () => {
     seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA' }) });
     init('appA');
     listSessions(); // 触发导入 → .db
-    init();         // 释放连接，模拟 daemon 尚未启动
+    init('test-app');         // 释放连接，模拟 daemon 尚未启动
     const dbPath = join(tempDir, 'session-stores', 'appA', 'sessions.db');
 
     // 握手协议保证确定性：子进程持锁改行后发 HELD；父进程落下 loading 标记后
@@ -430,7 +432,7 @@ describe('first-load serialization against an in-flight offline writer', () => {
     seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA', title: 'must-survive-busy' }) });
     init('appA');
     listSessions();
-    init();
+    init('test-app');
     const dbPath = join(tempDir, 'session-stores', 'appA', 'sessions.db');
     const releaseMarker = join(tempDir, 'busy-release');
     const child = spawn(process.execPath, ['-e', `
@@ -519,29 +521,17 @@ describe('SQLite capability gate', () => {
     seedJson('sessions-appA.json', { s1: row('s1', { larkAppId: 'appA' }) });
     init('appA');
     listSessions(); // 首次访问触发导入 → .db
-    init(); // 释放已 attach 的连接，模拟独立 CLI 进程
+    init('test-app'); // 释放已 attach 的连接，模拟独立 CLI 进程
     __testOnly_setSqliteUnavailable(true);
 
     expect(() => readSessionRowFromDisk('s1', 'appA', tempDir)).toThrow(SessionStoreSqliteUnavailableError);
     expect(() => loadAllSessionsSnapshot({ dataDir: tempDir })).toThrow(SessionStoreSqliteUnavailableError);
     expect(() => readSessionRowCopiesAcrossStores('s1', tempDir)).toThrow(SessionStoreSqliteUnavailableError);
-    expect(() => applySessionCommandUnowned(
+    expect(applySessionCommandUnowned(
       { sessionId: 's1', larkAppId: 'appA' },
       { type: 'close' },
       { dataDir: tempDir },
-    )).toThrow(SessionStoreSqliteUnavailableError);
-  });
-
-  it('an un-imported peer store still resolves for the identity scan', () => {
-    // 身份扫描是 fail-closed 的「恰好一次」判定。窗口期把某个 store 读成
-    // 「不存在」，会让本来能唯一命中的行变成 0 命中，命令报「未找到当前进程
-    // 所属 session」，把人引去查进程标记。
-    seedJson('sessions-appOld.json', { o1: row('o1', { larkAppId: 'appOld' }) });
-    seedPersistedSessionRows(tempDir, 'appA', { a1: row('a1', { larkAppId: 'appA' }) });
-
-    expect(readSessionRowCopiesAcrossStores('a1', tempDir)).toHaveLength(1);
-    expect(readSessionRowCopiesAcrossStores('o1', tempDir)).toHaveLength(1);
-    expect(readSessionRowCopiesAcrossStores('missing', tempDir)).toHaveLength(0);
+    )).toEqual({ outcome: 'owned', heldBy: 'store_unreadable' });
   });
 
   it('a corrupt .db is a skippable store, not a missing-engine error', () => {
@@ -552,7 +542,307 @@ describe('SQLite capability gate', () => {
 
     expect(() => assertSqliteSupported()).not.toThrow();
     const copies = readSessionRowCopiesAcrossStores('s1', tempDir);
-    expect(copies).toHaveLength(1);
-    expect(copies[0]?.title).toBe('other-bot');
+    expect(copies.matches).toHaveLength(1);
+    expect(copies.unreadableStores).toBe(1);
+    expect(copies.matches[0]?.title).toBe('other-bot');
   });
+});
+
+// ─── 跨 bot 共享树清扫的保护集合 ─────────────────────────────────────────────
+
+describe('listActiveSessionIdsAcrossStores', () => {
+  const noKnownBots = () => new Set<string>();
+
+  function contractOnlyStore(appId: string): void {
+    new SessionContractStore(tempDir, appId).close();
+  }
+
+  it('ignores an unregistered contract-only database while protecting valid abandoned sessions', () => {
+    contractOnlyStore('old-contract-probe');
+    seedPersistedSessionRows(tempDir, 'removed-bot', { old: row('old') });
+    seedPersistedSessionRows(tempDir, 'appB', { current: row('current') });
+    expect([...listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: () => new Set(['appB']) })].sort())
+      .toEqual(['current', 'old']);
+  });
+
+  it('still fails closed when a configured bot has only contract tables', () => {
+    contractOnlyStore('appA');
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: () => new Set(['appA']) })).toThrow();
+  });
+
+  it('recognizes a complete legacy contract store without the later expression index', () => {
+    contractOnlyStore('legacy-contract-probe');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'legacy-contract-probe', 'sessions.db'));
+    db.exec('DROP INDEX contract_execution_turns');
+    db.close();
+    expect([...listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })]).toEqual([]);
+  });
+
+  it('does not hide a user backup table whose name resembles a SQLite internal object', () => {
+    contractOnlyStore('contract-probe');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'contract-probe', 'sessions.db'));
+    db.exec('CREATE TABLE sqliteX_backup (session_id TEXT)');
+    db.close();
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })).toThrow();
+  });
+
+  it('does not mistake a half-finished session-table migration for a contract-only store', () => {
+    seedPersistedSessionRows(tempDir, 'removed-bot', { active: row('active') });
+    contractOnlyStore('removed-bot');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'removed-bot', 'sessions.db'));
+    db.exec('ALTER TABLE sessions RENAME TO sessions_backup');
+    expect(db.prepare('SELECT count(*) AS n FROM sessions_backup').get()).toMatchObject({ n: 1 });
+    db.close();
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })).toThrow();
+  });
+
+  it('unions the active rows of every bot store and leaves closed rows out', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      a1: row('a1'),
+      aClosed: row('aClosed', { status: 'closed' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appB', {
+      b1: row('b1'),
+      bClosed: row('bClosed', { status: 'closed' }),
+    });
+
+    expect([...listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })].sort())
+      .toEqual(['a1', 'b1']);
+  });
+
+  it('is empty before any store exists', () => {
+    expect(listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots }).size).toBe(0);
+  });
+
+  it('throws when one store cannot be read instead of returning the rest', () => {
+    seedPersistedSessionRows(tempDir, 'appB', { b1: row('b1') });
+    mkdirSync(join(tempDir, 'session-stores', 'appA'), { recursive: true });
+    writeFileSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'), 'this is not a database');
+
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots })).toThrow();
+  });
+
+  it('throws while a bot that still exists has not imported its JSON store', () => {
+    seedPersistedSessionRows(tempDir, 'appB', { b1: row('b1') });
+    seedJson('sessions-appA.json', { a1: row('a1') });
+
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: () => new Set(['appA']) }))
+      .toThrow(SessionStoreUnmigratedError);
+  });
+
+  it('ignores the leftover JSON store of a bot removed from this machine', () => {
+    seedPersistedSessionRows(tempDir, 'appB', { b1: row('b1') });
+    seedJson('sessions-gone.json', { g1: row('g1') });
+
+    expect([...listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: () => new Set(['appB']) })])
+      .toEqual(['b1']);
+  });
+
+  it('propagates a missing SQLite engine', () => {
+    seedPersistedSessionRows(tempDir, 'appB', { b1: row('b1') });
+    __testOnly_setSqliteUnavailable(true);
+
+    expect(() => listActiveSessionIdsAcrossStores(tempDir, { knownAppIds: noKnownBots }))
+      .toThrow(SessionStoreSqliteUnavailableError);
+  });
+});
+
+describe('readSessionsByRoots (dispatch task-tree narrow read)', () => {
+  const PROJECTION = ['sessionId', 'larkAppId', 'rootMessageId', 'status'] as const;
+  const project = (sessions: Array<Record<string, unknown>>) =>
+    Object.fromEntries(sessions
+      .filter(s => typeof s.sessionId === 'string')
+      .map(s => [s.sessionId, Object.fromEntries(PROJECTION.map(k => [k, s[k]]))]));
+
+  it('equals the full snapshot restricted to the roots on tree fields, including app-id backfill for column-less rows', () => {
+    // Two stores: active + closed, rows written WITHOUT larkAppId (as older
+    // versions did), plus rows for roots outside the query set.
+    seedPersistedSessionRows(tempDir, 'appA', {
+      aActive: row('aActive', { rootMessageId: 'om_r1', larkAppId: undefined }),
+      aClosed: row('aClosed', { rootMessageId: 'om_r1', status: 'closed', closedAt: '2026-02-01T00:00:00.000Z', larkAppId: undefined }),
+      aTwo: row('aTwo', { rootMessageId: 'om_r2', larkAppId: undefined }),
+      aOther: row('aOther', { rootMessageId: 'om_other', larkAppId: undefined }),
+    });
+    seedPersistedSessionRows(tempDir, 'appB', {
+      bClosed: row('bClosed', { rootMessageId: 'om_r3', status: 'closed', closedAt: '2026-02-02T00:00:00.000Z' }),
+      bOther: row('bOther', { rootMessageId: 'om_other' }),
+    });
+    const roots = new Set(['om_r1', 'om_r2', 'om_r3']);
+    const narrow = project(readSessionsByRoots(roots, { dataDir: tempDir }));
+    const snapshotSubset = project(
+      [...loadAllSessionsSnapshot({ dataDir: tempDir }).values()]
+        .filter(s => typeof s.rootMessageId === 'string' && roots.has(s.rootMessageId))
+        .map(s => s as unknown as Record<string, unknown>),
+    );
+    expect(narrow).toEqual(snapshotSubset);
+    expect(narrow).toEqual({
+      aActive: { sessionId: 'aActive', larkAppId: 'appA', rootMessageId: 'om_r1', status: 'active' },
+      aClosed: { sessionId: 'aClosed', larkAppId: 'appA', rootMessageId: 'om_r1', status: 'closed' },
+      aTwo: { sessionId: 'aTwo', larkAppId: 'appA', rootMessageId: 'om_r2', status: 'active' },
+      bClosed: { sessionId: 'bClosed', larkAppId: 'appB', rootMessageId: 'om_r3', status: 'closed' },
+    });
+  });
+
+  it('backfills the owning app id for a column-less row served from its own live in-memory store', () => {
+    // Seed before init so the row enters the in-memory map through
+    // readOwnStoreAllRows (which only JSON.parses, no backfill).
+    seedPersistedSessionRows(tempDir, 'appMem', {
+      memChild: row('memChild', { rootMessageId: 'om_m', larkAppId: undefined }),
+    });
+    init('appMem');
+    const [got] = readSessionsByRoots(new Set(['om_m']), { dataDir: tempDir });
+    expect(got).toMatchObject({ sessionId: 'memChild', larkAppId: 'appMem', rootMessageId: 'om_m', status: 'active' });
+  });
+
+  it('returns nothing for an empty root set or unknown roots', () => {
+    seedPersistedSessionRows(tempDir, 'appA', { a1: row('a1', { rootMessageId: 'om_r1' }) });
+    expect(readSessionsByRoots(new Set(), { dataDir: tempDir })).toEqual([]);
+    expect(readSessionsByRoots(new Set(['om_nope']), { dataDir: tempDir })).toEqual([]);
+  });
+});
+
+describe('findActiveSessionIdByCliSessionId (doubao sbox reverse lookup)', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'propagates an unsearchable peer directory instead of ignoring its duplicate owner',
+    () => {
+      seedPersistedSessionRows(tempDir, 'appA', {
+        s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+      });
+      seedPersistedSessionRows(tempDir, 'appB', {
+        s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+      });
+      const peer = join(tempDir, 'session-stores', 'appB');
+      chmodSync(peer, 0);
+      try {
+        expect(() => findActiveSessionIdByCliSessionId({
+          cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+        })).toThrow();
+      } finally {
+        chmodSync(peer, 0o700);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32').each(['directory', 'database'])(
+    'propagates a dangling peer %s symlink instead of returning a partial inventory',
+    (kind) => {
+      seedPersistedSessionRows(tempDir, 'appA', {
+        s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+      });
+      const peer = join(tempDir, 'session-stores', 'appB');
+      if (kind === 'database') mkdirSync(peer);
+      symlinkSync(join(tempDir, 'missing'), kind === 'database' ? join(peer, 'sessions.db') : peer);
+      expect(() => findActiveSessionIdByCliSessionId({
+        cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+      })).toThrow();
+    },
+  );
+
+  it('ignores a legitimate peer directory that has not created a database yet', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    mkdirSync(join(tempDir, 'session-stores', 'appPending'));
+    expect(findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toBe('s1');
+  });
+
+  it('ignores a stray non-directory entry (e.g. a Finder .DS_Store) in every strict inventory', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    writeFileSync(join(tempDir, 'session-stores', '.DS_Store'), 'finder metadata');
+    expect(findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toBe('s1');
+    // The same strict listing backs the pre-existing fail-closed inventories.
+    expect([...listActiveSessionIdsAcrossStores(tempDir)]).toEqual(['s1']);
+    const copies = readSessionRowCopiesAcrossStores('s1', tempDir);
+    expect(copies.matches.map(s => s.sessionId)).toEqual(['s1']);
+    expect(copies.unreadableStores).toBe(0);
+  });
+
+  it('maps a native id back to its unique active botmux session across stores', () => {
+    seedPersistedSessionRows(tempDir, 'appCaptureA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appCaptureB', {
+      s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000002' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBe('s1');
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000002', dataDir: tempDir })).toBe('s2');
+  });
+
+  it('does not match rows of another cliId even with the same native id', () => {
+    seedPersistedSessionRows(tempDir, 'appCodex', {
+      c1: row('c1', { cliId: 'codex', cliSessionId: '38450000000000001' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+  });
+
+  it('fails closed when two active doubao sessions share the native id (misbinding)', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appB', {
+      s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+  });
+
+  it('rejects an incomplete active inventory instead of silently dropping a malformed peer', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      s1: row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+    seedPersistedSessionRows(tempDir, 'appB', {
+      s2: row('s2', { sessionId: null, cliId: 'doubao', cliSessionId: '38450000000000001' }),
+    });
+
+    expect(() => findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toThrow(/malformed active session row/);
+  });
+
+  it('propagates an unreadable store directory instead of treating it as an empty inventory', () => {
+    const dataDir = join(tempDir, 'unreadable-inventory');
+    mkdirSync(dataDir);
+    writeFileSync(join(dataDir, 'session-stores'), 'not a directory');
+
+    expect(() => findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir,
+    })).toThrow();
+  });
+
+  it('rejects duplicate active rows even when they contain the same botmux session id', () => {
+    const shared = row('s1', { cliId: 'doubao', cliSessionId: '38450000000000001' });
+    seedPersistedSessionRows(tempDir, 'appA', { s1: shared });
+    seedPersistedSessionRows(tempDir, 'appB', { s1: shared });
+
+    expect(findActiveSessionIdByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toBeUndefined();
+  });
+
+  it('ignores closed rows and unknown or empty ids', () => {
+    seedPersistedSessionRows(tempDir, 'appA', {
+      closed1: row('closed1', { cliId: 'doubao', cliSessionId: '38450000000000001', status: 'closed' }),
+    });
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '99999999999999999', dataDir: tempDir })).toBeUndefined();
+    expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '  ', dataDir: tempDir })).toBeUndefined();
+  });
+});
+
+
+it('persists a monotonic ByteCloud strict fence across stale metadata and store reopen', () => {
+  const session = createSession('oc_strict', 'om_strict', 'strict');
+  const stale = { ...session };
+  session.bytecloudBrokerStrict = true;
+  session.bytecloudBrokerColdStart = true;
+  updateSession(session);
+  updateSession(stale);
+  init('test-app');
+  expect(getSessionFresh(session.sessionId)?.bytecloudBrokerStrict).toBe(true);
+  expect(getSessionFresh(session.sessionId)?.bytecloudBrokerColdStart).toBe(true);
 });

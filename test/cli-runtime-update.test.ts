@@ -1,9 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { CliRuntimeUpdates } from '../src/dashboard/web/settings-page.js';
+import { ui } from '../src/dashboard/web/ui.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
+import { createDaemonGlobalConfigSnapshotController } from '../src/core/daemon-config-fence.js';
+import {
+  globalConfigPath,
+  installGlobalConfigReadSnapshot,
+  readBuiltinCodexUpdateSource,
+  readGlobalConfigDocument,
+} from '../src/global-config.js';
 import {
   CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS,
+  CLI_RUNTIME_UPDATE_INITIAL_DELAY_MS,
+  CLI_RUNTIME_UPDATE_TICK_MS,
   buildCliRuntimeUpdateCard,
   filterCliRuntimeUpdateEntriesForTargets,
   cliRuntimeUpdateStorePathIn,
@@ -12,6 +26,8 @@ import {
   resolveNpmPackageForExecutable,
   runCliRuntimeUpdateAudit,
   selectCodexRuntimeUpdateTargets,
+  startCliRuntimeUpdateMonitor,
+  stopCliRuntimeUpdateMonitor,
   writeCliRuntimeUpdateStoreTo,
   type CliRuntimeUpdateEntry,
   type CliRuntimeUpdateStore,
@@ -368,6 +384,95 @@ describe('filterCliRuntimeUpdateEntriesForTargets', () => {
 });
 
 describe('probeCodexRuntimeUpdate', () => {
+  it.each([
+    { provider: 'internal', action: 'manual or unknown' },
+    { provider: 'self', action: 'manual or unknown' },
+    { provider: 'self', action: 'standalone installer' },
+    { provider: 'self', action: ' STANDALONE INSTALLER ' },
+  ] as const)('does not treat $action as a $provider update command', async ({ provider, action }) => {
+    const runFile = vi.fn(async (_bin: string, args: string[]) => args[0] === '--version'
+      ? 'codex-cli 0.156.1'
+      : JSON.stringify({
+        codexVersion: '0.156.1',
+        checks: [{ id: 'updates.status', details: {
+          'latest version probe': '0.158.0',
+          'update action': action,
+        } }],
+      }));
+    const fetchLatest = vi.fn();
+    const result = await probeCodexRuntimeUpdate(runtimeTarget({ provider }), { runFile, fetchLatest });
+    expect(result).toMatchObject({ current: '0.156.1', latest: '0.158.0', managed: true, updateCommand: null });
+    expect(fetchLatest).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { action: 'manual or unknown', command: null },
+    { action: 'standalone installer', command: 'codex update' },
+  ])('keeps the $action command when the official version probe falls back to npm', async ({ action, command }) => {
+    const runFile = vi.fn(async (_bin: string, args: string[]) => args[0] === '--version'
+      ? 'codex-cli 0.156.1'
+      : JSON.stringify({
+        codexVersion: '0.156.1',
+        checks: [{ id: 'updates.status', details: {
+          'latest version probe': 'HTTP 403 Forbidden',
+          'update action': action,
+        } }],
+      }));
+    const fetchLatest = vi.fn(async () => '0.158.0');
+    expect(await probeCodexRuntimeUpdate(runtimeTarget(), { runFile, fetchLatest }))
+      .toMatchObject({ latest: '0.158.0', updateCommand: command });
+    expect(fetchLatest).toHaveBeenCalledOnce();
+  });
+
+  it.each(['standalone installer', ' STANDALONE INSTALLER '])('maps the official doctor label %j to codex update', async (action) => {
+    const runFile = vi.fn(async (_bin: string, args: string[]) => args[0] === '--version'
+      ? 'codex-cli 0.164.0'
+      : JSON.stringify({
+        codexVersion: '0.164.0',
+        checks: [{ id: 'updates.status', details: {
+          'cached latest version': '0.167.0',
+          'latest version': '0.167.0',
+          'latest version status': 'newer version is available',
+          'update action': action,
+        } }],
+      }));
+    const fetchLatest = vi.fn();
+    expect(await probeCodexRuntimeUpdate(runtimeTarget(), { runFile, fetchLatest })).toEqual({
+      current: '0.164.0', latest: '0.167.0', managed: true, updateCommand: 'codex update',
+    });
+    expect(fetchLatest).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, null, '', 42, { command: 'codex update' }])(
+    'does not guess a command from missing or malformed doctor action %j', async (action) => {
+      const result = await probeCodexRuntimeUpdate(runtimeTarget(), {
+        runFile: async (_bin, args) => args[0] === '--version' ? 'codex-cli 0.156.1'
+          : JSON.stringify({ codexVersion: '0.156.1', checks: [{ id: 'updates.status', details: {
+            'latest version probe': '0.158.0', 'update action': action,
+          } }] }),
+      });
+      expect(result).toMatchObject({ current: '0.156.1', latest: '0.158.0', managed: true, updateCommand: null });
+    },
+  );
+
+  // Real command labels from upstream doctor/updates.rs::update_action_label.
+  it.each([
+    'npm install -g @openai/codex',
+    'bun install -g @openai/codex',
+    'vp install -g @openai/codex',
+    'pnpm add -g @openai/codex',
+    'brew upgrade --cask codex',
+  ])('preserves the official doctor command %s', async (action) => {
+    const runFile = vi.fn(async (_bin: string, args: string[]) => args[0] === '--version'
+      ? 'codex-cli 0.156.1'
+      : JSON.stringify({ codexVersion: '0.156.1', checks: [{ id: 'updates.status', details: {
+        'latest version probe': '0.158.0', 'update action': action,
+      } }] }));
+    const result = await probeCodexRuntimeUpdate(runtimeTarget(), { runFile });
+    expect(result.updateCommand).toBe(action);
+    expect(buildCliRuntimeUpdateCard(updateEntry({ ...result }), { locale: 'en' })).toContain(action);
+  });
+
   it('uses matching official doctor data without querying any registry', async () => {
     const runFile = vi.fn(async (_bin: string, args: string[]) => {
       if (args[0] === '--version') return 'codex-cli 0.144.1';
@@ -417,7 +522,7 @@ describe('probeCodexRuntimeUpdate', () => {
       current: '0.120.0',
       latest: '0.144.3',
       managed: true,
-      updateCommand: 'codex update',
+      updateCommand: null,
     });
     expect(fetchLatest).toHaveBeenCalledTimes(1);
   });
@@ -443,7 +548,7 @@ describe('probeCodexRuntimeUpdate', () => {
       current: '0.120.0',
       latest: '0.121.0',
       managed: true,
-      updateCommand: 'codex update',
+      updateCommand: null,
     });
     expect(fetchLatest).toHaveBeenCalledTimes(1);
   });
@@ -703,6 +808,167 @@ describe('probeCodexRuntimeUpdate', () => {
 });
 
 describe('runCliRuntimeUpdateAudit', () => {
+  it('prunes disabled built-in results, checks independent providers, and resumes after opt-in', async () => {
+    let source: 'internal' | 'none' = 'internal';
+    const builtin = runtimeTarget({ binPath: '/test/builtin/codex' });
+    const custom = runtimeTarget({ binPath: '/test/vendor/codex', runtimeId: 'vendor', provider: 'self' });
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const probe = vi.fn(async (_target: CliRuntimeUpdateTarget) => ({
+      current: '1.0.0', latest: '2.0.0', managed: true, updateCommand: null,
+    }));
+    const notify = vi.fn();
+    const deps = {
+      now: () => 1000, targets: () => [builtin, custom],
+      readStore: () => store, writeStore: vi.fn(), probe, notify,
+      builtinCodexUpdateSource: () => source,
+    };
+    await runCliRuntimeUpdateAudit({ ...deps, targets: () => [builtin] });
+    expect(Object.values(store.entries)).toHaveLength(1);
+    probe.mockClear();
+    notify.mockClear();
+    source = 'none';
+    await runCliRuntimeUpdateAudit(deps);
+    expect(probe.mock.calls.map(([target]) => target.runtimeId)).toEqual(['vendor']);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0].provider).toBe('self');
+    expect(Object.values(store.entries).map(entry => entry.provider)).toEqual(['self']);
+    source = 'internal';
+    await runCliRuntimeUpdateAudit(deps);
+    expect(probe.mock.calls.map(([target]) => target.provider)).toEqual(['self', 'internal']);
+  });
+
+  it.each(['builtin-first', 'builtin-last'] as const)(
+    'removes a still-fresh built-in cache when disabled during another runtime check (%s)',
+    async order => {
+      let source: 'internal' | 'none' = 'internal';
+      const builtin = runtimeTarget({ binPath: '/test/builtin/codex' });
+      const custom = runtimeTarget({ binPath: '/test/vendor/codex', runtimeId: 'vendor', provider: 'self' });
+      const store: CliRuntimeUpdateStore = { entries: {} };
+      const result = { current: '1.0.0', latest: null, managed: true, updateCommand: null };
+      const deps = {
+        now: () => 1000, targets: () => [builtin], readStore: () => store, writeStore: vi.fn(),
+        builtinCodexUpdateSource: () => source, probe: async () => result,
+      };
+      await runCliRuntimeUpdateAudit(deps);
+      expect(Object.values(store.entries)).toHaveLength(1);
+      const probe = vi.fn(async (target: CliRuntimeUpdateTarget) => {
+        await Promise.resolve();
+        source = 'none';
+        return result;
+      });
+      const targets = order === 'builtin-first' ? [builtin, custom] : [custom, builtin];
+      await runCliRuntimeUpdateAudit({ ...deps, targets: () => targets, probe });
+      expect(probe.mock.calls.map(([target]) => target.runtimeId)).toEqual(['vendor']);
+      expect(Object.values(store.entries).map(entry => entry.runtimeId)).toEqual(['vendor']);
+    },
+  );
+
+  it('cleans up a built-in entry when opt-out changes while its owner notification is pending', async () => {
+    let source: 'internal' | 'none' = 'internal';
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    let entered!: () => void;
+    const notificationEntered = new Promise<void>(resolve => { entered = resolve; });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const notify = vi.fn(async () => {
+      entered();
+      await gate;
+    });
+    const audit = runCliRuntimeUpdateAudit({
+      now: () => 1,
+      targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+      readStore: () => store,
+      writeStore: vi.fn(),
+      builtinCodexUpdateSource: () => source,
+      probe: async () => ({ managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null }),
+      notify,
+    });
+    await notificationEntered;
+    expect(notify).toHaveBeenCalledOnce();
+    source = 'none';
+    finish();
+    await audit;
+    expect(store.entries).toEqual({});
+  });
+
+  it.each(['success', 'failure'])('drops a pending built-in probe after opt-out (%s)', async outcome => {
+    let source: 'internal' | 'none' = 'internal';
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const notify = vi.fn();
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const audit = runCliRuntimeUpdateAudit({
+      now: () => 1, targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+      readStore: () => store, writeStore: vi.fn(), builtinCodexUpdateSource: () => source, notify,
+      probe: async () => {
+        await gate;
+        if (outcome === 'failure') throw new Error('probe failed');
+        return { managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null };
+      },
+    });
+    source = 'none';
+    finish();
+    await audit;
+    expect(notify).not.toHaveBeenCalled();
+    expect(store.entries).toEqual({});
+  });
+
+  it('honors an external opt-out before a stale durable config snapshot reloads', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-cli-runtime-durable-source-'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(home, '.botmux', 'config.json'));
+    let disposeSnapshot: (() => void) | undefined;
+    try {
+      mkdirSync(dirname(globalConfigPath()), { recursive: true });
+      writeFileSync(globalConfigPath(), JSON.stringify({
+        maintenance: { builtinCodexUpdateSource: 'internal' },
+      }));
+      const controller = createDaemonGlobalConfigSnapshotController({
+        readDocument: readGlobalConfigDocument,
+      });
+      expect(await controller.primeAtStartup(globalConfigPath())).toBe('ready');
+      disposeSnapshot = installGlobalConfigReadSnapshot(controller.snapshotHooks);
+
+      const store: CliRuntimeUpdateStore = { entries: {} };
+      const notify = vi.fn();
+      let markProbeEntered!: () => void;
+      const probeEntered = new Promise<void>(resolve => { markProbeEntered = resolve; });
+      let releaseProbe!: () => void;
+      const gate = new Promise<void>(resolve => { releaseProbe = resolve; });
+      const audit = runCliRuntimeUpdateAudit({
+        now: () => 1,
+        targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+        readStore: () => store,
+        writeStore: vi.fn(),
+        builtinCodexUpdateSource: readBuiltinCodexUpdateSource,
+        probe: async () => {
+          markProbeEntered();
+          await gate;
+          return { managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null };
+        },
+        notify,
+      });
+      await probeEntered;
+
+      // The separate Dashboard's committed file is already visible, while this
+      // daemon's watcher has deliberately not applied it to the snapshot yet.
+      writeFileSync(globalConfigPath(), JSON.stringify({
+        maintenance: { builtinCodexUpdateSource: 'none' },
+      }));
+      expect(controller.snapshotHooks.read().maintenance?.builtinCodexUpdateSource).toBe('internal');
+      releaseProbe();
+      await audit;
+
+      expect(await readBuiltinCodexUpdateSource()).toBe('none');
+      expect(controller.snapshotHooks.read().maintenance?.builtinCodexUpdateSource).toBe('internal');
+      expect(notify).not.toHaveBeenCalled();
+      expect(store.entries).toEqual({});
+    } finally {
+      disposeSnapshot?.();
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('deduplicates runtime targets, honors TTL, and notifies once per latest', async () => {
     let now = 1_000_000;
     let store: CliRuntimeUpdateStore = { entries: {} };
@@ -1285,6 +1551,183 @@ describe('CLI runtime update store and card', () => {
       });
   });
 
+  it('carries an official standalone install through probe, persisted cache, notification and Dashboard as codex update', async () => {
+    const now = 1_500_000;
+    const target = runtimeTarget({ binPath: '/opt/codex' });
+    const runFile = vi.fn(async (_bin: string, args: string[]) => args[0] === '--version'
+      ? 'codex-cli 0.164.0'
+      : JSON.stringify({ codexVersion: '0.164.0', checks: [{ id: 'updates.status', details: {
+        'latest version': '0.167.0', 'update action': 'standalone installer',
+      } }] }));
+    const cards: string[] = [];
+    await runCliRuntimeUpdateAudit({
+      now: () => now, targets: () => [target],
+      readStore: () => readCliRuntimeUpdateStoreFrom(dir),
+      writeStore: (store: CliRuntimeUpdateStore) => writeCliRuntimeUpdateStoreTo(dir, store),
+      probe: (entry: CliRuntimeUpdateTarget) => probeCodexRuntimeUpdate(entry, { runFile }),
+      notify: async (entry: CliRuntimeUpdateEntry) => { cards.push(buildCliRuntimeUpdateCard(entry, { locale: 'zh' })); },
+    });
+    const persisted = readCliRuntimeUpdateStoreFrom(dir).entries['codex:/opt/codex'];
+    expect(persisted).toMatchObject({ updateCommand: 'codex update', current: '0.164.0', latest: '0.167.0' });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain('建议在宿主终端执行');
+    expect(cards[0]).toContain('codex update');
+    expect(cards[0]).not.toContain('未识别出升级命令');
+    expect(cards[0]).not.toContain('standalone installer');
+    const translation = vi.spyOn(ui, 't').mockImplementation(createDashboardTranslator('zh'));
+    try {
+      const html = renderToStaticMarkup(createElement(CliRuntimeUpdates, { entries: [persisted] }));
+      expect(html).toContain('<code>codex update</code>');
+      expect(html).not.toContain('未识别出升级命令');
+    } finally {
+      translation.mockRestore();
+    }
+  });
+
+  it.each(['manual or unknown'])('carries %s through probe, persisted cache and notification without suggesting it', async (action) => {
+    const now = 1_500_000;
+    const target = runtimeTarget({ binPath: '/opt/codex' });
+    const runFile = vi.fn(async (_bin: string, args: string[]) => args[0] === '--version'
+      ? 'codex-cli 0.156.1'
+      : JSON.stringify({ codexVersion: '0.156.1', checks: [{ id: 'updates.status', details: {
+        'latest version probe': '0.158.0', 'update action': action,
+      } }] }));
+    const cards: string[] = [];
+    const notify = vi.fn(async (entry: CliRuntimeUpdateEntry) => {
+      cards.push(buildCliRuntimeUpdateCard(entry, { locale: 'zh' }));
+    });
+    const deps = {
+      now: () => now, targets: () => [target],
+      readStore: () => readCliRuntimeUpdateStoreFrom(dir),
+      writeStore: (store: CliRuntimeUpdateStore) => writeCliRuntimeUpdateStoreTo(dir, store),
+      probe: (entry: CliRuntimeUpdateTarget) => probeCodexRuntimeUpdate(entry, { runFile }),
+      notify,
+    };
+    await runCliRuntimeUpdateAudit(deps);
+    const persisted = JSON.parse(readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8'));
+    expect(persisted.entries['codex:/opt/codex']).toMatchObject({
+      updateCommand: null, current: '0.156.1', latest: '0.158.0',
+      lastCheckedAt: now, lastNotifiedVersion: '0.158.0',
+    });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain('未识别出升级命令');
+    expect(cards[0]).not.toContain(action);
+    expect(cards[0]).not.toContain('建议在宿主终端执行');
+    const beforeSecondAudit = readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8');
+    await runCliRuntimeUpdateAudit(deps);
+    expect(runFile).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8')).toBe(beforeSecondAudit);
+  });
+
+  it.each([
+    { provider: 'internal', command: 'npm install -g @openai/codex' },
+    { provider: 'internal', command: 'bun install -g @openai/codex' },
+    { provider: 'internal', command: 'vp install -g @openai/codex' },
+    { provider: 'internal', command: 'pnpm add -g @openai/codex' },
+    { provider: 'internal', command: 'brew upgrade --cask codex' },
+    { provider: 'internal', command: 'codex update' },
+    { provider: 'self', command: 'self-codex update' },
+    { provider: 'self', command: '"/opt/standalone installer/codex" update' },
+  ] as const)('preserves cached $provider command $command without rewriting', async ({ provider, command }) => {
+    const now = 1_500_000;
+    const key = 'codex:/opt/codex';
+    writeCliRuntimeUpdateStoreTo(dir, { entries: { [key]: updateEntry({
+      provider, binPath: '/opt/codex', installationPath: '/opt/codex',
+      updateCommand: command, lastCheckedAt: now - 1_000, lastNotifiedVersion: '0.144.3',
+    }) } });
+    const before = readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8');
+    const entry = readCliRuntimeUpdateStoreFrom(dir).entries[key];
+    expect(entry.updateCommand).toBe(command);
+    const card = JSON.parse(buildCliRuntimeUpdateCard(entry, { locale: 'en' }));
+    expect(card.elements[0].content).toContain(command);
+    expect(card.elements[0].content).not.toContain('No update command was identified');
+    const writeStore = vi.fn();
+    const probe = vi.fn();
+    await runCliRuntimeUpdateAudit({
+      now: () => now, targets: () => [runtimeTarget({ provider, binPath: '/opt/codex' })],
+      readStore: () => readCliRuntimeUpdateStoreFrom(dir), writeStore, probe,
+    });
+    expect(writeStore).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8')).toBe(before);
+  });
+
+  it.each(['manual or unknown', 'standalone installer'])('rewrites cached %s inside the TTL without probing or renotifying', async (action) => {
+    const now = 1_500_000;
+    const key = 'codex:/opt/codex';
+    writeCliRuntimeUpdateStoreTo(dir, { entries: { [key]: updateEntry({
+      binPath: '/opt/codex', installationPath: '/opt/codex',
+      updateCommand: action, lastCheckedAt: now - 1_000,
+      lastNotifiedVersion: '0.144.3',
+    }) } });
+    const probe = vi.fn();
+    const notify = vi.fn();
+    const writeStore = vi.fn((store: CliRuntimeUpdateStore) => writeCliRuntimeUpdateStoreTo(dir, store));
+    await runCliRuntimeUpdateAudit({
+      now: () => now, targets: () => [runtimeTarget({ binPath: '/opt/codex' })],
+      readStore: () => readCliRuntimeUpdateStoreFrom(dir), writeStore, probe, notify,
+    });
+    expect(probe).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(writeStore).toHaveBeenCalledOnce();
+    const persisted = JSON.parse(readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8'));
+    expect(persisted.entries[key]).toMatchObject({
+      updateCommand: null, lastCheckedAt: now - 1_000, lastNotifiedVersion: '0.144.3',
+    });
+    const afterMigration = readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8');
+    writeStore.mockClear();
+    await runCliRuntimeUpdateAudit({
+      now: () => now, targets: () => [runtimeTarget({ binPath: '/opt/codex' })],
+      readStore: () => readCliRuntimeUpdateStoreFrom(dir), writeStore, probe, notify,
+    });
+    expect(writeStore).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(readFileSync(cliRuntimeUpdateStorePathIn(dir), 'utf8')).toBe(afterMigration);
+  });
+
+  it.each(['manual or unknown', ' MANUAL OR UNKNOWN ', 'standalone installer', ' STANDALONE INSTALLER ', 'unknown', 'manual', 'unavailable', 'unsupported', 'none', 'n/a', '', null])(
+    'shows an explanation instead of the status label %s in both locales', (updateCommand) => {
+      writeCliRuntimeUpdateStoreTo(dir, { entries: { codex: updateEntry({ updateCommand }) } });
+      expect(readCliRuntimeUpdateStoreFrom(dir).entries.codex.updateCommand).toBeNull();
+      for (const locale of ['zh', 'en'] as const) {
+        const card = buildCliRuntimeUpdateCard(updateEntry({ updateCommand }), { locale });
+        expect(card).toContain(locale === 'zh' ? '未识别出升级命令' : 'No update command was identified');
+        expect(card).not.toContain(locale === 'zh' ? '建议在宿主终端执行' : 'Run on the host:');
+        expect(card).not.toContain('codex update');
+      }
+    },
+  );
+
+  it.each([
+    { locale: 'zh', action: 'manual or unknown' },
+    { locale: 'en', action: 'manual or unknown' },
+    { locale: 'zh', action: 'standalone installer' },
+    { locale: 'en', action: 'standalone installer' },
+  ] as const)('renders migrated $action and verified commands in the $locale Dashboard', ({ locale, action }) => {
+    const translation = vi.spyOn(ui, 't').mockImplementation(createDashboardTranslator(locale));
+    try {
+      writeCliRuntimeUpdateStoreTo(dir, { entries: { codex: updateEntry({ updateCommand: action }) } });
+      const entry = readCliRuntimeUpdateStoreFrom(dir).entries.codex;
+      const html = renderToStaticMarkup(createElement(CliRuntimeUpdates, { entries: [entry] }));
+      expect(html).toContain(locale === 'zh' ? '未识别出升级命令' : 'No update command was identified');
+      expect(html).not.toContain(action);
+      expect(html).not.toContain('codex update');
+      const known = renderToStaticMarkup(createElement(CliRuntimeUpdates, {
+        entries: [{ ...entry, updateCommand: 'brew upgrade --cask codex' }],
+      }));
+      expect(known).toContain('<code>brew upgrade --cask codex</code>');
+      expect(known).not.toContain(locale === 'zh' ? '未识别出升级命令' : 'No update command was identified');
+      const current = renderToStaticMarkup(createElement(CliRuntimeUpdates, {
+        entries: [{ ...entry, updateAvailable: false }],
+      }));
+      expect(current).not.toContain(locale === 'zh' ? '未识别出升级命令' : 'No update command was identified');
+    } finally {
+      translation.mockRestore();
+    }
+  });
+
   it('uses runtime display name in an owner-only reminder', () => {
     const card = buildCliRuntimeUpdateCard(updateEntry({
       runtimeId: 'acme-codex',
@@ -1673,5 +2116,73 @@ describe('runCliRuntimeUpdateAudit with FNM rotating launcher symlinks', () => {
     // Watermark survived and TTL held: no re-probe, no extra notification.
     expect(probe).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+describe('startCliRuntimeUpdateMonitor', () => {
+  it('times out a hanging source read and lets the next hourly tick retry', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-cli-update-monitor-timeout-'));
+    const originalTimers = {
+      setTimeout: globalThis.setTimeout,
+      setInterval: globalThis.setInterval,
+      clearTimeout: globalThis.clearTimeout,
+      clearInterval: globalThis.clearInterval,
+    };
+    let initialTick: (() => void) | undefined;
+    let hourlyTick: (() => void) | undefined;
+    const readTimeouts: (() => void)[] = [];
+    const timerHandle = { unref() { return this; }, ref() { return this; } };
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      if (ms === CLI_RUNTIME_UPDATE_INITIAL_DELAY_MS) initialTick = fn;
+      else readTimeouts.push(fn);
+      return timerHandle;
+    }) as typeof setTimeout;
+    globalThis.setInterval = ((fn: () => void, _ms?: number) => {
+      hourlyTick = fn;
+      return timerHandle;
+    }) as typeof setInterval;
+    globalThis.clearTimeout = (() => undefined) as typeof clearTimeout;
+    globalThis.clearInterval = (() => undefined) as typeof clearInterval;
+    const drain = async () => {
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    };
+    let targetCalls = 0;
+    let sourceReads = 0;
+    try {
+      startCliRuntimeUpdateMonitor({
+        dataDir,
+        primaryLarkAppId: 'cli_test',
+        ownerOpenId: () => undefined,
+        targets: () => {
+          targetCalls += 1;
+          return [runtimeTarget({ binPath: '/test/builtin/codex' })];
+        },
+        builtinCodexUpdateSource: () => {
+          sourceReads += 1;
+          return readBuiltinCodexUpdateSource(() => new Promise(() => undefined));
+        },
+        sendCard: vi.fn(),
+        log: () => undefined,
+      });
+      expect(typeof initialTick).toBe('function');
+      expect(typeof hourlyTick).toBe('function');
+
+      initialTick!();
+      await drain();
+      expect({ targetCalls, sourceReads }).toEqual({ targetCalls: 1, sourceReads: 1 });
+      expect(readTimeouts).toHaveLength(1);
+      readTimeouts.shift()!(); // bounded read rejects and releases the guard
+      await drain();
+      hourlyTick!();
+      await drain();
+      expect({ targetCalls, sourceReads }).toEqual({ targetCalls: 2, sourceReads: 2 });
+      expect(readTimeouts).toHaveLength(1);
+      readTimeouts.shift()!(); // settle the second bounded read
+      await drain();
+    } finally {
+      stopCliRuntimeUpdateMonitor();
+      Object.assign(globalThis, originalTimers);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

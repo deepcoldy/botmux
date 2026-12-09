@@ -33,6 +33,7 @@ import { logger } from '../utils/logger.js';
 const TTL_MS = 8 * 60 * 60_000;
 /** 有界：超限按最旧（Map 迭代序即插入序）淘汰，防文件无界增长。 */
 const MAX_ENTRIES = 5000;
+const LISTENER_PREFLIGHT_PREFIX = 'listener-preflight-';
 
 interface AppCache {
   /** message_id → 过期时间戳（ms）。 */
@@ -86,16 +87,28 @@ function persist(larkAppId: string, map: Map<string, number>): void {
   }
 }
 
-/** 删过期 + 超限淘汰最旧，保持 map / 文件有界。 */
-function pruneAndCap(map: Map<string, number>, now: number): void {
-  for (const [k, exp] of map) if (exp <= now) map.delete(k);
-  if (map.size > MAX_ENTRIES) {
-    let drop = map.size - MAX_ENTRIES;
-    for (const k of map.keys()) {
-      map.delete(k);
-      if (--drop <= 0) break;
-    }
+// Delivery claims and screening records share an atomic snapshot, with an
+// independent entry budget for each so screening cannot evict a delivery.
+function pruneAndCap(map: Map<string, number>, now: number, screening: boolean): void {
+  let retained = 0;
+  for (const [key, expiry] of map) {
+    if (expiry <= now) map.delete(key);
+    else if (key.startsWith(LISTENER_PREFLIGHT_PREFIX) === screening) retained++;
   }
+  let excess = retained - MAX_ENTRIES;
+  if (excess <= 0) return;
+  for (const key of map.keys()) {
+    if (key.startsWith(LISTENER_PREFLIGHT_PREFIX) !== screening) continue;
+    map.delete(key);
+    if (--excess === 0) break;
+  }
+}
+
+/** 只读检查是否已经结算，供需要「先查准入、再决定是否终态丢弃」的入口避免重复外部查询。 */
+export function hasClaimedMessage(larkAppId: string, messageId: string, now = Date.now()): boolean {
+  if (!messageId) return false;
+  const exp = load(larkAppId).map.get(messageId);
+  return !!exp && exp > now;
 }
 
 /**
@@ -108,10 +121,42 @@ export function claimMessageOnce(larkAppId: string, messageId: string, now = Dat
   const cache = load(larkAppId);
   const exp = cache.map.get(messageId);
   if (exp && exp > now) return false; // 命中未过期记录 → 重投
-  pruneAndCap(cache.map, now);
+  pruneAndCap(cache.map, now, messageId.startsWith(LISTENER_PREFLIGHT_PREFIX));
   cache.map.set(messageId, now + TTL_MS);
   persist(larkAppId, cache.map);
   return true;
+}
+
+// Lark message IDs start with om_. Screening keys record its own state
+// separately from the receive callback's delivery claim.
+function listenerPreflightKey(state: 'pending' | 'rejected', messageId: string): string {
+  return messageId ? `${LISTENER_PREFLIGHT_PREFIX}${state}:${messageId}` : '';
+}
+
+export function hasPendingListenerPreflight(larkAppId: string, messageId: string): boolean {
+  return hasClaimedMessage(larkAppId, listenerPreflightKey('pending', messageId));
+}
+
+export function markListenerPreflightPending(larkAppId: string, messageId: string): void {
+  claimMessageOnce(larkAppId, listenerPreflightKey('pending', messageId));
+}
+
+export function hasListenerPreflightRejection(larkAppId: string, messageId: string): boolean {
+  return hasClaimedMessage(larkAppId, listenerPreflightKey('rejected', messageId));
+}
+
+export function markListenerPreflightRejected(larkAppId: string, messageId: string): void {
+  if (!messageId) return;
+  const cache = load(larkAppId);
+  const now = Date.now();
+  cache.map.delete(listenerPreflightKey('pending', messageId));
+  pruneAndCap(cache.map, now, true);
+  cache.map.set(listenerPreflightKey('rejected', messageId), now + TTL_MS);
+  if ((cache.map.get(messageId) ?? 0) <= now) {
+    pruneAndCap(cache.map, now, false);
+    cache.map.set(messageId, now + TTL_MS);
+  }
+  persist(larkAppId, cache.map);
 }
 
 /**

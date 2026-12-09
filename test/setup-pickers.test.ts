@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { computeViewportTop, pickChoice, truncateToWidth } from '../src/setup/interactive-select.js';
+import { describe, expect, it, vi } from 'vitest';
+import { BOTMUX_APP_ICON_BASE64 } from '../src/setup/app-icon-data.js';
+import { validateAvatarPng } from '../src/services/open-platform-rename.js';
+import { computeViewportTop, matchesSelectItem, pickChoice, truncateToWidth } from '../src/setup/interactive-select.js';
 import {
   createOpenPlatformAppWithClient,
   listOpenPlatformApps,
@@ -43,6 +45,25 @@ describe('pickChoice non-TTY fallback', () => {
   it('returns null for an empty item list', async () => {
     expect(await pickChoice(fakeRl(['1']), { title: 't', items: [] })).toBe(null);
   });
+
+  it('toggles language on "l" or "L" when allowLangToggle is true', async () => {
+    const { getDefaultLocale, setDefaultLocale } = await import('../src/i18n/index.js');
+    setDefaultLocale('zh');
+    let callCount = 0;
+    const factory = () => {
+      callCount++;
+      return {
+        title: getDefaultLocale() === 'zh' ? '中文标题' : 'English Title',
+        items: ITEMS,
+        defaultIndex: 0,
+      };
+    };
+    const res = await pickChoice(fakeRl(['L', '2']), factory, { allowLangToggle: true });
+    expect(res).toBe(1);
+    expect(getDefaultLocale()).toBe('en');
+    expect(callCount).toBeGreaterThanOrEqual(2);
+    setDefaultLocale('zh');
+  });
 });
 
 describe('computeViewportTop (长列表视口滚动)', () => {
@@ -72,6 +93,15 @@ describe('truncateToWidth', () => {
   it('counts CJK as double width', () => {
     expect(truncateToWidth('机器人列表', 10)).toBe('机器人列表'); // 宽 10 恰好放下
     expect(truncateToWidth('机器人列表很长', 8)).toBe('机器人…');
+  });
+});
+
+describe('matchesSelectItem', () => {
+  it('matches hidden search text used by cascaded CLI groups', () => {
+    const item = { label: 'TRAE CLI', submenu: true, searchText: 'traex TRAE CLI 2.0 coco TRAE CLI 1.0' };
+    expect(matchesSelectItem(item, 'TRAE')).toBe(true);
+    expect(matchesSelectItem(item, 'traex')).toBe(true);
+    expect(matchesSelectItem(item, 'codex')).toBe(false);
   });
 });
 
@@ -166,6 +196,41 @@ describe('fetchOpenPlatformAppSecret', () => {
 });
 
 describe('createOpenPlatformAppWithClient', () => {
+  it('propagates cancellation through upload and prevents every later create/switch write', async () => {
+    const calls: string[] = [];
+    let releaseUpload!: () => void;
+    let uploadStarted!: () => void;
+    let uploadSignal: AbortSignal | undefined;
+    const started = new Promise<void>(resolve => { uploadStarted = resolve; });
+    const controller = new AbortController();
+    const client: OpenPlatformApiClient = {
+      apiOrigin: 'https://open.feishu.cn',
+      postJson: async path => { calls.push(path); return { code: 0, data: {} }; },
+      postJsonIdempotent: async path => { calls.push(path); return { code: 0, data: {} }; },
+      postForm: async (path, _body, options) => {
+        calls.push(path);
+        uploadSignal = options?.signal;
+        uploadStarted();
+        await new Promise<void>(resolve => { releaseUpload = resolve; });
+        return { code: 0, data: { url: 'https://cdn.example/botmux.png' } };
+      },
+    };
+
+    const pending = createOpenPlatformAppWithClient(client, {
+      name: 'botmux-cancel',
+      creatorUserId: 'u_creator',
+      signal: controller.signal,
+    });
+    await started;
+    controller.abort(new Error('user cancelled'));
+    releaseUpload();
+
+    await expect(pending).rejects.toMatchObject({ reason: 'aborted' });
+    expect(uploadSignal).toBe(controller.signal);
+    expect(calls).toEqual(['/developers/v1/app/upload/image']);
+    expect(calls.some(path => path.includes('upsert_by_template') || path.includes('/switch/'))).toBe(false);
+  });
+
   it('uploads the icon, creates via template, publishes an enabling version, then reads its secret', async () => {
     const client = stubClient([
       { code: 0, data: { url: 'https://cdn.example/botmux.png' } }, // upload/image
@@ -174,6 +239,7 @@ describe('createOpenPlatformAppWithClient', () => {
       { code: 0 },                                                 // event/switch
       { code: 0, data: { privileges: [], scopeBiz: [] } },         // privilege/all（数据范围收窄，无待收窄项）
       { code: 0, data: { versionId: 'v-init' } },                  // app_version/create（启用发布）
+      { code: 0, data: { nodes: [] } },                            // approval_nodes/get（预判自动通过）
       { code: 0 },                                                 // publish/commit
       { code: 0, data: { secret: 'new-secret' } },                 // secret
     ]);
@@ -192,6 +258,7 @@ describe('createOpenPlatformAppWithClient', () => {
       // 收窄，否则第一个版本仍带「全部」进审批。
       '/developers/v1/privilege/all/cli_new',
       '/developers/v1/app_version/create/cli_new',
+      '/developers/v1/approval_nodes/get/cli_new',
       '/developers/v1/publish/commit/cli_new/v-init',
       '/developers/v1/secret/cli_new',
     ]);
@@ -199,6 +266,10 @@ describe('createOpenPlatformAppWithClient', () => {
     expect(upload.get('uploadType')).toBe('4');
     expect(upload.get('isIsv')).toBe('false');
     expect(upload.get('scale')).toBe(JSON.stringify({ width: 512, height: 512 }));
+    // 默认图标沿用会话群头像：渐变底色 + logo 现渲染成 512×512，而不是纯 favicon。
+    const icon = Buffer.from(await (upload.get('file') as Blob).arrayBuffer());
+    expect(validateAvatarPng(icon)).toEqual({ ok: true });
+    expect(icon.equals(Buffer.from(BOTMUX_APP_ICON_BASE64, 'base64'))).toBe(false);
     expect(client.calls[1].body).toMatchObject({
       appManifestTemplateID: 'developer_console',
       createAppUserCustomField: {
@@ -223,6 +294,35 @@ describe('createOpenPlatformAppWithClient', () => {
     expect(bodyOf('/publish/commit/')).toEqual({ clientId: 'cli_new' });
   });
 
+  it('falls back to the plain favicon when the gradient icon cannot be rendered', async () => {
+    vi.doMock('../src/services/bot-app-icon.js', () => ({
+      renderBotAppIconPng: () => { throw new Error('render exploded'); },
+    }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const client = stubClient([
+        { code: 0, data: { url: 'https://cdn.example/botmux.png' } },
+        { code: 0, data: { ClientID: 'cli_fallback_icon' } },
+        { code: 0 },
+        { code: 0 },
+        { code: 0, data: { privileges: [], scopeBiz: [] } },
+        { code: 0, data: { versionId: 'v-init' } },
+        { code: 0, data: { nodes: [] } },
+        { code: 0 },
+        { code: 0, data: { secret: 'new-secret' } },
+      ]);
+      await expect(createOpenPlatformAppWithClient(client, { name: 'botmux-fb', creatorUserId: 'u_creator' }))
+        .resolves.toEqual({ appId: 'cli_fallback_icon', appSecret: 'new-secret' });
+      const upload = client.calls[0].body as FormData;
+      const icon = Buffer.from(await (upload.get('file') as Blob).arrayBuffer());
+      expect(icon.equals(Buffer.from(BOTMUX_APP_ICON_BASE64, 'base64'))).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('render exploded'));
+    } finally {
+      warn.mockRestore();
+      vi.doUnmock('../src/services/bot-app-icon.js');
+    }
+  });
+
   it('fails closed (with appId) when the enabling publish commit fails — no silent orphan', async () => {
     const client = stubClient([
       { code: 0, data: { url: 'https://cdn.example/botmux.png' } },
@@ -231,6 +331,7 @@ describe('createOpenPlatformAppWithClient', () => {
       { code: 0 },
       { code: 0, data: { privileges: [], scopeBiz: [] } }, // privilege/all（数据范围收窄）
       { code: 0, data: { versionId: 'v-init' } }, // 版本创建成功
+      { code: 0, data: { nodes: [] } }, // approval_nodes/get（预判自动通过）
       { code: 1, msg: 'publish commit rejected' }, // commit 失败 → 抛
     ]);
     await expect(createOpenPlatformAppWithClient(client, { name: 'botmux-cf', creatorUserId: 'u_creator' }))
@@ -243,6 +344,7 @@ describe('createOpenPlatformAppWithClient', () => {
       '/developers/v1/event/switch/cli_commit_fail',
       '/developers/v1/privilege/all/cli_commit_fail',
       '/developers/v1/app_version/create/cli_commit_fail',
+      '/developers/v1/approval_nodes/get/cli_commit_fail',
       '/developers/v1/publish/commit/cli_commit_fail/v-init',
     ]);
   });
@@ -271,6 +373,7 @@ describe('createOpenPlatformAppWithClient', () => {
       { code: 0 },
       { code: 0, data: { privileges: [], scopeBiz: [] } }, // privilege/all（数据范围收窄）
       { code: 0, data: { versionId: 'v-init' } },
+      { code: 0, data: { nodes: [] } }, // approval_nodes/get
       { code: 0 },
       { code: 0, data: {} }, // secret 缺失
     ]);

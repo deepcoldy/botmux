@@ -11,12 +11,25 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isBunRuntime, resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
+import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
+import { readProcessStartIdentity } from '../src/core/session-marker.js';
+import { applyTrustedCodexAppStateMarker, CodexAppReadyAuthority, CodexAppTurnLiveness } from '../src/utils/codex-app-turn-liveness.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
+import { captureTitleBootstrap } from '../src/core/session-title.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from '../src/services/codex-app-runner-protocol.js';
+import { parseAskBody, registerAskForResponse } from '../src/core/ask-api.js';
+import { _resetForTest as resetAskBroker, listPendingAsks, setCardDispatcher, setCanTalkChecker, submitAsk, submitCustomReply } from '../src/core/ask-broker.js';
+import { deliverCodexAsyncAnswer, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from '../src/services/codex-async-user-input.js';
+import type { PendingAsk } from '../src/core/ask-types.js';
 import {
   CodexAppControlFinalAssembler,
   CodexAppControlLineDecoder,
@@ -28,6 +41,9 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlGuide,
+  encodeCodexAppControlInterrupt,
+  encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
   generateCodexAppControlChallenge,
   generateCodexAppControlEpoch,
@@ -40,6 +56,7 @@ import {
   type CodexAppSignedControlMarker,
 } from '../src/utils/codex-app-control.js';
 import type { CodexAppTurnInput } from '../src/types.js';
+import { readJsonLines } from './helpers/read-json-lines.js';
 
 const RUNNER_PATH = resolve('src/codex-app-runner.ts');
 const FAKE_SERVER_FIXTURE = resolve('test/fixtures/fake-codex-app-server.mjs');
@@ -70,6 +87,134 @@ const liveChildren = new Set<ChildProcessWithoutNullStreams>();
 const liveCollectors = new Set<ControlCollector>();
 const liveLocatorCollectors = new Set<LocatorControlCollector>();
 
+// Precompile src/ once under Node (Vitest) so ~148 runner spawns skip cold
+// `node --import tsx` transforms; Bun runs src/codex-app-runner.ts natively.
+let runnerModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+let cachedCompiledFakeServerDir: string | undefined;
+let cachedCompiledFakeServerPromise: Promise<{ outFile: string; status: number | null; stderr: string }> | undefined;
+
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!isBunRuntime() && !process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY) {
+    runnerModules = workerTestModules();
+    nodeExecutable = resolveNodeExecutable();
+  }
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
+
+async function ensureCompiledFakeServer(): Promise<{ outFile: string; status: number | null; stderr: string }> {
+  if (!cachedCompiledFakeServerPromise) {
+    cachedCompiledFakeServerPromise = (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-fake-codex-bin-'));
+      cachedCompiledFakeServerDir = dir;
+      const outFile = join(dir, 'codex');
+      return new Promise<{ outFile: string; status: number | null; stderr: string }>((resolveBuild, rejectBuild) => {
+        const child = spawn(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', outFile], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        const timer = setTimeout(() => { child.kill('SIGKILL'); rejectBuild(new Error('bun build --compile timed out')); }, 60_000);
+        child.once('error', err => { clearTimeout(timer); rejectBuild(err); });
+        child.once('close', status => {
+          clearTimeout(timer);
+          resolveBuild({ outFile, status, stderr });
+        });
+      });
+    })();
+  }
+  return cachedCompiledFakeServerPromise;
+}
+
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+  sequential: {
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+}
+function describeBatched(
+  title: string,
+  batchSize: number,
+  body: (test: BatchedIt) => void,
+  options?: { timeout?: number; retry?: number },
+): void {
+  const entries: Array<{ kind: 'concurrent' | 'sequential'; add: () => void }> = [];
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        entries.push({
+          kind: 'concurrent',
+          add: () => {
+            const target = skip ? it.skipIf(true) : it;
+            target.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+          },
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      entries.push({ kind: 'concurrent', add: () => { it.concurrent(name, fn as () => Promise<void> | void, timeout); } });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          entries.push({ kind: 'concurrent', add: () => { it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout); } });
+        },
+        { each: makeEach(condition) },
+      ),
+      sequential: {
+        each: <const T>(rows: readonly T[]) => (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+          entries.push({
+            kind: 'sequential',
+            add: () => { it.each(rows)(name, fn as (...args: any[]) => unknown, timeout); },
+          });
+        },
+      },
+    },
+  );
+  body(batchedIt);
+  const register = () => {
+    let pending: Array<() => void> = [];
+    let batchNum = 0;
+    const flushPending = () => {
+      for (let i = 0; i < pending.length; i += batchSize) {
+        const slice = pending.slice(i, i + batchSize);
+        const num = ++batchNum;
+        describe(`batch ${num}`, () => {
+          afterAll(() => {});
+          for (const add of slice) add();
+        });
+      }
+      pending = [];
+    };
+    for (const entry of entries) {
+      if (entry.kind === 'sequential') {
+        flushPending();
+        const num = ++batchNum;
+        describe(`sequential ${num}`, () => {
+          afterAll(() => {});
+          entry.add();
+        });
+      } else {
+        pending.push(entry.add);
+      }
+    }
+    flushPending();
+  };
+  if (options) describe(title, options, register);
+  else describe(title, register);
+}
+
 class ControlCollector {
   readonly bootstrap;
   readonly socketPath: string;
@@ -85,6 +230,8 @@ class ControlCollector {
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
   private pendingAcceptance?: { socket: Socket; challenge: string };
+  private interruptConnection?: { socket: Socket; challenge: string };
+  turnInterrupt = false;
   private lastSeq = 0;
   private disconnectedFinalChunk = false;
   private omittedFinalChunk = false;
@@ -97,6 +244,7 @@ class ControlCollector {
     private readonly disconnectOnFirstFinalChunk = false,
     private readonly omitFirstFinalChunk = false,
     private readonly disconnectAfterFirstFinalEndBeforeAck = false,
+    private readonly applyState?: (payload: Record<string, any>, control: { generation: string; seq: number }) => Promise<boolean>,
   ) {
     this.socketDirectory = mkdtempSync('/tmp/bca-sock-');
     this.socketPath = codexAppControlSocketPath(this.socketDirectory, SESSION_ID);
@@ -105,6 +253,33 @@ class ControlCollector {
     this.authObserved = new Promise(resolvePromise => { this.resolveAuthObserved = resolvePromise; });
     this.server = createServer(socket => this.accept(socket));
     liveCollectors.add(this);
+  }
+
+  get committedThrough(): number { return this.lastSeq; }
+
+  interrupt(requestId: string, turnEpoch: number): void {
+    const connection = this.interruptConnection;
+    if (!connection) throw new Error('No authenticated interrupt connection');
+    connection.socket.write(`${encodeCodexAppControlInterrupt({
+      sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
+      challenge: connection.challenge, requestId, turnEpoch,
+    })}\n`);
+  }
+
+  guide(requestId: string, turnEpoch: number, tailId: string): void {
+    const connection = this.interruptConnection!;
+    connection.socket.write(encodeCodexAppControlGuide({ sessionId: SESSION_ID,
+      generation: this.bootstrap.identity.generation, challenge: connection.challenge, requestId, turnEpoch, tailId }) + '\n');
+  }
+
+  askSideQuestion(requestId: string, threadId: string, question: string): void {
+    const connection = this.interruptConnection;
+    if (!connection) throw new Error('No authenticated control connection');
+    const record = encodeCodexAppControlSideQuestion({
+      sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
+      challenge: connection.challenge, requestId, threadId, question,
+    });
+    connection.socket.write(record + '\n');
   }
 
   listen(): Promise<void> {
@@ -154,7 +329,8 @@ class ControlCollector {
     const finalAssembler = new CodexAppControlFinalAssembler();
     const challenge = generateCodexAppControlChallenge();
     let authenticated = false;
-    socket.on('data', chunk => {
+    let processing = Promise.resolve();
+    socket.on('data', chunk => { processing = processing.then(async () => {
       const decoded = decoder.push(chunk);
       if (decoded.droppedMalformed) socket.destroy();
       for (const line of decoded.lines) {
@@ -177,10 +353,13 @@ class ControlCollector {
           this.resolveAuthObserved();
           if (this.manualAcceptance) this.pendingAcceptance = { socket, challenge };
           else {
+            this.interruptConnection = { socket, challenge };
             socket.write(`${encodeCodexAppControlAccepted(
               SESSION_ID,
               this.bootstrap.identity.generation,
               challenge,
+              undefined,
+              this.turnInterrupt ? true : undefined,
             )}\n`);
           }
           continue;
@@ -205,6 +384,11 @@ class ControlCollector {
             record.seq,
           )}\n`);
           continue;
+        }
+        if (record.kind === 'state' && this.applyState
+            && !await this.applyState(record.payload, { generation: record.generation, seq: record.seq })) {
+          socket.destroy();
+          return;
         }
         this.markers.push({ kind: record.kind, payload: record.payload });
         if (record.kind === 'final-chunk'
@@ -248,7 +432,7 @@ class ControlCollector {
           record.seq,
         )}\n`);
       }
-    });
+    }).catch(() => socket.destroy()); });
     socket.on('error', () => undefined);
     socket.on('close', () => this.sockets.delete(socket));
     socket.write(`${encodeCodexAppControlChallenge(SESSION_ID, challenge)}\n`);
@@ -475,9 +659,15 @@ function startRunner(
   if (controlBootstrapPath !== null) env.BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP = controlBootstrapPath;
   // argv is assembled as a variable here, so take the loader prefix rather than
   // the spawnTsScript wrapper: Node needs `--import tsx`, Bun needs nothing.
-  const { command: runnerCommand, prefixArgs } = tsRunnerPrefix();
+  const compiledRunner = process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY;
+  const { command: runnerCommand, prefixArgs } = compiledRunner
+    ? { command: compiledRunner, prefixArgs: ['__codex-app-runner'] }
+    : runnerModules && nodeExecutable
+      ? { command: nodeExecutable, prefixArgs: [] }
+      : tsRunnerPrefix();
+  const runnerEntry = runnerModules ? runnerModules.path('codex-app-runner.ts') : RUNNER_PATH;
   const runnerArgs = [
-    ...prefixArgs, RUNNER_PATH,
+    ...prefixArgs, ...(compiledRunner ? [] : [runnerEntry]),
     '--session-id', SESSION_ID,
     '--codex-bin', fakeCodex,
     '--cwd', cwd,
@@ -553,13 +743,12 @@ async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
 }
 
 function readRequests(logPath: string): Array<Record<string, any>> {
-  if (!existsSync(logPath)) return [];
-  return readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  return readJsonLines(logPath);
 }
 
 async function exerciseRunner(opts: {
   version: string;
-  behavior?: 'success' | 'capability-error' | 'generic-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
+  behavior?: 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
@@ -641,11 +830,232 @@ async function exerciseRunner(opts: {
   }
 }
 
-afterEach(async () => {
+afterAll(async () => {
   await Promise.all([...liveChildren].map(stopChild));
   await Promise.all([...liveCollectors].map(collector => collector.close()));
   await Promise.all([...liveLocatorCollectors].map(collector => collector.close()));
+  if (cachedCompiledFakeServerDir) {
+    rmSync(cachedCompiledFakeServerDir, { recursive: true, force: true });
+    cachedCompiledFakeServerDir = undefined;
+  }
+  cachedCompiledFakeServerPromise = undefined;
 });
+
+describeBatched('codex-app-runner native thread titles', 2, it => {
+  it.each([
+    { scenario: 'structured input wins over the legacy wrapper' },
+    { scenario: 'first metadata read precedes persistence', notLoadedReads: '1' },
+    { scenario: 'first effective input steers before the opening start is acknowledged', steer: true },
+    { scenario: 'legacy input with nested headless routing', headless: true },
+    { scenario: 'first write is rejected then retried', writeFault: 'reject' },
+    { scenario: 'first write persists but loses its acknowledgement', writeFault: 'lose-ack' },
+    { scenario: 'first write is acknowledged without persisting', writeFault: 'false-ack' },
+    { scenario: 'configured title prefix after a write rejection', prefix: 'botmux：', writeFault: 'reject' },
+    { scenario: 'configured prefix limits the total long Unicode title', prefix: '🧰 BotMux：', long: true },
+    { scenario: 'configured prefix is not duplicated', prefix: 'botmux：', alreadyPrefixed: true },
+    { scenario: 'configured prefix preserves its spacing without duplication', prefix: '[Bot  Mux] ', alreadyPrefixed: true },
+    { scenario: 'existing manual title becomes readable after preview loading', prefix: 'botmux：', initialTitle: '人工标题', notLoadedReads: '1' },
+    { scenario: 'resumed thread', prefix: 'botmux：', threadId: 'thread-previous' },
+    { scenario: 'resumed bootstrap-pending thread keeps its manual title', prefix: 'botmux：', threadId: 'thread-previous', initialTitle: '人工标题', joinPrompt: '入群后等待真实任务', notLoadedReads: '1' },
+  ])('uses the first real task for $scenario', async ({ headless, initialTitle, threadId, notLoadedReads, steer, writeFault, prefix, long, alreadyPrefixed, joinPrompt }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-title-test-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const releaseStart = join(dir, 'release-start');
+    const persistedName = join(dir, 'persisted-name');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const configPath = join(dir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ codexAppTitlePrefix: prefix }));
+    const priorConfigPath = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    let prefixArgs: string[];
+    try {
+      process.env.BOTMUX_GLOBAL_CONFIG_FILE = configPath;
+      const argv = createCodexAppAdapter(fakeCodex).buildArgs({ sessionId: SESSION_ID, resume: Boolean(threadId), groupJoinPrompt: joinPrompt });
+      const prefixIndex = argv.indexOf('--title-prefix');
+      const joinPromptIndex = argv.indexOf('--group-join-prompt');
+      prefixArgs = [
+        ...(prefixIndex === -1 ? [] : argv.slice(prefixIndex, prefixIndex + 2)),
+        ...(joinPromptIndex === -1 ? [] : argv.slice(joinPromptIndex, joinPromptIndex + 2)),
+      ];
+    } finally {
+      if (priorConfigPath === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = priorConfigPath;
+    }
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', steer ? 'steer-started-first' : 'success', control.bootstrap.path, {
+      threadId,
+      extraArgs: prefixArgs,
+      env: {
+        FAKE_CODEX_PERSISTED_NAME_PATH: persistedName,
+        ...(steer ? { FAKE_CODEX_START_RELEASE: releaseStart } : {}),
+        ...(writeFault ? { FAKE_CODEX_FIRST_NAME_WRITE_FAULT: writeFault } : {}),
+        ...(initialTitle ? { FAKE_CODEX_INITIAL_TITLE: initialTitle } : {}),
+        ...(notLoadedReads ? { FAKE_CODEX_THREAD_NOT_LOADED_READS: notLoadedReads } : {}),
+      },
+    });
+    try {
+      const task = `${alreadyPrefixed ? prefix : ''}排查图片上传出现的安全错误码${long ? '🖼️'.repeat(50) : ''}`;
+      const sendInput = (raw: string, text?: string, messageId?: string) => harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(
+        raw, text === undefined ? undefined : { text, localImages: [] }, messageId, steer,
+      )}\r`);
+      const requestsFor = (method: string) => readRequests(logPath).filter(request => request.method === method);
+      const readName = () => existsSync(persistedName) ? readFileSync(persistedName, 'utf8') : undefined;
+      const expectedTitle = alreadyPrefixed ? task : `${prefix ?? ''}${task}`;
+      const hasExpectedTitle = () => {
+        const name = readName();
+        if (!long) return name === expectedTitle;
+        return !!name && name.startsWith(`${prefix}排查图片上传`) && name.endsWith('…')
+          && expectedTitle.startsWith(name.slice(0, -1)) && Array.from(name).length === 48;
+      };
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      const bootstrap = '你是本群的 oncall 协同助手，入群后先阅读群内可见的最近消息';
+      sendInput(bootstrap, steer ? bootstrap : undefined, steer ? 'om_title_opening' : undefined);
+      await waitFor(harness, () => steer
+        ? requestsFor('turn/start').length >= 1
+        : control.finals.length >= 1);
+      expect(requestsFor('thread/name/set')).toEqual([]);
+      const headlessBody = `<botmux_headless_session trusted="true">routing</botmux_headless_session>
+<botmux_task trusted="true">${task}</botmux_task>
+<botmux_http_response_mode trusted="true">response instructions</botmux_http_response_mode>
+Headless request received from the local Botmux CLI.
+<botmux_headless_request>request metadata and duplicated task</botmux_headless_request>`;
+      sendInput(`<sender>not title data</sender><user_message>${headless ? headlessBody : 'legacy wrapper text'}</user_message>`,
+        headless ? undefined : task, steer ? 'om_title_followup' : undefined);
+      if (steer) {
+        await waitFor(harness, () => requestsFor('turn/steer').length === 1 && hasExpectedTitle(), 5_000);
+        expect(control.finals).toHaveLength(0);
+        writeFileSync(releaseStart, '1');
+      }
+      await waitFor(harness, () => control.finals.length >= 2);
+      if (!steer) {
+        if (initialTitle) await waitFor(harness, () => requestsFor('thread/read').length >= 2, 5_000);
+        else if (!threadId) await waitFor(harness, hasExpectedTitle, 5_000);
+        if (writeFault === 'lose-ack') await waitFor(harness, () => requestsFor('thread/read').length >= 2, 5_000);
+        sendInput('后续任务不应替换首条正文');
+        await waitFor(harness, () => control.finals.length >= 3);
+      }
+      await stopChild(harness.child);
+      const storedTitle = readName();
+      expect(requestsFor('thread/name/set').map(request => request.params.name)).toEqual(
+        initialTitle || threadId ? [] : writeFault && writeFault !== 'lose-ack' ? [storedTitle, storedTitle] : [storedTitle],
+      );
+      expect(control.finals.every(final => !final.errorCode)).toBe(true);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { scenario: 'default bootstrap folded with the first task', bootstrap: '你是本群的 oncall 协同助手。入群后先阅读群内可见的最近消息、卡片和转发内容，只做只读总结。', folded: true },
+    { scenario: 'custom bootstrap folded with the first task', bootstrap: '加入后先阅读最近的群消息，等待明确分配的任务再开始处理，不要自行推断目标。', folded: true },
+    { scenario: 'custom bootstrap alone before the first task', bootstrap: '加入后先阅读最近的群消息，等待明确分配的任务再开始处理，不要自行推断目标。' },
+    { scenario: 'default bootstrap alone before the first task', bootstrap: '你是本群的 oncall 协同助手。入群后先阅读群内可见的最近消息、卡片和转发内容，只做只读总结。' },
+    { scenario: 'ordinary task without a bootstrap', bootstrap: undefined },
+  ])('uses bootstrap-aware title input for $scenario', async ({ bootstrap, folded }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-title-bootstrap-test-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const configPath = join(dir, 'config.json');
+    writeFileSync(configPath, '{}');
+    const priorConfigPath = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    let extraArgs: string[];
+    try {
+      process.env.BOTMUX_GLOBAL_CONFIG_FILE = configPath;
+      const argv = createCodexAppAdapter(fakeCodex).buildArgs({ sessionId: SESSION_ID, resume: false, groupJoinPrompt: bootstrap });
+      const promptIndex = argv.indexOf('--group-join-prompt');
+      extraArgs = promptIndex === -1 ? [] : argv.slice(promptIndex, promptIndex + 2);
+    } finally {
+      if (priorConfigPath === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = priorConfigPath;
+    }
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'success', control.bootstrap.path, { extraArgs });
+    try {
+      const task = '排查 rule 456 的失败';
+      const nameWrites = () => readRequests(logPath).filter(request => request.method === 'thread/name/set');
+      const sendInput = (text: string) => harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(
+        `<user_message>\n${text}\n</user_message>`, { text, localImages: [] },
+      )}\r`);
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      const bootstrapOnly = !!bootstrap && !folded;
+      sendInput(bootstrapOnly ? bootstrap : folded ? `${bootstrap}\n${task}` : task);
+      await waitFor(harness, () => control.finals.length >= 1);
+      if (bootstrapOnly) {
+        expect(nameWrites()).toEqual([]);
+        sendInput(task);
+        await waitFor(harness, () => control.finals.length >= 2);
+      }
+      await waitFor(harness, () => nameWrites().some(request => request.params.name === task), 5_000);
+      sendInput('后续任务不应替换首条正文');
+      await waitFor(harness, () => control.finals.length >= (bootstrapOnly ? 3 : 2));
+      await stopChild(harness.child);
+      expect(nameWrites().map(request => request.params.name)).toEqual([task]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes a bootstrap-pending title after restart and a prompt configuration change', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-title-restart-test-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    let control = new ControlCollector(dir);
+    await control.listen();
+    const oldBootstrap = '你是本群的 oncall 协同助手。入群后先阅读群内可见的最近消息、卡片和转发内容，只做只读总结。';
+    const newBootstrap = '新的入群配置不应破坏旧 bootstrap replay';
+    const task = '排查重启后的 rule 789';
+    const previous = captureTitleBootstrap(oldBootstrap);
+    const nameWrites = () => readRequests(logPath).filter(request => request.method === 'thread/name/set');
+    let harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'success', control.bootstrap.path, {
+      extraArgs: ['--group-join-prompt', oldBootstrap],
+    });
+    const sendInput = (text: string) => harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(
+      `<user_message>\n${text}\n</user_message>`, { text, localImages: [] },
+    )}\r`);
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      sendInput(oldBootstrap);
+      await waitFor(harness, () => control.finals.length >= 1);
+      expect(nameWrites()).toEqual([]);
+      await stopChild(harness.child);
+      await control.close();
+
+      control = new ControlCollector(dir);
+      await control.listen();
+      harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'success', control.bootstrap.path, {
+        threadId: 'thread-fake',
+        extraArgs: [
+          '--group-join-prompt', newBootstrap,
+          '--group-join-title-digest', previous.digest,
+          '--group-join-title-length', String(previous.length),
+        ],
+      });
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      sendInput(`${oldBootstrap}\n${task}`);
+      await waitFor(harness, () => control.finals.length >= 1);
+      await waitFor(harness, () => nameWrites().some(request => request.params.name === task), 5_000);
+      await stopChild(harness.child);
+      expect(nameWrites().map(request => request.params.name)).toEqual([task]);
+      expect(readRequests(logPath).map(request => request.method).filter(method => method === 'thread/start' || method === 'thread/resume'))
+        .toEqual(['thread/start', 'thread/resume']);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}, { timeout: 60_000 });
 
 // Per-test budget matches the widened waitFor budget: a test performs several
 // sequential progress waits, so the vitest cap must not undercut them and
@@ -657,7 +1067,767 @@ afterEach(async () => {
 // repo's PR CI). Retrying is an honest mitigation for a nondeterministic race,
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
-describe('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
+describeBatched('codex-app-runner app-server protocol integration', 2, it => {
+  it('answers a side question on an ephemeral fork while the main turn keeps running', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-side-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.173.0', 'side-question', control.bootstrap.path);
+    const question = 'What does <ref> refer to?\n/compact is part of this question.';
+    try {
+      await waitFor(harness, () => control.states.some(state => state.acceptingInput && state.sideQuestionThreadId === 'thread-fake'));
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'main task', { text: 'main task', clientUserMessageId: 'om_main' }, 'om_main',
+      ) + '\r');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+
+      control.askSideQuestion('wrong-parent', 'thread-stale', question);
+      control.askSideQuestion('right-parent', 'thread-fake', question);
+      control.askSideQuestion('concurrent', 'thread-fake', 'A second side question');
+      await waitFor(harness, () => control.markers.filter(m => m.kind === 'btw_result').length === 3);
+      expect(control.markers.filter(m => m.kind === 'btw_result').map(m => m.payload)).toEqual([
+        { requestId: 'wrong-parent', reason: 'unavailable' },
+        { requestId: 'concurrent', reason: 'busy' },
+        { requestId: 'right-parent', answer: 'Side answer using inherited context' },
+      ]);
+
+      await waitFor(harness, () => control.finals.length === 1);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/fork')).toEqual([expect.objectContaining({
+        params: expect.objectContaining({
+          threadId: 'thread-fake', ephemeral: true, excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'never',
+          config: expect.objectContaining({ mcp_servers: { example: { enabled: false } }, web_search: 'disabled' }),
+        }),
+      })]);
+      expect(requests.filter(r => r.method === 'turn/start').map(r => r.params.threadId)).toEqual(['thread-fake', 'thread-side']);
+      expect(requests.find(r => r.method === 'turn/start' && r.params.threadId === 'thread-side')?.params).toMatchObject({
+        environments: [], input: [{ type: 'text', text: question }],
+      });
+      expect(requests.find(r => r.id === 9455)?.error).toBeDefined();
+      expect(requests.filter(r => r.method === 'thread/unsubscribe').map(r => r.params.threadId)).toEqual(['thread-side']);
+      expect(requests.filter(r => r.method === 'turn/steer' || r.method === 'turn/interrupt')).toEqual([]);
+      expect(control.finals[0]).toMatchObject({ replyTurnId: 'om_main', content: 'fake answer 0' });
+      const kinds = control.markers.map(m => m.kind);
+      expect(kinds.lastIndexOf('btw_result')).toBeLessThan(kinds.indexOf('final-end'));
+      expect(harness.stdout).not.toContain('Side answer using inherited context');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
+    const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
+    expect(result.final.errorCode).toBe('codex_capacity_exceeded');
+    expect(result.final.replyTurnId).toBe('om_integration_123');
+    expect(result.final.content).toContain('Selected model is at capacity');
+    expect(result.finals).toHaveLength(1);
+  });
+  it('settles a native failed terminal without an error object as a generic failure instead of crashing', async () => {
+    // Protocol variant: turn/completed status:'failed' with NO error key.
+    // JSON.stringify(undefined) returns undefined (not the string), so the
+    // classifier must not descend into toLowerCase — that TypeError was
+    // uncaught and killed the whole runner (exit 1, zero finals). It must settle
+    // as the generic code, survive, and still emit exactly one real final.
+    const result = await exerciseRunner({ version: '0.162.1', behavior: 'failed-no-error' });
+    expect(result.final.errorCode).toBe('codex_app_turn_failed');
+    expect(result.final.replyTurnId).toBe('om_integration_123');
+    expect(result.finals).toHaveLength(1);
+  });
+  it.each(['steer-capacity', 'steer-capacity-history'] as const)(
+    'carries the structured capacity code only on the steered group REAL final: %s', async behavior => {
+      // REGRESSION: a native capacity failure terminating a STEERED group settles
+      // through settleSteeredCompletion (canonical id) or
+      // reconcileSteeredGroupFromHistory (non-canonical id, history match). Both
+      // group paths must classify the terminal like the single-turn path.
+      // Without turn.failureCode there, the real final carries no errorCode: the
+      // worker omits turnFailed and the whole group — including parked HTTP steer
+      // members — settles as completed despite the failure text.
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-capacity-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+      chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir);
+      await control.listen();
+      const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', behavior, control.bootstrap.path);
+      const send = (text: string, replyTurnId: string) => {
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(
+          `legacy:${text}`,
+          { text, clientUserMessageId: replyTurnId },
+          replyTurnId,
+          true,
+        )}\r`);
+      };
+      try {
+        await waitFor(harness, () => control.states.some(state => state.busy === false));
+        send('root', 'om_sc_root');
+        await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+        send('follow', 'om_sc_follow');
+        await waitFor(harness, () => control.finals.length === 2
+          && control.states.filter(state => state.busy === false).length >= 2);
+        expect(control.finals).toEqual([
+          expect.objectContaining({ turnId: 'om_sc_root', content: '', disposition: 'steer_superseded' }),
+          expect.objectContaining({
+            turnId: 'om_sc_follow',
+            content: expect.stringContaining('Selected model is at capacity'),
+            errorCode: 'codex_capacity_exceeded',
+          }),
+        ]);
+        // The superseded member carries no failure code and the real final no
+        // supersede disposition.
+        expect(control.finals[0]).not.toHaveProperty('errorCode');
+        expect(control.finals[1]).not.toHaveProperty('disposition');
+      } finally {
+        await stopChild(harness.child);
+        await control.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  it('settles a steered group whose real native failure has no error object without crashing', async () => {
+    // Same crash class as the single-turn path, reached through
+    // settleSteeredCompletion on a steered group: turn/completed is
+    // status:'failed' with no error key. The group must still expand into its
+    // superseded member + one real final carrying the GENERIC failure code, and
+    // the runner must stay alive (the wait predicate's early-exit guard fails
+    // the test on exit 1).
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-noerr-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'steer-failed-no-error', control.bootstrap.path);
+    const send = (text: string, replyTurnId: string) => {
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(
+        `legacy:${text}`,
+        { text, clientUserMessageId: replyTurnId },
+        replyTurnId,
+        true,
+      )}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_ne_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow', 'om_ne_follow');
+      await waitFor(harness, () => control.finals.length === 2
+        && control.states.filter(state => state.busy === false).length >= 2);
+      expect(control.finals).toEqual([
+        expect.objectContaining({ turnId: 'om_ne_root', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_ne_follow', errorCode: 'codex_app_turn_failed' }),
+      ]);
+      expect(harness.child.exitCode).toBeNull();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.sequential.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
+    'routes async messages without blocking the turn, through the real runner: %s', async outcome => {
+      resetAskBroker();
+      setCanTalkChecker(() => true);
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-async-user-input-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir); await control.listen();
+      const cards: PendingAsk[] = [];
+      setCardDispatcher({ send: async ask => { cards.push(ask); return { messageId: 'om_async_card' }; } });
+      const posts: any[] = [];
+      const deliveries: string[] = [];
+      const answerTurnId = outcome === 'live-steer' ? 'codex-async-answer-live' : 'async-answer-turn';
+      let responseClosed = false;
+      let routeError: unknown;
+      let harness!: Harness;
+      const http = createHttpServer((req, res) => {
+        let raw = ''; req.on('data', data => { raw += data; });
+        req.on('end', () => { void (async () => {
+          // A loopback port-scanner probe (`GET /`, empty body) is not an ask.
+          if (raw.length === 0) { res.writeHead(400); res.end(); return; }
+          const body = JSON.parse(raw); posts.push(body);
+          const input = parseAskBody(body);
+          if ('error' in input || !input.asyncUserInput) throw new Error('invalid async ask');
+          res.on('close', () => { responseClosed = true; });
+          if (input.asyncFailure) { res.writeHead(409); res.end('async question could not be displayed'); return; }
+          if (outcome === 'refused') { res.writeHead(400); res.end('refused'); return; }
+          const result = await registerAskForResponse({ ...input, timeoutMs: outcome === 'timedOut' ? 1000 : input.timeoutMs,
+            answererOpenId: 'ou_owner', backendSurvivesRestart: false }, res);
+          if (!res.destroyed) {
+            await deliverCodexAsyncAnswer(input.asyncUserInput, input.questions, result, {
+              isCurrent: () => harness.child.exitCode === null,
+              deliver: async text => {
+                deliveries.push(text);
+                const target = codexAsyncAnswerSteerTarget(input.asyncUserInput!, {
+                  answerer: 'ou_owner', originalAnswerer: 'ou_owner', human: true, managedLark: true, cleanInputAccepted: true,
+                });
+                harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(text,
+                  { text, clientUserMessageId: answerTurnId, ...(target ? { steerTargetTurnId: target } : {}) }, answerTurnId, !!target)}\r`);
+                return true;
+              },
+            });
+            res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result));
+          }
+        })().catch(error => { routeError = error; res.writeHead(500); res.end(); }); });
+      });
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const port = (http.address() as { port: number }).port;
+      writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
+        sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_async_input', dispatchAttempt: 1, ipcPort: port,
+      }), { mode: 0o600 });
+      harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `async-user-input-${outcome}`, control.bootstrap.path, {
+        env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test',
+          BOTMUX_WORKFLOW: outcome === 'workflow' ? '1' : '0' },
+      });
+      try {
+        await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Ask and continue', outcome === 'live-steer' ? { text: 'Ask and continue', clientUserMessageId: 'om_async_input' } : undefined, 'om_async_input', outcome === 'live-steer')}\r`);
+        if (outcome === 'plain' || outcome === 'plain-null') {
+          const text = 'Complete sign-in in your private terminal.';
+          await waitFor(harness, () => control.finals.length > 0 && harness.stdout.includes('Independent work completed'));
+          expect(posts).toEqual([]);
+          expect(cards).toEqual([]);
+          expect(harness.stdout.split(text)).toHaveLength(2);
+          // The notice owns its line boundary: it must not fuse with the
+          // following final-answer output in the terminal.
+          expect(harness.stdout).not.toContain(`${text}Independent work completed`);
+          expect(harness.stdout).toContain(`${text}\nIndependent work completed`);
+          expect(control.markers.filter(m => m.kind === 'thinking').map(m => m.payload)).toEqual([
+            { turnId: 'om_async_input', entries: [{ kind: 'thinking', text }] },
+          ]);
+          expect(control.finals[0].content).toBe('Independent work completed');
+        } else if (outcome === 'limit') {
+          await waitFor(harness, () => posts.some(p => p.asyncFailure === 'limit') && control.finals.length > 0);
+          expect(cards).toHaveLength(32);
+          expect(posts.filter(p => p.asyncFailure === 'limit')).toHaveLength(1);
+          expect(deliveries).toHaveLength(0);
+        } else if (outcome === 'refused') {
+          await waitFor(harness, () => control.finals.length > 0 && harness.stdout.includes('async question call_async_question failed'));
+          expect(cards).toHaveLength(0); expect(deliveries).toHaveLength(0);
+          expect(control.finals[0].content).toBe('Independent work completed');
+        } else if (outcome === 'foreign' || outcome === 'malformed' || outcome === 'workflow') {
+          await waitFor(harness, () => control.finals.length > 0);
+          if (outcome === 'malformed') {
+            await waitFor(harness, () => posts.length === 1);
+            expect(posts[0].asyncFailure).toBe('invalid_questions');
+          } else expect(posts).toHaveLength(0);
+          expect(cards).toHaveLength(0);
+        } else {
+          await waitFor(harness, () => cards.length === 1);
+          await waitFor(harness, () => posts.length === (outcome === 'corrected' ? 2 : 1));
+          expect(posts.filter(p => p.asyncFailure)).toHaveLength(outcome === 'corrected' ? 1 : 0);
+          expect(posts.find(p => !p.asyncFailure)).toMatchObject({ originKind: 'native-user-input-async', requestId: 'call_async_question',
+            originTurnId: 'om_async_input', asyncUserInput: { threadId: 'thread-fake', itemId: 'call_async_question' } });
+          expect(cards[0].replyCardTarget).toBeUndefined();
+          expect(submitCustomReply({ askId: cards[0].askId, by: 'ou_other', text: 'Production' })).toBe('unauthorized');
+          if (outcome === 'exit' || outcome === 'interrupted' || outcome === 'timedOut') {
+            await waitFor(harness, () => responseClosed);
+            expect(submitCustomReply({ askId: cards[0].askId, by: 'ou_owner', text: 'Elia' })).toBe('already_settled');
+            expect(deliveries).toEqual([]);
+          } else {
+            // The model finishes independent work BEFORE the user answers;
+            // the question remains live and did not leak into the final.
+            if (outcome === 'live-steer') {
+              expect(control.finals).toHaveLength(0);
+              expect(posts[0].asyncUserInput.nativeTurnId).toBe('turn-fake-1');
+            } else await waitFor(harness, () => control.finals.length > 0);
+            if (outcome === 'live-steer') {
+              // The fixture cannot finish until the answer enters turn/steer.
+            } else if (outcome === 'overlap') {
+              expect(control.finals[0].content).toBe('Example: Which environment?\nPPE (Recommended) / Production END EXAMPLE\nIndependent work completed');
+              // The final came over the control socket; stdout has its own pipe.
+              await waitFor(harness, () => harness.stdout.includes('END EXAMPLE'));
+              expect(harness.stdout.match(/END EXAMPLE/g)).toHaveLength(1);
+            } else {
+              expect(control.finals[0].content).toBe('Independent work completed');
+              expect(harness.stdout).not.toContain('PPE (Recommended) / Production');
+              const progress = control.markers.filter(m => m.kind === 'thinking').flatMap(m => m.payload.entries);
+              // The question text must never surface as progress: a streamed
+              // delta leaks its first line, completion leaks the whole item.
+              for (const leaked of ['Which environment?', 'PPE (Recommended) / Production']) {
+                expect(progress).not.toEqual(expect.arrayContaining([
+                  expect.objectContaining({ text: expect.stringContaining(leaked) }),
+                ]));
+              }
+            }
+            expect(deliveries).toHaveLength(0);
+            const ask = cards[0];
+            if (outcome === 'selected') {
+              expect(submitAsk({ askId: ask.askId, nonce: ask.nonce, by: 'ou_owner',
+                selections: [['o1'], ['o0']] })).toBe('accepted');
+            } else {
+              expect(submitCustomReply({ askId: ask.askId, by: 'ou_owner', text: 'Use PPE and Elia' })).toBe('accepted');
+            }
+            await waitFor(harness, () => control.finals.length >= 2);
+            expect(deliveries).toHaveLength(1); expect(posts.filter(p => !p.asyncFailure)).toHaveLength(1);
+            const starts = readRequests(logPath).filter(r => r.method === 'turn/start');
+            if (outcome === 'live-steer') {
+              expect(starts).toHaveLength(1);
+              const steer = readRequests(logPath).filter(r => r.method === 'turn/steer');
+              expect(steer).toHaveLength(1);
+              expect(steer[0].params.expectedTurnId).toBe('turn-fake-1');
+              expect(steer[0].params.input[0].text).toContain('call_async_question');
+              expect(steer[0].params.steerTargetTurnId).toBeUndefined();
+              expect(control.finals[0].disposition).toBe('steer_superseded');
+              expect(control.finals[1].content).toBe('Answer incorporated before task finished');
+              expect(control.finals[1].replyTurnId).toBe(answerTurnId);
+            } else {
+            expect(starts).toHaveLength(2);
+            expect(starts[1].params.threadId).toBe(starts[0].params.threadId);
+            expect(starts[1].params.clientUserMessageId).toBe('async-answer-turn');
+            const reply = starts[1].params.input.find((i: any) => i.type === 'text').text;
+            expect(reply).toContain('send_user_message_question_reply');
+            expect(reply).toContain('call_async_question');
+            expect(reply).toContain(outcome === 'selected' ? 'Production' : 'Use PPE and Elia');
+            expect(control.finals[1].replyTurnId ?? control.finals[1].turnId).toBe('async-answer-turn');
+            }
+          }
+        }
+        expect(routeError).toBeUndefined();
+      } finally {
+        await stopChild(harness.child); await control.close(); resetAskBroker();
+        http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['selected', 'string', 'custom', 'text', 'timedOut', 'refused', 'interrupt-error', 'cancelled', 'cancelled-nested', 'exit', 'unsupported', 'workflow'] as const)(
+    'bridges native user input through the real runner/IPC exchange: %s', async outcome => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-native-user-input-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir); await control.listen();
+      const posts: any[] = [];
+      let closed = false;
+      let respond!: (result: unknown, status?: number) => void;
+      const http = createHttpServer((req, res) => {
+        let body = ''; req.on('data', data => { body += data; });
+        req.on('end', () => {
+          // A loopback port-scanner probe (`GET /`, empty body) must not crash
+          // this fixture; only real POSTs to /api/asks carry a JSON body.
+          try {
+            posts.push(JSON.parse(body));
+          } catch {
+            res.writeHead(400).end();
+            return;
+          }
+          expect(req.url).toBe('/api/asks');
+          res.on('close', () => { closed = true; });
+          respond = (result, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); };
+        });
+      });
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const port = (http.address() as { port: number }).port;
+      writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
+        sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_native_input', dispatchAttempt: 1, ipcPort: port,
+      }), { mode: 0o600 });
+      const requestId = outcome === 'string' ? 'native-question-1' : 9201;
+      const behavior = ['cancelled', 'cancelled-nested', 'exit', 'unsupported', 'text', 'string', 'interrupt-error'].includes(outcome) ? `user-input-${outcome}` : 'user-input';
+      const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', behavior, control.bootstrap.path, {
+        env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test',
+          BOTMUX_WORKFLOW: outcome === 'workflow' ? '1' : '0' },
+      });
+      try {
+        await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Ask me', undefined, 'om_native_input')}\r`);
+        if (outcome === 'unsupported' || outcome === 'workflow') {
+          await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/interrupt'));
+          expect(posts).toEqual([]);
+          await waitFor(harness, () => control.finals.length > 0);
+          expect(control.finals[0].content).toContain('Codex user input failed');
+        } else {
+          await waitFor(harness, () => posts.length === 1);
+          expect(posts[0]).toMatchObject({ sessionId: SESSION_ID, originCapability: 'a'.repeat(64), originTurnId: 'om_native_input',
+            questions: [{ prompt: expect.stringContaining('Test first') }, { prompt: expect.stringContaining('Choose channel') }] });
+          expect(readRequests(logPath).some(r => r.id === requestId && r.result !== undefined)).toBe(false);
+          if (outcome === 'cancelled' || outcome === 'cancelled-nested' || outcome === 'exit') {
+            await waitFor(harness, () => closed);
+            // A late result cannot revive or reply to the completed/dead turn.
+            respond({ kind: 'answered', answers: [['Production'], ['Lark']], comment: null });
+            expect(readRequests(logPath).some(r => r.id === requestId && r.result !== undefined)).toBe(false);
+          } else {
+            if (outcome === 'refused') respond({ error: 'unsupported' }, 400);
+            else if (outcome === 'timedOut' || outcome === 'interrupt-error') respond({ kind: 'timedOut' });
+            else respond({ kind: 'answered', answers: (outcome === 'custom' || outcome === 'text') ? [[], []] : [['Production'], ['Lark']],
+              comment: (outcome === 'custom' || outcome === 'text') ? 'Staging and Lark please' : null });
+            if (outcome === 'selected' || outcome === 'string' || outcome === 'custom' || outcome === 'text') {
+              await waitFor(harness, () => control.finals.length > 0);
+              const answer = readRequests(logPath).find(r => r.id === requestId && r.result !== undefined)?.result;
+              expect(answer).toEqual({ answers: { environment: { answers: [(outcome === 'custom' || outcome === 'text') ? 'Staging and Lark please' : 'Production'] },
+                notify: { answers: [(outcome === 'custom' || outcome === 'text') ? 'Staging and Lark please' : 'Lark'] } } });
+              expect(readRequests(logPath).filter(r => r.method === 'turn/start')).toHaveLength(1);
+            } else {
+              await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/interrupt'));
+              // The runner prints this before it sends turn/interrupt, but the
+              // fake's request log is read straight off disk while stdout
+              // arrives over a pipe: seeing the interrupt does not mean the
+              // line has reached harness.stdout yet.
+              await waitFor(harness, () => harness.stdout.includes('Codex user input failed'));
+              if (outcome === 'interrupt-error') {
+                await waitFor(harness, () => control.markers.some(m => m.kind === 'lifecycle' && m.payload.kind === 'fatal'));
+              } else {
+                await waitFor(harness, () => control.finals.length > 0);
+                expect(control.finals[0].content).toContain('Codex user input failed');
+              }
+              expect(readRequests(logPath).some(r => r.id === requestId && r.result !== undefined)).toBe(false);
+            }
+          }
+        }
+      } finally {
+        await stopChild(harness.child); await control.close();
+        http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // The ask broker is process-global: these cases share it and must not overlap.
+  it.sequential.each(['allow', 'deny', 'wrong-answerer', 'timeout', 'refused', 'delivery-failed', 'foreign', 'duplicate', 'cancelled', 'resolved',
+    'interrupt', 'bypass', 'resume', 'file-allow', 'file-missing', 'file-changed'] as const)(
+    'binds a native permission to one human-approved operation when CLI bypass is disabled: %s', async outcome => {
+      resetAskBroker(); setCanTalkChecker((_app, _chat, by) => by === 'ou_owner');
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-native-permission-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir);
+      control.turnInterrupt = true;
+      await control.listen();
+      const posts: any[] = [], cards: PendingAsk[] = [];
+      let routeError: unknown;
+      setCardDispatcher({ send: async ask => {
+        if (outcome === 'delivery-failed') throw new Error('injected native permission delivery failure');
+        cards.push(ask); return { messageId: 'om_permission' };
+      } });
+      const http = createHttpServer((req, res) => {
+        let raw = ''; req.on('data', data => { raw += data; });
+        req.on('end', () => { void (async () => {
+          if (!raw) { res.writeHead(400).end(); return; }
+          const body = JSON.parse(raw);
+          posts.push(body);
+          const input = parseAskBody(body);
+          if ('error' in input) throw new Error(input.error);
+          if (outcome === 'refused') { res.writeHead(403).end(); return; }
+          const result = await registerAskForResponse({ ...input,
+            timeoutMs: outcome === 'timeout' ? 1000 : input.timeoutMs, backendSurvivesRestart: false }, res);
+          if (!res.destroyed) res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+        })().catch(error => { routeError = error; res.writeHead(500).end(); }); });
+      });
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const port = (http.address() as { port: number }).port;
+      writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({ sessionId: SESSION_ID,
+        capability: 'a'.repeat(64), turnId: 'om_permission_input', dispatchAttempt: 1, ipcPort: port }), { mode: 0o600 });
+      const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `permission-${outcome}`, control.bootstrap.path, {
+        extraArgs: outcome === 'bypass' ? [] : ['--disable-cli-bypass'],
+        ...(outcome === 'resume' ? { threadId: 'thread-previous' } : {}),
+        env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test', BOTMUX_WORKFLOW: '0' },
+      });
+      const replies = () => readRequests(logPath).filter(r => r.id === 9301 && r.result !== undefined);
+      try {
+        await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+        const policy = outcome === 'bypass' ? 'never' : 'on-request';
+        expect(readRequests(logPath).find(r => r.method === (outcome === 'resume' ? 'thread/resume' : 'thread/start'))
+          ?.params.approvalPolicy).toBe(policy);
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Run one operation', undefined, 'om_permission_input')}\r`);
+        await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+        // turn/start's policy overrides the thread's, so it must not re-open the bypass.
+        expect(readRequests(logPath).find(r => r.method === 'turn/start')?.params.approvalPolicy).toBe(policy);
+        if (!['refused', 'delivery-failed', 'foreign', 'bypass', 'file-missing'].includes(outcome)) {
+          await waitFor(harness, () => cards.length === 1);
+          expect(posts[0]).toMatchObject({ originKind: 'native-permission', originTurnId: 'om_permission_input', timeoutMs: 600_000,
+            questions: [{ allowCustom: false, options: [{ key: 'allow' }, { key: 'deny' }] }] });
+          expect(posts[0]).not.toHaveProperty('answererOpenId');
+          expect(replies()).toEqual([]);
+          if (outcome === 'interrupt') {
+            const target = () => control.markers.find(m => m.kind === 'interrupt_target'
+              && m.payload.replyTurnId === 'om_permission_input')?.payload;
+            await waitFor(harness, () => !!target());
+            // The fake acknowledges the stop but keeps the native turn open.
+            control.interrupt('stop', target()!.turnEpoch);
+          }
+          if (outcome === 'cancelled' || outcome === 'resolved' || outcome === 'interrupt') {
+            await waitFor(harness, () => listPendingAsks().length === 0);
+            expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce,
+              by: 'ou_owner', selections: [['allow']] })).not.toBe('accepted');
+          } else if (outcome !== 'timeout') {
+            if (outcome.startsWith('file')) {
+              expect(cards[0].questions[0].prompt).toContain('-old\\n+new');
+              if (outcome === 'file-changed') await new Promise(resolve => setTimeout(resolve, 200));
+            }
+            if (outcome === 'wrong-answerer') expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce,
+              by: 'ou_other', selections: [['allow']] })).toBe('unauthorized');
+            expect(submitAsk({ askId: cards[0].askId, nonce: cards[0].nonce, by: 'ou_owner',
+              selections: [[outcome === 'deny' || outcome === 'wrong-answerer' ? 'deny' : 'allow']] })).toBe('accepted');
+          }
+        }
+        if (outcome === 'cancelled' || outcome === 'resolved' || outcome === 'interrupt') {
+          await new Promise(resolve => setTimeout(resolve, 200));
+          expect(replies()).toEqual([]);
+        } else {
+          await waitFor(harness, () => control.finals.length > 0);
+          expect(replies()).toHaveLength(1);
+          expect(replies()[0].result).toEqual({ decision: outcome === 'bypass' ? 'acceptForSession'
+            : ['allow', 'duplicate', 'resume', 'file-allow'].includes(outcome) ? 'accept' : 'decline' });
+        }
+        expect(posts).toHaveLength(['bypass', 'foreign', 'file-missing'].includes(outcome) ? 0 : 1);
+        expect(routeError).toBeUndefined();
+      } finally {
+        await stopChild(harness.child); await control.close(); resetAskBroker();
+        http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  async function startNativeStopProbe(behavior: string, root: string, permission: boolean) {
+    resetAskBroker();
+    setCanTalkChecker((_app, _chat, by) => by === 'ou_owner');
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-native-stop-request-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const posts: any[] = [];
+    const cards: PendingAsk[] = [];
+    let routeError: unknown;
+    setCardDispatcher({ send: async ask => { cards.push(ask); return { messageId: `om_native_${cards.length}` }; } });
+    const http = createHttpServer((req, res) => {
+      let raw = ''; req.on('data', data => { raw += data; });
+      req.on('end', () => { void (async () => {
+        // Bun may report an aborted long poll as an empty request. It is not a
+        // malformed JSON route call and must not poison the test's routeError.
+        if (!raw) { res.writeHead(400).end(); return; }
+        const body = JSON.parse(raw); posts.push(body);
+        const input = parseAskBody(body);
+        if ('error' in input) throw new Error(input.error);
+        const result = await registerAskForResponse({ ...input, backendSurvivesRestart: false }, res);
+        if (!res.destroyed) res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+      })().catch(error => { routeError = error; if (!res.destroyed) res.writeHead(500).end(); }); });
+    });
+    await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+    const port = (http.address() as { port: number }).port;
+    writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({ sessionId: SESSION_ID,
+      capability: 'a'.repeat(64), turnId: root, dispatchAttempt: 1, ipcPort: port }), { mode: 0o600 });
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', behavior, control.bootstrap.path, {
+      extraArgs: permission ? ['--disable-cli-bypass'] : [],
+      env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+        BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test', BOTMUX_WORKFLOW: '0' },
+    });
+    await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+    harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(root, undefined, root)}\r`);
+    const requests = () => readRequests(logPath);
+    const response = (id: number) => requests().filter(r => r.id === id && r.result !== undefined);
+    const target = () => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === root)?.payload;
+    const receipt = () => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === 'stop')?.payload;
+    const close = async () => {
+      await stopChild(harness.child); await control.close(); resetAskBroker();
+      http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    };
+    return { harness, control, posts, cards, requests, response, target, receipt, close, routeError: () => routeError };
+  }
+
+  it.sequential.each([
+    { kind: 'permission', race: false }, { kind: 'permission', race: true },
+    { kind: 'question', race: false }, { kind: 'question', race: true },
+  ] as const)('definitely rejected Stop preserves the pending $kind request (answer races RPC=$race)', async ({ kind, race }) => {
+    const permission = kind === 'permission';
+    const behavior = permission ? `permission-interrupt-reject${race ? '-race' : ''}`
+      : `user-input-operator-reject${race ? '-race' : ''}`;
+    const p = await startNativeStopProbe(behavior, `om_reject_${kind}`, permission);
+    const requestId = permission ? 9301 : 9201;
+    try {
+      await waitFor(p.harness, () => p.cards.length === 1 && !!p.target());
+      p.control.interrupt('stop', p.target()!.turnEpoch);
+      if (race) await waitFor(p.harness, () => p.requests().some(r => r.method === 'turn/interrupt'));
+      else await waitFor(p.harness, () => p.receipt()?.status === 'delivery_failed');
+      // The original card remains the single answer consumer across a definite
+      // rejection, including when its click arrived while that RPC was pending.
+      expect(listPendingAsks()).toHaveLength(1);
+      expect(submitAsk({ askId: p.cards[0]!.askId, nonce: p.cards[0]!.nonce, by: 'ou_owner',
+        selections: permission ? [['allow']] : [['Staging (Recommended)'], ['Lark']] })).toBe('accepted');
+      await waitFor(p.harness, () => p.receipt()?.status === 'delivery_failed');
+      await waitFor(p.harness, () => p.response(requestId).length === 1);
+      if (permission) expect(p.response(requestId)[0]!.result).toEqual({ decision: 'accept' });
+      else expect(p.response(requestId)[0]!.result).toEqual({ answers: {
+        environment: { answers: ['Staging (Recommended)'] }, notify: { answers: ['Lark'] },
+      } });
+      await waitFor(p.harness, () => p.control.finals.length === 1);
+      expect(p.posts).toHaveLength(1);
+      expect(p.routeError()).toBeUndefined();
+    } finally { await p.close(); }
+  }, 30_000);
+
+  it.sequential.each(['duplicate-zero'] as const)('duplicate numeric-zero approval during a delayed Stop rejection keeps one waiter and one response', async () => {
+    const p = await startNativeStopProbe('permission-zero-interrupt-reject-duplicate', 'om_reject_duplicate_zero', true);
+    try {
+      await waitFor(p.harness, () => p.cards.length === 1 && !!p.target());
+      p.control.interrupt('stop', p.target()!.turnEpoch);
+      await waitFor(p.harness, () => p.receipt()?.status === 'delivery_failed');
+      // The retransmission is not a new operation and must not answer decline
+      // ahead of the original card's later accept.
+      expect(p.response(0)).toEqual([]);
+      expect(listPendingAsks()).toHaveLength(1);
+      expect(submitAsk({ askId: p.cards[0]!.askId, nonce: p.cards[0]!.nonce,
+        by: 'ou_owner', selections: [['allow']] })).toBe('accepted');
+      await waitFor(p.harness, () => p.response(0).length === 1);
+      expect(p.response(0)).toEqual([expect.objectContaining({ result: { decision: 'accept' } })]);
+      expect(p.cards).toHaveLength(1);
+      expect(p.posts).toHaveLength(1);
+      await waitFor(p.harness, () => p.control.finals.length === 1);
+      expect(p.routeError()).toBeUndefined();
+    } finally { await p.close(); }
+  }, 30_000);
+
+  it.sequential.each(['permission'] as const)('an ambiguous Stop timeout keeps the fence and withdraws the pending permission', async () => {
+    const p = await startNativeStopProbe('permission-interrupt-timeout', 'om_stop_timeout', true);
+    try {
+      await waitFor(p.harness, () => p.cards.length === 1 && !!p.target());
+      p.control.interrupt('stop', p.target()!.turnEpoch);
+      await waitFor(p.harness, () => p.receipt()?.status === 'delivery_failed', 15_000);
+      await waitFor(p.harness, () => listPendingAsks().length === 0);
+      expect(submitAsk({ askId: p.cards[0]!.askId, nonce: p.cards[0]!.nonce,
+        by: 'ou_owner', selections: [['allow']] })).not.toBe('accepted');
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(p.response(9301)).toEqual([]);
+      expect(p.control.finals).toEqual([]);
+      expect(p.routeError()).toBeUndefined();
+    } finally { await p.close(); }
+  }, 30_000);
+
+  it.sequential.each(['question', 'permission'] as const)('Stop rejects late %s requests without a second card', async kind => {
+    const permission = kind === 'permission';
+    const p = await startNativeStopProbe(permission ? 'permission-late-after-stop' : 'user-input-late-after-stop',
+      `om_late_${kind}`, permission);
+    const lateId = permission ? 9302 : 9202;
+    try {
+      await waitFor(p.harness, () => p.cards.length === 1 && !!p.target());
+      p.control.interrupt('stop', p.target()!.turnEpoch);
+      await waitFor(p.harness, () => p.receipt()?.status === 'delivered');
+      await waitFor(p.harness, () => listPendingAsks().length === 0);
+      await waitFor(p.harness, () => p.requests().some(r => r.id === lateId
+        && (r.result !== undefined || r.error !== undefined)));
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(p.cards).toHaveLength(1);
+      expect(p.posts).toHaveLength(1);
+      const late = p.requests().find(r => r.id === lateId);
+      if (permission) expect(late).toMatchObject({ result: { decision: 'decline' } });
+      else expect(late).toMatchObject({ error: { message: expect.stringContaining('active running turn') } });
+      expect(p.routeError()).toBeUndefined();
+    } finally { await p.close(); }
+  }, 30_000);
+
+  it.each(['interrupt-held', 'resolved'] as const)(
+    'withdraws a pending native question card before the native turn completes: %s', async outcome => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-native-user-input-withdraw-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir);
+      control.turnInterrupt = true;
+      await control.listen();
+      let closed = false;
+      let respond: ((result: unknown) => void) | undefined;
+      const http = createHttpServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          if (req.url !== '/api/asks') { res.writeHead(400).end(); return; }
+          res.on('close', () => { closed = true; });
+          respond = result => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); };
+        });
+      });
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const port = (http.address() as { port: number }).port;
+      writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
+        sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_native_withdraw', dispatchAttempt: 1, ipcPort: port,
+      }), { mode: 0o600 });
+      const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `user-input-${outcome}`, control.bootstrap.path, {
+        env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test' },
+      });
+      const target = () => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === 'om_native_withdraw')?.payload;
+      const receipt = () => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === 'stop')?.payload;
+      try {
+        await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Ask me', undefined, 'om_native_withdraw')}\r`);
+        await waitFor(harness, () => respond !== undefined);
+        if (outcome === 'interrupt-held') {
+          await waitFor(harness, () => !!target());
+          control.interrupt('stop', target()!.turnEpoch);
+          await waitFor(harness, () => receipt()?.status === 'delivered');
+        }
+        // The fake app-server never completes this turn: only the withdrawal itself can close the card.
+        await waitFor(harness, () => closed, 10_000);
+        expect(control.finals).toEqual([]);
+        respond!({ kind: 'answered', answers: [['Production'], ['Lark']], by: 'ou_late', comment: null });
+        await new Promise(resolve => setTimeout(resolve, 200));
+        expect(readRequests(logPath).some(r => r.id === 9201 && r.result !== undefined)).toBe(false);
+      } finally {
+        await stopChild(harness.child); await control.close();
+        http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('keeps the no-progress window fed while a native question waits for the human', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-native-user-input-wait-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex); chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir); await control.listen();
+    let postedAtMs = 0;
+    let respond: ((result: unknown) => void) | undefined;
+    const http = createHttpServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.url !== '/api/asks') { res.writeHead(400).end(); return; }
+        postedAtMs = Date.now();
+        respond = result => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); };
+      });
+    });
+    await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+    const port = (http.address() as { port: number }).port;
+    writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
+      sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_native_wait', dispatchAttempt: 1, ipcPort: port,
+    }), { mode: 0o600 });
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'user-input', control.bootstrap.path, {
+      env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+        BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test' },
+    });
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('Ask me', undefined, 'om_native_wait')}\r`);
+      await waitFor(harness, () => respond !== undefined);
+      // app-server emits nothing while the question is open; any later progress
+      // marker can only come from the runner's wait heartbeat.
+      await waitFor(harness, () => control.activities.some(
+        activity => activity.phase === 'progress' && activity.atMs - postedAtMs >= 2_000,
+      ), 20_000);
+      respond!({ kind: 'answered', answers: [['Production'], ['Lark']], comment: null });
+      await waitFor(harness, () => control.finals.length > 0);
+    } finally {
+      await stopChild(harness.child); await control.close();
+      http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses to start without a worker-established control bootstrap', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-no-key-'));
     const harness = startRunner('/does/not/matter', dir, join(dir, 'requests.jsonl'), '0.136.0', 'success', null);
@@ -1091,7 +2261,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it('does NOT steer a non-steerable input into an autonomous Goal; it waits and starts its own turn after the Goal completes (B3 gate)', async () => {
+  it.each([
+    { label: 'ordinary serial', id: 'om_b3_serial', steerable: false, target: undefined },
+    { label: 'late async answer', id: 'codex-async-answer-late', steerable: true, target: 'turn-fake-1' },
+    { label: 'async answer without metadata', id: 'codex-async-answer-missing', steerable: true, target: undefined },
+  ])('does NOT steer an unrelated input into an autonomous Goal: $label (B3 gate)', async entry => {
     // B3: only a daemon-authorized (codexAppSteerable) input may steer into an
     // active autonomous Goal continuation. A missing/false-flag input (a special
     // sink — HTTP wait / doc-comment / receiver — or any non-plain-interactive
@@ -1118,25 +2292,34 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
 
       // A NON-steerable follow-up arrives while the Goal is native-busy (no flag).
       harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('serial follow', {
-        text: 'serial follow', clientUserMessageId: 'om_b3_serial',
+        text: 'serial follow', clientUserMessageId: entry.id,
+        ...(entry.target ? { steerTargetTurnId: entry.target } : {}),
+      }, entry.id, entry.steerable)}\r`);
+
+      // /queue admissions omit the same positive flag. Two inputs must keep
+      // their own turns and FIFO order, rather than merge into the active Goal.
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('serial follow 2', {
+        text: 'serial follow 2', clientUserMessageId: 'om_b3_serial_2',
       })}\r`);
 
-      // It must produce its own final via a second turn/start — never a steer.
-      await waitFor(harness, () => control.finals.length === 2
+      // Each input must produce its own final — never a steer.
+      await waitFor(harness, () => control.finals.length === 3
         && control.states.filter(state => state.busy === false).length >= 2);
 
       const requests = readRequests(logPath);
       // Zero turn/steer: the non-flag input was NOT merged into the Goal.
       expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(0);
-      // Two turn/start: the root, then the parked input as its own turn.
+      // Three turn/start: the root, then each parked input as its own turn.
       const starts = requests.filter(r => r.method === 'turn/start');
-      expect(starts).toHaveLength(2);
+      expect(starts).toHaveLength(3);
       expect(starts[1].params).toMatchObject({
-        clientUserMessageId: 'om_b3_serial',
+        clientUserMessageId: entry.id,
         input: [{ type: 'text', text: 'serial follow', text_elements: [] }],
       });
+      expect(starts[2].params.clientUserMessageId).toBe('om_b3_serial_2');
+      expect(control.finals[2]).toMatchObject({ turnId: 'om_b3_serial_2' });
       // The follow-up's final is its own answer, not the Goal's autonomous text.
-      expect(control.finals[1]).toMatchObject({ turnId: 'om_b3_serial' });
+      expect(control.finals[1]).toMatchObject({ turnId: entry.id });
       expect(control.finals[1].content).not.toContain('autonomous goal text before Lark input');
     } finally {
       await stopChild(harness.child);
@@ -1145,7 +2328,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it('steers a follow-up into a start turn proven by an exact turn/started BEFORE the start response returns (B1 start-response-last)', async () => {
+  it.each([
+    ['om_sr_root', 'om_sr_follow'],
+    ['codex-async-answer-legacy', 'om_sr_follow'],
+    ['om_sr_root', 'trg_duty_original'],
+  ])('steers a human follow-up into %s before the start response returns (%s)', async (rootTurnId, followId) => {
     // B1: the app-server may publish an exact-client `turn/started` before it
     // replies to `turn/start`. That exact match proves the canonical native id,
     // so a follow-up must be able to steer into the SAME turn during the pending
@@ -1162,14 +2349,17 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
     await control.listen();
-    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'steer-started-first', control.bootstrap.path);
+    const legacyDraft = followId === 'trg_duty_original';
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', legacyDraft ? 'delayed-first' : 'steer-started-first', control.bootstrap.path);
 
     const send = (text: string, replyTurnId: string) => {
       const encoded = encodeRunnerInput(
         `legacy:${text}`,
         { text, clientUserMessageId: replyTurnId },
         replyTurnId,
-        true,
+        replyTurnId === rootTurnId && rootTurnId.startsWith('codex-async-answer-')
+          ? codexAsyncAnswerSteerable({ answerer: 'ou_owner', originalAnswerer: 'ou_owner',
+            human: true, managedLark: true, cleanInputAccepted: true }) : true,
       );
       harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
     };
@@ -1179,33 +2369,118 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       // Root: turn/started (exact clientId) arrives ~immediately; the start
       // response is delayed 120ms. Wait until the runner logged the turn/start
       // request so the follow-up races the pending response.
-      send('root', 'om_sr_root');
+      send('root', rootTurnId);
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
       // Follow-up arrives while the root start response is STILL pending.
-      send('follow', 'om_sr_follow');
+      send('follow', followId);
 
       // One native completion → two finals (root superseded + follow-up real).
       await waitFor(harness, () => control.finals.length === 2
         && control.states.filter(state => state.busy === false).length >= 2);
 
       const requests = readRequests(logPath);
+      if (legacyDraft) {
+        expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(0);
+        expect(control.finals.map(f => [f.turnId, f.content])).toEqual([[rootTurnId, 'fake answer 1'], [followId, 'fake answer 2']]);
+        return;
+      }
       // The follow-up steered into the pending-response turn: 1 start + 1 steer.
       expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
       const steers = requests.filter(r => r.method === 'turn/steer');
       expect(steers).toHaveLength(1);
       expect(steers[0].params).toMatchObject({
         expectedTurnId: 'turn-fake-1',
-        clientUserMessageId: 'om_sr_follow',
+        clientUserMessageId: followId,
       });
       expect(control.finals).toEqual([
-        expect.objectContaining({ turnId: 'om_sr_root', content: '', disposition: 'steer_superseded' }),
-        expect.objectContaining({ turnId: 'om_sr_follow', content: 'fake answer 1' }),
+        expect.objectContaining({ turnId: rootTurnId, content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: followId, content: 'fake answer 1' }),
       ]);
       // steer lifecycle emitted for the follow-up.
       const accepted = control.markers
         .filter(m => m.kind === 'lifecycle' && m.payload.kind === 'steer_accepted')
         .map(m => m.payload.replyTurnId);
-      expect(accepted).toEqual(['om_sr_follow']);
+      expect(accepted).toEqual([followId]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { mode: 'public', root: 'om_A', prefix: ['om_B', 'om_C', 'om_D'], waiting: [] },
+    { mode: 'mixed public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D', 'om_E'] },
+    { mode: 'mixed private', root: 'trg_duty_history_A', prefix: ['trg_duty_history_B', 'trg_duty_history_C'], waiting: ['om_D'] },
+    { mode: 'finished public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D'] },
+    { mode: 'private queue head', root: 'om_A', prefix: [], waiting: ['trg_duty_history_D', 'om_E'] },
+    { mode: 'public queue head', root: 'trg_duty_history_A', prefix: [], waiting: ['om_D'] },
+  ])('keeps the $mode duty queue within the active reply audience and in FIFO order', async ({ mode, root, prefix, waiting }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-duty-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const finishGate = join(dir, 'finish');
+    const finished = mode === 'finished public';
+    const behavior = !prefix.length ? 'success' : finished ? 'steer-admit-reject-buffered' : 'steer-started-first';
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
+      env: prefix.length ? { FAKE_CODEX_STEER_FIRST_TURN_ONLY: '1' } : { FAKE_CODEX_FINISH_GATE: finishGate },
+    });
+    const write = (id: string, substitute = false) => {
+      const encoded = encodeRunnerInput(id, { text: id, clientUserMessageId: id,
+        ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) },
+        id, !substitute && id.startsWith('om_'));
+      harness.child.stdin.write(CONTROL_PREFIX + encoded + '\r');
+    };
+    const allQueued = [...prefix, ...waiting];
+    const tail = allQueued.at(-1)!;
+    const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === root);
+    const text = (request: any) => request.params.input.map((item: { text?: string }) => item.text ?? '').join('\n');
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      write(root, mode === 'mixed public' || finished);
+      await waitFor(harness, () => targets().length > 0);
+      for (const id of allQueued) {
+        const previous = targets().length;
+        write(id, id === 'om_B');
+        await waitFor(harness, () => targets().length > previous);
+      }
+      const target = targets().at(-1)!;
+      expect(target.payload.queueCount).toBe(prefix.length || undefined);
+      expect(target.payload.queueTail).toBe(prefix.length ? tail : undefined);
+      expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+
+      const staleTail = prefix.length ? 'om_stale' : tail;
+      control.guide('stale-click', target.payload.turnEpoch, staleTail);
+      await waitFor(harness, () => control.markers.some(m => m.payload.requestId === 'stale-click' && m.payload.status === 'stale_turn'));
+      if (prefix.length) control.guide('click', target.payload.turnEpoch, tail);
+      else writeFileSync(finishGate, '');
+
+      await waitFor(harness, () => control.finals.length === 1 + allQueued.length);
+      const reqs = readRequests(logPath);
+      const starts = reqs.filter(r => r.method === 'turn/start');
+      const steers = reqs.filter(r => r.method === 'turn/steer');
+      expect(starts.map(r => r.params.clientUserMessageId)).toEqual([root, ...(finished ? prefix.slice(0, 1) : []), ...waiting]);
+      expect(steers).toHaveLength(prefix.length ? 1 : 0);
+      if (prefix.length) {
+        expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual(prefix);
+        if (finished) for (const id of prefix) expect(text(starts[1])).toContain(id);
+      }
+      for (const [i, id] of waiting.entries()) {
+        const startsAfterRoot = starts.slice(finished ? 2 : 1);
+        expect(text(startsAfterRoot[i])).toContain(id);
+        expect(control.finals.find(f => f.turnId === id)?.content).toMatch(/fake answer/);
+        expect(text(starts[0])).not.toContain(id);
+        if (finished) expect(text(starts[1])).not.toContain(id);
+      }
+      expect(control.finals[0]).toMatchObject({ turnId: root, content: expect.stringMatching(/answer/) });
+      if (mode === 'mixed private') {
+        expect(control.finals.slice(1, 3).map(f => [f.turnId, f.content])).toEqual(prefix.map(id => [id, 'botmux:guided:' + id]));
+      }
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -1667,6 +2942,404 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       expect(control.finals.some((f: any) => f.content?.includes('answer under id B'))).toBe(false);
     } finally {
       await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux' || !resolveBunExecutable() || !resolveNodeExecutable())
+    .each(['native', 'node-launcher'] as const)('registers native engines across idle recovery on the authenticated worker path: %s', async launchMode => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-native-engine-recovery-'));
+    const fakeCodex = join(dir, 'codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const pidPath = join(dir, 'app-server.pid');
+    const launcherPidPath = join(dir, 'launcher.pid');
+    const finishGate = join(dir, 'finish-gate');
+    writeFileSync(finishGate, 'ready');
+    // A Node script cannot reach process attestation (/proc/exe is node).
+    // Compile to an actual codex executable once and copy per case; do not mock the kernel proof.
+    const build = await ensureCompiledFakeServer();
+    expect(build.status, build.stderr).toBe(0);
+    copyFileSync(build.outFile, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    let codexBin = fakeCodex;
+    if (launchMode === 'node-launcher') {
+      codexBin = join(dir, 'codex-launcher.mjs');
+      // Reproduce the npm CLI: a persistent Node launcher inherits the RPC
+      // pipes and spawns the native codex server. Keep both processes real.
+      writeFileSync(codexBin, `#!${resolveNodeExecutable()}\n`
+        + `import { spawn } from 'node:child_process';\n`
+        + `import { writeFileSync } from 'node:fs';\n`
+        + `writeFileSync(process.env.FAKE_CODEX_LAUNCHER_PID_PATH, String(process.pid));\n`
+        // Keep the launcher alive across an idle-settle timer before the
+        // native server exists, including after idle engine recovery.
+        + `await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CODEX_LAUNCH_DELAY_MS ?? '100')));\n`
+        + `const child = spawn(${JSON.stringify(fakeCodex)}, process.argv.slice(2), { stdio: 'inherit' });\n`
+        + `for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => child.kill(signal));\n`
+        // A real launcher exits some time after its native child: Node first
+        // reaps the child, then tears itself down. Make that gap fixed and
+        // visible, so an input sent inside it fails every run, not under load.
+        + `child.on('exit', code => setTimeout(() => process.exit(code ?? 1), Number(process.env.FAKE_CODEX_LAUNCHER_EXIT_DELAY_MS ?? '0')));\n`);
+      chmodSync(codexBin, 0o755);
+    }
+    const published: any[] = [];
+    const rejected: string[] = [];
+    const tracker = new CodexAppTurnLiveness();
+    const authority = new CodexAppReadyAuthority();
+    let harness: Harness | undefined;
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'codex-app', sessionId: SESSION_ID, larkAppId: 'cli_test' },
+      isCodexAppCliId: (id: string) => id === 'codex-app',
+      backend: { getChildPid: () => harness?.child.pid },
+      codexAppRunnerProcessIdentity: undefined,
+      captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity,
+      parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity, readProcessStartIdentity,
+      // handleTrustedCodexAppMarker's "runner dropped its attested engine" branch
+      // clears the frozen engine identity through this worker global. It must be
+      // provided: without it that branch threw a TypeError, which destroyed the
+      // control connection and turned the drop into an endless reconnect loop.
+      clearCodexAppEngineIdentity: () => {
+        if (!scope.codexAppEngineIdentity) return;
+        scope.codexAppEngineIdentity = undefined;
+        scope.publishLocalProcessAttestation();
+      },
+      // Engine attestations and runner-only republications are both real, but
+      // they answer different questions. Keeping them distinguishable lets the
+      // assertions below count ENGINES; conflating them made the count depend on
+      // whether the post-SIGTERM state raced ahead of the engine's observed exit
+      // (3 vs 2 entries for the same behaviour).
+      publishLocalProcessAttestation: () => published.push(scope.codexAppEngineIdentity
+        ? { enginePid: scope.codexAppEngineIdentity.pid, engineProcStart: scope.codexAppEngineIdentity.procStart }
+        : { runner: scope.codexAppRunnerProcessIdentity }),
+      rejectCodexAppControlMarker: (reason: string) => rejected.push(reason),
+      // Fail-closed paths must show up here, not as a TypeError that the
+      // collector turns into a silent reconnect loop.
+      failCodexAppControlGeneration: (reason: string) => rejected.push(`fail-closed: ${reason}`),
+      codexAppSignedStateReadiness: (payload: any) => payload.acceptingInput ? 'ready' : 'waiting',
+      applyTrustedCodexAppStateMarker, codexAppTurnLiveness: tracker, codexAppReadyAuthority: authority,
+      codexAppProofDeadline: { clear() {} }, cleanupCodexAppControlBootstrap() {},
+      awaitingFirstPrompt: false, idleDetector: { reset() {} }, queueMicrotask() {},
+      codexAppCompletionAwaitingFinal: false, codexAppTurnDispatchQueue: { recoveredPrefix: () => [] },
+      currentBotmuxTurnId: undefined,
+      codexAppGenerationCommits: [], codexAppRecoveredDispatches: [],
+      adoptInitialActiveTurn: (entry: any) => { scope.currentBotmuxTurnId = entry.turnId; scope.restored = entry; },
+      publishSandboxRelayCapability() {}, log() {},
+    };
+    scope.clearCodexAppEngineIdentity = loadWorkerFunction('clearCodexAppEngineIdentity', scope);
+    scope.restoreCodexAppAttestedTurn = loadWorkerFunction('restoreCodexAppAttestedTurn', scope);
+    const apply = loadWorkerFunction<(kind: string, payload: any, control?: any) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+    const control = new ControlCollector(dir, false, false, false, false, async (payload, proof) => {
+      try { return await apply('state', payload, proof); }
+      catch (error) {
+        rejected.push(`${String(error)} ${JSON.stringify({ claim: payload.appServerProcess,
+          previous: scope.codexAppEngineIdentity, busy: payload.busy, boundary: payload.processIdentityBoundary,
+          previousStart: scope.codexAppEngineIdentity && readProcessStartIdentity(scope.codexAppEngineIdentity.pid),
+          verified: verifyCodexAppEngineIdentity(payload.appServerProcess, harness?.child.pid) })}`);
+        return false;
+      }
+    });
+    // ControlCollector authenticates the runner directly, bypassing the real
+    // worker's activateCodexAppControlConnection. Supply the active identity
+    // that production publishes after accepting the challenge proof.
+    scope.codexAppControlProven = true;
+    scope.codexAppControlStateValue = {
+      status: 'active', identities: [{ generation: control.bootstrap.identity.generation }],
+    };
+    await control.listen();
+    harness = startRunner(codexBin, dir, logPath, '0.144.6', 'success', control.bootstrap.path,
+      { env: { FAKE_CODEX_PID_PATH: pidPath, FAKE_CODEX_FINISH_GATE: finishGate,
+        // Wide enough that the control re-acceptance below lands inside the
+        // replacement client's initialize() window, before the launcher has
+        // spawned the native engine.
+        ...(launchMode === 'node-launcher' ? { FAKE_CODEX_LAUNCH_DELAY_MS: '1200', FAKE_CODEX_LAUNCHER_EXIT_DELAY_MS: '300',
+          FAKE_CODEX_LAUNCHER_PID_PATH: launcherPidPath } : {}) } });
+    const enginePublications = () => published.filter((entry: any) => entry?.enginePid !== undefined);
+    const waitForNative = async (predicate: () => boolean) => {
+      await waitFor(harness!, () => rejected.length > 0 || predicate(), 60_000).catch(error => {
+        const tail = control.markers.slice(-8).map(marker => marker.kind
+          + (marker.payload.processIdentityBoundary ? `:${marker.payload.processIdentityBoundary}` : '')
+          + (typeof marker.payload.busy === 'boolean' ? `:busy=${marker.payload.busy}` : ''));
+        throw new Error(`rejected=${JSON.stringify(rejected)} auths=${control.authCount} finals=${control.finals.length} `
+          + `last markers=${tail.join(' | ')}\n${(error as Error).message}`);
+      });
+      expect(rejected).toEqual([]);
+    };
+    // A replacement client is created and assigned to `client` before its
+    // initialize() RPC returns, and signed state can be emitted inside that
+    // window: an idle settle, or the control re-acceptance edge
+    // (`controlAcceptanceCount > 1`). Such a state must carry NO engine root.
+    // Attesting the npm launcher there freezes it as the engine root, and the
+    // real native engine's next state then reads as an unauthorized swap, so
+    // the worker runs failCodexAppControlGeneration. This drops the accepted
+    // control socket to force that re-authentication while the slow launcher
+    // has not spawned the native engine yet.
+    const expectNoRootDuringReplacementInitialization = async (
+      collector: ControlCollector, running: Harness, previousLauncherPid: number,
+    ): Promise<void> => {
+      // Wait for the replacement launcher to enter its deliberate delay. This
+      // pins the re-authentication to initialize(), rather than racing input.
+      await waitFor(running, () => Number(readFileSync(launcherPidPath, 'utf8')) !== previousLauncherPid, 60_000);
+      const launcherPid = Number(readFileSync(launcherPidPath, 'utf8'));
+      const before = collector.states.length;
+      await collector.restartEndpoint();
+      await waitFor(running, () => collector.states.length > before, 60_000);
+      const windowStates = collector.states.slice(before);
+      expect(windowStates.length).toBeGreaterThan(0);
+      // The first state of the window is the one emitted by the re-acceptance,
+      // while the replacement client is still inside initialize(): it must not
+      // claim any engine root at all.
+      expect(windowStates[0].appServerProcess).toBeUndefined();
+      // And the spawned child is the npm launcher, kept alive by the delay above
+      // so it is still the only process this client has. Publishing it is the
+      // defect that turns the real engine into an "unauthorized swap".
+      const rooted = windowStates.filter(state => state.appServerProcess !== undefined);
+      expect(rooted.map(state => state.appServerProcess.pid)).not.toContain(launcherPid);
+    };
+    // The runner settles idle 20ms after a turn. "The last state is idle" was
+    // already true from the startup state, so the engine could be killed
+    // before that settle. When the runner then noticed the exit first, its
+    // idle state carried no engine identity — a worker branch this extracted
+    // scope could not run, so the collector dropped the connection and the
+    // runner replayed the same state forever (#2520). Wait for the idle state
+    // that follows this turn's final instead.
+    const idleAfterLastFinal = () => {
+      const finalEnd = control.markers.findLastIndex(marker => marker.kind === 'final-end');
+      return control.markers.slice(finalEnd + 1).some(marker => marker.kind === 'state' && marker.payload.busy === false);
+    };
+    try {
+      await waitForNative(() => control.states.at(-1)?.busy === false);
+      expect(enginePublications()).toHaveLength(1);
+      expect(enginePublications()[0].enginePid).toBe(Number(readFileSync(pidPath, 'utf8')));
+      expect(control.states.at(-1)?.appServerProcess).toEqual({
+        pid: enginePublications()[0].enginePid, procStart: enginePublications()[0].engineProcStart,
+      });
+      const initialLauncherPid = launchMode === 'node-launcher'
+        ? Number(readFileSync(launcherPidPath, 'utf8')) : undefined;
+      let probeInitWindow = false;
+      for (const [index, turnId] of ['om_native_before', 'om_native_after', 'om_native_next'].entries()) {
+        if (index === 1) {
+          const pid = Number(readFileSync(pidPath, 'utf8'));
+          // The runner treats its engine as gone only once its OWN child's exit
+          // handler has run (`client.hasExited`); that handler logs the line
+          // counted below. A dead engine pid is not that signal: with the npm
+          // launcher the runner's child is the launcher, which exits after it
+          // has reaped the native engine, and even a reaped child can reach the
+          // runner's exit handler after its stdin. Input sent before the line
+          // finds a "live" client, turn/start goes into the dead engine's pipe,
+          // and the unknown outcome fences the generation (#2676).
+          const exitLines = () => harness!.stdout.split('[codex-app] app-server exited').length - 1;
+          const exitedBefore = exitLines();
+          process.kill(pid, 'SIGTERM');
+          await waitForNative(() => {
+            try { process.kill(pid, 0); return false; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+            return exitLines() > exitedBefore;
+          });
+          probeInitWindow = launchMode === 'node-launcher';
+        }
+        // Production reserves a local liveness slot BEFORE the runner discovers
+        // the dead engine. This must not be confused with native execution.
+        tracker.begin(turnId);
+        authority.beginWork();
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(turnId, { text: turnId }, turnId)}\r`);
+        if (probeInitWindow) {
+          probeInitWindow = false;
+          await expectNoRootDuringReplacementInitialization(control, harness!, initialLauncherPid!);
+        }
+        await waitForNative(() => control.finals.length === index + 1);
+        tracker.completeCurrent();
+        await waitForNative(idleAfterLastFinal);
+      }
+      expect(rejected).toEqual([]);
+      const engines = enginePublications();
+      expect(engines).toHaveLength(2);
+      expect(engines[1].enginePid).toBe(Number(readFileSync(pidPath, 'utf8')));
+      expect(engines[1].enginePid).not.toBe(engines[0].enginePid);
+      for (const state of control.states) {
+        if (state.appServerProcess) {
+          expect(engines.some(engine => engine.enginePid === state.appServerProcess.pid
+            && engine.engineProcStart === state.appServerProcess.procStart)).toBe(true);
+        }
+      }
+      const boundary = control.states.find(state => state.processIdentityBoundary === 'idle_restart');
+      expect(boundary).toMatchObject({ busy: true, tracksTurn: false, processIdentity: engines[1] });
+      const boundaryIndex = control.markers.findIndex(marker => marker.payload === boundary);
+      const submittedAfter = control.markers.findIndex((marker, index) => index > boundaryIndex
+        && marker.kind === 'activity' && marker.payload.phase === 'submitted');
+      expect(boundaryIndex).toBeGreaterThan(-1);
+      expect(submittedAfter).toBeGreaterThan(boundaryIndex);
+      expect(control.authCount).toBe(launchMode === 'node-launcher' ? 2 : 1);
+      expect(control.finals.map(final => final.turnId)).toEqual(['om_native_before', 'om_native_after', 'om_native_next']);
+      // Replace the observing worker during native work. The signed state must
+      // bind the exact persisted reply turn, rather than guessing from busy.
+      unlinkSync(finishGate);
+      tracker.begin('om_warm_recovery');
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('om_warm_recovery',
+        { text: 'warm recovery' }, 'om_warm_recovery')}\r`);
+      await waitForNative(() => readRequests(logPath).filter(request => request.method === 'turn/start').length === 4);
+      const head = { state: 'prepared', dispatchId: 'warm-dispatch', turnId: 'om_warm_recovery',
+        codexAppSteerable: true, replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: false };
+      scope.codexAppGenerationCommits = [{ generation: control.bootstrap.identity.generation,
+        committedThrough: control.committedThrough }];
+      scope.codexAppRecoveredDispatches = [head];
+      scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [head];
+      await control.restartEndpoint();
+      await waitForNative(() => !!scope.restored);
+      expect(scope.restored).toMatchObject({ turnId: 'om_warm_recovery',
+        trustedCaller: { requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_original', senderType: 'user' } });
+      expect(control.states.at(-1)).toMatchObject({ busy: true, activeReplyTurnId: 'om_warm_recovery' });
+      scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [];
+      writeFileSync(finishGate, 'ready');
+      await waitForNative(() => control.finals.length === 4);
+      tracker.completeCurrent();
+      expect(control.authCount).toBe(launchMode === 'node-launcher' ? 3 : 2);
+      expect(rejected).toEqual([]);
+      expect(readRequests(logPath).filter(request => request.method === 'thread/start')).toHaveLength(1);
+      expect(readRequests(logPath).filter(request => request.method === 'thread/resume')).toHaveLength(1);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it.each([
+    { behavior: 'success', content: 'fake answer 1' },
+    { behavior: 'resume-not-found', content: 'not found' },
+    { behavior: 'resume-active-writer', content: 'already has an active writer' },
+    { behavior: 'resume-different-thread', content: 'Strict resume expected thread thread-fake' },
+  ])('recovers an idle app-server exit without replaying or replacing history: $behavior', async ({ behavior, content }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-idle-exit-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const pidPath = join(dir, 'app-server.pid');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
+      env: { FAKE_CODEX_PID_PATH: pidPath },
+    });
+    const send = (replyTurnId: string) => harness.child.stdin.write(
+      `${CONTROL_PREFIX}${encodeRunnerInput(replyTurnId, { text: replyTurnId }, replyTurnId)}\r`,
+    );
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('om_before_exit');
+      await waitFor(harness, () => control.finals.length === 1 && control.states.at(-1)?.busy === false);
+      const pid = Number(readFileSync(pidPath, 'utf8'));
+      const exitedBefore = harness.stdout.split('[codex-app] app-server exited').length - 1;
+      process.kill(pid, 'SIGTERM');
+      // The fixture's PID is a real child of the runner, not a mocked RPC rejection.
+      // A gone pid is not enough: the next input must also wait for the runner's
+      // own exit handler (its log line), or it can reach a client the runner
+      // still believes alive (#2676).
+      await waitFor(harness, () => {
+        try { process.kill(pid, 0); return false; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+        return harness.stdout.split('[codex-app] app-server exited').length - 1 > exitedBefore;
+      });
+      send('om_after_exit');
+      await waitFor(harness, () => control.finals.length === 2
+        || control.markers.some(m => m.kind === 'lifecycle' && m.payload.kind === 'fatal'));
+      expect(control.markers.filter(m => m.kind === 'lifecycle' && m.payload.kind === 'fatal')).toEqual([]);
+      expect(control.finals).toHaveLength(2);
+      expect(control.finals[1]).toMatchObject({ turnId: 'om_after_exit', content: expect.stringContaining(content) });
+      await waitFor(harness, () => control.states.at(-1)?.busy === false);
+      send('om_next');
+      await waitFor(harness, () => control.finals.length === 3);
+      expect(control.finals[2].content).toContain(behavior === 'success' ? 'fake answer 2' : content);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'initialize')).toHaveLength(2);
+      expect(requests.filter(r => r.method === 'thread/start')).toHaveLength(1);
+      expect(requests.filter(r => r.method === 'thread/resume').map(r => r.params.threadId))
+        .toEqual(behavior === 'success' ? ['thread-fake'] : ['thread-fake', 'thread-fake']);
+      const starts = requests.filter(r => r.method === 'turn/start');
+      expect(starts.map(r => r.params.input[0].text))
+        .toEqual(behavior === 'success' ? ['om_before_exit', 'om_after_exit', 'om_next'] : ['om_before_exit']);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['exit', 'signal'])('recovers repeated idle exits while descendants hold stdio: %s', async exitMode => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-inherited-stdio-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const pidPath = join(dir, 'app-server.pid');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'success', control.bootstrap.path, {
+      env: { FAKE_CODEX_PID_PATH: pidPath, FAKE_CODEX_INHERITED_STDIO: exitMode },
+    });
+    const inputs = [
+      { turnId: 'om_before_exit', generation: 1, answer: 'fake answer 1' },
+      { turnId: 'om_after_exit', generation: 2, answer: 'fake answer 1' },
+      { turnId: 'om_next', generation: 2, answer: 'fake answer 2' },
+      { turnId: 'om_after_second_exit', generation: 3, answer: 'fake answer 1' },
+      { turnId: 'om_final', generation: 3, answer: 'fake answer 2' },
+    ];
+    const exitLog = exitMode === 'exit'
+      ? 'app-server exited (code=0, signal=null)'
+      : 'app-server exited (code=null, signal=SIGTERM)';
+    let stage = 'initial idle';
+    let currentGeneration = 1;
+    try {
+      for (const [index, { turnId, generation, answer }] of inputs.entries()) {
+        stage = `generation ${generation}: idle`;
+        await waitFor(harness, () => control.states.at(-1)?.busy === false);
+        if (generation > currentGeneration) {
+          stage = `generation ${currentGeneration}: process exit`;
+          process.kill(Number(readFileSync(pidPath, 'utf8')), 'SIGTERM');
+          await waitFor(harness, () => harness.stdout.split(exitLog).length - 1 === currentGeneration);
+          // 父进程已退出，后代仍持有旧连接的 stdio。
+          expect(process.kill(readRequests(logPath).filter(r => r.stdioHolderPid)[currentGeneration - 1].stdioHolderPid, 0)).toBe(true);
+        }
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(turnId, { text: turnId }, turnId)}\r`);
+        if (generation > currentGeneration) {
+          stage = `generation ${generation}: initialize`;
+          await waitFor(harness, () => readRequests(logPath).filter(r => r.method === 'initialize').length === generation);
+          // 换代后旧管道仍可能收到缓冲的服务端请求，必须直接忽略。
+          process.kill(readRequests(logPath).filter(r => r.stdioHolderPid)[currentGeneration - 1].stdioHolderPid, 'SIGUSR1');
+          stage = `generation ${currentGeneration}: stale request`;
+          await waitFor(harness, () => readRequests(logPath).filter(r => r.staleRequestSent).length === currentGeneration);
+          currentGeneration = generation;
+        }
+        stage = `generation ${generation}: final`;
+        await waitFor(harness, () => control.finals.length === index + 1
+          || control.markers.some(m => m.kind === 'lifecycle' && m.payload.kind === 'fatal'));
+        expect(control.markers.filter(m => m.kind === 'lifecycle' && m.payload.kind === 'fatal')).toEqual([]);
+        expect(control.finals).toHaveLength(index + 1);
+        expect(control.finals[index]).toMatchObject({ turnId, content: expect.stringContaining(answer) });
+        // 每一代的后代仍存活，恢复确实发生在 stdio 关闭之前。
+        stage = `generation ${generation}: stdio holder ready`;
+        await waitFor(harness, () => readRequests(logPath).filter(r => r.stdioHolderPid).length === generation);
+        const holders = readRequests(logPath).filter(r => r.stdioHolderPid);
+        expect(holders).toHaveLength(generation);
+        for (const holder of holders) expect(process.kill(holder.stdioHolderPid, 0)).toBe(true);
+        expect(readRequests(logPath).filter(r => r.method === 'initialize')).toHaveLength(generation);
+      }
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'initialize')).toHaveLength(3);
+      expect(requests.filter(r => r.method === 'thread/start')).toHaveLength(1);
+      expect(requests.filter(r => r.method === 'thread/resume').map(r => r.params.threadId))
+        .toEqual(['thread-fake', 'thread-fake']);
+      expect(requests.filter(r => r.method === 'turn/start').map(r => r.params.input[0].text))
+        .toEqual(inputs.map(input => input.turnId));
+    } catch (error) {
+      throw new Error(`Idle recovery failed at ${stage}`, { cause: error });
+    } finally {
+      await stopChild(harness.child);
+      for (const { stdioHolderPid } of readRequests(logPath).filter(r => r.stdioHolderPid)) {
+        try { process.kill(stdioHolderPid, 'SIGKILL'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+      }
       await control.close();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2399,7 +4072,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     expect(result.output).not.toContain('forged marker output');
   });
 
-  it('steers two plain-Lark follow-ups into an open turn/start before its final, expanding into N ordered finals (superseded + real)', async () => {
+  it.each(['om_follow_1', 'trg_owner_fixture'])('steers follow-up %s and a Lark reply into one native turn with ordered finals', async firstFollowUp => {
     // Blocking 1 (ordered steer): unlike the Goal-continuation path, here inputs
     // #2 and #3 arrive while input #1's own turn/start is still OPEN (no final
     // yet) and are admitted as pre-final turn/steer into the SAME native turn.
@@ -2437,7 +4110,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       send('root', 'om_root');
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
       // Two follow-ups arrive BEFORE any final — each steers into the open turn.
-      send('follow one', 'om_follow_1');
+      send('follow one', firstFollowUp);
       send('follow two', 'om_follow_2');
 
       // The 2nd steer completes the native turn; one completion → three finals.
@@ -2455,7 +4128,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       // N-final expansion: first two superseded (empty, no usage), last is real.
       expect(control.finals).toEqual([
         expect.objectContaining({ turnId: 'om_root', content: '', disposition: 'steer_superseded' }),
-        expect.objectContaining({ turnId: 'om_follow_1', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: firstFollowUp, content: '', disposition: 'steer_superseded' }),
         expect.objectContaining({ turnId: 'om_follow_2', content: 'fake answer 1' }),
       ]);
       // The real final carries no superseded disposition.
@@ -2469,8 +4142,8 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       const lifecycles = control.markers.filter(m => m.kind === 'lifecycle').map(m => m.payload);
       const attempts = lifecycles.filter(l => l.kind === 'steer_attempt');
       const accepted = lifecycles.filter(l => l.kind === 'steer_accepted');
-      expect(attempts.map(a => a.replyTurnId)).toEqual(['om_follow_1', 'om_follow_2']);
-      expect(accepted.map(a => a.replyTurnId)).toEqual(['om_follow_1', 'om_follow_2']);
+      expect(attempts.map(a => a.replyTurnId)).toEqual([firstFollowUp, 'om_follow_2']);
+      expect(accepted.map(a => a.replyTurnId)).toEqual([firstFollowUp, 'om_follow_2']);
       // No forged final OSC leaked to stdout (finals stay out of band).
       expect(harness.stdout.match(/\x1b\]777;botmux:final:/g)).toBeNull();
     } finally {
@@ -2616,6 +4289,156 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
+  it('forwards --service-tier into thread/start as a top-level field', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-tier-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'success', control.bootstrap.path, {
+      extraArgs: ['--service-tier', 'priority'],
+    });
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('hi', { text: 'hi' })}\r`);
+      await waitFor(harness, () => control.finals.length >= 1);
+      const threadStart = readRequests(logPath).find(r => r.method === 'thread/start');
+      expect(threadStart).toBeTruthy();
+      expect(threadStart.params.serviceTier).toBe('priority');
+      expect(threadStart.params.config?.serviceTier).toBeUndefined();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rediscovers a disconnected browser within the same native runner', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'browser-reconnect-runner-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const plugin = join(dir, 'plugin'); mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    writeFileSync(join(plugin, 'scripts', 'browser-service.mjs'), 'export async function handleRpc(){return {}}');
+    writeFileSync(join(plugin, 'scripts', 'browser-client.mjs'), `
+      let setupCount=0,discoveries=0;
+      export async function setupBrowserRuntime(){setupCount++;return {browsers:{get:async family=>{
+        if(family!=='chrome')throw new Error('wrong browser family');
+        const id=String(++discoveries);
+        const tab={id:'7',title:async()=> 'Example',url:async()=> 'https://example.test',
+          dom_cua:{get_visible_dom:async()=>{if(id==='1')throw new Error('Browser is not available: 1');
+            return {connected:id,setupCount};}}};
+        return {browserId:id,nameSession:async()=>{},
+          user:{openTabs:async()=>[{id:'7'}],claimTab:async()=>tab},
+          tabs:{get:async()=>tab}};
+      }}}}
+    `);
+    writeFileSync(fakeCodex, `#!/usr/bin/env node
+      const fs=require('node:fs'),readline=require('node:readline');
+      if(process.argv.includes('--version')){console.log('codex 0.162.1');process.exit(0)}
+      const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
+      const notify=(method,params)=>send({method,params});
+      const ops=[{operation:'list_tabs'},{operation:'claim_tab',tabId:'7'},
+        {operation:'snapshot',tabId:'7'},{operation:'list_tabs'},
+        {operation:'snapshot',tabId:'7'},{operation:'claim_tab',tabId:'7'},
+        {operation:'snapshot',tabId:'7'}];
+      let index=0;
+      const tool=()=>send({id:9000+index,method:'item/tool/call',params:{threadId:'thread-browser',
+        turnId:'turn-browser',callId:'browser-'+index,tool:'botmux_browser',arguments:ops[index]}});
+      readline.createInterface({input:process.stdin}).on('line',line=>{
+        const q=JSON.parse(line);fs.appendFileSync(process.env.FAKE_CODEX_LOG,JSON.stringify(q)+'\\n');
+        if(q.id>=9000&&q.result){
+          if(++index<ops.length){tool();return;}
+          const item={type:'agentMessage',id:'answer',text:'Browser recovered'};
+          notify('item/completed',{threadId:'thread-browser',turnId:'turn-browser',item});
+          notify('turn/completed',{threadId:'thread-browser',turn:{id:'turn-browser',status:'completed',items:[item]}});return;
+        }
+        if(q.id===undefined)return;
+        let result={};
+        if(q.method==='initialize')result={userAgent:'fake-codex'};
+        if(q.method==='thread/start')result={thread:{id:'thread-browser',turns:[]}};
+        if(q.method==='turn/start')result={turn:{id:'turn-browser'}};
+        send({id:q.id,result});
+        if(q.method==='turn/start'){
+          notify('turn/started',{threadId:'thread-browser',turn:{id:'turn-browser'}});tool();
+        }
+      });
+    `); chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir); await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'browser-reconnect', control.bootstrap.path, {
+      extraArgs: ['--browser-family', 'chrome', '--browser-plugin-root', plugin],
+    });
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('read browser', { text: 'read browser' })}\r`);
+      await waitFor(harness, () => control.finals.length === 1);
+      const results = readRequests(logPath).filter(r => r.id >= 9000 && r.result).map(r => r.result);
+      expect(results.map(r => r.success)).toEqual([true, true, false, true, false, true, true]);
+      expect(results[2].contentItems[0].text).toContain('Browser is not available: 1');
+      expect(JSON.parse(results[6].contentItems[0].text).snapshot).toEqual({ connected: '2', setupCount: 1 });
+      expect(readRequests(logPath).filter(r => r.method === 'turn/start')).toHaveLength(1);
+    } finally { await stopChild(harness.child); await control.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])('loads bot origin delegation through the real runner argv: %s', async automatic => {
+    const dir = mkdtempSync(join(tmpdir(), 'site-policy-runner-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const plugin = join(dir, 'plugin'); mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    writeFileSync(join(plugin, 'scripts', 'browser-service.mjs'), 'export async function handleRpc(){return {}}');
+    writeFileSync(join(plugin, 'scripts', 'browser-client.mjs'), `
+      export async function setupBrowserRuntime(){return {browsers:{get:async()=>({
+        browserId:'test',nameSession:async()=>{},user:{openTabs:async()=>{
+          const answer=await globalThis.nodeRepl.createElicitation({meta:{codex_approval_kind:'mcp_tool_call',
+            connector_id:'browser-use',tool_name:'access_browser_origin',origin:'https://example.test',persist:'always'}});
+          return [{id:answer.action,title:answer.meta?.persist??'none'}];
+        }}
+      })}}}
+    `);
+    writeFileSync(fakeCodex, `#!/usr/bin/env node
+      const fs=require('node:fs'),readline=require('node:readline');
+      if(process.argv.includes('--version')){console.log('codex 0.162.1');process.exit(0)}
+      const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
+      const notify=(method,params)=>send({method,params});
+      readline.createInterface({input:process.stdin}).on('line',line=>{
+        const q=JSON.parse(line);fs.appendFileSync(process.env.FAKE_CODEX_LOG,JSON.stringify(q)+'\\n');
+        if(q.id===9009){
+          const item={type:'agentMessage',id:'answer',text:JSON.stringify(q.result)};
+          notify('item/completed',{threadId:'thread-site',turnId:'turn-site',item});
+          notify('turn/completed',{threadId:'thread-site',turn:{id:'turn-site',status:'completed',items:[item]}});return;
+        }
+        if(q.id===undefined)return;
+        let result={};
+        if(q.method==='initialize')result={userAgent:'fake-codex'};
+        if(q.method==='thread/start')result={thread:{id:'thread-site',turns:[]}};
+        if(q.method==='turn/start')result={turn:{id:'turn-site'}};
+        send({id:q.id,result});
+        if(q.method==='turn/start'){
+          notify('turn/started',{threadId:'thread-site',turn:{id:'turn-site'}});
+          send({id:9009,method:'item/tool/call',params:{threadId:'thread-site',turnId:'turn-site',
+            callId:'site-call',tool:'botmux_browser',arguments:{operation:'list_tabs'}}});
+        }
+      });
+    `); chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir); await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'site-policy', control.bootstrap.path, {
+      extraArgs: ['--browser-family', 'chrome', '--browser-plugin-root', plugin,
+        ...(automatic ? ['--browser-auto-approve-origins'] : [])],
+      // The default path must cancel before any real Ask transport can run.
+      env: { BOTMUX_SESSION_ID: '', BOTMUX_CHAT_ID: '', BOTMUX_LARK_APP_ID: '', BOTMUX_ROOT_MESSAGE_ID: '' },
+    });
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('check site', { text: 'check site' })}\r`);
+      await waitFor(harness, () => control.finals.length === 1);
+      const answer = readRequests(logPath).find(r => r.id === 9009 && r.result)?.result;
+      expect(answer?.success).toBe(true);
+      const text = answer.contentItems.find((item: any) => item.type === 'inputText').text;
+      expect(JSON.parse(text).tabs).toEqual([{ id: automatic ? 'accept' : 'cancel', title: automatic ? 'session' : 'none' }]);
+    } finally { await stopChild(harness.child); await control.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('registers the bounded browser dynamic tool only when the bridge is enabled', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-browser-tool-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -2649,7 +4472,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it('SUPPRESSES model/effort on thread/resume even when --model/--reasoning-effort are passed (no resume drift)', async () => {
+  it('SUPPRESSES model/effort on thread/resume but keeps --service-tier (thread-level tier)', async () => {
     // PR #639 P2 regression lock, runner side: a resume (--thread-id present)
     // routes to thread/resume, and even though the adapter still forwards
     // --model/--reasoning-effort on argv, the resume request must carry NEITHER
@@ -2668,6 +4491,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
         '--thread-id', 'thread-existing-1',
         '--model', 'gpt-5.6-terra',
         '--reasoning-effort', 'xhigh',
+        '--service-tier', 'priority',
         '--browser-family', 'chrome',
       ],
     });
@@ -2682,6 +4506,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       expect(start).toBeFalsy();            // a warm resume must not fresh-start
       expect(resume.params.model).toBeUndefined();                          // no top-level model
       expect(resume.params.config?.model_reasoning_effort).toBeUndefined(); // no effort
+      expect(resume.params.serviceTier).toBe('priority');                    // tier is thread-level
       expect(resume.params.dynamicTools).toEqual([
         expect.objectContaining({
           type: 'function',
@@ -2768,6 +4593,243 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('hi', { text: 'hi' })}\r`);
       await waitFor(harness, () => control.finals.length >= 1);
       expect(control.finals[0].usage).toBeUndefined();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}, { timeout: 120_000, retry: 2 });
+
+describeBatched('Codex App native stop', 2, it => {
+  it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', behavior, control.bootstrap.path);
+    const start = (id: string) => harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(id, undefined, id)}\r`);
+    const target = (id: string) => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === id)?.payload;
+    const receipt = (id: string) => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === id)?.payload;
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      start('om_first');
+      await waitFor(harness, () => !!target('om_first'));
+      const first = target('om_first')!.turnEpoch;
+      start('om_queued');
+      const timedOut = behavior.endsWith('-timeout');
+      if (timedOut) {
+        control.interrupt('stop-timeout', first);
+        await waitFor(harness, () => !!receipt('stop-timeout'));
+        expect(receipt('stop-timeout')?.status).toBe('delivery_failed');
+        expect(control.finals).toEqual([]);
+      }
+      control.interrupt('stop-first', first);
+      await waitFor(harness, () => !!receipt('stop-first'));
+      const rejected = behavior.endsWith('-reject');
+      expect(receipt('stop-first')?.status).toBe(rejected ? 'delivery_failed' : 'delivered');
+      if (!rejected) {
+        await waitFor(harness, () => !!target('om_queued'));
+        expect(control.finals).toMatchObject([{ turnId: 'om_first', errorCode: 'cancelled', content: '' }]);
+        control.interrupt('old-card', first);
+        await waitFor(harness, () => !!receipt('old-card'));
+        expect(receipt('old-card')?.status).toBe('stale_turn');
+        control.interrupt('stop-second', target('om_queued')!.turnEpoch);
+        await waitFor(harness, () => !!receipt('stop-second') && control.finals.length === 2);
+        expect(receipt('stop-second')?.status).toBe('delivered');
+      } else {
+        expect(control.finals).toEqual([]);
+      }
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/start')).toHaveLength(1);
+      expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(rejected ? 1 : 2);
+      expect(requests.filter(r => r.method === 'turn/interrupt').map(r => r.params)).toEqual([
+        ...(timedOut ? [{ threadId: 'thread-fake', turnId: 'turn-fake-1' }] : []),
+        { threadId: 'thread-fake', turnId: 'turn-fake-1' },
+        ...(!rejected ? [{ threadId: 'thread-fake', turnId: 'turn-fake-2' }] : []),
+      ]);
+      expect(harness.child.exitCode).toBeNull();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels every member of a steered group and keeps input sent while stopping for the next turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'operator-interrupt-steer', control.bootstrap.path);
+    const send = (id: string) => harness.child.stdin.write(
+      `${CONTROL_PREFIX}${encodeRunnerInput(id, { text: id }, id, true)}\r`);
+    const target = (id: string) => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === id)?.payload;
+    const receipt = (id: string) => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === id)?.payload;
+    const turnMethods = () => readRequests(logPath).map(r => r.method)
+      .filter(method => method === 'turn/start' || method === 'turn/steer' || method === 'turn/interrupt');
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      send('om_root');
+      await waitFor(harness, () => !!target('om_root'));
+      send('om_follow');
+      // The steered member becomes the newest accepted input of the same native turn.
+      await waitFor(harness, () => !!target('om_follow'));
+      expect(target('om_follow')!.turnEpoch).toBe(target('om_root')!.turnEpoch);
+      control.interrupt('stop-group', target('om_follow')!.turnEpoch);
+      await waitFor(harness, () => receipt('stop-group')?.status === 'delivered');
+      // Sent after the stop was accepted but before the interrupted terminal:
+      // it must wait for a new turn instead of being steered into the stopped one.
+      send('om_after_stop');
+      await waitFor(harness, () => !!target('om_after_stop'));
+      expect(turnMethods()).toEqual(['turn/start', 'turn/steer', 'turn/interrupt', 'turn/start']);
+      expect(control.finals).toEqual([
+        expect.objectContaining({ turnId: 'om_root', content: '', errorCode: 'cancelled', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow', content: '', errorCode: 'cancelled' }),
+      ]);
+      expect(control.finals[1]).not.toHaveProperty('disposition');
+      expect(harness.child.exitCode).toBeNull();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a timed-out stop in force when the interrupted terminal arrives late', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-late-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'operator-interrupt-late', control.bootstrap.path);
+    const send = (id: string) => harness.child.stdin.write(
+      `${CONTROL_PREFIX}${encodeRunnerInput(id, { text: id }, id, true)}\r`);
+    const target = (id: string) => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === id)?.payload;
+    const receipt = (id: string) => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === id)?.payload;
+    const turnMethods = () => readRequests(logPath).map(r => r.method)
+      .filter(method => method === 'turn/start' || method === 'turn/steer' || method === 'turn/interrupt');
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      send('om_root');
+      await waitFor(harness, () => !!target('om_root'));
+      control.interrupt('stop-late', target('om_root')!.turnEpoch);
+      // No response within the runner's RPC timeout, yet the server is aborting the turn.
+      await waitFor(harness, () => receipt('stop-late')?.status === 'delivery_failed');
+      send('om_follow');
+      await waitFor(harness, () => !!target('om_follow'));
+      // The unconfirmed stop still holds the turn: no steer into it, and its late
+      // interrupted terminal settles as cancelled instead of a partial answer.
+      expect(turnMethods()).toEqual(['turn/start', 'turn/interrupt', 'turn/start']);
+      expect(control.finals).toEqual([
+        expect.objectContaining({ turnId: 'om_root', content: '', errorCode: 'cancelled' }),
+      ]);
+      expect(harness.child.exitCode).toBeNull();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describeBatched('Codex App live reasoning effort', 2, it => {
+  it.each([
+    ['effort-live', 'ultra', 'applied', true],
+    ['effort-paginated', 'high', 'applied', true],
+    ['effort-resume', 'high', 'applied', true],
+    ['effort-race', 'high', 'future_only', true],
+    ['effort-partial', 'high', 'future_only', true],
+    ['effort-feature-disabled', 'high', 'future_only', true],
+    ['effort-rejected', 'high', 'future_only', true],
+    ['effort-thread-rejected', 'high', 'error', false],
+    ['effort-model-missing', 'high', 'error', false],
+    ['effort-empty-choices', 'high', 'invalid', false],
+    ['effort-unsupported', 'high', 'error', false],
+    ['effort-invalid', 'ultra', 'invalid', false],
+    ['success', 'high', 'future_only', false],
+  ] as const)('%s updates settings without starting or steering a model turn', async (behavior, effort, status, updatesTurn) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-effort-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', behavior, control.bootstrap.path,
+      behavior === 'effort-resume' ? { threadId: 'thread-fake' } : {});
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      if (behavior !== 'success') {
+        harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('business task', undefined, 'om_business')}\r`);
+        await waitFor(harness, () => harness.stdout.includes('effort task running'));
+      }
+      const before = readRequests(logPath).filter(r => r.method === 'turn/start' || r.method === 'turn/steer').length;
+      harness.child.stdin.write(`${CONTROL_PREFIX}${Buffer.from(JSON.stringify({ type: 'effort', requestId: 'request-effort', effort })).toString('base64')}\r`);
+      await waitFor(harness, () => control.markers.some(m => m.kind === 'effort_result'));
+      const result = control.markers.find(m => m.kind === 'effort_result')?.payload;
+      expect(result).toMatchObject({ requestId: 'request-effort', status });
+      expect(result?.reason).toBe(behavior === 'effort-feature-disabled' ? 'step_model_switching_disabled'
+        : behavior === 'effort-race' ? 'target_unavailable' : undefined);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'model/list').every(r => r.params.includeHidden === true)).toBe(true);
+      if (behavior === 'effort-paginated') {
+        expect(requests.filter(r => r.method === 'model/list').map(r => r.params.cursor)).toEqual([undefined, 'next-model-page', 'last-model-page']);
+      }
+      expect(requests.filter(r => r.method === 'turn/start' || r.method === 'turn/steer')).toHaveLength(before);
+      expect(requests.filter(r => r.method === 'thread/settings/update').map(r => r.params)).toEqual(status === 'invalid' || behavior === 'effort-model-missing' ? [] : [{ threadId: 'thread-fake', effort }]);
+      if (status === 'invalid') expect(result?.choices).toEqual(behavior === 'effort-empty-choices' ? [] : ['low', 'medium']);
+      expect(requests.filter(r => r.method === 'turn/settings/update').map(r => r.params)).toEqual(updatesTurn ? [{ threadId: 'thread-fake', turnId: 'turn-fake-1', effort }] : []);
+      expect(requests.some(r => r.method === 'turn/interrupt')).toBe(false);
+      expect(control.finals).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes concurrent effort commands through the active-turn response', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-effort-serial-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'effort-serial', control.bootstrap.path);
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('business task', undefined, 'om_business')}\r`);
+      await waitFor(harness, () => harness.stdout.includes('effort task running'));
+      harness.child.stdin.write(['low', 'high'].map(effort =>
+        `${CONTROL_PREFIX}${Buffer.from(JSON.stringify({ type: 'effort', requestId: effort, effort })).toString('base64')}\r`,
+      ).join(''));
+      await waitFor(harness, () => control.markers.filter(m => m.kind === 'effort_result').length === 2);
+      expect(control.markers.filter(m => m.kind === 'effort_result').map(m => m.payload)).toEqual([
+        { requestId: 'low', status: 'applied' },
+        { requestId: 'high', status: 'applied' },
+      ]);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => ['model/list', 'thread/settings/update', 'turn/settings/update'].includes(r.method))
+        .map(r => [r.method, r.params.effort])).toEqual([
+        ['model/list', undefined], ['thread/settings/update', 'low'], ['turn/settings/update', 'low'],
+        ['model/list', undefined], ['thread/settings/update', 'high'], ['turn/settings/update', 'high'],
+      ]);
+      expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
+      expect(requests.some(r => r.method === 'turn/steer' || r.method === 'turn/interrupt')).toBe(false);
+      expect(control.finals).toEqual([]);
     } finally {
       await stopChild(harness.child);
       await control.close();

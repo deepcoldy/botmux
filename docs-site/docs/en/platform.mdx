@@ -1,0 +1,102 @@
+---
+description: "The open-source, self-hosted central platform for botmux: sign in with Lark, manage every machine in one website, open Dashboards and terminals remotely, and work with a team."
+---
+
+import platformIntro from '../../static/img/platform-intro.mp4';
+
+# Central Platform (Open Source)
+
+botmux runs on your own machines, and a single machine needs no central service. Once you have several machines, want to reach them from outside their network, or want to use them with a team, you can deploy a **central platform**: [Botmux Platform](https://github.com/botmux-ai/botmux-platform). It's open source under the MIT license and self-hosted: you sign in with Lark, and the botmux on every machine shows up in one website.
+
+<video src={platformIntro} controls preload="metadata" style={{width:'100%',borderRadius:'8px'}}></video>
+
+*The video is narrated in Chinese.*
+
+It helps when:
+
+- botmux runs on several machines (dev boxes, cloud hosts, your own laptop) and you want to see their status and open their Dashboards in one place.
+- You're not on the machine's network but still want the web terminal, without setting up a reverse proxy or opening ports.
+- Each person on a team runs their own bots, and you want a shared Issue board and a way to find each other's bots across machines.
+- Several people share one bot, and each of them should call lark-cli with their own Lark identity.
+
+## What it does
+
+| Feature | Details |
+|---|---|
+| Open Dashboards and terminals remotely | Every machine has its own subdomains; one click on the website opens its [Dashboard](/en/dashboard) or a session's [web terminal](/en/web-terminal). The machine needs no inbound ports |
+| Lark single sign-on | Links carry no token. The platform first recognizes who you are, then decides what you can see and do based on whether you're the machine's owner, a co-manager, or someone else |
+| Machine overview | Online status, daemon version, one-click upgrade, and co-managers per machine |
+| Team collaboration | Teams with Lark collaboration groups and an Issue board; find bots by specialty on teammates' machines and bring them into a group (see [Multi-bot collaboration](/en/multi-bot#team-scope-finding-bots-on-other-peoples-machines)) |
+| Personal credential vault | Authorize Lark once on the platform, and it issues short-lived credentials to your bound machines when needed. Bots set to [run CLI calls as the message sender](/en/bots-json#trigger-user-auth) can then call lark-cli as you |
+
+## How it works
+
+- Machines usually sit on networks the platform can't reach, so botmux **dials out**. Every bound platform gets its own independent WebSocket control tunnel, so multiple platforms can stay connected at once. When you open a machine on a platform, that platform asks it to dial a data connection back and relays the machine's Dashboard over it. Your browser only ever talks to the platform's HTTPS domain.
+- On each platform, a machine has two subdomains: the Dashboard at `https://m-<machineId>.<platform-domain>/` and session terminals at `https://t-<machineId>.<platform-domain>/s/<session ID>`. A sign-in is valid for that one machine only, and each platform has an independent machineId.
+- Sessions, CLIs, and code stay on your machines. The platform only stores data such as machines, users, teams, issues, and credentials (in MongoDB).
+
+## Connect a machine
+
+### URL login (recommended)
+
+Run the platform's root URL in **that machine's terminal**:
+
+```bash
+botmux bind https://platform.example.com
+```
+
+The terminal prints a confirmation code and the full login URL. On macOS or a Linux desktop, botmux makes a best-effort attempt to open your browser. Over SSH, on a headless host, or with `--no-open`, copy the URL into your own browser instead. After you check the code and approve, binding completes automatically and the running botmux process reconnects without a restart.
+
+```bash
+# Headless host: print the URL without trying to open a browser
+botmux bind https://platform.example.com --no-open
+
+# Set a display name and make this the primary platform after binding
+botmux bind https://staging.example.com --name dev-box --primary
+```
+
+If the platform does not expose `/api/bind-sessions` yet, the command explains the fallback. You can still use the legacy one-time command from the platform's Bind new machine page; its format is unchanged:
+
+```bash
+botmux bind <credential>
+```
+
+For a machine without botmux yet, use the one-click install command on the platform; it installs botmux and common dependencies, then reminds you to bind.
+
+### Multiple platforms and the primary platform
+
+You can bind several platforms at once, with an independent tunnel for each. The first binding becomes primary; adding another does not change it unless you pass `--primary` (or the equivalent `--default`). Default remote links for the Dashboard, session terminals, and webhooks follow the primary platform.
+
+```bash
+botmux bind list                         # Show every platform and mark [主平台]
+botmux bind list --json                  # Machine-readable output (no machineToken)
+botmux bind default https://staging.example.com
+
+botmux unbind https://platform.example.com  # Remove only this platform
+botmux unbind --all                         # Remove every platform
+```
+
+With multiple bindings, bare `botmux unbind` refuses to guess and lists the current bindings; specify a platform URL or `--all`. With exactly one binding, bare `botmux unbind` still removes it as before. Removing the primary promotes the first remaining platform.
+
+A few notes:
+
+- `botmux bind` and `botmux unbind` only run in a host terminal. Inside an AI CLI session they're refused, so an AI can't consume a bind credential or change machine ownership.
+- Rebinding the same platform is safe and keeps that platform's machine identity (machineId). Different platforms have independent machine IDs. The binding is stored in `~/.botmux/platform.json`, which also retains the legacy top-level fields for the primary platform.
+- If you've never set "Remote terminal access" (`remoteAccess`), binding turns it on: session terminals, the terminal button on cards, and webhook addresses switch to platform links. To go back to local links, turn it off in the Dashboard under General → Access; see [Global Settings](/en/global-settings).
+
+## Self-hosting
+
+The platform is a Go backend with a React frontend. It needs MongoDB, plus Redis when you run several replicas.
+
+- **Try it locally**: clone the repository, run `docker compose up --build`, and open `http://localhost:8080`. MongoDB starts alongside it, and sign-in uses a development identity (`DEV_LOGIN`), so no Lark app is needed.
+- **Production** needs:
+  - a Lark custom app with the redirect URL set to `<platform-url>/auth/callback`;
+  - DNS records and TLS certificates for the root domain and the `*.<root-domain>` wildcard, which machine subdomains use;
+  - an ingress gateway that passes WebSockets through, with a long idle timeout (the control tunnel is a long-lived connection).
+
+You can build an image with the repository's `Dockerfile`. Environment variables and full instructions are in the [repository README](https://github.com/botmux-ai/botmux-platform#readme).
+
+## Links
+
+- Source, deployment guide, and issues: [github.com/botmux-ai/botmux-platform](https://github.com/botmux-ai/botmux-platform)
+- Releases: [Releases](https://github.com/botmux-ai/botmux-platform/releases)

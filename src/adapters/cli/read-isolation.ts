@@ -21,12 +21,22 @@
  */
 
 import { createHash } from 'node:crypto';
+import { openSync, closeSync, ftruncateSync, writeSync, fsyncSync, fchmodSync, readFileSync, unlinkSync, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, constants as fsConstants } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { withFileLockSync } from '../../utils/file-lock.js';
 import type { SessionProbe } from '../backend/types.js';
 import {
   DEVICE_AUTHORITY_DIRECTORY,
   DEVICE_CREDENTIAL_FILE,
   DEVICE_ENROLLMENT_JOURNAL_FILE,
 } from '../../platform/device-paths.js';
+import {
+  QODER_CONFIG_DIR_ENV,
+  buildQoderIsolatedEnv,
+  hostQoderConfigDir,
+  isolatedQoderConfigDir,
+  resolveQoderBinCarveOutPath,
+} from '../../services/qoder-isolated-home.js';
 
 /** Normalize a path for the deny/allow lists: require ABSOLUTE, strip trailing
  *  slashes, reject `..` traversal. Returns null for anything unusable so the
@@ -59,6 +69,122 @@ export function sendCredFilePath(sessionDataDir: string, appId: string): string 
   return `${botHomePath(botmuxHome, appId)}/send-cred.json`;
 }
 
+function writeAllSync(fd: number, body: Buffer): void {
+  let offset = 0;
+  while (offset < body.length) {
+    const written = writeSync(fd, body, offset, body.length - offset, offset);
+    if (written <= 0) throw new Error('Zero-byte write while updating send-cred');
+    offset += written;
+  }
+}
+
+function writeSendCredFileUnlocked(path: string, json: string): void {
+  const existed = existsSync(path);
+  // O_RDWR lets us retain the previous bytes for rollback without a second
+  // path lookup. O_NOFOLLOW keeps a planted BOT_HOME symlink out of the host.
+  const fd = openSync(path, fsConstants.O_RDWR | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+  let previous = '';
+  try {
+    try { previous = readFileSync(fd, 'utf8'); } catch { /* newly created */ }
+    if (previous === json) return;
+    const next = Buffer.from(json, 'utf8');
+    try {
+      ftruncateSync(fd, 0);
+      writeAllSync(fd, next);
+      fsyncSync(fd);
+      fchmodSync(fd, 0o600);
+    } catch (error) {
+      // A short/failed write must not leave a new partial credential behind.
+      // Roll back within the same lock and descriptor, best effort.
+      try {
+        if (existed) {
+          ftruncateSync(fd, 0);
+          if (previous) writeAllSync(fd, Buffer.from(previous, 'utf8'));
+          fsyncSync(fd);
+        } else {
+          unlinkSync(path);
+        }
+      } catch { /* preserve the original failure */ }
+      throw error;
+    }
+  } finally { closeSync(fd); }
+}
+
+/** Host-private lock target for one credential. Unlike a BOT_HOME sibling,
+ *  this directory is never a sandbox writable grant or a deny-mask mountpoint.
+ *  Hashing keeps custom app ids/paths from selecting another credential's lock. */
+export function sendCredUpdateLockTarget(dataDir: string, credPath: string): string {
+  let canonical = credPath;
+  try { canonical = join(realpathSync(dirname(credPath)), basename(credPath)); } catch { /* parent not created yet */ }
+  const key = createHash('sha256').update(canonical).digest('hex').slice(0, 32);
+  return join(dataDir, 'send-cred-locks', key);
+}
+
+function withSendCredWriteLock<T>(path: string, lockTarget: string | undefined, fn: () => T): T {
+  if (!lockTarget) return withFileLockSync(path, fn);
+  mkdirSync(dirname(lockTarget), { recursive: true, mode: 0o700 });
+  return withFileLockSync(lockTarget, fn);
+}
+
+/**
+ * Write `send-cred.json` IN PLACE (never temp file + rename). A running Linux
+ * sandbox masks this path with a mount attached to the directory entry; a
+ * rename would swap in a fresh inode under the same name and the live pane
+ * would read the new, unmasked file. A temp sibling would also sit readable in
+ * BOT_HOME for a moment. Cross-process writers are serialized, every byte is
+ * written, and a failed update rolls back to the old bytes when possible.
+ */
+export function writeSendCredFile(path: string, json: string, lockTarget?: string): void {
+  withSendCredWriteLock(path, lockTarget, () => writeSendCredFileUnlocked(path, json));
+}
+
+/** A sandboxed worker's write of its own bot's send-cred.json (in place, under
+ *  the host-private lock — see writeSendCredFile). The file is per BOT, not per
+ *  session: a worker that carries no secret (HTTP-virtual / apiOnly session, see
+ *  larkTransportEnabled) must leave it alone, or it erases the secret a live
+ *  transport session of the same bot still sends with. Such a worker's sandbox
+ *  is denied this file anyway. */
+export function writeWorkerSendCred(sessionDataDir: string, cred: {
+  larkAppId: string; larkAppSecret?: string; brand?: string; apiOnly?: boolean; feedback?: unknown;
+}): void {
+  if (!cred.larkAppSecret?.trim()) return;
+  const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
+  mkdirSync(dirname(credPath), { recursive: true });
+  writeSendCredFile(credPath, JSON.stringify(cred), sendCredUpdateLockTarget(sessionDataDir, credPath));
+}
+
+/** Serialize the feedback read-modify-write with worker writes to the same
+ *  credential. Reading outside this lock could overwrite a concurrent update. */
+export function updateSendCredFile(
+  path: string,
+  update: (cred: Record<string, unknown>) => Record<string, unknown>,
+  lockTarget?: string,
+): void {
+  withSendCredWriteLock(path, lockTarget, () => {
+    const cred = readSendCredJsonWithRetry(path);
+    if (!cred) throw new Error(`send-cred is missing or invalid: ${path}`);
+    writeSendCredFileUnlocked(path, JSON.stringify(update(cred)));
+  });
+}
+
+/** Read one complete credential object. In-place updates are serialized, but a
+ *  reader does not take the write lock; retry only a torn JSON parse briefly.
+ *  Filesystem denials (EPERM/EACCES/ENOENT) and valid non-object JSON return
+ *  immediately, so a withheld credential never turns into a retry loop. */
+export function readSendCredJsonWithRetry(path: string): Record<string, unknown> | undefined {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      return parsed as Record<string, unknown>;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) || attempt === 4) return undefined;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (attempt + 1));
+    }
+  }
+  return undefined;
+}
+
 /** A Feishu app id is safe to use as a path segment. Enforced because appId is
  *  concatenated into BOT_HOME (and its send-cred.json) / sessions-<appId>.json paths and
  *  into Seatbelt allow rules — a `/` or `..` (from a hand-edited bots.json) would
@@ -82,7 +208,8 @@ export function botHomePath(botmuxHome: string, appId: string): string {
 }
 
 /** Whether a worker can redirect CLI data into BOT_HOME for this session.
- * A forced per-bot home (currently Codex `codexAuthSync=isolated`) is separate
+ * A forced per-bot home (Codex `codexAuthSync=isolated`, or a Claude bot's
+ * `credentialsSourceDir`) is separate
  * from the OS sandbox: it changes CLI state ownership without implying file
  * read/write confinement. */
 export function shouldRedirectCliData(input: {
@@ -114,12 +241,537 @@ export function buildCliExecutableReadCarveOuts(input: {
   cliId: string;
   resolvedBin: string;
 }): string[] {
-  if (input.cliId !== 'codex') return [];
   const h = input.homeDir.replace(/\/+$/, '');
   const bin = normalizeIsolationPath(input.resolvedBin);
-  const standaloneRoot = `${h}/.codex/packages/standalone`;
-  if (!bin || (bin !== standaloneRoot && !bin.startsWith(`${standaloneRoot}/`))) return [];
-  return [standaloneRoot];
+  if (!bin) return [];
+  if (input.cliId === 'codex') {
+    const standaloneRoot = `${h}/.codex/packages/standalone`;
+    if (bin !== standaloneRoot && !bin.startsWith(`${standaloneRoot}/`)) return [];
+    return [standaloneRoot];
+  }
+  if (input.cliId === 'qodercli') {
+    const qoderBinRoot = `${h}/.qoder/bin`;
+    if (!bin.startsWith(`${qoderBinRoot}/`)) return [];
+    return [qoderBinRoot];
+  }
+  return [];
+}
+
+function canonicalizePathOrNearest(p: string): string | null {
+  if (!p || !p.trim()) return null;
+  const abs = resolve(p);
+  try {
+    return normalizeIsolationPath(realpathSync(abs));
+  } catch {
+    const tail: string[] = [];
+    let current = abs;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) return normalizeIsolationPath(abs);
+      tail.unshift(basename(current));
+      current = parent;
+      try {
+        return normalizeIsolationPath(join(realpathSync(current), ...tail));
+      } catch {
+        // Walk up to the deepest existing ancestor.
+      }
+    }
+  }
+}
+
+/**
+ * Reject Qoder host-root layouts that cannot be masked without either dropping
+ * the deny (filesystem root) or masking the project itself (host root equals
+ * or contains workingDir). A host root BELOW workingDir is the intentional
+ * white-in-black layout (default ~/.qoder under workingDir=~) and stays valid.
+ * Both lexical and canonical paths are checked so a symlink cannot turn into a
+ * filesystem root or working-dir ancestor after the lexical check.
+ */
+export function assertQoderReadIsolationLayout(input: {
+  hostQoderDir: string;
+  workingDir?: string;
+}): void {
+  const rawHost = input.hostQoderDir.trim();
+  if (!rawHost) {
+    throw new Error('[read-isolation] QODER_CONFIG_DIR must name a non-root directory');
+  }
+  const hostAbs = resolve(rawHost);
+  const refuse = (detail: string): never => {
+    throw new Error(`[read-isolation] refusing Qoder read-isolation layout: ${detail}`);
+  };
+  if (dirname(hostAbs) === hostAbs) {
+    refuse(`QODER_CONFIG_DIR=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
+  }
+
+  let realHost: string | undefined;
+  try { realHost = realpathSync(hostAbs); } catch { /* nearest-ancestor fallback below */ }
+  if (realHost && dirname(realHost) === realHost) {
+    refuse(`QODER_CONFIG_DIR resolves to filesystem root ${JSON.stringify(realHost)}`);
+  }
+  const host = canonicalizePathOrNearest(hostAbs) ?? realHost ?? hostAbs;
+  if (input.workingDir === undefined) return;
+
+  const workAbs = resolve(input.workingDir);
+  const work = canonicalizePathOrNearest(workAbs) ?? workAbs;
+  if (work === host || work.startsWith(`${host}/`)) {
+    refuse(
+      `QODER_CONFIG_DIR=${JSON.stringify(host)} equals or contains workingDir ${JSON.stringify(work)}; `
+      + 'masking it would hide the project. Move the Qoder host config below the working dir or outside it',
+    );
+  }
+}
+
+export interface QoderReadIsolationPlan {
+  /** Canonical per-bot Qoder config directory (`<BOT_HOME>/qoder`). */
+  isolatedConfigDir: string;
+  /** Spawn environment override (`{ QODER_CONFIG_DIR: isolatedConfigDir }`). */
+  env: Record<string, string>;
+  /** Canonical host `~/.qoder` directory to mask on Linux bwrap & macOS Seatbelt. */
+  hostQoderDir: string | null;
+  /** Verified read-only `<canonicalHostQoder>/bin` carve-out path, or `null`. */
+  binCarveOutPath: string | null;
+  /** Host paths to deny under both Linux bwrap and macOS Seatbelt. */
+  denyPaths: string[];
+  /** Verified read-only executable carve-outs beneath `hostQoderDir`. */
+  readOnlyCarveOutPaths: string[];
+}
+
+/**
+ * Resolve the per-bot Qoder read-isolation plan:
+ * - redirects `QODER_CONFIG_DIR` to `<BOT_HOME>/qoder` (canonicalized),
+ * - masks the canonical host `~/.qoder` directory, and
+ * - calls `resolveQoderBinCarveOutPath(rawQoderBin, hostQoderDir)` so a host
+ *   `qodercli` binary installed inside `~/.qoder/bin/...` stays executable
+ *   read-only while `.auth/`, `projects/`, `settings.json`, and `history.jsonl`
+ *   remain 100% invisible.
+ */
+export function resolveQoderReadIsolationPlan(input: {
+  botHome: string;
+  hostQoderDir?: string;
+  rawQoderBin?: string;
+}): QoderReadIsolationPlan {
+  const rawIsolated = isolatedQoderConfigDir(input.botHome);
+  const isolatedConfigDir = canonicalizePathOrNearest(rawIsolated) ?? rawIsolated;
+  const rawHostQoder = input.hostQoderDir ?? hostQoderConfigDir();
+  assertQoderReadIsolationLayout({ hostQoderDir: rawHostQoder });
+  const absHostQoder = rawHostQoder.trim() ? resolve(rawHostQoder) : '';
+  const canonicalHostQoder = canonicalizePathOrNearest(rawHostQoder);
+  // If host `~/.qoder` itself is a symlink (e.g. dotfiles symlink to another dir),
+  // also deny the parent-canonicalized symlink path under `$HOME` so a broad
+  // `workingDir=~` grant cannot unlink/replace the host symlink.
+  const canonicalHostQoderParent = absHostQoder
+    ? canonicalizePathOrNearest(dirname(absHostQoder))
+    : null;
+  const hostQoderLinkPath = canonicalHostQoderParent && absHostQoder
+    ? normalizeIsolationPath(join(canonicalHostQoderParent, basename(absHostQoder)))
+    : null;
+  const denyPaths = dedupe(
+    [canonicalHostQoder, hostQoderLinkPath].filter((p): p is string => !!p),
+  );
+  const binCarveOutPath = input.rawQoderBin
+    ? resolveQoderBinCarveOutPath(input.rawQoderBin, rawHostQoder)
+    : null;
+  const normalizedCarveOut = binCarveOutPath ? normalizeIsolationPath(binCarveOutPath) : null;
+  const verifiedCarveOut = canonicalHostQoder
+    && normalizedCarveOut
+    && normalizedCarveOut.startsWith(`${canonicalHostQoder}/`)
+    ? normalizedCarveOut
+    : null;
+
+  return {
+    isolatedConfigDir,
+    env: buildQoderIsolatedEnv(isolatedConfigDir),
+    hostQoderDir: canonicalHostQoder,
+    binCarveOutPath: verifiedCarveOut,
+    denyPaths,
+    readOnlyCarveOutPaths: verifiedCarveOut ? [verifiedCarveOut] : [],
+  };
+}
+
+/**
+ * Emit Linux `bwrap` isolation arguments for Qoder CLI:
+ * masks host `~/.qoder` with `--tmpfs` FIRST, selectively re-binds ONLY the
+ * verified `~/.qoder/bin` carve-out read-only STRICTLY AFTER the `--tmpfs`
+ * mask, re-seals the `~/.qoder` tmpfs read-only (`--remount-ro`), and sets
+ * `QODER_CONFIG_DIR=<BOT_HOME>/qoder`.
+ */
+export function buildQoderBwrapIsolationArgs(
+  plan: Pick<QoderReadIsolationPlan, 'isolatedConfigDir' | 'hostQoderDir' | 'binCarveOutPath'>,
+): string[] {
+  const args: string[] = [];
+  const host = plan.hostQoderDir ? normalizeIsolationPath(plan.hostQoderDir) : null;
+  const carve = plan.binCarveOutPath ? normalizeIsolationPath(plan.binCarveOutPath) : null;
+  if (host) {
+    args.push('--tmpfs', host);
+    if (carve && carve.startsWith(`${host}/`)) {
+      args.push('--ro-bind', carve, carve);
+    }
+    args.push('--remount-ro', host);
+  }
+  const isolated = normalizeIsolationPath(plan.isolatedConfigDir) ?? plan.isolatedConfigDir;
+  args.push('--setenv', QODER_CONFIG_DIR_ENV, isolated);
+  return args;
+}
+
+/**
+ * Emit macOS Seatbelt rules for Qoder CLI read isolation (last-match-wins):
+ * denies read+write of host `~/.qoder`, then when `binCarveOutPath` is present
+ * grants literal metadata traversal on host `~/.qoder` plus read+exec-only
+ * access on `<canonicalHostQoder>/bin`.
+ */
+export function buildQoderSeatbeltRules(
+  plan: Pick<QoderReadIsolationPlan, 'hostQoderDir' | 'binCarveOutPath'>,
+): string[] {
+  const normalizedHost = plan.hostQoderDir ? normalizeIsolationPath(plan.hostQoderDir) : null;
+  if (!normalizedHost) return [];
+  const normalizedCarve = plan.binCarveOutPath ? normalizeIsolationPath(plan.binCarveOutPath) : null;
+  const esc = (p: string) => p.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const host = esc(normalizedHost);
+  const rules = [`(deny file-read* file-write* (subpath "${host}"))`];
+  if (normalizedCarve && normalizedCarve.startsWith(`${normalizedHost}/`)) {
+    const carve = esc(normalizedCarve);
+    rules.push(`(allow file-read-metadata (literal "${host}"))`);
+    rules.push(`(allow file-read* process-exec* (subpath "${carve}"))`);
+    rules.push(`(deny file-write* (subpath "${carve}"))`);
+  }
+  return rules;
+}
+
+/**
+ * Whether the Qoder read-isolation REDIRECT is enabled on this platform.
+ * Qoder's per-bot home provisioning pins directories through Linux
+ * `/proc/self/fd` descriptors (see `services/qoder-isolated-home.ts`
+ * `openPinnedDirectory`); the Darwin anchor is not implemented and
+ * provisioning fails closed there. Until the macOS path is implemented and
+ * verified on a Mac, the Qoder redirect is Linux-only — on Darwin Qoder keeps
+ * the released generic-sandbox behavior instead of crashing at provisioning.
+ * The Seatbelt rule builders above stay platform-pure and are tested so the
+ * Darwin enablement is a gate flip plus the anchor work. Other CLIs are
+ * unaffected.
+ */
+export function qoderReadIsolationRedirectSupported(cliId: string, platform: NodeJS.Platform): boolean {
+  return cliId !== 'qodercli' || platform === 'linux';
+}
+
+/**
+ * Compose the deny/carve sets for a Qoder spawn when the operator's effective
+ * `QODER_CONFIG_DIR` (a custom host root) differs from the default `~/.qoder`.
+ * Both roots are masked, and the verified read-only `bin` carve is resolved
+ * against each root: the qoder binary may be installed under the default
+ * `~/.qoder/bin` while the config/data root is customized. Deduped; the worker
+ * consumes only the two path arrays.
+ */
+export function resolveQoderSpawnIsolationRoots(input: {
+  botHome: string;
+  hostQoderDir: string;
+  defaultHostQoderDir: string;
+  rawQoderBin?: string;
+}): { denyPaths: string[]; readOnlyCarveOutPaths: string[] } {
+  const plans = [
+    resolveQoderReadIsolationPlan({
+      botHome: input.botHome,
+      hostQoderDir: input.hostQoderDir,
+      rawQoderBin: input.rawQoderBin,
+    }),
+    resolveQoderReadIsolationPlan({
+      botHome: input.botHome,
+      hostQoderDir: input.defaultHostQoderDir,
+      rawQoderBin: input.rawQoderBin,
+    }),
+  ];
+  return {
+    denyPaths: [...new Set(plans.flatMap(plan => plan.denyPaths))],
+    readOnlyCarveOutPaths: [...new Set(plans.flatMap(plan => plan.readOnlyCarveOutPaths))],
+  };
+}
+
+const MAX_ISOLATION_SYMLINK_HOPS = 40;
+
+/**
+ * Resolve `rawPath` through symlinks with KERNEL-style `..` semantics,
+ * without throwing when the final path does not exist (the deepest existing
+ * resolved prefix is kept and the non-existent tail appended). Unlike
+ * `path.resolve`, a `..` inside a symlink target is applied AFTER the
+ * target's own symlink components are expanded — e.g. a link
+ * `HOME/.atomcode -> links/../atomcode` with `HOME/links -> /srv/dotfiles/config`
+ * resolves to `/srv/dotfiles/atomcode`, not the lexically folded
+ * `HOME/atomcode`. Follows dangling symlinks (their target components are
+ * expanded too), and refuses symlink loops / excessive hops. Returns null
+ * only for blank input; callers fall back to the lexical path.
+ */
+export function resolvePathThroughSymlinksOrNearest(rawPath: string, label: string): string | null {
+  if (!rawPath || !rawPath.trim()) return null;
+  const startSegments = rawPath.startsWith('/')
+    ? rawPath.split('/').filter(Boolean)
+    : [...process.cwd().split('/').filter(Boolean), ...rawPath.split('/').filter(Boolean)];
+  // Segment work queue. `canonical` is the realpath of the resolved existing
+  // directory prefix ('' = filesystem root). `..` pops that prefix, matching
+  // kernel path walking after symlink expansion.
+  let queue = startSegments;
+  let canonical = '';
+  let symlinkHops = 0;
+  let steps = 0;
+  while (queue.length > 0) {
+    if (++steps > 20_000) {
+      throw new Error(`[read-isolation] refusing ${label}: path resolution did not converge at ${JSON.stringify(rawPath)}`);
+    }
+    const seg = queue.shift()!;
+    if (seg === '.') continue;
+    if (seg === '..') {
+      canonical = canonical ? dirname(canonical) : '';
+      continue;
+    }
+    const candidate = join(canonical || '/', seg);
+    let st: ReturnType<typeof lstatSync> | undefined;
+    try {
+      st = lstatSync(candidate);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
+        throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(candidate)}`);
+      }
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        // This component (or a file parent) cannot be looked up: the remaining
+        // segments are a non-existent/lexical tail under the resolved prefix.
+        const combined = join(canonical || '/', seg, ...queue);
+        return dirname(combined) === combined ? combined : (normalizeIsolationPath(combined) ?? combined);
+      }
+      // Other stat errors (EACCES, …): fall back to the lexical nearest path.
+      return canonicalizePathOrNearest(candidate);
+    }
+    if (st.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > MAX_ISOLATION_SYMLINK_HOPS) {
+        throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(candidate)}`);
+      }
+      const target = readlinkSync(candidate);
+      const targetSegments = target.split('/').filter(part => part.length > 0);
+      if (target.startsWith('/')) {
+        // An absolute target restarts the walk at the filesystem root.
+        canonical = '';
+        queue = [...targetSegments, ...queue];
+      } else {
+        // A relative target is resolved against the current resolved directory;
+        // its own `..` segments are processed by the same component walk.
+        queue = [...targetSegments, ...queue];
+      }
+      continue;
+    }
+    // Existing non-symlink component: advance the canonical real prefix.
+    try {
+      canonical = realpathSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+        throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(candidate)}`);
+      }
+      canonical = candidate;
+    }
+  }
+  const resolved = canonical || '/';
+  return dirname(resolved) === resolved ? resolved : (normalizeIsolationPath(resolved) ?? resolved);
+}
+
+function pathCovers(ancestor: string, descendant: string): boolean {
+  return descendant === ancestor || descendant.startsWith(`${ancestor}/`);
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return pathCovers(a, b) || pathCovers(b, a);
+}
+
+/**
+ * Reject AtomCode host-root layouts that cannot be safely denied without either
+ * dropping the deny (filesystem root), hiding the project (host root equals or
+ * contains workingDir), or colliding with the bot's isolated AtomCode home
+ * (host root equals, contains, or is contained by isolatedAtomcodeDir).
+ * A host root BELOW workingDir is the intentional white-in-black layout
+ * (default `~/.atomcode` under `workingDir=~`) and stays valid.
+ * Both lexical and symlink-resolved canonical paths (including dangling
+ * symlinks) are checked so a symlink cannot escape into `/`, `workingDir`, or
+ * `isolatedAtomcodeDir`.
+ */
+export function assertAtomcodeReadIsolationLayout(input: {
+  hostAtomcodeDir: string;
+  workingDir?: string;
+  isolatedAtomcodeDir?: string;
+}): void {
+  const label = 'AtomCode read-isolation layout';
+  const rawHost = input.hostAtomcodeDir.trim();
+  if (!rawHost) {
+    throw new Error('[read-isolation] ATOMCODE_HOME must name a non-root directory');
+  }
+  const refuse = (detail: string): never => {
+    throw new Error(`[read-isolation] refusing ${label}: ${detail}`);
+  };
+  const hostAbs = resolve(rawHost);
+  if (dirname(hostAbs) === hostAbs) {
+    refuse(`ATOMCODE_HOME=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
+  }
+
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(hostAbs, label) ?? hostAbs;
+  if (dirname(canonicalHost) === canonicalHost) {
+    refuse(`ATOMCODE_HOME resolves to filesystem root ${JSON.stringify(canonicalHost)}`);
+  }
+
+  const canonicalHostParent = resolvePathThroughSymlinksOrNearest(dirname(hostAbs), label);
+  const hostLinkPath = canonicalHostParent
+    ? normalizeIsolationPath(join(canonicalHostParent, basename(hostAbs)))
+    : null;
+  if (hostLinkPath && dirname(hostLinkPath) === hostLinkPath) {
+    refuse(`ATOMCODE_HOME resolves to filesystem root ${JSON.stringify(hostLinkPath)}`);
+  }
+
+  if (input.workingDir !== undefined) {
+    const workAbs = resolve(input.workingDir);
+    const canonicalWork = resolvePathThroughSymlinksOrNearest(workAbs, label) ?? workAbs;
+    if (
+      pathCovers(hostAbs, workAbs)
+      || pathCovers(canonicalHost, canonicalWork)
+      || (hostLinkPath !== null && pathCovers(hostLinkPath, canonicalWork))
+    ) {
+      refuse(
+        `ATOMCODE_HOME=${JSON.stringify(canonicalHost)} equals or contains workingDir ${JSON.stringify(canonicalWork)}; `
+        + 'masking it would hide the project. Move the AtomCode host data dir below the working dir or outside it',
+      );
+    }
+  }
+
+  if (input.isolatedAtomcodeDir !== undefined) {
+    const rawIso = input.isolatedAtomcodeDir.trim();
+    if (rawIso) {
+      const isoAbs = resolve(rawIso);
+      const canonicalIso = resolvePathThroughSymlinksOrNearest(isoAbs, label) ?? isoAbs;
+      if (
+        pathsOverlap(hostAbs, isoAbs)
+        || pathsOverlap(canonicalHost, canonicalIso)
+        || (hostLinkPath !== null && pathsOverlap(hostLinkPath, canonicalIso))
+      ) {
+        refuse(
+          `ATOMCODE_HOME=${JSON.stringify(canonicalHost)} overlaps isolated AtomCode home ${JSON.stringify(canonicalIso)}; `
+          + 'masking the host root would break or expose per-bot isolation',
+        );
+      }
+    }
+  }
+}
+
+export interface AtomcodeReadIsolationPlan {
+  /** Canonical per-bot AtomCode home directory (`<BOT_HOME>/atomcode`). */
+  isolatedAtomcodeDir: string;
+  /** Canonical host AtomCode directory to mask on Linux bwrap & macOS Seatbelt. */
+  hostAtomcodeDir: string | null;
+  /** Host paths to deny under both Linux bwrap and macOS Seatbelt. */
+  denyPaths: string[];
+}
+
+/**
+ * Resolve the per-bot AtomCode read-isolation plan:
+ * - validates the host root against `/`, `workingDir`, and `<BOT_HOME>/atomcode`,
+ * - computes canonicalized and parent-canonicalized leaf deny paths (without
+ *   throwing when the host dir does not exist yet), so both a symlinked
+ *   `~/.atomcode` entry and its canonical target are denied under `bwrap` and
+ *   macOS Seatbelt while `<BOT_HOME>/atomcode` stays readable/writable.
+ */
+export function resolveAtomcodeReadIsolationPlan(input: {
+  botHome: string;
+  hostAtomcodeDir: string;
+  workingDir?: string;
+}): AtomcodeReadIsolationPlan {
+  const label = 'AtomCode read-isolation layout';
+  const rawIsolated = join(input.botHome, 'atomcode');
+  const isolatedAtomcodeDir = resolvePathThroughSymlinksOrNearest(rawIsolated, label) ?? rawIsolated;
+  assertAtomcodeReadIsolationLayout({
+    hostAtomcodeDir: input.hostAtomcodeDir,
+    workingDir: input.workingDir,
+    isolatedAtomcodeDir,
+  });
+  const absHost = resolve(input.hostAtomcodeDir.trim());
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(absHost, label);
+  const canonicalHostParent = resolvePathThroughSymlinksOrNearest(dirname(absHost), label);
+  const hostLinkPath = canonicalHostParent
+    ? normalizeIsolationPath(join(canonicalHostParent, basename(absHost)))
+    : null;
+  const denyPaths = dedupe(
+    [canonicalHost, hostLinkPath].filter((p): p is string => !!p),
+  );
+  return {
+    isolatedAtomcodeDir,
+    hostAtomcodeDir: canonicalHost,
+    denyPaths,
+  };
+}
+
+/**
+ * Compose the mandatory deny set for an AtomCode spawn when the operator's
+ * effective `ATOMCODE_HOME` (a custom host root) differs from the default
+ * `~/.atomcode`. Both roots are validated and masked under Linux bwrap and
+ * macOS Seatbelt; the bot's own `<BOT_HOME>/atomcode` is never denied.
+ */
+export function resolveAtomcodeSpawnIsolationRoots(input: {
+  botHome: string;
+  hostAtomcodeDir: string;
+  defaultHostAtomcodeDir: string;
+  workingDir?: string;
+}): { isolatedAtomcodeDir: string; denyPaths: string[] } {
+  const primary = resolveAtomcodeReadIsolationPlan({
+    botHome: input.botHome,
+    hostAtomcodeDir: input.hostAtomcodeDir,
+    workingDir: input.workingDir,
+  });
+  const fallback = resolveAtomcodeReadIsolationPlan({
+    botHome: input.botHome,
+    hostAtomcodeDir: input.defaultHostAtomcodeDir,
+    workingDir: input.workingDir,
+  });
+  return {
+    isolatedAtomcodeDir: primary.isolatedAtomcodeDir,
+    denyPaths: dedupe([...primary.denyPaths, ...fallback.denyPaths]),
+  };
+}
+
+/**
+ * Keep only deny paths that Linux bwrap can realize as a bind mask. A deny
+ * leaf that is itself a symlink cannot be masked with `--ro-bind`: bwrap
+ * resolves the leaf symlink while creating the mountpoint and fails with
+ * ENOENT when the target is not a mountpoint in the fresh tmpfs root
+ * (reproduced with a dotfiles symlink `~/.atomcode -> <dir outside HOME>`:
+ * `Can't create file at .../.atomcode: No such file or directory`).
+ * The canonical target entry in the same deny set seals the real content:
+ * when an exposed tree reaches the target it is masked directly; otherwise
+ * the absolute link dangles inside the namespace and deny-by-default hides
+ * it (verified with real bwrap: reads through both the link and the
+ * canonical path fail). Real directories and not-yet-existing paths are
+ * kept — the worker pre-creates their mountpoints. macOS Seatbelt consumes
+ * the full set as string rules and creates no mounts, so callers filter
+ * only on Linux.
+ */
+export function filterLinuxBwrapMaskPaths(paths: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const p of paths) {
+    try {
+      if (lstatSync(p).isSymbolicLink()) continue;
+    } catch {
+      // Absent leaf: directory-shaped mask; prepareDirectSandbox creates it.
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Remove user-supplied sandboxPaths ALLOW entries (readWrite/readOnly) that
+ * reopen a path inside a mandatory CLI host-root seal. The policy compiler
+ * resolves nested rules deepest-prefix-wins, so an explicit user grant on
+ * `~/.atomcode/auth.toml` or a `sessions/` subtree would otherwise host a
+ * nested bind through the root deny and expose the host credential (R2 P1).
+ * Ancestor grants (e.g. readWrite on the parent of the sealed root) are
+ * retained: the deeper seal deny still wins for the root itself.
+ */
+export function filterUserAllowPathsUnderSealRoots(
+  userPaths: readonly string[],
+  sealRoots: readonly string[],
+): string[] {
+  return userPaths.filter(p => !sealRoots.some(root => pathCovers(root, p)));
 }
 
 /** Host device-authority files must never be visible to a chat-driven CLI.
@@ -135,6 +787,7 @@ export const DEVICE_CREDENTIAL_ISOLATION_MARKER_BASENAME = '.device-credential-i
 function hostDeviceAuthorityPaths(root: string): string[] {
   return [
     `${root}/${DEVICE_AUTHORITY_DIRECTORY}`,
+    `${root}/antigravity-accounts`,
     ...HOST_DEVICE_CREDENTIAL_FILES.map(file => `${root}/${file}`),
   ];
 }
@@ -156,8 +809,9 @@ export function isCredentialIsolationReservedBasename(name: string): boolean {
 export function credentialIsolationRequired(input: {
   markerExists: boolean;
   deviceCredentialExists: boolean;
+  protectedHomePaths?: readonly string[];
 }): boolean {
-  return input.markerExists || input.deviceCredentialExists;
+  return input.markerExists || input.deviceCredentialExists || !!input.protectedHomePaths?.length;
 }
 
 export type CredentialOnlyIsolationGate =
@@ -168,10 +822,21 @@ export type CredentialOnlyIsolationGate =
   | { required: true; mode: 'blocked'; failClosedReason: string };
 
 /** Mandatory device-credential isolation is independent of the optional bot
- * sandbox toggle: once enrolled, every local child must be confined. */
+ * sandbox toggle: once enrolled, every local child must be confined.
+ *
+ * Threat model / known boundary: this isolation (credential-only included)
+ * keeps an agent from INADVERTENTLY reading device credentials. It is not a
+ * code-integrity boundary against a malicious agent. A credential-only pane
+ * has `/` writable, so it can modify this install's built CLI (`dist/cli.js`)
+ * and its dependencies; the host relay watcher re-executes that CLI outside
+ * the pane, and the daemon executes the same files on its next worker/CLI
+ * spawn. That held before the relay existed — the relay adds no capability.
+ * Code-integrity needs the full file sandbox (read-only install tree) or a
+ * remote backend. See docs/file-sandbox.md「仅凭据隔离」. */
 export function evaluateCredentialOnlyIsolationGate(input: {
   markerExists: boolean;
   deviceCredentialExists: boolean;
+  protectedHomePaths?: readonly string[];
   remoteBackend: boolean;
   platform: string;
   mechanismAvailable: boolean;
@@ -212,7 +877,10 @@ function escapeForRegex(p: string): string {
 
 /** Legacy credential-only Seatbelt/bwrap rule shape. Full fs-policy sessions
  * consume the same authority paths through buildFsPolicy instead. */
-export function buildCredentialIsolationRules(ctx: CredentialIsolationContext): {
+export function buildCredentialIsolationRules(
+  ctx: CredentialIsolationContext,
+  protectedPaths: readonly string[] = [],
+): {
   roots: string[];
   denyPaths: string[];
   denyRegexes: string[];
@@ -226,17 +894,21 @@ export function buildCredentialIsolationRules(ctx: CredentialIsolationContext): 
   const roots = dedupe([defaultBh, bh]);
   const credentialPaths = roots.flatMap(hostDeviceAuthorityPaths);
   const markerPath = `${defaultBh}/${DEVICE_CREDENTIAL_ISOLATION_MARKER_BASENAME}`;
+  const protectedHomePaths = dedupe(protectedPaths
+    .map(normalizeIsolationPath)
+    .filter((path): path is string => !!path && path.startsWith(`${h}/`)));
   const denyRegexes = roots.flatMap(root =>
     HOST_DEVICE_CREDENTIAL_FILES.map(file =>
       `^${escapeForRegex(root)}/${escapeForRegex(file)}(?:\\.|$)`));
   denyRegexes.push(
     `^${escapeForRegex(defaultBh)}/${escapeForRegex(DEVICE_CREDENTIAL_ISOLATION_MARKER_BASENAME)}(?:\\.|$)`,
+    ...protectedHomePaths.map(path => `^${escapeForRegex(path)}(?:\\.|$)`),
   );
   return {
     roots,
-    denyPaths: dedupe([...credentialPaths, markerPath]),
+    denyPaths: dedupe([...credentialPaths, markerPath, ...protectedHomePaths]),
     denyRegexes: dedupe(denyRegexes),
-    denyWritePaths: dedupe([...credentialPaths, markerPath]),
+    denyWritePaths: dedupe([...credentialPaths, markerPath, ...protectedHomePaths]),
     denyWriteRegexes: dedupe(denyRegexes),
     denyWriteLiterals: roots,
   };
@@ -365,7 +1037,47 @@ export function buildSeatbeltProfile(
 // Linux. Warm reattach would retain the old lexical env/mount namespace split.
 // 15 adds an inherited Linux seccomp isolation probe. Existing processes cannot
 // acquire it on warm reattach and must cold-spawn under the new contract.
-export const ISOLATION_PANE_MARKER_VERSION = 15;
+// 16 gives a Linux credential-only pane a read-WRITE relay outbox bind plus
+// BOTMUX_SEND_RELAY in its startup env. Inside that flavour `botmux send` had no
+// satisfiable authority: the inherited seccomp probe (and `--unshare-pid`) force
+// the read-isolated arm, whose data-root locator is never written on Linux AND
+// would be masked to /dev/null by this flavour's own `.dashboard-secret.*`
+// enumeration. A v15 pane carries neither the mount nor the env, so a warm
+// reattach would keep failing every send; it must cold-spawn once.
+// 17 adds BOTMUX_SEND_RELAY_SCOPE=send to the credential-only pane's wrapper env
+// (cmdDispatch routes by shape on it). A v16 pane never got it, so a warm
+// reattach would keep refusing the legacy --bot / --repo / --standby dispatch
+// forms; it must cold-spawn once.
+// 18 binds a sandboxed pane's OWN skill manifest (`skill-manifests/<sid>.json`)
+// and its per-session skill SNAPSHOT dir (`runtime-skills/<sid>/snapshot`),
+// read-only, at spawn time (`botmux skill show/read/resources` under
+// sandbox=true). Both are new mounts: a warm reattach keeps the v17 process with
+// its ORIGINAL mount set and skips skill generation, so such a pane could never
+// read either — it must cold-spawn once.
+// 19 adds whole-directory read/write masks for project attachment, source-grant
+// and import-outbox authority below dataDir. A credential-only pane launched
+// before those mounts must not warm-reattach and retain access to the new WAL.
+// 20 adds the host send relay to macOS Seatbelt oncall panes. A persistent pane
+// launched without that environment cannot acquire it during warm reattach.
+// 21 masks host-only `<DATA_DIR>/session-turns` (shared multi-bot `turns.sqlite`)
+// across credential-only and scratch panes. A persistent pane launched before
+// this version must cold-spawn once so it cannot retain unmasked read/write
+// access to other bots' and sessions' structured turns.
+// 22 enables read isolation for AtomCode (redirecting ATOMCODE_HOME/--data-dir
+// into BOT_HOME/atomcode and dropping host ~/.atomcode from authPaths). A
+// persistent sandboxed AtomCode pane launched before v22 mounted host
+// ~/.atomcode read-write and must cold-spawn once under the isolated contract.
+// 23 wires Qoder CLI read isolation (`QODER_CONFIG_DIR=<BOT_HOME>/qoder`),
+// masks host `~/.qoder`, and selectively carves out host `~/.qoder/bin`
+// read-only so symlinked qodercli binaries resolve while host `.auth`,
+// `projects`, and `settings.json` stay hidden. Persistent panes launched before
+// this version must cold-spawn once under the updated contract.
+// 24 pushes AtomCode's host roots (`~/.atomcode` and custom host ATOMCODE_HOME)
+// into `mandatoryDenyPaths` under both Linux bwrap and macOS Seatbelt so broad
+// `workingDir=~` or parent `sandboxPaths` grants can no longer expose host
+// `auth.toml` (including `refresh_token`), `sessions/`, `mcp.json`, or `logs/`.
+// Persistent AtomCode panes launched before v24 must cold-spawn once.
+export const ISOLATION_PANE_MARKER_VERSION = 24;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 
@@ -691,8 +1403,9 @@ export function isolatedPaneReattachSafe(
  *     capability/policy check runs on EVERY persistent backend — credential-only
  *     panes exist on zellij/herdr/zmx too, so this must NOT be tmux-scoped.
  *   · policy OFF migration arm: scoped to `noTransport && isolationCapableBackend`
- *     (only no-transport tmux was ever file-force-isolated by the removed rule).
- *     An ordinary transport chat / non-tmux backend is never subjected to the
+ *     (only no-transport tmux was ever file-force-isolated by the removed rule;
+ *     hc carries the same file sandbox, so it is held to the same proof).
+ *     An ordinary transport chat / other backend is never subjected to the
  *     tombstone requirement — no false kills — though a DEAD pane's stale
  *     provenance is still cleared so it cannot mislead a later decision.
  *
@@ -718,7 +1431,7 @@ export type PersistentPaneMigrationInput = {
    *  tmux/zellij/herdr/zmx alike. So the policy-ON capability check below is NOT
    *  scoped to tmux. */
   appliedIsolationCapabilities: readonly IsolationCapability[];
-  /** Backend can carry a FILE sandbox (tmux). Scopes ONLY the policy-off
+  /** Backend can carry a FILE sandbox (tmux, hc). Scopes ONLY the policy-off
    *  no-transport migration arm (the removed force-isolation rule only ever
    *  file-sandboxed tmux); policy-ON capability checks run on every backend. */
   isolationCapableBackend: boolean;
@@ -777,6 +1490,33 @@ export type PersistentPaneMigrationDecision =
    *  the guard is security-concerned; an ordinary transport chat with no provenance
    *  skips on `unknown` instead (no gratuitous start-failures on probe flakiness). */
   | { action: 'refuse-inconclusive-probe' };
+
+/**
+ * Break the cold-machine tie for the read-isolation pre-spawn gate.
+ *
+ * After a reboot /tmp is wiped, so the tmux socket file does not exist and the
+ * liveness probe reads 'unknown' (a connection-level error is deliberately
+ * never 'missing' — #962). evaluatePersistentPaneMigration fail-closes on
+ * 'unknown', the refused session never starts a tmux server, and so every
+ * isolated session on the machine is refused until something unrelated starts
+ * one. Only here — not in the general probe that kill-verify / close / wake
+ * paths consume — an 'unknown' tmux probe is upgraded to 'missing' when the
+ * caller's cold-machine check (TmuxBackend.serverAbsentOnColdMachine) confirms the
+ * socket is gone AND no tmux process is visible. `exists` / `missing` and every
+ * non-tmux backend pass through untouched; the check is not even invoked then.
+ * hc needs no such tie-break: a core with neither a socket nor a holder answers
+ * 'missing' without hc being run, and hc starts any other core it cannot reach.
+ */
+export function resolveReadIsolationPaneProbe(
+  paneProbe: SessionProbe,
+  backendType: string,
+  serverAbsentOnColdMachine: () => boolean,
+): { probe: SessionProbe; coldServerAbsent: boolean } {
+  if (paneProbe !== 'unknown' || backendType !== 'tmux') return { probe: paneProbe, coldServerAbsent: false };
+  let absent = false;
+  try { absent = serverAbsentOnColdMachine() === true; } catch { absent = false; }
+  return absent ? { probe: 'missing', coldServerAbsent: true } : { probe: 'unknown', coldServerAbsent: false };
+}
 
 export function evaluatePersistentPaneMigration(
   input: PersistentPaneMigrationInput,

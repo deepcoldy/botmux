@@ -3,7 +3,11 @@
  *
  * Run:  pnpm vitest run test/bot-registry.test.ts
  */
+// Must stay the first import: this file fakes node:fs, so refuse to run outside
+// the data-dir fence instead of touching live botmux data (see the helper).
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { resolve as resolvePath } from 'node:path';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -40,11 +44,21 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 // Mock node:fs so loadBotConfigs doesn't touch real disk.
 vi.mock('node:fs', async (importOriginal) => {
   const orig = await importOriginal<typeof import('node:fs')>();
+  const existsSync = vi.fn((_path: unknown) => false);
   return {
     ...orig,
-    existsSync: vi.fn(() => false),
+    existsSync,
     readFileSync: vi.fn(() => ''),
-    statSync: vi.fn(() => ({ mtimeMs: 0 })),
+    // The loader decides the default bots.json path with statSync(); keep it in
+    // step with whatever existsSync() a test scripts (absent → ENOENT).
+    statSync: vi.fn((path: unknown) => {
+      if (!existsSync(path)) throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${String(path)}'`), { code: 'ENOENT' });
+      return { mtimeMs: 0 };
+    }),
+    // Only consulted after stat said ENOENT/ENOTDIR (dangling-symlink check).
+    lstatSync: vi.fn((path: unknown) => {
+      throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${String(path)}'`), { code: 'ENOENT' });
+    }),
   };
 });
 
@@ -65,6 +79,56 @@ function makeCfg(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+describe('meeting inviter configuration', () => {
+  it.each([
+    [{}, undefined, undefined],
+    [{ inviterManagementEnabled: false }, false, undefined],
+    [{ inviterManagementEnabled: true, inviterManagementEnabledAt: 123 }, true, 123],
+    [{ inviterManagementEnabled: 'true', inviterManagementEnabledAt: '123' }, undefined, undefined],
+    [{ inviterManagementEnabled: 1, inviterManagementEnabledAt: -1 }, undefined, undefined],
+  ])('normalizes policy strictly without enabling old configurations: %#', async (vcMeetingAgent, enabled, epoch) => {
+    const mod = await freshImport();
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ vcMeetingAgent })]));
+    expect(config.vcMeetingAgent?.inviterManagementEnabled).toBe(enabled);
+    expect(config.vcMeetingAgent?.inviterManagementEnabledAt).toBe(epoch);
+  });
+});
+
+describe('voice configuration', () => {
+  it.each([
+    [{ volcengine: null }, { volcengine: null }],
+    [{ volcengine: { mode: 'typo' } }, { volcengine: null }],
+    [{ engine: 'volcengine', volcengine: { mode: 'agent-plan', apiKey: ' P ' } },
+      { engine: 'volcengine', volcengine: { mode: 'agent-plan', apiKey: 'P' } }],
+    [{ volcengine: { mode: 'standard' } }, { volcengine: { mode: 'standard' } }],
+    [{ rate: 1.2 }, { rate: 1.2 }],
+    [{ speaker: 'custom' }, { speaker: 'custom' }],
+  ])('retains Volcengine denial and scalar overrides, row %#', async (voice, expected) => {
+    const mod = await freshImport();
+    const configs = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ voice })]));
+    expect(configs[0]?.voice).toEqual(expected);
+  });
+
+  it('preserves a MiniMax per-bot override', async () => {
+    const mod = await freshImport();
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([
+      makeCfg({
+        voice: {
+          engine: 'minimax',
+          speaker: 'voice-id',
+          minimax: { apiKey: 'key', model: 'speech-2.8-hd', region: 'cn' },
+        },
+      }),
+    ]));
+
+    expect(config.voice).toEqual({
+      engine: 'minimax',
+      speaker: 'voice-id',
+      minimax: { apiKey: 'key', model: 'speech-2.8-hd', region: 'cn' },
+    });
+  });
+});
 
 // ─── registerBot ──────────────────────────────────────────────────────────
 
@@ -136,6 +200,34 @@ describe('registerBot', () => {
     expect(state.nativeSubagentRuntimeState).toEqual({ status: 'absent' });
   });
 
+  it('hot-replaces SDK clients and switches WS only when the effective origin changes', () => {
+    const state = mod.registerBot(makeCfg({ openApiBaseUrl: 'https://open-api.example.com' }));
+    const switchDomain = vi.fn(() => true);
+    mod.registerLarkDomainConnection('app_test_001', { switchDomain });
+    switchDomain.mockClear();
+    const originalClient = state.client;
+    const originalUploadClient = state.uploadClient;
+
+    expect(mod.reloadBotOpenApiBaseUrl('app_test_001', 'https://open-api.example.com/')).toBe(false);
+    expect(state.client).toBe(originalClient);
+    expect(state.uploadClient).toBe(originalUploadClient);
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(mod.reloadBotOpenApiBaseUrl('app_test_001', 'https://open-api.example.com:8443/')).toBe(true);
+    expect(state.client).not.toBe(originalClient);
+    expect(state.uploadClient).not.toBe(originalUploadClient);
+    expect((state.client as any).opts.domain).toBe('https://open-api.example.com:8443');
+    expect((state.uploadClient as any).opts.domain).toBe('https://open-api.example.com:8443');
+    expect(switchDomain).toHaveBeenCalledExactlyOnceWith('https://open-api.example.com:8443');
+  });
+
+  it('preserves openApiBaseUrl through bots.json parsing', async () => {
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([
+      makeCfg({ openApiBaseUrl: 'https://open-api.example.com/' }),
+    ]));
+    expect(config.openApiBaseUrl).toBe('https://open-api.example.com/');
+  });
+
   it('should create a Lark Client with appId and appSecret', () => {
     const cfg = makeCfg();
     const state = mod.registerBot(cfg);
@@ -187,6 +279,78 @@ describe('registerBot', () => {
     const state = mod.registerBot(makeCfg({ brand: 'lark' }));
     const client = state.client as unknown as { opts: Record<string, unknown> };
     expect(client.opts.domain).toBe('https://open.larksuite.com');
+  });
+
+  it('uses clientAssertionProvider instead of appSecret when clientAssertion is configured', () => {
+    const cfg = makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    const state = mod.registerBot(cfg);
+    const client = state.client as unknown as { opts: Record<string, unknown> };
+    expect(client.opts.appSecret).toBeUndefined();
+    expect(client.opts.clientAssertionProvider).toBeDefined();
+    expect(state.config.clientAssertion?.command).toBe('printf');
+  });
+
+  it('allows bots.json entries to omit larkAppSecret when clientAssertion is configured', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_keyless', clientAssertion: { command: 'printf', args: ['assertion-token'] } },
+    ]));
+    expect(cfg.larkAppSecret).toBe('');
+    expect(cfg.clientAssertion?.command).toBe('printf');
+  });
+
+  it('supports the built-in TSP Lark clientAssertion provider config', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_tsp', clientAssertion: { tsp: { psm: 'test.service.psm' } } },
+    ]));
+    const state = mod.registerBot(cfg);
+    const client = state.client as unknown as { opts: Record<string, unknown> };
+    expect(client.opts.appSecret).toBeUndefined();
+    expect(client.opts.clientAssertionProvider).toBeDefined();
+    expect(state.config.clientAssertion?.tsp?.psm).toBe('test.service.psm');
+  });
+
+  it('rejects hot reload transport identity changes when clientAssertion changes and keeps the old client', () => {
+    const state = mod.registerBot(makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-one'] },
+    }));
+    const originalClient = mod.getBotClient('app_test_001');
+
+    expect(() => mod.hotReloadBotConfigSnapshot('app_test_001', {
+      ...state.config,
+      displayName: 'New display name',
+      clientAssertion: { command: 'printf', args: ['assertion-two'] },
+    })).toThrow('bot_config_reload_identity_changed');
+
+    expect(mod.getBotClient('app_test_001')).toBe(originalClient);
+    expect(mod.getBot('app_test_001').config.clientAssertion?.command).toBe('printf');
+    expect(mod.getBot('app_test_001').config.displayName).toBeUndefined();
+  });
+
+  it('rejects hot refresh to an effective custom origin for an assertion bot before replacing clients', () => {
+    // 先在干净 env 下注册官方域 assertion Bot（register 守卫按有效官方域放行）。
+    const state = mod.registerBot(makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-one'] },
+    }));
+    const originalClient = state.client;
+    const originalDomain = (originalClient as unknown as { opts: { domain: string } }).opts.domain;
+    expect(originalDomain).toBe('https://open.feishu.cn');
+
+    // 仅品牌 env 注入私有网关域（无 bot 级 base）：IPC reload 必须在改动 config/
+    // 替换 Client 之前按有效域拒绝，旧 client/domain/config 保持不变（R14 闭合要求 #2）。
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-custom.example.com');
+    expect(() => mod.reloadBotOpenApiBaseUrl('app_test_001', undefined))
+      .toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+
+    const after = mod.getBot('app_test_001');
+    expect(after.client).toBe(originalClient);
+    expect((after.client as unknown as { opts: { domain: string } }).opts.domain).toBe(originalDomain);
+    expect(after.config.openApiBaseUrl).toBeUndefined();
+    vi.unstubAllEnvs();
   });
 
   it('should set resolvedAllowedUsers from config.allowedUsers', () => {
@@ -270,6 +434,29 @@ describe('parseBotConfigsFromText — brand', () => {
     }
   });
 
+  it('keeps a positive-integer idleSuspendMinutes TTL', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', idleSuspendMinutes: 30 },
+    ]));
+    expect(cfg.idleSuspendMinutes).toBe(30);
+  });
+
+  it('leaves idleSuspendMinutes undefined (TTL disabled) when unset', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's' },
+    ]));
+    expect(cfg.idleSuspendMinutes).toBeUndefined();
+  });
+
+  it('drops 0 / negative / fractional / non-numeric idleSuspendMinutes to undefined', () => {
+    for (const bad of [0, -10, 2.5, '30', null] as const) {
+      const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: 'a', larkAppSecret: 's', idleSuspendMinutes: bad },
+      ]));
+      expect(cfg.idleSuspendMinutes).toBeUndefined();
+    }
+  });
+
   // allowArbitraryMention is a SAFETY switch (gates whether an agent may @
   // arbitrary group members via email). Default MUST be off, and only a literal
   // boolean `true` may turn it on — a mutation that flips normalization to
@@ -308,7 +495,10 @@ describe('parseBotConfigsFromText — brand', () => {
     const [valid] = mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'a', larkAppSecret: 's', sessionOwnerReminder: reminder },
     ]));
-    expect(valid.sessionOwnerReminder).toEqual(reminder);
+    expect(valid.sessionOwnerReminder).toEqual({
+      ...reminder,
+      quietHours: { enabled: false, start: '22:00', end: '09:00' },
+    });
 
     const [invalid] = mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'b', larkAppSecret: 's', sessionOwnerReminder: { ...reminder, intervalMinutes: 0 } },
@@ -413,7 +603,18 @@ describe('parseBotConfigsFromText — brand', () => {
     ]))).toThrow(/must exactly match cliRuntime\.executable/);
   });
 
-  it('rejects cliRuntime outside the plain Codex adapter contract', () => {
+  it('loads a named CodeM runtime with the Kimi adapter and exact path shadow', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'codem-runtime-app', larkAppSecret: 's', cliId: 'kimi',
+      cliPathOverride: '/opt/bin/codem-wrapper',
+      cliRuntime: { id: 'codem', displayName: 'CodeM', executable: '/opt/bin/codem-wrapper', update: { provider: 'none' } },
+    }]));
+    expect(cfg.cliId).toBe('kimi');
+    expect(cfg.cliRuntime).toMatchObject({ id: 'codem', displayName: 'CodeM', executable: '/opt/bin/codem-wrapper' });
+    expect(cfg.cliPathOverride).toBe('/opt/bin/codem-wrapper');
+  });
+
+  it('rejects cliRuntime outside supported adapter contracts', () => {
     const runtime = { id: 'vendor-codex', executable: 'vendor-codex' };
     expect(() => mod.parseBotConfigsFromText(JSON.stringify([{
       larkAppId: 'wrong-adapter-runtime-app',
@@ -428,6 +629,38 @@ describe('parseBotConfigsFromText — brand', () => {
       wrapperCli: 'gateway codex',
       cliRuntime: runtime,
     }]))).toThrow(/cannot be combined with wrapperCli/);
+  });
+
+  it('accepts Forge x TraeX only as a plain TraeX launch mode', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'forge-traex-app',
+      larkAppSecret: 's',
+      cliId: 'traex',
+      cliLaunchMode: 'forge-traex',
+    }]));
+    expect(cfg.cliId).toBe('traex');
+    expect(cfg.cliLaunchMode).toBe('forge-traex');
+
+    expect(() => mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'forge-wrong-cli-app',
+      larkAppSecret: 's',
+      cliId: 'codex',
+      cliLaunchMode: 'forge-traex',
+    }]))).toThrow(/supported only for cliId "traex"/);
+    expect(() => mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'forge-wrapper-app',
+      larkAppSecret: 's',
+      cliId: 'traex',
+      wrapperCli: 'aiden x traex',
+      cliLaunchMode: 'forge-traex',
+    }]))).toThrow(/cannot be combined with wrapperCli/);
+    expect(() => mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'forge-sandbox-app',
+      larkAppSecret: 's',
+      cliId: 'traex',
+      cliLaunchMode: 'forge-traex',
+      readIsolation: true,
+    }]))).toThrow(/sandbox or readIsolation/);
   });
 
   it('accepts existingAppServer on a Codex App bot but rejects unrelated CLIs', () => {
@@ -491,6 +724,51 @@ describe('parseBotConfigsFromText — brand', () => {
     expect(mod.effectiveBotDisplayName(state)).toBe('Claude');
     state.config.displayName = '小助手';
     expect(mod.effectiveBotDisplayName(state)).toBe('小助手');
+  });
+
+  it('retains strict auto-close opt-in across listener config reloads', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'listener-close', larkAppSecret: 's',
+      globalMessageListener: { enabled: true, prompt: 'global', autoCloseAfterCompletion: true },
+      groupMessageListenerOverrides: {
+        oc_custom: { mode: 'custom', listener: { enabled: true, prompt: 'custom', autoCloseAfterCompletion: false } },
+      },
+      messageListeners: { oc_legacy: { enabled: true, prompt: 'legacy', autoCloseAfterCompletion: 'true' } },
+    }]));
+    expect(cfg.globalMessageListener?.autoCloseAfterCompletion).toBe(true);
+    expect(cfg.groupMessageListenerOverrides?.oc_custom).toMatchObject({ mode: 'custom' });
+    const custom = cfg.groupMessageListenerOverrides?.oc_custom;
+    if (custom?.mode === 'custom') expect(custom.listener.autoCloseAfterCompletion).toBeUndefined();
+    expect(cfg.messageListeners?.oc_legacy.autoCloseAfterCompletion).toBeUndefined();
+  });
+
+  it('retains identity keyword semantics across global, custom and legacy config reloads', () => {
+    const listener = { enabled: true, prompt: 'triage', contentPolicy: { includeMentionedOpenIds: ['ou_member'], matchMode: 'all' } };
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      globalMessageListener: listener,
+      groupMessageListenerOverrides: { oc_custom: { mode: 'custom', listener } },
+      messageListeners: { oc_legacy: listener },
+    })]));
+    expect(cfg.globalMessageListener?.contentPolicy).toEqual(listener.contentPolicy);
+    expect(cfg.groupMessageListenerOverrides?.oc_custom).toMatchObject({ mode: 'custom', listener: { contentPolicy: listener.contentPolicy } });
+    expect(cfg.messageListeners?.oc_legacy.contentPolicy).toEqual(listener.contentPolicy);
+    const [invalid] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      globalMessageListener: { ...listener, contentPolicy: { includeKeywords: ['ask'], includeMentionedOpenIds: ['bad'], matchMode: 'all' } },
+    })]));
+    expect(invalid.globalMessageListener?.contentPolicy).toEqual({ includeKeywords: ['ask'], includeMentionedOpenIds: [], matchMode: 'all' });
+  });
+
+  it('retains exclusion-only filters across global, custom and legacy config reloads', () => {
+    const listener = { enabled: true, prompt: 'triage', contentPolicy: { excludeKeywords: [' 测试 ', '测试', 'RECOVERED'] } };
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      globalMessageListener: listener,
+      groupMessageListenerOverrides: { oc_custom: { mode: 'custom', listener } },
+      messageListeners: { oc_legacy: listener },
+    })]));
+    const contentPolicy = { excludeKeywords: ['测试', 'RECOVERED'] };
+    expect(cfg.globalMessageListener?.contentPolicy).toEqual(contentPolicy);
+    expect(cfg.groupMessageListenerOverrides?.oc_custom).toMatchObject({ mode: 'custom', listener: { contentPolicy } });
+    expect(cfg.messageListeners?.oc_legacy.contentPolicy).toEqual(contentPolicy);
   });
 
   it('normalizes per-chat messageListeners without enabling them by default', () => {
@@ -561,6 +839,12 @@ describe('parseBotConfigsFromText — brand', () => {
       ]));
       expect(cfg.startupCommands).toBeUndefined();
     }
+  });
+
+  it('preserves explicit false listener-policy overrides for future meetings', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'a', larkAppSecret: 's',
+      vcMeetingAgent: { listenerPolicy: { rawMessages: false, finalSummary: true, allowSummarySharing: false } } }]));
+    expect(cfg.vcMeetingAgent?.listenerPolicy).toEqual({ rawMessages: false, finalSummary: true, allowSummarySharing: false });
   });
 
   it('normalizes vcMeetingAgent.realtimeVoice without enabling it by default', () => {
@@ -1281,6 +1565,44 @@ describe('parseBotConfigsFromText — autoStartOnGroupJoinSeed', () => {
   });
 });
 
+describe('parseBotConfigsFromText — autoStartOnGroupJoinGateRequired', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+
+  beforeEach(async () => {
+    mod = await freshImport();
+  });
+
+  it('preserves only an explicit true', () => {
+    const [enabled] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', autoStartOnGroupJoinGateRequired: true },
+    ]));
+    expect(enabled.autoStartOnGroupJoinGateRequired).toBe(true);
+
+    const [disabled] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', autoStartOnGroupJoinGateRequired: false },
+    ]));
+    expect(disabled.autoStartOnGroupJoinGateRequired).toBeUndefined();
+  });
+});
+
+describe('parseBotConfigsFromText — autoStartOnGroupJoinAnchor', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+
+  beforeEach(async () => {
+    mod = await freshImport();
+  });
+
+  it('preserves only the non-default latest-message value', () => {
+    const parse = (value: unknown) => mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', autoStartOnGroupJoinAnchor: value },
+    ]))[0].autoStartOnGroupJoinAnchor;
+    expect(parse('latest-message')).toBe('latest-message');
+    expect(parse('reply-mode')).toBeUndefined();
+    expect(parse('latestMessage')).toBeUndefined();
+    expect(parse(true)).toBeUndefined();
+  });
+});
+
 describe('parseBotConfigsFromText — replyStyle', () => {
   let mod: Awaited<ReturnType<typeof freshImport>>;
 
@@ -1333,6 +1655,69 @@ describe('parseBotConfigsFromText — replyStyle', () => {
   });
 });
 
+describe('parseBotConfigsFromText — legacy envelopeInjection compatibility', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+
+  beforeEach(async () => {
+    mod = await freshImport();
+  });
+
+  it('compatibly ignores legacy auto, off, and invalid values without error', () => {
+    const [auto, unset, off, invalid] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'auto', larkAppSecret: 's', envelopeInjection: 'auto' },
+      { larkAppId: 'unset', larkAppSecret: 's' },
+      { larkAppId: 'off', larkAppSecret: 's', envelopeInjection: 'off' },
+      { larkAppId: 'invalid', larkAppSecret: 's', envelopeInjection: 'sideways' },
+    ]));
+
+    expect(auto.larkAppId).toBe('auto');
+    expect(unset.larkAppId).toBe('unset');
+    expect(off.larkAppId).toBe('off');
+    expect(invalid.larkAppId).toBe('invalid');
+    for (const cfg of [auto, unset, off, invalid]) {
+      expect(cfg).not.toHaveProperty('envelopeInjection');
+    }
+  });
+});
+
+describe('parseBotConfigsFromText — dshProfile cold read', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+
+  beforeEach(async () => {
+    mod = await freshImport();
+  });
+
+  it('trims valid dsh profiles, rejects unsafe names, and drops the field for other CLIs', () => {
+    const [dsh, invalid, otherCli] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'dsh', larkAppSecret: 's', cliId: 'dsh', dshProfile: '  custom_profile-1  ' },
+      { larkAppId: 'invalid', larkAppSecret: 's', cliId: 'dsh', dshProfile: '../outside' },
+      { larkAppId: 'other', larkAppSecret: 's', cliId: 'codex', dshProfile: 'custom' },
+    ]));
+
+    expect(dsh.dshProfile).toBe('custom_profile-1');
+    expect(invalid.dshProfile).toBeUndefined();
+    expect(otherCli.dshProfile).toBeUndefined();
+  });
+});
+
+describe('parseBotConfigsFromText — serviceTier cold read', () => {
+  it('keeps valid tiers only on codex-family CLIs and drops invalid values', async () => {
+    const mod = await freshImport();
+    const [tui, app, unset, invalid, nonCodex] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'tier-tui', larkAppSecret: 's', cliId: 'codex', serviceTier: 'priority' },
+      { larkAppId: 'tier-app', larkAppSecret: 's', cliId: 'codex-app', serviceTier: 'ultrafast' },
+      { larkAppId: 'tier-unset', larkAppSecret: 's', cliId: 'codex' },
+      { larkAppId: 'tier-invalid', larkAppSecret: 's', cliId: 'codex', serviceTier: 'flex' },
+      { larkAppId: 'tier-claude', larkAppSecret: 's', cliId: 'claude-code', serviceTier: 'priority' },
+    ]));
+    expect(tui.serviceTier).toBe('priority');
+    expect(app.serviceTier).toBe('ultrafast');
+    expect(unset.serviceTier).toBeUndefined();
+    expect(invalid.serviceTier).toBeUndefined();
+    expect(nonCodex.serviceTier).toBeUndefined();
+  });
+});
+
 // ─── parseBotConfigsFromText — apiOnly (core-only / headless) ──────────────
 
 describe('parseBotConfigsFromText — apiOnly', () => {
@@ -1376,7 +1761,7 @@ describe('parseBotConfigsFromText — apiOnly', () => {
     // Feishu bot with no secret is a misconfig, not a headless bot.
     expect(() => mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'app_normal' },
-    ]))).toThrow(/larkAppSecret is required/);
+    ]))).toThrow(/larkAppSecret or clientAssertion is required/);
   });
 
   it('still throws for an apiOnly bot missing larkAppId', () => {
@@ -1494,7 +1879,7 @@ describe('loadBotConfigs — core-only synthesis (BOTMUX_CORE_ONLY=1)', () => {
   let mod: Awaited<ReturnType<typeof freshImport>>;
   let fsMock: { existsSync: ReturnType<typeof vi.fn>; readFileSync: ReturnType<typeof vi.fn>; statSync: ReturnType<typeof vi.fn> };
   const saved: Record<string, string | undefined> = {};
-  const CORE_KEYS = ['BOTMUX_CORE_ONLY', 'BOTS_CONFIG', 'BOTMUX_API_ONLY_BOT', 'BOTMUX_CORE_CLI', 'BOTMUX_CORE_WORKING_DIR', 'BOTMUX_CORE_MODEL'];
+  const CORE_KEYS = ['BOTMUX_CORE_ONLY', 'BOTS_CONFIG', 'BOTMUX_API_ONLY_BOT', 'BOTMUX_CORE_CLI', 'BOTMUX_CORE_WORKING_DIR', 'BOTMUX_CORE_MODEL', 'BOTMUX_CORE_BACKEND'];
 
   beforeEach(async () => {
     mod = await freshImport();
@@ -1557,6 +1942,40 @@ describe('loadBotConfigs — core-only synthesis (BOTMUX_CORE_ONLY=1)', () => {
     const [cfg] = mod.loadBotConfigs();
     expect(cfg.larkAppId).toBe('local_riff');
     expect(cfg.cliId).toBe('codex-app');
+    expect(cfg.backendType).toBeUndefined();
+  });
+
+  it('applies an explicit core-only PTY backend without changing the default', () => {
+    fsMock.existsSync.mockReturnValue(false);
+    process.env.BOTMUX_CORE_ONLY = '1';
+    process.env.BOTMUX_CORE_BACKEND = 'pty';
+    const [cfg] = mod.loadBotConfigs();
+    expect(cfg.apiOnly).toBe(true);
+    expect(cfg.backendType).toBe('pty');
+  });
+
+  it('applies every backend a native gateway may select for its core', async () => {
+    // The WeCom managed core validates its backend against CORE_ONLY_BACKENDS
+    // and passes the choice through BOTMUX_CORE_BACKEND.
+    const { CORE_ONLY_BACKENDS } = await import('../src/core/core-only-bot-profile.js');
+    fsMock.existsSync.mockReturnValue(false);
+    process.env.BOTMUX_CORE_ONLY = '1';
+    for (const backend of CORE_ONLY_BACKENDS) {
+      process.env.BOTMUX_CORE_BACKEND = backend;
+      const [cfg] = mod.loadBotConfigs();
+      expect(cfg.backendType).toBe(backend);
+    }
+  });
+
+  it('rejects an invalid core-only backend instead of falling back to tmux', async () => {
+    const { CORE_ONLY_BACKENDS } = await import('../src/core/core-only-bot-profile.js');
+    fsMock.existsSync.mockReturnValue(false);
+    process.env.BOTMUX_CORE_ONLY = '1';
+    const nearMisses = CORE_ONLY_BACKENDS.flatMap(backend => [backend.toUpperCase(), ` ${backend}`]);
+    for (const backend of ['unknown', ...nearMisses]) {
+      process.env.BOTMUX_CORE_BACKEND = backend;
+      expect(() => mod.loadBotConfigs(), backend).toThrow(/BOTMUX_CORE_BACKEND/);
+    }
   });
 
   it('rejects a non-local_ synthetic id (identity must be a synthetic local slug)', () => {
@@ -1613,6 +2032,7 @@ describe('resolveBrandLabel — sandbox env-first (footer role name fix)', () =>
     app: process.env.BOTMUX_LARK_APP_ID,
     brand: process.env.BOTMUX_BRAND_LABEL,
     usageDisplay: process.env.BOTMUX_USAGE_DISPLAY,
+    showUsageQuota: process.env.BOTMUX_SHOW_USAGE_QUOTA,
     replyStyle: process.env.BOTMUX_REPLY_STYLE,
   };
   beforeEach(async () => { mod = await freshImport(); });
@@ -1623,6 +2043,8 @@ describe('resolveBrandLabel — sandbox env-first (footer role name fix)', () =>
     if (saved.brand === undefined) delete process.env.BOTMUX_BRAND_LABEL; else process.env.BOTMUX_BRAND_LABEL = saved.brand;
     if (saved.usageDisplay === undefined) delete process.env.BOTMUX_USAGE_DISPLAY;
     else process.env.BOTMUX_USAGE_DISPLAY = saved.usageDisplay;
+    if (saved.showUsageQuota === undefined) delete process.env.BOTMUX_SHOW_USAGE_QUOTA;
+    else process.env.BOTMUX_SHOW_USAGE_QUOTA = saved.showUsageQuota;
     if (saved.replyStyle === undefined) delete process.env.BOTMUX_REPLY_STYLE;
     else process.env.BOTMUX_REPLY_STYLE = saved.replyStyle;
   });
@@ -1688,6 +2110,25 @@ describe('resolveBrandLabel — sandbox env-first (footer role name fix)', () =>
     process.env.BOTMUX_USAGE_DISPLAY = 'off';
     mod.registerBot(makeCfg({ larkAppId: 'app_hot' }));
     expect(mod.resolveUsageDisplay('app_hot')).toBe('streaming');
+  });
+
+  it('resolves showUsageQuota from registry or own-bot sandbox env (default true)', () => {
+    expect(mod.resolveShowUsageQuota('app_default')).toBe(true);
+
+    mod.registerBot(makeCfg({ larkAppId: 'app_quota_off', showUsageQuota: false }));
+    expect(mod.resolveShowUsageQuota('app_quota_off')).toBe(false);
+
+    mod.registerBot(makeCfg({ larkAppId: 'app_quota_on' }));
+    expect(mod.resolveShowUsageQuota('app_quota_on')).toBe(true);
+
+    process.env.BOTMUX_LARK_APP_ID = 'app_sbx_quota';
+    process.env.BOTMUX_SHOW_USAGE_QUOTA = 'false';
+    expect(mod.resolveShowUsageQuota('app_sbx_quota')).toBe(false);
+    expect(mod.resolveShowUsageQuota('app_other_quota')).toBe(true);
+
+    // Live registry overrides a stale spawn env for the same app.
+    mod.registerBot(makeCfg({ larkAppId: 'app_sbx_quota' }));
+    expect(mod.resolveShowUsageQuota('app_sbx_quota')).toBe(true);
   });
 
   it('prefers the frozen replyStyle env for its own app but never leaks it across apps', () => {
@@ -1780,9 +2221,9 @@ describe('getAllBots', () => {
 });
 
 
-// ─── isChatOncallBoundForAnyBot ───────────────────────────────────────────
+// ─── findOncallChatForAnyBot ──────────────────────────────────────────────
 
-describe('isChatOncallBoundForAnyBot', () => {
+describe('findOncallChatForAnyBot', () => {
   let mod: Awaited<ReturnType<typeof freshImport>>;
   let fsMock: { existsSync: ReturnType<typeof vi.fn>; readFileSync: ReturnType<typeof vi.fn>; statSync: ReturnType<typeof vi.fn> };
 
@@ -1813,18 +2254,17 @@ describe('isChatOncallBoundForAnyBot', () => {
     mod.registerBot(configs[0]);
 
     expect(mod.findOncallChat('app_a', 'oc_oncall')).toBeUndefined();
-    expect(mod.isChatOncallBoundForAnyBot('oc_oncall')).toBe(true);
     expect(mod.findOncallChatForAnyBot('oc_oncall')).toEqual({ chatId: 'oc_oncall', workingDir: '/repo' });
-    expect(mod.isChatOncallBoundForAnyBot('oc_other')).toBe(false);
+    expect(mod.findOncallChatForAnyBot('oc_other')).toBeUndefined();
   });
 
   it('refreshes the sibling oncall cache when bots.json mtime changes', () => {
     process.env.BOTS_CONFIG = '/tmp/bots.json';
     fsMock.existsSync.mockReturnValue(true);
-    fsMock.statSync
-      .mockReturnValueOnce({ mtimeMs: 1 })
-      .mockReturnValueOnce({ mtimeMs: 2 })
-      .mockReturnValueOnce({ mtimeMs: 2 });
+    // Path resolution stats bots.json too, so drive the file's mtime as state
+    // rather than as a per-call sequence.
+    let mtimeMs = 1;
+    fsMock.statSync.mockImplementation(() => ({ mtimeMs }));
     fsMock.readFileSync.mockReturnValueOnce(JSON.stringify([{ larkAppId: 'app_a', larkAppSecret: 'sa' }]));
 
     const configs = mod.loadBotConfigs();
@@ -1832,14 +2272,14 @@ describe('isChatOncallBoundForAnyBot', () => {
 
     // First lookup builds a negative cache from the original file content.
     fsMock.readFileSync.mockReturnValueOnce(JSON.stringify([{ larkAppId: 'app_a', larkAppSecret: 'sa' }]));
-    expect(mod.isChatOncallBoundForAnyBot('oc_new')).toBe(false);
+    expect(mod.findOncallChatForAnyBot('oc_new')).toBeUndefined();
 
     // A later mtime causes the cache to refresh and pick up sibling bindings.
+    mtimeMs = 2;
     fsMock.readFileSync.mockReturnValueOnce(JSON.stringify([
       { larkAppId: 'app_a', larkAppSecret: 'sa' },
       { larkAppId: 'app_b', larkAppSecret: 'sb', oncallChats: [{ chatId: 'oc_new', workingDir: '/repo' }] },
     ]));
-    expect(mod.isChatOncallBoundForAnyBot('oc_new')).toBe(true);
     expect(mod.findOncallChatForAnyBot('oc_new')?.workingDir).toBe('/repo');
   });
 });
@@ -1950,12 +2390,14 @@ describe('loadBotConfigs', () => {
 
   it('should throw when no config source is available', () => {
     fsMock.existsSync.mockReturnValue(false);
+    fsMock.statSync.mockImplementation(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); });
     expect(() => mod.loadBotConfigs()).toThrow('No bot configuration found');
   });
 
   it('should throw when BOTS_CONFIG env points to a missing file', () => {
     process.env.BOTS_CONFIG = '/tmp/nowhere/bots.json';
     fsMock.existsSync.mockReturnValue(false);
+    fsMock.statSync.mockImplementation(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); });
     expect(() => mod.loadBotConfigs()).toThrow('BOTS_CONFIG file not found');
   });
 
@@ -1971,6 +2413,69 @@ describe('loadBotConfigs', () => {
     expect(configs[0].larkAppId).toBe('env_app');
     expect(configs[0].larkAppSecret).toBe('env_secret');
     expect(configs[0].cliId).toBe('claude-code'); // default
+  });
+
+  it.each([
+    { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
+    { protectedResultTools: [] }, { protectedResultTools: null },
+    { protectedResultTools: { 'data-plugin': 'query' } }, { protectedResultTools: { 'data-plugin': [] } },
+    { protectedResultTools: { 'bad/plugin': ['query'] } }, { protectedResultTools: { 'data-plugin': ['*'] } },
+    { protectedResultTools: { 'data-plugin': [123] } },
+  ])('rejects malformed protected tool declarations through the real config loader: %j', invalid => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json';
+    fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, ...invalid }]));
+    expect(() => mod.loadBotConfigs()).toThrow(/protectedResultTools/);
+  });
+
+  it('loads explicit protected tool maps for managed sandbox configurations', () => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json'; fsMock.existsSync.mockReturnValue(true);
+    const tools = { 'data-plugin': ['query', 'export'], 'report-plugin': ['report.summary'] };
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, protectedResultTools: tools }]));
+    expect(mod.loadBotConfigs()[0]).toMatchObject({ protectedResults: true, protectedResultTools: tools });
+  });
+
+  it.each([
+    [{}, undefined], [{ sandboxWithholdBotSecret: false }, undefined],
+    [{ sandboxWithholdBotSecret: true }, true], [{ assistantMode: true }, true],
+  ])('does not derive credential withholding from protected results: %j', (extra, expected) => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json'; fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, ...extra }]));
+    const loaded = mod.loadBotConfigs()[0];
+    expect(loaded.protectedResults).toBe(true);
+    expect(loaded.sandboxWithholdBotSecret).toBe(expected);
+  });
+
+  it('compatibly ignores legacy envelopeInjection for the indexed daemon slot', () => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json';
+    fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([
+      { larkAppId: 'daemon_auto', larkAppSecret: 'secret', envelopeInjection: 'auto' },
+      { larkAppId: 'daemon_off', larkAppSecret: 'secret', envelopeInjection: 'off' },
+    ]));
+
+    const first = mod.loadBotConfigAtIndex(0);
+    const second = mod.loadBotConfigAtIndex(1);
+    expect(first.larkAppId).toBe('daemon_auto');
+    expect(second.larkAppId).toBe('daemon_off');
+    expect(first).not.toHaveProperty('envelopeInjection');
+    expect(second).not.toHaveProperty('envelopeInjection');
+  });
+
+  it('cold-reads dshProfile for the indexed daemon slot', () => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json';
+    fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{
+      larkAppId: 'dsh_daemon',
+      larkAppSecret: 'secret',
+      cliId: 'dsh',
+      dshProfile: 'custom-profile',
+    }]));
+
+    expect(mod.loadBotConfigAtIndex(0).dshProfile).toBe('custom-profile');
   });
 
   it('does not register activation-pending bots before their critical scopes are ready', () => {
@@ -2141,7 +2646,7 @@ describe('loadBotConfigs', () => {
       { larkAppId: 'app1' },
     ]));
 
-    expect(() => mod.loadBotConfigs()).toThrow('Bot config [0]: larkAppSecret is required');
+    expect(() => mod.loadBotConfigs()).toThrow('Bot config [0]: larkAppSecret or clientAssertion is required');
   });
 
   it('should throw when larkAppId is not a string', () => {
@@ -2162,7 +2667,7 @@ describe('loadBotConfigs', () => {
       { larkAppId: 'also_ok' }, // missing secret
     ]));
 
-    expect(() => mod.loadBotConfigs()).toThrow('Bot config [1]: larkAppSecret is required');
+    expect(() => mod.loadBotConfigs()).toThrow('Bot config [1]: larkAppSecret or clientAssertion is required');
   });
 
   it('should parse all optional fields', () => {
@@ -2172,8 +2677,8 @@ describe('loadBotConfigs', () => {
       larkAppId: 'app_full',
       larkAppSecret: 'secret_full',
       name: 'codex-main',
-      cliId: 'gemini',
-      cliPathOverride: '/usr/local/bin/gemini',
+      cliId: 'opencode',
+      cliPathOverride: '/usr/local/bin/opencode',
       disableCliBypass: true,
       sandbox: true,
       sandboxHidePaths: ['~/.ssh', '', 42, '/etc/secret'],
@@ -2189,8 +2694,8 @@ describe('loadBotConfigs', () => {
     expect(configs).toHaveLength(1);
     const c = configs[0];
     expect(c.name).toBe('codex-main');
-    expect(c.cliId).toBe('gemini');
-    expect(c.cliPathOverride).toBe('/usr/local/bin/gemini');
+    expect(c.cliId).toBe('opencode');
+    expect(c.cliPathOverride).toBe('/usr/local/bin/opencode');
     expect(c.disableCliBypass).toBe(true);
     expect(c.sandbox).toBe(true);
     expect(c.sandboxHidePaths).toEqual(['~/.ssh', '/etc/secret']);
@@ -2304,6 +2809,33 @@ describe('loadBotConfigs', () => {
 
     const configs = mod.loadBotConfigs();
     expect(configs).toEqual([]);
+  });
+
+  it.each([true, false, 'true', undefined])('signed chat defaults require boolean opt-in (%s)', (enabled) => {
+    const config = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'signed-default-app', larkAppSecret: 'test-secret',
+      signedChatDefaults: enabled,
+      signedChatDefaultsRegistryUrl: 'https://registry.example/lookup',
+    }]))[0];
+    expect(config.signedChatDefaults).toBe(enabled === true ? true : undefined);
+    expect(config.signedChatDefaultsRegistryUrl).toBe('https://registry.example/lookup');
+  });
+
+  it.each(['http://registry.example/lookup', 42, null, undefined])('ignores non-HTTPS registry configuration (%s)', (endpoint) => {
+    const config = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'signed-default-app', larkAppSecret: 'test-secret',
+      signedChatDefaultsRegistryUrl: endpoint,
+    }]))[0];
+    expect(config.signedChatDefaultsRegistryUrl).toBeUndefined();
+  });
+
+  it('parses sessionTag with an explicit default-off switch', () => {
+    const base = { larkAppId: 'session-tag-app', larkAppSecret: 'test-secret' };
+    const commands = { optionsCommand: 'python3 /opt/tag.py options', submitCommand: 'python3 /opt/tag.py submit' };
+    const disabled = mod.parseBotConfigsFromText(JSON.stringify([{ ...base, sessionTag: commands }]))[0];
+    expect(disabled.sessionTag).toEqual({ ...commands, enabled: false });
+    const enabled = mod.parseBotConfigsFromText(JSON.stringify([{ ...base, sessionTag: { ...commands, enabled: true } }]))[0];
+    expect(enabled.sessionTag).toEqual({ ...commands, enabled: true });
   });
 
   // ── defaultOncall parsing ────────────────────────────────────────────────
@@ -2492,12 +3024,148 @@ describe('loadBotConfigs when bots.json exists but is unreadable', () => {
     expect(() => mod.loadBotConfigs()).toThrow(/EPERM/);
   });
 
+  it('keeps the isolated empty-list fallback for cached reads, but a strict read surfaces the permission error', () => {
+    process.env.BOTMUX_READ_ISOLATION = '1';
+    expect(mod.loadBotConfigsCached()).toEqual([]);
+    expect(() => mod.loadBotConfigsCached({ strictRead: true })).toThrow(/EPERM/);
+  });
+
   it('still throws for a NON-permission read error even under isolation (only EPERM/EACCES are expected)', () => {
     process.env.BOTMUX_READ_ISOLATION = '1';
     vi.mocked(fs.readFileSync).mockImplementation(() => {
       throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
     });
     expect(() => mod.loadBotConfigs()).toThrow(/EIO/);
+  });
+});
+
+// resolve() as the loader does: drive letter and backslashes on Windows.
+const PINNED_BOTS_CONFIG = resolvePath('pinned', 'bots.json');
+
+describe('default bots.json path is decided by statSync()', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+  let fs: typeof import('node:fs');
+  const savedEnv = { ...process.env };
+  const fsError = (code: string) => Object.assign(new Error(`${code}: stat '/h/.botmux/bots.json'`), { code });
+
+  beforeEach(async () => {
+    delete process.env.BOTS_CONFIG;
+    delete process.env.BOTMUX_CORE_ONLY;
+    mod = await freshImport();
+    fs = await import('node:fs');
+    // existsSync() answers false for absent AND uninspectable paths alike.
+    vi.mocked(fs.existsSync).mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    vi.mocked(fs.statSync).mockReset();
+    vi.mocked(fs.readFileSync).mockReturnValue('' as never);
+  });
+
+  it('reports "no configuration" when the file is proven absent (ENOENT)', () => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError('ENOENT'); });
+    expect(() => mod.loadBotConfigs()).toThrow(mod.BotConfigNotFoundError);
+  });
+
+  it('reports ENOTDIR (the config directory is not a directory) as unreadable, not "no configuration"', () => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError('ENOTDIR'); });
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason: 'unreadable', code: 'ENOTDIR' });
+  });
+
+  it.each(['EACCES', 'EPERM'])('surfaces %s on the config path instead of "no configuration"', (code) => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError(code); });
+    let failure: unknown;
+    try { mod.loadBotConfigsCached(); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason: 'permission_denied', code });
+  });
+
+  it.each(['EACCES', 'EPERM'])('reports %s on a pinned BOTS_CONFIG as a permission fault without falling back', (code) => {
+    process.env.BOTS_CONFIG = PINNED_BOTS_CONFIG;
+    vi.mocked(fs.statSync).mockImplementation((path: unknown) => {
+      if (String(path) === PINNED_BOTS_CONFIG) throw fsError(code);
+      return { mtimeMs: 0 } as never;
+    });
+    vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify([
+      { larkAppId: 'cli_default_registry', larkAppSecret: 'x', cliId: 'claude-code' },
+    ]) as never);
+    for (const load of [() => mod.loadBotConfigs(), () => mod.loadBotConfigsCached({ strictRead: true })]) {
+      let failure: unknown;
+      try { load(); } catch (err) { failure = err; }
+      expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+      expect(failure).toMatchObject({ reason: 'permission_denied', code, path: PINNED_BOTS_CONFIG });
+    }
+  });
+
+  it.each(['EACCES', 'EIO'])('treats a %s from the follow-up lstat as a read fault, not as "no configuration"', (code) => {
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError('ENOENT'); });
+    vi.mocked(fs.lstatSync).mockImplementationOnce(() => { throw fsError(code); });
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ code, reason: code === 'EACCES' ? 'permission_denied' : 'unreadable' });
+  });
+
+  it.each(['ENOENT', 'ENOTDIR'])('keeps the errno of a pinned BOTS_CONFIG that is gone (%s) for a strict reader', (code) => {
+    process.env.BOTS_CONFIG = PINNED_BOTS_CONFIG;
+    vi.mocked(fs.statSync).mockImplementation(() => { throw fsError(code); });
+    expect(() => mod.loadBotConfigs()).toThrow(/BOTS_CONFIG file not found/);
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason: 'unreadable', code, path: PINNED_BOTS_CONFIG });
+  });
+
+  it('loads a file that a stat proves present even though existsSync() said no', () => {
+    vi.mocked(fs.statSync).mockImplementation((() => ({ mtimeMs: 0 })) as never);
+    vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify([
+      { larkAppId: 'cli_present', larkAppSecret: 'x', cliId: 'claude-code' },
+    ]) as never);
+    expect(mod.loadBotConfigs().map(bot => bot.larkAppId)).toEqual(['cli_present']);
+  });
+});
+
+describe('strict cached read never quotes bots.json content', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+  let fs: typeof import('node:fs');
+  const savedEnv = { ...process.env };
+  const secret = 'sk-live-SENTINEL-4f9c';
+
+  beforeEach(async () => {
+    delete process.env.BOTS_CONFIG;
+    delete process.env.BOTMUX_CORE_ONLY;
+    mod = await freshImport();
+    fs = await import('node:fs');
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    vi.mocked(fs.existsSync).mockReturnValue(false);
+    vi.mocked(fs.readFileSync).mockReturnValue('' as never);
+  });
+
+  it.each([
+    ['invalid_config', JSON.stringify([
+      { larkAppId: 'cli_app', larkAppSecret: 'x', cliId: 'claude-code' },
+      { larkAppId: 'cli_other', larkAppSecret: 'x', cliId: 'claude-code', sandboxWithholdBotSecret: secret },
+    ])],
+    ['invalid_json', `[{"larkAppId": "cli_other", "larkAppSecret": "${secret}"`],
+  ] as const)('classifies %s without the raw validator text', (reason, text) => {
+    vi.mocked(fs.readFileSync).mockReturnValue(text as never);
+    // The ordinary loader keeps its detailed message for local operators…
+    expect(() => mod.loadBotConfigsCached()).toThrow();
+    let failure: unknown;
+    try { mod.loadBotConfigsCached({ strictRead: true }); } catch (err) { failure = err; }
+    // …the strict one is safe to persist.
+    expect(failure).toBeInstanceOf(mod.BotConfigLoadError);
+    expect(failure).toMatchObject({ reason });
+    expect((failure as Error).message).not.toContain(secret);
+    expect((failure as Error).message).toContain('bots.json');
   });
 });
 
@@ -2565,5 +3233,115 @@ describe('cardActionAckTimeoutMs bot config', () => {
       undefined,
       undefined,
     ]);
+  });
+});
+
+// ─── askOptionLayout 冷读线程化（PR #1587 评审阻断项回归） ─────────────────
+// 写侧（PUT → rmwBotEntry）与热更新早已走通；这里的断点是 parser：磁盘上的
+// 字段必须被 parseBotConfigsFromText / loadBotConfigAtIndex 读进 BotConfig，
+// 否则 daemon 重启后配置静默回退 compact，而 Dashboard 离线恢复行仍显示原值。
+describe('parseBotConfigsFromText — askOptionLayout 冷读', () => {
+  let mod: Awaited<ReturnType<typeof freshImport>>;
+  let fsMock: { existsSync: ReturnType<typeof vi.fn>; readFileSync: ReturnType<typeof vi.fn>; statSync: ReturnType<typeof vi.fn> };
+
+  beforeEach(async () => {
+    mod = await freshImport();
+    const fs = await import('node:fs');
+    fsMock = {
+      existsSync: fs.existsSync as unknown as ReturnType<typeof vi.fn>,
+      readFileSync: fs.readFileSync as unknown as ReturnType<typeof vi.fn>,
+      statSync: fs.statSync as unknown as ReturnType<typeof vi.fn>,
+    };
+    fsMock.existsSync.mockReset();
+    fsMock.readFileSync.mockReset();
+    fsMock.statSync.mockReset();
+    fsMock.statSync.mockReturnValue({ mtimeMs: 0 });
+    delete process.env.BOTS_CONFIG;
+    delete process.env.BOTMUX_MANAGED_ACTIVATION_APP_ID;
+    delete process.env.BOTMUX_MANAGED_ACTIVATION_JOB_ID;
+  });
+
+  it('bots.json 里的 vertical 被 parser 线程化进 BotConfig', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', askOptionLayout: 'vertical' },
+    ]));
+    expect(cfg.askOptionLayout).toBe('vertical');
+  });
+
+  it('未配置 / 显式 compact / 非法手改值均读为缺省（compact 行为）', () => {
+    const [unset, explicit, bogus] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's' },
+      { larkAppId: 'b', larkAppSecret: 's', askOptionLayout: 'compact' },
+      { larkAppId: 'c', larkAppSecret: 's', askOptionLayout: 'sideways' },
+    ]));
+    expect(unset.askOptionLayout).toBeUndefined();
+    expect(explicit.askOptionLayout).toBe('compact');
+    expect(bogus.askOptionLayout).toBeUndefined();
+  });
+
+  it('loadBotConfigAtIndex 路径（daemon 自身 slot）同样冷读该字段', () => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json';
+    fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{
+      larkAppId: 'slot_app',
+      larkAppSecret: 'slot_secret',
+      askOptionLayout: 'vertical',
+    }]));
+
+    expect(mod.loadBotConfigAtIndex(0).askOptionLayout).toBe('vertical');
+  });
+});
+
+
+describe('topic write policy configuration', () => {
+  it('enables source checks only for an explicit stop policy', async () => {
+    const mod = await freshImport();
+    const inputs = ['stop', 'legacy', undefined, 'STOP', true, null];
+    const parsed = mod.parseBotConfigsFromText(JSON.stringify(inputs.map((policy, i) =>
+      makeCfg({ larkAppId: `app_policy_${i}`, topicUnavailablePolicy: policy }))));
+    expect(parsed.map(config => config.topicUnavailablePolicy))
+      .toEqual(['stop', undefined, undefined, undefined, undefined, undefined]);
+  });
+});
+
+describe('network policy configuration loading', () => {
+  it('rejects invalid handwritten policy without dropping it', async () => {
+    const mod = await freshImport();
+    expect(() => mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ sandboxNetworkPolicy: { version: 1, public: { mode: 'allow' }, private: { mode: 'typo' } } })]))).toThrow();
+  });
+  it('normalizes a valid policy and preserves legacy false independently', async () => {
+    const mod = await freshImport();
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ sandbox: true, sandboxNetwork: false, sandboxNetworkPolicy: { version: 1, public: { mode: 'allowlist', rules: [{ cidr: '8.8.8.8' }] }, private: { mode: 'block' } } })]));
+    expect(config.sandboxNetwork).toBe(false);
+    expect(config.sandboxNetworkPolicy!.public.rules![0]!.cidr).toBe('8.8.8.8/32');
+  });
+});
+
+describe('sandbox field types', () => {
+  it.each([
+    ['sandboxPaths.deny', { sandboxPaths: { deny: '~/.ssh' } }],
+    ['sandboxPaths.readOnly', { sandboxPaths: { readWrite: ['/srv'], readOnly: '/srv/ref' } }],
+    ['sandboxPaths.readWrite', { sandboxPaths: { readWrite: '/srv/work' } }],
+    ['sandboxPaths.deny', { sandboxPaths: { deny: ['~/.ssh', 7] } }],
+    ['sandboxPaths', { sandboxPaths: ['~/.ssh'] }],
+    ['scratchDenyPaths', { scratchDenyPaths: '~/.ssh' }],
+    ['sandboxNetwork', { sandboxNetwork: 'false' }],
+  ])('rejects a mistyped %s instead of reading it as unset', async (field, overrides) => {
+    const mod = await freshImport();
+    expect(() => mod.parseBotConfigsFromText(JSON.stringify([makeCfg({ sandbox: true, ...overrides })])))
+      .toThrow(`Bot config [0]: ${field} must be`);
+  });
+
+  it('keeps well-typed lists and treats null as not set', async () => {
+    const mod = await freshImport();
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      sandbox: true,
+      sandboxPaths: { deny: [' ~/.ssh ', ''], readOnly: null },
+      scratchDenyPaths: null,
+      sandboxNetwork: null,
+    })]));
+    expect(config.sandboxPaths).toEqual({ readWrite: [], readOnly: [], deny: ['~/.ssh'] });
+    expect(config.scratchDenyPaths).toEqual([]);
+    expect(config.sandboxNetwork).toBeUndefined();
   });
 });

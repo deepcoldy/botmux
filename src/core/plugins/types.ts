@@ -1,3 +1,6 @@
+import type { ProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-operation-presets-protocol.js';
+
 export type PluginRuntime = 'cli' | 'service';
 export type PluginServiceMode = 'manual' | 'auto';
 
@@ -17,6 +20,8 @@ export interface PluginStdioMcpServer {
   transport: 'stdio';
   command: string[];
   env?: Record<string, string>;
+  protectedCapability?: string;
+  protectedEgressPolicy?: ProtectedHttpEgressPolicy;
 }
 
 export interface PluginStreamableHttpMcpServer {
@@ -67,13 +72,78 @@ export interface PluginCardActionsContribution {
   endpoint: string;
 }
 
+/** One Lark slash command a plugin service handles (`/work-bind`). */
+export interface PluginCommandEntry {
+  name: string;
+  description?: string;
+}
+
+/** Public, install-time declaration of Lark slash commands routed to a plugin service. */
+export interface PluginCommandsContribution {
+  /** Receive a host-authenticated /close notification only after a clean explicit close. */
+  afterClose?: true;
+  /** This close hook owns classification, replacing the legacy closed-name migration. */
+  replacesCloseTag?: true;
+  schemaVersion: 1;
+  endpoint: string;
+  commands: PluginCommandEntry[];
+}
+
+/** Install-time declaration of the internal substitute intent classifier endpoint. */
+export interface PluginSubstituteIntentContribution {
+  schemaVersion: 1;
+  endpoint: string;
+}
+
+/** One external webhook route exposed at `POST /webhook/plugin/<pluginId><path>`. */
+export interface PluginWebhookRouteEntry {
+  /** Relative route path under `/webhook/plugin/<pluginId>` (starts with `/`, no trailing `/`). */
+  path: string;
+  /** When true, matches exact `path` or any sub-path under `path/*`. */
+  prefix?: true;
+  /** Optional upstream path on the plugin loopback HTTP server (defaults to the matched path). */
+  endpoint?: string;
+  /** Optional per-route request body byte limit (1..5 MiB; defaults to contribution maxBodyBytes or 1 MiB). */
+  maxBodyBytes?: number;
+}
+
+/** Public, install-time declaration of external webhook routes routed to a plugin service. */
+export interface PluginWebhooksContribution {
+  schemaVersion: 1;
+  /** Optional default request body byte limit across routes (1..5 MiB; defaults to 1 MiB). */
+  maxBodyBytes?: number;
+  routes: PluginWebhookRouteEntry[];
+}
+
+export type PluginImUserBridgeCapability = 'status' | 'send' | 'react';
+
+export interface PluginImUserBridgeEndpoints {
+  status: string;
+  send: string;
+  react?: string;
+}
+
+/** Public, install-time declaration of a user-identity IM bridge exposed by a plugin service. */
+export interface PluginImUserBridgeContribution {
+  schemaVersion: 1;
+  platforms: string[];
+  capabilities: PluginImUserBridgeCapability[];
+  endpoints: PluginImUserBridgeEndpoints;
+}
+
 export interface PluginContributions {
+  bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
   dashboard?: PluginDashboardEntry[];
   mcp?: PluginMcpContribution;
   cli?: PluginCliContribution;
   service?: PluginServiceContribution;
   cardActions?: PluginCardActionsContribution;
+  commands?: PluginCommandsContribution;
+  substituteIntent?: PluginSubstituteIntentContribution;
+  webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
+  prerequisites?: PluginRuntimeEntrypoint;
 }
 
 /** Installation-time scan result before MCP details are moved to private
@@ -86,30 +156,45 @@ export interface BotmuxPluginManifest {
   schemaVersion: 1;
   id: string;
   displayName?: string;
+  audience?: string;
   dependencies?: {
     plugins?: string[];
   };
   service?: PluginServiceConfig;
+  /** Opt in to install-time preparation and a live check before enabling. */
+  prerequisites?: true;
 }
 
 export interface PluginPackageManifest {
   name: string;
   version: string;
+  description?: string;
   type?: string;
   keywords?: string[];
   botmux: BotmuxPluginManifest;
 }
 
+export type InstalledPluginSource =
+  | {
+      type: 'npm' | 'local';
+      spec: string;
+      link?: boolean;
+    }
+  | {
+      type: 'github-release';
+      repo: string;
+      tag: string;
+      asset: string;
+      integrity: string;
+    };
+
 export interface InstalledPluginRecord {
   id: string;
   packageName: string;
   version: string;
+  description?: string;
   integrity?: string;
-  source: {
-    type: 'npm' | 'local';
-    spec: string;
-    link?: boolean;
-  };
+  source: InstalledPluginSource;
   manifest: BotmuxPluginManifest;
   contributions?: PluginContributions;
   installedAt: string;
@@ -119,6 +204,11 @@ export interface InstalledPluginRecord {
 export interface PluginRegistryFile {
   schemaVersion: 1;
   plugins: Record<string, InstalledPluginRecord>;
+  /** Monotonic per-file mutation counter, bumped on every atomic rewrite.
+   *  Stat-based identity (inode/mtime) is not safe on ext4: back-to-back
+   *  rewrites of equal-size content reuse the inode and land inside the same
+   *  timestamp tick, so an install/uninstall A→B→A looked unchanged. */
+  revision?: number;
 }
 
 export interface PluginSettingsFile {
@@ -135,6 +225,7 @@ export interface PluginServiceState {
   updatedAt: string;
   status?: string;
   pid?: number;
+  processStart?: string;
   port?: number;
   openUrl?: string;
   healthUrl?: string;
@@ -151,4 +242,8 @@ export interface PluginMaterializedFile {
   dashboard?: Array<{ id: string; entry: string }>;
   service?: Array<{ name: string }>;
   cardActions?: PluginCardActionsContribution;
+  commands?: PluginCommandsContribution;
+  substituteIntent?: PluginSubstituteIntentContribution;
+  webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
 }

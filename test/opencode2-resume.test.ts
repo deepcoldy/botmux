@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
-import { createOpenCode2Adapter } from '../src/adapters/cli/opencode2.js';
+import { createOpenCode2Adapter, resolveOpenCode2ResumeSessionId } from '../src/adapters/cli/opencode2.js';
 import { detectOpenCodeSubmit, snapPartBaseline } from '../src/adapters/cli/opencode.js';
 import { opencodeDbPath } from '../src/services/opencode-paths.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
@@ -102,6 +102,35 @@ afterEach(() => {
   rmSync(tmpRoot, { recursive: true, force: true });
 });
 
+describe('resolveOpenCode2ResumeSessionId', () => {
+  function seedTextTarget(): void {
+    const db = openDb();
+    seedSession(db, { id: 'ses_bytext' });
+    seedUserPart(db, 'ses_bytext', `<session_id>${BOTMUX_SESSION_ID}</session_id>\n\nresume me`, 1000);
+    db.close();
+  }
+
+  it('prefers a valid persisted native id over the text lookup', () => {
+    seedTextTarget();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, 'ses_persisted')).toBe('ses_persisted');
+  });
+
+  it('falls back to the text lookup for a malformed persisted id', () => {
+    seedTextTarget();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, 'not-a-native-id')).toBe('ses_bytext');
+  });
+
+  it('resolves the text-marked native session when no id was persisted', () => {
+    seedTextTarget();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, undefined)).toBe('ses_bytext');
+  });
+
+  it('returns undefined when neither source has a target', () => {
+    openDb().close();
+    expect(resolveOpenCode2ResumeSessionId(BOTMUX_SESSION_ID, undefined)).toBeUndefined();
+  });
+});
+
 describe('opencode2 buildArgs resume', () => {
   it('falls back to the <session_id> text lookup when no cliSessionId persisted', () => {
     const db = openDb();
@@ -113,7 +142,7 @@ describe('opencode2 buildArgs resume', () => {
 
     const adapter = createOpenCode2Adapter();
     const args = adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, resume: true });
-    expect(args).toEqual(['--session', 'ses_new']);
+    expect(args).toEqual(['--auto', '--session', 'ses_new']);
   });
 
   it('prefers the persisted cliSessionId over the text lookup', () => {
@@ -124,7 +153,7 @@ describe('opencode2 buildArgs resume', () => {
 
     const adapter = createOpenCode2Adapter();
     const args = adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, resume: true, resumeSessionId: 'ses_persisted' });
-    expect(args).toEqual(['--session', 'ses_persisted']);
+    expect(args).toEqual(['--auto', '--session', 'ses_persisted']);
   });
 
   it('never injects --model (V2 TUI top-level rejects it with help-and-exit)', () => {
@@ -134,6 +163,40 @@ describe('opencode2 buildArgs resume', () => {
       resume: false,
       model: 'anthropic/claude-sonnet-4',
     });
+    expect(args).toEqual(['--auto']);
+  });
+
+  it('passes --auto so a TUI permission ask cannot silently stall a managed turn', () => {
+    // V2 base policy asks for `read *.env`; nobody can see the TUI prompt from
+    // Feishu, so an unanswered ask freezes the whole turn. `--auto` only
+    // releases what would have asked — explicit `deny` still wins.
+    const adapter = createOpenCode2Adapter();
+    expect(adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, resume: false })).toEqual(['--auto']);
+  });
+
+  it.each([
+    '0.0.0-next-14598', '0.0.0-next-16334', '2 v0.0.0-next-16396',
+  ])('launches a known older nightly %s with its native permission prompts', cliVersion => {
+    const adapter = createOpenCode2Adapter();
+    expect(adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, cliVersion, resume: false })).toEqual([]);
+    expect(adapter.buildArgs({
+      sessionId: BOTMUX_SESSION_ID, cliVersion, resume: true, resumeSessionId: 'ses_persisted',
+    })).toEqual(['--session', 'ses_persisted']);
+  });
+
+  it.each([
+    '2 v0.0.0-next-16413', '0.0.0-beta-17823', '0.0.0-other-16334',
+    '0.0.0-next-14597', '0.0.0-next-16397', '0.0.0-next-16334-custom', 'unknown', undefined,
+  ])('preserves the existing launch options for %s', cliVersion => {
+    const adapter = createOpenCode2Adapter();
+    const context = { sessionId: BOTMUX_SESSION_ID, resume: false, cliVersion };
+    expect(adapter.buildArgs(context)).toEqual(['--auto']);
+    expect(adapter.buildArgs({ ...context, disableCliBypass: true })).toEqual([]);
+  });
+
+  it('omits --auto when disableCliBypass is set', () => {
+    const adapter = createOpenCode2Adapter();
+    const args = adapter.buildArgs({ sessionId: BOTMUX_SESSION_ID, resume: false, disableCliBypass: true });
     expect(args).toEqual([]);
   });
 
@@ -150,7 +213,7 @@ describe('opencode2 buildArgs resume', () => {
       initialPrompt: 'first lark message',
     });
     // 首条消息改走输入队列（paste+Enter，DB 验证），不依赖 args 自动提交
-    expect(args).toEqual(['--session', 'ses_x']);
+    expect(args).toEqual(['--auto', '--session', 'ses_x']);
     expect(adapter.passesInitialPromptViaArgs).toBe(false);
   });
 });

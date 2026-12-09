@@ -1,11 +1,12 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   parseOpenTodos,
   todoSnapshotFromEntry,
   readSessionOpenTodos,
+  readOpenTodosFromPath,
   __resetTodoStateCacheForTest,
 } from '../src/services/todo-state.js';
 import { __resetTranscriptResolverCacheForTest } from '../src/services/transcript-resolver.js';
@@ -187,7 +188,7 @@ describe('parseOpenTodos (Claude Task* incremental replay)', () => {
 
 describe('readSessionOpenTodos (unsupported CLIs)', () => {
   it('returns null for CLIs without a todo dialect, without touching disk', () => {
-    expect(readSessionOpenTodos({ cliId: 'gemini', sessionId: 's1', cwd: '/tmp' })).toBeNull();
+    expect(readSessionOpenTodos({ cliId: 'opencode', sessionId: 's1', cwd: '/tmp' })).toBeNull();
     expect(readSessionOpenTodos({ cliId: 'unknown', sessionId: 's1', cwd: '/tmp' })).toBeNull();
     expect(readSessionOpenTodos({ cliId: undefined, sessionId: 's1', cwd: '/tmp' })).toBeNull();
   });
@@ -293,6 +294,29 @@ describe('readSessionOpenTodos (落盘 codex rollout：增量续读 / fail-close
     expect(read(s)).toBeNull();
   });
 
+  it('会话数超过旧上限（512）时，未变化的 transcript 不会在每次全量扫描里被冷读', () => {
+    // /api/sessions 每次按顺序扫一遍全部会话。缓存条目若少于会话数，按插入序淘汰会让
+    // 每一轮都把下一轮要用的条目先挤掉，每次请求都退化成全量冷读（线上 1200 个会话时
+    // 一次请求阻塞主线程约 7s）。用「同 inode、同长度原地改写」区分命中与冷读：命中按
+    // 「size 未变即返缓存」给出原值，冷读才会读到改写后的内容。
+    const planWith = (text: string) => line({
+      type: 'response_item',
+      payload: { type: 'function_call', name: 'update_plan', arguments: { plan: [{ step: text, status: 'pending' }] } },
+    });
+    const sessions = Array.from({ length: 600 }, () => newSession());
+    for (const s of sessions) writeFileSync(s.rolloutPath, planWith('aaaa'));
+    for (let round = 0; round < 2; round++) {
+      for (const s of sessions) expect(read(s)?.items).toEqual([{ status: 'pending', text: 'aaaa' }]);
+    }
+    const first = sessions[0]!;
+    const before = statSync(first.rolloutPath);
+    const fd = openSync(first.rolloutPath, 'r+');
+    try { writeSync(fd, planWith('bbbb'), 0); } finally { closeSync(fd); }
+    const after = statSync(first.rolloutPath);
+    expect([after.ino, after.size]).toEqual([before.ino, before.size]);
+    expect(read(first)?.items).toEqual([{ status: 'pending', text: 'aaaa' }]);
+  });
+
   it('fresh 贯穿：resolver miss 负缓存后，fresh=true 当场解析成功（non-fresh=null）', () => {
     // codex 分支带 30s miss 负缓存。先非 fresh 读一次（rollout 尚未落盘）种下负缓存，
     // 再落盘：不带 fresh 仍吃负缓存返 null；带 fresh 绕过负缓存当场解析成功。
@@ -302,5 +326,102 @@ describe('readSessionOpenTodos (落盘 codex rollout：增量续读 / fail-close
     expect(read(s)).toBeNull();               // 非 fresh：仍吃 30s 负缓存
     expect(read(s, true))                      // fresh：绕过负缓存，当场命中
       .toMatchObject({ total: 2, done: 1, remaining: 1, hasInProgress: true });
+  });
+});
+
+// ── Cursor footer truncate-rewrite 与增量 TODO 缓存前沿 ──────────────────────
+// Cursor 每轮在 EOF 追加 role-less 的 {"type":"turn_ended",...} footer，
+// 下一轮先截掉该 footer、从它的旧字节起点重写新记录（见
+// src/services/cursor-transcript.ts 头部契约与 scanCursorWindow）。
+// TODO 增量缓存若像纯 append-only 一样把 offset 提交到 footer 之后，
+// 重写后旧 offset 会落在新 TodoWrite 行中间，该行被当坏行跳过，
+// 卡片永久停在旧快照。cursorFooter 选项把提交前沿钳到 trailing footer 起点。
+describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'todo-cursor-footer-'));
+    __resetTodoStateCacheForTest();
+  });
+  afterEach(() => {
+    __resetTodoStateCacheForTest();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const cursorTodoLine = (statuses: string[]) => `${JSON.stringify({
+    type: 'assistant',
+    message: {
+      role: 'assistant',
+      content: [
+        {
+          type: 'tool_use',
+          id: 'cursor_todo_1',
+          name: 'TodoWrite',
+          input: { todos: statuses.map((status, i) => ({ content: `cursor step ${i}`, status })) },
+        },
+      ],
+    },
+  })}\n`;
+  const footerLine = () => `${JSON.stringify({ type: 'turn_ended', status: 'success' })}\n`;
+
+  function expectFooterRunRewrite(name: string, trailingRun: string): void {
+    const path = join(dir, `${name}.jsonl`);
+    const firstTurn = cursorTodoLine(['pending', 'pending', 'pending']);
+    writeFileSync(path, firstTurn + trailingRun);
+    expect(readOpenTodosFromPath(path, 'claude', { cursorFooter: true }))
+      .toMatchObject({ total: 3, done: 0, remaining: 3 });
+
+    // scanCursorWindow treats this whole trailing run as mutable. Rewrite from
+    // its FIRST byte, not from the last footer/blank line.
+    writeFileSync(path, firstTurn + cursorTodoLine(['completed', 'completed', 'completed']) + footerLine());
+    expect(readOpenTodosFromPath(path, 'claude', { cursorFooter: true }))
+      .toMatchObject({ total: 3, done: 3, remaining: 0 });
+  }
+
+  it('两轮 footer truncate-rewrite 后增量缓存读到最新 TODO（不越过 footer 提交 offset）', () => {
+    const path = join(dir, 'cursor-chat.jsonl');
+
+    // 第一轮：3 步全 pending 的 TODO 快照 + 末尾 footer，冷读建立缓存。
+    writeFileSync(path, cursorTodoLine(['pending', 'pending', 'pending']) + footerLine());
+    const first = readOpenTodosFromPath(path, 'claude', { cursorFooter: true });
+    expect(first).toMatchObject({ total: 3, done: 0, remaining: 3 });
+
+    // 模拟 Cursor 下一轮：截掉末尾 footer，从 footer 旧起点写入全完成的
+    // 新 TODO 快照与新 footer（前缀（含旧 TODO 行）保持不变）。
+    const previous = readFileSync(path, 'utf8');
+    const footer = footerLine();
+    const footerStart = previous.length - footer.length; // 夹具全 ASCII，字符长==字节长
+    writeFileSync(
+      path,
+      previous.slice(0, footerStart) + cursorTodoLine(['completed', 'completed', 'completed']) + footerLine(),
+    );
+
+    // 增量续读（缓存命中增量分支）必须得到新快照，而不是卡在 0/3。
+    const incremental = readOpenTodosFromPath(path, 'claude', { cursorFooter: true });
+    expect(incremental).toMatchObject({ total: 3, done: 3, remaining: 0, hasInProgress: false });
+
+    // 清缓存冷读同一文件，结果一致（对照）。
+    __resetTodoStateCacheForTest();
+    const cold = readOpenTodosFromPath(path, 'claude', { cursorFooter: true });
+    expect(cold).toMatchObject({ total: 3, done: 3, remaining: 0 });
+  });
+
+  it('连续两个 trailing footer 时从整段 run 的起点提交前沿', () => {
+    expectFooterRunRewrite('double-footer', footerLine() + footerLine());
+  });
+
+  it('trailing footer 后的空行不打断 footer run', () => {
+    expectFooterRunRewrite('footer-blank', footerLine() + '\n');
+  });
+
+  it('非 Cursor 调用方不传 cursorFooter 时保持 append-only 前沿语义', () => {
+    const path = join(dir, 'plain.jsonl');
+    writeFileSync(path, cursorTodoLine(['pending']) + footerLine());
+    const first = readOpenTodosFromPath(path, 'claude');
+    expect(first).toMatchObject({ total: 1, done: 0 });
+    // 追加新快照（纯 append）后增量读到最新。
+    appendFileSync(path, cursorTodoLine(['completed']));
+    const second = readOpenTodosFromPath(path, 'claude');
+    expect(second).toMatchObject({ total: 1, done: 1 });
   });
 });

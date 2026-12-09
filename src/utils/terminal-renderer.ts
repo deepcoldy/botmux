@@ -10,6 +10,7 @@
 import xtermHeadless from '@xterm/headless';
 const { Terminal } = xtermHeadless;
 import { createHash } from 'node:crypto';
+import { readViewportCells, type ScreenRow } from './terminal-cells.js';
 
 /** Strip box-drawing characters and collapse runs of spaces. */
 function cleanBoxDrawing(line: string): string {
@@ -25,6 +26,24 @@ const BARE_PROMPT_RE = /^[❯>]\s*$/;
 const INPUT_ECHO_RE = /^[❯>]\s+\S/;
 /** Empty or whitespace-only */
 const BLANK_RE = /^\s*$/;
+
+function joinViewportLines(lines: string[], filter: boolean): string {
+  let start = 0;
+  let end = lines.length;
+  if (filter) {
+    while (start < end && BLANK_RE.test(lines[start])) start++;
+  }
+  while (end > start && BLANK_RE.test(lines[end - 1])) end--;
+  return (start === 0 && end === lines.length ? lines : lines.slice(start, end)).join('\n');
+}
+
+/** Apply the card's prompt filtering to an already decoded viewport. */
+export function filterViewportText(unfiltered: string): string {
+  return joinViewportLines(
+    unfiltered.split('\n').filter(line => !BARE_PROMPT_RE.test(line) && !INPUT_ECHO_RE.test(line)),
+    true,
+  );
+}
 
 /** Hard upper bound — protects snapshot/PNG memory if a pane is reported as
  *  unreasonably wide. Below this, the actual read width is the xterm's real
@@ -44,7 +63,7 @@ const SNAPSHOT_COLS = 320;
  */
 export function readViewportText(
   terminal: InstanceType<typeof Terminal>,
-  opts: { filter: boolean; readCols?: number; startY?: number; rows?: number },
+  opts: { filter: boolean; readCols?: number; startY?: number; rows?: number; preserveFormatting?: boolean },
 ): string {
   const buffer = terminal.buffer.active;
   const readCols = Math.min(opts.readCols ?? SNAPSHOT_COLS, terminal.cols);
@@ -56,17 +75,13 @@ export function readViewportText(
   for (let y = baseY; y < endY; y++) {
     const line = buffer.getLine(y);
     if (!line) continue;
-    const s = cleanBoxDrawing(line.translateToString(true, 0, readCols));
+    const text = line.translateToString(true, 0, readCols);
+    const s = opts.preserveFormatting ? text : cleanBoxDrawing(text);
     if (opts.filter && (BARE_PROMPT_RE.test(s) || INPUT_ECHO_RE.test(s))) continue;
     lines.push(s);
   }
 
-  if (opts.filter) {
-    while (lines.length > 0 && BLANK_RE.test(lines[0])) lines.shift();
-  }
-  while (lines.length > 0 && BLANK_RE.test(lines[lines.length - 1])) lines.pop();
-
-  return lines.join('\n');
+  return joinViewportLines(lines, opts.filter);
 }
 
 export class TerminalRenderer {
@@ -114,9 +129,16 @@ export class TerminalRenderer {
   /**
    * Raw viewport snapshot — no line filtering. Used by usage-limit detection
    * and the CoCo picker, which need the full screen including ❯ cursor lines.
+   * preserveFormatting retains box borders and column spacing for structural
+   * recognizers; the default keeps the existing display-oriented cleanup.
    */
-  rawSnapshot(): string {
-    return this.readViewport(false);
+  rawSnapshot(opts: { preserveFormatting?: boolean } = {}): string {
+    return readViewportText(this.terminal, { filter: false, ...opts });
+  }
+
+  /** Current viewport as cells (keeps the dim/inverse attributes text drops). */
+  viewportCells(): ScreenRow[] {
+    return readViewportCells(this.terminal);
   }
 
   private readViewport(filter: boolean): string {

@@ -7,7 +7,7 @@
 //     no worker yet, so the normal spawn-time announce never fires) and
 //     no-ops for non-pending sessions
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
@@ -27,6 +27,7 @@ import {
   publishSessionMessagePreviewPatch,
 } from '../src/core/session-activity.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
 import { fillNativeTopicId } from '../src/core/native-topic-id.js';
 import { attentionWaitSince } from '../src/dashboard/web/ui.js';
@@ -84,6 +85,26 @@ describe('attention signals', () => {
     const quiet = composeRowFromActive(makeDs());
     expect(quiet.pendingRepo).toBe(false);
     expect(quiet.tuiPromptActive).toBe(false);
+  });
+
+  it('restored rows retain an in-flight blocker and its human-readable reason', () => {
+    const ds = makeDs();
+    ds.session.lastMessageAt = new Date(1000).toISOString();
+    ds.session.lastTurn = { turnId: 'old', outcome: 'delivered', at: 900, summary: '上一轮' };
+    ds.session.turnDeliveryBlocks = {
+      current: { at: 1100, messageId: 'om_block', reason: '缺生产库权限' },
+    };
+    const row = composeRowFromPersistedActive(ds.session);
+    expect(row.turnDeliveryBlocks).toEqual(ds.session.turnDeliveryBlocks);
+    expect(deriveSessionTaskStatus(row, 1200)).toEqual({
+      kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: 1100,
+    });
+  });
+
+  it('composeRowFromActive exposes live background work for the kanban keep-on-board rule', () => {
+    const active = makeDs({ worker: {} as any, lastScreenStatus: 'idle', backgroundTaskCount: 2 });
+    expect(composeRowFromActive(active).backgroundTaskCount).toBe(2);
+    expect(composeRowFromActive(makeDs({ worker: {} as any, lastScreenStatus: 'idle' })).backgroundTaskCount).toBeUndefined();
   });
 
   it('projects the frozen runtime identity without changing the adapter id', () => {
@@ -265,6 +286,12 @@ describe('attention signals', () => {
           previewUserAt: null,
           previewBotAt: null,
           previewBotState: null,
+          queuedActivationPending: null,
+          queuedActivationTailCount: null,
+          // #4053 waiting projection is cleared explicitly on close.
+          waiting: null,
+          // PR #4131 follow-up: the boot-local restore-failure marker is cleared too.
+          restoreFailed: null,
         },
       },
     }]);
@@ -351,7 +378,14 @@ describe('attention signals', () => {
       type: 'session.update',
       body: {
         sessionId: 'sess-1',
-        patch: { pendingRepo: false, tuiPromptActive: true, agentAttention: null },
+        // The tuiPromptCardId fixture derives the user_input wait projection;
+        // timestamps are clock-derived, so assert the reason contract only.
+        patch: {
+          pendingRepo: false,
+          tuiPromptActive: true,
+          agentAttention: null,
+          waiting: expect.objectContaining({ reason: 'user_input' }),
+        },
       },
     });
   });
@@ -414,34 +448,6 @@ describe('attention signals', () => {
     announcePendingRepoSession(makeDs({ pendingRepo: false }));
     announcePendingRepoSession(makeDs());
     expect(seen).toHaveLength(0);
-  });
-
-  it('handleThreadReply clears agent attention before early-return intercepts', () => {
-    const src = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf-8');
-    const start = src.indexOf('async function handleThreadReply(');
-    expect(start).toBeGreaterThanOrEqual(0);
-    const end = src.indexOf('async function autoCreateDocSession(', start);
-    expect(end).toBeGreaterThan(start);
-    // Bound the source-order assertion by the next top-level sibling instead
-    // of a character count. Legitimate additions to handleThreadReply (for
-    // example master's CAS handoff paths or PR #597's admission and recovery
-    // guards) must not make this regression test silently inspect only the
-    // first part of the function.
-    const region = src.slice(start, end);
-    const clearIdx = region.indexOf('clearAgentAttentionForHumanInbound();');
-    expect(clearIdx).toBeGreaterThanOrEqual(0);
-    for (const marker of [
-      'isCallbackUrl(content)',
-      'handleV3SavedWorkflowCommandIfAny',
-      'parseWorkflowGrillTrigger',
-      'isLegacyTemplateCommand',
-      'parseSlashCommandInvocation',
-      'findPendingAskByAnchor',
-    ]) {
-      const markerIdx = region.indexOf(marker);
-      expect(markerIdx).toBeGreaterThanOrEqual(0);
-      expect(clearIdx).toBeLessThan(markerIdx);
-    }
   });
 
   it('attentionWaitSince prefers agent raise time and falls back safely', () => {

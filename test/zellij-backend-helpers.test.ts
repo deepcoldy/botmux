@@ -2,11 +2,14 @@ import { afterEach, describe, it, expect } from 'vitest';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import {
   tmuxKeyToBytes,
   kdlString,
   buildLayoutString,
   ZELLIJ_CONFIG_KDL,
+  ZellijBackend,
   parseZellijServerProcs,
 } from '../src/adapters/backend/zellij-backend.js';
 import {
@@ -18,7 +21,36 @@ import {
 import {
   parseZellijVersion,
   isZellijVersionSupported,
+  zellijEnv,
 } from '../src/setup/ensure-zellij.js';
+
+describe('zellij control namespace', () => {
+  it('keeps daemon and worker clients on the same temp namespace without XDG_RUNTIME_DIR', () => {
+    const daemonEnv = zellijEnv({ HOME: '/home/owner' });
+    const workerEnv = zellijEnv({ HOME: '/home/owner', TMPDIR: '/session/one', TMP: '/session/one', TEMP: '/session/one', ZELLIJ: '1' });
+    expect(workerEnv).toEqual(daemonEnv);
+    expect(workerEnv.TMPDIR).not.toBe('/session/one');
+    expect(workerEnv.ZELLIJ).toBeUndefined();
+  });
+
+  it('preserves XDG runtime and passes session temp only to the CLI pane', () => {
+    const env = { TMPDIR: '/session/two', TMP: '/session/two', TEMP: '/session/two', XDG_RUNTIME_DIR: '/run/user/1000' };
+    expect(zellijEnv(env).XDG_RUNTIME_DIR).toBe('/run/user/1000');
+    expect(zellijEnv(env).TMPDIR).not.toBe(env.TMPDIR);
+    const layout = buildLayoutString('/bin/echo', [], { cwd: '/work', cols: 80, rows: 24, env });
+    for (const key of ['TMPDIR', 'TMP', 'TEMP']) expect(layout).toContain(`${key}=/session/two`);
+    expect(env.TMPDIR).toBe('/session/two');
+  });
+});
+
+describe('ZellijBackend stable pane identity', () => {
+  it('does not follow the public cliPid refinement', () => {
+    const backend = new ZellijBackend('bmx-test', { ownsSession: false });
+    Object.assign(backend, { resolvedCliPid: 123, cliPid: 456 });
+    expect(backend.getChildPid()).toBe(123);
+    expect(backend.getStablePanePid()).toBe(123);
+  });
+});
 
 describe('tmuxKeyToBytes', () => {
   it('maps named keys to terminal byte sequences', () => {
@@ -27,6 +59,7 @@ describe('tmuxKeyToBytes', () => {
     expect(tmuxKeyToBytes('Tab')).toBe('\t');
     expect(tmuxKeyToBytes('BSpace')).toBe('\x7f');
     expect(tmuxKeyToBytes('Up')).toBe('\x1b[A');
+    expect(tmuxKeyToBytes('M-Up')).toBe('\x1b[1;3A');
     expect(tmuxKeyToBytes('M-Enter')).toBe('\x1b\r');
   });
 
@@ -34,6 +67,7 @@ describe('tmuxKeyToBytes', () => {
     expect(tmuxKeyToBytes('C-c')).toBe('\x03');
     expect(tmuxKeyToBytes('C-d')).toBe('\x04');
     expect(tmuxKeyToBytes('C-a')).toBe('\x01');
+    expect(tmuxKeyToBytes('C-u')).toBe('\x15');
   });
 
   it('maps M-<x> meta combos to ESC-prefixed bytes', () => {
@@ -46,6 +80,9 @@ describe('tmuxKeyToBytes', () => {
 });
 
 describe('kdlString', () => {
+  it('keeps multiline values inside one quoted KDL argument', () => {
+    expect(kdlString('a\nb\rc')).toBe('"a\\nb\\rc"');
+  });
   it('escapes backslashes and quotes', () => {
     expect(kdlString('a"b\\c')).toBe('"a\\"b\\\\c"');
   });
@@ -85,6 +122,28 @@ describe('buildLayoutString', () => {
     expect(kdl).toContain('"claude"');
     expect(kdl).toContain('"--resume"');
     expect(kdl).toContain('"abc"');
+  });
+
+  it.each([
+    ['configured', 'xhigh'],
+    ['unconfigured', undefined],
+  ] as const)('gives the launched Pi pane only its worker-owned fallback (%s)', (_case, fallback) => {
+    const key = 'BOTMUX_PI_RESUME_FALLBACK_THINKING';
+    const layout = buildLayoutString('/bin/sh', ['-c', `printf '%s' "\${${key}-unset}"`], {
+      cwd: tmpdir(), cols: 80, rows: 24, launchShell: '/bin/sh',
+      env: { [key]: fallback }, injectEnv: { [key]: 'medium' },
+    });
+    // Execute the generated pane command without requiring a zellij server.
+    // kdlString emits a subset of JSON string literals for the command/argv.
+    const command = layout.match(/\bpane command=("(?:[^"\\]|\\.)*")/u)?.[1];
+    const args = layout.match(/^\s*args (.*)$/m)?.[1]?.match(/"(?:[^"\\]|\\.)*"/gu);
+    expect(command).toBeDefined();
+    expect(args?.length).toBeGreaterThan(0);
+    const result = spawnSync(JSON.parse(command!), args!.map(arg => JSON.parse(arg)), {
+      env: { PATH: '/usr/bin:/bin', [key]: 'low' }, encoding: 'utf8', timeout: 5_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(fallback ?? 'unset');
   });
 
   it('keeps POSIX layout argv sentinel and wrapper syntax when launch shell is sh', () => {
@@ -162,6 +221,34 @@ describe('parseZellijServerProcs', () => {
     expect(servers.find(s => s.pid === 1150415)!.socketPath)
       .toBe('/run/user/0/zellij/contract_version_1/zadopt-ren');
     expect(servers.map(s => s.pid)).not.toContain(9999);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('zellij-socket-probe hidden CLI entry', () => {
+  it('dispatches __zellij-socket-probe to the probe instead of printing help', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'zellij-probe-entry-'));
+    const sock = join(home, 'session');
+    // The socket owner must be another process: spawnSync below blocks this
+    // event loop, so a server here would never accept() the probe's connections.
+    const server = spawn(process.execPath, ['-e',
+      `require('node:net').createServer(c => c.on('error', () => {})).listen(${JSON.stringify(sock)}, () => console.log('ready'))`,
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.stdout!.once('data', () => resolve());
+        server.once('exit', code => reject(new Error(`socket server exited ${code}`)));
+      });
+      const env = { ...process.env, HOME: home };
+      const owner = spawnSyncTsScript('src/cli.ts', ['__zellij-socket-probe', sock, String(server.pid)],
+        { env, encoding: 'utf8', timeout: 60_000 });
+      expect(owner.status).toBe(0);
+      expect(owner.stdout).toBe(String(server.pid));
+      const usage = spawnSyncTsScript('src/cli.ts', ['__zellij-socket-probe'], { env, encoding: 'utf8', timeout: 60_000 });
+      expect(usage.status).toBe(64);
+    } finally {
+      server.kill();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

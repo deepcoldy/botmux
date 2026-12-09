@@ -25,6 +25,17 @@ describe('close', () => {
       queuedAttachments: [{ type: 'image', path: '/d/q.png', name: 'q.png' }],
       previewTarget: { host: '127.0.0.1', port: 4173, registeredAt: '2026-08-11T12:00:00.000Z', owner: 'agent', workerGeneration: 1 } as Session['previewTarget'],
       mojoCloseJournal: { phase: 'prepared' } as Session['mojoCloseJournal'],
+      principalLaneQueuedTurns: [{
+        version: 1,
+        turnId: 'om_queued',
+        caller: { requestUserOpenId: 'ou_b', senderType: 'user' },
+        userPrompt: 'queued',
+        title: 'queued',
+        cliInput: { content: 'queued' },
+        createdAt: '2026-09-06T11:59:00.000Z',
+        resume: true,
+        dispatchState: 'attempting',
+      }],
       codexAppDispatchLedger: [],
       workerGeneration: 3,
     });
@@ -38,6 +49,7 @@ describe('close', () => {
     expect(r.dashboardAttachments).toBeUndefined();
     expect(r.queuedAttachments).toBeUndefined();
     expect(r.previewTarget).toBeUndefined();
+    expect(r.principalLaneQueuedTurns).toBeUndefined();
     // Not a snapshot the caller sampled → not written (a host that cannot
     // resolve the transcript must not pin a permanent null).
     expect('tokenUsage' in r && r.tokenUsage !== undefined).toBe(false);
@@ -159,6 +171,41 @@ describe('prune', () => {
     ]) {
       const r = row(extra as Partial<Session>);
       expect(applySessionRowCommand(r, { type: 'prune' }, { now: NOW })).toEqual({ outcome: 'refused', reason: 'protected_ownership' });
+      expect(r.status).toBe('active');
+    }
+  });
+
+  it('refuses while the row is within the cold-start grace window', () => {
+    const freshCreated = row({ createdAt: new Date(NOW.getTime() - 3_000).toISOString() });
+    expect(applySessionRowCommand(freshCreated, { type: 'prune' }, { now: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'cold_start_grace',
+    });
+    expect(freshCreated.status).toBe('active');
+
+    const recentMsg = row({ lastMessageAt: new Date(NOW.getTime() - 5_000).toISOString() });
+    expect(applySessionRowCommand(recentMsg, { type: 'prune' }, { now: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'cold_start_grace',
+    });
+    expect(recentMsg.status).toBe('active');
+  });
+
+  it('refuses when the row is a real managed or cold-resume-suspended session', () => {
+    for (const extra of [
+      { cliId: 'codex' },
+      { lastCliInput: 'hello' },
+      { adoptedFrom: { source: 'tmux', tmuxTarget: 't:0.0', cwd: '/tmp' } },
+      { headless: { id: 'hl_1', createdAt: '2026-01-01T00:00:00.000Z', source: 'cli' } },
+      { suspendedColdResume: true },
+      // /cli pre-launch selection: pending snapshot with no top-level cliId yet.
+      { cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } as unknown as NonNullable<Session['cliLaunchSnapshot']> },
+    ]) {
+      const r = row(extra as Partial<Session>);
+      expect(applySessionRowCommand(r, { type: 'prune' }, { now: NOW })).toEqual({
+        outcome: 'refused',
+        reason: 'not_prunable_scratch',
+      });
       expect(r.status).toBe('active');
     }
   });

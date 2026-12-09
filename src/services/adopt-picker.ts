@@ -8,25 +8,65 @@
  * to flip a page. We snapshot candidates at first render, keyed by the card's
  * root message id, and serve search / page re-renders from that snapshot.
  *
- * Confirmation does NOT use the cache: a live pane may have exited between
+ * Confirmation does NOT trust the cache: a live pane may have exited between
  * render and click, so the card-handler re-discovers and re-validates the
- * chosen target before committing (mirrors the legacy adopt_select path).
+ * chosen target before committing (mirrors the legacy adopt_select path). The
+ * resume confirm borrows the snapshot's live session ids for its re-discovery
+ * (an ID-targeted query for AtomCode), so the exclusion set matches the one the
+ * rendered card used.
  */
 import type { DaemonSession } from '../core/types.js';
 import type { AdoptableSession } from '../core/session-discovery.js';
 import type { ZellijAdoptableSession } from '../core/zellij-adopt-discovery.js';
+import type { OrcaAdoptableSession } from '../core/orca-adopt-discovery.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import {
   discoverAdoptableSessions,
   excludeOwnedHerdrAdoptTargets,
 } from '../core/session-discovery.js';
 import { discoverAdoptableZellijSessions } from '../core/zellij-adopt-discovery.js';
+import { discoverAdoptableOrcaSessions } from '../core/orca-adopt-discovery.js';
+import { enrichAdoptLiveSessions } from './adopt-live-enrich.js';
+
+export type LiveAdoptableSession = AdoptableSession | ZellijAdoptableSession | OrcaAdoptableSession;
+
+/** Card callbacks that re-collect on a cache miss pass `deadlineMs` = callback
+ *  start + this, leaving the rest of Lark's 3 s budget to render and reply. */
+export const ADOPT_CALLBACK_COLLECT_BUDGET_MS = 2500;
+
+export interface CollectAdoptCandidatesOptions {
+  /** Absolute epoch-ms deadline; bounds the live-name enrichment (see adopt-live-enrich). */
+  deadlineMs?: number;
+  /** Effective bot env for adapters whose on-disk session store relocates with
+   *  per-bot env (for example `ATOMCODE_HOME`). */
+  botEnv?: NodeJS.ProcessEnv;
+  /** Exact session target for direct `/adopt <id>` lookup. Forwarded to
+   *  `discoverResumable` so adapters that support ID-targeted lookup avoid a
+   *  full on-disk store scan before matching the target. */
+  targetId?: string;
+  /** Live-name enrichment, injectable for tests. */
+  enrichLive?: (
+    sessions: LiveAdoptableSession[],
+    opts: { deadlineMs?: number },
+  ) => Promise<LiveAdoptableSession[]>;
+}
 
 export interface AdoptCandidates {
-  sessions: Array<AdoptableSession | ZellijAdoptableSession>;
+  sessions: LiveAdoptableSession[];
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
   resumeLimit: number;
+  /** Live-pane session ids used as `extraExclude` for the resume discovery
+   *  inside collection (including the single targeted `/adopt <id>` query), so
+   *  a running pane is not re-imported as history. The adopt-confirm card
+   *  re-discovery borrows the same set from the cached snapshot. */
+  liveSessionIds: Set<string>;
+}
+
+/** Build the live-pane exclusion set for disk-resume discovery. Shared by the
+ *  initial collection and any later ID-precise re-query so the two cannot drift. */
+export function collectLiveSessionIds(sessions: readonly LiveAdoptableSession[]): Set<string> {
+  return new Set(sessions.flatMap(s => (s.sessionId ? [s.sessionId] : [])));
 }
 
 /**
@@ -43,11 +83,15 @@ export async function collectAdoptCandidates(
     cliPathOverride: string | undefined,
     activeSessions: Map<string, DaemonSession>,
     limit?: number,
+    extraExclude?: ReadonlySet<string>,
+    botEnv?: NodeJS.ProcessEnv,
+    targetId?: string,
   ) => Promise<ResumableSession[]>,
   resumeLimit: number,
   /** Exact live-process identity asserted only by a structured cliRuntime.
    *  Kept separate from cliPathOverride because legacy paths may be wrappers. */
   runtimeExecutable?: string,
+  options: CollectAdoptCandidatesOptions = {},
 ): Promise<AdoptCandidates> {
   // Only offer live panes for THIS bot's configured CLI (adopting another
   // CLI's pane would silently change the agent behind the bot).
@@ -69,18 +113,34 @@ export async function collectAdoptCandidates(
   const zellij = runtimeExecutable
     ? discoverAdoptableZellijSessions(botCliId as any, runtimeExecutable)
     : discoverAdoptableZellijSessions(botCliId as any);
-  const sessions: Array<AdoptableSession | ZellijAdoptableSession> = [
+  const orca = await discoverAdoptableOrcaSessions(botCliId as any, runtimeExecutable);
+  orca.sort((a, b) => (b.lastOutputAt ?? 0) - (a.lastOutputAt ?? 0));
+  const sessions: LiveAdoptableSession[] = [
     ...excludeOwnedHerdrAdoptTargets(
       tmuxAndHerdr,
       ownedHerdrTargets,
     ),
     ...zellij,
+    ...orca,
   ];
+  // A session running in a pane is offered above as a live entry; don't list
+  // its transcript again as history (resuming it would start a second CLI on
+  // the same session). Excluded inside the adapter, before the resume cap.
+  const liveSessionIds = collectLiveSessionIds(sessions);
+  // Names for the live herdr entries are looked up alongside the history scan,
+  // not after it, and on the final list (owned panes already excluded) so tab
+  // counts match the card. It never rejects and never outlasts its budget.
+  const enrichLive = options.enrichLive ?? enrichAdoptLiveSessions;
+  const enriched = enrichLive(sessions, { deadlineMs: options.deadlineMs });
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
-    ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit)
+    ? options.targetId !== undefined
+      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
+      : options.botEnv
+        ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
+        : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
-  return { sessions, resumable, resumeLimit };
+  return { sessions: await enriched, resumable, resumeLimit, liveSessionIds };
 }
 
 // ─── Snapshot cache (keyed by card root message id) ─────────────────────────

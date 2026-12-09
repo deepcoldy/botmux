@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import {
   globalConfigPath,
   readGlobalConfig,
+  readBuiltinCodexUpdateSource,
   mergeMaintenanceConfig,
   isValidHhMm,
   parseMaintenancePatch,
@@ -46,24 +47,48 @@ describe('maintenance global config', () => {
     expect(readGlobalConfig().maintenance).toBeUndefined();
   });
 
-  it('autoUpdate keeps {enabled,time}; autoRestart is a toggle (time ignored)', () => {
+  it('observes a separate Dashboard process saving the source before the normal config cache expires', async () => {
+    mergeMaintenanceConfig({ builtinCodexUpdateSource: 'internal' });
+    expect(await readBuiltinCodexUpdateSource()).toBe('internal');
+    // An external writer cannot invalidate this process's in-memory cache.
+    writeFileSync(globalConfigPath(), JSON.stringify({ maintenance: { builtinCodexUpdateSource: 'none' } }));
+    expect(await readBuiltinCodexUpdateSource()).toBe('none');
+  });
+
+  it('round-trips the built-in Codex source independently of botmux notifications', () => {
+    mergeMaintenanceConfig({ notifyOnNewVersion: true });
+    for (const builtinCodexUpdateSource of ['none', 'internal'] as const) {
+      const parsed = parseMaintenancePatch({ builtinCodexUpdateSource });
+      expect(parsed).toEqual({ ok: true, patch: { builtinCodexUpdateSource } });
+      if (parsed.ok) mergeMaintenanceConfig(parsed.patch);
+      expect(readGlobalConfig().maintenance).toEqual({ notifyOnNewVersion: true, builtinCodexUpdateSource });
+    }
+    expect(parseMaintenancePatch({ builtinCodexUpdateSource: 'npm', notifyOnNewVersion: false }).ok).toBe(false);
+  });
+
+  it('reads autoUpdate, autoRestart, and notifyOnRestart', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       maintenance: {
         autoUpdate: { enabled: true, time: '04:00' },
         autoRestart: { enabled: true, time: '4:30' }, // time on autoRestart is meaningless now
+        notifyOnRestart: false,
+        notifyOnNewVersion: true,
       },
     }));
     expect(readGlobalConfig().maintenance).toEqual({
       autoUpdate: { enabled: true, time: '04:00' },
       autoRestart: { enabled: true },
+      notifyOnRestart: false,
+      notifyOnNewVersion: true,
     });
   });
 
-  it('drops invalid autoUpdate time / non-boolean enabled, keeps the rest', () => {
+  it('drops invalid task fields and non-boolean notifyOnRestart, keeps the rest', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       maintenance: {
         autoUpdate: { enabled: 'yes', time: '99:99' }, // both invalid → dropped
         autoRestart: { enabled: false },
+        notifyOnRestart: 'no',
       },
     }));
     expect(readGlobalConfig().maintenance).toEqual({
@@ -84,14 +109,15 @@ describe('maintenance global config', () => {
     expect(raw.maintenance.autoUpdate).toEqual({ enabled: true, time: '03:00' });
   });
 
-  it('mergeMaintenanceConfig merges into existing maintenance without dropping the other key', () => {
+  it('mergeMaintenanceConfig merges into existing maintenance without dropping sibling keys', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
-      maintenance: { autoUpdate: { enabled: true, time: '05:00' } },
+      maintenance: { autoUpdate: { enabled: true, time: '05:00' }, notifyOnRestart: false },
     }));
     mergeMaintenanceConfig({ autoRestart: { enabled: true } });
     const m = readGlobalConfig().maintenance;
     expect(m?.autoUpdate).toEqual({ enabled: true, time: '05:00' });
     expect(m?.autoRestart).toEqual({ enabled: true });
+    expect(m?.notifyOnRestart).toBe(false);
   });
 
   it('read-after-merge sees fresh value immediately (cache invalidation)', () => {
@@ -120,6 +146,10 @@ describe('parseMaintenancePatch (dashboard PUT validation)', () => {
       autoRestart: { enabled: false },
     } });
   });
+  it('accepts notifyOnRestart as a boolean', () => {
+    expect(parseMaintenancePatch({ notifyOnRestart: false }))
+      .toEqual({ ok: true, patch: { notifyOnRestart: false } });
+  });
   it('rejects an invalid autoUpdate time', () => {
     expect(parseMaintenancePatch({ autoUpdate: { time: '99:99' } })).toEqual({ ok: false, error: 'invalid_time' });
   });
@@ -127,11 +157,38 @@ describe('parseMaintenancePatch (dashboard PUT validation)', () => {
     expect(parseMaintenancePatch({ autoUpdate: { enabled: 'yes' } })).toEqual({ ok: false, error: 'invalid_enabled' });
     expect(parseMaintenancePatch({ autoRestart: { enabled: 1 } })).toEqual({ ok: false, error: 'invalid_enabled' });
   });
+  it('rejects a non-boolean notifyOnRestart', () => {
+    expect(parseMaintenancePatch({ notifyOnRestart: 'no' }))
+      .toEqual({ ok: false, error: 'invalid_notify_on_restart' });
+  });
   it('rejects a non-object task', () => {
     expect(parseMaintenancePatch({ autoRestart: 'x' })).toEqual({ ok: false, error: 'invalid_task' });
   });
   it('rejects empty / non-object input', () => {
     expect(parseMaintenancePatch({})).toEqual({ ok: false, error: 'empty' });
     expect(parseMaintenancePatch(null)).toEqual({ ok: false, error: 'empty' });
+  });
+});
+
+
+describe('new version notification configuration', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-new-version-config-'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'config.json'));
+  });
+  afterEach(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+  it.each([true, false])('persists an independent boolean opt-in: %s', value => {
+    mergeMaintenanceConfig({ notifyOnNewVersion: value });
+    expect(readGlobalConfig().maintenance?.notifyOnNewVersion).toBe(value);
+    expect(readGlobalConfig().maintenance?.autoUpdate).toBeUndefined();
+    expect(parseMaintenancePatch({ notifyOnNewVersion: value }))
+      .toEqual({ ok: true, patch: { notifyOnNewVersion: value } });
+  });
+  it.each([['true'], [1], [null], [{}], [[]]])('rejects non-boolean opt-in: %s', value => {
+    expect(parseMaintenancePatch({ notifyOnNewVersion: value }))
+      .toEqual({ ok: false, error: 'invalid_notify_on_new_version' });
+    writeFileSync(globalConfigPath(), JSON.stringify({ maintenance: { notifyOnNewVersion: value } }));
+    expect(readGlobalConfig().maintenance?.notifyOnNewVersion).toBeUndefined();
   });
 });

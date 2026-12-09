@@ -12,13 +12,25 @@ import {
   isStructuredBridgeAdoptIdleCli,
   isStructuredBridgeAdoptInputCli,
   isStructuredBridgeLifecycleBlockingCli,
+  isStructuredBridgeSpawnOnlyCli,
+  supportsZeroPromptStructuredBridge,
+  supportsTranscriptReplyDelivery,
   STRUCTURED_BRIDGE_ALWAYS_CLI_IDS,
   STRUCTURED_BRIDGE_ADOPT_CLI_IDS,
-  STRUCTURED_BRIDGE_LIFECYCLE_BLOCKING_CLI_IDS,
 } from '../src/services/structured-bridge-clis.js';
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 
 describe('structured-bridge-clis', () => {
+  it('limits the OpenCode 2 bridge to ordinary owned sessions', () => {
+    expect(isStructuredBridgeFallbackActive('opencode2')).toBe(true);
+    expect(isStructuredBridgeFallbackActive('opencode2', true)).toBe(false);
+    expect(isStructuredBridgeFallbackActive('opencode2', false, true)).toBe(false);
+    expect(isStructuredBridgeSpawnOnlyCli('opencode2')).toBe(true);
+    expect(isStructuredBridgeSpawnOnlyCli('codex')).toBe(false);
+    expect(supportsTranscriptReplyDelivery('opencode2')).toBe(true);
+    expect(supportsZeroPromptStructuredBridge('opencode2')).toBe(false);
+    expect(isStructuredBridgeAdoptCli('opencode2')).toBe(false);
+  });
   it('always-on includes OMP without widening adopt forwarding', () => {
     expect(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS).toContain('grok');
     expect(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS).toContain('oh-my-pi');
@@ -33,18 +45,48 @@ describe('structured-bridge-clis', () => {
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('hermes');
     expect(isStructuredBridgeAdoptCli('hermes')).toBe(false);
     for (const id of STRUCTURED_BRIDGE_ALWAYS_CLI_IDS) {
-      if (id === 'hermes' || id === 'oh-my-pi' || id === 'ebsd') continue;
+      // Doubao, NCA and CodeBuddy have no /adopt transcript branch (like hermes/omp/ebsd).
+      if (id === 'hermes' || id === 'oh-my-pi' || id === 'ebsd' || id === 'doubao' || id === 'nca' || id === 'codebuddy') continue;
       expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).toContain(id);
     }
+    expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('doubao');
+    expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('nca');
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('oh-my-pi');
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('ebsd');
   });
 
-  it('fallback treats cursor as adopt-only', () => {
-    expect(isStructuredBridgeFallbackActive('cursor')).toBe(false);
+  it('cursor is always-on and antigravity bridges adopt or managed zero-prompt', () => {
+    // Plan B (#932): an ordinary botmux-spawned cursor gets the same
+    // send-marker-gated transcript harvest as codex.
+    expect(isStructuredBridgeFallbackActive('cursor')).toBe(true);
     expect(isStructuredBridgeFallbackActive('cursor', true)).toBe(true);
+    expect(isStructuredBridgeFallbackActive('cursor', false, true)).toBe(true);
+    expect(isStructuredBridgeFallbackActive('cursor', false, false)).toBe(true);
+    expect(isStructuredBridgeFallbackActive('antigravity')).toBe(false);
+    expect(isStructuredBridgeFallbackActive('antigravity', false, true)).toBe(true);
+    expect(isStructuredBridgeFallbackActive('antigravity', false, false)).toBe(false);
+    expect(isStructuredBridgeFallbackActive('antigravity', true, true)).toBe(true);
+    expect(isStructuredBridgeFallbackActive('antigravity', true, false)).toBe(true);
+    expect(isStructuredBridgeAdoptCli('antigravity')).toBe(true);
+    expect(isStructuredBridgeAdoptInputCli('antigravity')).toBe(false);
     expect(isStructuredBridgeFallbackActive('grok')).toBe(true);
     expect(isStructuredBridgeFallbackActive('hermes')).toBe(true);
+  });
+
+  it('cursor supports ordinary transcript delivery; antigravity stays zero-prompt-only', () => {
+    expect(supportsZeroPromptStructuredBridge('cursor')).toBe(true);
+    expect(supportsTranscriptReplyDelivery('cursor')).toBe(true);
+    // antigravity: zero-prompt capability exists, ordinary delivery does not.
+    expect(supportsZeroPromptStructuredBridge('antigravity')).toBe(true);
+    expect(supportsTranscriptReplyDelivery('antigravity')).toBe(false);
+    expect(supportsZeroPromptStructuredBridge('codex')).toBe(true);
+    expect(supportsZeroPromptStructuredBridge('claude-code')).toBe(false);
+    expect(supportsTranscriptReplyDelivery('claude-code')).toBe(true);
+    // atomcode emits authoritative finals over its runner OSC channel rather
+    // than the disk-tailing structured bridge.
+    expect(isStructuredBridgeFallbackActive('atomcode')).toBe(false);
+    expect(supportsZeroPromptStructuredBridge('atomcode')).toBe(false);
+    expect(supportsTranscriptReplyDelivery('atomcode')).toBe(true);
   });
 
   it('adopt idle/input allowlists match historical worker behaviour', () => {
@@ -61,15 +103,18 @@ describe('structured-bridge-clis', () => {
     // started Pi turn may suppress the screen-ready heuristic (the custom-tool
     // terminate:true gap is accepted — next user turn HOL-drops the head).
     // grok: user_message_chunk → turn_completed with normalized stop reasons.
-    expect(STRUCTURED_BRIDGE_LIFECYCLE_BLOCKING_CLI_IDS).toEqual(['codex', 'pi', 'oh-my-pi', 'ebsd', 'grok']);
     expect(isStructuredBridgeLifecycleBlockingCli('codex')).toBe(true);
+    expect(isStructuredBridgeLifecycleBlockingCli('traex')).toBe(true);
     expect(isStructuredBridgeLifecycleBlockingCli('pi')).toBe(true);
     expect(isStructuredBridgeLifecycleBlockingCli('oh-my-pi')).toBe(true);
     expect(isStructuredBridgeLifecycleBlockingCli('ebsd')).toBe(true);
     expect(isStructuredBridgeLifecycleBlockingCli('grok')).toBe(true);
-    for (const id of ['traex', 'coco', 'hermes', 'mtr', 'cursor']) {
+    for (const id of ['coco', 'hermes', 'mtr', 'cursor', 'antigravity', 'doubao']) {
       expect(isStructuredBridgeLifecycleBlockingCli(id)).toBe(false);
     }
+    expect(isStructuredBridgeFallbackActive('doubao')).toBe(true);
+    expect(supportsZeroPromptStructuredBridge('doubao')).toBe(true);
+    expect(supportsTranscriptReplyDelivery('doubao')).toBe(true);
   });
 });
 

@@ -24,6 +24,7 @@ import type { IncomingMessage } from 'node:http';
 import type { DashboardAuthIdentity } from './h5-auth.js';
 import type { TerminalDashboardActor } from './terminal-control.js';
 import { decideDashboardAuth, decideWorkbenchH5Auth, type AuthDecision } from './auth.js';
+import type { PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
@@ -40,6 +41,8 @@ export interface DashboardRequestIdentity extends TerminalDashboardActor {
    * 二者原本是同一个变量，机器协管者要求把它们分开。
    */
   canManageHost: boolean;
+  /** Cross-app stable human identity. Absent for legacy/local-only sessions. */
+  principalUnionId?: string;
 }
 
 export interface DashboardIdentityInput {
@@ -81,12 +84,22 @@ export interface DashboardIdentityInput {
   scopesHeader: string | string[] | undefined;
   /** 已绑定平台的 machineId；未绑定为 null。 */
   platformMachineId: string | null;
-  /** machineId → 平台 actor 作用域（HMAC，调用方与 liveness 检查共用同一实现）。 */
-  platformActorScope: (machineId: string) => string;
+  /** 发起本请求的平台 URL（多平台时用于隔离 actor scope）。 */
+  platformUrl?: string | null;
+  /** machineId + 可选平台 URL → 平台 actor 作用域。 */
+  platformActorScope: (machineId: string, platformUrl?: string) => string;
   /** 活跃 token → legacy authSessionId（HMAC）。 */
   legacyAuthSessionId: (token: string) => string;
   /** 已解析的 H5 会话身份（无则 null）。 */
   h5: DashboardAuthIdentity | null;
+  /**
+   * 请求是否已通过本机免 token admission（TCP 对端与原始 Host 均为本机字面量）。
+   *
+   * 为 true 时，即使浏览器没有管理 cookie，也把它当成本机 owner —— 本机直连
+   * Dashboard 无需再走 `?t=<token>`。原始信号只能来自 req.socket.remoteAddress
+   * 与 req.headers.host，不信任转发头或公网域名（见 dashboard/local-peer.ts）。
+   */
+  localPeer?: boolean;
 }
 
 /** 平台会注入的三种角色。平台实际只发 owner / guest，teammate 保留兼容。 */
@@ -159,6 +172,95 @@ export function platformAuthSessionsToRevoke(
 }
 
 /**
+ * Liveness for platform-issued terminal/preview capabilities. These credentials
+ * are presented independently of the request cookie, so the cookie-oriented
+ * bridge gate cannot revoke them: their authSessionId must be checked against
+ * the same durable pending-removal state here.
+ *
+ * URL-scoped sessions are revoked only by their exact URL+machine identity.
+ * Legacy scopes contain just machineId, so any pending row for that machine
+ * kills the ambiguous legacy session. An unreadable pending store (`null`)
+ * fails closed for every matching platform session. Siblings with another
+ * machineId remain live.
+ */
+export function isPlatformDashboardAuthSessionLiveForBindings(input: {
+  authSessionId: string;
+  bindings: readonly PlatformBinding[];
+  pendingRemovals: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  platformActorScope: (machineId: string, platformUrl?: string) => string;
+}): boolean {
+  const { authSessionId, bindings, pendingRemovals, platformActorScope } = input;
+  const pendingFor = (binding: PlatformBinding, legacy: boolean): boolean => {
+    if (pendingRemovals === null) return true;
+    return pendingRemovals.some(pending => pending.machineId === binding.machineId
+      && (legacy || !pending.platformUrl || pending.platformUrl === binding.platformUrl));
+  };
+  // Check exact URL scopes before ambiguous legacy scopes. A same-machine
+  // sibling's legacy match must not make a revoked URL-scoped session live.
+  for (const binding of bindings) {
+    const scope = platformActorScope(binding.machineId, binding.platformUrl);
+    if (isPlatformDashboardAuthSessionId(authSessionId, scope)) {
+      return !pendingFor(binding, false);
+    }
+  }
+  for (const binding of bindings) {
+    const legacyScope = platformActorScope(binding.machineId);
+    if (isPlatformDashboardAuthSessionId(authSessionId, legacyScope)) {
+      return !pendingFor(binding, true);
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve which platform binding a Dashboard request belongs to, with the
+ * fail-closed gate for tunnel-bridged requests.
+ *
+ * A request arriving over a platform data bridge carries the bridge's exact
+ * identity (loopback peer port → tunnel registration). That bridge can outlive
+ * the control tunnel and the remote-unbound delete: if the binding row is gone,
+ * or its exact identity is in the durable pending-removal set (the local delete
+ * kept failing), the request must NOT inherit platform identity even though the
+ * platform-injected cookie/role headers are still present. Direct local requests
+ * (no bridge peer) fall back to the current primary binding.
+ *
+ * Extracted from the dashboard request closure so the gate is covered by unit
+ * tests against the production decision instead of only by a 10k-line server.
+ */
+export interface PlatformRequestBindingInput {
+  peer: { machineId: string; platformUrl?: string } | null;
+  bindings: PlatformBinding[];
+  /** Durable pending removals; null means the store exists but is untrusted. */
+  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  primary: PlatformBinding | null;
+}
+
+export interface PlatformRequestBindingResolution {
+  binding: PlatformBinding | null;
+  /** False when a bridged request cannot be attributed to a live, non-revoked binding. */
+  trusted: boolean;
+}
+
+export function resolvePlatformRequestBinding(
+  input: PlatformRequestBindingInput,
+): PlatformRequestBindingResolution {
+  const { peer, bindings, primary } = input;
+  if (!peer) return { binding: primary, trusted: true };
+  const peerBinding = bindings.find(binding =>
+    binding.machineId === peer.machineId
+    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl),
+  ) ?? null;
+  if (!peerBinding) return { binding: null, trusted: false };
+  if (input.pendingRemovals === null) return { binding: peerBinding, trusted: false };
+  const revoked = (input.pendingRemovals ?? []).some(pending =>
+    pending.machineId === peerBinding.machineId
+    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl),
+  );
+  if (revoked) return { binding: peerBinding, trusted: false };
+  return { binding: peerBinding, trusted: true };
+}
+
+/**
  * 身份优先级：legacy 管理 cookie > 平台注入角色 > H5 会话。
  *
  * 中心化平台通过「剥掉浏览器 Cookie 头、注入本机活跃 cookie」证明自己的边界，
@@ -168,13 +270,18 @@ export function platformAuthSessionsToRevoke(
  */
 export function resolveDashboardIdentity(input: DashboardIdentityInput): DashboardRequestIdentity | null {
   const { activeToken } = input;
-  if (activeToken && input.legacyCookie === activeToken) {
+  const legacyCookieAuthed = !!activeToken && input.legacyCookie === activeToken;
+  // 本机直连：没有管理 cookie，但 TCP 对端就是本机 → 视为 owner。
+  // 只在已有活跃 token 时成立；且没有真实 cookie 时不会走平台角色分支。
+  const localOwnerAuthed = !!activeToken && input.localPeer === true && !legacyCookieAuthed;
+  if (legacyCookieAuthed || localOwnerAuthed) {
     const rawRole = input.roleHeader;
-    const platformRole = input.platformMachineId && typeof rawRole === 'string' && isPlatformDashboardRole(rawRole)
+    const platformRole = legacyCookieAuthed && input.platformMachineId
+      && typeof rawRole === 'string' && isPlatformDashboardRole(rawRole)
       ? rawRole
       : undefined;
     if (platformRole && input.platformMachineId) {
-      const machineScope = input.platformActorScope(input.platformMachineId);
+      const machineScope = input.platformActorScope(input.platformMachineId, input.platformUrl ?? undefined);
       // 操作者 union_id：数组头（重复注入）视为缺失，与 roleHeader 同一 fail-safe。
       // 平台未注入时（老版本平台、或免登录只读）退回 machine+role，保持原行为。
       const rawActor = input.actorHeader;
@@ -199,12 +306,17 @@ export function resolveDashboardIdentity(input: DashboardIdentityInput): Dashboa
         terminalCapability: platformRole === 'owner' ? 'owner' : 'readonly',
         previewCapability: platformRole === 'owner' ? 'operate' : 'readonly',
         canManageHost,
+        ...(actorScope?.startsWith('on_') ? { principalUnionId: actorScope } : {}),
+        // 平台终端子域默认免登录只读：没有 actor 的非 owner 就是没登录的访客（#2004）。
+        // 老版本平台对已登录的人也不注入 actor，此时两者无法区分 ⇒ 一律按免登录处理
+        // （能看、不能唤醒挂起会话）。这是有意的 fail-closed，不是漏判。
+        ...(!actorScope && platformRole !== 'owner' ? { anonymous: true as const } : {}),
       };
     }
     return {
       kind: 'legacy-dashboard',
       userId: 'legacy-owner',
-      authSessionId: input.legacyAuthSessionId(activeToken),
+      authSessionId: input.legacyAuthSessionId(activeToken!),
       // Terminal leases are independently capped to fifteen minutes or less.
       expiresAt: Number.MAX_SAFE_INTEGER,
       terminalCapability: 'controlled',
@@ -213,8 +325,11 @@ export function resolveDashboardIdentity(input: DashboardIdentityInput): Dashboa
       canManageHost: true,
     };
   }
-  return input.h5 ? {
+  // Path-scoped H5 sessions (owner-bound results, the workflow sidebar) are no
+  // Dashboard identity at all: every other route sees an anonymous request.
+  return input.h5 && !input.h5.resultOnly && !input.h5.workflowViewOnly ? {
     ...input.h5,
+    ...(input.h5.unionId ? { principalUnionId: input.h5.unionId } : {}),
     terminalCapability: 'controlled',
     previewCapability: 'operate',
     // H5 会话是 workbench 身份，从不继承本机管理能力（P1-7 的既有口径）。
@@ -225,6 +340,7 @@ export function resolveDashboardIdentity(input: DashboardIdentityInput): Dashboa
 export interface DashboardRequestGate {
   /** 本机 owner 身份（debug shell / write-link / spawn-command 的唯一凭据）。 */
   legacyAuthed: boolean;
+  allowOwnerActor: boolean;
   /**
    * 管理面能力（settings / schedules / groups 的读写与不脱敏）。
    *
@@ -249,13 +365,28 @@ export function resolveDashboardRequestGate(input: {
   tokenFromRequest: string | undefined;
   activeToken: string | null;
   publicReadOnly: boolean;
+  /** 是否通过本机免 token admission（见 {@link DashboardIdentityInput.localPeer}）。 */
+  localPeer?: boolean;
 }): DashboardRequestGate {
   const legacyAuthed = input.identity?.kind === 'legacy-dashboard';
   const platformIdentity = input.identity?.kind === 'platform-dashboard';
+  // A local-peer signal can manufacture a credential ONLY after identity
+  // resolution succeeded and produced a legacy owner. In particular, an
+  // untrusted/revoked platform bridge resolves to null and must stay denied.
+  const localPeerOwner = legacyAuthed && input.localPeer === true && !!input.activeToken;
+  // Distinguish a credential the requester genuinely presented (valid cookie or
+  // ?t=) from the active token we synthesize for passwordless local access.
+  // Only the synthetic case may suppress the normal ?t= cookie exchange.
+  const independentlyAuthenticated = !!input.activeToken && input.tokenFromRequest === input.activeToken;
+  const syntheticLocalPeerCredential = localPeerOwner && !independentlyAuthenticated;
   // 只有平台跳板那枚注入 cookie 需要压制：它认证的是机器，不是用户权限。
   // H5 cookie 不该压制——压了就把「同时握有正确 ?t= / 管理 cookie」的浏览器
   // 降级成 workbench-only，正是 P1-7。
-  const presentedToken = platformIdentity ? undefined : input.tokenFromRequest;
+  const presentedToken = platformIdentity
+    ? undefined
+    : syntheticLocalPeerCredential
+    ? (input.activeToken ?? undefined)
+    : input.tokenFromRequest;
   const managementCredential = !!presentedToken && !!input.activeToken
     && presentedToken === input.activeToken;
   // 平台授予 dashboard:manage 的协管者：管理面路由不在 workbenchH5Capability 白名单里，
@@ -266,7 +397,10 @@ export function resolveDashboardRequestGate(input: {
   const canManageHost = legacyAuthed || managementCredential || platformManages;
   const workbenchOnlyIdentity = !legacyAuthed && !managementCredential && !platformManages
     && (platformIdentity || input.identity?.kind === 'feishu-h5');
-  const decision = workbenchOnlyIdentity
+  const turnsRead = input.method === 'GET' && /^\/api\/sessions\/[^/]+\/turns$/.test(input.pathname);
+  const decision = turnsRead && !managementCredential
+    ? { kind: 'deny401' as const }
+    : workbenchOnlyIdentity
     ? decideWorkbenchH5Auth({ method: input.method, pathname: input.pathname })
     : decideDashboardAuth({
       method: input.method,
@@ -282,11 +416,12 @@ export function resolveDashboardRequestGate(input: {
       // hasTokenParam 为真，他只要在 URL 上随便带个 `?t=x` 就会被回吐**本机真实
       // 管理 token** —— 那是长期落盘凭证，撤销协管授权也不会失效，等于永久后门。
       // 协管者本就不需要这条 cookie 引导：他的身份来自平台反代注入的 cookie。
-      hasTokenParam: platformManages ? false : input.hasTokenParam,
+      hasTokenParam: (platformManages || syntheticLocalPeerCredential) ? false : input.hasTokenParam,
       activeToken: input.activeToken ?? '',
       publicReadOnly: input.publicReadOnly,
     });
-  return { legacyAuthed, canManageHost, workbenchOnlyIdentity, presentedToken, decision };
+  const allowOwnerActor = managementCredential && (!input.identity || legacyAuthed);
+  return { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, presentedToken, decision };
 }
 
 /** 便于把 `IncomingMessage` 直接喂给上面的纯函数（测试与真实服务共用一条路径）。 */

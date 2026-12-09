@@ -7,8 +7,10 @@
  * pure, unit-tested place instead of being duplicated as inline string concat.
  */
 import { realpathSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
+import { isStandaloneBinary } from './self-spawn.js';
+import { isCoreOnlyEnv } from './runtime-mode.js';
 
 const BOTMUX_WRAPPER_BASENAME = 'botmux';
 const NATIVE_SUBAGENT_RUNTIME_HOOK_WRAPPER_BASENAME = 'botmux-native-subagent-runtime-hook';
@@ -31,6 +33,9 @@ function wrapperFilename(
  *  - core-only (BOTMUX_CORE_ONLY=1): a DEDICATED `<SESSION_DATA_DIR>/bin`, so a
  *    same-HOME fleet's `~/.botmux/bin` is never consulted or clobbered.
  *  - normal fleet: the shared `~/.botmux/bin` (unchanged).
+ *  - an explicit BOTMUX_WRAPPER_BIN: a dedicated runtime's wrapper directory.
+ *    Keeps candidate builds off the shared binary without putting the worker
+ *    in a user namespace that cannot inspect an existing CLI's /proc fds.
  *
  * Env-driven (not config) so it resolves identically in the daemon, a forked
  * worker, and a value baked into a tmux pane script — all of which see the same
@@ -38,27 +43,20 @@ function wrapperFilename(
  * process somehow lacks SESSION_DATA_DIR (defensive; the entrypoint always sets it).
  */
 export function resolveBotmuxWrapperBinDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.BOTMUX_CORE_ONLY === '1' && env.SESSION_DATA_DIR) {
-    return join(env.SESSION_DATA_DIR, 'bin');
+  let binDir: string;
+  const explicit = env.BOTMUX_WRAPPER_BIN?.trim();
+  if (explicit && isAbsolute(explicit)) {
+    binDir = explicit;
+  } else if (isCoreOnlyEnv(env) && env.SESSION_DATA_DIR) {
+    binDir = join(env.SESSION_DATA_DIR, 'bin');
+  } else {
+    binDir = join(env.HOME ?? env.USERPROFILE ?? homedir(), '.botmux', 'bin');
   }
-  return join(env.HOME ?? env.USERPROFILE ?? homedir(), '.botmux', 'bin');
-}
-
-/**
- * Stable daemon-updated wrapper path. Derive it from the same single source of
- * truth used by daemon.writePidFile(), including the dedicated core-only bin.
- * Canonicalize the directory so a symlinked lexical HOME still lands on the path
- * that a full bwrap session actually binds. BOTMUX_BIN_PATH is an MCP gateway
- * override, not a wrapper-write location, and therefore is intentionally ignored.
- */
-export function resolveStableBotmuxWrapperPath(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  const lexicalDir = resolveBotmuxWrapperBinDir(env);
-  let canonicalDir = lexicalDir;
-  try { canonicalDir = realpathSync(lexicalDir); } catch { /* wrapper dir not materialized yet */ }
-  return join(canonicalDir, wrapperFilename(BOTMUX_WRAPPER_BASENAME, platform));
+  try {
+    return realpathSync(binDir);
+  } catch {
+    return binDir;
+  }
 }
 
 export function resolveNativeSubagentRuntimeHookWrapperPath(
@@ -69,6 +67,49 @@ export function resolveNativeSubagentRuntimeHookWrapperPath(
   let canonicalDir = lexicalDir;
   try { canonicalDir = realpathSync(lexicalDir); } catch { /* wrapper dir not materialized yet */ }
   return join(canonicalDir, wrapperFilename(NATIVE_SUBAGENT_RUNTIME_HOOK_WRAPPER_BASENAME, platform));
+}
+
+export interface ResolveBotmuxBinOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  standalone?: boolean;
+}
+
+/**
+ * Resolve a single directly-executable `botmux` CLI path (`BOTMUX_BIN`) safe
+ * across source checkouts, standalone Bun single-file binaries, candidate
+ * `BOTMUX_WRAPPER_BIN` builds, and `BOTMUX_CORE_ONLY` instances.
+ *
+ * Priority:
+ *  1. Explicit absolute `BOTMUX_WRAPPER_BIN` → `<dir>/botmux[.cmd]`
+ *  2. Standalone compiled binary → canonical `process.execPath` (guarded
+ *     against `/$bunfs/` virtual paths and unlinked ` (deleted)` paths)
+ *  3. Wrapper path under `resolveBotmuxWrapperBinDir(env)` (`~/.botmux/bin/botmux`
+ *     or `<SESSION_DATA_DIR>/bin/botmux` in core-only mode)
+ */
+export function resolveBotmuxBin(options: ResolveBotmuxBinOptions = {}): string {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const name = wrapperFilename(BOTMUX_WRAPPER_BASENAME, platform);
+  const explicitWrapperDir = env.BOTMUX_WRAPPER_BIN?.trim();
+  if (explicitWrapperDir && isAbsolute(explicitWrapperDir)) {
+    return join(resolveBotmuxWrapperBinDir(env), name);
+  }
+  const standalone = options.standalone ?? isStandaloneBinary();
+  if (standalone) {
+    const rawExec = options.execPath ?? process.execPath;
+    let resolved = rawExec;
+    try { resolved = realpathSync(rawExec); } catch { /* fall back to rawExec */ }
+    if (
+      isAbsolute(resolved)
+      && !resolved.startsWith('/$bunfs/')
+      && !resolved.endsWith(' (deleted)')
+    ) {
+      return resolved;
+    }
+  }
+  return join(resolveBotmuxWrapperBinDir(env), name);
 }
 
 /**

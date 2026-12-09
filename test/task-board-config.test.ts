@@ -1,0 +1,114 @@
+import { describe, expect, it } from 'vitest';
+import { composeStewardGuide, normalizeStewardConfig, stewardTaskBoardCardOn } from '../src/core/decision-board/model.js';
+import { stewardFormFrom, stewardPayload } from '../src/dashboard/web/decision-board-model.js';
+
+describe('task board steward configuration', () => {
+  it('stores the opt-in only when true and requires an enabled steward with chat', () => {
+    expect(normalizeStewardConfig({ taskBoardCard: false })).toEqual({ ok: true, value: null });
+    expect(normalizeStewardConfig({ taskBoardCard: null })).toEqual({ ok: true, value: null });
+    expect(normalizeStewardConfig({ taskBoardCard: true })).toEqual({ ok: true, value: { enabled: false, taskBoardCard: true } });
+    expect(normalizeStewardConfig({ taskBoardCard: 'true' }).ok).toBe(false);
+    expect(stewardTaskBoardCardOn({ enabled: true, chatId: 'oc_1', taskBoardCard: true })).toBe(true);
+    expect(stewardTaskBoardCardOn({ enabled: false, chatId: 'oc_1', taskBoardCard: true })).toBe(false);
+    expect(stewardTaskBoardCardOn({ enabled: true, taskBoardCard: true })).toBe(false);
+    expect(stewardTaskBoardCardOn({ enabled: true, chatId: 'oc_1' })).toBe(false);
+  });
+  it('validates variables and drops an empty object', () => {
+    const valid = { enabled: true, vars: { 派活群: 'oc_group', key_2: 'value\nnext' } };
+    expect(normalizeStewardConfig(valid)).toEqual({ ok: true, value: valid });
+    expect(normalizeStewardConfig({ vars: {} })).toEqual({ ok: true, value: null });
+    for (const vars of [null, [], { 'bad-key': 'v' }, { '': 'v' }, { ['x'.repeat(33)]: 'v' }, { x: 'a'.repeat(2001) }, { x: 4 }, Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`k${i}`, 'v']))]) {
+      const result = normalizeStewardConfig({ vars });
+      expect(result.ok, JSON.stringify(vars)).toBe(false);
+      if (!result.ok) expect(result.reason).toBeTruthy();
+    }
+  });
+  it('interpolates once, preserves unknown placeholders and names them', () => {
+    const result = composeStewardGuide({ enabled: true, guideMode: 'replace', guideText: '{{群}} {{空}} {{未知}} {{未知}}', vars: { 群: '{{空}}', 空: '' } }, 'zh');
+    expect(result).toBe('{{空}}  {{未知}} {{未知}}\n未设置的变量：未知，先问 owner');
+    expect(composeStewardGuide({ enabled: true, guideMode: 'replace', guideText: '{{x}}', vars: { x: 'ok' } }, 'en')).toBe('ok');
+  });
+  it('leaves non-variable template syntax unchanged without adding a warning', () => {
+    const helm = '{{ .Values.x }}';
+    const append = composeStewardGuide({ enabled: true, guideText: helm }, 'zh');
+    expect(append).toContain(helm);
+    expect(append).not.toContain('未设置的变量');
+    const tooLong = `{{${'x'.repeat(33)}}}`;
+    expect(composeStewardGuide({ enabled: true, guideMode: 'replace', guideText: `${helm} ${tooLong}` }, 'zh')).toBe(`${helm} ${tooLong}`);
+    expect(composeStewardGuide({ enabled: true, guideMode: 'replace', guideText: `${helm} {{变量_1}}` }, 'zh')).toBe(`${helm} {{变量_1}}\n未设置的变量：变量_1，先问 owner`);
+  });
+  it('round trips variables and the hidden task board switch through dashboard payload', () => {
+    const config = { enabled: true, chatId: 'oc_1', taskBoardCard: true, vars: { 群: 'oc_2', bot: 'a\nb' } };
+    expect(stewardPayload(stewardFormFrom(config))).toEqual(config);
+    expect(normalizeStewardConfig(stewardPayload(stewardFormFrom(config)))).toEqual({ ok: true, value: config });
+  });
+});
+
+describe('steward entry fields and automatic variables', () => {
+  it('validates optional fields and round trips through the Dashboard form', () => {
+    const config = { enabled: true, taskBoardCard: true, dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker' };
+    expect(normalizeStewardConfig(config)).toEqual({ ok: true, value: config });
+    expect(stewardPayload(stewardFormFrom(config))).toEqual(config);
+    expect(normalizeStewardConfig({ enabled: true, dispatchChatId: '', workerBot: '' })).toEqual({ ok: true, value: { enabled: true } });
+    for (const input of [{ dispatchChatId: 'group' }, { dispatchChatId: 1 }, { workerBot: 'ou_worker' }, { workerBot: 1 }]) {
+      expect(normalizeStewardConfig(input).ok).toBe(false);
+    }
+  });
+  it('uses fixed sources over vars, falls back to vars and reports missing values', () => {
+    const cfg = { enabled: true, guideMode: 'replace' as const, guideText: '{{派活群}} {{接活bot}} {{owner}}', dispatchChatId: 'oc_real', workerBot: 'cli_real', vars: { 派活群: 'oc_old', 接活bot: 'cli_old', owner: 'ou_old' } };
+    expect(composeStewardGuide(cfg, 'zh', 'ou_real')).toBe('oc_real cli_real ou_real');
+    expect(composeStewardGuide({ ...cfg, dispatchChatId: undefined, workerBot: undefined }, 'zh')).toBe('oc_old cli_old ou_old');
+    expect(composeStewardGuide({ ...cfg, dispatchChatId: undefined, workerBot: undefined, vars: undefined }, 'zh')).toContain('未设置的变量：派活群、接活bot、owner');
+    const unchanged = { enabled: true, guideMode: 'replace' as const, guideText: '普通规则 {{custom}}', vars: { custom: '保留' } };
+    expect(composeStewardGuide(unchanged, 'zh', 'ou_real')).toBe('普通规则 保留');
+  });
+});
+
+describe('default guide consumes the dispatch entry config', () => {
+  const entryCfg = { enabled: true, taskBoardCard: true, dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker' };
+  it.each([['zh', 'ou_owner'], ['en', 'ou_owner']] as const)(
+    'puts the dispatch group, worker app id and owner open id into the default %s preset when no custom rules exist',
+    (locale, owner) => {
+      const guide = composeStewardGuide(entryCfg, locale, owner);
+      expect(guide).toContain('oc_dispatch');
+      expect(guide).toContain('cli_worker');
+      expect(guide).toContain('ou_owner');
+      expect(guide).not.toContain('{{派活群}}');
+      expect(guide).not.toContain('{{接活bot}}');
+      expect(guide).not.toContain('未设置的变量：派活群');
+      expect(guide).not.toContain('Unset variables:');
+      expect(guide).toContain(locale === 'zh' ? '私聊需求入口' : 'Private-chat request entry');
+      const protocolSteps = [
+        'botmux bots list --chat-id oc_dispatch',
+        '--top-level',
+        '--into <om_…>',
+        'botmux topic show <om_…> --format json',
+        'open_thread_id',
+        '--key thread:<omt_…>',
+        '--link thread=oc_dispatch/<omt_…>',
+      ];
+      for (const step of protocolSteps) expect(guide).toContain(step);
+      for (let index = 1; index < protocolSteps.length; index++) {
+        expect(guide.indexOf(protocolSteps[index]!), protocolSteps[index]).toBeGreaterThan(guide.indexOf(protocolSteps[index - 1]!));
+      }
+    },
+  );
+  it('does not add the entry section to stewards without entry config (existing guides stay unchanged)', () => {
+    const zh = composeStewardGuide({ enabled: true, taskBoardCard: true }, 'zh', 'ou_owner');
+    expect(zh).not.toContain('私聊需求入口');
+    expect(zh).not.toContain('oc_dispatch');
+    const en = composeStewardGuide({ enabled: true }, 'en', 'ou_owner');
+    expect(en).not.toContain('Private-chat request entry');
+  });
+  it('gates the entry section on matching vars too and substitutes their values', () => {
+    const guide = composeStewardGuide({ enabled: true, vars: { 派活群: 'oc_v', 接活bot: 'cli_v' } }, 'zh');
+    expect(guide).toContain('私聊需求入口');
+    expect(guide).toContain('oc_v');
+    expect(guide).toContain('cli_v');
+  });
+  it('does not inject the system entry section when custom guide text owns the rules', () => {
+    const guide = composeStewardGuide({ ...entryCfg, guideText: '我的自定义规则 {{派活群}}' }, 'zh', 'ou_owner');
+    expect(guide).not.toContain('私聊需求入口');
+    expect(guide).toContain('我的自定义规则 oc_dispatch');
+  });
+});

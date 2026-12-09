@@ -46,7 +46,16 @@
  */
 
 import type { AskQuestion } from '../ask-types.js';
-import type { HookAskAdapter, ParsedAsk } from './types.js';
+import {
+  PERMISSION_ALLOW_ALWAYS_KEY,
+  PERMISSION_ALLOW_KEY,
+  PERMISSION_DENY_KEY,
+  type HookAskAdapter,
+  type ParsedAsk,
+} from './types.js';
+import { createClaudePermissionWatcher } from './claude-permission-watch.js';
+import { answerWithNote } from '../ask-notes.js';
+import type { Locale } from '../../i18n/types.js';
 
 /** 从 payload 中提取原始 questions 数组（用于写回 updatedInput.questions）。 */
 function extractRawQuestions(payload: unknown): Array<Record<string, unknown>> {
@@ -80,7 +89,11 @@ const claudeCodeAdapter: HookAskAdapter = {
         const label = typeof opt.label === 'string' ? opt.label : String(opt.label ?? '');
         // option 无独立 key 时，用 label 作为 key
         const key = typeof opt.key === 'string' && opt.key.length > 0 ? opt.key : label;
-        return { key, label };
+        // Claude 把选项的详细解释放在 options[].description；不透传就只剩按钮、看不到问题上下文。
+        const description = typeof opt.description === 'string' && opt.description.trim()
+          ? opt.description
+          : undefined;
+        return description ? { key, label, description } : { key, label };
       });
       return { prompt: qText, options, multiSelect };
     });
@@ -92,6 +105,9 @@ const claudeCodeAdapter: HookAskAdapter = {
     answersByQuestion: ReadonlyArray<ReadonlyArray<string>>,
     parsed: ParsedAsk,
     comment?: string | null,
+    customAnswers?: ReadonlyArray<string | null>,
+    notes?: ReadonlyArray<string | null>,
+    locale?: Locale,
   ): string {
     const rawPayload = parsed.raw;
     const rawQuestions = extractRawQuestions(rawPayload);
@@ -102,13 +118,15 @@ const claudeCodeAdapter: HookAskAdapter = {
     const answers: Record<string, string> = {};
     parsed.questions.forEach((q, i) => {
       const selectedKeys = answersByQuestion[i];
+      if (customAnswers?.[i]) { answers[q.prompt] = customAnswers[i]!; return; }
       if (selectedKeys && selectedKeys.length > 0) {
         // 把 key 映射回 label（用于人类可读的 answers 值）
         const labels = selectedKeys.map((k) => {
           const opt = q.options.find((o) => o.key === k);
           return opt ? opt.label : k;
         });
-        answers[q.prompt] = labels.join(', ');
+        // A note written next to the options rides on the same answer string.
+        answers[q.prompt] = answerWithNote(labels.join(', '), notes?.[i], locale);
       } else if (customText) {
         // 自定义回复（替代语义）：该问无选中项 → 回落到用户的自定义文字。
         // Claude Code 的 AskUserQuestion 原生支持任意文本答案（即"Other"路径）。
@@ -128,7 +146,102 @@ const claudeCodeAdapter: HookAskAdapter = {
     // 错误地"答空"掉（非 botmux 会话 / daemon 不可达时尤其有害）。
     return '';
   },
+
+  parsePermissionRequest(payload: unknown, env?: Record<string, string | undefined>): ParsedAsk | null {
+    const toolName = permissionToolName(payload);
+    if (!toolName) return null;
+    const p = payload as Record<string, unknown>;
+
+    const prompt = [
+      `Claude 请求执行一个需要人工确认的操作（终端已弹出确认框，会话在等待）。`,
+      ...autoDenyNotice(p, toolName, env),
+      `工具：${toolName}`,
+      ...describeToolInput(p.tool_input),
+    ].join('\n');
+    return {
+      questions: [{
+        prompt,
+        multiSelect: false,
+        allowCustom: false,
+        options: isBypassPermissionsMode(p)
+          ? [
+              { key: PERMISSION_ALLOW_KEY, label: '允许执行' },
+              { key: PERMISSION_ALLOW_ALWAYS_KEY, label: '允许，以后本 Bot 自动允许' },
+              { key: PERMISSION_DENY_KEY, label: '拒绝' },
+            ]
+          : [
+              { key: PERMISSION_ALLOW_KEY, label: '允许执行' },
+              { key: PERMISSION_DENY_KEY, label: '拒绝' },
+            ],
+      }],
+      raw: payload,
+    };
+  },
+
+  formatPermissionDecision(allow: boolean, message?: string): string {
+    const decision: Record<string, unknown> = { behavior: allow ? 'allow' : 'deny' };
+    if (!allow && message) decision.message = message;
+    return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } });
+  },
+
+  createPermissionOutcomeWatcher(payload: unknown) {
+    return permissionToolName(payload) ? createClaudePermissionWatcher(payload) : null;
+  },
 };
+
+/** 取真值时 Claude Code 不再对危险删除检查倒计时自动拒绝：bypass 模式下确认框一直等，auto 模式下
+ *  改由分类器裁决、不再问人。后者是放松，进程级开关又没法只给 bypass 模式用，botmux 不替用户设它。 */
+const CLAUDE_DISABLE_RM_TIMEOUT_ENV = 'CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT';
+/** Claude Code 2.1.x 只给危险删除检查（Bash，bypassPermissions / auto 模式）开自动拒绝倒计时，
+ *  默认 120 秒，只有 Anthropic 远端开关能改。倒计时与 PermissionRequest hook 同时开始。 */
+const CLAUDE_RM_AUTO_DENY_MS = 120_000;
+const AUTO_DENY_MODES = new Set(['bypassPermissions', 'auto']);
+
+function isEnvTruthy(value: string | undefined): boolean {
+  return !!value && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
+}
+
+/** payload 不说是哪种安全检查，只能写成条件句；时间按卡片截止时间同样的本机时区展示。 */
+function autoDenyNotice(
+  p: Record<string, unknown>,
+  toolName: string,
+  env: Record<string, string | undefined> | undefined,
+): string[] {
+  if (!env || toolName !== 'Bash' || !AUTO_DENY_MODES.has(String(p.permission_mode))) return [];
+  if (isEnvTruthy(env[CLAUDE_DISABLE_RM_TIMEOUT_ENV])) return [];
+  const at = new Date(Date.now() + CLAUDE_RM_AUTO_DENY_MS).toLocaleTimeString('zh-CN', { hour12: false });
+  return [`⚠️ 若这是 Claude Code 内置的危险删除检查，约 2 分钟内（${at} 前）没人确认会被 Claude Code 自动拒绝、命令不执行；结果会同步到这张卡。`];
+}
+
+/** PermissionRequest 的工具名；AskUserQuestion 的 PermissionRequest 由 parseQuestions 走提问卡片
+ *  （迁移期兼容），不当成权限确认，避免一次提问被拆成「允许/拒绝」。 */
+function permissionToolName(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const p = payload as Record<string, unknown>;
+  if (p.hook_event_name !== 'PermissionRequest') return null;
+  const toolName = typeof p.tool_name === 'string' ? p.tool_name : '';
+  return toolName && toolName !== 'AskUserQuestion' ? toolName : null;
+}
+
+/** 批准的是整次工具调用：说明、命令和其余参数都原样完整展示，不截断、不只给路径。
+ *  卡片放不下时由发卡层附上全文附件，附件发不出则不发这张卡（见 im/lark/ask-card.ts）。 */
+function describeToolInput(toolInput: unknown): string[] {
+  if (!toolInput || typeof toolInput !== 'object') return [];
+  const ti = toolInput as Record<string, unknown>;
+  const lines: string[] = [];
+  const shown = new Set<string>();
+  if (typeof ti.description === 'string' && ti.description.trim()) {
+    lines.push(`说明：${ti.description}`);
+    shown.add('description');
+  }
+  if (typeof ti.command === 'string') {
+    lines.push(`命令：${ti.command}`);
+    shown.add('command');
+  }
+  const rest = Object.fromEntries(Object.entries(ti).filter(([key]) => !shown.has(key)));
+  if (Object.keys(rest).length) lines.push(`参数：${JSON.stringify(rest, null, 2)}`);
+  return lines;
+}
 
 function hookEventName(payload: unknown): 'PreToolUse' | 'PermissionRequest' {
   if (payload && typeof payload === 'object') {
@@ -161,6 +274,11 @@ function buildAllowDirective(
       updatedInput: { questions, answers },
     },
   };
+}
+
+export function isBypassPermissionsMode(payload: unknown): boolean {
+  return !!payload && typeof payload === 'object'
+    && (payload as Record<string, unknown>).permission_mode === 'bypassPermissions';
 }
 
 export default claudeCodeAdapter;

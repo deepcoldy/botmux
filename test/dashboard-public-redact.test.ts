@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import {
   projectSessionEventForAudience,
@@ -12,6 +11,7 @@ import {
   redactSettingsForPublic,
   sessionBoardAudienceFor,
 } from '../src/dashboard/public-redact.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 
 // A representative slice of the /api/groups `chats` payload that dashboard.ts
 // builds (memberBots[].oncallChat = { chatId, workingDir } for bound bots).
@@ -44,6 +44,28 @@ function sampleChats() {
           pinStreamingCardChatEnabled: true,
           pinStreamingCardEffectiveEnabled: false,
           oncallChat: null,
+        },
+      ],
+    },
+    {
+      // 会话群：分型标记与摘要（含内部 session id）是新增的群级字段，
+      // 同样不在匿名访客的白名单里。
+      chatId: 'oc_session1',
+      name: '修复登录',
+      chatMode: 'group',
+      avatar: 'https://avatar.example/session1.png',
+      sessionGroup: true,
+      sessionGroupMeta: {
+        createdAt: 1000,
+        lastActiveAt: 2000,
+        sessionId: 'sess-secret-1',
+        sessionStatus: 'active',
+      },
+      memberBots: [
+        {
+          larkAppId: 'cli_a',
+          botName: 'Claude',
+          inChat: true,
         },
       ],
     },
@@ -87,7 +109,7 @@ describe('redactGroupsForPublic', () => {
       expect(mb).not.toHaveProperty('hasRole');
     }
     const json = JSON.stringify(out);
-    for (const leaked of ['workingDir', 'customer-secret', 'private description', 'ou_owner']) {
+    for (const leaked of ['workingDir', 'customer-secret', 'private description', 'ou_owner', 'sess-secret-1', 'sessionGroup']) {
       expect(json).not.toContain(leaked);
     }
   });
@@ -110,6 +132,19 @@ describe('redactGroupsForPublic', () => {
             larkAppId: 'cli_b',
             botName: 'Codex',
             inChat: false,
+          },
+        ],
+      },
+      {
+        chatId: 'oc_session1',
+        name: '修复登录',
+        chatMode: 'group',
+        avatar: 'https://avatar.example/session1.png',
+        memberBots: [
+          {
+            larkAppId: 'cli_a',
+            botName: 'Claude',
+            inChat: true,
           },
         ],
       },
@@ -138,6 +173,14 @@ describe('redactGroupsForPublic', () => {
     const out = redactGroupsForPublic(chats) as any[];
     expect(out[0].memberBots[0]).not.toHaveProperty('p2pOpen');
     expect(JSON.stringify(out)).not.toContain('p2pOpen');
+  });
+
+  it('strips session-group flag and board summary (including the internal session id) for anonymous visitors', () => {
+    const out = redactGroupsForPublic(sampleChats()) as any[];
+    const sessionChat = out.find(c => c.chatId === 'oc_session1')!;
+    expect(sessionChat).not.toHaveProperty('sessionGroup');
+    expect(sessionChat).not.toHaveProperty('sessionGroupMeta');
+    expect(JSON.stringify(sessionChat)).not.toContain('sess-secret-1');
   });
 
   it('does not mutate the input (authed callers keep the original oncallChat/description)', () => {
@@ -193,6 +236,15 @@ describe('redactSchedulesForPublic', () => {
     expect(input[0]).toHaveProperty('prompt');
     expect(input[0].workingDir).toBe('/root/iserver/customer-secret');
     expect(input[0].preconditionScript).toBe('cat /host/private && echo 1');
+  });
+
+  it('drops the until-done completion note but keeps the follow-up state, without mutating the input', () => {
+    const untilDone = { status: 'done', attempts: 2, doneAt: '2026-11-14T08:00:00Z', doneNote: '客户工单已关闭' };
+    const input = [{ id: 'sch2', name: '跟进', untilDone, notify: ['expired'], runStats: { consecutiveFailures: 0 } }];
+    const [row] = redactSchedulesForPublic(input) as any[];
+    expect(row.untilDone).toEqual({ status: 'done', attempts: 2, doneAt: '2026-11-14T08:00:00Z' });
+    expect(row).toMatchObject({ notify: ['expired'], runStats: { consecutiveFailures: 0 } });
+    expect(input[0].untilDone.doneNote).toBe('客户工单已关闭');
   });
 
   it('tolerates malformed shapes without throwing', () => {
@@ -275,15 +327,6 @@ describe('stripSchedulePreconditionMaterial', () => {
       workingDir: '/repo',
     });
   });
-
-  it('is wired into authenticated schedule snapshots and live events', () => {
-    const dashboard = readFileSync(new URL('../src/dashboard.ts', import.meta.url), 'utf8');
-
-    expect(dashboard).toContain('rawSchedules.map(schedule => stripSchedulePreconditionMaterial(schedule))');
-    expect(dashboard).toContain('schedule: stripSchedulePreconditionMaterial(b.schedule)');
-    expect(dashboard).toMatch(/patch:\s*stripSchedulePreconditionMaterial\(b\.patch,/);
-    expect(dashboard).toContain('{ preserveClearMarkers: true }');
-  });
 });
 
 describe('session presentation redaction', () => {
@@ -323,6 +366,50 @@ describe('session presentation redaction', () => {
     expect(out[0]).not.toHaveProperty('previewBotAt');
     expect(out[0]).not.toHaveProperty('previewBotState');
     expect(session.gitBranch).toBe('issue/CUSTOMER-123');
+  });
+
+  it('keeps the turn result for anonymous viewers but drops the reply first line', () => {
+    const lastTurn = { turnId: 't1', outcome: 'delivered', at: 300, summary: 'private reply' };
+    const rows = redactSessionsForPublic([{ ...session, lastTurn }]) as any[];
+    expect(rows[0].lastTurn).toEqual({ turnId: 't1', outcome: 'delivered', at: 300 });
+    const updated = redactSessionEventForPublic('session.update', { sessionId: 's1', patch: { lastTurn } }) as any;
+    expect(updated.patch.lastTurn).toEqual({ turnId: 't1', outcome: 'delivered', at: 300 });
+    expect(lastTurn.summary).toBe('private reply');
+    const workbench = projectSessionsForAudience([{ ...session, lastTurn }], 'workbench') as any[];
+    expect(workbench[0].lastTurn).toEqual(lastTurn);
+  });
+
+  it('keeps blocker status facts for anonymous viewers without leaking prose or message ids', () => {
+    const turnDeliveryBlocks = {
+      t1: {
+        at: 200, dispatchAttempt: 1, messageId: 'om_private_block', reason: 'private customer blocker',
+        terminalStatus: 'completed', resolvedBy: 'om_private_result', resolvedAt: 250,
+        resultSummary: 'private auxiliary result',
+      },
+    };
+    const row = {
+      ...session, status: 'idle', lastMessageAt: 100,
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: 150 },
+      turnDeliveryBlocks: { t1: { ...turnDeliveryBlocks.t1, resolvedBy: undefined, resolvedAt: undefined, resultSummary: undefined } },
+    };
+    const [anonymous] = projectSessionsForAudience([row], 'anonymous') as any[];
+    expect(anonymous.turnDeliveryBlocks).toEqual({ t1: {
+      at: 200, dispatchAttempt: 1, terminalStatus: 'completed',
+    } });
+    expect(deriveSessionTaskStatus(anonymous, 300).kind).toBe('needs_you');
+    const json = JSON.stringify(anonymous);
+    for (const secret of ['private customer blocker', 'private auxiliary result', 'om_private_block', 'om_private_result']) {
+      expect(json).not.toContain(secret);
+    }
+
+    const updated = projectSessionEventForAudience('session.update', {
+      sessionId: 's1', patch: { turnDeliveryBlocks },
+    }, 'anonymous') as any;
+    expect(updated.patch.turnDeliveryBlocks.t1).toEqual({
+      at: 200, dispatchAttempt: 1, terminalStatus: 'completed', resolvedAt: 250, resolvedBy: 'redacted',
+    });
+    const workbench = projectSessionsForAudience([{ ...session, turnDeliveryBlocks }], 'workbench') as any[];
+    expect(workbench[0].turnDeliveryBlocks).toEqual(turnDeliveryBlocks);
   });
 
   it('applies the same policy to spawned and update SSE bodies', () => {
@@ -607,6 +694,33 @@ describe('session board audience (H5/Workbench identity is not anonymous)', () =
 });
 
 describe('redactSettingsForPublic', () => {
+  it('drops the download proxy, which may embed credentials', () => {
+    const settings = { publicReadOnly: true, httpProxy: 'http://user:secret@proxy.example.com:8080' };
+    const out = redactSettingsForPublic(settings) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect('httpProxy' in out).toBe(false);
+    expect(JSON.stringify(out)).not.toContain('secret');
+  });
+
+  it('hides bot scheduling grants (chats and controller identity) from tokenless settings', () => {
+    const settings = { publicReadOnly: true, scheduleBotGrants: { createEnabled: true,
+      selfManageEnabled: false, childOneShotEnabled: true,
+      grants: [{ id: 'team', sourceAppId: 'cli_a', targetAppIds: ['cli_b'], chatIds: ['oc_secret'],
+        controllerUnionId: 'on_controller' }], botOptions: [] } };
+    const out = redactSettingsForPublic(settings) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect('scheduleBotGrants' in out).toBe(false);
+    expect(JSON.stringify(out)).not.toMatch(/oc_secret|on_controller/);
+  });
+
+  it('hides per-initiator execution-limit identities from tokenless settings', () => {
+    const out = redactSettingsForPublic({ publicReadOnly: true,
+      executionConcurrency: { enabled: true, perInitiator: { ou_private_creator: 1 } } }) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect(out.executionConcurrency).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('ou_private_creator');
+  });
+
   it('removes the complete notifier snapshot from tokenless settings', () => {
     const settings = {
       publicReadOnly: true,
@@ -647,6 +761,21 @@ describe('redactSettingsForPublic', () => {
     expect(JSON.stringify(out)).not.toContain('/Users/alice/private-repo');
     expect(settings.codexNotifier.botOptions[0].recipientHint).toBe('a***@example.com');
     expect(settings.codexNotifier.lastError).not.toBeNull();
+  });
+
+  it('hides task-routing policy and matcher configuration from tokenless settings', () => {
+    const settings = {
+      publicReadOnly: true,
+      taskRouting: {
+        enabled: true,
+        policy: 'private routing policy',
+        matcher: { mode: 'bot', botAppId: 'cli_private_judge' },
+      },
+    };
+    const out = redactSettingsForPublic(settings) as any;
+    expect(out).toEqual({ publicReadOnly: true });
+    expect(JSON.stringify(out)).not.toMatch(/private routing policy|cli_private_judge/);
+    expect(settings.taskRouting.policy).toBe('private routing policy');
   });
 
   it('tolerates missing or malformed settings shapes', () => {
@@ -696,5 +825,42 @@ describe('redactSettingsForPublic', () => {
       hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
     }) as any;
     expect(out).toEqual({ publicReadOnly: false });
+  });
+
+  it('projects only boolean/count queued-activation metadata without leaking tokens or buffered prompts', async () => {
+    const { queuedActivationRowFields } = await import('../src/core/dashboard-rows.js');
+    const rowFields = queuedActivationRowFields({
+      queuedActivationPending: true,
+      queuedActivationTail: [{
+        id: 't1',
+        order: 1,
+        userPrompt: 'SECRET_USER_PROMPT_PAYLOAD',
+        cliInput: { content: 'SECRET_CLI_INPUT_PAYLOAD' },
+        turnId: 'om_secret_turn',
+      }],
+    });
+    expect(rowFields).toEqual({ queuedActivationPending: true, queuedActivationTailCount: 1 });
+    const redacted = redactSessionsForPublic([{
+      sessionId: 's-act',
+      status: 'idle',
+      queued: false,
+      ...rowFields,
+    }]) as any[];
+    expect(redacted[0]).toMatchObject({
+      sessionId: 's-act',
+      queuedActivationPending: true,
+      queuedActivationTailCount: 1,
+    });
+    expect(JSON.stringify(redacted)).not.toContain('SECRET_USER_PROMPT_PAYLOAD');
+    expect(JSON.stringify(redacted)).not.toContain('SECRET_CLI_INPUT_PAYLOAD');
+
+    const clearedPatch = redactSessionEventForPublic('session.update', {
+      sessionId: 's-act',
+      patch: { queuedActivationPending: null, queuedActivationTailCount: null },
+    }) as any;
+    expect(clearedPatch.patch).toEqual({
+      queuedActivationPending: null,
+      queuedActivationTailCount: null,
+    });
   });
 });

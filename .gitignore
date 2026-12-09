@@ -1,9 +1,14 @@
 node_modules
+.worktrees/
 .pnpm-store/
 dist/
 # 编译版单文件二进制（bun build --compile，每个 ~170MB）。CI 与发版都往这里写，
 # `bun run use:here --binary` 也默认在这里找 host-arch 产物。
 dist-bin/
+# Per-run Bun test duration checkpoints and merged CI artifacts.
+/artifacts/bun-shard-*.json
+/artifacts/bun-shards/
+/artifacts/busy-input-16/
 packages/workflow-core/dist/
 packages/workflow-core/.packs/
 data/
@@ -17,8 +22,10 @@ docs/superpowers/
 docs/specs/
 storageState.json
 midscene_run/
+.midscene/
 .codex
 .claude/
+.codegraph/
 .antigravitycli/
 .cjadk/
 .trae/
@@ -27,18 +34,11 @@ midscene_run/
 .magic-apps.json
 docs-site/.magic-token
 
-# HD2D office runtime binaries — downloaded on demand from GitHub Release
-# (hd2d-assets-*), never committed. See src/dashboard/hd2d-assets.ts
-src/dashboard/web/game/index.wasm
-src/dashboard/web/game/index.pck
-
 # Playwright MCP verification artifacts
 .playwright-mcp/
 dashboard-substitute*.png
 
-# Desktop packaging staging/generated raster assets
-build/desktop-node/
-build/desktop-runtime/
+# Desktop packaging generated raster assets
 build/icon.png
 src/desktop/assets/*.png
 
@@ -53,3 +53,10 @@ src/desktop/assets/*.png
 
 # OMO 计划产物（.omo/ 计划、草稿、证据），绝不提交
 .omo/
+# no-mistakes 评测代理产物（coverage/profile、stdout/stderr、manifest），本地留存
+.no-mistakes/
+test-bots.json
+
+# tmux 客户端调试日志（曾被误提交）
+tmux-client-*.log
+build/native-desktop/

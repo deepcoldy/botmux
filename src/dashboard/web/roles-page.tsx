@@ -9,37 +9,30 @@ import {
 } from 'react';
 import { DropdownMenu, Html, LoadingState, RefreshIconButton } from './dashboard-components.js';
 import {
-  applyListenerFilterState,
   filterListenerTargets,
   listenerTargetStateFor,
-  resolveExcludeSenderKinds,
 } from './listener-filters.js';
 import { useT } from './react-hooks.js';
+import { normalizeMessageListenerReplyMode } from '../../services/message-listener-reply-policy.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import {
-  hasExplicitChatRole,
-  summarizeGroupProfileMatches,
-  type EffectiveRoleValue,
-} from './role-profile-match.js';
+import { GroupDefaultModelsRow } from './group-default-models.js';
+import { GroupProfileStatus } from './group-profile-status.js';
 import {
   applyRoleProfile,
   botInChatCount,
   botRoleCount,
   byteLength,
   deleteProfileEntry,
-  deleteMessageListener,
   deleteRole,
   entryForBot,
   filterRoleGroups,
+  sortRoleGroups,
   filterRoleProfiles,
   formatListenerPreviewTime,
   hashChatId,
   hashBotId,
   isValidProfileId,
-  loadGroupMemberDisplays,
   loadGroups,
-  loadMessageListenerRunPreviewStatus,
-  loadMessageListener,
   loadProfileEntries,
   loadProfileEntry,
   loadProfiles,
@@ -48,17 +41,14 @@ import {
   MAX_MESSAGE_LISTENER_PROMPT_BYTES,
   MAX_ROLE_BYTES,
   MESSAGE_LISTENER_WARN_BYTES,
-  DEFAULT_MESSAGE_LISTENER_PREVIEW_LIMIT,
   MAX_MESSAGE_LISTENER_PREVIEW_LIMIT,
   roleKey,
   ROLE_WARN_BYTES,
   saveInjectMode,
   saveDispatchCompletionEnabled,
-  saveMessageListener,
+  saveReplyPrivately,
   saveProfileEntry,
   saveRole,
-  previewMessageListener,
-  runMessageListenerPreview,
   type DashboardBot,
   type GroupInfo,
   type GroupMemberDisplay,
@@ -67,8 +57,10 @@ import {
   type MessageListenerPreviewResponse,
   type MessageListenerRunPreviewResult,
   type MessageListenerRunPreviewState,
+  type RoleCompositionMode,
   type RoleData,
   type RoleInjectMode,
+  type RoleSavePayload,
   type RoleProfileApplyResult,
   type RoleProfileContext,
   type RoleProfileEntry,
@@ -78,12 +70,11 @@ import { confirm } from './confirm-modal.js';
 import { botAvatarHtml, loadNameMaps } from './ui.js';
 
 type RolesTab = 'groups' | 'profiles';
-type GroupEditorSection = 'role' | 'listener';
 type ListenerTargetTab = 'members' | 'bots';
 type SenderTypeOption = 'user' | 'bot';
 type Translator = ReturnType<typeof useT>;
 
-const LISTENER_MESSAGE_TYPES = ['text', 'post', 'image', 'interactive'] as const;
+export const LISTENER_MESSAGE_TYPES = ['text', 'post', 'image', 'interactive', 'merge_forward'] as const;
 
 /** Keywords accept comma (ASCII/CJK) or newline separators. */
 function parseListenerKeywords(text: string): string[] {
@@ -94,15 +85,15 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-type FlashState = { text: string; isError?: boolean; id: number } | null;
+export type FlashState = { text: string; isError?: boolean; id: number } | null;
 type ApplyStatus =
   | { kind: 'idle' }
   | { kind: 'text'; text: string }
   | { kind: 'results'; preview: boolean; results: RoleProfileApplyResult[] };
-type ListenerPreviewStatus =
+export type ListenerPreviewStatus =
   | { kind: 'idle' }
-  | { kind: 'loading'; mode: 'preview' | 'run' }
-  | { kind: 'result'; response: MessageListenerPreviewResponse; mode: 'preview' | 'run' }
+  | { kind: 'loading'; mode: 'preview' | 'run' | 'preflight' }
+  | { kind: 'result'; response: MessageListenerPreviewResponse; mode: 'preview' | 'run' | 'preflight'; retryStatus?: () => void }
   | { kind: 'error'; text: string };
 
 const DEFAULT_LISTENER: MessageListenerData = {
@@ -119,7 +110,7 @@ const DEFAULT_LISTENER: MessageListenerData = {
   },
 };
 
-function cloneListener(listener: MessageListenerData | null | undefined): MessageListenerData {
+export function cloneListener(listener: MessageListenerData | null | undefined): MessageListenerData {
   // Mirror the backend storage default: persisted configs OMIT `mode` when it
   // equals 'all_except_excluded' (see message-listener-store sanitize +
   // bot-registry normalize), so an ABSENT mode means all_except_excluded, NOT
@@ -130,6 +121,7 @@ function cloneListener(listener: MessageListenerData | null | undefined): Messag
   const mode = listener?.senderPolicy?.mode === 'include_only' ? 'include_only' : 'all_except_excluded';
   return {
     enabled: listener?.enabled === true,
+    autoCloseAfterCompletion: listener?.autoCloseAfterCompletion === true,
     name: listener?.name ?? '',
     replyCardTitle: listener?.replyCardTitle ?? '',
     workingDir: listener?.workingDir ?? '',
@@ -147,22 +139,18 @@ function cloneListener(listener: MessageListenerData | null | undefined): Messag
       includeMsgTypes: [...(listener?.messagePolicy?.includeMsgTypes ?? DEFAULT_LISTENER.messagePolicy?.includeMsgTypes ?? [])],
       scope: 'top_level',
     },
+    replyPolicy: { mode: normalizeMessageListenerReplyMode(listener?.replyPolicy?.mode), sessionMode: 'per_message' },
+    ...(listener?.preflight ? { preflight: { ...listener.preflight } } : {}),
     ...(listener?.contentPolicy ? {
       contentPolicy: {
         ...(listener.contentPolicy.includeKeywords ? { includeKeywords: [...listener.contentPolicy.includeKeywords] } : {}),
+        ...(listener.contentPolicy.excludeKeywords ? { excludeKeywords: [...listener.contentPolicy.excludeKeywords] } : {}),
+        ...(listener.contentPolicy.includeMentionedOpenIds ? { includeMentionedOpenIds: [...listener.contentPolicy.includeMentionedOpenIds] } : {}),
         ...(listener.contentPolicy.matchMode ? { matchMode: listener.contentPolicy.matchMode } : {}),
+        ...(listener.contentPolicy.resolveDocumentTitles === true ? { resolveDocumentTitles: true } : {}),
       },
     } : {}),
   };
-}
-
-function listenerHasConfig(listener: MessageListenerData | null): boolean {
-  // A persisted listener is worth loading into the editor whenever it carries a
-  // prompt — INCLUDING a disabled draft (enabled:false + non-empty prompt). The
-  // backend persists such drafts (see messageListenerConfigFromUpdate); gating
-  // on enabled here would reset the editor to blank on reload and make the saved
-  // draft look lost. Runtime matching still requires enabled===true elsewhere.
-  return !!listener && listener.prompt.trim().length > 0;
 }
 
 function groupHasAnyRoleOrListener(group: GroupInfo): boolean {
@@ -173,29 +161,11 @@ function memberDisplayName(member: GroupMemberDisplay | undefined, openId: strin
   return member?.name || openId;
 }
 
-function mergeListenerRunPreviewResults(
-  current: MessageListenerRunPreviewResult[] | undefined,
-  next: MessageListenerRunPreviewResult[],
-): MessageListenerRunPreviewResult[] {
-  const merged = new Map<string, MessageListenerRunPreviewResult>();
-  for (const result of current ?? []) merged.set(result.messageId, result);
-  for (const result of next) merged.set(result.messageId, { ...merged.get(result.messageId), ...result });
-  return [...merged.values()];
-}
-
 function listenerRunPreviewStateClass(state: MessageListenerRunPreviewState | undefined, ok: boolean): string {
   if (!ok || state === 'failed') return 'error';
-  if (state === 'replied') return 'ok';
+  if (state === 'replied' || state === 'completed') return 'ok';
   if (state === 'running') return 'running';
   return 'triggered';
-}
-
-function listenerForEditor(listener: MessageListenerData | null | undefined, _members: GroupMemberDisplay[] = []): MessageListenerData {
-  // Preserve whichever sender mode was persisted (include_only allow-list OR
-  // all_except_excluded blacklist). The blacklist mode is the ONLY way to
-  // listen to a third-party bot whose sender is reported by app_id and cannot
-  // be resolved to an open_id, so we must not silently downgrade it here.
-  return cloneListener(listener ?? DEFAULT_LISTENER);
 }
 
 function useAliveRef() {
@@ -255,9 +225,13 @@ function RolesPage(props: { tab: RolesTab }) {
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [selectedRole, setSelectedRole] = useState<RoleData | null>(null);
+  const [roleReadFailed, setRoleReadFailed] = useState(false);
   const [editingContent, setEditingContent] = useState('');
+  const [editingCompositionMode, setEditingCompositionMode] = useState<RoleCompositionMode | null>(null);
   const [editingInjectMode, setEditingInjectMode] = useState<RoleInjectMode>('every');
   const [editingDispatchCompletionEnabled, setEditingDispatchCompletionEnabled] = useState(false);
+  const [privateReplySaving, setPrivateReplySaving] = useState(false);
+  const [editingPrivateReplyNotice, setEditingPrivateReplyNotice] = useState('');
   const [roleSaving, setRoleSaving] = useState(false);
   const [roleDeleting, setRoleDeleting] = useState(false);
   const [injectSaving, setInjectSaving] = useState(false);
@@ -265,19 +239,6 @@ function RolesPage(props: { tab: RolesTab }) {
   const [roleFlash, setRoleFlash] = useState<FlashState>(null);
   const [injectFlash, setInjectFlash] = useState<FlashState>(null);
   const [dispatchCompletionFlash, setDispatchCompletionFlash] = useState<FlashState>(null);
-  const [groupEditorSection, setGroupEditorSection] = useState<GroupEditorSection>('role');
-  const [selectedListener, setSelectedListener] = useState<MessageListenerData | null>(null);
-  const [editingListener, setEditingListener] = useState<MessageListenerData>(() => cloneListener(DEFAULT_LISTENER));
-  const [listenerMembers, setListenerMembers] = useState<GroupMemberDisplay[]>([]);
-  const [listenerLoading, setListenerLoading] = useState(false);
-  const [listenerMembersLoading, setListenerMembersLoading] = useState(false);
-  const [listenerSaving, setListenerSaving] = useState(false);
-  const [listenerDeleting, setListenerDeleting] = useState(false);
-  const [listenerFlash, setListenerFlash] = useState<FlashState>(null);
-  const [listenerPreviewLimit, setListenerPreviewLimit] = useState(DEFAULT_MESSAGE_LISTENER_PREVIEW_LIMIT);
-  const [listenerPreviewStatus, setListenerPreviewStatus] = useState<ListenerPreviewStatus>({ kind: 'idle' });
-  const listenerRunPollRef = useRef<{ runId: string; token: number } | null>(null);
-  const listenerRunPollToken = useRef(0);
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
   const [selectedProfileBotId, setSelectedProfileBotId] = useState<string | null>(null);
   const [profileEntries, setProfileEntries] = useState<RoleProfileEntry[]>([]);
@@ -290,6 +251,19 @@ function RolesPage(props: { tab: RolesTab }) {
   const [profileFlash, setProfileFlash] = useState<FlashState>(null);
   const [applyStatus, setApplyStatus] = useState<ApplyStatus>({ kind: 'idle' });
   const selectSerial = useRef(0);
+  const loadedRole = useRef<{ key: string; serial: number } | null>(null);
+  const roleSaveSerial = useRef<number | null>(null);
+  const fullSaveRetrySerial = useRef<number | null>(null);
+  // Reads and complete write lifecycles are ordered per group+bot. A re-selection
+  // while a write is pending reads only after that write and its reconciliation finish.
+  const roleOperationChains = useRef(new Map<string, Promise<unknown>>());
+  // Writes to different targets may overlap; only the newest global snapshot may commit.
+  const roleGlobalRefreshSerial = useRef(0);
+  const roleContextRefreshSerial = useRef(0);
+  const injectEditSerial = useRef(0);
+  const dispatchEditSerial = useRef(0);
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
   const profileSelectSerial = useRef(0);
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -309,7 +283,7 @@ function RolesPage(props: { tab: RolesTab }) {
   const profileEntryKey = profileEntries.map(entry => entry.larkAppId).sort().join('\u0000');
 
   const filteredGroups = useMemo(
-    () => filterRoleGroups(groups, groupsFilter),
+    () => filterRoleGroups(sortRoleGroups(groups), groupsFilter),
     [groups, groupsFilter],
   );
   const filteredProfiles = useMemo(
@@ -318,12 +292,6 @@ function RolesPage(props: { tab: RolesTab }) {
   );
   const roleByteLen = byteLength(editingContent);
   const profileByteLen = byteLength(profileEditingContent);
-  const listenerPromptByteLen = byteLength(editingListener.prompt);
-  const listenerMemberById = useMemo(() => {
-    const map = new Map<string, GroupMemberDisplay>();
-    for (const member of listenerMembers) map.set(member.openId, member);
-    return map;
-  }, [listenerMembers]);
 
   const flash = useCallback((setter: Dispatch<SetStateAction<FlashState>>, text: string, isError = false) => {
     const id = Date.now() + Math.random();
@@ -334,13 +302,14 @@ function RolesPage(props: { tab: RolesTab }) {
   }, [scheduleTimer]);
 
   const refreshRoleContext = useCallback(async (nextGroups: GroupInfo[], nextProfiles: RoleProfileSummary[]) => {
+    const serial = ++roleContextRefreshSerial.current;
     try {
       const context = await loadRoleProfileContext(nextGroups, nextProfiles);
-      if (!alive.current) return;
+      if (!alive.current || serial !== roleContextRefreshSerial.current) return;
       setRoleContext(context);
       setRoleContextLoaded(true);
     } catch {
-      if (!alive.current) return;
+      if (!alive.current || serial !== roleContextRefreshSerial.current) return;
       setRoleContext({ entriesByProfile: new Map(), effectiveRolesByBot: new Map() });
       setRoleContextLoaded(true);
     }
@@ -361,32 +330,35 @@ function RolesPage(props: { tab: RolesTab }) {
     return nextProfiles;
   }, [alive]);
 
-  const applyLoadedListener = useCallback((listener: MessageListenerData | null, members: GroupMemberDisplay[] = []) => {
-    const next = listenerForEditor(listener ?? DEFAULT_LISTENER, members);
-    setSelectedListener(listener);
-    setEditingListener(next);
-  }, []);
+  // Queue the complete operation, not just its network request. In particular, a
+  // write's global refresh and editor commit finish before the next same-target
+  // read/write starts. A rejected operation does not poison the target's queue.
+  function enqueueRoleOperation<T>(groupId: string, botId: string, task: () => Promise<T>): Promise<T> {
+    const key = JSON.stringify([groupId, botId]);
+    const previous = roleOperationChains.current.get(key) ?? Promise.resolve();
+    const result = previous.then(() => task());
+    const tail = result.catch(() => undefined);
+    roleOperationChains.current.set(key, tail);
+    void tail.then(() => {
+      if (roleOperationChains.current.get(key) === tail) roleOperationChains.current.delete(key);
+    });
+    return result;
+  }
 
-  const loadListenerForSelection = useCallback(async (botId: string, groupId: string, serial: number) => {
-    setListenerLoading(true);
-    setListenerMembersLoading(true);
-    setListenerMembers([]);
+  // Writes to different targets can finish out of order. Commit only the newest
+  // groups/context snapshot so an older, slower response cannot restore stale badges.
+  async function refreshRoleGlobalState(): Promise<void> {
+    const serial = ++roleGlobalRefreshSerial.current;
     try {
-      const [listener, members] = await Promise.all([
-        loadMessageListener(botId, groupId).catch(() => cloneListener(DEFAULT_LISTENER)),
-        loadGroupMemberDisplays(botId, groupId).catch(() => [] as GroupMemberDisplay[]),
-      ]);
-      if (!alive.current || serial !== selectSerial.current) return;
-      applyLoadedListener(listenerHasConfig(listener) ? listener : null, members);
-      setListenerMembers(members);
-      setListenerFlash(null);
-    } finally {
-      if (alive.current && serial === selectSerial.current) {
-        setListenerLoading(false);
-        setListenerMembersLoading(false);
-      }
+      const snapshot = await loadGroups();
+      if (!alive.current || serial !== roleGlobalRefreshSerial.current) return;
+      setGroups(snapshot.groups);
+      setAllBots(snapshot.bots);
+      await refreshRoleContext(snapshot.groups, profilesRef.current);
+    } catch {
+      // A refresh failure does not change the already-confirmed write result.
     }
-  }, [alive, applyLoadedListener]);
+  }
 
   const loadInitial = useCallback(async () => {
     setLoadingTree(true);
@@ -423,7 +395,7 @@ function RolesPage(props: { tab: RolesTab }) {
           const requestedBot = requestedBotId
             ? requestedGroup.memberBots.find(bot => bot.inChat && bot.larkAppId === requestedBotId)
             : undefined;
-          if (requestedBot) setSelectedBotId(requestedBot.larkAppId);
+          if (requestedBot) void handleSelectBot(requestedGroup.chatId, requestedBot.larkAppId);
         }
       }
       setLoadingTree(false);
@@ -440,11 +412,6 @@ function RolesPage(props: { tab: RolesTab }) {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
-
-  useEffect(() => () => {
-    listenerRunPollToken.current += 1;
-    listenerRunPollRef.current = null;
-  }, []);
 
   useEffect(() => {
     if (selectedApplyGroupId || groups.length === 0) return;
@@ -463,437 +430,210 @@ function RolesPage(props: { tab: RolesTab }) {
 
   async function handleSelectBot(groupId: string, botId: string): Promise<void> {
     const serial = ++selectSerial.current;
+    fullSaveRetrySerial.current = null;
     setSelectedGroupId(groupId);
     setSelectedBotId(botId);
     setRoleFlash(null);
+    setRoleDeleting(false);
+    setInjectSaving(false);
+    setPrivateReplySaving(false);
+    setDispatchCompletionSaving(false);
     setInjectFlash(null);
     setDispatchCompletionFlash(null);
-    setListenerFlash(null);
-    applyLoadedListener(null);
-    const role = await loadRole(botId, groupId);
-    if (!alive.current || serial !== selectSerial.current) return;
-    setSelectedRole(role);
-    setEditingContent(role.content ?? '');
-    setEditingInjectMode(role.injectMode === 'once' ? 'once' : 'every');
-    setEditingDispatchCompletionEnabled(role.dispatchCompletionEnabled === true);
-    await loadListenerForSelection(botId, groupId, serial);
+    setSelectedRole(null);
+    setRoleReadFailed(false);
+    try {
+      const role = await enqueueRoleOperation(groupId, botId, () => loadRole(botId, groupId));
+      if (!alive.current || serial !== selectSerial.current) return;
+      loadedRole.current = { key: roleKey(botId, groupId), serial };
+      setSelectedRole(role);
+      setEditingContent(role.content ?? '');
+      setEditingCompositionMode(role.compositionMode ?? null);
+      setEditingPrivateReplyNotice(role.privateReplyNotice ?? '');
+      setEditingInjectMode(role.injectMode === 'once' ? 'once' : 'every');
+      setEditingDispatchCompletionEnabled(role.dispatchCompletionEnabled === true);
+    } catch {
+      if (alive.current && serial === selectSerial.current) setRoleReadFailed(true);
+    }
   }
 
   async function handleGroupRefresh(): Promise<void> {
-    const snapshot = await refreshGroups();
-    if (!alive.current) return;
-    void refreshRoleContext(snapshot.groups, profiles);
-    if (selectedGroupId && selectedBotId) {
-      const serial = ++selectSerial.current;
-      const role = await loadRole(selectedBotId, selectedGroupId);
-      if (!alive.current || serial !== selectSerial.current) return;
-      setSelectedRole(role);
-      setEditingContent(role.content ?? '');
-      setEditingInjectMode(role.injectMode === 'once' ? 'once' : 'every');
-      setEditingDispatchCompletionEnabled(role.dispatchCompletionEnabled === true);
-      await loadListenerForSelection(selectedBotId, selectedGroupId, serial);
-    }
+    const detail = roleSaveSerial.current === null && selectedGroupId && selectedBotId
+      ? handleSelectBot(selectedGroupId, selectedBotId)
+      : undefined;
+    await Promise.all([detail, refreshRoleGlobalState()]);
   }
 
   async function handleSaveRole(): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    const serial = selectSerial.current;
+    if (!groupId || !botId || !selectedRole || roleDeleting || roleSaveSerial.current !== null
+      || loadedRole.current?.serial !== serial || loadedRole.current.key !== roleKey(botId, groupId)) return;
+
+    const content = editingContent.trim();
+    if (!content || roleByteLen > MAX_ROLE_BYTES) return;
+    const mode = selectedRole.compositionMode && editingCompositionMode !== selectedRole.compositionMode
+      ? editingCompositionMode
+      : null;
+    const payload: RoleSavePayload = mode && content === selectedRole.content && fullSaveRetrySerial.current !== serial
+      ? { compositionMode: mode }
+      : {
+        content: editingContent,
+        injectMode: editingInjectMode,
+        dispatchCompletionEnabled: editingDispatchCompletionEnabled,
+        ...(mode && { compositionMode: mode }),
+      };
+    const injectEditAtSave = injectEditSerial.current;
+    const dispatchEditAtSave = dispatchEditSerial.current;
+    roleSaveSerial.current = serial;
     setRoleSaving(true);
-    try {
-      const ok = await saveRole(
-        selectedBotId,
-        selectedGroupId,
-        editingContent,
-        editingInjectMode,
-        editingDispatchCompletionEnabled,
-      );
-      if (!alive.current) return;
-      if (ok) {
-        const snapshot = await refreshGroups();
-        if (!alive.current) return;
-        setSelectedRole(prev => prev ? {
-          ...prev,
-          content: editingContent,
-          hasRole: true,
-          injectMode: editingInjectMode,
-          dispatchCompletionEnabled: editingDispatchCompletionEnabled,
-        } : prev);
-        void refreshRoleContext(snapshot.groups, profiles);
+    await enqueueRoleOperation(groupId, botId, async () => {
+      try {
+        const ok = await saveRole(botId, groupId, payload).catch(() => false);
+        if (!alive.current || serial !== selectSerial.current) return;
+        // 读回属于本次写入，不重新加入同一目标队列。
+        const role = await loadRole(botId, groupId).catch(() => null);
+        if (!alive.current || serial !== selectSerial.current) return;
+        if ('content' in payload) {
+          // 完整保存未确认前，保留本次正文和设置的提交意图供重试。
+          fullSaveRetrySerial.current = serial;
+          if (injectEditSerial.current === injectEditAtSave) setEditingInjectMode(payload.injectMode);
+          if (dispatchEditSerial.current === dispatchEditAtSave) setEditingDispatchCompletionEnabled(payload.dispatchCompletionEnabled);
+        }
+        if (!role) {
+          flash(setRoleFlash, tr('roles.saveUnconfirmed'), true);
+          return;
+        }
+        setSelectedRole(role);
+        const settingsMatch = !('content' in payload) || (
+          role.injectMode === payload.injectMode
+          && role.dispatchCompletionEnabled === payload.dispatchCompletionEnabled
+        );
+        const contentMatches = role.content === content;
+        if (!ok || !contentMatches || (mode && role.compositionMode !== mode) || !settingsMatch) {
+          const reason = tr(ok ? 'roles.saveUnconfirmed' : 'roles.saveFailed');
+          const storedMode = role.compositionMode === 'append' ? 'roles.compositionAppend'
+            : role.compositionMode === null ? 'roles.compositionUnavailable' : 'roles.compositionReplace';
+          const stored = tr('roles.saveReadbackState', {
+            mode: tr(storedMode),
+            bytes: byteLength(role.content ?? ''),
+            text: tr(contentMatches ? 'roles.readbackSameText' : 'roles.readbackDifferentText'),
+          });
+          flash(setRoleFlash, reason + ' ' + stored, true);
+          return;
+        }
+        fullSaveRetrySerial.current = null;
+        setEditingContent(content);
+        setEditingCompositionMode(role.compositionMode ?? null);
         flash(setRoleFlash, tr('roles.saved'));
-      } else {
-        flash(setRoleFlash, editingContent.trim().length === 0 ? tr('roles.emptyError') : tr('roles.saveFailed'), true);
+      } finally {
+        roleSaveSerial.current = null;
+        if (alive.current) setRoleSaving(false);
+        // 列表与匹配结果继续复用已有刷新序号，不阻塞其它目标的保存。
+        if (alive.current) await refreshRoleGlobalState();
       }
-    } finally {
-      if (alive.current) setRoleSaving(false);
-    }
+    });
   }
 
   async function handleDeleteRole(): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    if (!groupId || !botId || !selectedRole) return;
+    const serial = selectSerial.current;
     if (!await confirm({ title: '删除角色', message: tr('roles.confirmDelete'), danger: true })) return;
+    if (!alive.current) return;
     setRoleDeleting(true);
     try {
-      const ok = await deleteRole(selectedBotId, selectedGroupId);
-      if (!alive.current) return;
-      if (ok) {
-        const snapshot = await refreshGroups();
-        if (!alive.current) return;
+      await enqueueRoleOperation(groupId, botId, async () => {
+        const ok = await deleteRole(botId, groupId);
+        if (!alive.current || !ok) return;
+        await refreshRoleGlobalState();
+        if (!alive.current || serial !== selectSerial.current) return;
         setSelectedGroupId(null);
         setSelectedBotId(null);
         setSelectedRole(null);
         setEditingContent('');
+        setEditingCompositionMode(null);
+        setEditingPrivateReplyNotice('');
         setEditingInjectMode('every');
         setEditingDispatchCompletionEnabled(false);
-        void refreshRoleContext(snapshot.groups, profiles);
-      }
+      });
     } finally {
-      if (alive.current) setRoleDeleting(false);
+      if (alive.current && serial === selectSerial.current) setRoleDeleting(false);
     }
   }
 
   async function handleInjectModeChange(mode: RoleInjectMode): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    if (!groupId || !botId || !selectedRole || roleDeleting) return;
+    const serial = selectSerial.current;
+    const editSerial = ++injectEditSerial.current;
     const prev = editingInjectMode;
     setEditingInjectMode(mode);
     setInjectSaving(true);
     try {
-      const ok = await saveInjectMode(selectedBotId, selectedGroupId, mode);
-      if (!alive.current) return;
-      if (!ok) setEditingInjectMode(prev);
-      flash(setInjectFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      await enqueueRoleOperation(groupId, botId, async () => {
+        const ok = await saveInjectMode(botId, groupId, mode);
+        if (!alive.current || serial !== selectSerial.current) return;
+        if (!ok && editSerial === injectEditSerial.current) setEditingInjectMode(prev);
+        flash(setInjectFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      });
     } finally {
-      if (alive.current) setInjectSaving(false);
+      if (alive.current && serial === selectSerial.current) setInjectSaving(false);
+    }
+  }
+
+  async function handleReplyPrivatelyChange(settings: { replyPrivately?: boolean; privateReplyNotice?: string }): Promise<void> {
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    if (!groupId || !botId || roleDeleting) return;
+    const serial = selectSerial.current;
+    setPrivateReplySaving(true);
+    try {
+      await enqueueRoleOperation(groupId, botId, async () => {
+        const ok = await saveReplyPrivately(botId, groupId, settings);
+        if (!alive.current || serial !== selectSerial.current) return;
+        if (ok) {
+          // This readback stays inside the target queue: a later DELETE cannot
+          // finish first and then be overwritten by this older role snapshot.
+          const role = await loadRole(botId, groupId).catch(() => null);
+          if (!alive.current || serial !== selectSerial.current) return;
+          if (!role) {
+            setSelectedRole(previous => previous ? { ...previous, ...settings } : previous);
+            flash(setRoleFlash, tr('roles.savedRefreshFailed'), true);
+            return;
+          }
+          setSelectedRole(role);
+        }
+        flash(setRoleFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      });
+    } catch {
+      if (alive.current && serial === selectSerial.current) flash(setRoleFlash, tr('roles.saveFailed'), true);
+    } finally {
+      if (alive.current && serial === selectSerial.current) setPrivateReplySaving(false);
     }
   }
 
   async function handleDispatchCompletionEnabledChange(enabled: boolean): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
+    const groupId = selectedGroupId;
+    const botId = selectedBotId;
+    if (!groupId || !botId || !selectedRole || roleDeleting) return;
+    const serial = selectSerial.current;
+    const editSerial = ++dispatchEditSerial.current;
     const prev = editingDispatchCompletionEnabled;
     setEditingDispatchCompletionEnabled(enabled);
     setDispatchCompletionSaving(true);
     try {
-      const ok = await saveDispatchCompletionEnabled(selectedBotId, selectedGroupId, enabled);
-      if (!alive.current) return;
-      if (!ok) setEditingDispatchCompletionEnabled(prev);
-      flash(setDispatchCompletionFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
-    } finally {
-      if (alive.current) setDispatchCompletionSaving(false);
-    }
-  }
-
-  function updateEditingListener(patch: Partial<MessageListenerData>): void {
-    setEditingListener(prev => ({ ...prev, ...patch }));
-  }
-
-  function updateListenerSenderPolicy(patch: NonNullable<MessageListenerData['senderPolicy']>): void {
-    setEditingListener(prev => ({
-      ...prev,
-      senderPolicy: {
-        ...(prev.senderPolicy ?? {}),
-        ...patch,
-      },
-    }));
-  }
-
-  function updateListenerMessagePolicy(patch: NonNullable<MessageListenerData['messagePolicy']>): void {
-    setEditingListener(prev => ({
-      ...prev,
-      messagePolicy: {
-        ...(prev.messagePolicy ?? { scope: 'top_level' }),
-        ...patch,
-        scope: 'top_level',
-      },
-    }));
-  }
-
-  function updateListenerContentPolicy(patch: NonNullable<MessageListenerData['contentPolicy']>): void {
-    setEditingListener(prev => ({
-      ...prev,
-      contentPolicy: {
-        ...(prev.contentPolicy ?? {}),
-        ...patch,
-      },
-    }));
-  }
-
-  function toggleListenerSenderType(type: SenderTypeOption, checked: boolean): void {
-    setEditingListener(prev => {
-      const current = new Set(prev.senderPolicy?.includeSenderTypes ?? []);
-      if (checked) current.add(type);
-      else {
-        if (current.size <= 1 && current.has(type)) return prev;
-        current.delete(type);
-      }
-      return {
-        ...prev,
-        senderPolicy: {
-          ...(prev.senderPolicy ?? {}),
-          includeSenderTypes: [...current],
-        },
-      };
-    });
-  }
-
-  function toggleListenerMsgType(msgType: string, checked: boolean): void {
-    setEditingListener(prev => {
-      const current = new Set(prev.messagePolicy?.includeMsgTypes ?? []);
-      if (checked) current.add(msgType);
-      else {
-        if (current.size <= 1 && current.has(msgType)) return prev;
-        current.delete(msgType);
-      }
-      return {
-        ...prev,
-        messagePolicy: {
-          ...(prev.messagePolicy ?? { scope: 'top_level' }),
-          includeMsgTypes: [...current],
-          scope: 'top_level',
-        },
-      };
-    });
-  }
-
-  function setListenerTargetsPolicyInternal(openIds: string[], listening: boolean): void {
-    setEditingListener(prev => {
-      const mode = prev.senderPolicy?.mode === 'all_except_excluded' ? 'all_except_excluded' : 'include_only';
-      const next = applyListenerFilterState({
-        mode,
-        include: prev.senderPolicy?.includeSenderOpenIds ?? [],
-        exclude: prev.senderPolicy?.excludeSenderOpenIds ?? [],
-        targetIds: openIds,
-        listening,
+      await enqueueRoleOperation(groupId, botId, async () => {
+        const ok = await saveDispatchCompletionEnabled(botId, groupId, enabled);
+        if (!alive.current || serial !== selectSerial.current) return;
+        if (!ok && editSerial === dispatchEditSerial.current) setEditingDispatchCompletionEnabled(prev);
+        flash(setDispatchCompletionFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
       });
-      return {
-        ...prev,
-        senderPolicy: {
-          ...(prev.senderPolicy ?? {}),
-          mode,
-          includeSenderOpenIds: next.include,
-          excludeSenderOpenIds: next.exclude,
-        },
-      };
-    });
-  }
-
-  function setListenerTargetPolicy(openId: string, listening: boolean): void {
-    setListenerTargetsPolicyInternal([openId], listening);
-  }
-
-  function setListenerTargetsPolicy(openIds: string[], listening: boolean): void {
-    setListenerTargetsPolicyInternal(openIds, listening);
-  }
-
-  // Switch the sender-matching mode without losing the operator's picks:
-  //   include_only        → allow-list of open_ids (cannot match app_id-only bots)
-  //   all_except_excluded  → listen to everyone (except self + excluded); the
-  //                          only mode that can catch third-party alert bots.
-  function setListenerSenderMode(mode: 'include_only' | 'all_except_excluded'): void {
-    setEditingListener(prev => ({
-      ...prev,
-      senderPolicy: {
-        ...(prev.senderPolicy ?? {}),
-        mode,
-        includeSenderOpenIds: [...(prev.senderPolicy?.includeSenderOpenIds ?? [])],
-        excludeSenderOpenIds: [...(prev.senderPolicy?.excludeSenderOpenIds ?? [])],
-      },
-    }));
-  }
-
-  function listenerSavePayload(): MessageListenerData {
-    const senderPolicy = editingListener.senderPolicy ?? {};
-    const messagePolicy = editingListener.messagePolicy ?? {};
-    const mode = senderPolicy.mode === 'all_except_excluded' ? 'all_except_excluded' : 'include_only';
-    const includeSenderOpenIds = [...new Set(senderPolicy.includeSenderOpenIds ?? [])].filter(Boolean);
-    const excludeSenderOpenIds = [...new Set(senderPolicy.excludeSenderOpenIds ?? [])].filter(Boolean);
-    // Persist the sender KIND (user/bot) of each excluded id so the runtime
-    // fail-close decision can tell a muted human from a muted bot without
-    // guessing by id prefix (see message-listener senderOpenIdAllowed). Only
-    // ids the current roster resolves to a definite user/bot are recorded;
-    // 'unknown' stays absent → runtime treats it conservatively as maybe-a-bot.
-    // Live roster wins; fall back to the already-persisted kind so a transient
-    // members-list failure (loadMembers swallows errors to an empty array, and
-    // save is not gated on listenerMembersLoading) can't silently drop a known
-    // kind on an unrelated-field save — that would re-fail-close every
-    // unverified third-party bot (the exact scenario this PR fixes). See
-    // resolveExcludeSenderKinds for the precedence contract + regression test.
-    const excludeSenderKinds = resolveExcludeSenderKinds(
-      excludeSenderOpenIds,
-      openId => listenerMemberById.get(openId)?.memberType,
-      senderPolicy.excludeSenderKinds,
-    );
-    const includeSenderTypes = [...new Set(senderPolicy.includeSenderTypes ?? [])].filter((type): type is SenderTypeOption => type === 'user' || type === 'bot');
-    const includeMsgTypes = [...new Set(messagePolicy.includeMsgTypes ?? [])].filter(Boolean);
-    // Content pre-filter: only persist non-default values; an all-empty policy
-    // is omitted so the listener keeps matching every message (legacy default).
-    // V1 is keyword-substring only (no regexes — see the contentPolicy type
-    // doc in bot-registry for the daemon-main-loop DoS rationale).
-    const contentPolicy = (() => {
-      const raw = editingListener.contentPolicy;
-      if (!raw) return undefined;
-      const includeKeywords = [...new Set((raw.includeKeywords ?? []).map(value => value.trim()).filter(Boolean))];
-      if (includeKeywords.length === 0) return undefined;
-      return {
-        includeKeywords,
-        ...(raw.matchMode === 'all' ? { matchMode: 'all' as const } : {}),
-      };
-    })();
-    return {
-      enabled: editingListener.enabled,
-      ...(editingListener.name?.trim() ? { name: editingListener.name.trim() } : {}),
-      ...(editingListener.replyCardTitle?.trim() ? { replyCardTitle: editingListener.replyCardTitle.trim() } : {}),
-      ...(editingListener.workingDir?.trim() ? { workingDir: editingListener.workingDir.trim() } : {}),
-      prompt: editingListener.prompt.trim(),
-      senderPolicy: {
-        mode,
-        // Persist ONLY the list relevant to the active mode so a later mode
-        // switch never resurrects stale open_ids from the other list.
-        ...(mode === 'include_only' && includeSenderOpenIds.length > 0 ? { includeSenderOpenIds } : {}),
-        ...(mode === 'all_except_excluded' && excludeSenderOpenIds.length > 0 ? { excludeSenderOpenIds } : {}),
-        ...(mode === 'all_except_excluded' && Object.keys(excludeSenderKinds).length > 0 ? { excludeSenderKinds } : {}),
-        ...(includeSenderTypes.length > 0 ? { includeSenderTypes } : {}),
-        excludeSelf: senderPolicy.excludeSelf !== false,
-      },
-      messagePolicy: {
-        ...(includeMsgTypes.length > 0 ? { includeMsgTypes } : {}),
-        scope: 'top_level',
-      },
-      ...(contentPolicy ? { contentPolicy } : {}),
-    };
-  }
-
-  function validateListenerForPreview(): MessageListenerData | null {
-    if (!editingListener.prompt.trim()) {
-      flash(setListenerFlash, tr('roles.listenerPromptRequired'), true);
-      return null;
-    }
-    if (editingListener.senderPolicy?.mode !== 'all_except_excluded'
-      && (editingListener.senderPolicy?.includeSenderOpenIds?.length ?? 0) === 0) {
-      flash(setListenerFlash, tr('roles.listenerSenderRequired'), true);
-      return null;
-    }
-    return {
-      ...listenerSavePayload(),
-      enabled: true,
-    };
-  }
-
-  async function handleListenerPreview(run: boolean): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
-    const payload = validateListenerForPreview();
-    if (!payload) return;
-    const mode = run ? 'run' : 'preview';
-    setListenerPreviewStatus({ kind: 'loading', mode });
-    try {
-      const response = run
-        ? await runMessageListenerPreview(selectedBotId, selectedGroupId, payload, listenerPreviewLimit)
-        : await previewMessageListener(selectedBotId, selectedGroupId, payload, listenerPreviewLimit);
-      if (!alive.current) return;
-      setListenerPreviewStatus(response.ok
-        ? { kind: 'result', response, mode }
-        : { kind: 'error', text: response.error || tr('roles.listenerPreviewFailed') });
-      if (response.ok && run && response.runId) {
-        startListenerRunPreviewPolling(response.runId);
-      }
-    } catch (err) {
-      if (!alive.current) return;
-      setListenerPreviewStatus({ kind: 'error', text: err instanceof Error ? err.message : tr('roles.listenerPreviewFailed') });
-    }
-  }
-
-  function startListenerRunPreviewPolling(runId: string): void {
-    if (!selectedGroupId || !selectedBotId) return;
-    const token = ++listenerRunPollToken.current;
-    listenerRunPollRef.current = { runId, token };
-    const poll = async () => {
-      if (!alive.current) return;
-      const current = listenerRunPollRef.current;
-      if (!current || current.runId !== runId || current.token !== token || !selectedGroupId || !selectedBotId) return;
-      try {
-        const status = await loadMessageListenerRunPreviewStatus(selectedBotId, selectedGroupId, runId);
-        if (!alive.current) return;
-        if (status.ok && status.results) {
-          const nextResults = status.results;
-          setListenerPreviewStatus(previous => {
-            if (previous.kind !== 'result' || previous.mode !== 'run' || previous.response.runId !== runId) return previous;
-            return {
-              ...previous,
-              response: {
-                ...previous.response,
-                results: mergeListenerRunPreviewResults(previous.response.results, nextResults),
-              },
-            };
-          });
-          if (nextResults.some(result => result.state === 'triggered' || result.state === 'running')) {
-            scheduleTimer(poll, 1500);
-          } else if (listenerRunPollRef.current?.runId === runId) {
-            listenerRunPollRef.current = null;
-          }
-        }
-      } catch {
-        scheduleTimer(poll, 2500);
-      }
-    };
-    scheduleTimer(poll, 1500);
-  }
-
-  async function handleSaveListener(): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
-    // Disabled + blank prompt = clear the listener entirely (mirrors the backend
-    // messageListenerConfigFromUpdate: nothing worth persisting → delete). A
-    // disabled draft WITH a prompt falls through and is saved as-is (enabled:false),
-    // so turning the toggle off then Save no longer discards the typed content.
-    if (!editingListener.enabled && !editingListener.prompt.trim()) {
-      await handleDeleteListener(false);
-      return;
-    }
-    // Prompt + sender requirements only gate an ENABLED listener (it will match
-    // live messages). A disabled draft never matches at runtime, so an
-    // incomplete sender policy is fine to persist and re-editing later can
-    // complete it before enabling.
-    if (editingListener.enabled) {
-      if (!editingListener.prompt.trim()) {
-        flash(setListenerFlash, tr('roles.listenerPromptRequired'), true);
-        return;
-      }
-      if (editingListener.senderPolicy?.mode !== 'all_except_excluded'
-        && (editingListener.senderPolicy?.includeSenderOpenIds?.length ?? 0) === 0) {
-        flash(setListenerFlash, tr('roles.listenerSenderRequired'), true);
-        return;
-      }
-    }
-    setListenerSaving(true);
-    try {
-      const ok = await saveMessageListener(selectedBotId, selectedGroupId, listenerSavePayload());
-      if (!alive.current) return;
-      if (ok) {
-        const snapshot = await refreshGroups();
-        if (!alive.current) return;
-        const listener = await loadMessageListener(selectedBotId, selectedGroupId);
-        if (!alive.current) return;
-        applyLoadedListener(listenerHasConfig(listener) ? listener : null);
-        void refreshRoleContext(snapshot.groups, profiles);
-      }
-      flash(setListenerFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
     } finally {
-      if (alive.current) setListenerSaving(false);
-    }
-  }
-
-  async function handleDeleteListener(confirmFirst = true): Promise<void> {
-    if (!selectedGroupId || !selectedBotId) return;
-    if (confirmFirst && !await confirm({ title: '删除监听器', message: tr('roles.listenerConfirmDelete'), danger: true })) return;
-    setListenerDeleting(true);
-    try {
-      const ok = await deleteMessageListener(selectedBotId, selectedGroupId);
-      if (!alive.current) return;
-      if (ok) {
-        const snapshot = await refreshGroups();
-        if (!alive.current) return;
-        applyLoadedListener(null);
-        void refreshRoleContext(snapshot.groups, profiles);
-      }
-      flash(setListenerFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
-    } finally {
-      if (alive.current) setListenerDeleting(false);
+      if (alive.current && serial === selectSerial.current) setDispatchCompletionSaving(false);
     }
   }
 
@@ -1027,11 +767,8 @@ function RolesPage(props: { tab: RolesTab }) {
     }
   }
 
-  const roleSaveDisabled = roleSaving || roleByteLen > MAX_ROLE_BYTES || editingContent.trim().length === 0;
-  const listenerSaveDisabled = listenerSaving
-    || listenerDeleting
-    || listenerPromptByteLen > MAX_MESSAGE_LISTENER_PROMPT_BYTES
-    || (editingListener.enabled && editingListener.prompt.trim().length === 0);
+  const savingCurrentRole = roleSaving && roleSaveSerial.current === selectSerial.current;
+  const roleSaveDisabled = roleSaving || roleDeleting || roleByteLen > MAX_ROLE_BYTES || editingContent.trim().length === 0;
   const profileSaveDisabled = profileSaving || profileByteLen > MAX_ROLE_BYTES || profileEditingContent.trim().length === 0;
   const isProfiles = props.tab === 'profiles';
   const tabs = (
@@ -1077,6 +814,10 @@ function RolesPage(props: { tab: RolesTab }) {
         <div className="roles-editor-panel">
           {!selectedGroupId || !selectedBotId ? (
             <div id="roles-editor-empty" className="roles-editor-empty">{tr('roles.selectHint')}</div>
+          ) : !selectedRole ? (
+            <div className="roles-editor-empty" role="status">
+              {roleReadFailed ? <>{tr('roles.readFailed')} <button type="button" onClick={() => void handleSelectBot(selectedGroupId, selectedBotId)}>{tr('roles.refresh')}</button></> : tr('common.loading')}
+            </div>
           ) : (
             <div id="roles-editor-form" className="roles-editor-form">
               <div className="roles-editor-head">
@@ -1091,146 +832,130 @@ function RolesPage(props: { tab: RolesTab }) {
                   </div>
                 </div>
                 <div className="roles-editor-actions roles-editor-head-actions">
-                  {groupEditorSection === 'role' ? (
-                    <>
-                      <button
-                        type="button"
-                        id="roles-delete"
-                        className="danger"
-                        style={{ display: selectedRole?.hasRole ? '' : 'none' }}
-                        disabled={roleDeleting}
-                        onClick={() => void handleDeleteRole()}
-                      >
-                        {roleDeleting ? '...' : tr('roles.delete')}
-                      </button>
-                      <button
-                        type="button"
-                        id="roles-save"
-                        className="primary"
-                        disabled={roleSaveDisabled}
-                        onClick={() => void handleSaveRole()}
-                      >
-                        {roleSaving ? '...' : tr('roles.save')}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        id="roles-listener-delete"
-                        className="danger"
-                        style={{ display: selectedListener ? '' : 'none' }}
-                        disabled={listenerDeleting}
-                        onClick={() => void handleDeleteListener()}
-                      >
-                        {listenerDeleting ? '...' : tr('roles.delete')}
-                      </button>
-                      <button
-                        type="button"
-                        id="roles-listener-save"
-                        className="primary"
-                        disabled={listenerSaveDisabled}
-                        onClick={() => void handleSaveListener()}
-                      >
-                        {listenerSaving ? '...' : tr('roles.save')}
-                      </button>
-                    </>
-                  )}
+                  <button
+                    type="button"
+                    id="roles-delete"
+                    className="danger"
+                    style={{ display: selectedRole?.hasRole ? '' : 'none' }}
+                    disabled={roleDeleting}
+                    onClick={() => void handleDeleteRole()}
+                  >
+                    {roleDeleting ? '...' : tr('roles.delete')}
+                  </button>
+                  <button
+                    type="button"
+                    id="roles-save"
+                    className="primary"
+                    disabled={roleSaveDisabled}
+                    onClick={() => void handleSaveRole()}
+                  >
+                    {savingCurrentRole ? '...' : tr('roles.save')}
+                  </button>
                 </div>
               </div>
-              <div className="roles-editor-switch segmented" role="tablist" aria-label={tr('roles.editorTabs')}>
-                <button
-                  type="button"
-                  className={groupEditorSection === 'role' ? 'active' : ''}
-                  aria-pressed={groupEditorSection === 'role'}
-                  onClick={() => setGroupEditorSection('role')}
-                >
-                  {tr('roles.roleTab')}
-                </button>
-                <button
-                  type="button"
-                  className={groupEditorSection === 'listener' ? 'active' : ''}
-                  aria-pressed={groupEditorSection === 'listener'}
-                  onClick={() => setGroupEditorSection('listener')}
-                >
-                  {tr('roles.listenerTab')}
-                </button>
-              </div>
-              {groupEditorSection === 'role' ? (
-                <>
-                  <div className="roles-editor-inject">
-                    <span className="roles-field-label">{tr('roles.injectModeLabel')}</span>
-                    <DropdownMenu
-                      id="roles-editor-inject-mode"
-                      className="roles-inline-menu"
-                      ariaLabel={tr('roles.injectModeLabel')}
-                      disabled={injectSaving}
-                      label={editingInjectMode === 'once' ? tr('roles.injectModeOnce') : tr('roles.injectModeEvery')}
-                      value={editingInjectMode}
-                      options={[
-                        { value: 'every', label: tr('roles.injectModeEvery') },
-                        { value: 'once', label: tr('roles.injectModeOnce') },
-                      ]}
-                      onChange={mode => void handleInjectModeChange(mode === 'once' ? 'once' : 'every')}
-                    />
-                    <span className="roles-editor-inject-hint">{tr('roles.injectModeHint')}</span>
-                    <Flash flash={injectFlash} />
-                  </div>
-                  <div className="roles-editor-inject">
-                    <span className="roles-field-label">{tr('roles.dispatchCompletionLabel')}</span>
-                    <label className="filter-toggle roles-listener-enabled">
-                      <input
-                        id="roles-editor-dispatch-completion-enabled"
-                        type="checkbox"
-                        checked={editingDispatchCompletionEnabled}
-                        disabled={dispatchCompletionSaving}
-                        onChange={event => void handleDispatchCompletionEnabledChange(event.currentTarget.checked)}
-                      />
-                      <span className="filter-toggle-switch" aria-hidden="true"></span>
-                      <span className="filter-toggle-label">{tr('roles.dispatchCompletionEnabled')}</span>
-                    </label>
-                    <span className="roles-editor-inject-hint">{tr('roles.dispatchCompletionHint')}</span>
-                    <Flash flash={dispatchCompletionFlash} />
-                  </div>
-                  <textarea
-                    id="roles-editor-textarea"
-                    placeholder={tr('roles.editorPlaceholder')}
-                    rows={14}
-                    value={editingContent}
-                    onChange={ev => setEditingContent(ev.target.value)}
-                  />
-                  <div className="roles-editor-footer">
-                    <span id="roles-editor-bytecount" className={byteCountClass(roleByteLen)}>{roleByteLen} / {MAX_ROLE_BYTES} bytes</span>
-                    <Flash flash={roleFlash} />
-                  </div>
-                  <RolePreview content={editingContent} tr={tr} id="roles-preview" />
-                </>
-              ) : (
-                <MessageListenerEditor
-                  listener={editingListener}
-                  members={listenerMembers}
-                  memberById={listenerMemberById}
-                  promptByteLen={listenerPromptByteLen}
-                  loading={listenerLoading}
-                  membersLoading={listenerMembersLoading}
-                  flash={listenerFlash}
-                  tr={tr}
-                  onPatch={updateEditingListener}
-                  onSenderPolicyPatch={updateListenerSenderPolicy}
-                  onMessagePolicyPatch={updateListenerMessagePolicy}
-                  onContentPolicyPatch={updateListenerContentPolicy}
-                  onToggleSenderType={toggleListenerSenderType}
-                  onToggleMsgType={toggleListenerMsgType}
-                  onSetTargetPolicy={setListenerTargetPolicy}
-                  onSetTargetsPolicy={setListenerTargetsPolicy}
-                  onSetSenderMode={setListenerSenderMode}
-                  previewLimit={listenerPreviewLimit}
-                  previewStatus={listenerPreviewStatus}
-                  onPreviewLimitChange={setListenerPreviewLimit}
-                  onPreview={() => void handleListenerPreview(false)}
-                  onRunPreview={() => void handleListenerPreview(true)}
+              <div className="roles-editor-inject">
+                <span className="roles-field-label">{tr('roles.injectModeLabel')}</span>
+                <DropdownMenu
+                  id="roles-editor-inject-mode"
+                  className="roles-inline-menu"
+                  ariaLabel={tr('roles.injectModeLabel')}
+                  disabled={injectSaving || roleDeleting}
+                  label={editingInjectMode === 'once' ? tr('roles.injectModeOnce') : tr('roles.injectModeEvery')}
+                  value={editingInjectMode}
+                  options={[
+                    { value: 'every', label: tr('roles.injectModeEvery') },
+                    { value: 'once', label: tr('roles.injectModeOnce') },
+                  ]}
+                  onChange={mode => void handleInjectModeChange(mode === 'once' ? 'once' : 'every')}
                 />
-              )}
+                <span className="roles-editor-inject-hint">{tr('roles.injectModeHint')}</span>
+                <Flash flash={injectFlash} />
+              </div>
+              <div className="roles-editor-inject">
+                <span className="roles-field-label">{tr('roles.dispatchCompletionLabel')}</span>
+                <label className="filter-toggle roles-listener-enabled">
+                  <input
+                    id="roles-editor-dispatch-completion-enabled"
+                    type="checkbox"
+                    checked={editingDispatchCompletionEnabled}
+                    disabled={dispatchCompletionSaving || roleDeleting}
+                    onChange={event => void handleDispatchCompletionEnabledChange(event.currentTarget.checked)}
+                  />
+                  <span className="filter-toggle-switch" aria-hidden="true"></span>
+                  <span className="filter-toggle-label">{tr('roles.dispatchCompletionEnabled')}</span>
+                </label>
+                <span className="roles-editor-inject-hint">{tr('roles.dispatchCompletionHint')}</span>
+                <Flash flash={dispatchCompletionFlash} />
+              </div>
+              <div className="roles-editor-inject">
+                <label className="filter-toggle roles-listener-enabled">
+                  <input id="roles-editor-reply-privately" type="checkbox"
+                    checked={selectedRole?.replyPrivately === true} disabled={privateReplySaving || roleDeleting}
+                    onChange={event => void handleReplyPrivatelyChange({ replyPrivately: event.currentTarget.checked })} />
+                  <span className="filter-toggle-switch" aria-hidden="true"></span>
+                  <span className="filter-toggle-label">{tr('roles.replyPrivately')}</span>
+                </label>
+                <span className="roles-editor-inject-hint">{tr('roles.replyPrivatelyHint')}</span>
+                <div className="roles-private-reply-notice">
+                  <label className="roles-field-label" htmlFor="roles-editor-private-reply-notice">{tr('roles.privateReplyNotice')}</label>
+                  <input id="roles-editor-private-reply-notice" type="text" maxLength={500}
+                    value={editingPrivateReplyNotice}
+                    placeholder={tr('roles.privateReplyNoticePlaceholder')}
+                    disabled={privateReplySaving || roleDeleting || selectedRole?.replyPrivately !== true}
+                    onChange={event => setEditingPrivateReplyNotice(event.currentTarget.value)}
+                    onBlur={() => {
+                      const notice = editingPrivateReplyNotice.trim();
+                      if (notice !== (selectedRole?.privateReplyNotice ?? '')) {
+                        void handleReplyPrivatelyChange({ privateReplyNotice: notice });
+                      }
+                    }} />
+                  <span className="roles-editor-inject-hint">{tr('roles.privateReplyNoticeHint')}</span>
+                </div>
+              </div>
+              {selectedBot && <section className="roles-editor-models" aria-label="群级模型与思考强度">
+                <GroupDefaultModelsRow
+                  key={`${selectedGroupId}:${selectedBotId}`}
+                  chatId={selectedGroupId} appId={selectedBotId} botName={selectedBot.botName}
+                  cliId={selectedBot.agentCliId} botModel={selectedBot.agentModel}
+                  botEffort={selectedBot.agentReasoningEffort} botServiceTier={selectedBot.agentServiceTier}
+                  models={selectedBot.defaultModels}
+                  disabled={!selectedBot.inChat} onSaved={refreshGroups}
+                />
+                <small>仅对该群新建话题生效；留空继承 Agent 配置。</small>
+              </section>}
+              <div className="roles-editor-inject">
+                <span className="roles-field-label">{tr('roles.compositionModeLabel')}</span>
+                <DropdownMenu
+                  id="roles-editor-composition-mode"
+                  className="roles-inline-menu"
+                  ariaLabel={tr('roles.compositionModeLabel')}
+                  disabled={!selectedRole.compositionMode || roleDeleting || savingCurrentRole}
+                  label={tr(editingCompositionMode === 'append' ? 'roles.compositionAppend'
+                    : editingCompositionMode === 'replace' ? 'roles.compositionReplace' : 'roles.compositionUnavailable')}
+                  value={editingCompositionMode ?? ''}
+                  options={[
+                    { value: 'replace', label: tr('roles.compositionReplace') },
+                    { value: 'append', label: tr('roles.compositionAppend') },
+                  ]}
+                  onChange={mode => setEditingCompositionMode(mode === 'append' ? 'append' : 'replace')}
+                />
+                {selectedRole.compositionMode === undefined && <span className="roles-editor-inject-hint">{tr('roles.compositionUpgrade')}</span>}
+                {selectedRole.compositionMode === null && <span className="roles-editor-inject-hint">{tr('roles.compositionUnknown')}</span>}
+              </div>
+              <textarea
+                id="roles-editor-textarea"
+                placeholder={tr('roles.editorPlaceholder')}
+                rows={14}
+                disabled={roleDeleting || savingCurrentRole}
+                value={editingContent}
+                onChange={ev => setEditingContent(ev.target.value)}
+              />
+              <div className="roles-editor-footer">
+                <span id="roles-editor-bytecount" className={byteCountClass(roleByteLen)}>{roleByteLen} / {MAX_ROLE_BYTES} bytes</span>
+                {selectedRole.effectiveTruncated && <span className="roles-editor-inject-hint">{tr('roles.effectiveTruncated')}</span>}
+                <Flash flash={roleFlash} />
+              </div>
+              <RolePreview content={editingContent} tr={tr} id="roles-preview" />
             </div>
           )}
         </div>
@@ -1468,10 +1193,12 @@ function GroupsTree(props: {
                 <div className="roles-group-name">{group.name ?? group.chatId}</div>
                 <div className="roles-group-meta">{roleCount}/{totalInChat} {tr('roles.botsWithRoles')}</div>
                 <GroupProfileStatus
-                  group={group}
+                  className="roles-profile-match"
+                  memberBots={group.memberBots}
                   profiles={props.profiles}
-                  context={props.context}
+                  entriesByProfile={props.context.entriesByProfile}
                   loaded={props.contextLoaded}
+                  roleOf={larkAppId => props.context.effectiveRolesByBot.get(roleKey(larkAppId, group.chatId))}
                   tr={tr}
                 />
               </div>
@@ -1516,37 +1243,7 @@ function GroupsTree(props: {
   );
 }
 
-function GroupProfileStatus(props: {
-  group: GroupInfo;
-  profiles: RoleProfileSummary[];
-  context: RoleProfileContext;
-  loaded: boolean;
-  tr: Translator;
-}) {
-  const { group, profiles, context, loaded, tr } = props;
-  if (!profiles.length || !loaded) return null;
-  const rolesByBot = new Map<string, EffectiveRoleValue>();
-  for (const bot of group.memberBots) {
-    if (!bot.inChat) continue;
-    rolesByBot.set(bot.larkAppId, context.effectiveRolesByBot.get(roleKey(bot.larkAppId, group.chatId)) ?? null);
-  }
-  if (!hasExplicitChatRole(rolesByBot)) return null;
-  const best = summarizeGroupProfileMatches(group.memberBots, profiles, context.entriesByProfile, rolesByBot)[0];
-  if (!best) return <div className="roles-profile-match muted">{tr('groups.profileStatusUnmatched')}</div>;
-  const key = best.kind === 'full' ? 'groups.profileStatusFullChat' : 'groups.profileStatusPartial';
-  return (
-    <div className={`roles-profile-match ${best.kind}`}>
-      {tr(key, {
-        name: best.profileId,
-        matched: best.matched,
-        total: best.total,
-        chat: best.chatMatched,
-      })}
-    </div>
-  );
-}
-
-function MessageListenerEditor(props: {
+export function MessageListenerEditor(props: {
   listener: MessageListenerData;
   members: GroupMemberDisplay[];
   memberById: Map<string, GroupMemberDisplay>;
@@ -1556,6 +1253,7 @@ function MessageListenerEditor(props: {
   flash: FlashState;
   previewLimit: number;
   previewStatus: ListenerPreviewStatus;
+  previewScope?: string;
   tr: Translator;
   onPatch(patch: Partial<MessageListenerData>): void;
   onSenderPolicyPatch(patch: NonNullable<MessageListenerData['senderPolicy']>): void;
@@ -1568,6 +1266,7 @@ function MessageListenerEditor(props: {
   onSetSenderMode(mode: 'include_only' | 'all_except_excluded'): void;
   onPreview(): void;
   onRunPreview(): void;
+  onPreflightPreview?(): void;
   onPreviewLimitChange(limit: number): void;
 }) {
   const { listener, tr } = props;
@@ -1580,6 +1279,9 @@ function MessageListenerEditor(props: {
   // equals what we just patched upward, so the inequality check never resets.
   const [keywordsText, setKeywordsText] = useState(() => (listener.contentPolicy?.includeKeywords ?? []).join('\n'));
   const policyKeywords = listener.contentPolicy?.includeKeywords ?? [];
+  const [excludeKeywordsText, setExcludeKeywordsText] = useState(() => (listener.contentPolicy?.excludeKeywords ?? []).join('\n'));
+  const policyExcludeKeywords = listener.contentPolicy?.excludeKeywords ?? [];
+  const identityKeywords = listener.contentPolicy?.includeMentionedOpenIds ?? [];
   useEffect(() => {
     if (!sameStringList(parseListenerKeywords(keywordsText), policyKeywords)) {
       setKeywordsText(policyKeywords.join('\n'));
@@ -1587,6 +1289,13 @@ function MessageListenerEditor(props: {
     // Sync is keyed on the persisted list identity only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [policyKeywords]);
+  useEffect(() => {
+    if (!sameStringList(parseListenerKeywords(excludeKeywordsText), policyExcludeKeywords)) {
+      setExcludeKeywordsText(policyExcludeKeywords.join('\n'));
+    }
+    // Sync is keyed on the persisted list identity only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [policyExcludeKeywords]);
   const senderTypes = new Set(listener.senderPolicy?.includeSenderTypes ?? []);
   const msgTypes = new Set(listener.messagePolicy?.includeMsgTypes ?? []);
   const senderMode: 'include_only' | 'all_except_excluded' =
@@ -1681,7 +1390,7 @@ function MessageListenerEditor(props: {
             onChange={ev => props.onPatch({ name: ev.currentTarget.value })}
           />
         </label>
-        <label className="roles-listener-field">
+        {listener.replyPolicy?.mode !== 'none' ? <label className="roles-listener-field">
           <span className="roles-field-label">{tr('roles.listenerReplyCardTitle')}</span>
           <input
             type="text"
@@ -1689,7 +1398,7 @@ function MessageListenerEditor(props: {
             placeholder={tr('roles.listenerReplyCardTitlePlaceholder')}
             onChange={ev => props.onPatch({ replyCardTitle: ev.currentTarget.value })}
           />
-        </label>
+        </label> : null}
         <label className="roles-listener-field">
           <span className="roles-field-label">{tr('roles.listenerWorkingDir')}</span>
           <input
@@ -1699,6 +1408,26 @@ function MessageListenerEditor(props: {
             onChange={ev => props.onPatch({ workingDir: ev.currentTarget.value })}
           />
         </label>
+      </div>
+      <label className="roles-listener-field">
+        <span><input type="checkbox" checked={listener.autoCloseAfterCompletion === true}
+          onChange={ev => props.onPatch({ autoCloseAfterCompletion: ev.currentTarget.checked })} />
+          {tr('roles.listenerAutoClose')}</span>
+        <small>{tr('roles.listenerAutoCloseHelp')}</small>
+      </label>
+      <div className="roles-listener-reply-placement">
+        <label className="roles-listener-field" style={{ maxWidth: 320 }}>
+          <span className="roles-field-label">{tr('roles.listenerReplyPlacement')}</span>
+          <select
+            value={normalizeMessageListenerReplyMode(listener.replyPolicy?.mode)}
+            onChange={ev => props.onPatch({ replyPolicy: { mode: normalizeMessageListenerReplyMode(ev.currentTarget.value), sessionMode: 'per_message' } })}
+          >
+            <option value="thread">{tr('roles.listenerReplyPlacementThread')}</option>
+            <option value="chat">{tr('roles.listenerReplyPlacementChat')}</option>
+            <option value="none">{tr('roles.listenerReplyPlacementNone')}</option>
+          </select>
+        </label>
+        <small className="roles-listener-reply-placement-help">{tr(listener.replyPolicy?.mode === 'none' ? 'roles.listenerReplyPlacementNoneHelp' : 'roles.listenerReplyPlacementHelp')}</small>
       </div>
       <div className="roles-listener-policy-row">
         <div className="roles-listener-policy">
@@ -1777,6 +1506,7 @@ function MessageListenerEditor(props: {
           <textarea
             rows={2}
             value={keywordsText}
+            aria-label={tr('roles.listenerKeywords')}
             placeholder={tr('roles.listenerKeywordsPlaceholder')}
             onChange={ev => {
               setKeywordsText(ev.currentTarget.value);
@@ -1784,6 +1514,60 @@ function MessageListenerEditor(props: {
             }}
           />
         </label>
+        <label className="roles-listener-field">
+          <span className="roles-field-label">{tr('roles.listenerExcludeKeywords')}</span>
+          <textarea
+            rows={2}
+            value={excludeKeywordsText}
+            aria-label={tr('roles.listenerExcludeKeywords')}
+            placeholder={tr('roles.listenerExcludeKeywordsPlaceholder')}
+            onChange={ev => {
+              setExcludeKeywordsText(ev.currentTarget.value);
+              props.onContentPolicyPatch({ excludeKeywords: parseListenerKeywords(ev.currentTarget.value) });
+            }}
+          />
+          <small className="roles-listener-scope-help">{tr('roles.listenerExcludeKeywordsHelp')}</small>
+        </label>
+        <label className="roles-listener-field">
+          <span className="roles-field-label">{tr('roles.listenerIdentityKeywords')}</span>
+          <select
+            aria-label={tr('roles.listenerAddIdentityKeyword')}
+            value=""
+            disabled={props.membersLoading}
+            onChange={ev => {
+              const openId = ev.currentTarget.value;
+              if (!props.membersLoading && props.members.some(member => member.openId === openId && member.memberType !== 'bot')) {
+                props.onContentPolicyPatch({ includeMentionedOpenIds: [...new Set([...identityKeywords, openId])] });
+              }
+            }}
+          >
+            <option value="" disabled>{tr('roles.listenerAddIdentityKeyword')}</option>
+            {props.members.filter(member => member.memberType !== 'bot' && !identityKeywords.includes(member.openId)).map(member => (
+              <option key={member.openId} value={member.openId}>{member.name}</option>
+            ))}
+          </select>
+        </label>
+        <div className="roles-listener-identity-keywords">
+          {identityKeywords.map(openId => {
+            const name = props.memberById.get(openId)?.name ?? openId;
+            return (
+              <button
+                type="button"
+                className="roles-listener-identity-keyword"
+                key={openId}
+                title={openId}
+                aria-label={tr('roles.listenerRemoveIdentityKeyword', { name })}
+                onClick={() => {
+                  const remaining = identityKeywords.filter(value => value !== openId);
+                  props.onContentPolicyPatch({ includeMentionedOpenIds: remaining.length ? remaining : undefined });
+                }}
+              >
+                <span>@{name}</span><span aria-hidden="true"> ×</span>
+              </button>
+            );
+          })}
+        </div>
+        <small className="roles-listener-scope-help">{tr('roles.listenerIdentityKeywordsHelp')}</small>
         <div className="roles-listener-policy-row">
           <label className="roles-listener-field" style={{ minWidth: 180 }}>
             <span className="roles-field-label">{tr('roles.listenerMatchMode')}</span>
@@ -1795,9 +1579,51 @@ function MessageListenerEditor(props: {
               <option value="all">{tr('roles.listenerMatchModeAll')}</option>
             </select>
           </label>
+          <label className="roles-listener-field" style={{ minWidth: 220 }}>
+            <span className="roles-field-label">{tr('roles.listenerResolveDocumentTitles')}</span>
+            <input
+              type="checkbox"
+              checked={listener.contentPolicy?.resolveDocumentTitles === true}
+              disabled={policyKeywords.length === 0}
+              // Preserve the currently rendered keyword list in this patch.
+              // The keyword textarea and this checkbox are separate React
+              // events; carrying only the boolean here could race a pending
+              // keyword update and replace contentPolicy with an object that
+              // has no includeKeywords, which then clears the textarea.
+              onChange={ev => props.onContentPolicyPatch({
+                includeKeywords: [...policyKeywords],
+                resolveDocumentTitles: ev.currentTarget.checked,
+              })}
+            />
+          </label>
         </div>
         <small className="roles-listener-scope-help">{tr('roles.listenerContentPolicyHelp')}</small>
       </div>
+      {props.onPreflightPreview && (
+        <div className="roles-listener-preview-panel">
+          <div className="roles-profile-section-title">{tr('listeners.preflightTitle')}</div>
+          <label className="roles-listener-sender-type">
+            <input
+              type="checkbox"
+              checked={listener.preflight?.enabled === true}
+              onChange={ev => props.onPatch({ preflight: { enabled: ev.currentTarget.checked, prompt: listener.preflight?.prompt ?? '' } })}
+            />
+            {tr('listeners.preflightEnabled')}
+          </label>
+          <small className="roles-listener-scope-help">{tr('listeners.preflightHelp')}</small>
+          {listener.preflight?.enabled && (
+            <label className="roles-listener-field">
+              <span className="roles-field-label">{tr('listeners.preflightPrompt')}</span>
+              <textarea
+                placeholder={tr('listeners.preflightPlaceholder')}
+                rows={5}
+                value={listener.preflight.prompt}
+                onChange={ev => props.onPatch({ preflight: { enabled: true, prompt: ev.currentTarget.value } })}
+              />
+            </label>
+          )}
+        </div>
+      )}
       <label className="roles-listener-field">
         <span className="roles-field-label">{tr('roles.listenerPrompt')}</span>
         <textarea
@@ -1814,7 +1640,7 @@ function MessageListenerEditor(props: {
         </span>
         <Flash flash={props.flash} />
       </div>
-      <div className="roles-listener-preview-panel">
+      <div className="roles-listener-preview-panel" data-listener-preview-scope={props.previewScope}>
         <div className="roles-listener-preview-head">
           <div>
             <div className="roles-profile-section-title">{tr('roles.listenerPreviewTitle')}</div>
@@ -1839,6 +1665,11 @@ function MessageListenerEditor(props: {
             >
               {props.previewStatus.kind === 'loading' && props.previewStatus.mode === 'preview' ? '...' : tr('roles.listenerPreviewButton')}
             </button>
+            {props.onPreflightPreview && listener.preflight?.enabled && (
+              <button type="button" onClick={props.onPreflightPreview} disabled={props.previewStatus.kind === 'loading'}>
+                {props.previewStatus.kind === 'loading' && props.previewStatus.mode === 'preflight' ? '...' : tr('listeners.preflightPreview')}
+              </button>
+            )}
             <button
               type="button"
               className="primary"
@@ -1993,6 +1824,14 @@ function ListenerPreviewResult(props: { status: ListenerPreviewStatus; tr: Trans
   if (status.kind === 'idle') return <div className="roles-listener-preview-empty">{tr('roles.listenerPreviewEmpty')}</div>;
   if (status.kind === 'loading') return <LoadingState label={tr('common.loading')} />;
   if (status.kind === 'error') return <div className="roles-listener-preview-error">{status.text}</div>;
+  if (status.mode === 'preflight') {
+    const verdict = status.response.preflight;
+    return <div className="roles-listener-preview-summary" role="status">
+      {verdict
+        ? tr('listeners.preflightResult', { decision: tr(`listeners.preflightDecision.${verdict.decision}`), ms: verdict.elapsedMs })
+        : tr('roles.listenerPreviewNoMatches')}
+    </div>;
+  }
   const matches = status.response.matches ?? [];
   const results = status.response.results ?? [];
   const stateCounts = results.reduce((acc, result) => {
@@ -2009,10 +1848,17 @@ function ListenerPreviewResult(props: { status: ListenerPreviewStatus; tr: Trans
               triggered: stateCounts.triggered ?? 0,
               running: stateCounts.running ?? 0,
               replied: stateCounts.replied ?? 0,
+              completed: stateCounts.completed ?? 0,
               failed: stateCounts.failed ?? 0,
             })
           : tr('roles.listenerPreviewSummary', { count: matches.length })}
       </div>
+      {status.retryStatus ? (
+        <div className="roles-listener-preview-error" role="status">
+          {tr('roles.listenerRunStatusUnread')}{' '}
+          <button type="button" onClick={status.retryStatus}>{tr('roles.listenerRunStatusRetry')}</button>
+        </div>
+      ) : null}
       {matches.length === 0 ? (
         <div className="roles-listener-preview-empty">{tr('roles.listenerPreviewNoMatches')}</div>
       ) : (

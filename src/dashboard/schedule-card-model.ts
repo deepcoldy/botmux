@@ -1,3 +1,4 @@
+import { scheduleSupportDetails, type ScheduleSupportInput } from '../core/schedule-followup.js';
 /**
  * Schedule card model (PR1) — pure projection of `ScheduleCardTaskInput` (a
  * minimal task shape mirroring fields from `ScheduledTask`, redeclared here
@@ -19,7 +20,6 @@ import type { ParsedSchedule } from '../types.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
 import type {
   ButtonState,
-  PaginationMeta,
   PaginationParams,
   StatusDot,
 } from './card-model-types.js';
@@ -30,7 +30,7 @@ const DEFAULT_PROMPT_TRUNCATE = 200;
 const DEFAULT_NEXT_RUNS_COUNT = 5;
 
 /** Minimal task input — self-contained so PR1 model does not pull in `ScheduledTask`. */
-export interface ScheduleCardTaskInput {
+export interface ScheduleCardTaskInput extends ScheduleSupportInput {
   id: string;
   name: string;
   prompt?: string;
@@ -44,15 +44,18 @@ export interface ScheduleCardTaskInput {
    *  when missing. */
   botName?: string;
   chatId?: string;
+  /** Effective target chats as projected by the daemon (single-chat tasks omit
+   *  the array). The dedicated-task position is limited to one group. */
+  chatIds?: readonly string[];
   rootMessageId?: string;
   scope?: 'thread' | 'chat';
-  executionPosition?: 'top-level' | 'topic' | 'new-topic';
+  executionPosition?: 'top-level' | 'topic' | 'new-topic' | 'task';
   topicTitle?: string;
   /** ISO of the next scheduled run (precomputed by caller). */
   nextRunAt?: string;
   /** ISO of the last completed run. */
   lastRunAt?: string;
-  lastStatus?: 'ok' | 'error' | 'skipped';
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
   /** Repeat counter shape mirrors `ScheduledTask.repeat` (`src/types.ts:212`):
    *  `times === null` ⇒ forever; finite `times` ⇒ auto-removes after N runs.
    *  `completed` counts how many runs have fired. */
@@ -64,7 +67,7 @@ export interface ScheduleCardTaskInput {
 
 export type ScheduleKind = ParsedSchedule['kind'];
 export type ScheduleDelivery = 'origin' | 'local' | 'new-topic';
-export type ScheduleExecutionPlacement = 'chat' | 'thread' | 'new-topic' | 'local';
+export type ScheduleExecutionPlacement = 'chat' | 'thread' | 'new-topic' | 'task' | 'local';
 export type ScheduleKindChip = ScheduleKind | 'all';
 
 export interface ScheduleFilterQuery extends PaginationParams {
@@ -114,6 +117,7 @@ export interface ScheduleRowDto {
 }
 
 export interface ScheduleDetailDto {
+  support?: ReturnType<typeof scheduleSupportDetails>;
   id: string;
   name: string;
   enabled: boolean;
@@ -130,25 +134,12 @@ export interface ScheduleDetailDto {
   nextRuns: string[];
   nextRunAt?: string;
   lastRunAt?: string;
-  lastStatus?: 'ok' | 'error' | 'skipped';
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
   errorIndicator: boolean;
   /** Passthrough of `ScheduledTask.repeat`. */
   repeat?: { times: number | null; completed: number };
   actions: ScheduleActionMatrix;
   raw: ScheduleCardTaskInput;
-}
-
-export interface KindCounts {
-  all: number;
-  once: number;
-  interval: number;
-  cron: number;
-}
-
-export interface ScheduleListPage {
-  rows: ScheduleRowDto[];
-  meta: PaginationMeta;
-  kindCounts: KindCounts;
 }
 
 function statusDotFor(task: ScheduleCardTaskInput): StatusDot {
@@ -191,15 +182,18 @@ function formatLastRun(lastRunAt: string | undefined, nowMs: number): string {
 
 /** Compute UI availability for the 3 schedule action buttons (pure). */
 export function computeButtonAvailability(task: ScheduleCardTaskInput): ScheduleActionMatrix {
+  const runNow = task.lastStatus === 'running'
+    ? { enabled: false, reasonKey: 'schedules.action.run.alreadyRunning' }
+    : { enabled: true };
   if (task.enabled) {
     return {
-      runNow: { enabled: true },
+      runNow,
       pause: { enabled: true },
       resume: { enabled: false, reasonKey: 'schedules.action.resume.alreadyEnabled' },
     };
   }
   return {
-    runNow: { enabled: true },
+    runNow,
     pause: { enabled: false, reasonKey: 'schedules.action.pause.alreadyPaused' },
     resume: { enabled: true },
   };
@@ -215,6 +209,9 @@ export function resolveScheduleExecutionPlacement(
 ): ScheduleExecutionPlacement {
   if (task.deliver === 'local') return 'local';
   if (task.executionPosition === 'new-topic' || (!task.executionPosition && task.deliver === 'new-topic')) return 'new-topic';
+  // A dedicated per-task topic: before its first fire there is no root yet
+  // ('task' placement); once the root is written back it is an ordinary thread.
+  if (task.executionPosition === 'task') return task.rootMessageId ? 'thread' : 'task';
   if (task.executionPosition === 'topic') return task.rootMessageId ? 'thread' : 'chat';
   if (task.executionPosition === 'top-level') return 'chat';
   if (task.scope === 'chat') return 'chat';
@@ -223,13 +220,22 @@ export function resolveScheduleExecutionPlacement(
 
 export function computeDeliveryButtonAvailability(
   task: ScheduleCardTaskInput,
-  target: 'top-level' | 'topic' | 'new-topic',
+  target: 'top-level' | 'topic' | 'new-topic' | 'task',
 ): ButtonState {
   if (task.deliver === 'local') {
     return { enabled: false, reasonKey: 'schedules.action.delivery.local' };
   }
+  if (target === 'task' && (task.chatIds?.length ?? 1) > 1) {
+    return { enabled: false, reasonKey: 'schedules.action.delivery.taskMultiChat' };
+  }
   const placement = resolveScheduleExecutionPlacement(task);
-  const current = placement === 'thread' ? 'topic' : placement === 'new-topic' ? 'new-topic' : 'top-level';
+  const current = placement === 'thread'
+    ? 'topic'
+    : placement === 'new-topic'
+      ? 'new-topic'
+      : placement === 'task'
+        ? 'task'
+        : 'top-level';
   if (target === 'topic' && !task.rootMessageId) {
     return { enabled: false, reasonKey: 'schedules.action.delivery.topicRootRequired' };
   }
@@ -240,18 +246,26 @@ export function computeDeliveryButtonAvailability(
         ? 'schedules.action.delivery.alreadyOrigin'
         : target === 'top-level'
           ? 'schedules.action.delivery.alreadyTopLevel'
-          : 'schedules.action.delivery.alreadyNewTopic',
+          : target === 'task'
+            ? 'schedules.action.delivery.alreadyTask'
+            : 'schedules.action.delivery.alreadyNewTopic',
     };
   }
   return { enabled: true };
 }
 
-export function nextScheduleExecutionPosition(task: ScheduleCardTaskInput): 'top-level' | 'topic' | 'new-topic' {
+export function nextScheduleExecutionPosition(
+  task: ScheduleCardTaskInput,
+): 'top-level' | 'topic' | 'new-topic' | 'task' {
   const placement = resolveScheduleExecutionPlacement(task);
   if (placement === 'thread') return 'top-level';
-  // Leaving a fresh topic parks at top level — never cycle back into a
-  // retained root, which may belong to the adopted topic the task was born in.
-  if (placement === 'new-topic') return 'top-level';
+  // New cycle step: a fresh-topic task can settle into its own dedicated
+  // topic instead of parking at top level.
+  if (placement === 'new-topic') return 'task';
+  // The dedicated position parks back at top level. It must never cycle into
+  // a retained root, which may belong to the adopted topic the task was born
+  // in; ordinary chat placement moves on to the fresh-topic step.
+  if (placement === 'task') return 'top-level';
   return 'new-topic';
 }
 
@@ -282,6 +296,7 @@ export function toScheduleDetailDto(task: ScheduleCardTaskInput, ctx: RowRenderC
   const prompt = promptTruncated ? `${promptRaw.slice(0, truncateAt)}…` : promptRaw;
 
   return {
+    support: scheduleSupportDetails(task),
     id: task.id,
     name: task.name,
     enabled: task.enabled,
@@ -371,17 +386,6 @@ export function computeNextNRuns(
   return [];
 }
 
-/** Tally kinds across the (unfiltered) task pool — used for the kind chip badges. */
-export function kindCounts(tasks: ReadonlyArray<ScheduleCardTaskInput>): KindCounts {
-  const counts: KindCounts = { all: tasks.length, once: 0, interval: 0, cron: 0 };
-  for (const t of tasks) {
-    if (t.parsed.kind === 'once') counts.once += 1;
-    else if (t.parsed.kind === 'interval') counts.interval += 1;
-    else if (t.parsed.kind === 'cron') counts.cron += 1;
-  }
-  return counts;
-}
-
 /**
  * Filter tasks by search/kind/enabledOnly. Returns a new array (no mutation).
  *  - `search`: case-insensitive substring across `name` and `prompt`.
@@ -434,26 +438,5 @@ export function paginateSchedules<T>(
     pageSize: size,
     total,
     totalPages,
-  };
-}
-
-/** End-to-end pipeline: filter → toRow → paginate → counts. Used by the dashboard endpoint. */
-export function filterAndPaginateSchedules(
-  tasks: ReadonlyArray<ScheduleCardTaskInput>,
-  query: ScheduleFilterQuery,
-  ctx: RowRenderContext,
-): ScheduleListPage {
-  const filtered = filterSchedules(tasks, query);
-  const counts = kindCounts(tasks);
-  const paged = paginateSchedules(filtered, query.page, query.pageSize);
-  return {
-    rows: paged.items.map(t => toScheduleRowDto(t, ctx)),
-    meta: {
-      page: paged.page,
-      pageSize: paged.pageSize,
-      total: paged.total,
-      totalPages: paged.totalPages,
-    },
-    kindCounts: counts,
   };
 }

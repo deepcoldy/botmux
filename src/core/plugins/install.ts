@@ -1,6 +1,6 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parsePluginPackageManifest } from './manifest.js';
 import { scanPluginContributions } from './convention-scanner.js';
 import {
@@ -12,8 +12,9 @@ import {
   pluginConfigPath,
 } from './paths.js';
 import type { InstalledPluginRecord, PluginPackageManifest, PluginSettingsFile } from './types.js';
-import { readPluginRegistry, upsertInstalledPlugin } from '../../services/plugin-registry-store.js';
+import { isPluginRegistryCompleteForCleanup, readPluginRegistry, upsertInstalledPlugin } from '../../services/plugin-registry-store.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { redactChildEnv } from '../../utils/child-env.js';
 import { assertPluginServiceStopped, withPluginServiceLockSync } from './service-manager.js';
 import {
   capturePluginMcpPrivateSnapshot,
@@ -23,10 +24,38 @@ import {
   writePluginMcpDescriptor,
 } from './mcp/private-store.js';
 import type { PluginMcpServer } from './types.js';
+import { createHash } from 'node:crypto';
+import { assertPluginMutationGuard, type PluginMutationGuard } from './mutation-guard.js';
+import { prepareInstalledPlugin } from './prerequisites.js';
+import {
+  computeSha256Hex,
+  computeSha512Integrity,
+  downloadGithubReleaseAssetToFile,
+  GithubReleaseError,
+  isGithubReleaseSpec,
+  parseGithubReleaseSpec,
+  resolveGithubReleaseAsset,
+  SRI_SHA512_RE,
+  type GithubReleaseClientOptions,
+} from './github-release.js';
+import { extractPluginTgz } from './tar-archive.js';
 
 export interface InstallPluginOptions {
-  source?: 'auto' | 'npm' | 'local';
+  source?: 'auto' | 'npm' | 'local' | 'github-release';
   link?: boolean;
+  guard?: PluginMutationGuard;
+  assetPattern?: string;
+  githubRelease?: GithubReleaseClientOptions;
+}
+
+export interface InstallGithubReleaseArchiveOptions {
+  repo: string;
+  tag: string;
+  asset: string;
+  integrity: string;
+  expectedSha256?: string;
+  expectedVersion?: string;
+  guard?: PluginMutationGuard;
 }
 
 export interface InstallPluginResult {
@@ -137,6 +166,7 @@ function makeRecord(
       id: pkg.botmux.id,
       packageName: pkg.name,
       version: pkg.version,
+      ...(pkg.description ? { description: pkg.description } : {}),
       source,
       manifest: pkg.botmux,
       ...(contributions ? { contributions } : {}),
@@ -156,6 +186,7 @@ function commitPluginInstall(staged: StagedPluginRecord, stagedDir: string): Ins
     else removePluginMcpDescriptor(pluginId);
     const record = upsertInstalledPlugin(staged.record);
     replacement.commit();
+    prepareInstalledPlugin(record);
     return { record, runtimeDir: replacement.runtimeDir };
   } catch (error) {
     try { restorePluginMcpPrivateSnapshot(pluginId, privateSnapshot); } catch { /* preserve the original error */ }
@@ -167,6 +198,60 @@ function commitPluginInstall(staged: StagedPluginRecord, stagedDir: string): Ins
 function assertExistingPluginServiceStopped(pluginId: string): void {
   const existing = readPluginRegistry().plugins[pluginId];
   if (existing?.manifest.service) assertPluginServiceStopped(pluginId, 'update');
+}
+
+function runtimeHasSymlinks(root: string): boolean {
+  if (lstatSync(root).isSymbolicLink()) return true;
+  const pending = [root];
+  let inspected = 0;
+  while (pending.length > 0) {
+    const dir = pending.pop()!;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (++inspected > 10_000) throw new Error('plugin_retired_scan_limit');
+      if (entry.isSymbolicLink()) return true;
+      if (entry.isDirectory()) pending.push(join(dir, entry.name));
+    }
+  }
+  return false;
+}
+
+/** Called only under the lifecycle lock, after confirmation and before creating the new home. */
+function cleanupRetiredPluginHomes(pluginId: string, stagedDir: string, sourceDir?: string): void {
+  try {
+    if (!isPluginRegistryCompleteForCleanup()) return;
+    const registry = readPluginRegistry();
+    // A failed registry commit may still need the retired home for recovery.
+    if (registry.plugins[pluginId]) return;
+    const root = realpathSync(pluginsHome());
+    const prefix = `${pluginId}.removed-`;
+    const candidates = readdirSync(root, { withFileTypes: true }).filter(entry =>
+      entry.isDirectory() && entry.name.startsWith(prefix)
+      && /^\d+-\d+$/.test(entry.name.slice(prefix.length)) && !registry.plugins[entry.name]);
+    if (candidates.length === 0 || runtimeHasSymlinks(stagedDir)) return;
+    const sourcePaths = sourceDir ? [sourceDir, join(sourceDir, 'dist')] : [];
+    for (const record of Object.values(registry.plugins)) {
+      // Copy mode preserves interior symlinks too; do not break another runtime's dependencies.
+      if (runtimeHasSymlinks(pluginRuntimeDir(record.id))) return;
+      if (record.source?.type === 'local') {
+        // Linked runtimes can depend on intermediate symlinks, not only their realpath.
+        if (record.source.link) return;
+        sourcePaths.push(record.source.spec, join(record.source.spec, 'dist'));
+      } else if (record.source?.type !== 'npm' && record.source?.type !== 'github-release') return;
+    }
+    const sources = sourcePaths.map(path => realpathSync(path));
+    for (const entry of candidates) {
+      const retired = join(root, entry.name);
+      if (sources.some(source => {
+        const rel = relative(retired, source);
+        return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+      })) continue;
+      try { rmSync(retired, { recursive: true, force: true }); }
+      catch { console.warn(`plugin_retired_cleanup_failed:${entry.name}`); }
+    }
+  } catch (error) {
+    // Garbage collection must not prevent a valid reinstall.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(`plugin_retired_cleanup_failed:${pluginId}`);
+  }
 }
 
 export function installLocalPlugin(spec: string, opts: InstallPluginOptions = {}): InstallPluginResult {
@@ -182,7 +267,12 @@ export function installLocalPlugin(spec: string, opts: InstallPluginOptions = {}
   const stagedDir = stageRuntime(pkg.botmux.id, sourceRuntimeDir, linked);
   try {
     return withPluginServiceLockSync(() => {
+      const cleanupAllowed = isPluginRegistryCompleteForCleanup();
+      if (opts.guard) assertPluginMutationGuard(opts.guard, readPluginRegistry().plugins[opts.guard.id], stagedRecord.record);
       assertExistingPluginServiceStopped(pkg.botmux.id);
+      if (!linked && cleanupAllowed) cleanupRetiredPluginHomes(pkg.botmux.id, stagedDir, sourceDir);
+      // Recursive cleanup may take long enough for an operator to revoke confirmation.
+      if (opts.guard) assertPluginMutationGuard(opts.guard, readPluginRegistry().plugins[opts.guard.id], stagedRecord.record);
       ensurePluginStateFiles(pkg.botmux.id);
       return commitPluginInstall(stagedRecord, stagedDir);
     });
@@ -216,25 +306,38 @@ function findBotmuxPackageUnderNodeModules(root: string): string {
   return botmuxPackages[0];
 }
 
-export function installNpmPlugin(spec: string): InstallPluginResult {
+export function installNpmPlugin(spec: string, opts: InstallPluginOptions = {}): InstallPluginResult {
   mkdirSync(pluginsHome(), { recursive: true });
   const tmpRoot = join(pluginsHome(), `.install-${process.pid}-${Date.now()}`);
   rmSync(tmpRoot, { recursive: true, force: true });
   mkdirSync(tmpRoot, { recursive: true });
   try {
-    execFileSync('npm', ['install', '--omit=dev', '--omit=peer', '--prefix', tmpRoot, spec], {
+    if (opts.guard?.integrity) {
+      if (!spec.startsWith('file:')) throw new Error('plugin_confirmed_archive_required');
+      const actual = `sha512-${createHash('sha512').update(readFileSync(spec.slice(5))).digest('base64')}`;
+      if (actual !== opts.guard.integrity) throw new Error('plugin_confirmed_archive_mismatch');
+    }
+    execFileSync('npm', ['install', '--omit=dev', '--omit=peer', ...(opts.guard ? ['--ignore-scripts'] : []), '--prefix', tmpRoot, spec], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+      env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
       timeout: 120_000,
     });
     const tmpPackageDir = findBotmuxPackageUnderNodeModules(tmpRoot);
     const pkg = readPackageManifest(tmpPackageDir);
     const tmpRuntimeDir = requireRuntimeDir(tmpPackageDir);
-    const stagedRecord = makeRecord(pkg, { type: 'npm', spec }, tmpRuntimeDir);
+    const confirmedIntegrity = opts.guard?.integrity;
+    // The confirmed archive is a temporary download that is deleted after install.
+    const recordedSpec = confirmedIntegrity ? `${pkg.name}@${pkg.version}` : spec;
+    const stagedRecord = makeRecord(pkg, { type: 'npm', spec: recordedSpec }, tmpRuntimeDir);
+    if (confirmedIntegrity) stagedRecord.record.integrity = confirmedIntegrity;
     const stagedDir = stageRuntime(pkg.botmux.id, tmpRuntimeDir, false);
     try {
       return withPluginServiceLockSync(() => {
+        const cleanupAllowed = isPluginRegistryCompleteForCleanup();
+        if (opts.guard) assertPluginMutationGuard(opts.guard, readPluginRegistry().plugins[opts.guard.id], stagedRecord.record);
         assertExistingPluginServiceStopped(pkg.botmux.id);
+        if (cleanupAllowed) cleanupRetiredPluginHomes(pkg.botmux.id, stagedDir);
+        if (opts.guard) assertPluginMutationGuard(opts.guard, readPluginRegistry().plugins[opts.guard.id], stagedRecord.record);
         ensurePluginStateFiles(pkg.botmux.id);
         return commitPluginInstall(stagedRecord, stagedDir);
       });
@@ -246,10 +349,141 @@ export function installNpmPlugin(spec: string): InstallPluginResult {
   }
 }
 
-export function installPlugin(spec: string, opts: InstallPluginOptions = {}): InstallPluginResult {
+export function installGithubReleaseArchive(
+  archivePath: string,
+  opts: InstallGithubReleaseArchiveOptions,
+): InstallPluginResult {
+  if (!SRI_SHA512_RE.test(opts.integrity)) {
+    throw new Error('plugin_confirmed_integrity_invalid');
+  }
+  if (opts.guard) {
+    if (!opts.guard.integrity || opts.guard.integrity !== opts.integrity) {
+      throw new Error('plugin_confirmed_archive_mismatch');
+    }
+    if (
+      opts.guard.source
+      && (
+        opts.guard.source.repo !== opts.repo
+        || opts.guard.source.tag !== opts.tag
+        || opts.guard.source.asset !== opts.asset
+      )
+    ) {
+      throw new Error('plugin_confirmed_source_mismatch');
+    }
+  }
+
+  const bytes = readFileSync(archivePath);
+  if (computeSha512Integrity(bytes) !== opts.integrity) {
+    throw new Error('plugin_confirmed_archive_mismatch');
+  }
+  if (opts.expectedSha256 && computeSha256Hex(bytes) !== opts.expectedSha256.toLowerCase()) {
+    throw new Error('plugin_confirmed_archive_sha256_mismatch');
+  }
+
+  mkdirSync(pluginsHome(), { recursive: true });
+  const tmpRoot = join(pluginsHome(), `.install-gh-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  rmSync(tmpRoot, { recursive: true, force: true });
+  mkdirSync(tmpRoot, { recursive: true });
+  try {
+    const tmpPackageDir = extractPluginTgz(bytes, tmpRoot);
+    const pkg = readPackageManifest(tmpPackageDir);
+    if (
+      opts.guard
+      && (pkg.botmux.id !== opts.guard.id || pkg.name !== opts.guard.packageName || pkg.version !== opts.guard.version)
+    ) {
+      throw new Error('plugin_confirmed_manifest_mismatch');
+    }
+    if (opts.expectedVersion && pkg.version !== opts.expectedVersion) {
+      throw new GithubReleaseError(
+        'manifest_mismatch',
+        `plugin_github_release_version_mismatch:${pkg.version}!==${opts.expectedVersion}`,
+      );
+    }
+    const tmpRuntimeDir = requireRuntimeDir(tmpPackageDir);
+    const stagedRecord = makeRecord(pkg, {
+      type: 'github-release',
+      repo: opts.repo,
+      tag: opts.tag,
+      asset: opts.asset,
+      integrity: opts.integrity,
+    }, tmpRuntimeDir);
+    stagedRecord.record.integrity = opts.integrity;
+    const stagedDir = stageRuntime(pkg.botmux.id, tmpRuntimeDir, false);
+    try {
+      return withPluginServiceLockSync(() => {
+        const cleanupAllowed = isPluginRegistryCompleteForCleanup();
+        if (opts.guard) assertPluginMutationGuard(opts.guard, readPluginRegistry().plugins[opts.guard.id], stagedRecord.record);
+        assertExistingPluginServiceStopped(pkg.botmux.id);
+        if (cleanupAllowed) cleanupRetiredPluginHomes(pkg.botmux.id, stagedDir);
+        if (opts.guard) assertPluginMutationGuard(opts.guard, readPluginRegistry().plugins[opts.guard.id], stagedRecord.record);
+        ensurePluginStateFiles(pkg.botmux.id);
+        return commitPluginInstall(stagedRecord, stagedDir);
+      });
+    } finally {
+      rmSync(stagedDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+export async function installGithubReleasePlugin(
+  spec: string,
+  opts: InstallPluginOptions = {},
+): Promise<InstallPluginResult> {
+  if (opts.link) throw new Error('plugin_github_release_link_not_supported');
+  const parsed = parseGithubReleaseSpec(spec);
+  const resolved = await resolveGithubReleaseAsset(
+    { repo: parsed.repo, tag: parsed.tag, assetPattern: opts.assetPattern },
+    opts.githubRelease,
+  );
+  mkdirSync(pluginsHome(), { recursive: true });
+  const tmpDownloadDir = join(
+    pluginsHome(),
+    `.download-gh-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  rmSync(tmpDownloadDir, { recursive: true, force: true });
+  mkdirSync(tmpDownloadDir, { recursive: true });
+  try {
+    const archivePath = join(tmpDownloadDir, resolved.asset);
+    await downloadGithubReleaseAssetToFile(resolved.downloadUrl, archivePath, {
+      ...opts.githubRelease,
+      expectedIntegrity: resolved.integrity,
+      expectedSha256: resolved.expectedSha256,
+    });
+    return installGithubReleaseArchive(archivePath, {
+      repo: resolved.repo,
+      tag: resolved.tag,
+      asset: resolved.asset,
+      integrity: resolved.integrity,
+      expectedSha256: resolved.expectedSha256,
+      expectedVersion: resolved.version,
+      guard: opts.guard,
+    });
+  } finally {
+    rmSync(tmpDownloadDir, { recursive: true, force: true });
+  }
+}
+
+export async function installPlugin(spec: string, opts: InstallPluginOptions = {}): Promise<InstallPluginResult> {
+  if (opts.guard?.source?.type === 'github-release') {
+    if (!spec.startsWith('file:')) throw new Error('plugin_confirmed_archive_required');
+    if (!opts.guard.integrity) throw new Error('plugin_confirmed_integrity_required');
+    return installGithubReleaseArchive(spec.slice(5), {
+      repo: opts.guard.source.repo,
+      tag: opts.guard.source.tag,
+      asset: opts.guard.source.asset,
+      integrity: opts.guard.integrity,
+      expectedVersion: opts.guard.version,
+      guard: opts.guard,
+    });
+  }
   const source = opts.source ?? 'auto';
+  if (source === 'github-release' || (source === 'auto' && isGithubReleaseSpec(spec))) {
+    return installGithubReleasePlugin(spec, opts);
+  }
   if (source === 'local' || (source === 'auto' && isLocalSpec(spec))) return installLocalPlugin(spec, opts);
-  return installNpmPlugin(spec);
+  return installNpmPlugin(spec, opts);
 }
 
 export function installedPluginRuntimeDir(pluginId: string): string {

@@ -7,30 +7,110 @@
  *   - extractAssistantText / joinAssistantText concatenate multi-block text.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync, renameSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
-import { shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
+import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
 import {
   drainTranscript,
+  normaliseForFingerprint,
+  normaliseTranscriptFingerprintCandidates,
   pickAssistantTextEvents,
   extractAssistantText,
   joinAssistantText,
   trailingAssistantText,
+  isClaudeMemoryToolUse,
   findLatestJsonl,
   findJsonlContainingFingerprint,
   jsonlContainsFingerprint,
+  extractAssistantTurns,
   extractLastAssistantTurn,
   isMeaningfulUserEvent,
-  readFirstEventTimestamp,
+  isMeaningfulQueuedCommand,
+  isMidTurnAbsorbedQueuedCommand,
+  isIntraTurnAttachmentEvent,
+  isScheduledTurnStartEvent,
+  cronCreateToolUseIds,
+  cronCreateAcks,
   findJsonlsContainingExactContent,
   splitTranscriptEventsByCutoff,
   isTranscriptRateLimitEvent,
+  transcriptFilesSignature,
   classifyClaudeTerminalEvent,
+  isClaudeTurnTerminalEvent,
+  isClaudeRefusalErrorEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
+  claudeGoalAbortNotice,
+  ClaudeGoalAbortWatch,
+  transcriptShowsTurnDurationMarker,
+  transcriptHoldsConversation,
+  absorbedInputReplyText,
+  AbsorbedReplyCollector,
   type TranscriptEvent,
 } from '../src/services/claude-transcript.js';
+
+describe('queued command provenance', () => {
+  const queued = (metadata: Record<string, unknown> = {}, prompt = 'Continue the request'): TranscriptEvent => ({
+    type: 'attachment',
+    uuid: 'queued-provenance',
+    attachment: { type: 'queued_command', commandMode: 'prompt', prompt, ...metadata },
+  });
+
+  it.each([
+    ['with nested metadata', { origin: { kind: 'peer' }, isMeta: true }],
+    ['without the optional metadata flag', { origin: { kind: 'peer' } }],
+    ['with a false metadata flag', { origin: { kind: 'peer' }, isMeta: false }],
+    ['with additional sender fields', { origin: { kind: 'peer', from: 'worker', senderTaskId: 'agent-1' }, isMeta: true }],
+  ])('keeps a peer report %s inside the current turn', (_name, metadata) => {
+    const event = queued(metadata, '<agent-message from="worker">Partial result</agent-message>');
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it('recognizes peer provenance without relying on an XML wrapper', () => {
+    const event = queued({ origin: { kind: 'peer' } }, 'Partial result without markup');
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it('does not treat a peer report rendered as a reminder as an absorbed human input', () => {
+    const event = { ...queued({ origin: { kind: 'peer' }, isMeta: true }), renderedRole: 'system' };
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it.each([
+    ['legacy input without provenance', {}],
+    ['human input with metadata', { origin: { kind: 'human' }, isMeta: true }],
+    ['human input without metadata', { origin: { kind: 'human' } }],
+  ])('continues to recognize %s as a submitted prompt', (_name, metadata) => {
+    const event = queued(metadata, '<agent-message from="worker">User-supplied literal text</agent-message>');
+    expect(isMeaningfulQueuedCommand(event)).toBe(true);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(false);
+  });
+
+  it('preserves the existing mid-turn rendering of a real human input', () => {
+    const event = { ...queued({ origin: { kind: 'human' }, isMeta: true }), renderedRole: 'system' };
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(true);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it.each([
+    ['task notification', queued({ commandMode: 'task-notification' })],
+    ['empty prompt', queued({}, '')],
+    ['sidechain prompt', { ...queued(), isSidechain: true }],
+    ['non-queued attachment', { type: 'attachment', attachment: { type: 'edited_text_file', prompt: 'changed' } }],
+  ])('does not start a turn for a %s', (_name, event) => {
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe((_name !== 'sidechain prompt'));
+  });
+});
 
 let dir: string;
 let path: string;
@@ -49,6 +129,15 @@ function appendLine(obj: unknown): void {
 }
 
 describe('drainTranscript', () => {
+  it('changes its transcript signature only when a history input changes', () => {
+    writeFileSync(path, 'first\n');
+    const first = transcriptFilesSignature([path, join(dir, 'missing.jsonl')]);
+    expect(transcriptFilesSignature([path, join(dir, 'missing.jsonl')])).toBe(first);
+
+    appendFileSync(path, 'second\n');
+    expect(transcriptFilesSignature([path, join(dir, 'missing.jsonl')])).not.toBe(first);
+  });
+
   it('returns empty result when file does not exist', () => {
     const r = drainTranscript('/no/such/file.jsonl', 0);
     expect(r.events).toEqual([]);
@@ -77,6 +166,25 @@ describe('drainTranscript', () => {
     expect(r2.events[0].uuid).toBe('u2');
   });
 
+  it('tracks the file and the actual complete-byte origin across idle reads and replacement', () => {
+    appendLine({ type: 'other', uuid: 'old-file-record-with-a-long-id' });
+    expect(drainTranscript(path, 0).appendStream).toBeUndefined();
+    const first = drainTranscript(path, 0, true);
+    expect(first.appendStream?.start).toBe(0);
+    expect(first.appendStream?.fileIdentity).toBeTruthy();
+    const idle = drainTranscript(path, first.newOffset, true);
+    expect(idle.events).toEqual([]);
+    expect(idle.appendStream).toEqual({ start: first.newOffset, fileIdentity: first.appendStream?.fileIdentity });
+
+    // Keep the old inode alive so a replacement cannot reuse it.
+    renameSync(path, `${path}.old`);
+    appendLine({ type: 'other', uuid: 'replacement' });
+    const replaced = drainTranscript(path, first.newOffset, true);
+    expect(replaced.events.map(event => event.uuid)).toEqual(['replacement']);
+    expect(replaced.appendStream?.start).toBe(0);
+    expect(replaced.appendStream?.fileIdentity).not.toBe(first.appendStream?.fileIdentity);
+  });
+
   it('skips malformed JSON lines silently', () => {
     appendFileSync(path, 'not-json\n', 'utf8');
     appendLine({ type: 'assistant', uuid: 'u1', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } });
@@ -97,6 +205,26 @@ describe('drainTranscript', () => {
     appendLine({ type: 'assistant', uuid: 'u2', message: { role: 'assistant', content: [{ type: 'text', text: 'short' }] } });
     const r2 = drainTranscript(path, r1.newOffset);
     expect(r2.events.find(e => e.uuid === 'u2')).toBeDefined();
+  });
+});
+
+describe('transcriptShowsTurnDurationMarker', () => {
+  it('finds a main-thread turn_duration in the history behind the baseline', () => {
+    appendLine({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hi' } });
+    appendLine({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'hello' }], stop_reason: 'end_turn' } });
+    appendLine({ type: 'system', subtype: 'turn_duration', uuid: 'd1', durationMs: 1200 });
+    appendLine({ type: 'last-prompt', leafUuid: 'a1' });
+    expect(transcriptShowsTurnDurationMarker(path)).toBe(true);
+  });
+
+  it('is false for a transcript that never wrote one, a sidechain one, or only a half-written one', () => {
+    appendLine({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'turn_duration is just a word here' }], stop_reason: 'end_turn' } });
+    appendLine({ type: 'system', subtype: 'turn_duration', uuid: 'side-d', isSidechain: true });
+    expect(transcriptShowsTurnDurationMarker(path)).toBe(false);
+    // A record still being written sits past the baseline cursor.
+    appendFileSync(path, '{"type":"system","subtype":"turn_duration","uuid":"d-partial"', 'utf8');
+    expect(transcriptShowsTurnDurationMarker(path)).toBe(false);
+    expect(transcriptShowsTurnDurationMarker(join(dir, 'missing.jsonl'))).toBe(false);
   });
 });
 
@@ -245,6 +373,30 @@ describe('synthetic no-model-reply records', () => {
 });
 
 describe('classifyClaudeTerminalEvent', () => {
+  it.each(['prohibited_content', 'end_turn', 'stop_sequence'])('keeps client tool calls open with stop_reason=%s', stopReason => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: {
+        role: 'assistant', model: 'proxy-model', stop_reason: stopReason,
+        content: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'call_1', name: 'Bash' }],
+      },
+    };
+    expect(classifyClaudeTerminalEvent(call)).toBeUndefined();
+  });
+
+  it('honors structured errors and terminal responses containing server-side tool blocks', () => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'tool_use', id: 'call_1', name: 'Bash' }] },
+    };
+    expect(isClaudeTurnTerminalEvent({ ...call, isApiErrorMessage: true })).toBe(true);
+    expect(isClaudeTurnTerminalEvent({ ...call, apiErrorStatus: 429 })).toBe(true);
+    expect(classifyClaudeTerminalEvent({
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'server_tool_use', id: 'srv_1', name: 'web_search' }] },
+    })).toEqual({ status: 'completed' });
+  });
+
   it('classifies the observed unknown + unexpected EOF fixture as retryable failure', () => {
     const ev: TranscriptEvent = {
       type: 'assistant',
@@ -287,6 +439,77 @@ describe('classifyClaudeTerminalEvent', () => {
     expect(classifyClaudeTerminalEvent(ev)).toEqual({
       status: 'failed',
       errorCode,
+      retryable: false,
+    });
+  });
+
+  describe('API safety refusal', () => {
+    // Claude Code's terminal refusal frame (no fallback retry ran, or its own
+    // fallback refused too): `error:"invalid_request"` plus the stream's
+    // `stop_reason:"refusal"` and `stop_details`.
+    const refusal = (extra: Partial<TranscriptEvent> = {}, message: Record<string, unknown> = {}): TranscriptEvent => ({
+      type: 'assistant',
+      uuid: 'refused-1',
+      isApiErrorMessage: true,
+      error: 'invalid_request',
+      message: {
+        role: 'assistant',
+        model: '<synthetic>',
+        stop_reason: 'refusal',
+        stop_details: { category: 'cyber', explanation: null },
+        content: [{ type: 'text', text: "API Error: Claude Code can't help with this. Start a new session to continue." }],
+        ...message,
+      } as any,
+      ...extra,
+    });
+
+    it('flags the refusal frame on the unchanged invalid-request failure', () => {
+      expect(isClaudeRefusalErrorEvent(refusal())).toBe(true);
+      expect(classifyClaudeTerminalEvent(refusal())).toEqual({
+        status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true,
+      });
+    });
+
+    it.each([
+      ['a model declining in an ordinary reply', refusal({ isApiErrorMessage: false, error: undefined },
+        { model: 'claude-opus-4-8', stop_reason: 'end_turn', content: [{ type: 'text', text: "I can't help with that." }] }),
+      'completed'],
+      ['a gateway error that names a refusal only in text', refusal({ apiErrorStatus: 400 },
+        { stop_reason: 'stop_sequence', stop_details: undefined, content: [{ type: 'text', text: 'API Error: 400 content refused by safety policy' }] }),
+      'provider_invalid_request'],
+      ['a sub-agent refusal', refusal({ isSidechain: true }), undefined],
+    ])('does not read %s as the turn refusal', (_name, ev, expected) => {
+      expect(isClaudeRefusalErrorEvent(ev)).toBe(false);
+      const outcome = classifyClaudeTerminalEvent(ev);
+      if (expected === undefined) expect(outcome).toBeUndefined();
+      else if (expected === 'completed') expect(outcome).toEqual({ status: 'completed' });
+      else {
+        expect(outcome).toMatchObject({ status: 'failed', errorCode: expected });
+        expect(outcome).not.toHaveProperty('safetyRefusal');
+      }
+    });
+  });
+
+  it('classifies the under-sized image 400 as a poisoned-session failure, not generic invalid request', () => {
+    const ev: TranscriptEvent = {
+      type: 'assistant',
+      uuid: 'image-too-small',
+      isApiErrorMessage: true,
+      error: 'unknown',
+      apiErrorStatus: 400,
+      message: {
+        role: 'assistant',
+        stop_reason: 'stop_sequence',
+        content: [{
+          type: 'text',
+          text: 'API Error: 400 image data 0 failed: Image dimensions are too small. Minimum allowed dimension: 14 pixels. Current dimensions: width = 1, height = 1.',
+        }],
+      },
+    };
+
+    expect(classifyClaudeTerminalEvent(ev)).toEqual({
+      status: 'failed',
+      errorCode: 'provider_image_too_small',
       retryable: false,
     });
   });
@@ -377,6 +600,49 @@ describe('classifyClaudeTerminalEvent', () => {
       errorCode: 'provider_server_error',
       retryable: true,
     });
+  });
+
+  it('carries the provider\'s own retry time on a retryable failure (11-13 gateway record)', () => {
+    const ev: TranscriptEvent = {
+      type: 'assistant',
+      uuid: 'gateway-503',
+      timestamp: '2026-11-13T11:08:18.238Z',
+      isApiErrorMessage: true,
+      error: 'server_error',
+      apiErrorStatus: 503,
+      message: {
+        role: 'assistant',
+        model: '<synthetic>',
+        stop_reason: 'stop_sequence',
+        content: [{ type: 'text', text: 'API Error: 503 no eligible upstream account is currently available; '
+          + 'the earliest account is expected to be available at 2026-11-13T11:10:16Z. This is a server-side '
+          + 'issue, usually temporary — try again in a moment.' }],
+      },
+    };
+    expect(classifyClaudeTerminalEvent(ev)).toEqual({
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+      retryAtMs: Date.parse('2026-11-13T11:10:16Z'),
+    });
+    // A relative hint is anchored at the record, not at whenever it is read.
+    expect(classifyClaudeTerminalEvent({
+      ...ev,
+      message: { ...ev.message!, content: [{ type: 'text', text: 'API Error: 529 overloaded, retry after 40s' }] },
+    })).toMatchObject({ retryAtMs: Date.parse('2026-11-13T11:08:58.238Z') });
+  });
+
+  it('keeps a retry time off a failure that is not retryable', () => {
+    const outcome = classifyClaudeTerminalEvent({
+      type: 'assistant',
+      uuid: 'auth-401',
+      timestamp: '2026-11-13T11:08:18.238Z',
+      isApiErrorMessage: true,
+      error: 'authentication_failed',
+      apiErrorStatus: 401,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 401 try again in 30 seconds' }] },
+    });
+    expect(outcome).toEqual({ status: 'failed', errorCode: 'provider_authentication_failed', retryable: false });
   });
 });
 
@@ -650,6 +916,240 @@ describe('findJsonlContainingFingerprint', () => {
       3_000_000,
     );
     expect(findJsonlContainingFingerprint(projectDir, 'please run the bridge tests')).toBe(userPane);
+  });
+
+  // Regression: while the TUI views a Task/Agent subagent, a submitted prompt
+  // goes to that agent and is recorded only in
+  // <projectDir>/<sid>/subagents/agent-*.jsonl; the session jsonl the bridge
+  // watches gets nothing, so a top-level-only fingerprint scan produced a
+  // false submit_unconfirmed although the prompt landed. Record shapes below
+  // are the ones Claude Code 2.1.319 wrote in a live run: a stopped agent is
+  // resumed with a meta user record, a running agent gets a queued_command
+  // attachment once it takes its next step.
+  const SID = '11111111-2222-3333-4444-555555555555';
+
+  function writeSubagentJsonl(
+    records: object[],
+    { sid = SID, name = 'agent-aaaaaaaa.jsonl', mtimeSec = 2_000_000 } = {},
+  ): string {
+    const subDir = join(projectDir, sid, 'subagents');
+    mkdirSync(subDir, { recursive: true });
+    const full = join(subDir, name);
+    writeFileSync(full, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    utimesSync(full, mtimeSec, mtimeSec);
+    return full;
+  }
+
+  function writeTopLevelJsonl(name: string, records: object[], mtimeSec = 2_000_000): string {
+    return writeJsonl(name, records.map((r) => JSON.stringify(r)).join('\n') + '\n', mtimeSec);
+  }
+
+  const resumedAgentMessage = (text: string, timestamp = '2026-11-08T07:35:42.818Z') => ({
+    isSidechain: true,
+    agentId: 'a0123456789abcdef',
+    type: 'user',
+    message: {
+      role: 'user',
+      content: `The user sent a new message while you were working:\n${text}\n\n`
+        + 'This is how Claude Code surfaces messages the user sends mid-turn.',
+    },
+    isMeta: true,
+    timestamp,
+    origin: { kind: 'human' },
+  });
+
+  const queuedCommand = (
+    prompt: string,
+    attachment: Record<string, unknown>,
+    timestamp = '2026-11-08T07:36:04.465Z',
+  ) => ({
+    type: 'attachment',
+    timestamp,
+    attachment: { type: 'queued_command', prompt, source_uuid: 'b1d1e0c4-0000-4000-8000-000000000001', ...attachment },
+  });
+  const runningAgentMessage = (text: string, timestamp?: string) => ({
+    isSidechain: true,
+    agentId: 'a0123456789abcdef',
+    ...queuedCommand(text, { origin: { kind: 'human' }, isMeta: true }, timestamp),
+  });
+
+  it('finds a prompt forwarded to a stopped subagent only when subagent scan is enabled', () => {
+    const subagent = writeSubagentJsonl([resumedAgentMessage('那先提交&push 一波把')]);
+
+    expect(findJsonlContainingFingerprint(projectDir, '那先提交&push 一波把')).toBeNull();
+    expect(findJsonlContainingFingerprint(projectDir, '那先提交&push 一波把', {
+      includeSubagentTranscripts: true,
+    })).toBe(subagent);
+  });
+
+  it('finds a prompt queued to a running subagent only with the queued_command opt-in', () => {
+    const fp = 'please also cover the retry path';
+    const subagent = writeSubagentJsonl([runningAgentMessage(fp)]);
+
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeSubagentTranscripts: true,
+      includeQueueOperations: true,
+    })).toBeNull();
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeQueuedCommandAttachments: true,
+    })).toBeNull();
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeSubagentTranscripts: true,
+      includeQueuedCommandAttachments: true,
+    })).toBe(subagent);
+  });
+
+  it('does not accept queued_command records a subagent gets from its parent agent or as task notifications', () => {
+    const fp = 'please also cover the retry path';
+    writeSubagentJsonl([
+      queuedCommand(`coordinator says: ${fp}`, { origin: { kind: 'coordinator' }, isMeta: true }),
+      queuedCommand(`<task-notification>${fp}</task-notification>`, {
+        commandMode: 'task-notification',
+        origin: { kind: 'task-notification' },
+      }),
+    ]);
+
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeSubagentTranscripts: true,
+      includeQueuedCommandAttachments: true,
+    })).toBeNull();
+  });
+
+  it('matches top-level queued_command prompts with the opt-in but never task notifications', () => {
+    const fp = 'please also cover the retry path';
+    writeTopLevelJsonl('notified.jsonl', [
+      queuedCommand(`<task-notification>${fp}</task-notification>`, {
+        commandMode: 'task-notification',
+        origin: { kind: 'task-notification' },
+      }),
+    ], 3_000_000);
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeQueuedCommandAttachments: true,
+    })).toBeNull();
+
+    const typedAhead = writeTopLevelJsonl('typed-ahead.jsonl', [
+      queuedCommand(fp, { commandMode: 'prompt', origin: { kind: 'human' } }),
+    ]);
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeQueuedCommandAttachments: true,
+    })).toBe(typedAhead);
+  });
+
+  it('keeps queued_command records out of scans that do not opt in', () => {
+    // Shape of the worker session-switch scan and the confirmSubmit pin
+    // fallback: a match there re-pins the bridge, so a sibling pane's queued
+    // human prompt must not count.
+    const fp = 'please also cover the retry path';
+    const watched = writeTopLevelJsonl('watched.jsonl', [
+      { type: 'user', timestamp: '2026-11-08T07:30:00.000Z', message: { role: 'user', content: 'earlier prompt' } },
+    ]);
+    const sibling = writeTopLevelJsonl('sibling.jsonl', [
+      queuedCommand(fp, { commandMode: 'prompt', origin: { kind: 'human' } }),
+    ], 3_000_000);
+    const workerScan = {
+      excludePath: watched,
+      includeQueueOperations: true,
+      minEventTimestampMs: Date.parse('2026-11-08T07:35:00.000Z'),
+    };
+
+    expect(findJsonlContainingFingerprint(projectDir, fp, workerScan)).toBeNull();
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      ...workerScan,
+      includeQueuedCommandAttachments: true,
+    })).toBe(sibling);
+  });
+
+  it('applies the event timestamp floor to subagent queued_command records', () => {
+    const fp = 'please also cover the retry path';
+    const subagent = writeSubagentJsonl([runningAgentMessage(fp, '2026-11-08T07:36:04.465Z')]);
+    const opts = { includeSubagentTranscripts: true, includeQueuedCommandAttachments: true };
+
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      ...opts,
+      minEventTimestampMs: Date.parse('2026-11-08T07:36:00.000Z'),
+    })).toBe(subagent);
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      ...opts,
+      minEventTimestampMs: Date.parse('2026-11-08T07:37:00.000Z'),
+    })).toBeNull();
+  });
+
+  it('does not treat the initial subagent task instruction as forwarded delivery', () => {
+    const submittedFingerprint = 'review the exact submission marker';
+    writeSubagentJsonl([
+      {
+        type: 'user',
+        isSidechain: true,
+        timestamp: '2026-09-17T03:39:54.000Z',
+        message: { role: 'user', content: `Initial agent task: ${submittedFingerprint}` },
+      },
+      resumedAgentMessage('unrelated follow-up', '2026-09-17T03:39:55.000Z'),
+    ]);
+
+    expect(findJsonlContainingFingerprint(projectDir, submittedFingerprint, {
+      includeSubagentTranscripts: true,
+      includeQueuedCommandAttachments: true,
+    })).toBeNull();
+  });
+
+  it('accepts only meta user records from a human in a subagent transcript', () => {
+    const fp = 'review the exact submission marker';
+    writeSubagentJsonl([
+      // Parent agent (coordinator) message and task notification: meta, not human.
+      { type: 'user', isSidechain: true, isMeta: true, origin: { kind: 'coordinator' }, message: { role: 'user', content: `coordinator says: ${fp}` } },
+      { type: 'user', isSidechain: true, isMeta: true, origin: { kind: 'task-notification' }, message: { role: 'user', content: `<task-notification>${fp}</task-notification>` } },
+      // System reminder: meta without origin.
+      { type: 'user', isSidechain: true, isMeta: true, message: { role: 'user', content: `<system-reminder>${fp}</system-reminder>` } },
+      // Human origin but not meta: not a forwarded message.
+      { type: 'user', isSidechain: true, origin: { kind: 'human' }, message: { role: 'user', content: `task: ${fp}` } },
+    ]);
+
+    expect(findJsonlContainingFingerprint(projectDir, fp, {
+      includeSubagentTranscripts: true,
+      includeQueuedCommandAttachments: true,
+    })).toBeNull();
+  });
+
+  it('does not match queue-operation records in subagent transcripts', () => {
+    const fp = 'queued follow-up for Claude';
+    writeSubagentJsonl([{ type: 'queue-operation', operation: 'enqueue', content: fp }]);
+    const opts = {
+      includeQueueOperations: true,
+      includeSubagentTranscripts: true,
+      includeQueuedCommandAttachments: true,
+    };
+    expect(findJsonlContainingFingerprint(projectDir, fp, opts)).toBeNull();
+
+    // Positive control: the same record still counts in a top-level file.
+    const topLevel = writeTopLevelJsonl('queued.jsonl', [{ type: 'queue-operation', operation: 'enqueue', content: fp }]);
+    expect(findJsonlContainingFingerprint(projectDir, fp, opts)).toBe(topLevel);
+  });
+
+  it('respects minMtimeMs for otherwise eligible forwarded subagent messages', () => {
+    const subagent = writeSubagentJsonl([resumedAgentMessage('repeatable short prompt')], { mtimeSec: 1_000_000 });
+
+    // Positive control: without the mtime floor, this forwarded event matches.
+    expect(findJsonlContainingFingerprint(projectDir, 'repeatable short prompt', {
+      includeSubagentTranscripts: true,
+    })).toBe(subagent);
+    expect(findJsonlContainingFingerprint(projectDir, 'repeatable short prompt', {
+      includeSubagentTranscripts: true,
+      minMtimeMs: 1_500_000_000,
+    })).toBeNull();
+  });
+
+  it('does not descend into non-session-named subdirectories', () => {
+    writeSubagentJsonl([resumedAgentMessage('fingerprint-in-nested-folder')], { sid: 'some-other-folder', name: 'agent-x.jsonl' });
+    const validFile = writeSubagentJsonl([resumedAgentMessage('valid-session-folder-control')], { name: 'agent-control.jsonl' });
+
+    // Positive control: the same forwarded-event shape is eligible under a
+    // UUID-named session directory.
+    expect(findJsonlContainingFingerprint(projectDir, 'valid-session-folder-control', {
+      includeSubagentTranscripts: true,
+    })).toBe(validFile);
+    expect(findJsonlContainingFingerprint(projectDir, 'fingerprint-in-nested-folder', {
+      includeSubagentTranscripts: true,
+    })).toBeNull();
   });
 });
 
@@ -1033,6 +1533,66 @@ describe('fingerprint fallback: /clear rotation + short fingerprint guard', () =
   });
 });
 
+describe('time floor: records without a timestamp cannot pass it', () => {
+  const floorMs = Date.parse('2026-10-29T10:35:00.000Z');
+  // Shape Claude Code writes next to a prompt: role:user content, no timestamp, no uuid.
+  const blob = (text: string) => JSON.stringify({
+    type: 'api-request-blob',
+    hash: 'abc',
+    message: { role: 'user', content: [{ type: 'text', text }] },
+  }) + '\n';
+  const stalePrompt = (text: string) => JSON.stringify({
+    type: 'user',
+    timestamp: '2026-10-29T10:08:04.933Z',
+    message: { role: 'user', content: text },
+  }) + '\n';
+
+  it('a stale prompt and its blob copy in another session do not match a new turn', () => {
+    const closed = join(dir, 'closed-session.jsonl');
+    appendFileSync(closed, stalePrompt('run the daily report') + blob('run the daily report'), 'utf8');
+    const options = { minEventTimestampMs: floorMs, includeQueueOperations: true };
+    expect(findJsonlsContainingExactContent(dir, 'run the daily report', options)).toEqual([]);
+    expect(findJsonlContainingFingerprint(dir, 'run the daily', options)).toBeNull();
+    expect(jsonlContainsFingerprint(closed, 'run the daily', options)).toBe(false);
+  });
+
+  it('a record with an unparseable timestamp does not pass either', () => {
+    const path = join(dir, 'bad-ts.jsonl');
+    appendFileSync(path, JSON.stringify({
+      type: 'user',
+      timestamp: 'not-a-date',
+      message: { role: 'user', content: 'run the daily report' },
+    }) + '\n', 'utf8');
+    expect(jsonlContainsFingerprint(path, 'run the daily', { minEventTimestampMs: floorMs })).toBe(false);
+  });
+
+  it('a fresh prompt still matches when the file also holds blob copies', () => {
+    const live = join(dir, 'live-session.jsonl');
+    appendFileSync(live, blob('run the daily report') + JSON.stringify({
+      type: 'user',
+      timestamp: '2026-10-29T10:35:43.733Z',
+      message: { role: 'user', content: 'run the daily report' },
+    }) + '\n', 'utf8');
+    expect(findJsonlsContainingExactContent(dir, 'run the daily report', { minEventTimestampMs: floorMs })).toEqual([live]);
+  });
+
+  it('a record exactly at the floor passes (the floor is inclusive)', () => {
+    const path = join(dir, 'at-floor.jsonl');
+    appendFileSync(path, JSON.stringify({
+      type: 'user',
+      timestamp: new Date(floorMs).toISOString(),
+      message: { role: 'user', content: 'run the daily report' },
+    }) + '\n', 'utf8');
+    expect(jsonlContainsFingerprint(path, 'run the daily', { minEventTimestampMs: floorMs })).toBe(true);
+  });
+
+  it('without a floor, the blob copy still counts (behaviour unchanged)', () => {
+    const path = join(dir, 'no-floor.jsonl');
+    appendFileSync(path, blob('run the daily report'), 'utf8');
+    expect(jsonlContainsFingerprint(path, 'run the daily')).toBe(true);
+  });
+});
+
 // ─── isMeaningfulUserEvent / extractLastAssistantTurn ──────────────────────
 //
 // Powers the /adopt preamble: when /adopt fires, the bridge baselines the
@@ -1099,9 +1659,166 @@ describe('isMeaningfulUserEvent', () => {
   it('rejects assistant-role events', () => {
     expect(isMeaningfulUserEvent(assistantEv('hi'))).toBe(false);
   });
+  it('rejects non-user record types (such as api-request-blob) carrying message.role:"user"', () => {
+    const blob = {
+      type: 'api-request-blob',
+      hash: 'deadbeef',
+      message: { role: 'user', content: [{ type: 'text', text: 'check PR status' }] },
+    } as unknown as TranscriptEvent;
+    expect(isMeaningfulUserEvent(blob)).toBe(false);
+  });
+  it('still accepts synthetic user events that omit ev.type', () => {
+    const synthetic = { message: { role: 'user', content: 'synthetic prompt' } } as TranscriptEvent;
+    expect(isMeaningfulUserEvent(synthetic)).toBe(true);
+  });
+  it('trailingAssistantText ignores interleaved api-request-blob records', () => {
+    const events: TranscriptEvent[] = [
+      userEv('hello'),
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] } } as TranscriptEvent,
+      { type: 'api-request-blob', hash: 'h1', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-blob', name: 'Bash', input: {} }] } } as unknown as TranscriptEvent,
+      { type: 'api-request-blob', hash: 'h2', message: { role: 'user', content: 'copied prompt' } } as unknown as TranscriptEvent,
+    ];
+    expect(trailingAssistantText(events, ['a1'])).toBe('final answer');
+  });
+});
+
+describe('isScheduledTurnStartEvent', () => {
+  const fire = (extra: Record<string, unknown> = {}): TranscriptEvent =>
+    userEv('cron prompt', {
+      isMeta: true,
+      turnOrigin: 'scheduled',
+      scheduledTaskId: 'task-1',
+      scheduledFireId: 'fire-uuid-1',
+      ...extra,
+    });
+  it('recognises a real CronCreate fire record', () => {
+    expect(isScheduledTurnStartEvent(fire())).toBe(true);
+  });
+  it('stays excluded from meaningful human input (no fingerprint bind)', () => {
+    expect(isMeaningfulUserEvent(fire())).toBe(false);
+  });
+  it('rejects a plain isMeta record without turnOrigin scheduled', () => {
+    expect(isScheduledTurnStartEvent(userEv('x', { isMeta: true }))).toBe(false);
+  });
+  it('rejects turnOrigin scheduled without a fire id', () => {
+    expect(isScheduledTurnStartEvent(
+      userEv('x', { isMeta: true, turnOrigin: 'scheduled' }),
+    )).toBe(false);
+  });
+  it('rejects sidechain / compact records', () => {
+    expect(isScheduledTurnStartEvent(fire({ isSidechain: true }))).toBe(false);
+    expect(isScheduledTurnStartEvent(fire({ isCompactSummary: true }))).toBe(false);
+  });
+  it('rejects assistant / nullish events', () => {
+    expect(isScheduledTurnStartEvent(assistantEv('hi'))).toBe(false);
+    expect(isScheduledTurnStartEvent(null)).toBe(false);
+    expect(isScheduledTurnStartEvent(undefined)).toBe(false);
+  });
+
+  // Legacy fire records (Claude Code ≤2.1.280) carry no turnOrigin; they mark
+  // the prompt with promptSource:"system". The predicate must accept that
+  // shape while staying strict about isMeta and the mandatory fire id.
+  it('recognises a LEGACY fire: isMeta + promptSource system, no turnOrigin', () => {
+    const legacy = userEv('cron prompt', {
+      isMeta: true,
+      promptSource: 'system',
+      scheduledTaskId: 'task-1',
+      scheduledFireId: 'fire-legacy-1',
+    });
+    expect(isScheduledTurnStartEvent(legacy)).toBe(true);
+  });
+  it('rejects a turnOrigin other than scheduled even with a fire id', () => {
+    expect(isScheduledTurnStartEvent(fire({ turnOrigin: 'human' }))).toBe(false);
+  });
+  it('rejects a non-isMeta record even when promptSource is system and a fire id exists', () => {
+    const sneaky = userEv('cron prompt', {
+      promptSource: 'system',
+      scheduledFireId: 'fire-x',
+    });
+    expect(isScheduledTurnStartEvent(sneaky)).toBe(false);
+  });
+  it('rejects a legacy-shaped isMeta+system record without a fire id', () => {
+    expect(isScheduledTurnStartEvent(
+      userEv('x', { isMeta: true, promptSource: 'system' }),
+    )).toBe(false);
+  });
+  it('requires promptSource system for a legacy (no-turnOrigin) isMeta record', () => {
+    expect(isScheduledTurnStartEvent(
+      userEv('x', { isMeta: true, scheduledFireId: 'fire-y' }),
+    )).toBe(false);
+  });
+});
+
+describe('cronCreateToolUseIds / cronCreateAcks', () => {
+  const callEv = (blockId: string, name = 'CronCreate'): TranscriptEvent => ({
+    type: 'assistant',
+    uuid: `call-${blockId}`,
+    message: { role: 'assistant', content: [{ type: 'tool_use', id: blockId, name }] as any },
+  } as TranscriptEvent);
+  const resultEv = (blockId: string, text: string): TranscriptEvent => ({
+    type: 'user',
+    uuid: `res-${blockId}`,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: blockId, content: text }] as any },
+  } as TranscriptEvent);
+
+  it('collects CronCreate tool_use block ids and ignores other tools', () => {
+    expect(cronCreateToolUseIds(callEv('b1'))).toEqual(['b1']);
+    expect(cronCreateToolUseIds(callEv('b2', 'Read'))).toEqual([]);
+    expect(cronCreateToolUseIds(assistantEv('hi'))).toEqual([]);
+    expect(cronCreateToolUseIds(null)).toEqual([]);
+  });
+
+  it('parses the recurring and one-shot ack task ids using REAL CLI wording', () => {
+    const recurring = resultEv('b1', 'Scheduled recurring job 08e02324 (7,37 * * * *). Use CronDelete to cancel sooner.');
+    // Real one-shot success text uses TASK, not job (Claude Code 2.1.276/2.1.284).
+    const oneshotTask = resultEv('b2', 'Scheduled one-shot task bf15f538 (34 18 20 9 *). Use CronDelete to cancel sooner.');
+    expect(cronCreateAcks(recurring)).toEqual([{ toolUseId: 'b1', taskId: '08e02324' }]);
+    expect(cronCreateAcks(oneshotTask)).toEqual([{ toolUseId: 'b2', taskId: 'bf15f538' }]);
+  });
+
+  it('still accepts the older "one-shot job" wording and rejects lookalikes', () => {
+    const oneshotLegacy = resultEv('b3', 'Scheduled one-shot job abc_12-3 (2026-10-01 ...). Use CronDelete to cancel sooner.');
+    expect(cronCreateAcks(oneshotLegacy)).toEqual([{ toolUseId: 'b3', taskId: 'abc_12-3' }]);
+    // A different noun must not match (defence in depth beyond the pending gate).
+    expect(cronCreateAcks(resultEv('b4', 'Scheduled one-shot thing 02b077c4 (x)'))).toEqual([]);
+    expect(cronCreateAcks(resultEv('b5', 'Scheduled recurring task 02b077c4 (x)'))).toEqual([]);
+  });
+
+  it('ignores unrelated tool_results and array-of-block content', () => {
+    expect(cronCreateAcks(resultEv('b1', 'tool ran successfully'))).toEqual([]);
+    const arrayContent: TranscriptEvent = {
+      type: 'user',
+      uuid: 'res-x',
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'b9',
+          content: [{ type: 'text', text: 'Scheduled recurring job de137a7b (x).' }],
+        }] as any,
+      },
+    } as TranscriptEvent;
+    expect(cronCreateAcks(arrayContent)).toEqual([{ toolUseId: 'b9', taskId: 'de137a7b' }]);
+    expect(cronCreateAcks(assistantEv('hi'))).toEqual([]);
+    expect(cronCreateAcks(null)).toEqual([]);
+  });
 });
 
 describe('extractLastAssistantTurn', () => {
+  it('extracts every completed turn while omitting an unfinished tail', () => {
+    expect(extractAssistantTurns([
+      userEv('first prompt'),
+      assistantEv('first reply'),
+      userEv('second prompt'),
+      assistantEv('second reply'),
+      userEv('still running'),
+      assistantToolUseEv(),
+    ])).toEqual([
+      { userText: 'first prompt', assistantText: 'first reply' },
+      { userText: 'second prompt', assistantText: 'second reply' },
+    ]);
+  });
+
   it('happy path: real prompt + multi-block assistant text + interleaved tool_use', () => {
     const turn = extractLastAssistantTurn([
       userEv('first prompt'),
@@ -1241,48 +1958,40 @@ describe('findJsonlContainingFingerprint: acceptCandidate', () => {
   });
 });
 
-// ─── readFirstEventTimestamp ───────────────────────────────────────────────
-describe('readFirstEventTimestamp', () => {
-  it('returns the first parseable timestamp from a top-level field', () => {
-    appendFileSync(
-      path,
-      JSON.stringify({
-        type: 'user',
-        timestamp: '2026-04-29T05:45:14.091Z',
-        message: { role: 'user', content: 'hello' },
-      }) + '\n',
-      'utf8',
-    );
-    expect(readFirstEventTimestamp(path)).toBe(Date.parse('2026-04-29T05:45:14.091Z'));
+describe('soft-newline residue in transcript fingerprint searches', () => {
+  const sent = 'echo foo\\\nbar with enough content to identify the turn';
+  const recorded = 'echo foo\\\\\nbar with enough content to identify the turn';
+  const fingerprint = normaliseForFingerprint(sent).slice(0, 30);
+
+  it('keeps raw candidate positions stable and appends unwrapped variants', () => {
+    const logical = '<pasted_content id="literal">\nline one\nline two\n</pasted_content id="literal">';
+    const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
+    expect(normaliseTranscriptFingerprintCandidates(recorded)).toEqual([
+      normaliseForFingerprint(recorded),
+      normaliseForFingerprint(logical),
+      '\\ line one line two',
+      'line one line two',
+    ]);
   });
 
-  it('falls through to snapshot.timestamp for file-history-snapshot leading event', () => {
-    // Mirrors Claude Code's actual emit order: file-history-snapshot at the
-    // top (no top-level timestamp; it lives under .snapshot.timestamp),
-    // then SessionStart with a top-level timestamp.
-    appendFileSync(
-      path,
-      JSON.stringify({
-        type: 'file-history-snapshot',
-        snapshot: { timestamp: '2026-04-29T05:45:14.092Z' },
-      }) + '\n' +
-      JSON.stringify({
-        type: 'user',
-        timestamp: '2026-04-29T05:45:14.200Z',
-        attachment: { hookName: 'SessionStart:clear' },
-      }) + '\n',
-      'utf8',
-    );
-    expect(readFirstEventTimestamp(path)).toBe(Date.parse('2026-04-29T05:45:14.092Z'));
+  it('matches residue-bearing user records in direct, fan-out, and exact-content searches', () => {
+    appendLine({ type: 'user', message: { role: 'user', content: recorded } });
+    expect(jsonlContainsFingerprint(path, fingerprint)).toBe(true);
+    expect(findJsonlContainingFingerprint(dir, fingerprint)).toBe(path);
+    expect(findJsonlsContainingExactContent(dir, normaliseForFingerprint(sent))).toEqual([path]);
   });
 
-  it('returns undefined when the file is missing or unreadable', () => {
-    expect(readFirstEventTimestamp(join(dir, 'nope.jsonl'))).toBeUndefined();
+  it('matches residue-bearing queue operations when the caller opts in', () => {
+    appendLine({ type: 'queue-operation', operation: 'enqueue', content: recorded });
+    expect(jsonlContainsFingerprint(path, fingerprint, { includeQueueOperations: true })).toBe(true);
+    expect(findJsonlsContainingExactContent(dir, normaliseForFingerprint(sent), { includeQueueOperations: true })).toEqual([path]);
   });
 
-  it('returns undefined when the leading chunk has no parseable timestamp', () => {
-    appendFileSync(path, '{"type":"unknown","no":"timestamp"}\n', 'utf8');
-    expect(readFirstEventTimestamp(path)).toBeUndefined();
+  it('does not match a different record missing the genuine backslash', () => {
+    appendLine({ type: 'user', message: { role: 'user', content: 'echo foo\nbar with enough content to identify the turn' } });
+    expect(jsonlContainsFingerprint(path, fingerprint)).toBe(false);
+    expect(findJsonlContainingFingerprint(dir, fingerprint)).toBeNull();
+    expect(findJsonlsContainingExactContent(dir, normaliseForFingerprint(sent))).toEqual([]);
   });
 });
 
@@ -1641,5 +2350,341 @@ describe('trailingAssistantText', () => {
     expect(shouldSuppressBridgeEmit({ ...turnBase, finalText: joined }, undefined, markers, false)).toBe(false);
     // 新行为：尾段 900 < 749×2 → 抑制 ✓
     expect(shouldSuppressBridgeEmit({ ...turnBase, finalText: trailing }, undefined, markers, false)).toBe(true);
+  });
+});
+
+// ─── transcript 投递：回答之后的 Claude Code memory 写入不得截掉回答 ──
+//
+// 2026-10-20 现场（零注入 bot，后台任务回调轮）：模型先写出 1278 字的分配结果，
+// 再 Write ×2 + Bash 维护自身 memory，最后补一句 240 字附言。尾段算法停在 memory
+// 写入处，只把附言发进了群，分配结果丢失。
+describe('trailingAssistantText across memory writes', () => {
+  const projects = '/root/.claude-api/projects/';
+  const transcriptPath = `${projects}-root-iserver-edenx/359e31a6.jsonl`;
+  const aText = (uuid: string, text: string): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text }] },
+  });
+  const aTool = (uuid: string, name: string, input: Record<string, unknown>): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'tool_use', id: `tu-${uuid}`, name, input } as any] },
+  });
+  const toolResult = (uuid: string, toolUseUuid: string): TranscriptEvent => ({
+    type: 'user', uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `tu-${toolUseUuid}` } as any] },
+  });
+  const opts = {
+    isHousekeepingToolUse: (block: { name?: unknown; input?: unknown }) => isClaudeMemoryToolUse(block, transcriptPath),
+    endsWithSentinel: hasTrailingBridgeSentinelLine,
+  };
+  const memWrite = (uuid: string) => aTool(uuid, 'Write', { file_path: `${projects}-root-iserver-edenx/memory/${uuid}.md` });
+  const answer = '已写进文档：末尾新增了「十、Reviewer 分配」一节。'.padEnd(400, '表');
+  const postscript = 'I also saved two notes in memory.';
+
+  const fieldTurn = (): TranscriptEvent[] => [
+    aTool('w0', 'Bash', { command: 'cat /tmp/out.log' }), toolResult('r0', 'w0'),
+    aText('ans', answer),
+    memWrite('m1'), toolResult('r1', 'm1'),
+    { type: 'attachment' } as TranscriptEvent,
+    memWrite('m2'), toolResult('r2', 'm2'),
+    aTool('m3', 'Bash', { command: `cd ${projects}-root-iserver-edenx/memory && printf '%s\\n' x >> MEMORY.md` }),
+    toolResult('r3', 'm3'),
+    aText('ps', postscript),
+  ];
+  const fieldUuids = ['w0', 'ans', 'm1', 'm2', 'm3', 'ps'];
+
+  it('field replay: answer before the memory writes is delivered together with the postscript', () => {
+    expect(trailingAssistantText(fieldTurn(), fieldUuids)).toBe(postscript);
+    expect(trailingAssistantText(fieldTurn(), fieldUuids, opts)).toBe(`${answer}\n\n${postscript}`);
+  });
+
+  it('a short "saving memory" note before the writes stays out when the answer follows them', () => {
+    const final = '结论：'.padEnd(300, '答');
+    const events = [aText('n', '先把这次结论记到 memory。'), memWrite('m1'), toolResult('r1', 'm1'), aText('f', final)];
+    expect(trailingAssistantText(events, ['n', 'm1', 'f'], opts)).toBe(final);
+  });
+
+  it('a substantive run is not prepended when the trailing run is longer', () => {
+    const before = '中间分析：'.padEnd(300, '析');
+    const final = '最终结论：'.padEnd(500, '答');
+    const events = [aText('a', before), memWrite('m1'), toolResult('r1', 'm1'), aText('f', final)];
+    expect(trailingAssistantText(events, ['a', 'm1', 'f'], opts)).toBe(final);
+  });
+
+  it('a trailing run ending with the sentinel is returned unchanged', () => {
+    for (const tail of ['BOTMUX_NOTHING_TO_SEND', 'CI 还在跑，继续等。\n\nBOTMUX_NOTHING_TO_SEND']) {
+      const events = [aText('a', answer), memWrite('m1'), toolResult('r1', 'm1'), aText('f', tail)];
+      expect(trailingAssistantText(events, ['a', 'm1', 'f'], opts)).toBe(tail);
+    }
+  });
+
+  it('any non-memory tool call between the runs keeps the trailing run alone', () => {
+    const events = [
+      aText('a', answer),
+      memWrite('m1'), toolResult('r1', 'm1'),
+      aTool('w', 'Write', { file_path: '/root/iserver/edenx/notes.md' }), toolResult('r2', 'w'),
+      aText('f', postscript),
+    ];
+    expect(trailingAssistantText(events, ['a', 'm1', 'w', 'f'], opts)).toBe(postscript);
+  });
+
+  it('text from another turn before the memory writes is never swept in', () => {
+    const events = [aText('prev', answer), memWrite('m1'), toolResult('r1', 'm1'), aText('f', postscript)];
+    expect(trailingAssistantText(events, ['m1', 'f'], opts)).toBe(postscript);
+  });
+
+  it('isClaudeMemoryToolUse: only writes into the owning data dir\'s project memory', () => {
+    const home = homedir();
+    const homePath = `${home}/.claude-api/projects/-root-iserver-botmux-wt-3/s.jsonl`;
+    const mem = `${home}/.claude-api/projects/-root-iserver-botmux/memory`;
+    // 工作树会话的 memory 落在主仓库的 project 目录下，不要求 slug 一致。
+    expect(isClaudeMemoryToolUse({ name: 'Write', input: { file_path: `${mem}/a.md` } }, homePath)).toBe(true);
+    expect(isClaudeMemoryToolUse({ name: 'Edit', input: { file_path: `${mem}/MEMORY.md` } }, homePath)).toBe(true);
+    expect(isClaudeMemoryToolUse({ name: 'Bash', input: { command: `cd ${mem} && ls` } }, homePath)).toBe(true);
+    expect(isClaudeMemoryToolUse({ name: 'Bash', input: { command: 'cat ~/.claude-api/projects/-root-iserver-botmux/memory/MEMORY.md' } }, homePath)).toBe(true);
+    expect(isClaudeMemoryToolUse({ name: 'Write', input: { file_path: '/root/iserver/botmux/memory/a.md' } }, homePath)).toBe(false);
+    expect(isClaudeMemoryToolUse({ name: 'Write', input: { file_path: `${home}/.claude/projects/-root-iserver-botmux/memory/a.md` } }, homePath)).toBe(false);
+    expect(isClaudeMemoryToolUse({ name: 'Bash', input: { command: `cat ${mem}-backup/a.md` } }, homePath)).toBe(false);
+    expect(isClaudeMemoryToolUse({ name: 'Read', input: { file_path: `${mem}/a.md` } }, homePath)).toBe(false);
+    expect(isClaudeMemoryToolUse({ name: 'Write', input: { file_path: `${mem}/a.md` } }, undefined)).toBe(false);
+  });
+});
+
+describe('transcriptHoldsConversation', () => {
+  // The records a Claude 2.1.308 transcript opens with before any conversation.
+  const preamble = [
+    { type: 'mode', mode: 'normal', sessionId: 's' },
+    { type: 'permission-mode', permissionMode: 'bypassPermissions', sessionId: 's' },
+    { type: 'file-history-snapshot', messageId: 'm', snapshot: { messageId: 'm', trackedFileBackups: {}, timestamp: '2026-10-22T00:00:00.000Z' }, isSnapshotUpdate: false },
+  ];
+
+  it('is false while the file holds only the metadata a fork child starts with', () => {
+    for (const record of preamble) appendLine(record);
+    expect(transcriptHoldsConversation(path)).toBe(false);
+  });
+
+  it('is true from the first user record — the /clear command Claude writes counts', () => {
+    for (const record of preamble) appendLine(record);
+    appendLine({ type: 'user', isMeta: true, message: { role: 'user', content: '<local-command-caveat>…</local-command-caveat>' } });
+    expect(transcriptHoldsConversation(path)).toBe(true);
+  });
+
+  it('is true for an assistant record, and false for a missing file or a half-written first line', () => {
+    appendLine({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } });
+    expect(transcriptHoldsConversation(path)).toBe(true);
+    expect(transcriptHoldsConversation(join(dir, 'missing.jsonl'))).toBe(false);
+    writeFileSync(path, JSON.stringify({ type: 'user', message: { role: 'user', content: 'still being written' } }));
+    expect(transcriptHoldsConversation(path)).toBe(false);
+  });
+
+  it('does not take a nested "type":"user" for a conversation record', () => {
+    appendLine({ type: 'file-history-snapshot', snapshot: { note: { type: 'user' } } });
+    expect(transcriptHoldsConversation(path)).toBe(false);
+  });
+});
+
+describe('absorbedInputReplyText', () => {
+  const block = (uuid: string, content: unknown, extra: Record<string, unknown> = {}): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [content] }, ...extra,
+  } as TranscriptEvent);
+  const text = (uuid: string, t: string) => block(uuid, { type: 'text', text: t });
+  const thinking = (uuid: string, t: string) => block(uuid, { type: 'thinking', thinking: t, signature: 'sig' });
+  const tool = (uuid: string) => block(uuid, { type: 'tool_use', id: `tu-${uuid}`, name: 'Bash', input: {} });
+  const toolResult = (uuid: string): TranscriptEvent => ({
+    type: 'user', uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'ok' } as any] },
+  });
+  const folded = (uuid: string): TranscriptEvent => ({
+    type: 'attachment', uuid, attachment: { type: 'queued_command', prompt: '现在用的是什么模型？', commandMode: 'prompt' },
+  } as TranscriptEvent);
+  const duration: TranscriptEvent = { type: 'system', subtype: 'turn_duration', uuid: 'dur' };
+
+  it('answers with a thinking summary when the model wrote no text after the fold', () => {
+    // Shape of the reported session: redacted thinking + a lookup, then the
+    // answer only as a thinking summary, then the turn keeps working.
+    const events = [
+      text('a0', 'Verifying which code each kernel runs.'),
+      tool('t0'), toolResult('r0'),
+      folded('q1'),
+      thinking('a1', ''), tool('t1'), toolResult('r1'),
+      thinking('a2', ''),
+      thinking('a3', '这 3 个 case 用的是 gpt-6-astra，评分用 gpt-6.1-sol。\n\n'),
+      tool('t2'), toolResult('r2'),
+      thinking('a4', 'Both builds differ, so the identical result is real.'),
+      text('a5', 'Final summary of the whole turn.'),
+      duration,
+    ];
+    expect(absorbedInputReplyText(events, 'q1')).toEqual({
+      text: '这 3 个 case 用的是 gpt-6-astra，评分用 gpt-6.1-sol。',
+      lastUuid: 'a3',
+      uuids: ['a3'],
+      source: 'thinking',
+    });
+  });
+
+  it('prefers text over the thinking that precedes it in the same run', () => {
+    const events = [
+      folded('q1'),
+      thinking('a1', 'The user asks which model; the rollout says gpt-6-astra.'),
+      text('a2', 'Cases run on gpt-6-astra.'),
+      text('a3', 'Grading uses gpt-6.1-sol.'),
+      tool('t1'),
+      text('a4', 'Back to the audit.'),
+    ];
+    expect(absorbedInputReplyText(events, 'q1')).toEqual({
+      text: 'Cases run on gpt-6-astra.\n\nGrading uses gpt-6.1-sol.',
+      lastUuid: 'a3',
+      uuids: ['a2', 'a3'],
+      source: 'text',
+    });
+  });
+
+  it('ignores output before the fold, sidechain chatter and API-error records', () => {
+    const events = [
+      text('a0', 'said before the message arrived'),
+      folded('q1'),
+      text('s1', 'sub-agent chatter'),
+      { ...text('e1', 'API Error: 500'), isApiErrorMessage: true } as TranscriptEvent,
+      text('a1', 'the answer'),
+    ];
+    (events[2] as any).isSidechain = true;
+    expect(absorbedInputReplyText(events, 'q1')).toEqual({ text: 'the answer', lastUuid: 'a1', uuids: ['a1'], source: 'text' });
+  });
+
+  it('does not reach past the end of the host turn', () => {
+    const userPrompt: TranscriptEvent = { type: 'user', uuid: 'u2', message: { role: 'user', content: 'next question' } };
+    expect(absorbedInputReplyText([folded('q1'), tool('t1'), duration, text('a1', 'next turn')], 'q1')).toBeUndefined();
+    expect(absorbedInputReplyText([folded('q1'), tool('t1'), userPrompt, text('a1', 'next turn')], 'q1')).toBeUndefined();
+  });
+
+  it('returns undefined when the fold record is not in the transcript', () => {
+    expect(absorbedInputReplyText([text('a1', 'anything')], 'missing')).toBeUndefined();
+  });
+
+  it('stops at the next folded input: what follows answers that one', () => {
+    // Claude Code renders a folded input to the model as a system reminder.
+    const reminder = (uuid: string, prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: { type: 'queued_command', prompt, commandMode: 'prompt' },
+    } as TranscriptEvent);
+    const events = [
+      reminder('qB', 'which model?'), thinking('aB', ''), tool('t1'), toolResult('r1'),
+      reminder('qC', 'is CI green?'), text('aC', 'CI is green.'), tool('t2'),
+    ];
+    expect(absorbedInputReplyText(events, 'qB')).toBeUndefined();
+    expect(absorbedInputReplyText(events, 'qC')).toEqual({ text: 'CI is green.', lastUuid: 'aC', uuids: ['aC'], source: 'text' });
+  });
+
+  it('stops a human fold at a later peer reminder instead of taking the peer answer', () => {
+    const reminder = (uuid: string, kind: 'human' | 'peer', prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: {
+        type: 'queued_command', prompt, commandMode: 'prompt',
+        origin: { kind }, isMeta: true,
+      },
+    } as TranscriptEvent);
+    const events = [
+      reminder('human-fold', 'human', 'is CI green?'),
+      reminder('peer-fold', 'peer', 'acknowledge the worker'),
+      text('peer-answer', 'Acknowledged'),
+      duration,
+    ];
+    expect(absorbedInputReplyText(events, 'human-fold')).toBeUndefined();
+    // The reply boundary must not turn the internal peer into an absorbed
+    // human turn; only the collector's attribution window changes.
+    expect(isMidTurnAbsorbedQueuedCommand(events[1])).toBe(false);
+  });
+
+  it('reads past the request copy Claude Code writes before the answer', () => {
+    // Shape of a live 2.1.323 transcript: two messages folded together, then
+    // a uuid-less copy of the request's user content, then the answer.
+    const reminder = (uuid: string, prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: { type: 'queued_command', prompt, commandMode: 'prompt' },
+    } as TranscriptEvent);
+    const requestCopy = {
+      type: 'api-request-blob', sessionId: 's', hash: 'h',
+      message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'x', content: 'ok' },
+        { type: 'text', text: '<system-reminder>\nThe user sent a new message while you were working:\n等一下，先让我登录\n</system-reminder>' },
+        { type: 'text', text: '<system-reminder>\nThe user sent a new message while you were working:\n你先启动一个 case\n</system-reminder>' },
+      ] },
+    } as unknown as TranscriptEvent;
+    const events = [
+      tool('t0'), toolResult('r0'),
+      reminder('q1', '等一下，先让我登录'), reminder('q2', '你先启动一个 case'),
+      requestCopy, { type: 'api-request' } as unknown as TranscriptEvent,
+      thinking('a1', ''), thinking('a2', '已登录，先启动一个 case。'), tool('t1'),
+    ];
+    expect(absorbedInputReplyText(events, 'q1')).toBeUndefined();
+    expect(absorbedInputReplyText(events, 'q2')).toEqual({ text: '已登录，先启动一个 case。', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+  });
+});
+
+describe('AbsorbedReplyCollector (live feed)', () => {
+  const ev = (uuid: string, block: unknown): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [block] },
+  } as TranscriptEvent);
+
+  it('completes at the first tool call after output and ignores what follows', () => {
+    const c = new AbsorbedReplyCollector();
+    expect(c.feed(ev('a1', { type: 'tool_use', id: 't1', name: 'Bash', input: {} }))).toBe(false);
+    expect(c.reply()).toBeUndefined();
+    expect(c.feed(ev('a2', { type: 'thinking', thinking: 'it is gpt-6-astra' }))).toBe(false);
+    expect(c.reply()).toEqual({ text: 'it is gpt-6-astra', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+    expect(c.feed(ev('a3', { type: 'tool_use', id: 't2', name: 'Bash', input: {} }))).toBe(true);
+    expect(c.feed(ev('a4', { type: 'text', text: 'later narration' }))).toBe(true);
+    expect(c.reply()).toEqual({ text: 'it is gpt-6-astra', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+  });
+
+  it('stops at a peer reminder and ignores the peer answer in the previous fold', () => {
+    const c = new AbsorbedReplyCollector();
+    const peer = {
+      type: 'attachment', uuid: 'peer-fold', renderedRole: 'system',
+      attachment: {
+        type: 'queued_command', commandMode: 'prompt', prompt: 'acknowledge the worker',
+        origin: { kind: 'peer' }, isMeta: true,
+      },
+    } as TranscriptEvent;
+    expect(c.feed(peer)).toBe(true);
+    expect(c.feed(ev('peer-answer', { type: 'text', text: 'Acknowledged' }))).toBe(true);
+    expect(c.reply()).toBeUndefined();
+  });
+});
+
+describe('Claude /goal abort record', () => {
+  // Shape of the records Claude Code writes when it gives up a goal: the API
+  // error reply, then the system notice that clears the goal.
+  const apiError = {
+    type: 'assistant', isApiErrorMessage: true, error: 'authentication_failed', apiErrorStatus: 403, isSidechain: false,
+    message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'Please run /login · API Error: 403 Forbidden' }] },
+  } as TranscriptEvent;
+  const cleared = {
+    type: 'system', subtype: 'informational', level: 'warning', isMeta: false, isSidechain: false,
+    content: 'Goal cleared after an unrecoverable error (authentication failed): "Read $BOTMUX_GOAL_PATH…". Run /goal again to continue.',
+  } as TranscriptEvent;
+
+  it('recognizes only the main-thread system notice', () => {
+    expect(claudeGoalAbortNotice(cleared)).toBe((cleared as any).content);
+    expect(claudeGoalAbortNotice({ ...cleared, content: 'Goal set: write the report' } as TranscriptEvent)).toBeUndefined();
+    expect(claudeGoalAbortNotice({ ...cleared, isSidechain: true } as TranscriptEvent)).toBeUndefined();
+    expect(claudeGoalAbortNotice({ type: 'user', message: { content: (cleared as any).content } } as TranscriptEvent)).toBeUndefined();
+    expect(claudeGoalAbortNotice({ ...cleared, subtype: 'local_command' })).toBeUndefined();
+    expect(claudeGoalAbortNotice(undefined)).toBeUndefined();
+  });
+
+  it('reports the abort once, naming the API error that caused it', () => {
+    const watch = new ClaudeGoalAbortWatch();
+    expect(watch.observe([apiError])).toBeUndefined();
+    expect(watch.observe([cleared])).toBe(`${(cleared as any).content} Cause: Please run /login · API Error: 403 Forbidden`);
+    expect(watch.observe([apiError, cleared])).toBeUndefined();
+  });
+
+  it('does not attribute a newer error without text to an older error', () => {
+    const watch = new ClaudeGoalAbortWatch();
+    const newer = { ...apiError, error: 'billing_error', message: { role: 'assistant', content: [] } } as TranscriptEvent;
+    expect(watch.observe([apiError, newer, cleared])).toBe((cleared as any).content);
+  });
+
+  it('does not blame an API error the CLI already recovered from', () => {
+    const watch = new ClaudeGoalAbortWatch();
+    const reply = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'working' }] } } as TranscriptEvent;
+    expect(watch.observe([apiError, reply, cleared])).toBe((cleared as any).content);
   });
 });

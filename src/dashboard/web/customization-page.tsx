@@ -1,21 +1,38 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { LoadingState } from './dashboard-components.js';
+import { requestJson } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
+import { copyText } from './clipboard.js';
+import { useProviderRoster } from './provider-roster.js';
+import { controlCsrfHeaders } from './control-csrf.js';
 
 // ─── Types (mirror src/dashboard/customization-api.ts payloads) ──────────────
 
 type FragmentKind = 'editable' | 'placeholder' | 'conditional';
+type StageId = 'new' | 'followup' | 'send';
+type TabId = StageId | 'skills';
+/** Which store the page edits (services/customization-scope.ts). The WeCom one
+ *  only exists on the page while the deployment has a WeCom connection. */
+type Scope = 'feishu' | 'wecom';
+
+interface StageMeta { id: StageId; label: string; blurb: string }
+interface BlockMeta { id: string; label: string; hint?: string }
 interface FragmentLocaleState { factory: string; override: string | null }
 interface Fragment {
   key: string;
   block: string;
+  stage: StageId;
+  stages?: StageId[];
   label: string;
   kind: FragmentKind;
   placeholders?: string[];
   gate?: string;
+  gateLabel?: string;
   locales: Record<string, FragmentLocaleState>;
   conditionForced?: boolean | null;
+  /** Rendered only in this locale (WeCom gateway lines): edited there whatever tab is open. */
+  fixedLocale?: string;
 }
 interface SkillRow {
   name: string;
@@ -32,19 +49,50 @@ interface Snapshot {
 }
 interface CustomizationSnapshotPayload {
   enabled: boolean;
+  stages?: StageMeta[];
+  blocks?: BlockMeta[];
   fragments: Fragment[];
   skills: SkillRow[];
   history: Snapshot[];
 }
 
-const BLOCK_LABELS: Record<string, string> = {
-  botmux_routing: '<botmux_routing> 路由说明',
-  identity: '<identity> 身份规则',
-  shell_hints: 'Shell 提示（codex/gemini 等）',
-  available_bots: '<available_bots> 协作 bot',
-  attachments: '<attachments> 附件',
-  followup: '跟进轮提醒',
-};
+const FALLBACK_STAGES: StageMeta[] = [
+  { id: 'new', label: '会话开始', blurb: '新会话首轮注入的系统提示 / 开场 prompt，每个会话只发一次。两套路径（系统提示 / Shell）覆盖全部 CLI。' },
+  { id: 'followup', label: '每条新消息', blurb: '会话中每条后续消息都会注入的信封块：续轮提醒、附件/提及、白板、记忆等。' },
+  { id: 'send', label: '发送之后', blurb: '模型执行 botmux send 之后，在终端回显里读到的反馈文案。' },
+];
+
+function belongsToStage(frag: Fragment, stage: StageId): boolean {
+  return frag.stage === stage || (frag.stages ?? []).includes(stage);
+}
+
+/** API path for `scope`: the Feishu store keeps the scope-less legacy URLs. */
+function czPath(path: string, scope: Scope): string {
+  return scope === 'feishu' ? path : `${path}${path.includes('?') ? '&' : '?'}scope=${scope}`;
+}
+
+/** JSON write headers for `scope`: the WeCom store is a WeCom surface and its
+ *  writes carry the control CSRF token; Feishu writes stay exactly as before. */
+function czJsonHeaders(scope: Scope): Record<string, string> {
+  return scope === 'feishu'
+    ? { 'Content-Type': 'application/json' }
+    : { 'Content-Type': 'application/json', ...controlCsrfHeaders() };
+}
+
+/**
+ * The tab a scope may show: the built-in Skill section exists only for Feishu,
+ * and a stage tab only when the scope lists that stage. Anything else falls back
+ * to the first stage.
+ */
+export function resolveCustomizationTab(tab: TabId, scope: Scope, stageIds: readonly StageId[]): TabId {
+  if (tab === 'skills') return scope === 'feishu' ? 'skills' : (stageIds[0] ?? 'new');
+  return stageIds.includes(tab) ? tab : (stageIds[0] ?? 'new');
+}
+
+/** The locale a fragment row shows and saves. */
+function rowLocale(frag: Fragment, locale: string): string {
+  return frag.fixedLocale ?? locale;
+}
 
 function rel(ts: string): string {
   const t = Date.parse(ts);
@@ -58,36 +106,34 @@ function rel(ts: string): string {
   return `${Math.floor(h / 24)}d 前`;
 }
 
-async function apiJson(url: string, init?: RequestInit): Promise<any> {
-  const r = await fetch(url, init);
-  const body = await r.json().catch(() => ({}));
-  if (!r.ok || body?.ok === false) throw new Error(body?.error || `HTTP ${r.status}`);
-  return body;
-}
-
 // ─── Fragment editor ─────────────────────────────────────────────────────────
 
 function FragmentRow(props: {
   frag: Fragment;
   locale: string;
+  scope: Scope;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  /** In search-results mode show which stage/block the row lives in. */
+  stageTag?: string;
 }) {
-  const { frag, locale } = props;
+  const { frag, scope } = props;
+  const locale = rowLocale(frag, props.locale);
   const ls = frag.locales[locale] ?? { factory: '', override: null };
   const modified = ls.override !== null;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(ls.override ?? ls.factory);
   const [busy, setBusy] = useState(false);
+  const taRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => { setDraft(ls.override ?? ls.factory); setEditing(false); }, [ls.override, ls.factory, locale]);
 
   const save = async (value: string | null) => {
     setBusy(true);
     try {
-      const res = await apiJson('/api/customization/prompt', {
+      const res = await requestJson(czPath('/api/customization/prompt', scope), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: czJsonHeaders(scope),
         body: JSON.stringify({ locale, key: frag.key, value }),
       });
       props.onSaved(res.snapshot);
@@ -102,9 +148,9 @@ function FragmentRow(props: {
   const toggleCond = async (value: boolean | null) => {
     setBusy(true);
     try {
-      const res = await apiJson('/api/customization/condition', {
+      const res = await requestJson(czPath('/api/customization/condition', scope), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: czJsonHeaders(scope),
         body: JSON.stringify({ key: frag.key, value }),
       });
       props.onSaved(res.snapshot);
@@ -112,15 +158,33 @@ function FragmentRow(props: {
     finally { setBusy(false); }
   };
 
+  // Insert a {token} at the textarea caret (append when not focused).
+  const insertToken = (token: string) => {
+    const ta = taRef.current;
+    const piece = `{${token}}`;
+    if (!ta) { setDraft(d => d + piece); return; }
+    const start = ta.selectionStart ?? draft.length;
+    const end = ta.selectionEnd ?? draft.length;
+    const next = draft.slice(0, start) + piece + draft.slice(end);
+    setDraft(next);
+    requestAnimationFrame(() => {
+      ta.focus();
+      const pos = start + piece.length;
+      ta.setSelectionRange(pos, pos);
+    });
+  };
+
   return (
     <div className={`cz-frag cz-frag-${frag.kind}${modified ? ' cz-mod' : ''}`}>
       <div className="cz-frag-bar" />
       <div className="cz-frag-inner">
         <div className="cz-frag-top">
+          {props.stageTag ? <span className="cz-stage-tag">{props.stageTag}</span> : null}
           <span className="cz-frag-label">{frag.label}</span>
           <code className="cz-frag-key">{frag.key}</code>
           <span className="cz-frag-badges">
             {modified ? <span className="cz-chip cz-chip-mod">已修改</span> : null}
+            {frag.fixedLocale ? <span className="cz-chip cz-chip-ph" title="这条只按这个语言渲染，切换语言不影响">仅 {frag.fixedLocale.toUpperCase()}</span> : null}
             {frag.kind === 'placeholder' ? <span className="cz-chip cz-chip-ph">占位符 {(frag.placeholders ?? []).map(p => `{${p}}`).join(' ')}</span> : null}
             {frag.kind === 'conditional' ? (
               <span className="cz-chip cz-chip-cond">
@@ -143,13 +207,31 @@ function FragmentRow(props: {
             {modified ? <button className="cz-link cz-link-reset" disabled={busy} onClick={() => void save(null)}>恢复出厂</button> : null}
           </span>
         </div>
+        {frag.gateLabel ? <div className="cz-gate">注入条件：{frag.gateLabel}</div> : null}
         {editing ? (
           <div className="cz-edit">
-            <textarea className="cz-textarea" value={draft} rows={Math.max(2, Math.ceil(draft.length / 52))} onChange={e => setDraft(e.target.value)} autoFocus />
+            {frag.kind === 'placeholder' && (frag.placeholders ?? []).length > 0 ? (
+              <div className="cz-tokens">
+                <span className="cz-tokens-cap">变量（点击插入光标处）：</span>
+                {(frag.placeholders ?? []).map(p => (
+                  <button
+                    key={p}
+                    type="button"
+                    className="cz-token"
+                    title="复制变量名"
+                    onClick={() => void insertToken(p)}
+                    onContextMenu={e => { e.preventDefault(); void copyText(`{${p}}`); }}
+                  >
+                    {`{${p}}`}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <textarea ref={taRef} className="cz-textarea" value={draft} rows={Math.max(2, Math.ceil(draft.length / 52))} onChange={e => setDraft(e.target.value)} autoFocus />
             <div className="cz-edit-actions">
               <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void save(draft)}>保存</button>
               <button className="cz-btn cz-btn-ghost" disabled={busy} onClick={() => { setDraft(ls.override ?? ls.factory); setEditing(false); }}>取消</button>
-              {frag.kind === 'placeholder' ? <span className="cz-hint">保留 {(frag.placeholders ?? []).map(p => `{${p}}`).join('、')} 才能保存</span> : null}
+              {frag.kind === 'placeholder' ? <span className="cz-hint">保留 {(frag.placeholders ?? []).map(p => `{${p}}`).join('、')} 才能保存（右键变量可复制）</span> : null}
             </div>
           </div>
         ) : (
@@ -159,6 +241,40 @@ function FragmentRow(props: {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// ─── Block group ─────────────────────────────────────────────────────────────
+
+function BlockGroup(props: {
+  blockId: string;
+  meta?: BlockMeta;
+  fragments: Fragment[];
+  locale: string;
+  scope: Scope;
+  onSaved: (snap: CustomizationSnapshotPayload) => void;
+  onError: (msg: string) => void;
+  stageTagFor?: (f: Fragment) => string | undefined;
+}) {
+  return (
+    <div className="cz-block">
+      <div className="cz-block-label">
+        <span className="cz-block-tag">{props.meta?.label ?? props.blockId}</span>
+        {props.meta?.hint ? <span className="cz-block-hint">{props.meta.hint}</span> : null}
+        <span className="cz-block-line" />
+      </div>
+      {props.fragments.map(f => (
+        <FragmentRow
+          key={f.key}
+          frag={f}
+          locale={props.locale}
+          scope={props.scope}
+          onSaved={props.onSaved}
+          onError={props.onError}
+          stageTag={props.stageTagFor?.(f)}
+        />
+      ))}
     </div>
   );
 }
@@ -179,7 +295,7 @@ function SkillRowView(props: {
   const put = async (payload: Record<string, unknown>) => {
     setBusy(true);
     try {
-      const res = await apiJson('/api/customization/skill', {
+      const res = await requestJson('/api/customization/skill', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: skill.name, ...payload }),
       });
@@ -219,27 +335,69 @@ function SkillRowView(props: {
 
 // ─── Import modal ────────────────────────────────────────────────────────────
 
-function ImportModal(props: { onClose: () => void; onApplied: (snap: CustomizationSnapshotPayload) => void; onError: (m: string) => void }) {
+function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (snap: CustomizationSnapshotPayload) => void; onError: (m: string) => void }) {
   const [json, setJson] = useState('');
   const [preview, setPreview] = useState<any>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<'preview' | 'apply' | 'file' | null>(null);
+  const revision = useRef(0);
+  const fileReadSeq = useRef(0);
+  useEffect(() => () => { revision.current += 1; }, []);
+  const edit = (value: string) => {
+    revision.current += 1;
+    setJson(value);
+    setPreview(null);
+    setPending(null);
+  };
 
   const doPreview = async (apply: boolean) => {
-    setBusy(true);
+    if (pending || (apply && !preview)) return;
+    const version = revision.current;
+    setPending(apply ? 'apply' : 'preview');
     try {
-      const res = await apiJson('/api/customization/import', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await requestJson(czPath('/api/customization/import', props.scope), {
+        method: 'POST', headers: czJsonHeaders(props.scope),
         body: JSON.stringify({ json, apply }),
       });
-      if (apply && res.applied) { props.onApplied(res.snapshot); props.onClose(); return; }
-      setPreview(res.preview);
-    } catch (e: any) { props.onError(e?.message ?? '导入失败'); }
-    finally { setBusy(false); }
+      if (apply) {
+        if (res?.applied !== true) throw new Error('服务端未确认导入，请核对当前配置');
+        props.onApplied(res.snapshot);
+        if (version === revision.current) props.onClose();
+      } else if (version === revision.current) {
+        setPreview(res.preview);
+      }
+    } catch (e: any) {
+      // 过期预览响应属于已被替换的输入，必须静默；确认导入是已发出的写操作，
+      // 弹窗即使已关闭（卸载 cleanup 会递增 revision），失败结果也要交给页面提示。
+      if (apply || version === revision.current) props.onError(e?.message ?? '导入失败');
+    } finally {
+      if (version === revision.current) setPending(null);
+    }
   };
 
   const onFile = (f: File) => {
+    if (pending === 'apply') return;
+    const seq = ++fileReadSeq.current;
+    const baseRevision = revision.current + 1;
+    // 选择文件的瞬间作废旧差异与在途预览代际；输入文本暂留，读取成功后才替换，
+    // 读取失败时恢复已审差异并提示，不清空用户已粘贴的内容。
+    revision.current = baseRevision;
+    const previousPreview = preview;
+    // file-read pending 是写请求 single-flight 的一部分：读取结束前预览/确认按钮
+    // 与 doPreview 入口都被 pending 锁住；读取成功经 edit()、失败经 onerror 结束本状态。
+    // 选择文件时若 apply 在途已在函数开头早退，因此迟到的 onload 不会清掉在途 apply。
+    setPreview(null);
+    setPending('file');
     const reader = new FileReader();
-    reader.onload = () => { setJson(String(reader.result ?? '')); setPreview(null); };
+    reader.onload = () => {
+      if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
+      edit(String(reader.result ?? ''));
+    };
+    reader.onerror = () => {
+      if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
+      setPreview(previousPreview);
+      setPending(null);
+      props.onError('文件读取失败，请重新选择文件或直接粘贴 bundle JSON');
+    };
     reader.readAsText(f);
   };
 
@@ -254,9 +412,9 @@ function ImportModal(props: { onClose: () => void; onApplied: (snap: Customizati
             onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) onFile(f); }}
           >
             拖入 .json 文件，或点此选择
-            <input type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
+            <input type="file" disabled={pending === 'apply'} accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
           </label>
-          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} onChange={e => { setJson(e.target.value); setPreview(null); }} />
+          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
           {preview ? (
             <div className="cz-diff">
               <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 无变化 {preview.summary.unchanged}</div>
@@ -273,8 +431,8 @@ function ImportModal(props: { onClose: () => void; onApplied: (snap: Customizati
         <footer>
           <button className="cz-btn cz-btn-ghost" onClick={props.onClose}>取消</button>
           {preview
-            ? <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
-            : <button className="cz-btn cz-btn-primary" disabled={busy || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
+            ? <button className="cz-btn cz-btn-primary" disabled={!!pending} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
+            : <button className="cz-btn cz-btn-primary" disabled={!!pending || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
         </footer>
       </div>
     </div>
@@ -283,27 +441,94 @@ function ImportModal(props: { onClose: () => void; onApplied: (snap: Customizati
 
 // ─── Page ──────────────────────────────────────────────────────────────────
 
-function CustomizationPage() {
-  const [data, setData] = useState<CustomizationSnapshotPayload | null>(null);
-  const [loadErr, setLoadErr] = useState<string | null>(null);
+export function CustomizationPage() {
+  // The platform switch exists only while the deployment has a WeCom connection;
+  // without one the page is the Feishu page, request for request.
+  const { hasWecomBots } = useProviderRoster();
+  const [scopeChoice, setScopeChoice] = useState<Scope>('feishu');
+  const scope: Scope = hasWecomBots ? scopeChoice : 'feishu';
+  // Per scope: the last snapshot (shown at once when switching back), the last
+  // load error, and a count of applied mutations — a load that started before
+  // the latest mutation landed answers with older state and is dropped.
+  const [dataByScope, setDataByScope] = useState<Partial<Record<Scope, CustomizationSnapshotPayload>>>({});
+  const [errorByScope, setErrorByScope] = useState<Partial<Record<Scope, string>>>({});
+  const mutations = useRef<Record<Scope, number>>({ feishu: 0, wecom: 0 });
+
+  const load = useCallback(async (target: Scope) => {
+    const seen = mutations.current[target];
+    try {
+      const snap = await requestJson(czPath('/api/customization', target));
+      if (mutations.current[target] !== seen) return;
+      setDataByScope(prev => ({ ...prev, [target]: snap }));
+      setErrorByScope(prev => { const next = { ...prev }; delete next[target]; return next; });
+    } catch (e: any) {
+      if (mutations.current[target] !== seen) return;
+      setErrorByScope(prev => ({ ...prev, [target]: e?.message ?? '加载失败' }));
+    }
+  }, []);
+  useEffect(() => { void load(scope); }, [load, scope]);
+
+  const commit = useCallback((target: Scope, snap: CustomizationSnapshotPayload) => {
+    mutations.current[target] += 1;
+    setDataByScope(prev => ({ ...prev, [target]: snap }));
+  }, []);
+
+  // Keyed by scope: everything typed, opened or selected under one scope
+  // (editors and drafts, dialogs, tab, search) is discarded whenever the
+  // effective scope changes — by the switch or by the WeCom roster — so nothing
+  // can be saved into the other store.
+  return (
+    <ScopedCustomization
+      key={scope}
+      scope={scope}
+      hasWecomBots={hasWecomBots}
+      data={dataByScope[scope] ?? null}
+      loadErr={errorByScope[scope] ?? null}
+      commit={commit}
+      onScope={setScopeChoice}
+    />
+  );
+}
+
+function ScopedCustomization(props: {
+  scope: Scope;
+  hasWecomBots: boolean;
+  data: CustomizationSnapshotPayload | null;
+  loadErr: string | null;
+  commit: (scope: Scope, snap: CustomizationSnapshotPayload) => void;
+  onScope: (scope: Scope) => void;
+}) {
+  const { scope, hasWecomBots, data, loadErr } = props;
   const [toast, setToast] = useState<string | null>(null);
   const [locale, setLocale] = useState<string>('zh');
+  const [tab, setTab] = useState<TabId>('new');
+  const [query, setQuery] = useState('');
   const [showImport, setShowImport] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  // Confirm dialogs opened under this scope are withdrawn when it goes away.
+  const dialogs = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    dialogs.current = controller;
+    return () => controller.abort();
+  }, []);
+  const ask = async (options: Parameters<typeof confirm>[0]): Promise<boolean> => {
+    const signal = dialogs.current?.signal;
+    return await confirm({ ...options, signal }) && !signal?.aborted;
+  };
 
+  const { commit } = props;
+  const setData = useCallback((snap: CustomizationSnapshotPayload) => commit(scope, snap), [commit, scope]);
   const flash = useCallback((m: string) => { setToast(m); window.setTimeout(() => setToast(null), 2400); }, []);
   const onError = useCallback((m: string) => flash(`⚠ ${m}`), [flash]);
-  const onSaved = useCallback((snap: CustomizationSnapshotPayload) => { setData(snap); flash('已保存 · 下个会话即生效'); }, [flash]);
-
-  const load = useCallback(async () => {
-    try { setData(await apiJson('/api/customization')); }
-    catch (e: any) { setLoadErr(e?.message ?? '加载失败'); }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
+  const onSaved = useCallback((snap: CustomizationSnapshotPayload) => {
+    setData(snap);
+    flash(scope === 'wecom' ? '已保存 · 企业微信下一轮即生效' : '已保存 · 下个会话即生效');
+  }, [flash, setData, scope]);
 
   const post = async (path: string, body?: unknown) => {
     try {
-      const res = await apiJson(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+      const res = await requestJson(czPath(path, scope), { method: 'POST', headers: czJsonHeaders(scope), body: body ? JSON.stringify(body) : undefined });
       if (res.snapshot) setData(res.snapshot);
       return res;
     } catch (e: any) { onError(e?.message ?? '操作失败'); }
@@ -311,18 +536,88 @@ function CustomizationPage() {
 
   const setEnabled = async (enabled: boolean) => {
     try {
-      const res = await apiJson('/api/customization/enabled', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) });
+      const res = await requestJson(czPath('/api/customization/enabled', scope), { method: 'PUT', headers: czJsonHeaders(scope), body: JSON.stringify({ enabled }) });
       setData(res.snapshot);
       flash(enabled ? '自定义已启用' : '自定义已停用（覆盖保留）');
     } catch (e: any) { onError(e?.message ?? '操作失败'); }
   };
 
-  if (loadErr) return <div className="cz-page"><div className="cz-error">加载失败：{loadErr}</div></div>;
-  if (!data) return <LoadingState label="加载自定义配置…" />;
+  const stages = data?.stages?.length ? data.stages : FALLBACK_STAGES;
+  const blockMeta = useMemo(() => new Map((data?.blocks ?? []).map(b => [b.id, b])), [data]);
+  const stageLabel = useMemo(() => new Map(stages.map(s => [s.id, s.label])), [stages]);
 
-  const blocks = Array.from(new Set(data.fragments.map(f => f.block)));
-  const promptModified = data.fragments.filter(f => f.locales[locale]?.override !== null).length;
-  const skillsModified = data.skills.filter(s => s.override !== null || s.disabled).length;
+  // Number of modified fragments per stage (counts cross-listed in each), for
+  // tab badges.
+  const modifiedCountByStage = useMemo(() => {
+    const m: Record<StageId, number> = { new: 0, followup: 0, send: 0 };
+    for (const f of data?.fragments ?? []) {
+      if (f.locales[rowLocale(f, locale)]?.override == null) continue;
+      if (belongsToStage(f, 'new')) m.new += 1;
+      if (belongsToStage(f, 'followup')) m.followup += 1;
+      if (belongsToStage(f, 'send')) m.send += 1;
+    }
+    return m;
+  }, [data, locale]);
+  const skillsModified = (data?.skills ?? []).filter(s => s.override !== null || s.disabled).length;
+
+  // Global search across every stage: match label / key / current text.
+  const searchResults = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return null;
+    return (data?.fragments ?? []).filter(f => {
+      const ls = f.locales[rowLocale(f, locale)] ?? { factory: '', override: null };
+      return f.label.toLowerCase().includes(q)
+        || f.key.toLowerCase().includes(q)
+        || (ls.override ?? ls.factory).toLowerCase().includes(q);
+    });
+  }, [query, data, locale]);
+
+  const wecom = scope === 'wecom';
+  const activeTab = resolveCustomizationTab(tab, scope, stages.map(st => st.id));
+  // Only with a WeCom connection: the switch (and its own style block, so the
+  // Feishu-only page keeps exactly its markup).
+  const scopeTabs = hasWecomBots ? (
+    <>
+      <style>{SCOPE_CSS}</style>
+      <div className="cz-scope-tabs" role="tablist" aria-label="平台">
+        {([['feishu', '飞书'], ['wecom', '企业微信']] as const).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={scope === id}
+            className={`cz-scope-tab${scope === id ? ' cz-scope-tab-on' : ''}`}
+            onClick={() => { if (id !== scope) props.onScope(id); }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </>
+  ) : null;
+
+  if (loadErr) return <div className="cz-page">{scopeTabs}<div className="cz-error">加载失败：{loadErr}</div></div>;
+  if (!data) {
+    return hasWecomBots
+      ? <section className="cz-page">{scopeTabs}<LoadingState label="加载自定义配置…" /></section>
+      : <LoadingState label="加载自定义配置…" />;
+  }
+
+  // Ordered blocks for a stage: native fragments first, then cross-listed.
+  const blocksForStage = (stage: StageId) => {
+    const all = data.fragments.filter(f => belongsToStage(f, stage));
+    const orderedIds = Array.from(new Set(all.map(f => f.block))); // catalog order
+    const native = new Set(data.fragments.filter(f => f.stage === stage).map(f => f.block));
+    orderedIds.sort((a, b) => Number(!native.has(a)) - Number(!native.has(b)) || 0);
+    return orderedIds.map(blockId => ({
+      blockId,
+      cross: !native.has(blockId),
+      fragments: all.filter(f => f.block === blockId),
+    }));
+  };
+
+  const activeStage = stages.find(s => s.id === activeTab);
+  const searching = searchResults !== null;
 
   return (
     <section className="cz-page">
@@ -331,40 +626,82 @@ function CustomizationPage() {
       <div className="cz-head">
         <div>
           <h1>自定义中心</h1>
-          <p>调优 botmux 内置的框架 prompt 与内置 skill。所有改动<b>下一个会话即生效，无需重启 daemon</b>；随时可逐项恢复出厂或整体回滚。</p>
+          {wecom
+            ? <p>调优企业微信会话里 botmux 内置的框架 prompt：网关每轮写进任务块的说明，以及专用 core 注入的片段。改动对所有企业微信连接生效，<b>下一轮 / 下一个会话即生效，无需重启</b>；随时可逐项恢复出厂或整体回滚。</p>
+            : <p>调优 botmux 内置的框架 prompt 与内置 skill。所有改动<b>下一个会话即生效，无需重启 daemon</b>；随时可逐项恢复出厂或整体回滚。</p>}
         </div>
       </div>
+
+      {scopeTabs}
+      {wecom ? <p className="cz-scope-note">角色与业务提示词在各企业微信连接的 Bot 配置里设置；这里只调 botmux 内置的框架文案，与飞书那套互不影响。</p> : null}
 
       {/* master switch */}
       <div className="cz-master">
         <div className="cz-master-txt">
-          <b>启用自定义</b>
-          <span>关闭后所有覆盖立即停用、但不删除——排查「是不是我改的 prompt 导致的」时一键回到出厂行为。</span>
+          <b>{wecom ? '启用企业微信自定义' : '启用自定义'}</b>
+          <span>{wecom
+            ? '只作用于企业微信连接；关闭后这套覆盖立即停用、但不删除。飞书那套不受影响。'
+            : '关闭后所有覆盖立即停用、但不删除——排查「是不是我改的 prompt 导致的」时一键回到出厂行为。'}</span>
         </div>
-      {/* Reuse the dashboard's proven .toggle-row/.switch (label + hidden
-          checkbox + span) instead of a bare <button>: the global `button` rule
-          forces min-height:32px + horizontal padding, which inflated a
-          hand-rolled switch and pushed its knob outside the track. */}
-      <label className="toggle-row cz-master-switch">
-        <input type="checkbox" checked={data.enabled} onChange={e => void setEnabled(e.currentTarget.checked)} />
-        <span className="switch" aria-hidden="true" />
-      </label>
+        <label className="toggle-row cz-master-switch">
+          <input type="checkbox" checked={data.enabled} onChange={e => void setEnabled(e.currentTarget.checked)} />
+          <span className="switch" aria-hidden="true" />
+        </label>
       </div>
 
       <div className={`cz-dim${data.enabled ? '' : ' cz-dim-off'}`}>
 
-        {/* toolbar */}
+        {/* primary stage tabs + skills */}
+        <div className="cz-tabs" role="tablist">
+          {stages.map(s => (
+            <button
+              key={s.id}
+              role="tab"
+              className={`cz-stage-tab${activeTab === s.id ? ' cz-stage-tab-on' : ''}`}
+              onClick={() => setTab(s.id)}
+            >
+              {s.label}
+              {modifiedCountByStage[s.id] > 0 ? <span className="cz-tab-badge">{modifiedCountByStage[s.id]}</span> : null}
+            </button>
+          ))}
+          {wecom ? null : (
+            <>
+              <span className="cz-tabs-sep" />
+              <button
+                role="tab"
+                className={`cz-stage-tab${activeTab === 'skills' ? ' cz-stage-tab-on' : ''}`}
+                onClick={() => setTab('skills')}
+              >
+                内置 Skill
+                {skillsModified > 0 ? <span className="cz-tab-badge">{skillsModified}</span> : null}
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* secondary row: locale + search + actions */}
         <div className="cz-toolbar">
-          <div className="cz-locale-tabs">
-            {Object.keys(data.fragments[0]?.locales ?? { zh: 0, en: 0 }).map(loc => (
-              <button key={loc} className={`cz-tab${locale === loc ? ' cz-tab-on' : ''}`} onClick={() => setLocale(loc)}>{loc.toUpperCase()}</button>
-            ))}
-          </div>
+          {activeTab !== 'skills' ? (
+            <>
+              <div className="cz-locale-tabs">
+                {Object.keys(data.fragments[0]?.locales ?? { zh: 0, en: 0 }).map(loc => (
+                  <button key={loc} className={`cz-tab${locale === loc ? ' cz-tab-on' : ''}`} onClick={() => setLocale(loc)}>{loc.toUpperCase()}</button>
+                ))}
+              </div>
+              <input
+                className="cz-search"
+                type="search"
+                placeholder="搜索提示词名称 / key / 文案…"
+                value={query}
+                onChange={e => setQuery(e.target.value)}
+              />
+            </>
+          ) : <div className="cz-toolbar-spacer" />}
           <div className="cz-toolbar-spacer" />
           <button className="cz-btn cz-btn-ghost" onClick={() => setShowHistory(h => !h)}>历史 / 回滚 ({data.history.length})</button>
-          <a className="cz-btn cz-btn-ghost" href="/api/customization/export" download>导出 bundle</a>
+          <a className="cz-btn cz-btn-ghost" href={czPath('/api/customization/export', scope)} download>导出 bundle</a>
           <button className="cz-btn cz-btn-ghost" onClick={() => setShowImport(true)}>导入 bundle</button>
-          <button className="cz-btn cz-btn-danger" onClick={async () => { if (await confirm({ title: '全部恢复出厂', message: '把所有 prompt/skill 覆盖恢复出厂？会先存快照，可回滚撤回。', danger: true, confirmLabel: '恢复出厂' })) { await post('/api/customization/reset-all'); flash('已全部恢复出厂'); } }}>全部恢复出厂</button>
+          <button className="cz-btn cz-btn-danger" onClick={async () => { if (await ask({ title: '全部恢复出厂', message: wecom ? '把企业微信这套 prompt 覆盖全部恢复出厂？飞书那套不受影响；会先存快照，可回滚撤回。' : '把所有 prompt/skill 覆盖恢复出厂？会先存快照，可回滚撤回。', danger: true, confirmLabel: '恢复出厂' })) { await post('/api/customization/reset-all'); flash('已全部恢复出厂'); } }}>全部恢复出厂</button>
         </div>
 
         {showHistory ? (
@@ -376,52 +713,82 @@ function CustomizationPage() {
                   <span className="cz-hist-when">{rel(s.at)}</span>
                   <span className="cz-hist-label">{s.label}</span>
                   <span className="cz-hist-sum">prompt {s.summary.promptKeys} · skill {s.summary.skills} · {s.summary.enabled ? 'on' : 'off'}</span>
-                  <button className="cz-link" onClick={async () => { if (await confirm({ title: '回滚快照', message: '回滚到此快照？回滚本身也会存快照，非破坏式。', confirmLabel: '回滚' })) { await post('/api/customization/rollback', { id: s.id }); flash('已回滚'); } }}>回滚到此</button>
+                  <button className="cz-link" onClick={async () => { if (await ask({ title: '回滚快照', message: '回滚到此快照？回滚本身也会存快照，非破坏式。', confirmLabel: '回滚' })) { await post('/api/customization/rollback', { id: s.id }); flash('已回滚'); } }}>回滚到此</button>
                 </div>
               ))}
             </div>
           </div>
         ) : null}
 
-        {/* prompt fragments */}
-        <div className="cz-section">
-          <header>
-            <span className="cz-dot" /><h2>内置 Prompt 片段</h2>
-            <span className="cz-sub">实际注入模型的内容 · {promptModified} 处已改（{locale.toUpperCase()}）</span>
-          </header>
-          <div className="cz-section-body">
+        {activeTab !== 'skills' ? (
+          <>
+            {!searching && activeStage ? <p className="cz-stage-blurb">{activeStage.blurb}</p> : null}
+
+            {searching ? (
+              <div className="cz-section">
+                <header><span className="cz-dot" /><h2>搜索结果</h2><span className="cz-sub">{searchResults!.length} 条匹配（跨全部阶段；当前语言 {locale.toUpperCase()}）</span></header>
+                <div className="cz-section-body">
+                  {searchResults!.length === 0 ? <div className="cz-hint">没有匹配的提示词。</div> : (
+                    Array.from(new Set(searchResults!.map(f => f.block))).map(bid => (
+                      <BlockGroup
+                        key={bid}
+                        blockId={bid}
+                        meta={blockMeta.get(bid)}
+                        fragments={searchResults!.filter(f => f.block === bid)}
+                        locale={locale}
+                        scope={scope}
+                        onSaved={onSaved}
+                        onError={onError}
+                        stageTagFor={f => stageLabel.get(f.stage) ?? f.stage}
+                      />
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              (activeTab === 'new' || activeTab === 'followup' || activeTab === 'send') && blocksForStage(activeTab).map(group => (
+                <div key={group.blockId} className={group.cross ? 'cz-cross' : ''}>
+                  {group.cross ? <div className="cz-cross-head">同时在本阶段注入（与「{stageLabel.get(data.fragments.find(f => f.block === group.blockId)!.stage)}」阶段共用同一条文案）</div> : null}
+                  <BlockGroup
+                    blockId={group.blockId}
+                    meta={blockMeta.get(group.blockId)}
+                    fragments={group.fragments}
+                    locale={locale}
+                    scope={scope}
+                    onSaved={onSaved}
+                    onError={onError}
+                  />
+                </div>
+              ))
+            )}
+
             <div className="cz-legend">
               <span><i className="cz-sq cz-sq-editable" />可编辑：点击就地改</span>
               <span><i className="cz-sq cz-sq-conditional" />条件行：下拉决定是否注入</span>
               <span className="cz-chip cz-chip-ph" style={{ fontSize: 10 }}>{'{占位符}'}</span> 删不得，保存时校验
+              <span className="cz-hint">「注入条件」说明该文案何时出现；改文案不影响注入开关</span>
             </div>
-            <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如 <code>botmux send</code>），但机器人可能因此无法把回复发回飞书。拿不准就点「恢复出厂」。</div>
-            {blocks.map(block => (
-              <div key={block} className="cz-block">
-                <div className="cz-block-label"><span className="cz-block-tag">{BLOCK_LABELS[block] ?? block}</span><span className="cz-block-line" /></div>
-                {data.fragments.filter(f => f.block === block).map(f => (
-                  <FragmentRow key={f.key} frag={f} locale={locale} onSaved={onSaved} onError={onError} />
-                ))}
-              </div>
-            ))}
+            {wecom
+              ? <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如回复发送方式那一行），但机器人可能因此无法把回复发回企业微信。拿不准就点「恢复出厂」。</div>
+              : <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如 <code>botmux send</code>），但机器人可能因此无法把回复发回飞书。拿不准就点「恢复出厂」。</div>}
+          </>
+        ) : (
+          /* skills tab */
+          <div className="cz-section">
+            <header>
+              <span className="cz-dot" /><h2>内置 Skill 覆盖</h2>
+              <span className="cz-sub">{data.skills.length} 个内置技能 · {skillsModified} 个已改/停用</span>
+            </header>
+            <div className="cz-section-body">
+              {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} />)}
+            </div>
           </div>
-        </div>
-
-        {/* skills */}
-        <div className="cz-section">
-          <header>
-            <span className="cz-dot" /><h2>内置 Skill 覆盖</h2>
-            <span className="cz-sub">{data.skills.length} 个内置技能 · {skillsModified} 个已改/停用</span>
-          </header>
-          <div className="cz-section-body">
-            {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} />)}
-          </div>
-        </div>
+        )}
 
       </div>
 
       {toast ? <div className="cz-toast">{toast}</div> : null}
-      {showImport ? <ImportModal onClose={() => setShowImport(false)} onApplied={onSaved} onError={onError} /> : null}
+      {showImport ? <ImportModal scope={scope} onClose={() => setShowImport(false)} onApplied={onSaved} onError={onError} /> : null}
     </section>
   );
 }
@@ -432,25 +799,52 @@ export function renderCustomizationPage(root: HTMLElement): PageDisposer {
 
 // ─── Scoped CSS (uses shared design tokens; cz- prefix avoids collisions) ────
 
+/** Platform switch styles; rendered only with the switch itself. */
+const SCOPE_CSS = `
+.cz-scope-tabs{display:inline-flex;gap:2px;margin:16px 0 0;background:var(--surface-muted);border:1px solid var(--border-soft);border-radius:12px;padding:3px;}
+.cz-scope-tab{border:none;background:none;color:var(--muted);padding:7px 18px;border-radius:9px;cursor:pointer;font-size:13.5px;font-weight:600;font-family:inherit;min-height:0;}
+.cz-scope-tab:hover{color:var(--accent-strong);}
+.cz-scope-tab-on{background:var(--surface);color:var(--fg);box-shadow:var(--shadow);}
+.cz-scope-note{margin:10px 2px 0;color:var(--muted);font-size:12.5px;}
+@media (max-width:640px){
+  .cz-scope-tabs{display:flex;}
+  .cz-scope-tab{flex:1;}
+}
+`;
+
 const PAGE_CSS = `
-.cz-page{max-width:960px;padding:20px 22px 80px;}
+.cz-page{max-width:1080px;padding:20px 22px 80px;}
 .cz-head h1{font-size:22px;margin:0 0 4px;font-weight:680;}
-.cz-head p{margin:0;color:var(--muted);font-size:13.5px;max-width:66ch;}
+.cz-head p{margin:0;color:var(--muted);font-size:13.5px;max-width:72ch;}
 .cz-error{color:var(--danger);padding:20px;}
-.cz-master{margin:18px 0 20px;display:flex;align-items:center;gap:16px;padding:14px 18px;border:1px solid var(--border-soft);border-radius:var(--radius);background:linear-gradient(100deg,var(--accent-soft),transparent 70%);}
-.cz-master-txt{flex:1;}
+.cz-master{margin:18px 0 16px;display:flex;align-items:center;gap:16px;padding:14px 18px;border:1px solid var(--border-soft);border-radius:var(--radius);background:linear-gradient(100deg,var(--accent-soft),transparent 70%);}
+.cz-master-txt{flex:1;min-width:0;}
 .cz-master-txt b{font-size:14.5px;}
 .cz-master-txt span{display:block;color:var(--muted);font-size:12.5px;margin-top:2px;}
 .cz-master-switch{flex:none;padding:0;margin:0;align-items:center;}
 .cz-dim{transition:opacity .2s,filter .2s;}
 .cz-dim-off{opacity:.45;filter:grayscale(.5);pointer-events:none;}
-.cz-toolbar{display:flex;align-items:center;gap:8px;margin-bottom:18px;flex-wrap:wrap;}
+
+/* primary stage tabs */
+.cz-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px;}
+.cz-stage-tab{border:1px solid var(--border-soft);background:var(--surface);color:var(--muted);border-radius:12px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;min-height:0;transition:all .15s;}
+.cz-stage-tab:hover{border-color:var(--accent);color:var(--accent-strong);}
+.cz-stage-tab-on{background:var(--accent-fill);border-color:var(--accent);color:var(--on-accent);box-shadow:var(--shadow);}
+.cz-stage-tab-on:hover{color:var(--on-accent);}
+.cz-tab-badge{background:var(--warning-soft);color:var(--warning);border-radius:999px;font-size:11px;font-weight:700;min-width:18px;height:18px;line-height:18px;text-align:center;padding:0 5px;}
+.cz-stage-tab-on .cz-tab-badge{background:rgba(0,0,0,.18);color:inherit;}
+.cz-tabs-sep{width:1px;align-self:stretch;background:var(--border-soft);margin:2px 6px;}
+.cz-stage-blurb{margin:0 2px 14px;color:var(--muted);font-size:12.5px;}
+
+.cz-toolbar{display:flex;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
 .cz-locale-tabs{display:flex;gap:2px;background:var(--surface-muted);border:1px solid var(--border-soft);border-radius:10px;padding:2px;}
 .cz-tab{border:none;background:none;color:var(--muted);padding:5px 12px;border-radius:8px;cursor:pointer;font-size:12.5px;font-family:inherit;min-height:0;}
 .cz-tab-on{background:var(--surface);color:var(--fg);font-weight:600;box-shadow:var(--shadow);}
+.cz-search{flex:0 1 280px;min-width:160px;height:32px;border:1px solid var(--border);background:var(--surface);border-radius:10px;padding:0 12px;font-size:12.5px;color:var(--fg);font-family:inherit;}
+.cz-search:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
 .cz-toolbar-spacer{flex:1;}
 .cz-btn{border:none;border-radius:10px;height:32px;padding:0 13px;font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;text-decoration:none;}
-.cz-btn-primary{background:var(--accent);color:var(--on-accent);}
+.cz-btn-primary{background:var(--accent-fill);color:var(--on-accent);}
 .cz-btn-ghost{background:var(--surface);border:1px solid var(--border);color:var(--fg);}
 .cz-btn-ghost:hover{border-color:var(--accent);color:var(--accent-strong);}
 .cz-btn-danger{background:var(--danger-soft);color:var(--danger);}
@@ -461,23 +855,30 @@ const PAGE_CSS = `
 .cz-section > header h2{font-size:15px;margin:0;font-weight:640;}
 .cz-section > header .cz-sub{color:var(--faint);font-size:12px;margin-left:auto;}
 .cz-section-body{padding:10px 18px 16px;}
-.cz-legend{display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:6px 0 12px;color:var(--muted);font-size:11.5px;border-bottom:1px solid var(--border-soft);margin-bottom:10px;}
+
+/* cross-stage shared blocks */
+.cz-cross-head{margin:16px 0 4px;padding:6px 10px;border-left:3px solid var(--border);color:var(--faint);font-size:11.5px;}
+.cz-cross:first-child .cz-cross-head{margin-top:2px;}
+
+.cz-legend{display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:10px 2px 4px;color:var(--muted);font-size:11.5px;}
 .cz-legend span{display:inline-flex;align-items:center;gap:6px;}
 .cz-sq{width:10px;height:10px;border-radius:3px;display:inline-block;}
 .cz-sq-editable{background:var(--accent);}
 .cz-sq-conditional{background:var(--warning);}
-.cz-callout{background:var(--warning-soft);border:1px solid color-mix(in srgb,var(--warning) 30%,transparent);border-radius:10px;padding:9px 13px;color:var(--warning);font-size:12px;margin-bottom:14px;}
+.cz-callout{background:var(--warning-soft);border:1px solid color-mix(in srgb,var(--warning) 30%,transparent);border-radius:10px;padding:9px 13px;color:var(--warning);font-size:12px;margin:8px 0 0;}
 .cz-callout code{background:rgba(0,0,0,.08);padding:0 4px;border-radius:4px;}
-.cz-block{margin-bottom:14px;}
-.cz-block-label{display:flex;align-items:center;gap:8px;margin:14px 0 6px;}
-.cz-block-tag{font-family:var(--mono);font-size:11.5px;color:var(--accent-strong);background:var(--accent-soft);padding:2px 9px;border-radius:6px;}
-.cz-block-line{flex:1;height:1px;background:var(--border-soft);}
+.cz-block{margin-bottom:12px;}
+.cz-block-label{display:flex;align-items:baseline;gap:8px;margin:14px 0 6px;flex-wrap:wrap;}
+.cz-block-tag{font-family:var(--mono);font-size:11.5px;color:var(--accent-strong);background:var(--accent-soft);padding:2px 9px;border-radius:6px;white-space:nowrap;}
+.cz-block-hint{color:var(--faint);font-size:11.5px;}
+.cz-block-line{flex:1;min-width:40px;height:1px;background:var(--border-soft);align-self:center;}
 .cz-frag{border:1px solid transparent;border-radius:10px;padding:8px 10px;margin:3px 0;position:relative;}
 .cz-frag-bar{position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:3px;}
 .cz-frag-editable .cz-frag-bar,.cz-frag-placeholder .cz-frag-bar{background:var(--accent);}
 .cz-frag-conditional .cz-frag-bar{background:var(--warning);}
 .cz-frag-inner{padding-left:12px;}
 .cz-frag-top{display:flex;align-items:center;gap:8px;margin-bottom:3px;flex-wrap:wrap;}
+.cz-stage-tag{font-size:10px;font-weight:700;color:var(--accent-strong);background:var(--accent-soft);border-radius:6px;padding:1px 7px;white-space:nowrap;}
 .cz-frag-label{font-size:12.5px;font-weight:600;}
 .cz-frag-key{font-family:var(--mono);font-size:10.5px;color:var(--faint);}
 .cz-frag-badges{margin-left:auto;display:flex;gap:6px;align-items:center;}
@@ -488,6 +889,7 @@ const PAGE_CSS = `
 .cz-chip-ph{background:var(--accent-soft);color:var(--accent-strong);}
 .cz-chip-cond{background:var(--accent-soft);color:var(--accent-strong);display:inline-flex;align-items:center;gap:6px;}
 .cz-cond-select{border:1px solid var(--border);background:var(--surface);color:var(--fg);border-radius:6px;font-size:11px;padding:1px 4px;font-family:inherit;}
+.cz-gate{font-size:11px;color:var(--faint);margin:0 0 4px;}
 .cz-link{background:none;border:none;color:var(--accent);cursor:pointer;font-size:12px;font-family:inherit;padding:2px 4px;border-radius:6px;min-height:0;}
 .cz-link:hover{background:var(--accent-soft);}
 .cz-link-danger{color:var(--danger);}
@@ -497,7 +899,12 @@ const PAGE_CSS = `
 .cz-frag-text:hover{background:var(--accent-soft);border-radius:6px;}
 .cz-edit-hint{opacity:0;color:var(--accent);margin-left:6px;font-size:11px;}
 .cz-frag-text:hover .cz-edit-hint{opacity:1;}
-.cz-textarea{width:100%;background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-family:var(--mono);font-size:12px;line-height:1.6;color:var(--fg);resize:vertical;}
+.cz-edit{margin-top:4px;}
+.cz-tokens{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:7px;}
+.cz-tokens-cap{font-size:11px;color:var(--faint);}
+.cz-token{border:1px solid var(--border);background:var(--surface-muted);color:var(--accent-strong);font-family:var(--mono);font-size:11px;border-radius:7px;padding:2px 9px;cursor:pointer;min-height:0;}
+.cz-token:hover{border-color:var(--accent);background:var(--accent-soft);}
+.cz-textarea{width:100%;background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-family:var(--mono);font-size:12px;line-height:1.6;color:var(--fg);resize:vertical;box-sizing:border-box;}
 .cz-textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
 .cz-edit-actions{display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap;}
 .cz-hint{color:var(--faint);font-size:11.5px;}
@@ -530,10 +937,17 @@ const PAGE_CSS = `
 .cz-diff-disable .cz-diff-mark{color:var(--danger);}
 .cz-diff-id{color:var(--fg);flex:none;}
 .cz-diff-after{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.cz-hist-row{display:flex;align-items:center;gap:12px;padding:8px 2px;border-bottom:1px solid var(--border-soft);font-size:12.5px;}
+.cz-hist-row{display:flex;align-items:center;gap:12px;padding:8px 2px;border-bottom:1px solid var(--border-soft);font-size:12.5px;flex-wrap:wrap;}
 .cz-hist-row:last-child{border-bottom:none;}
 .cz-hist-when{color:var(--faint);font-size:11.5px;width:56px;flex:none;}
-.cz-hist-label{flex:1;}
+.cz-hist-label{flex:1;min-width:120px;}
 .cz-hist-sum{color:var(--faint);font-size:11px;font-family:var(--mono);}
 .cz-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 18px;border-radius:10px;font-size:13px;z-index:50;box-shadow:var(--shadow);}
+@media (max-width:640px){
+  .cz-page{padding:16px 14px 60px;}
+  .cz-stage-tab{padding:8px 12px;font-size:13px;}
+  .cz-search{flex:1 1 100%;order:3;}
+  .cz-toolbar-spacer{display:none;}
+  .cz-hist-sum{width:100%;}
+}
 `;

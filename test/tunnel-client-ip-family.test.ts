@@ -69,11 +69,15 @@ const { FakeWebSocket, createWebSocketStream, netConnect } = vi.hoisted(() => {
   };
 });
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, createWebSocketStream }));
+const applyClientDefaults = vi.hoisted(() => vi.fn());
+const setPlatformTeams = vi.hoisted(() => vi.fn());
+const removePlatformBinding = vi.hoisted(() => vi.fn());
+vi.mock('../src/platform/client-defaults.js', () => ({ applyPlatformClientDefaults: applyClientDefaults }));
 vi.mock('node:net', () => ({ default: { connect: netConnect } }));
 
 vi.mock('../src/platform/binding.js', () => ({
-  setPlatformTeams: vi.fn(),
-  clearPlatformBinding: vi.fn(),
+  setPlatformTeams: (...args: unknown[]) => setPlatformTeams(...args),
+  removePlatformBinding: (...args: unknown[]) => removePlatformBinding(...args),
 }));
 
 import { startPlatformTunnelClient } from '../src/platform/tunnel-client.js';
@@ -96,10 +100,28 @@ describe('tunnel-client 不强制协议族', () => {
     FakeWebSocket.instances.length = 0;
     createWebSocketStream.mockClear();
     netConnect.mockClear();
+    applyClientDefaults.mockClear();
+    setPlatformTeams.mockClear();
+    removePlatformBinding.mockClear();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('registered 控制帧转发可选 clientDefaults，缺省字段不触发清除', () => {
+    const handle = startPlatformTunnelClient(makeOpts());
+    const socket = FakeWebSocket.instances[0]!;
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit('open');
+    socket.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
+    expect(applyClientDefaults).not.toHaveBeenCalled();
+    const clientDefaults = { larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com' } };
+    socket.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1', clientDefaults }));
+    expect(applyClientDefaults).toHaveBeenCalledExactlyOnceWith(clientDefaults, {
+      platformUrl: 'https://platform.test', machineId: 'm-1',
+    });
+    handle.stop();
   });
 
   it('控制连接不传 family，让 happy-eyeballs 自动选路', () => {
@@ -175,6 +197,63 @@ describe('tunnel-client 不强制协议族', () => {
     for (const inst of FakeWebSocket.instances) {
       expect(inst.opts.family).toBeUndefined();
     }
+    handle.stop();
+  });
+
+  it('非主平台隧道不覆盖主平台 clientDefaults', () => {
+    const handle = startPlatformTunnelClient({ ...makeOpts(), applyClientDefaults: false });
+    const socket = FakeWebSocket.instances[0]!;
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit('open');
+    socket.emit('message', JSON.stringify({
+      type: 'registered',
+      machineId: 'm-1',
+      clientDefaults: { larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com' } },
+    }));
+    expect(applyClientDefaults).not.toHaveBeenCalled();
+    handle.stop();
+  });
+
+  it('join-team 按来源 URL 与绑定身份回写 teams', () => {
+    const handle = startPlatformTunnelClient(makeOpts());
+    const socket = FakeWebSocket.instances[0]!;
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit('open');
+    socket.emit('message', JSON.stringify({ type: 'join-team', teamId: 'team-1', teamName: 'Team One' }));
+    expect(setPlatformTeams).toHaveBeenCalledWith(
+      [{ teamId: 'team-1', teamName: 'Team One' }],
+      'https://platform.test',
+      { machineId: 'm-1', machineToken: 'tok' },
+    );
+    handle.stop();
+  });
+
+  it('stop 后旧 socket 的所有迟到控制帧都失去权限', () => {
+    const onTeamSync = vi.fn();
+    const handle = startPlatformTunnelClient({ ...makeOpts(), onTeamSync });
+    const socket = FakeWebSocket.instances[0]!;
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit('open');
+    handle.stop();
+    const socketCount = FakeWebSocket.instances.length;
+    socket.emit('message', JSON.stringify({ type: 'team-sync', rev: 'stale', teams: [] }));
+    socket.emit('message', JSON.stringify({ type: 'join-team', teamId: 'stale-team' }));
+    socket.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'stale-stream' }));
+    expect(onTeamSync).not.toHaveBeenCalled();
+    expect(setPlatformTeams).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(socketCount);
+  });
+
+  it('remote unbound 只删除当前 URL 对应的精确绑定身份', () => {
+    const handle = startPlatformTunnelClient(makeOpts());
+    const socket = FakeWebSocket.instances[0]!;
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit('open');
+    socket.emit('message', JSON.stringify({ type: 'unbound' }));
+    expect(removePlatformBinding).toHaveBeenCalledExactlyOnceWith('https://platform.test', {
+      machineId: 'm-1',
+      machineToken: 'tok',
+    });
     handle.stop();
   });
 });

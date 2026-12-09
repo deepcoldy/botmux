@@ -1,0 +1,570 @@
+import { createHash } from 'node:crypto';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import {
+  BridgeTurnQueue,
+  BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+  BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+  isHeldInCliQueue,
+  isHeldPendingMark,
+  makeFingerprint,
+  normaliseForFingerprint,
+} from '../src/services/bridge-turn-queue.js';
+import type { BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
+import {
+  ClaudeGoalAbortWatch,
+  drainTranscript,
+  splitTranscriptEventsByCutoff,
+  type TranscriptEvent,
+} from '../src/services/claude-transcript.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { SessionEventGateway } from '../src/core/session-event-gateway.js';
+import { admitSessionCommand } from '../src/services/session-command-gateway.js';
+import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
+import type { CliId } from '../src/adapters/cli/types.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
+import { busyProbeRegion } from '../src/utils/busy-probe.js';
+import { BusyReadyFallbackGate } from '../src/utils/busy-ready-fallback.js';
+import type { WorkerToDaemon } from '../src/types.js';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('worker fingerprint fallback and queue hold events', () => {
+  const TEXT = '<user_message>continue the task in this topic</user_message>';
+
+  function heldFixture(held: boolean) {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const queue = new BridgeTurnQueue();
+    queue.mark('t1', makeFingerprint(TEXT), Date.now(), normaliseForFingerprint(TEXT));
+    if (held) {
+      queue.ingest([{ type: 'queue-operation', operation: 'enqueue', timestamp: new Date().toISOString(), content: TEXT } as unknown as TranscriptEvent]);
+    }
+    expect(isHeldInCliQueue(queue.peek()[0])).toBe(held);
+    let scans = 0;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: '/nowhere', bridgeJsonlPath: '/nowhere/own.jsonl', bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      decideFingerprintSwitch: () => { scans += 1; return { action: 'no-match' }; },
+      findJsonlContainingFingerprint: () => null, findJsonlsContainingExactContent: () => [],
+      bridgeApplyFingerprintSwitch: () => {}, log: () => {},
+    };
+    const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
+    return { scanFor: (ms: number) => { for (let t = 0; t <= ms; t += 1_000) { scan(); vi.advanceTimersByTime(1_000); } return scans; } };
+  }
+
+  function heldQueue(markAt = Date.now()): BridgeTurnQueue {
+    const queue = new BridgeTurnQueue();
+    queue.mark('t1', makeFingerprint(TEXT), markAt, normaliseForFingerprint(TEXT));
+    queue.ingest([{ type: 'queue-operation', operation: 'enqueue', timestamp: new Date(markAt + 1_000).toISOString(), content: TEXT } as unknown as TranscriptEvent]);
+    expect(isHeldInCliQueue(queue.peek()[0])).toBe(true);
+    return queue;
+  }
+
+  it('scans a held input once a minute instead of every 10 seconds', () => {
+    expect(heldFixture(true).scanFor(120_000)).toBe(3);
+    expect(heldFixture(false).scanFor(120_000)).toBe(13);
+  });
+
+  it('keeps the held interval strictly wider than the normal interval', () => {
+    expect(BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS)
+      .toBeGreaterThan(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS);
+  });
+
+  it('ends queue hold when Claude returns to its prompt', () => {
+    const bridgeQueue = heldQueue();
+    const stop = new Error('stop after the bridge step');
+    const scope: Record<string, unknown> = {
+      idleDetector: undefined, traexFirstPromptViewportRejects: () => false,
+      remoteRunnerRecoveredTurnInFlight: false, bareShellLaunchBlocked: false,
+      currentInputDeliveryQuarantine: () => undefined, currentPostTerminalInputFence: () => undefined,
+      isPromptReady: false, stopStructuredStartGraceRecheck: () => {}, isCodexAppCliId: () => false,
+      lastInitConfig: { cliId: 'claude-code' }, cliRestartInProgress: false, replacementSpawnInProgress: false,
+      probeStartupBlocker: () => false, stopBusyPatternIdleProbe: () => {}, readyGate: { shouldHold: () => false },
+      awaitingPostSessionStartPromptEvidence: false, isSettlingFirstFlush: false,
+      freshnessInputQueue: { onPromptReady: () => 'proceed' }, spawnArgvTurnStartGateHolds: () => false,
+      backgroundTaskTracker: { pendingTurnAgents: () => 0 },
+      hasStructuredLifecycleBlock: () => false, structuredRejectedReadyEvidenceGeneration: undefined,
+      queuedTurnAdvanceConsumedForPrompt: undefined, decideQueuedReadyTransition: () => ({}),
+      ptyOutputGeneration: { snapshot: () => 0 }, durableTurnInFlight: false,
+      preserveActiveTurnAuthorityForReady: false, queuedTypeAheadTurns: [], releaseActiveTurnAuthority: () => {},
+      promptReadyEdges: 0, judgeClaudeBridgeTurn: () => {}, bridgeQueue,
+      settleSessionRenameOnPrompt: () => { throw stop; },
+      log: () => {},
+    };
+    scope.nativeSessionForkPending = loadWorkerFunction('nativeSessionForkPending', scope);
+    scope.holdForNativeSessionFork = loadWorkerFunction('holdForNativeSessionFork', scope);
+    scope.releaseInterruptedStructuredBridgeOnFirstPrompt
+      = loadWorkerFunction('releaseInterruptedStructuredBridgeOnFirstPrompt', scope);
+    expect(() => loadWorkerFunction<() => void>('markPromptReady', scope)()).toThrow(stop);
+    expect(isHeldInCliQueue(bridgeQueue.peek()[0])).toBe(false);
+  });
+
+  it('ends queue hold on a transcript switch', () => {
+    const bridgeQueue = heldQueue();
+    const scope: Record<string, unknown> = {
+      disarmProvisionalExitWatch: () => {}, bridgeQueue, bridgeTranscriptGeneration: 0,
+    };
+    loadWorkerFunction<() => void>('beginNewBridgeTranscriptGeneration', scope)();
+    expect(isHeldInCliQueue(bridgeQueue.peek()[0])).toBe(false);
+  });
+
+  it('ends queue hold when restoring turns from the journal after a worker restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-hold-restore-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'aaaaaaaa-1111-4222-8333-444444444444.jsonl');
+    const markTimeMs = Date.now() - 60_000;
+    appendFileSync(path, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date(markTimeMs + 1_000).toISOString(), content: TEXT }) + '\n');
+    const bridgeQueue = new BridgeTurnQueue();
+    const entry = {
+      turnId: 't1', fingerprint: makeFingerprint(TEXT), markTimeMs, contentNormalized: normaliseForFingerprint(TEXT),
+    };
+    const scope: Record<string, unknown> = {
+      bridgeRestoreGate: { mayRestoreOnThisBaseline: () => true }, bridgeTurnJournalFilePath: () => join(dir, 'journal'),
+      bridgeJsonlPath: path, readBridgeTurnJournal: () => [entry], selectRestorableBridgeTurns: (e: unknown[]) => e,
+      writeBridgeTurnJournal: () => {}, statSync,
+      planBridgeTurnRecovery: () => ({ kind: 'recover', fromOffset: 0, recoveryBytes: 1 }),
+      drainTranscript, splitTranscriptEventsByCutoff, rememberTurnLinkRefMode: () => {},
+      bridgeQueue, bridgeOffset: 0, bridgeBaselineDone: false, observeModelFallbackEvents: () => {}, log: () => {},
+    };
+    expect(loadWorkerFunction<() => boolean>('tryRestoreInterruptedBridgeTurns', scope)()).toBe(true);
+    const restored = bridgeQueue.peek()[0];
+    expect(restored.cliQueuedAtMs).toBeDefined();
+    expect(isHeldInCliQueue(restored)).toBe(false);
+  });
+});
+
+describe('worker MCP LinkRef resolve wiring', () => {
+  it('carries the trusted delivery response kind to the daemon request', async () => {
+    const pending = new Map<string, {
+      resolve(value: { text: string; refCount: number }): void;
+      reject(error: unknown): void;
+    }>();
+    const sent: Array<Record<string, unknown>> = [];
+    const resolveThroughHost = loadWorkerFunction<(input: {
+      identity: { turnId: string; dispatchAttempt: number; linkRefMode: 'enabled' };
+      payload: { text: string };
+      responseKind: 'final' | 'auxiliary';
+    }) => Promise<{ text?: string; refCount: number }>>('resolveMcpLinkRefsThroughHost', {
+      assertBoundedLinkRefIpcValue: vi.fn(),
+      LINK_REF_RESOLVE_MAX_BODY_BYTES: 1024,
+      randomUUID: () => 'request-id',
+      pendingLinkRefResolutions: pending,
+      sessionId: 'session-id',
+      send: (message: Record<string, unknown>) => {
+        sent.push(message);
+        queueMicrotask(() => pending.get('request-id')!.resolve({ text: 'resolved', refCount: 1 }));
+      },
+    });
+
+    await expect(resolveThroughHost({
+      identity: { turnId: 'turn-id', dispatchAttempt: 3, linkRefMode: 'enabled' },
+      payload: { text: 'draft' },
+      responseKind: 'final',
+    })).resolves.toEqual({ text: 'resolved', refCount: 1 });
+    expect(sent).toEqual([expect.objectContaining({
+      type: 'link_ref_resolve',
+      requestId: 'request-id',
+      sessionId: 'session-id',
+      turnId: 'turn-id',
+      dispatchAttempt: 3,
+      responseKind: 'final',
+      payload: { text: 'draft' },
+    })]);
+  });
+});
+
+describe('Hook review input hold', () => {
+  // 源码结构护栏(K2)：Codex Hook 审核菜单接管 Enter/方向键时，自动投递的远程输入会误选
+  // 「Trust all」（越过 hook 信任审批）或被菜单吞掉。菜单识别（shouldHoldInputForHookReview）
+  // 在 test/stuck-detector.test.ts 有行为测试，但「写入前必须先查 hold」的闸口在 worker.ts
+  // 闭包里（普通队列 flush 与绕过队列直写的 raw_input 两条路径），没有行为 seam。来历：#976。
+  it('re-checks the hold right before both literal-write paths and parks input while it is set', () => {
+    const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
+    const flushStart = worker.indexOf('async function flushPending(): Promise<void>');
+    expect(flushStart).toBeGreaterThanOrEqual(0);
+    const flush = worker.slice(flushStart, worker.indexOf('\n}\n', flushStart));
+    expect(flush).toMatch(/if \(hookReviewHoldsQueuedWrite\(\)\) return;/);
+
+    const rawStart = worker.indexOf("case 'raw_input': {");
+    expect(rawStart).toBeGreaterThanOrEqual(0);
+    const raw = worker.slice(rawStart, worker.indexOf("case 'rename_session':", rawStart));
+    const rawGate = raw.slice(0, raw.indexOf('deliverRawInput('));
+    expect(rawGate).toMatch(/refreshHookReviewInputHold\([\s\S]*\bhookReviewInputHold\b[\s\S]*\.enqueueRaw\(/);
+  });
+
+  it('wires disableCliBypass into the runtime type-ahead policy', () => {
+    for (const disableCliBypass of [true, false]) {
+      const bypassArgs: unknown[][] = [];
+      const policyArgs: unknown[][] = [];
+      const cliAdapter = { id: 'codex' };
+      const runtimePtyInputPolicy = loadWorkerFunction<() => unknown>('runtimePtyInputPolicy', {
+        cliAdapter,
+        lastInitConfig: { cliId: 'codex', disableCliBypass },
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        codexAppRuntimeTypeAheadReady: () => false,
+        traexAutoModelInputHold: () => false,
+        isTypeAheadBlockedByBypass: (...args: unknown[]) => { bypassArgs.push(args); return `blocked:${String(args[1])}`; },
+        resolvePtyInputPolicy: (...args: unknown[]) => { policyArgs.push(args); return 'policy'; },
+      });
+      expect(runtimePtyInputPolicy()).toBe('policy');
+      expect(bypassArgs).toEqual([[cliAdapter, disableCliBypass]]);
+      expect(policyArgs[0]?.[3]).toBe(`blocked:${disableCliBypass}`);
+    }
+  });
+
+  it.each([true, false])('serializes PTY writes only while Auto holds a capacity transition (%s)', hold => {
+    const runtimePtyInputPolicy = loadWorkerFunction<() => unknown>('runtimePtyInputPolicy', {
+      cliAdapter: { id: 'traex' },
+      lastInitConfig: { cliId: 'traex' },
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      codexAppRuntimeTypeAheadReady: () => false,
+      traexAutoModelInputHold: () => hold,
+      isTypeAheadBlockedByBypass: () => false,
+      resolvePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true, preferPromptReady: true }),
+    });
+    expect(runtimePtyInputPolicy()).toEqual({
+      supportsTypeAhead: !hold, allowBackToBackWrites: !hold, preferPromptReady: true,
+    });
+  });
+});
+
+describe('workflow worker on a cleared Claude goal', () => {
+  const cleared = {
+    type: 'system', subtype: 'informational',
+    content: 'Goal cleared after an unrecoverable error (model unavailable): "Read $BOTMUX_GOAL_PATH…".',
+  } as TranscriptEvent;
+
+  function goalHarness(opts: { workflow: boolean; finalOutputSent?: boolean }) {
+    const messages: WorkerToDaemon[] = [];
+    const scope = {
+      isWorkflowWorker: () => opts.workflow,
+      workflowFinalOutputSent: opts.finalOutputSent === true,
+      workflowGoalAbortWatch: new ClaudeGoalAbortWatch(),
+      log: () => {},
+      send: (event: WorkerToDaemon) => messages.push(event),
+    };
+    const ingest = loadWorkerFunction<(events: readonly TranscriptEvent[]) => void>('maybeFailWorkflowOnGoalAbort', scope);
+    return { messages, ingest };
+  }
+
+  it('reports a worker error once so the node fails now', () => {
+    const { messages, ingest } = goalHarness({ workflow: true });
+    ingest([cleared]);
+    ingest([cleared]);
+    expect(messages).toEqual([{ type: 'error', message: (cleared as any).content, goalAborted: true }]);
+  });
+
+  it('leaves ordinary chat sessions alone', () => {
+    const { messages, ingest } = goalHarness({ workflow: false });
+    ingest([cleared]);
+    expect(messages).toEqual([]);
+  });
+
+  it('does not fail a node whose final output was already delivered', () => {
+    const { messages, ingest } = goalHarness({ workflow: true, finalOutputSent: true });
+    ingest([cleared]);
+    expect(messages).toEqual([]);
+  });
+});
+
+describe('worker explicit reply evidence forwarding', () => {
+  it('preserves dispatch attempt, destination and delivery evidence on the daemon IPC wire', () => {
+    const sent: unknown[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    const marker: BridgeSendMarker = {
+      sentAtMs: 100, sessionId: 'sid', turnId: 'om_turn', messageId: 'om_detoured',
+      deliveryKind: 'detoured_send', contentLength: 4, responseKind: 'final', dispatchAttempt: 3,
+      attachmentsExpected: 1,
+      deliveryReceipt: { status: 'partial', messages: [{ messageId: 'om_detoured', kind: 'primary' }] },
+      targetChatId: 'oc_other', targetRootMessageId: 'om_other', targetSessionId: 'sid_target',
+      replyCardResponseKind: 'final', terminalCarrier: 'standard_reply_card',
+    };
+    notify('om_turn', [marker, { ...marker, responseKind: 'progress', terminalIndependent: true }], 3);
+    expect(sent).toEqual([
+      {
+        type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_detoured',
+        attachmentsExpected: 1,
+        deliveryReceipt: { status: 'partial', messages: [{ messageId: 'om_detoured', kind: 'primary' }] },
+        dispatchAttempt: 3, deliveryKind: 'detoured_send', targetChatId: 'oc_other',
+        targetRootMessageId: 'om_other', targetSessionId: 'sid_target',
+        replyCardResponseKind: 'final', responseKind: 'final', terminalCarrier: 'standard_reply_card',
+      },
+      {
+        type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_detoured',
+        attachmentsExpected: 1,
+        deliveryReceipt: { status: 'partial', messages: [{ messageId: 'om_detoured', kind: 'primary' }] },
+        dispatchAttempt: 3, deliveryKind: 'detoured_send', targetChatId: 'oc_other',
+        targetRootMessageId: 'om_other', targetSessionId: 'sid_target', terminalIndependent: true,
+        replyCardResponseKind: 'final', responseKind: 'progress', terminalCarrier: 'standard_reply_card',
+      },
+    ]);
+  });
+
+  it.each([undefined, 1])('projects a borrowed folded final onto the complete successor identity (attempt=%s)', attempt => {
+    const sent: any[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    const predecessor: BridgeSendMarker = {
+      sentAtMs: 100, sessionId: 'sid', turnId: 'om_predecessor', messageId: 'om_predecessor_answer',
+      deliveryKind: 'current_session_send', responseKind: 'final', dispatchAttempt: 0,
+      attachmentsExpected: 0, targetChatId: 'oc_source', targetRootMessageId: 'om_root', targetSessionId: 'sid',
+    };
+    notify('om_successor', [predecessor], attempt);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'explicit_reply_observed', turnId: 'om_successor' });
+    if (attempt === undefined) expect(sent[0]).not.toHaveProperty('dispatchAttempt');
+    else expect(sent[0].dispatchAttempt).toBe(attempt);
+  });
+
+  it('projects an older attempt onto the current result even when the turnId is unchanged', () => {
+    const sent: any[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    notify('om_successor', [{
+      sentAtMs: 100, sessionId: 'sid', turnId: 'om_successor', messageId: 'om_previous_attempt',
+      deliveryKind: 'current_session_send', responseKind: 'final', dispatchAttempt: 0, attachmentsExpected: 0,
+    }], 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'explicit_reply_observed', turnId: 'om_successor', dispatchAttempt: 1 });
+  });
+
+  it('forwards task-delivery markers only for the exact turn they belong to', () => {
+    const sent: any[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    const blocker: BridgeSendMarker = {
+      sentAtMs: 1000, sessionId: 'sid', turnId: 'om_turn', messageId: 'om_block',
+      deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
+      previewText: '缺生产库权限', contentLength: 6,
+    };
+    const result: BridgeSendMarker = {
+      sentAtMs: 2000, sessionId: 'sid', turnId: 'om_turn', messageId: 'om_result',
+      deliveryKind: 'current_session_send', responseKind: 'auxiliary', taskDelivery: 'result',
+      previewText: '权限已补，迁移跑完', contentLength: 10,
+    };
+    const borrowed: BridgeSendMarker = {
+      sentAtMs: 1500, sessionId: 'sid', turnId: 'om_other_turn', messageId: 'om_other_block',
+      deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
+      previewText: '别的轮的阻碍', contentLength: 8,
+    };
+    notify('om_turn', [blocker, result, borrowed]);
+    expect(sent).toHaveLength(3);
+    expect(sent[0]).toMatchObject({
+      type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_block',
+      taskDelivery: 'blocked', sentAtMs: 1000, previewText: '缺生产库权限',
+    });
+    expect(sent[1]).toMatchObject({
+      type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_result',
+      taskDelivery: 'result', sentAtMs: 2000, previewText: '权限已补，迁移跑完',
+    });
+    expect(sent[2]).toMatchObject({ type: 'explicit_reply_observed', turnId: 'om_turn', messageId: 'om_other_block' });
+    expect(sent[2]).not.toHaveProperty('taskDelivery');
+    expect(sent[2]).not.toHaveProperty('sentAtMs');
+    expect(sent[2]).not.toHaveProperty('previewText');
+  });
+
+  it('does not forward task delivery from an older attempt of the same turn', () => {
+    const sent: any[] = [];
+    const notify = loadWorkerFunction<(turnId: string, markers: readonly BridgeSendMarker[], resultDispatchAttempt?: number) => void>(
+      'notifyExplicitRepliesObserved', { send: (message: unknown) => { sent.push(message); } },
+    );
+    const marker = (dispatchAttempt: number | undefined, messageId: string): BridgeSendMarker => ({
+      sentAtMs: 1000, sessionId: 'sid', turnId: 'om_turn', messageId, dispatchAttempt,
+      deliveryKind: 'current_session_send', responseKind: 'progress', taskDelivery: 'blocked',
+      previewText: '缺权限', contentLength: 3,
+    });
+    notify('om_turn', [marker(2, 'om_current'), marker(1, 'om_old'), marker(undefined, 'om_legacy')], 2);
+    expect(sent[0]).toMatchObject({ messageId: 'om_current', dispatchAttempt: 2, taskDelivery: 'blocked' });
+    expect(sent[1]).toMatchObject({ messageId: 'om_old', dispatchAttempt: 2 });
+    expect(sent[1]).not.toHaveProperty('taskDelivery');
+    expect(sent[1]).not.toHaveProperty('previewText');
+    // Legacy evidence without an attempt remains compatible with the observer.
+    expect(sent[2]).toMatchObject({ messageId: 'om_legacy', dispatchAttempt: 2, taskDelivery: 'blocked' });
+  });
+});
+
+describe('native goal observer runtime scope', () => {
+  it('accepts goal acknowledgements as receipts without executor privileges', () => {
+    expect(admitSessionCommand('goal_update_ack', undefined)).toEqual({ allowed: true });
+  });
+
+  it('publishes the current physical runtime from an old timer context and retries until ACK', async () => {
+    const ref = { appId: 'app', sessionId: 'session' };
+    const worker = { workerId: 'worker', generation: 1 };
+    const eventScope = new WorkerSessionEventScope(ref, worker);
+    const a = eventScope.beginRuntime(undefined, 'physicalA');
+    eventScope.assign(a.bindingId, { runtimeId: 'runtimeA', epoch: 1 });
+    const events: any[] = [];
+    let now = 10_000;
+    const scope: any = { createHash, workerSessionEventScope: eventScope, nativeGoalGeneration: 2, cliSpawnGeneration: 2,
+      nativeGoalPhysicalId: 'physicalB', nativeGoalPendingSignature: undefined, nativeGoalOrigin: undefined,
+      nativeGoalSourcePath: 'sourceB', nativeGoalReadAt: 0, nativeGoalSignature: undefined,
+      backend: {}, cliRestartInProgress: false, Date: { now: () => now }, structuredBridgeIs: () => true,
+      traexSessionIdFromRolloutPath: (path: string) => path, codexGenerationSessionIdFromRolloutPath: (path: string) => path,
+      readNativeGoalForRollout: () => ({ goalId: 'g1', objective: 'goal', status: 'complete', createdAt: 100, updatedAt: 103, timeUsedSeconds: 9 }),
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined, lastInitConfig: { goalStatusCard: true } };
+    scope.nativeGoalCardEnabled = loadWorkerFunction('nativeGoalCardEnabled', scope);
+    scope.publishNativeGoal = loadWorkerFunction('publishNativeGoal', scope);
+    scope.sessionEventMetadata = loadWorkerFunction('sessionEventMetadata', scope);
+    scope.send = (message: any) => events.push(scope.sessionEventMetadata(message));
+    const observe = loadWorkerFunction('observeNativeGoal', scope);
+    let tick!: () => void;
+    eventScope.run(a, () => { tick = eventScope.bind(observe); });
+    const b = eventScope.beginRuntime(undefined, 'physicalB');
+    const runtimeB = { runtimeId: 'runtimeB', epoch: 2 };
+    eventScope.assign(b.bindingId, runtimeB);
+    now += 3000; tick();
+    const gateway = new SessionEventGateway({ read: () => ({ worker, activeRuntime: runtimeB, lifecycle: 'active' }),
+      authorizedProducer: () => true, authorizedExecutionObserver: () => false, continuedExecution: () => false } as any, ref);
+    expect(gateway.admit('goal_update', events[0].sessionContract, worker).kind).toBe('current');
+    expect(events[0].sessionContract.scope.runtime).toEqual(runtimeB);
+    now += 3000; tick(); expect(events).toHaveLength(2);
+    await loadWorkerMessageHandler('goal_update_ack', scope)({ type: 'goal_update_ack', signature: events.at(-1).signature });
+    now += 3000; tick(); expect(events).toHaveLength(2);
+  });
+
+  it('does not read a previous physical generation after replacement', () => {
+    const read = vi.fn();
+    const scope: any = { structuredBridgeIs: () => true, nativeGoalGeneration: 1, cliSpawnGeneration: 2,
+      nativeGoalSourcePath: 'old', nativeGoalTimer: undefined, readNativeGoalForRollout: read, lastInitConfig: { goalStatusCard: true } };
+    scope.nativeGoalCardEnabled = loadWorkerFunction('nativeGoalCardEnabled', scope);
+    loadWorkerFunction('observeNativeGoal', scope)();
+    expect(read).not.toHaveBeenCalled();
+    expect(scope.nativeGoalSourcePath).toBeUndefined();
+  });
+
+  it('does not poll the native goal store when the bot switch was off at worker start', () => {
+    const read = vi.fn(() => null);
+    const timer = setInterval(() => {}, 60_000);
+    const scope: any = { structuredBridgeIs: () => true, nativeGoalGeneration: 2, cliSpawnGeneration: 2,
+      nativeGoalSourcePath: 'current', nativeGoalTimer: timer, nativeGoalReadAt: 0, backend: {}, cliRestartInProgress: false,
+      Date: { now: () => 10_000 }, traexSessionIdFromRolloutPath: (path: string) => path, codexGenerationSessionIdFromRolloutPath: (path: string) => path,
+      readNativeGoalForRollout: read, publishNativeGoal: vi.fn(), lastInitConfig: { cliId: 'codex' } };
+    scope.nativeGoalCardEnabled = loadWorkerFunction('nativeGoalCardEnabled', scope);
+    loadWorkerFunction('observeNativeGoal', scope)();
+    expect(read).not.toHaveBeenCalled();
+    expect(scope.nativeGoalTimer).toBeUndefined();
+    expect(scope.nativeGoalSourcePath).toBeUndefined();
+    scope.lastInitConfig = { cliId: 'codex', goalStatusCard: true };
+    scope.nativeGoalSourcePath = 'current';
+    loadWorkerFunction('observeNativeGoal', scope)();
+    expect(read).toHaveBeenCalledOnce();
+    clearInterval(timer);
+  });
+});
+
+describe('replaying a prompt-ready deferred by an in-flight write', () => {
+  const CLAUDE_WORKING_WITHOUT_BUSY_FOOTER = [
+    ' ✳ Cogitating…',
+    '─'.repeat(60),
+    '❯ ',
+    '─'.repeat(60),
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    '  botmux · session 9b5984ae',
+  ].join('\n');
+  const PI_AT_PROMPT = ['> tool output', '', '─'.repeat(40), '> ', '─'.repeat(40), ' ~/repo  claude-sonnet'].join('\n');
+
+  function redriveWorker(cliId: CliId, screen: string) {
+    const adapter = createCliAdapterSync(cliId);
+    const detector = new IdleDetector(adapter);
+    const idleEdges: string[] = [];
+    detector.onIdle(source => { idleEdges.push(source); });
+    const markPromptReady = vi.fn(() => { scope.isPromptReady = true; });
+    const backend = { captureCurrentScreen: () => screen };
+    const scope: Record<string, unknown> = {
+      structuredRejectedReadyEvidenceGeneration: 1,
+      ptyOutputGeneration: { isCurrent: () => false },
+      backend,
+      isPromptReady: false,
+      idleDetector: detector,
+      cliAdapter: adapter,
+      sessionId: 'sid-9b5984ae',
+      lastSpawnEffectiveCliSessionId: undefined,
+      lastInitConfig: { cliId },
+      backendScreenRevision: 1,
+      bridgeJsonlPath: undefined,
+      hasStructuredLifecycleBlock: () => false,
+      codexBridgeQueue: { preStartLeaseRemainingMs: () => undefined },
+      stopStructuredStartGraceRecheck: () => {},
+      scheduleStructuredStartGraceRecheck: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => false,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      canCaptureBusyPatternScreen: () => true,
+      captureBackendScreen: (be: typeof backend) => be.captureCurrentScreen(),
+      cliProcessAliveProbe: () => () => true,
+      cliProcessAliveFromBackend: () => true,
+      busyProbeRegion,
+      stripAnsiScreenText: (text: string) => text,
+      reattachedTurnStillOpen: () => false,
+      busyPatternIdleProbeTimer: null,
+      IDLE_PROBE_INTERVAL_MS: 3_500,
+      busyReadyFallbackGate: new BusyReadyFallbackGate(() => ({ fallbackMs: 17_500, stableScreenMs: 7_000 })),
+      markPromptReady,
+      log: () => {},
+    };
+    for (const name of ['probeBusyPatternIdle', 'stopBusyPatternIdleProbe', 'maybeForceReadyOnStaleBusyMarker',
+      'scheduleBusyPatternIdleProbe']) {
+      scope[name] = loadWorkerFunction(name, scope);
+    }
+    const redrive = loadWorkerFunction<() => void>('redriveRejectedStructuredReady', scope);
+    return { detector, idleEdges, markPromptReady, redrive, scope };
+  }
+
+  it('does not mark a turn ready that the CLI reported working after the deferral', () => {
+    const { detector, idleEdges, markPromptReady, redrive, scope } = redriveWorker('claude-code', CLAUDE_WORKING_WITHOUT_BUSY_FOOTER);
+    detector.observeProgramStatus({ state: 'working' });
+    redrive();
+    expect(markPromptReady).not.toHaveBeenCalled();
+    expect(scope.structuredRejectedReadyEvidenceGeneration).toBeUndefined();
+    expect(idleEdges).toEqual([]);
+    detector.observeProgramStatus({ state: 'idle' });
+    expect(idleEdges).toEqual(['program-status']);
+  });
+
+  it('does not mark it ready while the CLI waits on a permission prompt either', () => {
+    const { detector, markPromptReady, redrive } = redriveWorker('claude-code', CLAUDE_WORKING_WITHOUT_BUSY_FOOTER);
+    detector.observeProgramStatus({ state: 'blocked', kind: 'permission' });
+    redrive();
+    expect(markPromptReady).not.toHaveBeenCalled();
+  });
+
+  it('still replays it when the CLI reported no work since', () => {
+    const { detector, markPromptReady, redrive } = redriveWorker('claude-code', CLAUDE_WORKING_WITHOUT_BUSY_FOOTER);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.observeProgramStatus({ state: 'idle' });
+    redrive();
+    expect(markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('still replays it for a CLI that reports no program status', () => {
+    const { markPromptReady, redrive } = redriveWorker('claude-code', CLAUDE_WORKING_WITHOUT_BUSY_FOOTER);
+    redrive();
+    expect(markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a Pi session whose idle report was lost to the post-submit probe, which still releases it', () => {
+    vi.useFakeTimers();
+    const { detector, markPromptReady, redrive, scope } = redriveWorker('pi', PI_AT_PROMPT);
+    detector.observeProgramStatus({ state: 'working', app: 'pi' });
+    (scope.scheduleBusyPatternIdleProbe as (source: string) => void)('pi post-submit');
+    redrive();
+    expect(markPromptReady).not.toHaveBeenCalled();
+    vi.advanceTimersByTime((scope.IDLE_PROBE_INTERVAL_MS as number) + 100);
+    expect(markPromptReady).toHaveBeenCalledTimes(1);
+  });
+});

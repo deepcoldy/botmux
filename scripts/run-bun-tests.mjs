@@ -5,22 +5,25 @@
 // startup-frozen `os.homedir()`, `Bun.file`, compiled-binary paths) is invisible
 // to `bun run test` and can only regress silently there.
 //
-// ONE FILE PER PROCESS, deliberately. `bun test a.ts b.ts …` runs every file in
+// ISOLATION + CONSERVATIVE BATCHING. `bun test a.ts b.ts …` runs every file in
 // a SINGLE process (measured: two files report the same `process.pid`), unlike
-// vitest which forks a worker per file. Handing it the whole suite produces
-// cascading cross-file interference rather than real failures — measured on this
-// repo: 1010 files batched → 933 failures; the same files one-per-process → ~2%
-// red; and individual victims (`fleet-supervisor.integration`,
-// `ask-custom-reply-candidate`, `dashboard-ipc`) go 23/23, 8/8 and 170/171 green
-// in isolation while failing in the batch. A `vi.mock` of a shared module (e.g.
-// `utils/logger`) installed by one file stays installed for later files, so a
-// deliberately partial mock in file A becomes a `logger.isDebug is not a
-// function` crash in file Z. Per-process execution restores the isolation
-// boundary vitest gives for free.
+// vitest which forks a worker per file. Files with module mocks, spies, global
+// writes, fake clocks, process-wide state, or integration filenames therefore
+// retain the one-file-per-process boundary. Only files that expose none of
+// those features are batched, amortising Bun's cold start across fast units.
 //
-// The cost is process startup per file (~21 min wall clock for this suite versus
-// a few minutes batched). That is the price of trustworthy results; a leg whose
-// failures are mostly artefacts is worse than no leg at all.
+// A batch is never allowed to launder a failure into green evidence. Any
+// non-zero exit, timeout, malformed summary, or incomplete JUnit evidence causes
+// every file in that batch to be retried in its own fenced process. A real
+// failure is attributed to its file; if every isolated retry passes, the whole
+// batch is still FAILED as a possible cross-file pollution interaction and must
+// be diagnosed for BUN_ISOLATED_FILES. Batched JUnit suites prove that every
+// file collected at least one test; legitimate conditional skips stay green,
+// while an empty file cannot hide behind the aggregate exit code.
+//
+// Startup per file is expensive. CI distributes duration-balanced shards;
+// --timings-output records per-file JUnit time plus its share of batch startup,
+// preserving total wall time and the existing merge schema.
 //
 // A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` /
 // `vi.resetModules`, the `importOriginal` / `importActual` mock-factory callbacks,
@@ -33,34 +36,56 @@
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
 
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
+import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
+import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
+import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import {
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
+} from './bun-test-batch.mjs';
+
+let options;
+try {
+  options = parseBunRunnerArgs(process.argv.slice(2));
+} catch (error) {
+  console.error(error.message);
+  process.exit(2);
+}
+
+// Invalidate an old successful output BEFORE collection or selector startup.
+// A setup failure must never leave reusable green evidence from a previous run.
+const timingReport = {
+  schemaVersion: 1,
+  runtime: 'bun',
+  revision: process.env.GITHUB_SHA ?? null,
+  runId: process.env.GITHUB_RUN_ID ?? null,
+  shard: options.shard ?? { index: 1, count: 1 },
+  suite: null,
+  plannedCount: 0,
+  complete: false,
+  files: [],
+};
+function checkpointTimings() {
+  if (options.timingsOutput) writeBunTimingReport(options.timingsOutput, timingReport);
+}
+checkpointTimings();
+
+// Environment validation is also setup: perform it only after invalidating any
+// previous green report at this path. Otherwise a typo could exit 2 while
+// leaving an earlier complete:true artifact eligible for the timing merge.
+let batchSize;
+try {
+  batchSize = resolveBunTestBatchSize();
+} catch (error) {
+  console.error(error.message);
+  process.exit(2);
+}
 
 const TEST_DIR = 'test';
-
-// Mirror vitest's unit include/exclude exactly: `test/**/*.{test,spec}.ts`,
-// minus `test/e2e-browser/**` and `*.e2e.ts`. A non-recursive `readdirSync`
-// looked right but silently skipped every nested file (measured: 19 files under
-// test/desktop/), and the count line would have looked perfectly healthy — the
-// worst shape of a miss. Recurse so a newly added subdirectory joins this leg
-// automatically instead of quietly sitting out.
-const EXCLUDED_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
-
-function collectTestFiles(dir) {
-  const found = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (EXCLUDED_DIRS.has(entry.name)) continue;
-      found.push(...collectTestFiles(full));
-    } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
-      found.push(full);
-    }
-  }
-  return found;
-}
 
 /**
  * A scratch dir plus the env that confines a Bun process to it from BIRTH.
@@ -95,6 +120,23 @@ function mintFencedEnv() {
   // Mirrors test/helpers/fence-home-env.ts; kept here as well because that file
   // only runs after Bun has started.
   for (const name of ['BOTS_CONFIG', 'PM2_HOME', 'PLUGIN_PM2_HOME']) delete env[name];
+  // Keep the tmux socket topology short on POSIX: the child's fence root is
+  // /tmp/bmxt-*, NOT scratch/bmxt-*. The latter adds the scratch path to every
+  // sun_path and pushes long but valid -L labels over Linux's 108-byte limit.
+  // Windows has no tmux socket here and its \tmp directory is not guaranteed
+  // to exist, so retain the original scratch/PARENT topology there.
+  if (process.platform === 'win32') {
+    env.BOTMUX_TMUX_FENCE_PARENT = scratch;
+    delete env.BOTMUX_TMUX_FENCE_ROOT;
+    delete env.BOTMUX_TMUX_FENCE_ROOTS;
+  } else {
+    // The preload appends each root to this manifest so removeScratch can still
+    // reap a child SIGKILLed before its own teardown. Clear inherited pointers:
+    // a nested runner must not silently reintroduce the long topology.
+    delete env.BOTMUX_TMUX_FENCE_PARENT;
+    delete env.BOTMUX_TMUX_FENCE_ROOT;
+    env.BOTMUX_TMUX_FENCE_ROOTS = join(scratch, TMUX_FENCE_ROOTS_BASENAME);
+  }
 
   return { scratch, env };
 }
@@ -162,20 +204,17 @@ const TEST_TIMEOUT_MS = 180_000;
 // the real failure count. The wall's job is to stop a wedged file from holding the leg
 // open, not to truncate a file that is legitimately reporting many slow failures.
 const FILE_WALL_MS = TEST_TIMEOUT_MS * 4;
-// bun test does not force-exit. A file that printed `(pass)` / `(fail)` and
-// then goes silent is almost always waiting on a leftover handle (fifo, child)
-// after the last case — test/tmux-startup-storm-recovery.test.ts sat in that
-// state until FILE_WALL (720s) on CI after both cases had already passed.
-// Idle is one per-test timeout so a quiet-but-still-running next case is not
-// cut short; it only fires when NOTHING has been printed for that long.
+// Bun may leave handles open after its final "Ran N tests" summary. Only
+// then arm idle cleanup: an earlier per-case result can precede a legitimate
+// silent integration test whose explicit timeout exceeds this idle budget.
 const POST_RESULT_IDLE_MS = TEST_TIMEOUT_MS;
 
-const all = collectTestFiles(TEST_DIR).sort();
+const all = collectBunTestFiles(TEST_DIR);
 
 // Parsed before anything spawns bun: the canary home below depends on it, and a `const`
 // read before its declaration is a TDZ ReferenceError — the same runtime-only failure
 // class that made an earlier commit run 0 of 994 files.
-const selfCheck = process.argv.includes('--self-check');
+const selfCheck = options.selfCheck;
 
 // In self-check mode, point the RUNNER's own home at a fresh empty directory before
 // anything spawns bun. Every `bun` this script starts is supposed to get its env from
@@ -222,12 +261,51 @@ const deferred = loadDeferredSet(all);
 const allRunnable = all.filter(f => !deferred.has(f));
 const skipped = all.filter(f => deferred.has(f));
 
+// Partition integrity gate (R3 review fix): the REAL content-deferred set must
+// exactly equal the checked-in Vitest-only allowlist. Enforcing this inside the
+// Bun runner — for self-check, full shards and targeted runs alike — means the
+// invariant cannot be bypassed when the guard suite file is deleted OR itself
+// becomes deferred (e.g. a future edit adds a `vi.hoisted` call to the guard,
+// so Bun skips it and the allowlist-only Vitest leg never selects it).
+// Synthetic runner fixtures (integration tests) ship no allowlist JSON; the
+// standalone scripts/check-vitest-partition.mjs CI step owns the real repo.
+const allowlistRel = 'test/vitest-only-allowlist.json';
+const allowlistPath = resolve(process.cwd(), allowlistRel);
+if (existsSync(allowlistPath)) {
+  let allowlist;
+  try {
+    allowlist = JSON.parse(readFileSync(allowlistPath, 'utf8'));
+  } catch (error) {
+    console.error(`[partition-gate] cannot parse ${allowlistRel}: ${error instanceof Error ? error.message : String(error)}`);
+    exitCleanly(1);
+  }
+  if (!Array.isArray(allowlist)) {
+    console.error(`[partition-gate] ${allowlistRel} must be a JSON array of repo-relative test paths`);
+    exitCleanly(1);
+  }
+  const partitionDiff = diffDeferredAllowlist([...deferred], allowlist);
+  if (partitionDiff.extraDeferred.length > 0 || partitionDiff.missingDeferred.length > 0 || partitionDiff.duplicateAllowlist.length > 0) {
+    console.error('[partition-gate] real Bun deferral set != test/vitest-only-allowlist.json; the two must be exactly equal:');
+    for (const file of partitionDiff.extraDeferred) {
+      console.error(`  new-deferred (Bun skips it but it is not allowlisted): ${file}`);
+    }
+    for (const file of partitionDiff.missingDeferred) {
+      console.error(`  stale-missing (allowlisted but the Bun selector now runs it): ${file}`);
+    }
+    for (const file of partitionDiff.duplicateAllowlist) {
+      console.error(`  duplicate allowlist entry: ${file}`);
+    }
+    console.error('Migrate the test into the allowlist flow (test/vitest-only-allowlist.json) or fix the test/selector; do not bypass this gate.');
+    exitCleanly(1);
+  }
+}
+
 if (allRunnable.length === 0) {
   console.error('Refusing to report success: no runnable files were found. Is the test/ directory present?');
   exitCleanly(1);
 }
 
-const extraArgs = process.argv.slice(2).filter(a => a !== '--self-check');
+const extraArgs = options.extraArgs;
 // `--self-check` runs ONE trivially-passing file instead of the suite, so every code
 // path the real run needs — selector probe, fenced spawn env, per-file constants, the
 // close handler, the completeness accounting — actually EXECUTES in a few seconds.
@@ -238,6 +316,19 @@ const extraArgs = process.argv.slice(2).filter(a => a !== '--self-check');
 // ran **0 of 994** — caught only by CI, on a green-looking headline. The failure lives
 // inside `runOne`, so nothing short of launching a child can see it.
 const hasOwnTimeout = extraArgs.some(a => a === '--timeout' || a.startsWith('--timeout='));
+// A caller-supplied reporter owns stdout/file output. Batches need their own
+// private JUnit report for per-file execution proof, so preserve custom reporter
+// behaviour by keeping the old one-process-per-file mode instead.
+const hasOwnReporter = extraArgs.some(a => a === '--reporter' || a === '--reporter-outfile'
+  || a.startsWith('--reporter=') || a.startsWith('--reporter-outfile='));
+// Bun's default `--max-concurrency` is 20, which oversubscribes 2-4 vCPU CI
+// runners that already run several runner groups concurrently. Bounding each
+// bun child's internal test concurrency to 2 keeps `it.concurrent` suites (such
+// as CLI capture tests) bounded without starting extra per-test timeout clocks
+// early. Ported from master (#4313) where it guarded the one-file-per-process
+// path; in the batch architecture every child (batch or isolated retry) goes
+// through runFiles, so the same bound applies to all of them.
+const hasOwnMaxConcurrency = extraArgs.some(a => a === '--max-concurrency' || a.startsWith('--max-concurrency='));
 
 // In self-check mode, run the guard for the selectors themselves: it is fast, has no
 // external dependencies, and asserts a real result — so "the runner works" and "the
@@ -250,7 +341,62 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
   );
   exitCleanly(1);
 }
-const runnable = selfCheck ? [SELF_CHECK_FILE] : allRunnable;
+let targetSelectionSkipped = [];
+let runnable;
+if (selfCheck) {
+  runnable = [SELF_CHECK_FILE];
+} else if (options.filesFrom) {
+  let rawList;
+  try {
+    rawList = readFileSync(options.filesFrom, 'utf8');
+  } catch (error) {
+    console.error(`Refusing to report success: cannot read --files-from "${options.filesFrom}": ${error instanceof Error ? error.message : String(error)}`);
+    exitCleanly(1);
+  }
+  const selection = selectBunTargetFiles(allRunnable, rawList.split(/\r?\n/));
+  runnable = selection.selected;
+  targetSelectionSkipped = selection.skipped;
+  if (runnable.length === 0) {
+    console.error(`Refusing to report success: --files-from "${options.filesFrom}" resolved to 0 runnable Bun test files`);
+    exitCleanly(1);
+  }
+  // An explicitly requested target that the runner cannot execute (content
+  // deferred or missing) must fail the leg instead of being counted as a
+  // harmless skip: otherwise a guard/canary that lost Bun eligibility would
+  // vanish from the run while the rest of the targeted files stay green.
+  if (targetSelectionSkipped.length > 0) {
+    console.error(`Refusing targeted run: ${targetSelectionSkipped.length} explicitly requested file(s) are deferred or absent from the Bun runnable set:`);
+    for (const file of targetSelectionSkipped) {
+      console.error(`  - ${file}`);
+    }
+    console.error('The CI classifier must only target Bun-runnable files; a skipped explicit target means the partition/allowlist is stale.');
+    exitCleanly(1);
+  }
+} else {
+  runnable = selectBunShard(allRunnable, options.shard);
+  if (runnable.length === 0) {
+    console.error('Refusing to report success: the selected Bun shard contains no runnable files');
+    exitCleanly(1);
+  }
+}
+timingReport.suite = { count: allRunnable.length, hash: bunSuiteHash(allRunnable) };
+timingReport.plannedCount = runnable.length;
+checkpointTimings();
+
+let classification;
+try {
+  classification = partitionBunTestFiles(runnable);
+} catch (error) {
+  console.error(`Refusing to guess Bun batch eligibility: ${error instanceof Error ? error.message : String(error)}`);
+  exitCleanly(1);
+}
+const batchingEnabled = batchSize > 1 && !hasOwnReporter;
+const batchable = batchingEnabled ? classification.batchable : [];
+const isolated = batchingEnabled ? classification.isolated : [...runnable];
+const groups = [...isolated.map(file => [file]), ...chunkBunTestFiles(batchable, batchSize)];
+const executionDescription = batchingEnabled
+  ? `${batchable.length} batchable in ${Math.ceil(batchable.length / batchSize)} batch(es) of <=${batchSize}, ${isolated.length} isolated`
+  : `one process each (${hasOwnReporter ? 'custom reporter preserves its output' : 'batch size 1'})`;
 // Keep concurrency moderate: many of these files spawn real daemons, ptys and
 // bwrap sandboxes, and oversubscribing turns their internal timeouts into
 // spurious reds (measured on a busy host). But do not starve a small runner
@@ -262,17 +408,117 @@ const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
   ? envConcurrency
   : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
 
+// 本机整机并发闸（scripts/test-concurrency.mjs）：全量 bun test 与 vitest 大批量运行
+// 共用同一组名额；CI 与 self-check 不排队。名额随本进程退出释放。
+const gate = resolveTestConcurrency();
+if (gate.gated && !selfCheck && runnable.length >= 50) {
+  await acquireTestSlot({ slots: gate.slots, slotDir: gate.slotDir, label: `bun test ${runnable.length} files` });
+}
+
 console.log(
   selfCheck
     ? `bun test SELF-CHECK: 1 of ${allRunnable.length} runnable files (${SELF_CHECK_FILE}) — `
       + 'exercising the runner itself, NOT a suite result'
-    : `bun test: ${runnable.length} files, one process each, ${concurrency} at a time `
-      + `(${skipped.length} deferred to vitest — module-registry APIs)`,
+    : options.filesFrom
+      ? `bun test TARGETED: ${runnable.length} file(s) from ${options.filesFrom} (of ${allRunnable.length} runnable; ${targetSelectionSkipped.length} requested entry/entries deferred or absent), ${executionDescription}, ${concurrency} at a time`
+      : `bun test: ${runnable.length} files${options.shard ? ` (shard ${options.shard.index}/${options.shard.count} of ${allRunnable.length})` : ''}, ${executionDescription}, ${concurrency} at a time `
+        + `(${skipped.length} deferred to vitest — module-registry APIs)`,
 );
 
 // Every child currently running, mapped to the scratch dir minted for it, so a
 // cancelled run can take both the processes AND their temp trees with it.
 const liveChildren = new Map();
+
+/**
+ * Read the short fence roots registered by a child. The child is allowed to
+ * create more than one fence (some integration fixtures do), so this is a list
+ * rather than a single path. Only direct /tmp/bmxt-* children are accepted:
+ * the manifest is writable by test code and must never become an arbitrary
+ * directory-deletion primitive.
+ */
+function readScratchFenceRoots(scratch) {
+  const manifest = join(scratch, TMUX_FENCE_ROOTS_BASENAME);
+  let contents;
+  try {
+    contents = readFileSync(manifest, 'utf8');
+  } catch (err) {
+    // Selector probes and children that die before preload have no manifest.
+    if (err?.code === 'ENOENT') return { roots: [], invalid: [] };
+    throw err;
+  }
+  const parent = resolve('/tmp');
+  const roots = [];
+  const invalid = [];
+  const lines = contents.split('\n');
+  // An unterminated final record may be a truncated path. Never resolve it as
+  // a valid root; complete records before it remain actionable for cleanup.
+  const trailing = lines[lines.length - 1];
+  if (contents && !contents.endsWith('\n') && trailing.trim()) invalid.push(trailing.trim());
+  for (const line of lines.slice(0, -1)) {
+    const value = line.trim();
+    if (!value) continue;
+    const root = resolve(value);
+    if (dirname(root) !== parent || !basename(root).startsWith('bmxt-')) {
+      invalid.push(value);
+      continue;
+    }
+    roots.push(root);
+  }
+  return { roots: [...new Set(roots)], invalid };
+}
+
+/**
+ * Reap the scratch registry and every short fence root in its manifest. This
+ * is also called BEFORE killing a child's process group: a detached tmux
+ * server can publish its socket in that window, and the later removeScratch
+ * call repeats the same manifest-driven sweep.
+ */
+function reapScratchProcesses(scratch) {
+  let roots = [scratch];
+  let ok = true;
+  try {
+    const parsed = readScratchFenceRoots(scratch);
+    roots.push(...parsed.roots);
+    if (parsed.invalid.length > 0) {
+      ok = false;
+      process.stderr.write(
+        `[runner] invalid tmux fence root record(s) in ${join(scratch, TMUX_FENCE_ROOTS_BASENAME)}: `
+        + `${parsed.invalid.map(value => JSON.stringify(value)).join(', ')}; preserving cleanup evidence\n`,
+      );
+    }
+  } catch (err) {
+    process.stderr.write(`[runner] could not read tmux fence roots for ${scratch}: ${err?.message ?? err}\n`);
+    // The manifest may be unreadable, but the scratch's own registry is still
+    // actionable. Reap it before preserving the tree for diagnosis.
+    ok = false;
+  }
+  roots = [...new Set(roots)];
+  for (const root of roots) {
+    const reaped = reapRegisteredTestProcesses(root);
+    for (const ref of reaped.tmuxFailed) {
+      process.stderr.write(`[runner] tmux server pid ${ref.pid} is still alive for ${ref.socket}\n`);
+    }
+    if (reaped.sandboxFailed.length > 0) {
+      process.stderr.write(`[runner] sandbox process(es) still alive: ${reaped.sandboxFailed.join(', ')}\n`);
+    }
+    if (reaped.tmuxFailed.length > 0 || reaped.sandboxFailed.length > 0) ok = false;
+  }
+  return { ok, roots };
+}
+
+function removeTree(root) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      return true;
+    } catch (err) {
+      if (attempt === 4) {
+        process.stderr.write(`[runner] could not remove ${root}: ${err?.code ?? err}\n`);
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Remove a scratch tree without ever taking the run down with it.
@@ -285,15 +531,18 @@ const liveChildren = new Map();
  * nuisance, losing the whole run's results is not.
  */
 function removeScratch(scratch) {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      rmSync(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-      return;
-    } catch (err) {
-      if (attempt === 4) {
-        process.stderr.write(`[runner] could not remove ${scratch}: ${err?.code ?? err}\n`);
-      }
-    }
+  // A detached tmux server is outside the child's process group. Reap its
+  // registered pid (and any sandbox fake CLI) BEFORE removing the evidence.
+  const { ok, roots } = reapScratchProcesses(scratch);
+  if (!ok) {
+    process.exitCode = 1;
+    process.stderr.write(`[runner] keeping ${scratch} because process cleanup could not be confirmed\n`);
+    return;
+  }
+  // Delete external fence roots first and scratch last: the manifest is the
+  // recovery evidence if a later removal races a still-writing process.
+  for (const root of [...roots].reverse()) {
+    if (!removeTree(root)) return;
   }
 }
 
@@ -344,6 +593,9 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     if (shuttingDown) return;
     shuttingDown = true;
     for (const [child, scratch] of liveChildren) {
+      // Let an already-issued new-session publish its server before the group
+      // is killed; removeScratch repeats this after the group sweep.
+      reapScratchProcesses(scratch);
       killTree(child, 'SIGKILL');
       // Cancellation is exactly when these would otherwise accumulate: the close
       // handler that normally removes them never runs.
@@ -355,135 +607,221 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   });
 }
 
-function runOne(file) {
-  return new Promise(resolve => {
-    const args = ['test', ...(hasOwnTimeout ? [] : [`--timeout=${TEST_TIMEOUT_MS}`]), ...extraArgs, file];
-    // Per-child scratch root, used for BOTH tmp and home.
-    //
-    // TMPDIR: most `tmpdir()` uses in `src/` go through `mkdtemp`, but a few derive
-    // a FIXED name — `botmux-codex-app-control-<uid>` (src/worker.ts) and
-    // `bmcp-<uid>-<sessionKey>` (core/plugins/mcp/host.ts) — which collide across
-    // concurrently running files under the same user. Not a home escape, just a
-    // concurrency flake surface.
-    //
-    // HOME: the preload fence cannot cover Bun's OWN startup. Bun boots, resolves
-    // and loads the preload's static imports, and touches its user-level caches
-    // BEFORE any of our JS runs — measured: `.bun/install/cache` appears in the
-    // INHERITED home even on a fenced run. Setting HOME here means the fence
-    // exists from process birth; the preload then narrows it further and installs
-    // the in-process `node:os` override. Child processes inherit this too.
-    //
-    // Both this and the selector probe go through `mintFencedEnv()` — deliberately
-    // ONE definition. They were duplicated at first with identical values, which is
-    // the shape that rots: the next variable added to one copy silently leaves the
-    // other unfenced, and the self-check's own error text promises a single point.
+function runFiles(files) {
+  return new Promise(resolveResult => {
+    const single = files.length === 1;
+    const started = performance.now();
     const { scratch, env: childEnv } = mintFencedEnv();
-    // `detached: true` puts the child in its OWN process group, so a kill can take
-    // the whole tree — `child.kill()` alone signals only the Bun parent and leaves
-    // servers/ptys it spawned running (measured: cancelling a run left `bun test`
-    // children with PPID=1 alive for minutes, competing for ports and load with the
-    // next run and silently poisoning its results).
+    const junitPath = join(scratch, 'bun-results.xml');
+    const args = [
+      'test',
+      ...(hasOwnTimeout ? [] : [`--timeout=${TEST_TIMEOUT_MS}`]),
+      ...(hasOwnMaxConcurrency ? [] : ['--max-concurrency=2']),
+      ...extraArgs,
+    ];
+    if (!single) args.push('--reporter=junit', `--reporter-outfile=${junitPath}`);
+    args.push(...files);
+    // Per-child scratch root, used for BOTH tmp and home. See mintFencedEnv:
+    // Bun touches its user-level caches before preload, so the fence must exist
+    // in the spawn environment rather than being installed only by test code.
+    // A batch wall is capped at two legacy file walls; timeout still triggers
+    // isolated retries, and can never by itself become a green result.
     const child = spawn('bun', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnv,
       detached: process.platform !== 'win32',
     });
     liveChildren.set(child, scratch);
-    let out = '';
-    let lastOutputAt = Date.now();
-    let sawResult = false;
+    let head = '';
+    let tail = '';
+    let outputLength = 0;
+    const postResultIdle = createBunPostResultIdleMonitor();
     const cap = chunk => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString();
-      if (out.length < 200_000) out += text;
-      lastOutputAt = Date.now();
-      if (!sawResult && /^\s*\((?:pass|fail)\)/m.test(text)) sawResult = true;
+      outputLength += text.length;
+      let remaining = text;
+      const headRoom = 100_000 - head.length;
+      if (headRoom > 0) {
+        head += remaining.slice(0, headRoom);
+        remaining = remaining.slice(headRoom);
+      }
+      if (remaining) tail = (tail + remaining).slice(-100_000);
+      postResultIdle.noteOutput(text);
     };
     child.stdout.on('data', cap);
     child.stderr.on('data', cap);
-    // Recorded so the close handler can say the output was CUT rather than complete.
+    const output = () => {
+      const omitted = Math.max(0, outputLength - head.length - tail.length);
+      return head + (omitted > 0 ? `\n[runner] OUTPUT ELIDED: ${omitted} characters omitted; tail preserved\n` : '') + tail;
+    };
     let wallKilled = false;
     let idleKilled = false;
-    const wall = setTimeout(() => { wallKilled = true; killTree(child, 'SIGKILL'); }, FILE_WALL_MS);
+    const wallLimit = bunBatchWallLimit(files.length, FILE_WALL_MS);
+    const wall = setTimeout(() => { wallKilled = true; killTree(child, 'SIGKILL'); }, wallLimit);
     const idle = setInterval(() => {
-      if (sawResult && Date.now() - lastOutputAt >= POST_RESULT_IDLE_MS) {
+      if (postResultIdle.timedOut(POST_RESULT_IDLE_MS)) {
         idleKilled = true;
         wallKilled = true;
         killTree(child, 'SIGKILL');
       }
     }, 5_000);
     idle.unref?.();
+    let settled = false;
+    const settle = (result, seconds = Math.max(0.001, (performance.now() - started) / 1000)) => {
+      if (settled) return;
+      settled = true;
+      resolveResult({ ...result, ...(single ? { file: files[0] } : {}), seconds });
+    };
     child.on('error', err => {
       clearTimeout(wall);
       clearInterval(idle);
       liveChildren.delete(child);
       removeScratch(scratch);
-      resolve({ file, ok: false, out: `failed to launch bun: ${err.message}` });
+      settle({ ok: false, out: `failed to launch bun: ${err.message}` });
     });
     child.on('close', (code, signal) => {
+      if (settled) return;
       clearTimeout(wall);
       clearInterval(idle);
       liveChildren.delete(child);
-      // Sweep whatever is LEFT in the child's process group. A test that spawns a
-      // grandchild and only kills the intermediate process leaves the grandchild
-      // running when the Bun parent exits — measured with
-      // test/session-preview-ownership.test.ts, whose `LISTEN_SCRIPT` server
-      // survived a NORMAL file close as a PPID=1 process holding a port. Deleting
-      // the scratch dir without this made a directory-based check look clean while
-      // the process was still alive, so sweep BEFORE removing the evidence.
+
+      // Read private structured evidence before the scratch sweep removes it.
+      // Aggregate stdout alone cannot prove that every batch file ran tests.
+      let fileTimes;
+      let evidenceError;
+      if (code === 0 && !single) {
+        try {
+          parseBunBatchSummary(output(), files.length);
+          fileTimes = parseBunBatchJunit(readFileSync(junitPath, 'utf8'), files);
+        } catch (error) {
+          evidenceError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      // Sweep leftovers BEFORE deleting their scratch/fence evidence. This is
+      // identical for isolated and batched children, including normal close.
+      reapScratchProcesses(scratch);
       killTree(child, 'SIGKILL');
       removeScratch(scratch);
-      // A signal death (wall-clock kill, OOM) leaves code null — never let that
-      // coerce into a pass.
+      const seconds = Math.max(0.001, (performance.now() - started) / 1000);
       if (code !== 0) {
-        // A wall-clock kill truncates the child's output mid-stream, so whatever
-        // failures it managed to print are a LOWER BOUND, not the total. Say so in the
-        // output itself: a reader (or a future me) counting `FAIL` lines from a killed
-        // file would otherwise report a number that is silently too small.
         const truncated = wallKilled
           ? `\n[runner] OUTPUT TRUNCATED: killed by the ${idleKilled
             ? `${POST_RESULT_IDLE_MS}ms post-result idle`
-            : `${FILE_WALL_MS}ms per-file wall`}. `
-            + 'Any failure count from this file is a LOWER BOUND — the run did not finish. '
-            + `Re-run this file alone (optionally with a smaller --timeout than ${TEST_TIMEOUT_MS}ms) `
+            : `${wallLimit}ms ${single ? 'per-file' : 'capped per-batch'} wall`}. `
+            + 'Any failure count from this output is a LOWER BOUND — the run did not finish. '
+            + `Re-run ${single ? 'this file' : 'these files'} alone (optionally with a smaller --timeout than ${TEST_TIMEOUT_MS}ms) `
             + 'to see the complete set.\n'
           : '';
-        resolve({ file, ok: false, out: out + truncated, signal: signal ?? undefined });
+        settle({ ok: false, out: output() + truncated, signal: signal ?? undefined }, seconds);
         return;
       }
-      // `bun test` exits 0 for a file that collected ZERO tests (measured — both
-      // an empty file and an all-`.skip` file exit 0). A file that silently ran
-      // nothing is indistinguishable from a passing one by exit code alone, so
-      // parse the count and fail closed. `Ran N tests` is bun's own summary line.
-      const ran = /^Ran (\d+) tests?/m.exec(out);
-      if (!ran) {
-        resolve({ file, ok: false, out: `${out}\n[runner] no "Ran N tests" summary — cannot confirm this file executed` });
+      if (!single && evidenceError) {
+        settle({
+          ok: false,
+          out: `${output()}\n[runner] invalid batch execution evidence: ${evidenceError}\n`
+            + '[runner] falling back to one file per process; this green-looking exit is not trusted',
+        }, seconds);
         return;
       }
-      if (Number(ran[1]) === 0) {
-        resolve({ file, ok: false, out: `${out}\n[runner] collected 0 tests — a file that runs nothing must not report success` });
+      if (single) {
+        // `bun test` exits 0 for a file that collected ZERO tests. Parse its own
+        // summary and fail closed rather than confusing that with a pass.
+        const out = output();
+        const ran = [...out.matchAll(/^Ran (\d+) tests?(?: across (\d+) files?)?\./gm)]
+          .filter(match => match[2] === undefined || Number(match[2]) === 1).at(-1);
+        if (!ran) {
+          settle({ ok: false, out: `${out}\n[runner] no "Ran N tests" summary — cannot confirm this file executed` }, seconds);
+          return;
+        }
+        if (Number(ran[1]) === 0) {
+          settle({ ok: false, out: `${out}\n[runner] collected 0 tests — a file that runs nothing must not report success` }, seconds);
+          return;
+        }
+        settle({ ok: true, out }, seconds);
         return;
       }
-      resolve({ file, ok: true, out });
+      settle({
+        ok: true,
+        out: output(),
+        fileSeconds: allocateBunBatchDurations(files, seconds, fileTimes),
+      }, seconds);
     });
   });
 }
 
-const queue = [...runnable];
+const queue = [...groups];
 const failures = [];
+const batchOnlyFailures = [];
 let done = 0;
+let nextProgress = 50;
+
+function printFailure(res) {
+  process.stdout.write(
+    `\nFAIL ${res.file}${res.signal ? ` (killed: ${res.signal})` : ''}`
+    + `${res.failureKind === 'batch-only' ? ' (batch-only; isolated retry passed)' : ''}\n${res.out}\n`,
+  );
+}
+
+function checkpointResult(res) {
+  const entry = {
+    file: res.file, seconds: res.seconds, ok: res.ok,
+    ...(res.signal ? { signal: res.signal } : {}),
+    ...(res.failureKind ? { failureKind: res.failureKind } : {}),
+  };
+  timingReport.files.push(entry);
+  checkpointTimings();
+  done += 1;
+  if (!res.ok) {
+    failures.push(res);
+    printFailure(res);
+  }
+  return entry;
+}
 
 async function worker() {
   for (;;) {
-    const file = queue.shift();
-    if (!file) return;
-    const res = await runOne(file);
-    done += 1;
-    if (!res.ok) {
-      failures.push(res);
-      process.stdout.write(`\nFAIL ${res.file}${res.signal ? ` (killed: ${res.signal})` : ''}\n${res.out}\n`);
+    const group = queue.shift();
+    if (!group) return;
+    const provisional = new Map();
+    const outcome = await runBunGroup(group, {
+      runBatch: runFiles,
+      runOne: file => runFiles([file]),
+      onBatchFailure: batch => {
+        process.stdout.write(
+          `\nBATCH FALLBACK: ${group.length} files failed together or lacked trustworthy execution evidence; `
+          + `retrying one file per process.\n${batch.out}\n`,
+        );
+      },
+      onRetryResult: res => {
+        provisional.set(res.file, checkpointResult(res));
+      },
+    });
+    if (outcome.batchOnlyFailure) batchOnlyFailures.push(group);
+    for (const res of outcome.results) {
+      const checkpointed = provisional.get(res.file);
+      if (!checkpointed) {
+        checkpointResult(res);
+        continue;
+      }
+      const wasOk = checkpointed.ok;
+      checkpointed.seconds = res.seconds;
+      checkpointed.ok = res.ok;
+      if (res.failureKind) checkpointed.failureKind = res.failureKind;
+      if (wasOk !== res.ok) {
+        // Isolated retries are checkpointed provisionally. A later all-pass
+        // batch-only verdict updates those entries in place, never duplicates
+        // them and never leaves the earlier green values in a complete report.
+        checkpointTimings();
+        if (wasOk && !res.ok) {
+          failures.push(res);
+          printFailure(res);
+        }
+      }
     }
-    if (done % 50 === 0 || done === runnable.length) {
+    if (done >= nextProgress || done === runnable.length) {
       process.stdout.write(`… ${done}/${runnable.length} files, ${failures.length} failing\n`);
+      while (nextProgress <= done) nextProgress += 50;
     }
   }
 }
@@ -501,6 +839,10 @@ if (failures.length > 0) {
   console.log('\nFailing files:');
   for (const f of failures) console.log(`  ${f.file}`);
 }
+if (batchOnlyFailures.length > 0) {
+  console.error(`\n${BUN_BATCH_ONLY_FAILURE_MESSAGE}`);
+  console.error(`Affected batch(es): ${batchOnlyFailures.map(group => group.join(', ')).join(' | ')}`);
+}
 
 // Completeness FIRST, then the summary. Printing "N/N files green" before checking
 // these would count files that never ran: a worker crash after 2 of 9 files still
@@ -508,6 +850,8 @@ if (failures.length > 0) {
 // exit code was right but the headline contradicted it, and a human or a log
 // excerpt reads the headline.
 const incomplete = workerErrors.length > 0 || done !== runnable.length;
+timingReport.complete = !incomplete;
+checkpointTimings();
 if (incomplete) {
   console.error(
     `\nbun test: INCOMPLETE — ${done}/${runnable.length} files ran`

@@ -1,29 +1,43 @@
 /**
- * Scriptable, least-privilege bot-to-bot grants.
+ * Scriptable, least-privilege exact chat grants (talk-only).
  *
  * This service intentionally writes only `chatGrants[chatId]`. It never writes
  * `allowedUsers`, `allowedChatGroups`, global grants, team trust, or any
- * operate-capable identity store. Membership checks use Feishu's live
- * `/members/bots` result and fail closed; the long-lived observed-bot fallback
- * is suitable for discovery, not authorization.
+ * operate-capable identity store. A subject must currently be in the chat as
+ * seen by the receiver app: bots per Feishu's live `/members/bots` result,
+ * people per the live chat member list (`/members`, which never lists bots).
+ * Every lookup a subject depends on fails closed; the long-lived observed-bot
+ * fallback is suitable for discovery, not authorization.
  */
 import { getBot, getBotOpenId, getOwnerOpenId } from '../bot-registry.js';
 import {
+  ChatMemberListTooLargeError,
+  findCurrentChatUserMembers,
   listCurrentChatBotMembers,
   resolveCurrentChatBotOpenIdsByLarkAppIds,
   type CurrentChatBotAppMapping,
   type CurrentChatBotAppResolution,
   type CurrentChatBotMember,
 } from '../im/lark/client.js';
-import { addChatGrant, removeChatGrant } from './grant-store.js';
+import { addChatGrant, chatQuotaKey, getGrantExpiresAt, removeChatGrant } from './grant-store.js';
 
 export type ExactChatGrantOperation = 'grant' | 'revoke' | 'readback';
+/** `resolve` (stable app ids only): which open_id the receiver's app sees
+ *  for each subject bot in this chat — read only, nothing is written. Lets a
+ *  caller record the exact open_id BEFORE asking for a grant, so a grant
+ *  whose answer is lost can still be revoked by open_id later. */
+export type ExactChatGrantByLarkAppIdsOperation = 'grant' | 'resolve';
 
 export interface ExactChatGrantInput {
   operation: unknown;
   receiverLarkAppId: string;
   chatId: unknown;
   subjectOpenIds: unknown;
+  /** Optional per-subject message quota (already normalized to a positive integer). */
+  quota?: unknown;
+  /** Optional relative validity window in ms (already normalized to a positive
+   * integer); converted server-side to an absolute expiresAt. */
+  durationMs?: unknown;
 }
 
 export interface ExactChatGrantByLarkAppIdsInput {
@@ -31,6 +45,8 @@ export interface ExactChatGrantByLarkAppIdsInput {
   receiverLarkAppId: string;
   chatId: unknown;
   subjectLarkAppIds: unknown;
+  quota?: unknown;
+  durationMs?: unknown;
 }
 
 export type ExactChatGrantRequestInput = ExactChatGrantInput | ExactChatGrantByLarkAppIdsInput;
@@ -45,7 +61,7 @@ export interface ExactChatGrantSubjectResult {
 
 export interface ExactChatGrantSuccess {
   ok: true;
-  operation: ExactChatGrantOperation;
+  operation: ExactChatGrantOperation | 'resolve';
   permissionSource: 'chatGrant';
   talkOnly: true;
   receiverLarkAppId: string;
@@ -77,12 +93,26 @@ export interface ExactChatGrantDeps {
   getOwnerOpenId(larkAppId: string): string | undefined;
   getReceiverBotOpenId(larkAppId: string): string | undefined;
   listCurrentChatBotMembers(larkAppId: string, chatId: string): Promise<CurrentChatBotMember[]>;
+  /**
+   * Which of `openIds` are current human members per the receiver's live chat
+   * member list. Must throw instead of answering from an incomplete list — a
+   * partial list would make a member look absent (a wrong "not in chat");
+   * throw {@link ChatMemberListTooLargeError} when the list is too long to
+   * read to the end.
+   */
+  findCurrentChatUserMembers(larkAppId: string, chatId: string, openIds: string[]): Promise<Iterable<string>>;
   resolveCurrentChatBotOpenIdsByLarkAppIds(
     receiverLarkAppId: string,
     chatId: string,
     subjectLarkAppIds: string[],
   ): Promise<CurrentChatBotAppResolution>;
-  addChatGrant(larkAppId: string, chatId: string, openId: string): Promise<GrantMutationResult>;
+  addChatGrant(
+    larkAppId: string,
+    chatId: string,
+    openId: string,
+    quota?: number,
+    expiresAt?: number,
+  ): Promise<GrantMutationResult>;
   removeChatGrant(larkAppId: string, chatId: string, openId: string): Promise<RevokeMutationResult>;
   listGrantedOpenIds(larkAppId: string, chatId: string): string[];
 }
@@ -91,10 +121,21 @@ const defaultDeps: ExactChatGrantDeps = {
   getOwnerOpenId,
   getReceiverBotOpenId: getBotOpenId,
   listCurrentChatBotMembers,
+  // Resolved at call time: a grant may never touch the member list (bot-only
+  // batches), so loading this module must not depend on that export.
+  findCurrentChatUserMembers: (larkAppId, chatId, openIds) => findCurrentChatUserMembers(larkAppId, chatId, openIds),
   resolveCurrentChatBotOpenIdsByLarkAppIds,
   addChatGrant,
   removeChatGrant,
-  listGrantedOpenIds: (larkAppId, chatId) => [...(getBot(larkAppId).config.chatGrants?.[chatId] ?? [])],
+  listGrantedOpenIds: (larkAppId, chatId) => {
+    const now = Date.now();
+    // A quiet member's expired row may remain until the next sweep. Readback
+    // reports its present state without removing the operator's stored grant.
+    return (getBot(larkAppId).config.chatGrants?.[chatId] ?? []).filter(openId => {
+      const expiresAt = getGrantExpiresAt(larkAppId, chatQuotaKey(chatId, openId));
+      return expiresAt === undefined || expiresAt > now;
+    });
+  },
 };
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -157,6 +198,81 @@ function normalizeSubjects(raw: unknown): { ok: true; value: string[] } | ExactC
   return { ok: true, value: [...new Set(trimmed)] };
 }
 
+/** `bots`: the caller already knows every subject is a bot (stable app ids). */
+type SubjectScope = 'any' | 'bots';
+
+/**
+ * Check every subject against the receiver app's live view of the chat.
+ * Returns undefined when all subjects are current members, else the failure.
+ *
+ * open_ids carry no bot/person marker, so a subject counts as a member when it
+ * is in the live bot list or in the live human member list. Bots are checked
+ * first, and subjects already known to be bots (scope `bots`, the scripted
+ * bot-to-bot path) are checked against the bot list only — exactly as before
+ * people could be granted. A failed bot lookup is not final by itself — people
+ * confirmed by the member list still pass — but any subject that neither list
+ * confirms is then unknown, not absent, and the batch fails closed as
+ * unavailable rather than reporting a false "not in chat".
+ */
+async function verifyCurrentChatMembership(
+  receiverLarkAppId: string,
+  chatId: string,
+  subjectOpenIds: string[],
+  scope: SubjectScope,
+  deps: ExactChatGrantDeps,
+): Promise<ExactChatGrantFailure | undefined> {
+  let unconfirmed = subjectOpenIds;
+  let botLookupError: string | undefined;
+  try {
+    const bots = new Set(
+      (await deps.listCurrentChatBotMembers(receiverLarkAppId, chatId)).map(member => member.openId),
+    );
+    unconfirmed = unconfirmed.filter(openId => !bots.has(openId));
+  } catch (err: any) {
+    botLookupError = err?.message ?? 'Feishu live bot membership lookup failed';
+  }
+  if (scope === 'bots') {
+    if (botLookupError !== undefined) return failure(502, 'live_membership_unavailable', botLookupError);
+    if (unconfirmed.length === 0) return undefined;
+    return failure(
+      409,
+      'subject_not_current_chat_bot',
+      'Every subject must appear in the receiver-scoped live /members/bots result',
+      { invalidSubjectOpenIds: unconfirmed },
+    );
+  }
+  if (unconfirmed.length === 0) return undefined;
+
+  let people: Set<string>;
+  try {
+    people = new Set(await deps.findCurrentChatUserMembers(receiverLarkAppId, chatId, unconfirmed));
+  } catch (err: any) {
+    // A failed bot lookup sent bots here too, and the member list never lists
+    // bots: "too large" would then hide the real, retryable cause.
+    if (err instanceof ChatMemberListTooLargeError && botLookupError === undefined) {
+      return failure(422, 'live_membership_too_large', err.message);
+    }
+    if (botLookupError !== undefined) return failure(502, 'live_membership_unavailable', botLookupError);
+    return failure(
+      502,
+      'live_membership_unavailable',
+      err?.message ?? 'Feishu live chat member lookup failed',
+    );
+  }
+  const missing = unconfirmed.filter(openId => !people.has(openId));
+  if (missing.length === 0) return undefined;
+  if (botLookupError !== undefined) {
+    return failure(502, 'live_membership_unavailable', botLookupError);
+  }
+  return failure(
+    409,
+    'subject_not_current_chat_member',
+    'Every subject must currently be in the chat (bots per the receiver-scoped live /members/bots '
+      + 'result, people per the live chat member list)',
+    { invalidSubjectOpenIds: missing },
+  );
+}
+
 /**
  * Validate and apply one exact chat-grant batch. For grants, every target is
  * validated against one live membership snapshot before the first mutation,
@@ -165,6 +281,14 @@ function normalizeSubjects(raw: unknown): { ok: true; value: string[] } | ExactC
 export async function applyExactChatGrant(
   input: ExactChatGrantInput,
   deps: ExactChatGrantDeps = defaultDeps,
+): Promise<ExactChatGrantSuccess | ExactChatGrantFailure> {
+  return applyExactChatGrantInScope(input, 'any', deps);
+}
+
+async function applyExactChatGrantInScope(
+  input: ExactChatGrantInput,
+  scope: SubjectScope,
+  deps: ExactChatGrantDeps,
 ): Promise<ExactChatGrantSuccess | ExactChatGrantFailure> {
   if (input.operation !== 'grant' && input.operation !== 'revoke' && input.operation !== 'readback') {
     return failure(400, 'invalid_operation', 'operation must be grant, revoke, or readback');
@@ -198,26 +322,8 @@ export async function applyExactChatGrant(
   // chat. Readback returns only explicitly requested ids and does not enumerate
   // the grant table.
   if (operation === 'grant') {
-    let members: CurrentChatBotMember[];
-    try {
-      members = await deps.listCurrentChatBotMembers(input.receiverLarkAppId, chatId);
-    } catch (err: any) {
-      return failure(
-        502,
-        'live_membership_unavailable',
-        err?.message ?? 'Feishu live bot membership lookup failed',
-      );
-    }
-    const currentOpenIds = new Set(members.map(member => member.openId));
-    const missing = subjectOpenIds.filter(openId => !currentOpenIds.has(openId));
-    if (missing.length > 0) {
-      return failure(
-        409,
-        'subject_not_current_chat_bot',
-        'Every subject must appear in the receiver-scoped live /members/bots result',
-        { invalidSubjectOpenIds: missing },
-      );
-    }
+    const membership = await verifyCurrentChatMembership(input.receiverLarkAppId, chatId, subjectOpenIds, scope, deps);
+    if (membership) return membership;
   }
 
   if (operation === 'readback') {
@@ -250,10 +356,22 @@ export async function applyExactChatGrant(
     };
   }
 
+  // Optional quota/expiry. The route normalizes the raw option strings; here we
+  // only accept positive finite numbers, so direct callers can never smuggle an
+  // expiry through a crafted type. durationMs is relative — the absolute
+  // expiresAt is anchored once here (before the loop) so a batch shares one
+  // timestamp. undefined on either means "no limit / permanent".
+  const quota = typeof input.quota === 'number' && Number.isFinite(input.quota) && input.quota > 0
+    ? Math.floor(input.quota)
+    : undefined;
+  const expiresAt = typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs > 0
+    ? Date.now() + Math.floor(input.durationMs)
+    : undefined;
+
   const subjects: ExactChatGrantSubjectResult[] = [];
   for (const subjectOpenId of subjectOpenIds) {
     if (operation === 'grant') {
-      const result = await deps.addChatGrant(input.receiverLarkAppId, chatId, subjectOpenId);
+      const result = await deps.addChatGrant(input.receiverLarkAppId, chatId, subjectOpenId, quota, expiresAt);
       if (!result.ok) {
         return failure(500, 'grant_write_failed', result.reason, { partial: subjects });
       }
@@ -301,13 +419,14 @@ export async function applyExactChatGrantByLarkAppIds(
   input: ExactChatGrantByLarkAppIdsInput,
   deps: ExactChatGrantDeps = defaultDeps,
 ): Promise<ExactChatGrantSuccess | ExactChatGrantFailure> {
-  if (input.operation !== 'grant') {
+  if (input.operation !== 'grant' && input.operation !== 'resolve') {
     return failure(
       400,
       'subject_lark_app_ids_grant_only',
-      'subjectLarkAppIds may only be used with operation=grant',
+      'subjectLarkAppIds may only be used with operation=grant or resolve',
     );
   }
+  const operation = input.operation;
   if (typeof input.chatId !== 'string' || !CHAT_ID_RE.test(input.chatId)) {
     return failure(400, 'invalid_chat_id', 'chatId must be a valid oc_ chat id');
   }
@@ -365,12 +484,28 @@ export async function applyExactChatGrantByLarkAppIds(
     });
   }
   const completeMappings = subjectMappings as CurrentChatBotAppMapping[];
-  const result = await applyExactChatGrant({
+  if (operation === 'resolve') {
+    return {
+      ok: true,
+      operation: 'resolve',
+      permissionSource: 'chatGrant',
+      talkOnly: true,
+      receiverLarkAppId: input.receiverLarkAppId,
+      chatId: input.chatId,
+      grantsTalk: false,
+      grantsOperate: false,
+      subjects: [],
+      subjectMappings: completeMappings,
+    };
+  }
+  const result = await applyExactChatGrantInScope({
     operation: 'grant',
     receiverLarkAppId: input.receiverLarkAppId,
     chatId: input.chatId,
     subjectOpenIds: completeMappings.map(mapping => mapping.subjectOpenId),
-  }, deps);
+    quota: input.quota,
+    durationMs: input.durationMs,
+  }, 'bots', deps);
   if (!result.ok) return result;
   return { ...result, subjectMappings: completeMappings };
 }

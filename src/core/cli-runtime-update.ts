@@ -114,7 +114,21 @@ export interface CodexUpdateProbeDeps {
   resolveNpmPackage?: (binPath: string) => NpmPackageProvenance | null;
 }
 
+export type BuiltinCodexUpdateSource = 'internal' | 'none';
+export type ReadBuiltinCodexUpdateSource = () =>
+  | BuiltinCodexUpdateSource
+  | undefined
+  | Promise<BuiltinCodexUpdateSource | undefined>;
+
+export async function cliRuntimeUpdateEnabled(
+  target: CliRuntimeUpdateTarget,
+  readSource?: ReadBuiltinCodexUpdateSource,
+): Promise<boolean> {
+  return target.provider !== 'internal' || (await readSource?.()) !== 'none';
+}
+
 export interface CliRuntimeUpdateAuditDeps {
+  builtinCodexUpdateSource?: ReadBuiltinCodexUpdateSource;
   now: () => number;
   targets: () => CliRuntimeUpdateTarget[];
   readStore: () => CliRuntimeUpdateStore;
@@ -127,6 +141,7 @@ export interface CliRuntimeUpdateAuditDeps {
 }
 
 export interface CliRuntimeUpdateMonitorWiring {
+  builtinCodexUpdateSource?: ReadBuiltinCodexUpdateSource;
   dataDir: string;
   primaryLarkAppId: string;
   ownerOpenId: () => string | undefined;
@@ -210,10 +225,10 @@ function validEntry(raw: unknown): ValidatedStoreEntry | null {
     ? v.updateCommand.trim()
     : null;
   const updateCommand = provider !== 'auto' && !autoUnmanaged
-    ? persistedUpdateCommand
+    ? normalizeUpdateCommand(persistedUpdateCommand)
     : null;
   return {
-    needsRewrite: provider === 'auto' && persistedUpdateCommand !== null,
+    needsRewrite: updateCommand !== persistedUpdateCommand,
     entry: {
       cliId: 'codex',
       runtimeId,
@@ -303,11 +318,20 @@ function versionFromText(raw: unknown): string | null {
   return match && parseVersion(match[0]) ? match[0] : null;
 }
 
+/** Doctor uses status labels when it cannot identify an update command. */
+function normalizeUpdateCommand(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const command = value.trim();
+  if (!command || /^(?:manual(?: or unknown)?|standalone installer|unknown|unavailable|unsupported|none|n\/a)$/i.test(command)) return null;
+  return command;
+}
+
 function doctorUpdateDetails(raw: string): {
   current: string | null;
   probedLatest: string | null;
   cachedLatest: string | null;
-  updateCommand?: string;
+  updateCommand: string | null;
+  standaloneInstall: boolean;
   installTarget?: string;
 } {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -326,9 +350,9 @@ function doctorUpdateDetails(raw: string): {
     current: versionFromText(parsed.codexVersion),
     probedLatest: versionFromText(details['latest version probe']) ?? versionFromText(details['latest version']),
     cachedLatest: versionFromText(details['cached latest version']),
-    ...(typeof details['update action'] === 'string' && details['update action'].trim()
-      ? { updateCommand: details['update action'].trim() }
-      : {}),
+    updateCommand: normalizeUpdateCommand(details['update action']),
+    standaloneInstall: typeof details['update action'] === 'string'
+      && /^standalone installer$/i.test(details['update action'].trim()),
     ...(installTargetKey && typeof details[installTargetKey] === 'string' && details[installTargetKey]
       ? { installTarget: details[installTargetKey] as string }
       : {}),
@@ -435,12 +459,6 @@ function refreshAutoTargetProvenance(
   }
 }
 
-function shellQuote(value: string): string {
-  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)
-    ? value
-    : `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-
 /** Read-only provider-aware probe. The official provider alone may fall back
  * to @openai/codex. `auto` requires exact npm-bin provenance; if provenance
  * cannot identify an update stream, it is reported unmanaged and remains
@@ -481,12 +499,17 @@ export async function probeCliRuntimeUpdate(
   }
 
   if (target.provider === 'internal') {
+    // Official doctor labels a standalone install instead of naming a command;
+    // official `codex update` runs that installer. Forks (`self`) may share the
+    // label but not the installer, so the mapping stays official-only.
+    const updateCommand = trustedDoctor?.updateCommand
+      ?? (trustedDoctor?.standaloneInstall ? 'codex update' : null);
     if (trustedDoctor?.probedLatest) {
       return {
         current,
         latest: trustedDoctor.probedLatest,
         managed: true,
-        updateCommand: trustedDoctor.updateCommand ?? `${shellQuote(target.binPath)} update`,
+        updateCommand,
         ...(trustedDoctor.installTarget ? { installTarget: trustedDoctor.installTarget } : {}),
       };
     }
@@ -495,7 +518,7 @@ export async function probeCliRuntimeUpdate(
       current,
       latest: latest ?? trustedDoctor?.cachedLatest ?? null,
       managed: true,
-      updateCommand: trustedDoctor?.updateCommand ?? `${shellQuote(target.binPath)} update`,
+      updateCommand,
       ...(trustedDoctor?.installTarget ? { installTarget: trustedDoctor.installTarget } : {}),
     };
   }
@@ -752,9 +775,11 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
   // Local ownership is intentionally refreshed on every hourly tick, before
   // the 24h network TTL. This makes a symlink/package switch a new update source
   // immediately instead of inheriting stale latest/command/notification state.
-  const refreshedTargets = deps.targets().map((target) => (
-    refreshAutoTargetProvenance(target, resolveAutoPackage)
-  ));
+  const refreshedTargets: CliRuntimeUpdateTarget[] = [];
+  for (const target of deps.targets()) {
+    if (!await cliRuntimeUpdateEnabled(target, deps.builtinCodexUpdateSource)) continue;
+    refreshedTargets.push(refreshAutoTargetProvenance(target, resolveAutoPackage));
+  }
   const targets = dedupeTargets(refreshedTargets);
   const configuredKeys = new Set(targets.map(targetKey));
 
@@ -849,8 +874,18 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
   }
   if (pruned || storeChanged) deps.writeStore(store);
 
+  // Other probes may await network I/O while the host setting changes.
+  async function skipDisabled(target: CliRuntimeUpdateTarget, key: string): Promise<boolean> {
+    if (await cliRuntimeUpdateEnabled(target, deps.builtinCodexUpdateSource)) return false;
+    if (store.entries[key]) {
+      delete store.entries[key];
+      deps.writeStore(store);
+    }
+    return true;
+  }
   for (const target of targets) {
     const key = targetKey(target);
+    if (await skipDisabled(target, key)) continue;
     const installationPath = canonicalInstallationPath(target.binPath);
     const previous = store.entries[key];
     const sourceFingerprint = updateSourceFingerprint(target.provider, target.packageName);
@@ -915,6 +950,8 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
       };
       log(`check failed for ${target.displayName} (${target.binPath}): ${error instanceof Error ? error.message : error}`);
     }
+    // A setting saved while a probe was in flight also applies to its result.
+    if (await skipDisabled(target, key)) continue;
     store.entries[key] = next;
     deps.writeStore(store);
 
@@ -928,6 +965,20 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
     } catch (error) {
       log(`owner notification failed for ${target.displayName}: ${error instanceof Error ? error.message : error}`);
     }
+  }
+
+  // A later target's probe or notification can outlive an earlier target's
+  // fresh-cache TTL continue. Re-read after all awaited work so opt-out cleanup
+  // does not depend on target order or stop at the last per-target check.
+  const hasInternalEntries = Object.values(store.entries).some(entry => entry.provider === 'internal');
+  if (hasInternalEntries && (await deps.builtinCodexUpdateSource?.()) === 'none') {
+    let swept = false;
+    for (const [key, entry] of Object.entries(store.entries)) {
+      if (entry.provider !== 'internal') continue;
+      delete store.entries[key];
+      swept = true;
+    }
+    if (swept) deps.writeStore(store);
   }
 }
 
@@ -952,7 +1003,12 @@ export function buildCliRuntimeUpdateCard(
     t('cli_update.binary', { path: `\`${inlineCode(entry.binPath)}\`` }, locale),
   ];
   if (entry.installTarget) lines.push(t('cli_update.install_target', { path: `\`${inlineCode(entry.installTarget)}\`` }, locale));
-  if (entry.updateCommand) lines.push(t('cli_update.command', { command: `\`${inlineCode(entry.updateCommand)}\`` }, locale));
+  const updateCommand = normalizeUpdateCommand(entry.updateCommand);
+  if (updateCommand) {
+    lines.push(t('cli_update.command', { command: `\`${inlineCode(updateCommand)}\`` }, locale));
+  } else {
+    lines.push(t('cli_update.command_unknown', undefined, locale));
+  }
   lines.push(t('cli_update.manual_only', undefined, locale));
   if (opts.dashboardUrl) lines.push(t('cli_update.dashboard', { url: opts.dashboardUrl }, locale));
   return JSON.stringify({
@@ -982,6 +1038,7 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
       await runCliRuntimeUpdateAudit({
         now: () => Date.now(),
         targets: wiring.targets,
+        builtinCodexUpdateSource: wiring.builtinCodexUpdateSource,
         readStore: () => readCliRuntimeUpdateStoreFrom(wiring.dataDir),
         writeStore: (store) => writeCliRuntimeUpdateStoreTo(wiring.dataDir, store),
         probe: (target) => probeCliRuntimeUpdate(target),

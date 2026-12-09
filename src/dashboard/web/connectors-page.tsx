@@ -1,12 +1,23 @@
+import type { AgentAlias } from '../../core/agent-template-selector.js';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLabel } from './dashboard-components.js';
 import { jget, jsend } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { ModalDialog } from './modal-dialog.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { WebhookLogsContent } from './webhook-logs-page.js';
 import { copyText } from './clipboard.js';
 import { confirm } from './confirm-modal.js';
+import {
+  CONNECTOR_LIFECYCLE_GROUP_NAME_MAX_LENGTH,
+  isValidConnectorLifecycleGroupNameTemplate,
+} from '../../services/connector-lifecycle-group-name.js';
+import { SearchableGroupPicker } from './searchable-group-picker.js';
+import type { EntryAgent } from '../../core/entry-agent.js';
+import { EntryAgentField, entryAgentKey } from './entry-agent-field.js';
+import { EntryAgentStats } from './entry-agent-stats.js';
+import { BotPickerChips } from './bot-picker-chips.js';
 
 interface Connector {
   id: string;
@@ -21,16 +32,24 @@ interface Connector {
     chatId?: string;
     allowChats?: string[];
     workflowId?: string;
+    agent?: EntryAgent | null;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string | null;
   };
-  promptEnvelope: { sourceName: string; instruction?: string };
+  promptEnvelope: { sourceName: string; instruction?: string; trustPayload?: boolean };
   topicMessage?: {
     mode: 'default' | 'custom' | 'template' | 'none';
     text?: string;
     extractors?: Record<string, ConnectorTopicMessageExtractor>;
   };
   suppressFinalOutput?: boolean;
+  hideThinking?: boolean;
   loggingPolicy?: { storePayload: boolean; storeHeaders: boolean; retentionDays: number };
   lifecycleExtractors?: { dedupKey: string } | null;
+  lifecycleGroupName?: {
+    mode: 'default' | 'fixed' | 'template';
+    text?: string;
+  };
 }
 
 interface ConnectorTopicMessageExtractor {
@@ -52,6 +71,9 @@ interface GroupOpt {
 }
 
 interface CreateForm {
+  agent?: EntryAgent | null;
+  agentAliases?: AgentAlias[];
+  agentAliasPath?: string | null;
   name: string;
   botId: string;
   additionalBotIds: string[];
@@ -64,11 +86,15 @@ interface CreateForm {
   allowChats: string[];
   deduplicate: boolean;
   dedup: string;
+  groupNameMode: 'default' | 'fixed' | 'template';
+  groupNameText: string;
   instruction: string;
   topicMessageMode: 'default' | 'custom' | 'template' | 'none';
   topicMessageText: string;
   topicMessageExtractors: string;
   suppressFinalOutput: boolean;
+  hideThinking: boolean;
+  trustPayload: boolean;
   verify: 'token' | 'hmac-sha256';
   secret: string;
   storePayload: boolean;
@@ -105,27 +131,19 @@ const emptyForm: CreateForm = {
   allowChats: [],
   deduplicate: false,
   dedup: '',
+  groupNameMode: 'default',
+  groupNameText: '',
   instruction: '',
   topicMessageMode: 'default',
   topicMessageText: '',
   topicMessageExtractors: '{}',
   suppressFinalOutput: false,
+  hideThinking: false,
+  trustPayload: false,
   verify: 'token',
   secret: '',
   storePayload: true,
 };
-
-export function buildConnectorInstructionUpdateBody(
-  connector: { name: string; promptEnvelope?: { sourceName?: string } },
-  instruction: string,
-): { promptEnvelope: { sourceName: string; instruction: string } } {
-  return {
-    promptEnvelope: {
-      sourceName: connector.promptEnvelope?.sourceName || connector.name,
-      instruction,
-    },
-  };
-}
 
 export function buildConnectorTopicMessageConfig(
   mode: CreateForm['topicMessageMode'],
@@ -154,6 +172,25 @@ export function buildConnectorTopicMessageConfig(
   }
 }
 
+export function trimConnectorLifecycleGroupNameInput(text: string): string {
+  return Array.from(text).slice(0, CONNECTOR_LIFECYCLE_GROUP_NAME_MAX_LENGTH).join('');
+}
+
+export function buildConnectorLifecycleGroupNameConfig(
+  mode: CreateForm['groupNameMode'],
+  rawText: string,
+):
+  | { ok: true; value: NonNullable<Connector['lifecycleGroupName']> }
+  | { ok: false; error: 'connectors.errGroupName' | 'connectors.errGroupNameTemplate' } {
+  const text = rawText.trim();
+  if (mode === 'default') return { ok: true, value: { mode } };
+  if (!text) return { ok: false, error: 'connectors.errGroupName' };
+  if (mode === 'template' && !isValidConnectorLifecycleGroupNameTemplate(text)) {
+    return { ok: false, error: 'connectors.errGroupNameTemplate' };
+  }
+  return { ok: true, value: { mode, text } };
+}
+
 export function buildConnectorKindOptions(
   tr: (key: string) => string,
 ): Array<{ value: 'turn' | 'workflow'; label: string; disabled?: boolean }> {
@@ -176,9 +213,12 @@ export function additionalConnectorBotIds(triggerBotId: string, botIds: string[]
 }
 
 export function buildConnectorTargetBody(form: Pick<CreateForm,
-  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId'
+  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId' | 'agent' | 'agentAliases' | 'agentAliasPath'
 >): Connector['target'] {
   const target: Connector['target'] = { kind: form.kind, mode: form.mode, botId: form.botId };
+  if (form.kind === 'turn' && form.agentAliases !== undefined) target.agentAliases = form.agentAliases;
+  if (form.kind === 'turn' && form.agentAliasPath !== undefined) target.agentAliasPath = form.agentAliasPath || null;
+  if (form.kind === 'turn' && form.agent !== undefined) target.agent = form.agent;
   if (form.mode === 'fixed' && form.chatId) target.chatId = form.chatId;
   if (form.mode === 'dynamic') target.allowChats = form.allowChats;
   if (form.kind === 'workflow' && form.workflowId) target.workflowId = form.workflowId;
@@ -214,128 +254,6 @@ function ConnectorDropdown<T extends string>(props: {
   );
 }
 
-function SearchableGroupPicker(props: {
-  id: string;
-  className?: string;
-  label: string;
-  groups: GroupOpt[];
-  value: string | string[];
-  multiple?: boolean;
-  allLabel?: string;
-  placeholder: string;
-  selectedContent?: ReactNode;
-  searchPlaceholder: string;
-  emptyLabel: string;
-  selectedCountLabel(count: number): string;
-  onChange(value: string | string[]): void;
-}): React.JSX.Element {
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const values = Array.isArray(props.value) ? props.value : (props.value ? [props.value] : []);
-  const valueSet = useMemo(() => new Set(values), [values]);
-  const normalizedQuery = query.trim().toLocaleLowerCase();
-  const filteredGroups = useMemo(() => {
-    if (!normalizedQuery) return props.groups;
-    return props.groups.filter(group => `${group.name} ${group.chatId}`.toLocaleLowerCase().includes(normalizedQuery));
-  }, [normalizedQuery, props.groups]);
-  const selectedLabel = props.multiple
-    ? (values.length === 0 ? props.allLabel || props.placeholder : props.selectedCountLabel(values.length))
-    : (props.groups.find(group => group.chatId === values[0])?.name || values[0] || props.placeholder);
-  const rootClassName = ['connector-group-picker', props.className, open ? 'open' : ''].filter(Boolean).join(' ');
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const closeOnOutsideClick = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('pointerdown', closeOnOutsideClick);
-    return () => document.removeEventListener('pointerdown', closeOnOutsideClick);
-  }, [open]);
-
-  function select(chatId: string): void {
-    if (!props.multiple) {
-      props.onChange(chatId);
-      setOpen(false);
-      setQuery('');
-      return;
-    }
-    props.onChange(valueSet.has(chatId) ? values.filter(id => id !== chatId) : [...values, chatId]);
-  }
-
-  return (
-    <div ref={rootRef} className={rootClassName}>
-      <button
-        id={props.id}
-        type="button"
-        className="connector-group-picker-trigger"
-        aria-label={props.label}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => setOpen(current => !current)}
-      >
-        {props.selectedContent ?? (
-          <span className={values.length || (props.multiple && props.allLabel) ? '' : 'muted'}>{selectedLabel}</span>
-        )}
-        <span className="connector-group-picker-chevron" aria-hidden="true" />
-      </button>
-      {open ? (
-        <div className="connector-group-picker-popover">
-          <label className="connector-group-search" htmlFor={`${props.id}-search`}>
-            <span className="connector-group-search-icon" aria-hidden="true" />
-            <input
-              id={`${props.id}-search`}
-              type="search"
-              autoComplete="off"
-              autoFocus
-              value={query}
-              placeholder={props.searchPlaceholder}
-              onChange={event => setQuery(event.currentTarget.value)}
-              onKeyDown={event => {
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  setOpen(false);
-                }
-              }}
-            />
-          </label>
-          <div className="connector-group-options" role="listbox" aria-label={props.label} aria-multiselectable={props.multiple || undefined}>
-            {props.multiple && props.allLabel && !normalizedQuery ? (
-              <button
-                type="button"
-                className={`connector-group-option connector-group-option-all${values.length === 0 ? ' selected' : ''}`}
-                role="option"
-                aria-selected={values.length === 0}
-                onClick={() => props.onChange([])}
-              >
-                <span className="connector-group-check" aria-hidden="true" />
-                <span><b>{props.allLabel}</b><small>{props.placeholder}</small></span>
-              </button>
-            ) : null}
-            {filteredGroups.map(group => {
-              const selected = valueSet.has(group.chatId);
-              return (
-                <button
-                  type="button"
-                  className={`connector-group-option${selected ? ' selected' : ''}`}
-                  role="option"
-                  aria-selected={selected}
-                  key={group.chatId}
-                  onClick={() => select(group.chatId)}
-                >
-                  <span className="connector-group-check" aria-hidden="true" />
-                  <span><b>{group.name || group.chatId}</b>{group.name ? <small>{group.chatId}</small> : null}</span>
-                </button>
-              );
-            })}
-            {!filteredGroups.length ? <p className="connector-group-empty">{props.emptyLabel}</p> : null}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 function botGroups(groups: GroupOpt[], botId: string): GroupOpt[] {
   return groups.filter(g => g.bots.includes(botId));
 }
@@ -344,6 +262,9 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
   const chatId = connector.target.chatId || '';
   const knownChat = chatId && botGroups(groups, connector.target.botId).some(group => group.chatId === chatId);
   return {
+    agent: connector.target.agent,
+    agentAliases: connector.target.agentAliases,
+    agentAliasPath: connector.target.agentAliasPath,
     name: connector.name,
     botId: connector.target.botId,
     additionalBotIds: additionalConnectorBotIds(connector.target.botId, connector.target.botIds),
@@ -356,11 +277,15 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
     allowChats: connector.target.allowChats || [],
     deduplicate: Boolean(connector.lifecycleExtractors?.dedupKey),
     dedup: connector.lifecycleExtractors?.dedupKey || '',
+    groupNameMode: connector.lifecycleGroupName?.mode || 'default',
+    groupNameText: connector.lifecycleGroupName?.text || '',
     instruction: connector.promptEnvelope?.instruction || '',
     topicMessageMode: connector.topicMessage?.mode || 'default',
     topicMessageText: connector.topicMessage?.text || '',
     topicMessageExtractors: JSON.stringify(connector.topicMessage?.extractors || {}, null, 2),
     suppressFinalOutput: connector.suppressFinalOutput === true,
+    hideThinking: connector.hideThinking === true,
+    trustPayload: connector.promptEnvelope?.trustPayload === true,
     verify: connector.verify?.type || 'token',
     secret: '',
     storePayload: connector.loggingPolicy?.storePayload !== false,
@@ -379,11 +304,14 @@ function ConnectorsSubNav(props: { active: ConnectorsTab }): React.JSX.Element {
   );
 }
 
-function ConnectorsPage(props: { tab: ConnectorsTab }) {
+export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const tr = useT();
+  // useT returns the stable module-level t; subscribe to the locale so the
+  // translated synthetic group names built inside allowlistGroups recompute
+  // after a dashboard language switch instead of keeping the old language.
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const createDialogRef = useRef<HTMLDialogElement | null>(null);
   const [bots, setBots] = useState<BotOpt[]>([]);
   const [groups, setGroups] = useState<GroupOpt[]>([]);
   const [connectors, setConnectors] = useState<Connector[]>([]);
@@ -398,6 +326,16 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const groupsForBot = useMemo(() => botGroups(groups, form.botId), [groups, form.botId]);
+  const allowlistGroups = useMemo(() => {
+    const savedTarget = editingConnector?.target;
+    if (savedTarget?.mode !== 'dynamic' || savedTarget.botId !== form.botId) return groupsForBot;
+    const listed = new Set(groupsForBot.map(group => group.chatId));
+    const storedOnly = [...new Set(savedTarget.allowChats ?? [])].filter(chatId => !listed.has(chatId));
+    return [...groupsForBot, ...storedOnly.map(chatId => ({
+      chatId,
+      name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
+    }))];
+  }, [editingConnector, form.botId, groupsForBot, tr, locale]);
   const additionalBotOptions = useMemo(() => bots.filter(bot => bot.larkAppId !== form.botId), [bots, form.botId]);
   const additionalBotGroups = useMemo(
     () => additionalBotOptions.map(bot => ({ chatId: bot.larkAppId, name: bot.botName || bot.larkAppId, bots: [] })),
@@ -408,39 +346,11 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
       .map(id => additionalBotOptions.find(bot => bot.larkAppId === id))
       .filter((bot): bot is BotOpt => Boolean(bot));
     if (!selected.length) return undefined;
-    const visible = selected.slice(0, 4);
-    const overflow = selected.length - visible.length;
-    const botLabel = (bot: BotOpt) => bot.botName || bot.larkAppId;
-    const botTitle = (bot: BotOpt) => `${botLabel(bot)} (${bot.larkAppId})`;
-    const unselectBot = (event: React.MouseEvent, larkAppId: string) => {
-      event.preventDefault();
-      event.stopPropagation();
-      setForm(cur => ({ ...cur, additionalBotIds: cur.additionalBotIds.filter(id => id !== larkAppId) }));
-    };
     return (
-      <span className="connector-bot-picker-chips">
-        {visible.map(bot => (
-          <span key={bot.larkAppId} className="connector-bot-picker-chip" data-full={botTitle(bot)} title={botTitle(bot)}>
-            <span className="connector-bot-picker-chip-label">{botLabel(bot)}</span>
-            <span
-              className="connector-bot-picker-chip-remove"
-              aria-label={`取消选择 ${botLabel(bot)}`}
-              onClick={event => unselectBot(event, bot.larkAppId)}
-            >
-              &times;
-            </span>
-          </span>
-        ))}
-        {overflow > 0 ? (
-          <span
-            className="connector-bot-picker-chip connector-bot-picker-chip-overflow"
-            data-full={selected.slice(4).map(botTitle).join('\n')}
-            title={selected.slice(4).map(botTitle).join('\n')}
-          >
-            <span className="connector-bot-picker-chip-label">+{overflow}</span>
-          </span>
-        ) : null}
-      </span>
+      <BotPickerChips
+        bots={selected}
+        onRemove={larkAppId => setForm(cur => ({ ...cur, additionalBotIds: cur.additionalBotIds.filter(id => id !== larkAppId) }))}
+      />
     );
   }, [additionalBotOptions, form.additionalBotIds]);
   const botOptions = useMemo(
@@ -459,6 +369,10 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
     { value: 'token' as const, label: tr('connectors.verifyToken') },
     { value: 'hmac-sha256' as const, label: tr('connectors.verifyHmac') },
   ], [tr]);
+  // Mirrors the server gate (connectorPayloadTrustBlocker): a trusted payload is
+  // only offered on a verified connector. The server re-checks on save and at
+  // dispatch, so this is presentation, not the boundary.
+  const trustPayloadAllowed = form.kind === 'turn' && (form.verify === 'token' || form.verify === 'hmac-sha256');
 
   const groupName = useCallback((chatId: string): string => {
     const g = groups.find(x => x.chatId === chatId);
@@ -474,14 +388,12 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
       const chatId = cur.chatId && availableGroups.some(g => g.chatId === cur.chatId)
         ? cur.chatId
         : (availableGroups[0]?.chatId ?? '');
-      const allowSet = new Set(availableGroups.map(g => g.chatId));
       const botSet = new Set(nextBots.map(b => b.larkAppId));
       return {
         ...cur,
         botId,
         additionalBotIds: cur.additionalBotIds.filter(id => id !== botId && botSet.has(id)),
         chatId,
-        allowChats: cur.allowChats.filter(id => allowSet.has(id)),
       };
     });
   }, []);
@@ -520,32 +432,14 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
   useEffect(() => {
     const valid = new Set(groupsForBot.map(g => g.chatId));
+    const allowlistIds = new Set(allowlistGroups.map(group => group.chatId));
     setForm(cur => ({
       ...cur,
       additionalBotIds: cur.additionalBotIds.filter(id => id !== cur.botId),
       chatId: cur.chatId && valid.has(cur.chatId) ? cur.chatId : (groupsForBot[0]?.chatId ?? ''),
-      allowChats: cur.allowChats.filter(id => valid.has(id)),
+      allowChats: cur.allowChats.filter(id => allowlistIds.has(id)),
     }));
-  }, [groupsForBot]);
-
-  useEffect(() => {
-    const dialog = createDialogRef.current;
-    if (!dialog) return;
-    if (createOpen) {
-      if (!dialog.open) {
-        try { dialog.showModal(); } catch { /* dialog already opening */ }
-      }
-      const body = dialog.querySelector<HTMLElement>('.connector-modal-body');
-      if (body) body.scrollTop = 0;
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [createOpen]);
-
-  useEffect(() => () => {
-    const dialog = createDialogRef.current;
-    if (dialog?.open) dialog.close();
-  }, []);
+  }, [allowlistGroups, groupsForBot]);
 
   function modeLabel(m: string): string {
     return m === 'fixed'
@@ -629,17 +523,34 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const body: any = {
       name,
       enabled: editingConnector?.enabled ?? true,
-      target: buildConnectorTargetBody({ ...form, chatId }),
-      promptEnvelope: { sourceName: name, instruction: form.instruction.trim() },
+      target: buildConnectorTargetBody({ ...form, chatId,
+        agentAliases: JSON.stringify(form.agentAliases) === JSON.stringify(editingConnector?.target.agentAliases) ? undefined : form.agentAliases,
+        agentAliasPath: form.agentAliasPath === editingConnector?.target.agentAliasPath ? undefined : form.agentAliasPath,
+        agent: editingConnector && entryAgentKey(form.agent) === entryAgentKey(editingConnector.target.agent) ? undefined : form.agent,
+      }),
+      promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
       topicMessage: topicMessage.value,
       suppressFinalOutput: form.suppressFinalOutput,
+      ...(form.kind === 'turn' ? { hideThinking: form.hideThinking } : {}),
       verify: { type: form.verify },
-      loggingPolicy: { storePayload: form.storePayload, storeHeaders: true, retentionDays: 14 },
+      // The form owns only body recording. Let the server preserve other
+      // policy fields, and an unchanged checkbox, on an existing connector.
+      ...(!editingConnector || form.storePayload !== (editingConnector.loggingPolicy?.storePayload !== false)
+        ? { loggingPolicy: { storePayload: form.storePayload } } : {}),
     };
     if (form.mode === 'new-group') {
       const dedup = form.dedup.trim();
       if (form.deduplicate && !dedup) { setCreateMsg({ text: tr('connectors.errDedup'), error: true }); return; }
       body.lifecycleExtractors = form.deduplicate ? { dedupKey: dedup } : null;
+      const lifecycleGroupName = buildConnectorLifecycleGroupNameConfig(
+        form.groupNameMode,
+        form.groupNameText,
+      );
+      if (!lifecycleGroupName.ok) {
+        setCreateMsg({ text: tr(lifecycleGroupName.error), error: true });
+        return;
+      }
+      body.lifecycleGroupName = lifecycleGroupName.value;
     } else {
       body.lifecycleExtractors = null;
     }
@@ -715,6 +626,8 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
           workflowId: '',
           manualChatId: '',
           dedup: '',
+          groupNameMode: 'default',
+          groupNameText: '',
           secret: '',
           instruction: '',
           additionalBotIds: [],
@@ -722,12 +635,18 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
           topicMessageText: '',
           topicMessageExtractors: '{}',
           suppressFinalOutput: false,
+          hideThinking: false,
+          trustPayload: false,
           allowChats: [],
           storePayload: true,
         }));
         await load();
       } else {
-        const e = r.body?.error || r.status;
+        const e = r.body?.error === 'trust_payload_requires_verification'
+          ? tr('connectors.errTrustPayloadVerify')
+          : r.body?.error === 'trust_payload_requires_turn_target'
+            ? tr('connectors.errTrustPayloadTurn')
+            : r.body?.error || r.status;
         setCreateMsg({ text: tr('connectors.createFailed', { error: String(e) }), error: true });
       }
     } finally {
@@ -752,11 +671,7 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const current = connector.loggingPolicy?.storePayload !== false;
     setEditMsg({ id: connector.id, text: tr('connectors.saving') });
     const r = await jsend('PUT', `/api/connectors/${encodeURIComponent(connector.id)}`, {
-      loggingPolicy: {
-        storePayload: !current,
-        storeHeaders: connector.loggingPolicy?.storeHeaders !== false,
-        retentionDays: connector.loggingPolicy?.retentionDays ?? 14,
-      },
+      loggingPolicy: { storePayload: !current },
     });
     if (!mountedRef.current) return;
     if (r.status === 200 && r.body?.ok) {
@@ -815,16 +730,14 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
       {props.tab === 'webhooks' ? (
         <>
-          <dialog
-            ref={createDialogRef}
+          <ModalDialog
+            open={createOpen}
             className="connector-create-modal"
-            onCancel={event => {
-              event.preventDefault();
-              closeCreateModal();
-            }}
             onClose={closeCreateModal}
-            onClick={event => {
-              if (event.target === event.currentTarget) closeCreateModal();
+            onRequestClose={closeCreateModal}
+            onOpen={dialog => {
+              const body = dialog.querySelector<HTMLElement>('.connector-modal-body');
+              if (body) body.scrollTop = 0;
             }}
           >
             <article className="connector-modal-card">
@@ -857,13 +770,30 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
               label={tr('connectors.fBot')}
               value={form.botId}
               options={botOptions}
-              onChange={botId => setForm(cur => ({
-                ...cur,
-                botId,
-                additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
-              }))}
+              onChange={botId => setForm(cur => {
+                if (botId === cur.botId) return cur;
+                // Stored-only selections belong to the original bot. When a
+                // user changes bots, keep only groups seen in both rosters.
+                const visible = new Set(botGroups(groups, cur.botId).map(group => group.chatId));
+                return {
+                  ...cur,
+                  botId,
+                  allowChats: cur.allowChats.filter(id => visible.has(id)),
+                  additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
+                };
+              })}
             />
           </div>
+
+          {form.kind === 'turn' && <div className={form.agent?.kind === 'weighted' ? 'cn-field-wide' : 'cn-field'}>
+            <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"
+              aliases={form.agentAliases} onAliasesChange={agentAliases => patchForm({ agentAliases })}
+              aliasPath={form.agentAliasPath ?? ''} onAliasPathChange={agentAliasPath => patchForm({ agentAliasPath })}
+              value={form.agent} onChange={agent => patchForm({ agent })} />
+          </div>}
+
+          {editingConnector?.target.kind === 'turn' && editingConnector.target.botId === form.botId && form.kind === 'turn' &&
+            <div className="cn-field-wide"><EntryAgentStats appId={form.botId} connectorId={editingConnector.id} /></div>}
 
           <div className="cn-field">
             <FieldTitle>{tr('connectors.fKind')}</FieldTitle>
@@ -935,7 +865,7 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
               <SearchableGroupPicker
                 id="cn-allow-chats"
                 label={tr('connectors.fAllow')}
-                groups={groupsForBot}
+                groups={allowlistGroups}
                 value={form.allowChats}
                 multiple
                 allLabel={tr('connectors.allowAll')}
@@ -1012,6 +942,51 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
                   <input id="cn-dedup" value={form.dedup} onChange={e => patchForm({ dedup: e.currentTarget.value })} placeholder={tr('connectors.fDedupPh')} />
                 </label>
               ) : null}
+              <div className="connector-group-name-config">
+                <FieldTitle help={tr('connectors.groupNameHint')}>
+                  {tr('connectors.groupName')}
+                </FieldTitle>
+                <div className="connector-group-name-options" role="radiogroup" aria-label={tr('connectors.groupName')}>
+                  {(['default', 'fixed', 'template'] as const).map(mode => {
+                    const labelSuffix = mode === 'default' ? 'Default' : mode === 'fixed' ? 'Fixed' : 'Template';
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={form.groupNameMode === mode}
+                        className={`connector-group-name-option${form.groupNameMode === mode ? ' selected' : ''}`}
+                        onClick={() => patchForm({ groupNameMode: mode })}
+                      >
+                        <span className="connector-strategy-radio" aria-hidden="true" />
+                        <span>
+                          <b>{tr(`connectors.groupName${labelSuffix}`)}</b>
+                          <small>{tr(`connectors.groupName${labelSuffix}Hint`)}</small>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {form.groupNameMode === 'fixed' || form.groupNameMode === 'template' ? (
+                  <label className="connector-group-name-input" htmlFor="cn-group-name">
+                    <input
+                      id="cn-group-name"
+                      type="text"
+                      value={form.groupNameText}
+                      onChange={event => patchForm({ groupNameText: trimConnectorLifecycleGroupNameInput(event.currentTarget.value) })}
+                      placeholder={tr(form.groupNameMode === 'template'
+                        ? 'connectors.groupNameTemplatePh'
+                        : 'connectors.groupNameFixedPh')}
+                    />
+                    <small>
+                      {tr(form.groupNameMode === 'template'
+                        ? 'connectors.groupNameTemplateHelp'
+                        : 'connectors.groupNameFixedHelp')}
+                      <span>{Array.from(form.groupNameText).length}/{CONNECTOR_LIFECYCLE_GROUP_NAME_MAX_LENGTH}</span>
+                    </small>
+                  </label>
+                ) : null}
+              </div>
               <p className="connector-new-group-note">{tr('connectors.newGroupNotice')}</p>
             </div>
           ) : null}
@@ -1111,11 +1086,45 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
             </span>
           </label>
 
+          {form.kind === 'turn' ? (
+            <label className="connector-log-policy cn-field-wide" htmlFor="cn-hide-thinking">
+              <input id="cn-hide-thinking" type="checkbox" checked={form.hideThinking}
+                aria-labelledby="cn-hide-thinking-label" aria-describedby="cn-hide-thinking-hint"
+                onChange={e => patchForm({ hideThinking: e.currentTarget.checked })} />
+              <span>
+                <strong id="cn-hide-thinking-label">{tr('connectors.hideThinking')}</strong>
+                <small id="cn-hide-thinking-hint">{tr('connectors.hideThinkingHint')}</small>
+              </span>
+            </label>
+          ) : null}
+
           <label className="connector-log-policy cn-field-wide" htmlFor="cn-suppress-final">
             <input id="cn-suppress-final" type="checkbox" checked={form.suppressFinalOutput} onChange={e => patchForm({ suppressFinalOutput: e.currentTarget.checked })} />
             <span>
               <strong>{tr('connectors.suppressFinalOutput')}</strong>
               <small>{tr('connectors.suppressFinalOutputHint')}</small>
+            </span>
+          </label>
+
+          <label className="connector-log-policy connector-trust-payload cn-field-wide" htmlFor="cn-trust-payload">
+            <input
+              id="cn-trust-payload"
+              type="checkbox"
+              checked={form.trustPayload && trustPayloadAllowed}
+              disabled={!trustPayloadAllowed}
+              aria-describedby="cn-trust-payload-hint cn-trust-payload-risk"
+              onChange={e => patchForm({ trustPayload: e.currentTarget.checked })}
+            />
+            <span>
+              <strong>{tr('connectors.trustPayload')}</strong>
+              <small id="cn-trust-payload-hint">
+                {tr(trustPayloadAllowed
+                  ? 'connectors.trustPayloadHint'
+                  : form.kind !== 'turn' ? 'connectors.errTrustPayloadTurn' : 'connectors.errTrustPayloadVerify')}
+              </small>
+              {trustPayloadAllowed
+                ? <small id="cn-trust-payload-risk" className="connector-trust-payload-risk" role="note">{tr('connectors.trustPayloadRisk')}</small>
+                : null}
             </span>
           </label>
 
@@ -1159,7 +1168,7 @@ function ConnectorsPage(props: { tab: ConnectorsTab }) {
                 )}
               </footer>
             </article>
-          </dialog>
+          </ModalDialog>
 
           <section className="overview-block connector-section connector-list-section">
             <div className="card connector-list-card">
@@ -1215,6 +1224,12 @@ function CreatedPanel(props: { created: CreatedConnector; groupName(chatId: stri
             <p className="muted connector-created-help">{tr('connectors.usageDynamicLede', { gn: dynamicGroupName })}</p>
             <pre><code>{`curl -X POST '${callUrl}' -H 'content-type: application/json' -d '{}'`}</code></pre>
             <p className="muted connector-created-help" dangerouslySetInnerHTML={{ __html: tr('connectors.usageDynamicNote') }} />
+          </>
+        ) : c.isToken && c.mode === 'new-group' ? (
+          <>
+            <p className="muted connector-created-help">{tr('connectors.usageNewGroupLede')}</p>
+            <pre><code>{`curl -X POST '${callUrl}' -H 'content-type: application/json' -d '{}'`}</code></pre>
+            <p className="muted connector-created-help" dangerouslySetInnerHTML={{ __html: tr('connectors.usageNewGroupNote') }} />
           </>
         ) : c.isToken ? (
           <>
@@ -1275,7 +1290,7 @@ function ConnectorList(props: {
                   ) : null}
                   {destLabel ? <span>{destLabel}</span> : null}
                   <span>{verifyBadge}</span>
-                  <span>{c.loggingPolicy?.storePayload !== false ? tr('connectors.payloadLogged', { days: c.loggingPolicy?.retentionDays ?? 14 }) : tr('connectors.metadataOnly')}</span>
+                  {c.loggingPolicy?.storePayload === false ? <span>{tr('connectors.metadataOnly')}</span> : null}
                 </div>
               </div>
               <button className={`ghost connector-copy-button${copied ? ' copied' : ''}`} type="button" onClick={() => props.onCopy(c)}>{copied ? tr('connectors.copied') : tr('connectors.copy')}</button>
@@ -1287,7 +1302,15 @@ function ConnectorList(props: {
             {isToken ? <div className="muted connector-item-note" dangerouslySetInnerHTML={{ __html: tr('connectors.tokenHint') }} /> : null}
             {c.target.kind === 'workflow' ? <div className="muted connector-item-note">{tr('connectors.legacyWorkflowNote')}</div> : null}
             {c.target.mode === 'dynamic' ? <div className="muted connector-item-note" dangerouslySetInnerHTML={{ __html: tr('connectors.dynamicReqHint') }} /> : null}
+            {c.target.mode === 'new-group' && c.lifecycleGroupName?.mode && c.lifecycleGroupName.mode !== 'default' ? (
+              <div className="muted connector-item-note">
+                {tr(c.lifecycleGroupName.mode === 'template'
+                  ? 'connectors.groupNameListTemplate'
+                  : 'connectors.groupNameListFixed', { text: c.lifecycleGroupName.text || '' })}
+              </div>
+            ) : null}
             {c.promptEnvelope?.instruction ? <div className="muted connector-item-note">{tr('connectors.instructionPrefix')}{c.promptEnvelope.instruction}</div> : null}
+            {c.promptEnvelope?.trustPayload ? <div className="muted connector-item-note">{tr('connectors.trustPayloadListNote')}</div> : null}
             <div className="muted connector-item-note">
               {c.topicMessage?.mode === 'none'
                 ? tr('connectors.topicMessageListNone')

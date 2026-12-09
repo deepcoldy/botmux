@@ -4,20 +4,16 @@ import { z } from 'zod';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import {
   CODEX_REASONING_EFFORTS,
-  cliModelSupportsReasoningEffort,
+  cliLaunchAcceptsReasoningEffort,
   type CodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
 
-/**
- * Data-only contract for a future target-daemon-authoritative dispatch launch.
- * Nothing in this module is connected to a command, route, or worker launch.
- */
+/** Versioned contract for the internal target-daemon-authoritative dispatch launch path. */
 export const DISPATCH_LAUNCH_PROTOCOL = 'v1' as const;
 export const DISPATCH_LAUNCH_SCHEMA_VERSION = 1 as const;
 export const DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION = 1 as const;
 export const DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION = 1 as const;
 export const DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION = 1 as const;
-export const DISPATCH_LAUNCH_OVERRIDE_SCHEMA_VERSION = 1 as const;
 
 export const DISPATCH_LAUNCH_ID_RE = /^dl_[0-9a-f]{32}$/;
 export const DISPATCH_LAUNCH_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
@@ -61,9 +57,6 @@ export const DISPATCH_LAUNCH_ERROR_CODES = [
   'OPERATION_CONFLICT',
   'OPERATION_EXPIRED',
   'DELIVERY_UNKNOWN',
-  'INPUT_COMMIT_TIMEOUT',
-  'RUNTIME_NOT_PROVABLE',
-  'RUNTIME_MISMATCH',
   'CANCELLED',
   'INTERNAL_ERROR',
 ] as const;
@@ -90,6 +83,7 @@ export interface DispatchLaunchEffectiveOverride {
 export interface DispatchLaunchKickoffPayloadV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
+  topicStart?: { rootMessageId: string; workingDir: string; shared?: true };
   title: string;
   brief: string;
   role?: string;
@@ -106,18 +100,28 @@ export interface CanonicalDispatchLaunchKickoff {
 export interface DispatchLaunchPolicyV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION;
   enabled: boolean;
+  /**
+   * Same-host source daemons trusted to request launches and attest the optional
+   * human caller union_id. The target accepts that testimony only through the
+   * authenticated dispatch-launch IPC transport; it is not a bot-trust claim.
+   */
   allowedSourceAppIds: string[];
   allowedModels: string[];
   allowedReasoningEfforts: CodexReasoningEffort[];
 }
 
+/** Local session backends a v1 launch may run on (wire values). */
+export const DISPATCH_LAUNCH_BACKEND_TYPES = ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const;
+
+export type DispatchLaunchBackendType = typeof DISPATCH_LAUNCH_BACKEND_TYPES[number];
+
 export interface DispatchLaunchIdentityV1 {
-  cliId: 'codex';
+  cliId: string;
   cliRuntimeDigest: string;
   executable: string;
   wrapperCli?: string;
-  backendType: 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx';
-  codexRpcInput: false;
+  backendType: DispatchLaunchBackendType;
+  codexRpcInput: boolean;
   existingAppServer: false;
   botConfigDigest: string;
   policyDigest: string;
@@ -131,13 +135,18 @@ export interface DispatchLaunchPrepareRequestV1 {
     larkAppId: string;
     sessionId: string;
     turnId: string;
-    /** Cross-app stable caller identity; source-app open_id is intentionally not transported. */
+    /**
+     * Source-daemon testimony about the human behind this bot-triggered turn.
+     * The target may accept it only after same-host IPC authentication and an
+     * allowedSourceAppIds policy match. It MUST NOT be used as the source bot's
+     * union_id for bot-talk/team trust; source-app open_id is not transported.
+     */
     callerUnionId?: string;
   };
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
-  requestedOverride: DispatchLaunchRequestedOverride;
+  requestedOverride: DispatchLaunchRequestedOverride | null;
   expiresAt: string;
 }
 
@@ -157,18 +166,20 @@ export interface DispatchLaunchCancelRequestV1 {
   reason: string;
 }
 
-export interface DispatchLaunchTurnFactV1 {
-  sessionId: string;
-  kickoffTurnId: string;
-  workerGeneration: number;
-  observedAt: string;
-}
-
-export interface DispatchLaunchProofV1 {
-  inputCommitted: DispatchLaunchTurnFactV1;
-  runtimeObserved: DispatchLaunchTurnFactV1 & {
-    model: string;
-    reasoningEffort?: CodexReasoningEffort;
+/** Read-only projection of the operation for the source-side CLI receipt.
+ *  The CLI returns immediately after `start`, so it never queries the target
+ *  runtime. Callers that want the observed side must poll the target daemon's
+ *  session projection, which exposes `effectiveRuntime` only after the worker
+ *  has reported it. */
+export function dispatchLaunchInspection(operation: DispatchLaunchOperationV1): {
+  dispatchId: string;
+  state: DispatchLaunchOperationState;
+  requestedLaunch: DispatchLaunchRequestedOverride | null;
+} {
+  return {
+    dispatchId: operation.dispatchId,
+    state: operation.state,
+    requestedLaunch: operation.requestedOverride,
   };
 }
 
@@ -178,7 +189,6 @@ export const DISPATCH_LAUNCH_OPERATION_STATES = [
   'prepared',
   'starting',
   'awaiting_proof',
-  'succeeded',
   'failed',
   'cancelled',
   'delivery_unknown',
@@ -193,10 +203,14 @@ interface DispatchLaunchOperationBaseV1 {
   sourceLarkAppId: string;
   sourceSessionId: string;
   sourceTurnId: string;
+  /** Frozen source testimony; never a target-verified bot identity. */
+  callerUnionId?: string;
+  /** Target-side proof that this operation's source app credential verified. */
+  sourceProofVerified?: true;
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
-  requestedOverride: DispatchLaunchRequestedOverride;
+  requestedOverride: DispatchLaunchRequestedOverride | null;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
@@ -208,13 +222,13 @@ type DispatchLaunchPreAdmissionOperationV1 = DispatchLaunchOperationBaseV1 & {
 
 type DispatchLaunchPreparedOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'prepared';
-  effectiveOverride: DispatchLaunchEffectiveOverride;
+  effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
 };
 
 type DispatchLaunchStartingOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'starting';
-  effectiveOverride: DispatchLaunchEffectiveOverride;
+  effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
   rootMessageId?: string;
   targetSessionId?: string;
@@ -223,7 +237,7 @@ type DispatchLaunchStartingOperationV1 = DispatchLaunchOperationBaseV1 & {
 };
 
 type DispatchLaunchLaunchedOperationV1 = DispatchLaunchOperationBaseV1 & {
-  effectiveOverride: DispatchLaunchEffectiveOverride;
+  effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
   rootMessageId: string;
   targetSessionId: string;
@@ -232,18 +246,14 @@ type DispatchLaunchLaunchedOperationV1 = DispatchLaunchOperationBaseV1 & {
 };
 
 type DispatchLaunchAwaitingProofOperationV1 = DispatchLaunchLaunchedOperationV1 & {
+  /** Launched terminal receipt. Runtime observation is exposed through sessions. */
   state: 'awaiting_proof';
-};
-
-type DispatchLaunchSucceededOperationV1 = DispatchLaunchLaunchedOperationV1 & {
-  state: 'succeeded';
-  proof: DispatchLaunchProofV1;
 };
 
 type DispatchLaunchUnsuccessfulOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'failed' | 'cancelled' | 'delivery_unknown';
   errorCode: DispatchLaunchErrorCode;
-  effectiveOverride?: DispatchLaunchEffectiveOverride;
+  effectiveOverride?: DispatchLaunchEffectiveOverride | null;
   launchIdentity?: DispatchLaunchIdentityV1;
   rootMessageId?: string;
   targetSessionId?: string;
@@ -256,7 +266,6 @@ export type DispatchLaunchOperationV1 =
   | DispatchLaunchPreparedOperationV1
   | DispatchLaunchStartingOperationV1
   | DispatchLaunchAwaitingProofOperationV1
-  | DispatchLaunchSucceededOperationV1
   | DispatchLaunchUnsuccessfulOperationV1;
 
 export interface DispatchLaunchAdmissionReceiptV1 {
@@ -266,11 +275,20 @@ export interface DispatchLaunchAdmissionReceiptV1 {
   sourceLarkAppId: string;
   sourceSessionId: string;
   sourceTurnId: string;
-  /** Cross-app stable caller identity; never substitute an app-scoped open_id. */
+  /** Frozen source testimony accepted through the allowed source app trust anchor. */
   callerUnionId?: string;
+  /** Target-app-scoped identity resolved from live chat membership. */
+  sourceOpenId?: string;
+  chatType?: 'group' | 'p2p';
+  /** Frozen authorization facts; optional for receipts written by older builds. */
+  talkReason?: string;
+  quotaKey?: string;
+  grantChatId?: string;
   chatId: string;
   targetLarkAppId: string;
   policyDigest: string;
+  effectiveOverride?: DispatchLaunchEffectiveOverride | null;
+  launchIdentity?: DispatchLaunchIdentityV1;
   talkAuthorizationReceiptId: string;
   quotaReceiptId: string;
   workingDir: string;
@@ -278,16 +296,6 @@ export interface DispatchLaunchAdmissionReceiptV1 {
   createdAt: string;
   committedAt?: string;
   releasedAt?: string;
-}
-
-export interface DispatchLaunchOverrideSnapshotV1 {
-  schemaVersion: typeof DISPATCH_LAUNCH_OVERRIDE_SCHEMA_VERSION;
-  provenanceId: string;
-  dispatchId?: string;
-  inheritedFromDispatchId?: string;
-  effective: DispatchLaunchEffectiveOverride;
-  launchIdentity: DispatchLaunchIdentityV1;
-  createdAt: string;
 }
 
 const nonEmptyString = z.string().trim().min(1);
@@ -305,7 +313,7 @@ const timestampSchema = z.string().datetime({ offset: true });
 const reasoningEffortSchema = z.enum(CODEX_REASONING_EFFORTS);
 const modelSchema = controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.modelChars);
 
-const requestedOverrideSchema = z.object({
+export const requestedOverrideSchema = z.object({
   model: modelSchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
 }).strict().refine(
@@ -313,14 +321,21 @@ const requestedOverrideSchema = z.object({
   'at least one launch override is required',
 );
 
-const effectiveOverrideSchema = z.object({
+export const effectiveOverrideSchema = z.object({
   model: modelSchema,
   reasoningEffort: reasoningEffortSchema.optional(),
+}).strict();
+
+const topicStartSchema = z.object({
+  shared: z.literal(true).optional(),
+  rootMessageId: z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/),
+  workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars),
 }).strict();
 
 const kickoffPayloadSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
   protocol: z.literal(DISPATCH_LAUNCH_PROTOCOL),
+  topicStart: topicStartSchema.optional(),
   title: z.string(),
   brief: z.string(),
   role: z.string().optional(),
@@ -335,42 +350,16 @@ const canonicalKickoffSchema = z.object({
 }).strict();
 
 const launchIdentitySchema = z.object({
-  cliId: z.literal('codex'),
+  cliId: identifierSchema,
   cliRuntimeDigest: digestSchema,
   executable: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.executableChars),
   wrapperCli: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.wrapperChars).optional(),
-  backendType: z.enum(['pty', 'tmux', 'herdr', 'zellij', 'zmx']),
-  codexRpcInput: z.literal(false),
+  backendType: z.enum(DISPATCH_LAUNCH_BACKEND_TYPES),
+  codexRpcInput: z.boolean(),
   existingAppServer: z.literal(false),
   botConfigDigest: digestSchema,
   policyDigest: digestSchema,
 }).strict();
-
-const turnFactSchema = z.object({
-  sessionId: identifierSchema,
-  kickoffTurnId: identifierSchema,
-  workerGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  observedAt: timestampSchema,
-}).strict();
-
-const proofSchema = z.object({
-  inputCommitted: turnFactSchema,
-  runtimeObserved: turnFactSchema.extend({
-    model: modelSchema,
-    reasoningEffort: reasoningEffortSchema.optional(),
-  }).strict(),
-}).strict().superRefine((value, context) => {
-  const left = value.inputCommitted;
-  const right = value.runtimeObserved;
-  if (left.sessionId !== right.sessionId
-      || left.kickoffTurnId !== right.kickoffTurnId
-      || left.workerGeneration !== right.workerGeneration) {
-    context.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'input and runtime proof must identify the same session, kickoff turn and worker generation',
-    });
-  }
-});
 
 export const DispatchLaunchPrepareRequestSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
@@ -388,7 +377,7 @@ export const DispatchLaunchPrepareRequestSchema = z.object({
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,
-  requestedOverride: requestedOverrideSchema,
+  requestedOverride: requestedOverrideSchema.nullable(),
   expiresAt: timestampSchema,
 }).strict();
 
@@ -423,17 +412,22 @@ const dispatchLaunchOperationBaseShape = {
   sourceLarkAppId: larkAppIdSchema,
   sourceSessionId: identifierSchema,
   sourceTurnId: identifierSchema,
+  callerUnionId: nonEmptyString
+    .max(DISPATCH_LAUNCH_CONTROL_LIMITS.callerUnionIdChars)
+    .regex(/^on_[A-Za-z0-9]+$/, 'must be a Lark union_id')
+    .optional(),
+  sourceProofVerified: z.literal(true).optional(),
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,
-  requestedOverride: requestedOverrideSchema,
+  requestedOverride: requestedOverrideSchema.nullable(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
   expiresAt: timestampSchema,
 } as const;
 
 const dispatchLaunchFieldsShape = {
-  effectiveOverride: effectiveOverrideSchema,
+  effectiveOverride: effectiveOverrideSchema.nullable(),
   launchIdentity: launchIdentitySchema,
 } as const;
 
@@ -445,7 +439,7 @@ const dispatchLaunchRuntimeFieldsShape = {
 } as const;
 
 const dispatchLaunchOptionalTerminalFieldsShape = {
-  effectiveOverride: effectiveOverrideSchema.optional(),
+  effectiveOverride: effectiveOverrideSchema.nullable().optional(),
   launchIdentity: launchIdentitySchema.optional(),
   rootMessageId: identifierSchema.optional(),
   targetSessionId: identifierSchema.optional(),
@@ -486,14 +480,6 @@ const dispatchLaunchAwaitingProofSchema = z.object({
   ...dispatchLaunchRuntimeFieldsShape,
 }).strict();
 
-const dispatchLaunchSucceededSchema = z.object({
-  ...dispatchLaunchOperationBaseShape,
-  state: z.literal('succeeded'),
-  ...dispatchLaunchFieldsShape,
-  ...dispatchLaunchRuntimeFieldsShape,
-  proof: proofSchema,
-}).strict();
-
 const dispatchLaunchFailedSchema = z.object({
   ...dispatchLaunchOperationBaseShape,
   state: z.literal('failed'),
@@ -521,13 +507,18 @@ export const DispatchLaunchOperationSchema = z.discriminatedUnion('state', [
   dispatchLaunchPreparedSchema,
   dispatchLaunchStartingSchema,
   dispatchLaunchAwaitingProofSchema,
-  dispatchLaunchSucceededSchema,
   dispatchLaunchFailedSchema,
   dispatchLaunchCancelledSchema,
   dispatchLaunchDeliveryUnknownSchema,
 ]).superRefine((value, context) => {
   const effectiveOverride = 'effectiveOverride' in value ? value.effectiveOverride : undefined;
   const launchIdentity = 'launchIdentity' in value ? value.launchIdentity : undefined;
+  const targetDefaults = value.requestedOverride === null;
+  if ((targetDefaults && (!value.kickoff.payload.topicStart || value.callerUnionId))
+      || (effectiveOverride !== undefined && (effectiveOverride === null) !== targetDefaults)
+      || (!targetDefaults && launchIdentity && (launchIdentity.cliId !== 'codex' || launchIdentity.codexRpcInput))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid target-default topic launch' });
+  }
   if ((effectiveOverride === undefined) !== (launchIdentity === undefined)) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
@@ -563,9 +554,16 @@ export const DispatchLaunchAdmissionReceiptSchema = z.object({
     .max(DISPATCH_LAUNCH_CONTROL_LIMITS.callerUnionIdChars)
     .regex(/^on_[A-Za-z0-9]+$/, 'must be a Lark union_id')
     .optional(),
+  sourceOpenId: nonEmptyString.max(DISPATCH_LAUNCH_CONTROL_LIMITS.identifierChars).optional(),
+  chatType: z.enum(['group', 'p2p']).optional(),
+  talkReason: identifierSchema.optional(),
+  quotaKey: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.identifierChars).optional(),
+  grantChatId: identifierSchema.optional(),
   chatId: identifierSchema,
   targetLarkAppId: larkAppIdSchema,
   policyDigest: digestSchema,
+  effectiveOverride: effectiveOverrideSchema.nullable().optional(),
+  launchIdentity: launchIdentitySchema.optional(),
   talkAuthorizationReceiptId: identifierSchema,
   quotaReceiptId: identifierSchema,
   workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars),
@@ -574,23 +572,6 @@ export const DispatchLaunchAdmissionReceiptSchema = z.object({
   committedAt: timestampSchema.optional(),
   releasedAt: timestampSchema.optional(),
 }).strict();
-
-export const DispatchLaunchOverrideSnapshotSchema = z.object({
-  schemaVersion: z.literal(DISPATCH_LAUNCH_OVERRIDE_SCHEMA_VERSION),
-  provenanceId: nonEmptyString,
-  dispatchId: dispatchIdSchema.optional(),
-  inheritedFromDispatchId: dispatchIdSchema.optional(),
-  effective: effectiveOverrideSchema,
-  launchIdentity: launchIdentitySchema,
-  createdAt: timestampSchema,
-}).strict().superRefine((value, context) => {
-  if ((value.dispatchId === undefined) === (value.inheritedFromDispatchId === undefined)) {
-    context.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'exactly one of dispatchId or inheritedFromDispatchId is required',
-    });
-  }
-});
 
 function normalizeLf(value: string): string {
   return value.replace(/\r\n?/g, '\n');
@@ -633,6 +614,7 @@ export function canonicalizeDispatchLaunchKickoff(
   const payload: DispatchLaunchKickoffPayloadV1 = {
     schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION,
     protocol: DISPATCH_LAUNCH_PROTOCOL,
+    ...(input.topicStart ? { topicStart: topicStartSchema.parse(input.topicStart) } : {}),
     title: requiredText(input.title, 'title', DISPATCH_LAUNCH_KICKOFF_LIMITS.titleBytes),
     brief: requiredText(input.brief, 'brief', DISPATCH_LAUNCH_KICKOFF_LIMITS.briefBytes),
     ...(role ? { role } : {}),
@@ -680,8 +662,12 @@ export function resolveDispatchLaunchOverride(input: {
     };
   }
   const effectiveEffort = input.requested.reasoningEffort ?? input.targetReasoningEffort;
+  // Same rule as the dispatching CLI (dispatch-launch-spec): the target's own
+  // saved pair passed its config load and is judged by that keep-rule.
+  const inheritsSavedPair = input.requested.reasoningEffort === undefined
+    && effectiveModel === input.targetModel?.trim();
   if (effectiveEffort !== undefined
-      && !cliModelSupportsReasoningEffort(input.cliId, effectiveModel, effectiveEffort)) {
+      && !cliLaunchAcceptsReasoningEffort(input.cliId, effectiveModel, effectiveEffort, inheritsSavedPair)) {
     return {
       ok: false,
       errorCode: 'INVALID_MODEL_EFFORT_COMBINATION',
@@ -760,6 +746,7 @@ function parsedOrThrow<T>(schema: z.ZodType<T>, raw: unknown, label: string): T 
 export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperationV1 {
   const parsed = parsedOrThrow(DispatchLaunchOperationSchema, raw, 'dispatch launch operation');
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,
@@ -776,19 +763,8 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
   if (Date.parse(parsed.expiresAt) <= Date.parse(parsed.createdAt)) {
     throw new Error('invalid dispatch launch operation: expiresAt must follow createdAt');
   }
-  if (parsed.state === 'succeeded') {
-    const fact = parsed.proof!.inputCommitted;
-    if (fact.sessionId !== parsed.targetSessionId
-        || fact.kickoffTurnId !== parsed.kickoffTurnId
-        || fact.workerGeneration !== parsed.workerGeneration) {
-      throw new Error('invalid dispatch launch operation: proof does not match operation launch identity');
-    }
-    if (!dispatchLaunchTupleEquivalent(parsed.proof!.runtimeObserved, parsed.effectiveOverride!)) {
-      throw new Error('invalid dispatch launch operation: runtime proof does not match effective override');
-    }
-  }
   const effectiveOverride = 'effectiveOverride' in parsed ? parsed.effectiveOverride : undefined;
-  if (effectiveOverride !== undefined
+  if (effectiveOverride && parsed.requestedOverride
       && !dispatchLaunchRequestedOverrideSatisfied(parsed.requestedOverride, effectiveOverride)) {
     throw new Error('invalid dispatch launch operation: effective override does not satisfy requested override');
   }
@@ -797,7 +773,11 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
 
 export function parseDispatchLaunchPrepareRequest(raw: unknown): DispatchLaunchPrepareRequestV1 {
   const parsed = parsedOrThrow(DispatchLaunchPrepareRequestSchema, raw, 'dispatch launch prepare request');
+  if (parsed.requestedOverride === null && (!parsed.kickoff.payload.topicStart || parsed.source.callerUnionId)) {
+    throw new Error('target defaults require a topic start without delegated caller identity');
+  }
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,
@@ -830,30 +810,16 @@ export function parseDispatchLaunchAdmissionReceipt(raw: unknown): DispatchLaunc
   if (parsed.state === 'committed' && parsed.committedAt === undefined) {
     throw new Error('invalid dispatch launch admission receipt: committedAt is required');
   }
+  if (parsed.state === 'committed' && parsed.releasedAt !== undefined) {
+    throw new Error('invalid dispatch launch admission receipt: committed receipt must not be released');
+  }
   if (parsed.state === 'released' && parsed.releasedAt === undefined) {
     throw new Error('invalid dispatch launch admission receipt: releasedAt is required');
   }
+  if (parsed.state === 'released' && parsed.committedAt !== undefined) {
+    throw new Error('invalid dispatch launch admission receipt: released receipt must not be committed');
+  }
   return parsed;
-}
-
-export function parseDispatchLaunchOverrideSnapshot(raw: unknown): DispatchLaunchOverrideSnapshotV1 {
-  return parsedOrThrow(
-    DispatchLaunchOverrideSnapshotSchema,
-    raw,
-    'dispatch launch override snapshot',
-  );
-}
-
-/**
- * v1 recognizes no model aliases: equivalence is deliberately exact after
- * trimming. An adapter may add an explicit canonical alias table in PR 3.
- */
-export function dispatchLaunchTupleEquivalent(
-  observed: { model: string; reasoningEffort?: CodexReasoningEffort },
-  effective: DispatchLaunchEffectiveOverride,
-): boolean {
-  if (observed.model.trim() !== effective.model.trim()) return false;
-  return observed.reasoningEffort === effective.reasoningEffort;
 }
 
 export function dispatchLaunchRequestedOverrideSatisfied(

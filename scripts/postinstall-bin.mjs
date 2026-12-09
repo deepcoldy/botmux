@@ -178,13 +178,23 @@ function locationSaysGlobal(root) {
   const r = root.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   // Every global layout below ends at the main package; anything else is not ours.
   if (!r.endsWith('/node_modules/botmux')) return false;
+  // PNPM_HOME as exported and as resolved: `root` is a realpath, so a PNPM_HOME
+  // spelled through a symlinked home only matches once resolved.
+  const pnpmHome = process.env.PNPM_HOME || '';
+  let pnpmHomeReal = '';
+  try { if (pnpmHome) pnpmHomeReal = realpathSync(pnpmHome); } catch { /* missing: as spelled only */ }
+  const pnpmStores = [pnpmHome, pnpmHomeReal]
+    .map(p => `${p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}/store/`)
+    .filter(s => s !== '/store/');
   return r.endsWith('/lib/node_modules/botmux')                    // npm, POSIX
     || r.includes('/.bun/install/global/node_modules/botmux')      // bun
     || r.includes('/bun/install/global/node_modules/botmux')       // bun, custom BUN_INSTALL
     || r.includes('/.pnpm/')                                       // pnpm virtual store
     || /\/pnpm\/global\/[^/]+\/node_modules\/botmux$/.test(r)      // pnpm 9 global
     || /\/pnpm\/global\/v\d+\/[^/]+\/node_modules\/botmux$/.test(r) // pnpm 11 global
-    || /\/pnpm\/store\/v\d+\/links\/@\/botmux\//.test(r);          // pnpm 11 store links
+    || /\/pnpm\/store\/v\d+\/links\/@\/botmux\//.test(r)           // pnpm 11 store links
+    || pnpmStores.some(s => r.startsWith(s)                        // …under a custom PNPM_HOME
+      && /^v\d+\/links\/@\/botmux\//.test(r.slice(s.length)));
 }
 
 if (process.env.npm_config_global !== 'true' && !locationSaysGlobal(pkgRoot)) {
@@ -286,6 +296,92 @@ if (probe.error || probe.status !== 0) {
 // masked by umask — under umask 077, 0o755 lands as 0o700).
 const binDir = join(homedir(), '.botmux', 'bin');
 const launcher = join(binDir, 'botmux');
+
+function normalizePosixPath(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Does `targetPath` live inside a Volta temporary staging tree?
+ *
+ * Volta intercepts `npm install -g` / `volta install` and stages packages under
+ * `<VOLTA_HOME>/tmp/image/packages/.tmpXXXXXX/lib/node_modules/botmux` before
+ * atomically moving them into `<VOLTA_HOME>/tools/image/packages/...` and
+ * deleting the staging directory. Baking that transient path into
+ * `~/.botmux/bin/botmux` (and prepending `~/.botmux/bin` ahead of
+ * `$VOLTA_HOME/bin`) leaves bare `botmux` exiting 127 in every new shell.
+ *
+ * Match both `<VOLTA_HOME>/tmp/` (raw and realpath-resolved, plus `~/.volta/tmp/`)
+ * and the Volta staging layout segment `/tmp/image/packages/.tmp<id>/` so custom
+ * `VOLTA_HOME` locations are caught even when `VOLTA_HOME` is not forwarded into
+ * the postinstall environment, without misclassifying ordinary npm global prefixes
+ * that merely contain `/tmp/image/packages/<name>/`.
+ */
+const VOLTA_STAGING_LAYOUT_RE = /\/tmp\/image\/packages\/\.tmp[^/]+\//;
+
+function isVoltaStagingPath(targetPath) {
+  if (!targetPath) return false;
+  const raw = normalizePosixPath(targetPath);
+  let resolved = '';
+  try { resolved = normalizePosixPath(realpathSync(targetPath)); } catch { /* may not exist */ }
+  const candidates = resolved && resolved !== raw ? [raw, resolved] : [raw];
+
+  const voltaTmpPrefixes = [];
+  const envVolta = process.env.VOLTA_HOME?.trim();
+  const defaultVolta = join(homedir(), '.volta');
+  for (const root of [envVolta, defaultVolta]) {
+    if (!root) continue;
+    const norm = normalizePosixPath(root);
+    if (norm) voltaTmpPrefixes.push(`${norm}/tmp/`);
+    try {
+      const realNorm = normalizePosixPath(realpathSync(root));
+      if (realNorm && realNorm !== norm) voltaTmpPrefixes.push(`${realNorm}/tmp/`);
+    } catch { /* dir may not exist yet */ }
+  }
+
+  return candidates.some(c =>
+    c.includes('/.volta/tmp/')
+    || VOLTA_STAGING_LAYOUT_RE.test(c)
+    || voltaTmpPrefixes.some(prefix => c.startsWith(prefix)),
+  );
+}
+
+/**
+ * If an older install already wrote `~/.botmux/bin/botmux` pointing at a now-
+ * deleted Volta staging binary, return that dead target so a Volta upgrade can
+ * remove the broken launcher instead of leaving it shadowing `$VOLTA_HOME/bin`.
+ * Only matches our exact two-line launcher format and never touches a live or
+ * custom launcher.
+ */
+function findStaleVoltaLauncherTarget(launcherPath) {
+  let existing = '';
+  try { existing = readFileSync(launcherPath, 'utf-8'); } catch { return null; }
+  const match = existing.match(/^#!\/bin\/sh\nexec "([^"\n]+)" "\$@"\n?$/);
+  if (!match) return null;
+  const target = match[1];
+  if (!isVoltaStagingPath(target) || existsSync(target)) return null;
+  return target;
+}
+
+if (isVoltaStagingPath(pkgRoot) || isVoltaStagingPath(binary)) {
+  const staleTarget = findStaleVoltaLauncherTarget(launcher);
+  if (staleTarget) {
+    try {
+      unlinkSync(launcher);
+      console.log(`[botmux] removed stale Volta staging launcher at ${launcher} (was → ${staleTarget})`);
+    } catch (err) {
+      // Best effort: an unlink failure must not fail the Volta install, but it
+      // must stay visible — otherwise the dead launcher keeps shadowing the shim.
+      console.warn(`[botmux] could not remove stale Volta launcher at ${launcher}: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+  console.log(
+    '[botmux] Volta staging install detected; skipping ~/.botmux/bin/botmux and PATH edits '
+      + '(Volta manages the global shim via $VOLTA_HOME/bin/botmux).',
+  );
+  process.exit(0);
+}
+
 // `exec` replaces the shell process, so signals/exit codes pass straight through
 // to the binary. No `node` anywhere in this launcher — that is the entire point.
 const content = `#!/bin/sh\nexec "${binary}" "$@"\n`;
@@ -330,8 +426,9 @@ try {
 // This used to only PRINT `echo 'export PATH=…' >> ~/.profile`. Two problems:
 // the user had to act on it, and for zsh users the suggested file is WRONG —
 // zsh never reads ~/.profile (measured), so following the hint verbatim left
-// `botmux` still not found. There is no `bin` field any more, so PATH is the
-// only way this launcher becomes a command; we now write the right startup file
+// `botmux` still not found. PATH is the only way THIS launcher becomes a
+// command (the package's own `bin` is linked by the package manager and is a
+// separate entry point); we now write the right startup file
 // for the user's actual shell (bash/zsh/fish/other) and tell them what we did.
 //
 // ⚠️ DO NOT GATE THIS ON `process.env.PATH`. It used to be wrapped in
@@ -386,3 +483,5 @@ try {
     console.log(`[botmux] add ${binDir} to your PATH so this launcher is the \`botmux\` your shell finds`);
   }
 }
+
+console.log('[botmux] 若 daemon 正在运行，请执行 botmux restart 应用新版本');

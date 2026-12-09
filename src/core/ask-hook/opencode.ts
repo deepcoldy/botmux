@@ -34,6 +34,8 @@
  * `POST /question/{id}/reply`、body `{ answers }`）。
  */
 
+import { answerWithNote, noteEntry } from '../ask-notes.js';
+import type { Locale } from '../../i18n/types.js';
 import type { AskQuestion } from '../ask-types.js';
 import type { HookAskAdapter, ParsedAsk } from './types.js';
 
@@ -64,8 +66,11 @@ const openCodeAdapter: HookAskAdapter = {
         const rawOpts = q.options ?? [];
         const options = rawOpts.map((opt) => {
           const label = opt.label ?? '';
-          // option 无独立 key 时，用 label 作为 key
-          return { key: label, label };
+          // option 无独立 key 时，用 label 作为 key；透传 OpenCode 的选项说明。
+          const description = typeof opt.description === 'string' && opt.description.trim()
+            ? opt.description
+            : undefined;
+          return description ? { key: label, label, description } : { key: label, label };
         });
         return { prompt: qText, options, multiSelect };
       });
@@ -93,7 +98,18 @@ const openCodeAdapter: HookAskAdapter = {
     answersByQuestion: ReadonlyArray<ReadonlyArray<string>>,
     parsed: ParsedAsk,
     comment?: string | null,
+    customAnswers?: ReadonlyArray<string | null>,
+    notes?: ReadonlyArray<string | null>,
+    locale?: Locale,
   ): string {
+    // A note written next to the options: on a single-choice question it rides on the one answer
+    // string (as for Claude Code); on a multi-choice one it is one more entry after the labels.
+    const withNote = (values: string[], i: number) => {
+      const note = notes?.[i];
+      if (!note) return values;
+      return parsed.questions[i]?.multiSelect || values.length !== 1
+        ? [...values, noteEntry(note, locale)] : [answerWithNote(values[0]!, note, locale)];
+    };
     const p = parsed.raw as Record<string, unknown> | undefined;
     const toolInput = (p?.tool_input as { questions?: unknown[] } | undefined);
     const hasStructured = Array.isArray(toolInput?.questions) && (toolInput!.questions!.length > 0);
@@ -103,21 +119,23 @@ const openCodeAdapter: HookAskAdapter = {
       // 结构化路径：answers[i] = 第 i 个 question 选中的 label 数组；
       // 无选中项时若有自定义回复则回落到该文字（替代语义），否则填空哨兵 ['']
       const answers: string[][] = parsed.questions.map((q, i) => {
+        if (customAnswers?.[i]) return [customAnswers[i]!];
         const selectedKeys = answersByQuestion[i];
         if (!selectedKeys || selectedKeys.length === 0) {
           return customText ? [customText] : [''];
         }
         // OpenCode options 以 label 为 key，直接用 key（= label）
-        return selectedKeys.map((k) => {
+        return withNote(selectedKeys.map((k) => {
           const opt = q.options.find((o) => o.key === k);
           return opt ? opt.label : k;
-        });
+        }), i);
       });
       return JSON.stringify({ type: 'answer', answers });
     }
 
     // 旧版：拍平所有答案为 free-text；纯自定义回复时直接用自定义文字
     const flat = answersByQuestion
+      .map((keys, i) => customAnswers?.[i] ? [customAnswers[i]!] : keys.length ? withNote([...keys], i) : keys)
       .flat()
       .filter((s) => s.length > 0)
       .join(', ');

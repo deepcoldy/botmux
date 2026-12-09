@@ -1,19 +1,24 @@
 /**
  * Git worktree creation for repo selection — "pick a repo, open it as a
- * fresh worktree". Creates a linked worktree next to the repo, branched off
+ * fresh worktree". Creates a linked worktree next to the repo (or under the
+ * global `worktreeRoot` setting, see {@link worktreeTargetPath}), branched off
  * the remote default branch (origin/master / origin/main), so each session
  * can get an isolated checkout without touching the main one.
  *
  * Async (execFile) on purpose: a `git fetch` can take many seconds and this
  * runs inside the daemon's event loop.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
-import { existsSync, lstatSync, mkdirSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import { logger } from '../utils/logger.js';
 import { withFileLock } from '../utils/file-lock.js';
+import { expandHomePath } from '../utils/working-dir.js';
+import { readGlobalConfig } from '../global-config.js';
+import { resolveWorktreeCreateTimeoutMs } from '../config.js';
 
 const execFileP = promisify(execFile);
 
@@ -25,6 +30,9 @@ export interface WorktreeCreation {
   /** Ref the branch was created from (e.g. `origin/master`); equals `branch`
    *  when an existing local branch was checked out instead. */
   baseRef: string;
+  /** Set when `reuseExisting` handed back a worktree that was already on disk
+   *  instead of creating one — botmux did not create that directory. */
+  reused?: true;
 }
 
 export interface CreateRepoWorktreeOptions {
@@ -36,6 +44,9 @@ export interface CreateRepoWorktreeOptions {
   worktreePath?: string;
   /** Reuse an existing linked worktree at `worktreePath` instead of failing. */
   reuseExisting?: boolean;
+  /** Keep an explicit deterministic branch local even if a same-named remote
+   * ref exists. Used for host-owned isolation identities, not user branches. */
+  ignoreRemoteBranch?: boolean;
 }
 
 async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
@@ -121,9 +132,88 @@ export function slugFromWorktreeText(text: string | undefined | null): string | 
   return slug || undefined;
 }
 
+/**
+ * Where a new worktree directory `dirName` for `repo` goes: next to `repo`,
+ * or, with the global `worktreeRoot` setting pointing at an existing writable
+ * directory (e.g. to keep worktrees off a small system disk), at that same
+ * spot mirrored under the root — `/src/app` gets `<root>/src/<dirName>` — so
+ * clones sharing a name never collide and {@link resolveDeletedWorktreeOrigin}
+ * can map the path back. A directory already sitting next to `repo` under
+ * that name still wins, so free-name probing keeps skipping it and "target
+ * already exists" checks still see it.
+ */
+export function worktreeTargetPath(repo: string, dirName: string): string {
+  const sibling = join(dirname(repo), dirName);
+  const root = usableWorktreeRoot();
+  if (!root || existsSync(sibling)) return sibling;
+  const parent = resolve(dirname(repo));
+  return join(root, relative(parse(parent).root, parent), dirName);
+}
+
+let warnedUnusableRoot: string | undefined;
+
+function writableWorktreeRoot(configured: string): string | undefined {
+  try {
+    const root = realpathSync(expandHomePath(configured));
+    if (!statSync(root).isDirectory()) return undefined;
+    accessSync(root, fsConstants.W_OK);
+    return root;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The configured `worktreeRoot` with symlinks resolved, so lock files and
+ * recorded paths match the realpath cleanup computes; `undefined` when unset
+ * or not an existing writable directory — `mkdir -p` would otherwise quietly
+ * re-create the path of an unmounted disk on the system disk, and a disk
+ * remounted read-only would fail every new worktree.
+ */
+function usableWorktreeRoot(): string | undefined {
+  const configured = readGlobalConfig().worktreeRoot;
+  if (!configured) return undefined;
+  const root = writableWorktreeRoot(configured);
+  if (root) {
+    warnedUnusableRoot = undefined;
+    return root;
+  }
+  if (warnedUnusableRoot !== configured) {
+    warnedUnusableRoot = configured;
+    logger.warn(`[git-worktree] worktreeRoot ${configured} is not an existing writable directory; creating worktrees next to their repo`);
+  }
+  return undefined;
+}
+
+// Placement records the real path, even when the setting names a symlink.
+// Resolve the surviving ancestors/links without creating the missing target.
+function pathWithMissingRoot(path: string, visited = new Set<string>()): string {
+  try { return realpathSync(path); } catch { /* missing or dangling */ }
+  const parent = dirname(path);
+  if (parent === path || visited.has(path)) return path;
+  visited.add(path);
+  let link: string | undefined;
+  try { link = readlinkSync(path); } catch { /* regular or missing path */ }
+  return link
+    ? pathWithMissingRoot(resolve(parent, link), visited)
+    : join(pathWithMissingRoot(parent, visited), basename(path));
+}
+
+function recordedWorktreeRootError(target: string): Error | undefined {
+  const configured = readGlobalConfig().worktreeRoot;
+  if (!configured || writableWorktreeRoot(configured)) return;
+  const root = resolve(expandHomePath(configured));
+  for (const candidate of [root, pathWithMissingRoot(root)]) {
+    const suffix = relative(candidate, target);
+    if (!isAbsolute(suffix) && suffix.split(sep)[0] !== '..') {
+      return new Error(`worktreeRoot is unavailable: ${configured}. Restore the directory before retrying ${target}`);
+    }
+  }
+}
+
 /** A linked worktree resolves to its repo's MAIN checkout (entry 0 of
- *  `git worktree list`), so sibling placement and `<repo>-…` naming follow
- *  the main repo no matter which checkout the caller picked. */
+ *  `git worktree list`), so placement and `<repo>-…` naming follow the main
+ *  repo no matter which checkout the caller picked. */
 async function resolveMainWorktree(dir: string): Promise<string> {
   const out = await tryGit(['worktree', 'list', '--porcelain'], dir);
   const first = out?.split('\n').find(l => l.startsWith('worktree '));
@@ -147,7 +237,28 @@ async function reuseCompatibleWorktree(
     );
   }
   logger.info(`[git-worktree] reusing existing worktree ${worktreePath} on branch ${branch}`);
-  return { path: worktreePath, branch, baseRef: branch };
+  return { path: worktreePath, branch, baseRef: branch, reused: true };
+}
+
+/**
+ * `reuseExisting` lookup: the worktree at `worktreePath`, else the one this
+ * repo already has checked out on `branch` wherever it lives. A deterministic
+ * target (principal lane, forced topic worktree) is recomputed from the
+ * current `worktreeRoot`, so after that setting changes, its earlier
+ * worktree sits under the old root; git allows one worktree per branch, so
+ * the branch finds it.
+ */
+async function reuseWorktreeForBranch(
+  repo: string,
+  worktreePath: string,
+  branch: string,
+): Promise<WorktreeCreation | null> {
+  const atTarget = await reuseCompatibleWorktree(repo, worktreePath, branch);
+  if (atTarget) return atTarget;
+  const listing = await tryGit(['worktree', 'list', '--porcelain'], repo);
+  const registered = listing ? parseWorktreeList(listing).find(wt => wt.branch === branch) : undefined;
+  if (!registered || resolve(registered.path) === resolve(repo)) return null;
+  return reuseCompatibleWorktree(repo, registered.path, branch);
 }
 
 async function addWorktreeOrReuseAfterRace(
@@ -158,11 +269,11 @@ async function addWorktreeOrReuseAfterRace(
   reuseExisting: boolean,
 ): Promise<WorktreeCreation | null> {
   try {
-    await git(args, repo, 60_000);
+    await git(args, repo, resolveWorktreeCreateTimeoutMs());
     return null;
   } catch (error) {
     if (reuseExisting) {
-      const reused = await reuseCompatibleWorktree(repo, worktreePath, branch);
+      const reused = await reuseWorktreeForBranch(repo, worktreePath, branch);
       if (reused) return reused;
     }
     throw error;
@@ -170,8 +281,9 @@ async function addWorktreeOrReuseAfterRace(
 }
 
 /**
- * Create a linked worktree for `repoPath`, as a sibling of the repo's MAIN
- * checkout (a linked-worktree input is resolved back to the main one first).
+ * Create a linked worktree for `repoPath`, placed by {@link worktreeTargetPath}
+ * relative to the repo's MAIN checkout (a linked-worktree input is resolved
+ * back to the main one first).
  *
  * - No `branch` given, `slug` yields a latin slug → auto-pick `wt/<slug>`
  *   (or `-2` etc.), dir `<repo>-wt-<slug>`.
@@ -202,7 +314,6 @@ async function createRepoWorktreeUnlocked(
     }
   }
 
-  const parent = dirname(repo);
   const repoBase = basename(repo);
 
   let branch = opts.branch?.trim() ?? '';
@@ -213,7 +324,7 @@ async function createRepoWorktreeUnlocked(
   // rather than throwing or emitting an opaque hash.
   const slug = branch ? undefined : slugFromWorktreeText(opts.slug);
   if (branch) {
-    wtPath = explicitPath ?? join(parent, `${repoBase}-${dirSuffixForBranch(branch)}`);
+    wtPath = explicitPath ?? worktreeTargetPath(repo, `${repoBase}-${dirSuffixForBranch(branch)}`);
     if (existsSync(wtPath) && !opts.reuseExisting) throw new Error(`worktree target already exists: ${wtPath}`);
   } else if (slug) {
     if (explicitPath) {
@@ -233,7 +344,7 @@ async function createRepoWorktreeUnlocked(
         if (n > 1000) throw new Error(`no free wt/${slug} slot under 1000`);
         const candidateSlug = n === 1 ? slug : `${slug}-${n}`;
         const candidateBranch = `wt/${candidateSlug}`;
-        const candPath = join(parent, `${repoBase}-${dirSuffixForBranch(candidateBranch)}`);
+        const candPath = worktreeTargetPath(repo, `${repoBase}-${dirSuffixForBranch(candidateBranch)}`);
         if (existsSync(candPath) ||
           (await localBranchExists(repo, candidateBranch)) ||
           (await remoteBranchExists(repo, candidateBranch))) continue;
@@ -257,7 +368,7 @@ async function createRepoWorktreeUnlocked(
       let n = 1;
       for (;; n++) {
         if (n > 1000) throw new Error('no free wt/N slot under 1000');
-        const candPath = join(parent, `${repoBase}-wt-${n}`);
+        const candPath = worktreeTargetPath(repo, `${repoBase}-wt-${n}`);
         if (existsSync(candPath) || (await localBranchExists(repo, `wt/${n}`))) continue;
         branch = `wt/${n}`;
         wtPath = candPath;
@@ -267,10 +378,12 @@ async function createRepoWorktreeUnlocked(
   }
 
   if (opts.reuseExisting) {
-    const reused = await reuseCompatibleWorktree(repo, wtPath, branch);
+    const reused = await reuseWorktreeForBranch(repo, wtPath, branch);
     if (reused) return reused;
   }
 
+  const rootError = explicitPath && recordedWorktreeRootError(wtPath);
+  if (rootError) throw rootError;
   mkdirSync(dirname(wtPath), { recursive: true });
 
   if (await localBranchExists(repo, branch)) {
@@ -284,7 +397,7 @@ async function createRepoWorktreeUnlocked(
     return { path: wtPath, branch, baseRef: branch };
   }
 
-  if (opts.branch?.trim()) {
+  if (opts.branch?.trim() && !opts.ignoreRemoteBranch) {
     try {
       await git(['fetch', 'origin', branch], repo, 30_000);
     } catch (e) {
@@ -325,7 +438,34 @@ export function withWorktreeTargetLock<T>(
 ): Promise<T> {
   const target = resolve(worktreePath);
   mkdirSync(dirname(target), { recursive: true });
+  return lockExistingParent(target, fn);
+}
+
+function lockExistingParent<T>(target: string, fn: () => Promise<T>): Promise<T> {
   return withFileLock(target, fn, { maxWaitMs: 180_000 });
+}
+
+async function withWorktreeCreationLock<T>(
+  repoPath: string, target: string, branch: string | undefined,
+  run: (reused?: WorktreeCreation) => Promise<T>,
+): Promise<T> {
+  // The lock creates its parent directory before running the callback.
+  const rootError = recordedWorktreeRootError(target);
+  if (!rootError) return withWorktreeTargetLock(target, run);
+  // Normalize exactly like createRepoWorktreeUnlocked does (opts.branch is
+  // trimmed there before any branch comparison); a whitespace-padded branch
+  // must match the registered branch instead of failing the reuse check.
+  const wantedBranch = branch?.trim() || undefined;
+  // The same branch may already live on a healthy volume. Only reuse that
+  // verified checkout, under its own lock. Never create the offline target.
+  const repo = await resolveMainWorktree(resolve(repoPath));
+  const found = wantedBranch && await reuseWorktreeForBranch(repo, resolve(target), wantedBranch);
+  if (!found) throw rootError;
+  return lockExistingParent(found.path, async () => {
+    const existing = await reuseCompatibleWorktree(repo, found.path, found.branch);
+    if (!existing) throw rootError;
+    return run(existing);
+  });
 }
 
 export async function createRepoWorktreeAndCommit<T>(
@@ -333,12 +473,24 @@ export async function createRepoWorktreeAndCommit<T>(
   opts: CreateRepoWorktreeOptions,
   commit: (creation: WorktreeCreation) => Promise<T>,
 ): Promise<{ creation: WorktreeCreation; result: T }> {
-  const run = async () => {
-    const creation = await createRepoWorktreeUnlocked(repoPath, opts);
-    return { creation, result: await commit(creation) };
+  const run = async (lockedWorktree?: WorktreeCreation) => {
+    const creation = lockedWorktree ?? await createRepoWorktreeUnlocked(repoPath, opts);
+    const finish = async () => {
+      if (opts.ignoreRemoteBranch) {
+        await tryGit(['branch', '--unset-upstream'], creation.path, 5_000);
+      }
+      return { creation, result: await commit(creation) };
+    };
+    if (lockedWorktree || !opts.worktreePath || resolve(creation.path) === resolve(opts.worktreePath)) return finish();
+    // Reused by branch from an earlier root: cleanup locks that real path,
+    // not the requested one, and may have removed it before we got the lock.
+    return withWorktreeTargetLock(creation.path, async () => {
+      if (!existsSync(creation.path)) throw new Error(`reused worktree was removed: ${creation.path}`);
+      return finish();
+    });
   };
   return opts.reuseExisting && opts.worktreePath
-    ? withWorktreeTargetLock(opts.worktreePath, run)
+    ? withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, run)
     : run();
 }
 
@@ -346,13 +498,16 @@ export async function createRepoWorktree(
   repoPath: string,
   opts: CreateRepoWorktreeOptions = {},
 ): Promise<WorktreeCreation> {
-  if (!opts.reuseExisting || !opts.worktreePath) {
-    return createRepoWorktreeUnlocked(repoPath, opts);
-  }
-  return withWorktreeTargetLock(
-    opts.worktreePath,
-    () => createRepoWorktreeUnlocked(repoPath, opts),
-  );
+  const run = async (lockedWorktree?: WorktreeCreation) => {
+    const creation = lockedWorktree ?? await createRepoWorktreeUnlocked(repoPath, opts);
+    if (opts.ignoreRemoteBranch) {
+      await tryGit(['branch', '--unset-upstream'], creation.path, 5_000);
+    }
+    return creation;
+  };
+  return !opts.reuseExisting || !opts.worktreePath
+    ? run()
+    : withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, run);
 }
 
 
@@ -371,9 +526,15 @@ export async function pushWorktreeBranch(worktreePath: string, branch: string): 
 
 
 export interface WorktreeSafetyStatus {
+  /** True when either ordinary Git changes or ignored local content exists. */
   dirty: boolean;
+  /** Aggregate count/list retained for deletion gates and existing callers. */
   dirtyCount: number;
   dirtyFiles: string[];
+  uncommittedCount: number;
+  uncommittedFiles: string[];
+  ignoredCount: number;
+  ignoredFiles: string[];
   ahead: number;
   unpushedCommits: string[];
   /** Stable snapshot used to reject stale destructive confirmation cards. */
@@ -390,40 +551,182 @@ interface SafetyStatusEntry {
   localPath: string;
 }
 
-/** Parse porcelain v1's NUL form. Unlike the line form, paths are never
- * C-quoted, so non-ASCII, tabs and newlines remain exact filesystem names. */
-function parsePorcelainZ(raw: string, repoDir: string, prefix = ''): SafetyStatusEntry[] {
-  const records = raw.split('\0');
-  const entries: SafetyStatusEntry[] = [];
-  for (let i = 0; i < records.length; i++) {
-    const record = records[i];
-    if (record.length < 4) continue;
-    const status = record.slice(0, 2);
-    const localPath = record.slice(3);
-    entries.push({ status, localPath, repoDir, path: prefix ? `${prefix}/${localPath}` : localPath });
-    // In porcelain v1 -z, rename/copy destinations are followed by the source
-    // path as a second NUL record. The destination above is the path that exists.
-    if (/[RC]/.test(status)) i++;
-  }
-  return entries;
+/** Stream porcelain v1's NUL form so a large ignored directory cannot exceed
+ * execFile's 1 MiB stdout buffer. Paths are never C-quoted in this form. */
+function gitPorcelainZ(
+  args: string[],
+  repoDir: string,
+  prefix = '',
+  timeoutMs = 10_000,
+): Promise<SafetyStatusEntry[]> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn('git', args, { cwd: repoDir, stdio: ['ignore', 'pipe', 'pipe'] });
+    const entries: SafetyStatusEntry[] = [];
+    let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let stderr = '';
+    let skipRenameSource = false;
+    let settled = false;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (error) rejectPromise(error);
+      else resolvePromise(entries);
+    };
+    const consume = (record: string) => {
+      if (skipRenameSource) {
+        skipRenameSource = false;
+        return;
+      }
+      if (record.length < 4) return;
+      const status = record.slice(0, 2);
+      const localPath = record.slice(3);
+      entries.push({ status, localPath, repoDir, path: prefix ? `${prefix}/${localPath}` : localPath });
+      // Rename/copy destinations are followed by the source path as a second
+      // NUL record. Only the destination above exists in the worktree.
+      skipRenameSource = /[RC]/.test(status);
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      let nul = pending.indexOf(0);
+      while (nul >= 0) {
+        consume(pending.subarray(0, nul).toString('utf8'));
+        pending = pending.subarray(nul + 1);
+        nul = pending.indexOf(0);
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 65_536) stderr += chunk.toString('utf8');
+    });
+    child.on('error', error => finish(error));
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (settled) return;
+      if (pending.length) consume(pending.toString('utf8'));
+      if (timedOut) {
+        finish(new Error(`git status timed out after ${timeoutMs}ms`));
+      } else if (code !== 0) {
+        finish(new Error(stderr.trim() || `git status exited with code ${code ?? signal ?? 'unknown'}`));
+      } else {
+        finish();
+      }
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+  });
 }
 
 async function safetyStatusEntries(dir: string): Promise<SafetyStatusEntry[]> {
-  const status = await gitRaw([
+  const entries = await gitPorcelainZ([
     'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=normal',
-  ], dir, 10_000);
-  const entries = parsePorcelainZ(status, dir);
+  ], dir, '', 10_000);
   const submodules = await gitRaw([
     'submodule', 'foreach', '--quiet', '--recursive', 'printf "%s\\0" "$displaypath"',
   ], dir, 10_000);
   for (const path of submodules.split('\0').filter(Boolean)) {
     const submoduleDir = join(dir, path);
-    const nested = await gitRaw([
+    entries.push(...await gitPorcelainZ([
       'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=normal',
-    ], submoduleDir, 10_000);
-    entries.push(...parsePorcelainZ(nested, submoduleDir, path));
+    ], submoduleDir, path, 10_000));
   }
   return entries;
+}
+
+interface SafetyContentEntry {
+  path: string;
+  repoDir: string;
+  localPath: string;
+}
+
+const SAFETY_HASH_BATCH_PATHS = 500;
+const SAFETY_HASH_BATCH_BYTES = 64 * 1024;
+
+function safetyHashBatches<T extends { localPath: string }>(entries: T[]): T[][] {
+  const batches: T[][] = [];
+  let batch: T[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    const entryBytes = Buffer.byteLength(entry.localPath) + 1;
+    if (batch.length && (batch.length >= SAFETY_HASH_BATCH_PATHS || bytes + entryBytes > SAFETY_HASH_BATCH_BYTES)) {
+      batches.push(batch);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(entry);
+    bytes += entryBytes;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+async function safetyContentRows(entries: SafetyContentEntry[]): Promise<string[]> {
+  const rows = new Array<string>(entries.length);
+  const regularByRepo = new Map<string, Array<SafetyContentEntry & { index: number }>>();
+  for (const [index, entry] of entries.entries()) {
+    const absolute = join(entry.repoDir, entry.localPath.replace(/\/$/, ''));
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(absolute);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        rows[index] = `${entry.path}\0<missing>`;
+        continue;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      // Hash the link itself. Never let an ignored dependency link pull an
+      // external/shared directory into this worktree's confirmation snapshot.
+      const digest = createHash('sha256')
+        .update('symlink\0')
+        .update(readlinkSync(absolute))
+        .digest('hex');
+      rows[index] = `${entry.path}\0${digest}`;
+      continue;
+    }
+    if (stat.isDirectory()) {
+      // Expanded porcelain records carry descendant content separately; the
+      // path/status row already fingerprints the directory marker itself.
+      const digest = createHash('sha256').update('directory\0').digest('hex');
+      rows[index] = `${entry.path}\0${digest}`;
+      continue;
+    }
+    if (!stat.isFile()) {
+      const digest = createHash('sha256')
+        .update(`special\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}`)
+        .digest('hex');
+      rows[index] = `${entry.path}\0${digest}`;
+      continue;
+    }
+    const group = regularByRepo.get(entry.repoDir) ?? [];
+    group.push({ ...entry, index });
+    regularByRepo.set(entry.repoDir, group);
+  }
+
+  // Batch ordinary files to avoid one git process per ignored dependency.
+  // argv preserves every filename (including newlines) and `--` protects paths
+  // beginning with a dash; output order matches input order.
+  for (const [repoDir, regularEntries] of regularByRepo) {
+    for (const batch of safetyHashBatches(regularEntries)) {
+      const output = await gitRaw([
+        'hash-object', '--no-filters', '--', ...batch.map(entry => entry.localPath),
+      ], repoDir, 30_000);
+      const hashes = output ? output.split('\n') : [];
+      if (hashes.length !== batch.length) {
+        throw new Error(`git hash-object returned ${hashes.length} hashes for ${batch.length} paths`);
+      }
+      for (let i = 0; i < batch.length; i++) {
+        rows[batch[i].index] = `${batch[i].path}\0${hashes[i]}`;
+      }
+    }
+  }
+  return rows;
 }
 
 export async function worktreeSafetyStatus(worktreePath: string): Promise<WorktreeSafetyStatus> {
@@ -432,6 +735,10 @@ export async function worktreeSafetyStatus(worktreePath: string): Promise<Worktr
   const status = statusEntries.map(entry => `${entry.status} ${entry.path}`).join('\n');
   const allDirtyFiles = statusEntries.map(entry => entry.path);
   const dirtyFiles = allDirtyFiles.slice(0, 20);
+  const uncommittedEntries = statusEntries.filter(entry => entry.status !== '!!');
+  const ignoredEntries = statusEntries.filter(entry => entry.status === '!!');
+  const uncommittedFiles = uncommittedEntries.map(entry => entry.path).slice(0, 20);
+  const ignoredFiles = ignoredEntries.map(entry => entry.path).slice(0, 20);
   let ahead = 0;
   let unpushedCommits: string[] = [];
   const head = await tryGit(['rev-parse', '--verify', 'HEAD'], dir, 5_000) ?? '';
@@ -458,44 +765,37 @@ export async function worktreeSafetyStatus(worktreePath: string): Promise<Worktr
   }
   // `git status` records paths and states, not bytes. Hash the current worktree
   // content for every dirty entry so an already-dirty file changing between the
-  // confirmation card and deletion invalidates the confirmation. `git hash-object`
-  // handles regular files, symlinks and paths inside initialized submodules; a
-  // directory marker is expanded with the traditional ignored view so ignored
+  // confirmation card and deletion invalidates the confirmation. Regular files
+  // use `git hash-object`; symlinks hash their link text without dereferencing;
+  // a directory marker is expanded with the traditional ignored view so ignored
   // directory contents participate without changing the compact display list.
-  const contentRows: string[] = [];
+  const contentEntries: SafetyContentEntry[] = [];
+  const expandedByRepo = new Map<string, Promise<SafetyStatusEntry[]>>();
   for (const entry of statusEntries) {
     const path = entry.path;
     const localPath = entry.localPath;
-    const absolute = join(entry.repoDir, localPath.replace(/\/$/, ''));
     if (localPath.endsWith('/')) {
-      const nestedRaw = await gitRaw([
-        'status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=all',
-      ], entry.repoDir, 10_000);
-      for (const nestedEntry of parsePorcelainZ(nestedRaw, entry.repoDir)) {
+      let expanded = expandedByRepo.get(entry.repoDir);
+      if (!expanded) {
+        expanded = gitPorcelainZ([
+          'status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=all',
+        ], entry.repoDir, '', 10_000);
+        expandedByRepo.set(entry.repoDir, expanded);
+      }
+      for (const nestedEntry of await expanded) {
         if (!nestedEntry.localPath.startsWith(localPath)) continue;
-        const digest = await git(['hash-object', '--no-filters', join(entry.repoDir, nestedEntry.localPath)], entry.repoDir, 10_000);
         const displayPath = path.slice(0, path.length - localPath.length) + nestedEntry.localPath;
-        contentRows.push(`${displayPath}\0${digest}`);
+        contentEntries.push({
+          path: displayPath,
+          repoDir: entry.repoDir,
+          localPath: nestedEntry.localPath,
+        });
       }
       continue;
     }
-    let digest: string;
-    if (!existsSync(absolute)) {
-      // A tracked deletion is expected dirty state, not a scan failure.
-      digest = '<missing>';
-    } else {
-      const stat = lstatSync(absolute);
-      if (stat.isDirectory()) {
-        const nested = await gitRaw([
-          'status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=all',
-        ], absolute, 10_000);
-        digest = createHash('sha256').update(nested).digest('hex');
-      } else {
-        digest = await git(['hash-object', '--no-filters', absolute], entry.repoDir, 10_000);
-      }
-    }
-    contentRows.push(`${path}\0${digest}`);
+    contentEntries.push({ path, repoDir: entry.repoDir, localPath });
   }
+  const contentRows = await safetyContentRows(contentEntries);
   // `write-tree` rejects unresolved conflicts. `ls-files --stage` serializes
   // every index entry (including stages 1/2/3), so it remains content-sensitive
   // for both ordinary staged changes and conflicted indexes.
@@ -515,7 +815,18 @@ export async function worktreeSafetyStatus(worktreePath: string): Promise<Worktr
   const fingerprint = createHash('sha256')
     .update(JSON.stringify({ head, upstream: upstream ?? '', indexTree, submoduleIndexes, status, contentRows, ahead, unpushedCommits }))
     .digest('hex');
-  return { dirty: status.length > 0, dirtyCount: allDirtyFiles.length, dirtyFiles, ahead, unpushedCommits, fingerprint };
+  return {
+    dirty: statusEntries.length > 0,
+    dirtyCount: allDirtyFiles.length,
+    dirtyFiles,
+    uncommittedCount: uncommittedEntries.length,
+    uncommittedFiles,
+    ignoredCount: ignoredEntries.length,
+    ignoredFiles,
+    ahead,
+    unpushedCommits,
+    fingerprint,
+  };
 }
 
 export async function mainWorktreeFor(dir: string): Promise<string> {
@@ -545,4 +856,156 @@ export async function isLinkedWorktree(dir: string): Promise<boolean> {
 export async function removeRepoWorktree(repo: string, worktreePath: string): Promise<void> {
   await git(['worktree', 'remove', '--force', worktreePath], repo, 30_000);
   logger.info(`[git-worktree] removed worktree ${worktreePath}`);
+}
+
+/** `git worktree remove` WITHOUT `--force`: git itself still refuses a worktree
+ *  with modified or untracked files, a locked one, or one holding submodules.
+ *  Ignored content goes with the directory; the branch is always kept. */
+export async function removeCleanWorktree(repo: string, worktreePath: string): Promise<void> {
+  await git(['worktree', 'remove', worktreePath], repo, 30_000);
+  logger.info(`[git-worktree] removed clean worktree ${worktreePath}`);
+}
+
+/**
+ * `git check-ref-format --branch` — the ONLY branch-name validity check in the
+ * repo. `createRepoWorktree` itself never validates: an illegal name only fails
+ * later inside `git worktree add -b` (the configured creation budget window,
+ * default 60s, after the topic exists). The
+ * topic header's `/repo wt <目标> [分支]` runs this BEFORE opening the topic so a
+ * typo fails closed with zero side effects. Needs no repository (any cwd works);
+ * a leading `-` is rejected up front because git would parse it as an option.
+ */
+export async function isValidBranchName(name: string): Promise<boolean> {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+  // cwd 用 tmpdir：check-ref-format 不需要仓库，而 daemon 的 cwd 可能已被删除（ENOENT）。
+  return (await tryGit(['check-ref-format', '--branch', trimmed], tmpdir())) !== null;
+}
+
+/** Where a linked worktree that is gone from disk came from. */
+export interface DeletedWorktreeOrigin {
+  /** Main checkout the worktree belonged to. */
+  repo: string;
+  /** Branch it had checked out (local, or `origin/<branch>` only). */
+  branch: string;
+}
+
+/** `git worktree list --porcelain` entries as `{ path, branch }` (branch without `refs/heads/`). */
+function parseWorktreeList(listing: string): Array<{ path: string; branch?: string }> {
+  const entries: Array<{ path: string; branch?: string }> = [];
+  for (const line of listing.split('\n')) {
+    if (line.startsWith('worktree ')) entries.push({ path: line.slice('worktree '.length) });
+    else if (line.startsWith('branch refs/heads/') && entries.length > 0) {
+      entries[entries.length - 1]!.branch = line.slice('branch refs/heads/'.length);
+    }
+  }
+  return entries;
+}
+
+/**
+ * Recover the repo and branch of a deleted linked worktree from git alone —
+ * sessions store only the path. {@link createRepoWorktree} names a worktree
+ * `<repo>-<dirSuffixForBranch(branch)>` next to its main checkout, or at that
+ * spot mirrored under `worktreeRoot` ({@link worktreeTargetPath}), so leading
+ * directories are stripped until the path sits next to a main checkout whose
+ * name plus `-` prefixes it (longest prefix first). No setting is consulted,
+ * so a worktree under a since-changed root still resolves. The branch is read
+ * from the worktree's registration when a plain `rm -rf` left it behind, else
+ * matched by suffix among local and `origin/*` branches; `null` when the repo
+ * is unknown or the match is not unique.
+ */
+export async function resolveDeletedWorktreeOrigin(worktreePath: string): Promise<DeletedWorktreeOrigin | null> {
+  const target = resolve(worktreePath);
+  const fsRoot = parse(target).root;
+  const parts = relative(fsRoot, target).split(sep);
+  for (let k = 0; k < parts.length; k++) {
+    const origin = await originNextToMainCheckout(join(fsRoot, ...parts.slice(k)), target);
+    if (origin !== undefined) return origin;
+  }
+  return null;
+}
+
+/**
+ * One placement tried by {@link resolveDeletedWorktreeOrigin}: `placed` is
+ * where the deleted worktree `target` would sit next to its main checkout.
+ * `undefined` when no main checkout sits there.
+ */
+async function originNextToMainCheckout(
+  placed: string,
+  target: string,
+): Promise<DeletedWorktreeOrigin | null | undefined> {
+  const parent = dirname(placed);
+  const base = basename(placed);
+  for (let i = base.lastIndexOf('-'); i > 0; i = base.lastIndexOf('-', i - 1)) {
+    const candidate = join(parent, base.slice(0, i));
+    if (!existsSync(candidate)) continue;
+    const listing = await tryGit(['worktree', 'list', '--porcelain'], candidate, 5_000);
+    if (!listing) continue;
+    const entries = parseWorktreeList(listing);
+    // Only a main checkout owns the naming; a shorter-named linked worktree
+    // of some other branch must not claim the path.
+    if (!entries[0] || resolve(entries[0].path) !== candidate) continue;
+    const registered = entries.find(entry => resolve(entry.path) === target);
+    if (registered?.branch) return { repo: candidate, branch: registered.branch };
+    const suffix = base.slice(i + 1);
+    const refs = await tryGit(
+      ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes/origin'],
+      candidate,
+      5_000,
+    );
+    const branches = new Set<string>();
+    for (const ref of refs?.split('\n') ?? []) {
+      const name = ref.startsWith('refs/heads/')
+        ? ref.slice('refs/heads/'.length)
+        : ref.startsWith('refs/remotes/origin/') ? ref.slice('refs/remotes/origin/'.length) : '';
+      if (name && name !== 'HEAD' && dirSuffixForBranch(name) === suffix) branches.add(name);
+    }
+    return branches.size === 1 ? { repo: candidate, branch: [...branches][0]! } : null;
+  }
+  return undefined;
+}
+
+/**
+ * Re-create a deleted linked worktree at its original path on its original
+ * branch. Committed work comes back; whatever was uncommitted is gone with the
+ * directory. A plain `rm -rf` leaves the worktree registered and `worktree add`
+ * refuses a registered path, so that one registration is removed first
+ * (`prune` would sweep every stale worktree of the repo).
+ */
+export async function restoreDeletedWorktree(
+  origin: DeletedWorktreeOrigin,
+  worktreePath: string,
+): Promise<WorktreeCreation> {
+  const target = resolve(worktreePath);
+  if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
+  // The registration may still point at a checkout on the disconnected disk.
+  const rootError = recordedWorktreeRootError(target);
+  if (rootError) throw rootError;
+  const listing = await git(['worktree', 'list', '--porcelain'], origin.repo);
+  if (parseWorktreeList(listing).some(entry => resolve(entry.path) === target)) {
+    if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
+    const offline = recordedWorktreeRootError(target);
+    if (offline) throw offline;
+    // Plain remove (no --force), via the shared helper whose dirty/untracked
+    // refusal is behavior-tested: a missing checkout still clears the
+    // registration, while a checkout that returned with uncommitted files
+    // makes Git reject the deletion.
+    await removeCleanWorktree(origin.repo, target);
+  }
+  return createRepoWorktree(origin.repo, { branch: origin.branch, worktreePath: target });
+}
+
+/**
+ * The directory {@link createRepoWorktree} WILL use for an explicit `branch` —
+ * `<repo>-<dirSuffixForBranch(branch)>` placed by {@link worktreeTargetPath}
+ * (no `wt-` prefix; that is reserved for auto-named worktrees). Exposed so a
+ * caller can fail closed on "target already exists" before doing anything else;
+ * keep it in lockstep with the explicit-branch arm of `createRepoWorktree`.
+ * Throws when `repoPath` is not inside a git work tree.
+ */
+export async function resolveWorktreePathForBranch(repoPath: string, branch: string): Promise<string> {
+  const startDir = resolve(repoPath);
+  await git(['rev-parse', '--git-dir'], startDir);
+  const repo = await resolveMainWorktree(startDir);
+  return worktreeTargetPath(repo, `${basename(repo)}-${dirSuffixForBranch(branch)}`);
 }

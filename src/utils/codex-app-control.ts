@@ -9,6 +9,7 @@ import {
   type KeyObject,
 } from 'node:crypto';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { validCodexAppSideQuestion } from '../services/codex-app-side-question.js';
 import {
   chmodSync,
   closeSync,
@@ -16,7 +17,6 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -32,6 +32,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, win32 } from 'node:path';
 import type { BackendType } from '../adapters/backend/types.js';
+import { procStatStartTime } from './proc-stat.js';
 import type { ScreenStatus } from '../types.js';
 
 /**
@@ -43,6 +44,11 @@ import type { ScreenStatus } from '../types.js';
 export const CODEX_APP_CONTROL_BOOTSTRAP_ENV = 'BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP';
 
 export const CODEX_APP_CONTROL_LINE_MAX_BYTES = 4_096;
+/**
+ * Maximum JSON-serialized payload for a cosmetic CoT marker. This leaves
+ * headroom in the control line for the signed marker envelope.
+ */
+export const CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES = 3_000;
 export const CODEX_APP_CONTROL_FINAL_MAX_BYTES = 1_048_576;
 export const CODEX_APP_CONTROL_FINAL_CHUNK_BYTES = 1_536;
 /** Keep control bootstrap/proof alive for the worker's existing cold-start cap. */
@@ -607,18 +613,6 @@ export function codexAppControlStatePath(sessionDataDir: string, sessionId: stri
   return join(sessionDataDir, 'codex-app-control', `${sessionKey(sessionId)}.json`);
 }
 
-export function codexAppControlStatePathForPlatform(
-  sessionDataDir: string,
-  sessionId: string,
-  options: CodexAppControlPathOptions = {},
-): string {
-  const platform = options.platform ?? process.platform;
-  if (platform === 'win32') {
-    return win32.join(codexAppWindowsControlRoot(options), 'state', `${sessionKey(sessionId)}.json`);
-  }
-  return join(sessionDataDir, 'codex-app-control', `${sessionKey(sessionId)}.json`);
-}
-
 export function codexAppControlSocketPath(directory: string, sessionId: string): string {
   // Unix-domain paths are short on macOS. A fixed 32-hex leaf keeps the path
   // comfortably below the platform limit for normal BOT_HOME/tmp roots.
@@ -755,12 +749,7 @@ export interface CodexAppPosixOwnerLeaseOptions {
   onReaperRecordPublished?: (directory: string, reaperRecordPath: string) => void | Promise<void>;
 }
 
-function linuxProcessStartToken(raw: string): string | undefined {
-  const closeParen = raw.lastIndexOf(')');
-  if (closeParen < 0) return undefined;
-  const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
-  return fields[19] || undefined;
-}
+const linuxProcessStartToken = procStatStartTime;
 
 export function codexAppPosixProcessProbeEnv(
   base: NodeJS.ProcessEnv = process.env,
@@ -2358,7 +2347,7 @@ export function takeCodexAppControlLocatorEndpoint(input: {
   return endpoint ? { endpoint, epoch: locator.epoch } : undefined;
 }
 
-const PERSISTENT_BACKEND_TYPES: ReadonlySet<BackendType> = new Set(['tmux', 'herdr', 'zellij']);
+const PERSISTENT_BACKEND_TYPES: ReadonlySet<BackendType> = new Set(['tmux', 'herdr', 'zellij', 'hc']);
 
 /** Missing/corrupt/legacy generations cannot prove a warm reattach. */
 export function shouldColdStartCodexAppReattach(input: {
@@ -2635,6 +2624,7 @@ export interface CodexAppControlAccepted {
   generation: string;
   challenge: string;
   endpointEpoch?: string;
+  turnInterrupt?: true;
 }
 
 export interface CodexAppControlAck {
@@ -2644,6 +2634,32 @@ export interface CodexAppControlAck {
   generation: string;
   challenge: string;
   seq: number;
+}
+
+export interface CodexAppControlInterrupt {
+  version: typeof CONTROL_WIRE_VERSION;
+  type: 'interrupt';
+  sessionId: string;
+  generation: string;
+  challenge: string;
+  requestId: string;
+  turnEpoch: number;
+}
+
+export interface CodexAppControlGuide extends Omit<CodexAppControlInterrupt, 'type'> {
+  type: 'guide_queue';
+  tailId: string;
+}
+
+export interface CodexAppControlSideQuestion {
+  version: typeof CONTROL_WIRE_VERSION;
+  type: 'side-question';
+  sessionId: string;
+  generation: string;
+  challenge: string;
+  requestId: string;
+  threadId: string;
+  question: string;
 }
 
 export interface CodexAppSignedControlMarker {
@@ -2663,7 +2679,22 @@ export type CodexAppControlWireRecord =
   | CodexAppControlAuth
   | CodexAppControlAccepted
   | CodexAppControlAck
+  | CodexAppControlInterrupt
+  | CodexAppControlGuide
+  | CodexAppControlSideQuestion
   | CodexAppSignedControlMarker;
+
+export function encodeCodexAppControlInterrupt(input: Omit<CodexAppControlInterrupt, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'interrupt', ...input });
+}
+
+export function encodeCodexAppControlGuide(input: Omit<CodexAppControlGuide, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'guide_queue', ...input });
+}
+
+export function encodeCodexAppControlSideQuestion(input: Omit<CodexAppControlSideQuestion, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'side-question', ...input });
+}
 
 export function encodeCodexAppControlChallenge(sessionId: string, challenge: string): string {
   if (!sessionId || !isValidChallenge(challenge)) throw new Error('Codex App control challenge is invalid');
@@ -2675,6 +2706,7 @@ export function encodeCodexAppControlAccepted(
   generation: string,
   challenge: string,
   endpointEpoch?: string,
+  turnInterrupt?: true,
 ): string {
   if (!sessionId || !isValidGeneration(generation) || !isValidChallenge(challenge)) {
     throw new Error('Codex App control acceptance metadata is invalid');
@@ -2689,6 +2721,7 @@ export function encodeCodexAppControlAccepted(
     generation,
     challenge,
     ...(endpointEpoch ? { endpointEpoch } : {}),
+    ...(turnInterrupt ? { turnInterrupt } : {}),
   });
 }
 
@@ -2789,6 +2822,16 @@ export function parseCodexAppControlWireRecord(line: string): CodexAppControlWir
         && Number.isSafeInteger(value.seq) && Number(value.seq) > 0) {
       return value as unknown as CodexAppControlAck;
     }
+    if ((value.type === 'interrupt' || (value.type === 'guide_queue' && typeof value.tailId === 'string' && value.tailId.length > 0 && value.tailId.length <= 256)) && isValidGeneration(value.generation)
+        && isValidChallenge(value.challenge)
+        && typeof value.requestId === 'string' && value.requestId.length > 0 && value.requestId.length <= 128
+        && Number.isSafeInteger(value.turnEpoch) && Number(value.turnEpoch) > 0) {
+      return value as unknown as CodexAppControlInterrupt | CodexAppControlGuide;
+    }
+    if (value.type === 'side-question' && isValidGeneration(value.generation) && isValidChallenge(value.challenge)
+        && typeof value.requestId === 'string' && value.requestId.length > 0 && value.requestId.length <= 128
+        && typeof value.threadId === 'string' && value.threadId.length > 0 && value.threadId.length <= 128
+        && validCodexAppSideQuestion(value.question)) return value as unknown as CodexAppControlSideQuestion;
     if (value.type === 'marker' && isValidGeneration(value.generation)
         && isValidChallenge(value.challenge)
         && Number.isSafeInteger(value.seq) && Number(value.seq) > 0
@@ -2805,8 +2848,11 @@ export function parseCodexAppControlWireRecord(line: string): CodexAppControlWir
 
 export type CodexAppControlRunnerHandshakeAction =
   | { type: 'authenticate'; challenge: string }
-  | { type: 'accepted'; challenge: string }
+  | { type: 'accepted'; challenge: string; turnInterrupt?: true }
   | { type: 'ack'; seq: number }
+  | { type: 'interrupt'; requestId: string; turnEpoch: number }
+  | { type: 'guide_queue'; requestId: string; turnEpoch: number; tailId: string }
+  | { type: 'side-question'; requestId: string; threadId: string; question: string }
   | { type: 'reject' };
 
 /**
@@ -2841,7 +2887,7 @@ export class CodexAppControlRunnerHandshake {
         && (this.expectedEndpointEpoch === undefined
           || record.endpointEpoch === this.expectedEndpointEpoch)) {
       this.phase = 'active';
-      return { type: 'accepted', challenge: record.challenge };
+      return { type: 'accepted', challenge: record.challenge, ...(record.turnInterrupt === true ? { turnInterrupt: true } : {}) };
     }
     if (this.phase === 'active'
         && record.type === 'ack'
@@ -2850,6 +2896,15 @@ export class CodexAppControlRunnerHandshake {
         && record.seq > 0
         && record.seq <= sentThrough) {
       return { type: 'ack', seq: record.seq };
+    }
+    if (this.phase === 'active' && (record.type === 'interrupt' || record.type === 'guide_queue')
+        && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
+      if (record.type === 'guide_queue') return { type: record.type, requestId: record.requestId, turnEpoch: record.turnEpoch, tailId: record.tailId };
+      return { type: 'interrupt', requestId: record.requestId, turnEpoch: record.turnEpoch };
+    }
+    if (this.phase === 'active' && record.type === 'side-question'
+        && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
+      return { type: 'side-question', requestId: record.requestId, threadId: record.threadId, question: record.question };
     }
     return { type: 'reject' };
   }
@@ -2947,6 +3002,9 @@ const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 export class CodexAppControlFinalAssembler {
   private active: CodexAppFinalAssemblyState | undefined;
 
+  constructor(private readonly maxBytes = CODEX_APP_CONTROL_FINAL_MAX_BYTES,
+    private readonly chunkBytes = CODEX_APP_CONTROL_FINAL_CHUNK_BYTES) {}
+
   accept(kind: string, payload: Record<string, unknown>): CodexAppFinalAssemblyResult {
     const isTransactionKind = kind === 'final-start' || kind === 'final-chunk' || kind === 'final-end';
     if (!isTransactionKind) {
@@ -2985,15 +3043,16 @@ export class CodexAppControlFinalAssembler {
         ? payload.index
         : -1;
       if (index !== assembly.chunks.length || index >= assembly.total
-          || typeof payload.data !== 'string' || !STRICT_BASE64_RE.test(payload.data)) {
+          || typeof payload.data !== 'string' || payload.data.length > 4 * Math.ceil(this.chunkBytes / 3)
+          || !STRICT_BASE64_RE.test(payload.data)) {
         return this.reject('invalid, duplicate, or out-of-order final chunk');
       }
       const chunk = Buffer.from(payload.data, 'base64');
-      if (chunk.length === 0 || chunk.length > CODEX_APP_CONTROL_FINAL_CHUNK_BYTES) {
+      if (chunk.length === 0 || chunk.length > this.chunkBytes) {
         return this.reject('final chunk size is invalid');
       }
       assembly.bytes += chunk.length;
-      if (assembly.bytes > CODEX_APP_CONTROL_FINAL_MAX_BYTES) {
+      if (assembly.bytes > this.maxBytes) {
         return this.reject('final transaction exceeds the byte limit');
       }
       assembly.chunks.push(chunk);

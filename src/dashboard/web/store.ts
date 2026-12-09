@@ -1,6 +1,24 @@
 // Reactive client cache + SSE consumer for the botmux dashboard SPA.
+import { isWecomSource } from './providers/registry.js';
+
 type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
+
+export interface ContentSearchMatch { snippet: string; time: number | null; rank: number }
+type ContentSearchStatus = 'loading' | 'ok' | 'not_allowed' | 'too_short' | 'unavailable';
+export interface ContentSearchSnapshot {
+  query: string;
+  status: ContentSearchStatus;
+  matches: ReadonlyMap<string, ContentSearchMatch>;
+}
+interface SessionPageResponse {
+  sessions: Session[];
+  closedCursor?: string | null;
+  closedTotal?: number;
+  contentMatches?: Array<{ sessionId: string; snippet: string; time: number | null }>;
+  contentSearch?: string;
+  wecomSessionIds?:string[];
+}
 
 export interface StoreSnapshot {
   sessions: ReadonlyMap<string, Session>;
@@ -16,19 +34,101 @@ export interface StoreSnapshot {
    *  而不是画一个永远为空的面板。false 同时覆盖「没有能力所以没请求」和「请求
    *  失败」两种情况。 */
   schedulesAvailable: boolean;
+  /** True once the first schedules snapshot attempt has committed, including an
+   * unavailable (`schedulesAvailable === false`) result. Stays true on later
+   * reconciles so an established page does not return to a loading state. */
+  schedulesReady: boolean;
   /** True once the first authoritative `/api/sessions` snapshot has been
    *  installed. UI uses it to hold a skeleton instead of flashing an empty
    *  list before the bootstrap fetch lands. Stays true forever after. */
   bootstrapped: boolean;
+  /** Remaining closed-session history, loaded only on explicit request. */
+  closedCursor: string | null;
+  closedTotal: number;
+  /** Changes only when an authoritative session snapshot replaces cached rows. */
+  sessionSnapshotVersion: number;
+  contentSearch: ReadonlyMap<string, ContentSearchSnapshot>;
 }
 
-class Store {
+/** A page read whose snapshot generation was replaced while it was in flight. */
+const STALE_PAGE = Symbol('stale_session_page');
+/** One click keeps paging past pages that add nothing new (rows already merged by
+ *  a search, a deep link or a reconnect), bounded so a click never turns into a
+ *  download of the whole archive. */
+const HISTORY_PAGES_PER_CLICK = 20;
+/** Mirrors the server's `q` bound (session-pagination.ts); longer input is cut, not rejected. */
+const SESSION_QUERY_MAX_LENGTH = 200;
+
+export function normalizeSessionSearchQuery(query: string): string {
+  return query.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\s+/g, ' ')
+    .slice(0, SESSION_QUERY_MAX_LENGTH).trim();
+}
+const NO_CONTENT_MATCHES: ReadonlyMap<string, ContentSearchMatch> = new Map();
+export function contentMatchesForQuery(
+  snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner = 'default',
+): ReadonlyMap<string, ContentSearchMatch> {
+  return contentSearchForQuery(snapshots, query, owner)?.matches ?? NO_CONTENT_MATCHES;
+}
+
+export function contentSearchForQuery(
+  snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner: string,
+): ContentSearchSnapshot | undefined {
+  const normalized = normalizeSessionSearchQuery(query);
+  const snapshot = snapshots.get(owner);
+  return normalized && snapshot?.query === normalized ? snapshot : undefined;
+}
+
+/** Merge a `session.update` patch onto a cached row, removing optional live
+ *  fields (`credits`, `contextUsage`, `runtimeMode`, `qoderAvailableCommands`)
+ *  cleanly when a patch sends explicit clear markers (`null`/`undefined`) so
+ *  stale values never linger across a session switch/reset. */
+export function mergeSessionUpdatePatch(
+  cur: Session,
+  patch: Record<string, unknown> | null | undefined,
+): Session {
+  if (!patch || typeof patch !== 'object') return cur;
+  const next: Session = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
+  }
+  return next;
+}
+
+export class Store {
+  constructor(private readonly request: (path: string) => Promise<Response> = path => fetch(path)) {}
   sessions = new Map<string, Session>();
   schedules = new Map<string, Schedule>();
   online = true;
   scheduleTimeZone = '';
   schedulesAvailable = true;
+  private schedulesReady = false;
   private bootstrapped = false;
+  private closedCursor: string | null = null;
+  private closedTotal = 0;
+  private sessionGeneration = 0;
+  private providerSessionIds: Set<string> | null = null;
+  private providerAvailabilityGeneration = 0;
+  private sessionReads = new Map<string, Promise<number | typeof STALE_PAGE>>();
+  private historyLoad: Promise<void> | null = null;
+  private sessionReadEvents = new Set<Array<{ type: string; body: Record<string, unknown> }>>();
+  /** Monotonic sequence of page reads (pagination/search/deep-link) in start order. */
+  private pageReadSeq = 0;
+  /** Per-session sequence of the page response that last arbitrated its
+   *  request-scoped `snapshotStale` flag, so an older concurrent response
+   *  resolving late cannot overwrite a newer observation for the same row. */
+  private rowFreshnessSeq = new Map<string, number>();
+  private contentRequest = 0;
+  private contentRequests = new Map<string, number>();
+  private contentSearch = new Map<string, ContentSearchSnapshot>();
   private version = 0;
   private snapshot: StoreSnapshot = {
     sessions: this.sessions,
@@ -37,7 +137,12 @@ class Store {
     version: this.version,
     scheduleTimeZone: this.scheduleTimeZone,
     schedulesAvailable: this.schedulesAvailable,
+    schedulesReady: this.schedulesReady,
     bootstrapped: false,
+    closedCursor: null,
+    closedTotal: 0,
+    sessionSnapshotVersion: 0,
+    contentSearch: this.contentSearch,
   };
   private listeners = new Set<() => void>();
   // Bot roster changes don't live in this cache (the Bot 配置 page owns its own
@@ -60,12 +165,13 @@ class Store {
    * 排程表清空并标记 {@link StoreSnapshot.schedulesAvailable} 为 false，但**会话
    * 快照照常落库**——P1-14 的整个要害就是别让排程的失败连累会话列表。
    */
-  replaceSnapshot(rows: Session[], schedules: Schedule[] | null, scheduleTimeZone?: string) {
-    this.sessions.clear();
-    for (const row of rows) this.sessions.set(row.sessionId, row);
+  replaceSnapshot(rows: Session[], schedules: Schedule[] | null, scheduleTimeZone?: string,
+    history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+    this.replaceSessionRows(rows, history);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
+    this.schedulesReady = true;
     if (scheduleTimeZone) this.scheduleTimeZone = scheduleTimeZone;
     this.bootstrapped = true;
     this.emit();
@@ -73,15 +179,242 @@ class Store {
       for (const fn of this.scheduleRunLogListeners) fn();
     }
   }
+  /** Commit the critical session list without waiting for optional schedules. */
+  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+    this.replaceSessionRows(rows, history);
+    this.bootstrapped = true;
+    this.emit();
+  }
+
+  replaceSchedulesSnapshot(schedules: Schedule[] | null, timezone?: string) {
+    this.schedules.clear();
+    for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
+    this.schedulesAvailable = schedules !== null;
+    this.schedulesReady = true;
+    if (timezone) this.scheduleTimeZone = timezone;
+    this.emit();
+    if (schedules !== null) for (const fn of this.scheduleRunLogListeners) fn();
+  }
+
+  private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+    this.sessionGeneration += 1;
+    if (Array.isArray(history?.wecomSessionIds)) { this.providerSessionIds = new Set(history.wecomSessionIds); this.providerAvailabilityGeneration++; }
+    this.closedCursor = history?.closedCursor ?? null;
+    this.closedTotal = history?.closedTotal ?? 0;
+    // A paginated snapshot only carries the newest closed rows. Older closed rows
+    // the user already paged in, searched for or deep-linked stay across a
+    // reconcile (tab back from the background, SSE watchdog) instead of vanishing
+    // mid-read; the snapshot's own rows win. A legacy full snapshot (no cursor
+    // field) is complete, so nothing is carried over.
+    const keptClosed = history?.closedCursor === undefined
+      ? []
+      : [...this.sessions.values()].filter(row => row.status === 'closed' && (!isWecomSource(row) || !Array.isArray(history?.wecomSessionIds) || history.wecomSessionIds.includes(row.sessionId)));
+    this.sessions.clear();
+    // Snapshot replacement is generation-arbitrated and installs authoritative
+    // rows; freshness ordering bookkeeping for the old map no longer applies.
+    this.rowFreshnessSeq.clear();
+    for (const row of rows) this.sessions.set(row.sessionId, row);
+    for (const row of keptClosed) {
+      if (!this.sessions.has(row.sessionId)) this.sessions.set(row.sessionId, row);
+    }
+  }
+  /**
+   * Load older closed history until at least one new row lands (or history ends).
+   * Concurrent clicks share one load. A page made stale by a snapshot replacement
+   * is retried once against the new snapshot instead of silently doing nothing.
+   */
+  loadMoreClosedSessions(): Promise<void> {
+    if (this.closedCursor === null) return Promise.resolve();
+    this.historyLoad ??= (async () => {
+      for (let page = 0; page < HISTORY_PAGES_PER_CLICK; page += 1) {
+        const added = await this.readCurrent(() => (
+          this.closedCursor === null
+            ? null
+            : `/api/sessions?view=closed&cursor=${encodeURIComponent(this.closedCursor)}`
+        ), true);
+        if (added === null || added > 0 || this.closedCursor === null) return;
+      }
+    })().finally(() => { this.historyLoad = null; });
+    return this.historyLoad;
+  }
+
+  /** Resolve a deep link without downloading the entire session archive. */
+  ensureSession(sessionId: string): Promise<void> {
+    if (this.sessions.has(sessionId)) return Promise.resolve();
+    return this.readCurrent(() => (
+      this.sessions.has(sessionId)
+        ? null
+        : `/api/sessions?view=single&sessionId=${encodeURIComponent(sessionId)}`
+    ), false).then(() => undefined);
+  }
+
+  /**
+   * ⌘K / Workbench keyword search: merge older closed sessions matching `query`
+   * (server-side, over the whole closed archive) so the caller's own matcher can
+   * rank them. Skipped when the browser already holds every closed row.
+   */
+  searchClosedSessions(query: string): Promise<void> {
+    // The server rejects control characters and over-long queries; cut instead of failing.
+    const q = normalizeSessionSearchQuery(query);
+    if (!q) return Promise.resolve();
+    // closedCursor null = every closed row is already in the browser: nothing to ask for.
+    return this.readCurrent(() => (
+      this.closedCursor === null ? null : `/api/sessions?view=closed&q=${encodeURIComponent(q)}`
+    ), false).then(() => undefined);
+  }
+
+  /** Content can belong to active rows too; never gate it on the history cursor.
+   * Each mounted consumer owns an independent query generation and snapshot. */
+  searchContent(query: string, owner = 'default'): Promise<void> {
+    const q = normalizeSessionSearchQuery(query);
+    const request = ++this.contentRequest;
+    this.contentRequests.set(owner,request);
+    this.setContentSearch(owner, { query: q, status: 'loading', matches: NO_CONTENT_MATCHES });
+    this.emit();
+    if (!q) return Promise.resolve();
+    const noteUnavailable = () => {
+      if (this.contentRequests.get(owner) !== request) return;
+      this.setContentSearch(owner, { query: q, status: 'unavailable', matches: NO_CONTENT_MATCHES });
+      this.emit();
+    };
+    return this.readCurrent(() => this.contentRequests.get(owner) === request
+      ? `/api/sessions?view=content&q=${encodeURIComponent(q)}` : null, false, page => {
+      if (this.contentRequests.get(owner) !== request) return false;
+      const matches = new Map<string, ContentSearchMatch>();
+      let status: ContentSearchStatus = 'unavailable';
+      if (page.contentSearch === 'ok' && Array.isArray(page.contentMatches)) {
+        status = 'ok';
+        for (const [rank, match] of page.contentMatches.entries()) {
+          if (!match || typeof match.sessionId !== 'string' || typeof match.snippet !== 'string') continue;
+          matches.set(match.sessionId, { snippet: match.snippet, time: match.time, rank });
+        }
+      } else if (page.contentSearch === 'not_allowed' || page.contentSearch === 'too_short') {
+        status = page.contentSearch;
+      }
+      this.setContentSearch(owner, { query: q, status, matches });
+      return true;
+    }, `${owner}:${request}`).then(result => {
+      if (result === null) noteUnavailable();
+    }).catch(noteUnavailable);
+  }
+
+  private setContentSearch(owner: string, result: ContentSearchSnapshot): void {
+    // Search surfaces memoize matches by this map's identity.
+    this.contentSearch = new Map(this.contentSearch).set(owner, result);
+  }
+
+  /** Read one page; when a snapshot replacement made it stale, retry once against
+   *  the new snapshot. Resolves to the number of rows added, or null when there is
+   *  nothing left to read or the retry went stale too. */
+  private async readCurrent(
+    path: () => string | null, history: boolean,
+    accept?: (page: SessionPageResponse) => boolean, dedupKey = '',
+  ): Promise<number | null> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const next = path();
+      if (next === null) return null;
+      const result = await this.readSessionPage(next, history, accept, dedupKey);
+      if (result !== STALE_PAGE) return result;
+    }
+    return null;
+  }
+
+  /** Merge missing rows, replay racing session events, and discard responses from an older snapshot. */
+  private readSessionPage(
+    path: string, history: boolean, accept?: (page: SessionPageResponse) => boolean, dedupKey = '',
+  ): Promise<number | typeof STALE_PAGE> {
+    const generation = this.sessionGeneration;
+    const providerGeneration = this.providerAvailabilityGeneration;
+    const key = `${generation}:${path}:${dedupKey}`;
+    const existing = this.sessionReads.get(key);
+    if (existing) return existing;
+    const events: Array<{ type: string; body: Record<string, unknown> }> = [];
+    this.sessionReadEvents.add(events);
+    // Sequence at request START (not application time): concurrent page reads
+    // may resolve out of order, and the earlier-started response is the older
+    // freshness observation even if it lands last.
+    const pageSeq = ++this.pageReadSeq;
+    const request = (async (): Promise<number | typeof STALE_PAGE> => {
+      const response = await this.request(path);
+      if (!response.ok) throw new Error('session_page_unavailable');
+      const page: SessionPageResponse = await response.json();
+      if (!Array.isArray(page.sessions)) throw new Error('invalid_session_page');
+      if (generation !== this.sessionGeneration || (accept && !accept(page))) return STALE_PAGE;
+      // A current history page may discover a newly added source. Never let an
+      // older in-flight page override a newer provider deletion snapshot.
+      if (providerGeneration === this.providerAvailabilityGeneration && Array.isArray(page.wecomSessionIds)) {
+        this.providerSessionIds = new Set(page.wecomSessionIds); this.providerAvailabilityGeneration++;
+        for (const [id,row] of this.sessions) {
+          if (isWecomSource(row) && !this.providerSessionIds.has(id)) {
+            this.sessions.delete(id);
+            this.rowFreshnessSeq.delete(id);
+          }
+        }
+      }
+      const added = new Set<string>();
+      for (const row of page.sessions) {
+        if (isWecomSource(row) && this.providerSessionIds && !this.providerSessionIds.has(row.sessionId)) continue;
+        const current = this.sessions.get(row.sessionId);
+        if (!current) {
+          this.sessions.set(row.sessionId, row);
+          added.add(row.sessionId);
+          this.rowFreshnessSeq.set(row.sessionId, pageSeq);
+        } else {
+          // Arbitrate the request-scoped snapshotStale flag per row by request
+          // start sequence: an older concurrent response may still add rows and
+          // its merge keeps SSE-updated fields, but it must not overwrite a
+          // newer response's marker for a row the newer response covered.
+          const appliedSeq = this.rowFreshnessSeq.get(row.sessionId) ?? 0;
+          if (pageSeq >= appliedSeq) {
+            if (current.snapshotStale !== row.snapshotStale) {
+              // A page can revisit a row already advanced by SSE. Only the
+              // request-scoped freshness belongs to this snapshot.
+              this.sessions.set(row.sessionId, { ...current, snapshotStale: row.snapshotStale });
+            }
+            this.rowFreshnessSeq.set(row.sessionId, pageSeq);
+          }
+        }
+      }
+      this.sessionReadEvents.delete(events);
+      for (const event of events) {
+        if (typeof event.body.sessionId === 'string' && added.has(event.body.sessionId)) {
+          this.applySse(event.type, event.body);
+        }
+      }
+      if (history) {
+        this.closedCursor = page.closedCursor ?? null;
+        this.closedTotal = page.closedTotal ?? this.closedTotal;
+      }
+      this.emit();
+      return added.size;
+    })().finally(() => {
+      this.sessionReadEvents.delete(events);
+      this.sessionReads.delete(key);
+    });
+    this.sessionReads.set(key, request);
+    return request;
+  }
+
   applySse(type: string, body: any) {
+    if (type.startsWith('session.')) {
+      for (const events of this.sessionReadEvents) events.push({ type, body });
+    }
     if (type === 'session.spawned') {
       this.sessions.set(body.session.sessionId, body.session);
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, ...body.patch });
+      if (cur) this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, status: 'closed' });
+      if (cur) {
+        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
+          status: 'closed',
+          queuedActivationPending: null,
+          queuedActivationTailCount: null,
+          runtimeMode: null,
+          qoderAvailableCommands: null,
+        }));
+      }
     } else if (type === 'schedule.created') {
       this.schedules.set(body.schedule.id, body.schedule);
     } else if (type === 'schedule.updated') {
@@ -108,6 +441,58 @@ class Store {
     }
     this.emit();
   }
+  /**
+   * Bot 改名后把缓存里会话/排程行的 botName 换成当前名（按 larkAppId 现查）。
+   * 行里的 botName 是快照：session.update 不带它，不改写的话直接读 row.botName 的
+   * 渲染点（工作台分组/搜索/信息栏等）会一直显示旧名。只动内存缓存，不回写服务端。
+   * 有变化才 emit，让按 version 记忆的派生数据重算。
+   */
+  relabelBots(nameOf: (larkAppId: string) => string | undefined): boolean {
+    let changed = false;
+    const relabel = <T extends Record<string, any>>(map: Map<string, T>) => {
+      for (const [key, row] of map) {
+        const appId = typeof row.larkAppId === 'string' ? row.larkAppId : '';
+        const name = appId ? nameOf(appId) : undefined;
+        if (name && row.botName !== name) {
+          map.set(key, { ...row, botName: name });
+          changed = true;
+        }
+      }
+    };
+    relabel(this.sessions);
+    relabel(this.schedules);
+    if (changed) this.emit();
+    return changed;
+  }
+  /**
+   * Replace the separately read native-provider rows without overwriting Lark SSE updates.
+   * With `allIds` (a complete read) every open provider row is replaced and closed ones
+   * not listed are dropped; without it nothing is deleted.
+   */
+  replaceProviderRows(rows: Session[], allIds?: readonly string[]): void {
+    const available = allIds ? new Set(allIds) : undefined;
+    if (available) {
+      this.providerSessionIds = available;
+      this.providerAvailabilityGeneration++;
+      for (const [id, row] of this.sessions) {
+        if (isWecomSource(row) && (!available.has(id) || row.status !== 'closed')) this.sessions.delete(id);
+      }
+    }
+    for (const row of rows) {
+      if (isWecomSource(row) && (!available || available.has(row.sessionId))) this.sessions.set(row.sessionId, row);
+    }
+    this.emit();
+  }
+
+  /** 缓存里是否有、或最近一次完整快照里是否列出了 provider 会话。 */
+  hasProviderSessions(): boolean {
+    if (this.providerSessionIds && this.providerSessionIds.size > 0) return true;
+    for (const row of this.sessions.values()) {
+      if (isWecomSource(row)) return true;
+    }
+    return false;
+  }
+
   onBotsChanged(fn: () => void) { this.botsListeners.add(fn); return () => this.botsListeners.delete(fn); }
   onScheduleRunLogsChanged(fn: (taskId?: string) => void) {
     this.scheduleRunLogListeners.add(fn);
@@ -127,7 +512,12 @@ class Store {
       version: this.version,
       scheduleTimeZone: this.scheduleTimeZone,
       schedulesAvailable: this.schedulesAvailable,
+      schedulesReady: this.schedulesReady,
       bootstrapped: this.bootstrapped,
+      closedCursor: this.closedCursor,
+      closedTotal: this.closedTotal,
+      sessionSnapshotVersion: this.sessionGeneration,
+      contentSearch: this.contentSearch,
     };
     for (const fn of this.listeners) fn();
   }
@@ -148,7 +538,24 @@ export interface DashboardBootstrapOptions {
    * 快照**——那条容错在 {@link fetchSchedulesSnapshot} 里兜底。
    */
   canReadSchedules?: () => boolean;
+  /** 本次身份能否读到 provider（企业微信）会话；不给就从不读 provider 会话。 */
+  canReadProviderSessions?: () => boolean;
+  /**
+   * 每份看板快照（启动、对齐）和每次企业微信会话读取落库之后回调一次，供名册读取其中的
+   * 附加字段（`wecomConnectionCount`）。
+   */
+  onSessionSnapshot?: (body: Record<string, unknown>) => void;
+  /** Board-only discovery; a WeCom session response says nothing about DingTalk. */
+  onBoardSnapshot?: (body: Record<string, unknown>) => void;
 }
+
+/**
+ * 服务端有企业微信会话变化时，只往本机管理身份的 `/events` 推这个不带数据的提示帧
+ * （dashboard/wecom/session-observer.ts 的 WECOM_SESSIONS_HINT_EVENT），浏览器收到后
+ * 读一次 {@link WECOM_SESSIONS_PATH}。前端不能 import 服务端模块，两边的名字靠测试对齐。
+ */
+const WECOM_SESSIONS_HINT = 'wecom.sessions.changed';
+const WECOM_SESSIONS_PATH = '/api/wecom/sessions';
 
 interface SchedulesSnapshot {
   schedules: Schedule[];
@@ -180,30 +587,45 @@ async function fetchSchedulesSnapshot(): Promise<SchedulesSnapshot | null> {
   }
 }
 
+// ─── `/events` 的连接寿命 ─────────────────────────────────────────────────────
+//
+// 经中心化平台访问时，浏览器↔平台目前只协商到 HTTP/1.1，浏览器对同一 host 最多并发
+// 6 条连接，而同一台机器的所有标签页共用一个机器子域。每个标签页常驻一条
+// `/events`，开到第 7 个页面，它的 HTML / API 就全在浏览器里排队——表现为「新开的
+// dashboard 连不上，关掉旧页才好」。下面两条规则让一个标签页只在「流确实活着、
+// 确实有人在看」时才占着这条连接。
+
+/**
+ * 服务端每 15s 推一帧 `heartbeat`（dashboard.ts 的 `/events`）。OPEN 状态下连续
+ * 这么久一帧都没有，就是僵尸流：连接还挂着，上游早没了。典型来源是 daemon 重启时
+ * 平台反代没把上游中断传给浏览器——EventSource 自己看不出来，永远不会重连，页面
+ * 停在旧数据上，还白占一条连接。
+ */
+export const SSE_STALE_MS = 45_000;
+const SSE_WATCHDOG_TICK_MS = 5_000;
+/** 标签页在后台待满这么久就关掉 `/events`；回到前台立即重连并重拉快照。 */
+export const SSE_HIDDEN_SUSPEND_MS = 60_000;
+/** `EventSource.OPEN`。不读静态常量，测试替身不必实现它。 */
+const EVENT_SOURCE_OPEN = 1;
+
 export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   const canReadSchedules = options.canReadSchedules ?? (() => true);
   // Establish SSE before fetching snapshots, then buffer events while each
   // authoritative snapshot is installed.
   const buffered: Array<{ type: string; body: any }> = [];
   let snapshotReady = false;
-  const es = new EventSource('/events');
+  let sessionsReady = false;
   const types = [
     'session.spawned', 'session.update', 'session.exited',
     'schedule.created', 'schedule.updated', 'schedule.deleted',
-    'schedule.fired', 'schedule.timezone', 'bots.changed', 'heartbeat',
+    'schedule.fired', 'schedule.timezone', 'bots.changed', 'bots.roster', 'heartbeat',
+    WECOM_SESSIONS_HINT,
   ];
-  for (const type of types) {
-    es.addEventListener(type, e => {
-      try {
-        const data = JSON.parse((e as MessageEvent).data);
-        const body = data.body ?? data;
-        if (snapshotReady) store.applySse(type, body);
-        else buffered.push({ type, body });
-      } catch { /* skip malformed */ }
-    });
-  }
 
   let syncInFlight: Promise<void> | null = null;
+  // 企业微信会话读取（见 readProviderSessions）：在途的那一次，以及在途期间又来了提示。
+  let providerRead: Promise<void> | null = null;
+  let providerReadWanted = false;
   let requestedReconcile = 0;
   let completedReconcile = 0;
   const reconcileSnapshot = (): Promise<void> => {
@@ -213,22 +635,35 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       while (completedReconcile < requestedReconcile) {
         const generation = requestedReconcile;
         snapshotReady = false;
+        sessionsReady = false;
         try {
           // 会话快照是**必需**资源：它失败仍然让 bootstrap reject，EventSource
           // 保持打开、下一次 open 重试（见文件末尾注释与对应测试）。排程是**可选**
           // 资源：拿不到只是这一块降级，绝不能反过来吃掉会话快照。
-          const [s, sch] = await Promise.all([
-            fetch('/api/sessions').then(r => r.json()),
-            canReadSchedules() ? fetchSchedulesSnapshot() : Promise.resolve(null),
-          ]);
-          store.replaceSnapshot(
-            s.sessions ?? [],
-            sch ? sch.schedules : null,
-            sch?.timezone,
-          );
+          const sessions = fetch('/api/sessions?view=board');
+          const schedules = canReadSchedules() ? fetchSchedulesSnapshot() : Promise.resolve(null);
+          const response = await sessions;
+          if (!response.ok) throw new Error('session_snapshot_unavailable');
+          const s = await response.json();
+          store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          options.onBoardSnapshot?.(s);
+          options.onSessionSnapshot?.(s);
+          sessionsReady = true;
+          // Session events must remain live even while an optional schedule
+          // response hangs. Keep schedule events buffered until its own snapshot
+          // lands, so a late snapshot cannot overwrite a newer SSE update.
+          const scheduleEvents = [];
+          for (const event of buffered.splice(0)) {
+            if (event.type.startsWith('schedule.')) scheduleEvents.push(event);
+            else store.applySse(event.type, event.body);
+          }
+          buffered.push(...scheduleEvents);
+          const sch = await schedules;
+          store.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
           completedReconcile = generation;
         } finally {
           snapshotReady = true;
+          sessionsReady = true;
           for (const event of buffered.splice(0)) {
             store.applySse(event.type, event.body);
           }
@@ -236,23 +671,192 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       }
     })().finally(() => {
       syncInFlight = null;
+      // 对齐期间到达的企业微信提示等快照落库之后再读（见 readProviderSessions）。
+      if (providerReadWanted) readProviderSessions();
     });
     return syncInFlight;
   };
 
-  es.onerror = () => store.setOnline(false);
-  es.onopen = () => {
-    store.setOnline(true);
-    // Reconcile on EVERY open, first one included. Constructing an EventSource
-    // does not mean the server-side listener exists yet, so a snapshot taken
-    // before this point can miss whatever happened in that window; a reconnect
-    // can additionally miss deletes, which only a fresh snapshot converges.
-    // reconcileSnapshot coalesces, so overlapping calls collapse into one extra
-    // round instead of a fetch per event.
-    void reconcileSnapshot().catch(() => {
-      // The live stream remains useful; the next open retries the snapshot.
+  // 企业微信会话不在 `/events` 里：服务端只给本机管理身份的流推一个不带数据的提示帧，收到后
+  // 经 REST 读一次，能不能读由那条接口把关。读取在途时又来提示，结束后再读一次，不并发、不丢
+  // 最后一次；全量对齐在途时等它落库之后再读，免得对齐里较早取的看板快照盖掉较新的企业微信行。
+  // 断线期间漏掉的提示由每次重连的全量对齐补上。纯飞书部署收不到提示帧，这里一次都不会走到。
+  const readProviderSessions = (): void => {
+    const canRead = options.canReadProviderSessions;
+    if (!canRead?.()) return;
+    providerReadWanted = true;
+    if (providerRead || syncInFlight) return;
+    providerRead = (async () => {
+      while (providerReadWanted && !syncInFlight) {
+        providerReadWanted = false;
+        try {
+          const response = await fetch(WECOM_SESSIONS_PATH);
+          if (!response.ok) continue;
+          const body = await response.json();
+          if (!canRead() || !Array.isArray(body?.sessions)) continue;
+          const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
+          store.replaceProviderRows(body.sessions, providerIds);
+          options.onSessionSnapshot?.(body);
+        } catch {
+          // 下一次提示或对齐会再读。
+        }
+      }
+    })().finally(() => {
+      providerRead = null;
     });
   };
+
+  // 当前这条流及其活性记录；后台挂起期间为 null。流被替换后，旧流迟到的回调一律按
+  // `live !== stream` 丢弃，免得已关掉的连接再改在线状态、往 store 里写帧。
+  interface LiveStream {
+    source: EventSource;
+    /** 恢复出来的连接（看门狗判死 / 回到前台 / EventSource 原生重试），区别于页面打开时的首连。 */
+    recovery: boolean;
+    opened: boolean;
+    lastFrameAt: number;
+    lastHeartbeat: { ts: number; at: number } | null;
+    /**
+     * 看门狗只守**已证明逐帧实时**的流。判据是 dashboard 自己的相邻两帧心跳：到达间隔
+     * 与服务端时间戳间隔相当，才说明链路在逐帧转发。缓冲型反代要么一帧不给（永不上岗），
+     * 要么攒一批一起放——同一批里相邻心跳到达间隔≈0、时间戳却差 15s，判为非实时并撤岗，
+     * 批次之间的静默就不会被当成僵尸。每条流各自重新证明，不继承上一条的结论：换了一条
+     * 连接，链路行为未必相同。
+     */
+    realtime: boolean;
+  }
+  let live: LiveStream | null = null;
+  // 最近一次得知的 Bot 名册摘要（`bots.roster` / `bots.changed` 带来）；null = 还没收到过。
+  let rosterDigest: string | null = null;
+
+  const deliver = (type: string, body: any): void => {
+    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) store.applySse(type, body);
+    else buffered.push({ type, body });
+  };
+
+  const onFrame = (stream: LiveStream, type: string, body: any): void => {
+    if (type === WECOM_SESSIONS_HINT) {
+      readProviderSessions();
+      return;
+    }
+    if (type === 'heartbeat') {
+      // 只看 dashboard 自己的心跳：daemon 的心跳也经 aggregator 转发进来，几条挤在同一刻
+      // 到达很正常，拿它们比节奏会把实时链路误判成「攒批」。
+      const ts = body?.ts;
+      if (body?.source === 'dashboard' && typeof ts === 'number') {
+        const at = Date.now();
+        const prev = stream.lastHeartbeat;
+        if (prev && ts > prev.ts) stream.realtime = (at - prev.at) * 2 >= ts - prev.ts;
+        stream.lastHeartbeat = { ts, at };
+      }
+    } else if (type === 'bots.roster') {
+      // 服务端每次建流先推一份对账摘要（phase: connect）。Bot 名册不在快照里，断线 /
+      // 后台挂起期间漏掉的 `bots.changed` 只能靠比对它补发；没变就不发——Bot 配置页重拉
+      // 会卸掉编辑器、丢掉未保存的草稿。恢复时手里还没有基线（首份摘要没赶在断开前到达），
+      // 就当它变了。连接期间的 live 摘要只同步基线，不触发刷新。
+      const digest = body?.digest;
+      if (typeof digest !== 'string') return;
+      const changed = body?.phase === 'connect'
+        && (rosterDigest === null ? stream.recovery : digest !== rosterDigest);
+      rosterDigest = digest;
+      if (changed) deliver('bots.changed', body);
+      return;
+    } else if (type === 'bots.changed' && typeof body?.digest === 'string') {
+      rosterDigest = body.digest;
+    }
+    deliver(type, body);
+  };
+
+  const connect = (recovery: boolean): void => {
+    const source = new EventSource('/events');
+    const stream: LiveStream = {
+      source, recovery, opened: false, lastFrameAt: Date.now(), lastHeartbeat: null, realtime: false,
+    };
+    live = stream;
+    for (const type of types) {
+      source.addEventListener(type, e => {
+        if (live !== stream) return;
+        stream.lastFrameAt = Date.now();
+        try {
+          const data = JSON.parse((e as MessageEvent).data);
+          onFrame(stream, type, data.body ?? data);
+        } catch { /* skip malformed */ }
+      });
+    }
+    source.onerror = () => {
+      if (live === stream) store.setOnline(false);
+    };
+    source.onopen = () => {
+      if (live !== stream) return;
+      // EventSource 原生重试复用同一个对象、再触发一次 open：这是一次新的 HTTP 响应，
+      // 活性证据得从头来过，不能拿上一次响应的心跳当证明；名册补发也按恢复处理。
+      if (stream.opened) stream.recovery = true;
+      stream.opened = true;
+      stream.realtime = false;
+      stream.lastHeartbeat = null;
+      stream.lastFrameAt = Date.now();
+      store.setOnline(true);
+      // Reconcile on EVERY open, first one included. Constructing an EventSource
+      // does not mean the server-side listener exists yet, so a snapshot taken
+      // before this point can miss whatever happened in that window; a reconnect
+      // can additionally miss deletes, which only a fresh snapshot converges.
+      // reconcileSnapshot coalesces, so overlapping calls collapse into one extra
+      // round instead of a fetch per event.
+      void reconcileSnapshot().catch(() => {
+        // The live stream remains useful; the next open retries the snapshot.
+      });
+    };
+  };
+  const disconnect = (): void => {
+    const stream = live;
+    live = null;
+    stream?.source.close();
+  };
+  // 重新建流（看门狗判死 / 回到前台）。快照不等新流 open：缓冲型反代可以把 open 一直
+  // 压着，挂起或僵尸期间漏掉的变化得马上补拉；open 之后那一轮对齐照旧，兜住订阅建立
+  // 之前的竞态。
+  const reconnect = (): void => {
+    connect(true);
+    void reconcileSnapshot().catch(() => {
+      // The next open retries the snapshot.
+    });
+  };
+
+  connect(false);
+
+  setInterval(() => {
+    const stream = live;
+    if (!stream || !stream.realtime || stream.source.readyState !== EVENT_SOURCE_OPEN) return;
+    if (Date.now() - stream.lastFrameAt < SSE_STALE_MS) return;
+    // close() 会中止那条挂死的请求、把连接还给浏览器。
+    disconnect();
+    store.setOnline(false);
+    reconnect();
+  }, SSE_WATCHDOG_TICK_MS);
+
+  if (typeof document !== 'undefined') {
+    let suspendTimer: ReturnType<typeof setTimeout> | null = null;
+    const onVisibilityChange = (): void => {
+      if (document.hidden) {
+        if (live && !suspendTimer) {
+          suspendTimer = setTimeout(() => {
+            suspendTimer = null;
+            // 挂起是主动的，不翻 online：后台页没人看，回前台立刻重连，翻了
+            // 只会在切回来的那一下闪一次「离线」。重连失败自有 onerror 去翻。
+            if (document.hidden) disconnect();
+          }, SSE_HIDDEN_SUSPEND_MS);
+        }
+        return;
+      }
+      if (suspendTimer) {
+        clearTimeout(suspendTimer);
+        suspendTimer = null;
+      }
+      if (!live) reconnect();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    // 在后台打开的标签页（中键 / 恢复会话）同样要计时。
+    onVisibilityChange();
+  }
 
   // Never gate the first snapshot on `onopen`: a buffering reverse proxy can
   // delay the stream indefinitely, and a board with slightly stale rows beats

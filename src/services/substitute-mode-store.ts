@@ -1,6 +1,7 @@
 import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { normalizeSubstituteMode } from './substitute-mode-normalize.js';
+import { isValidPluginId } from '../core/plugins/ids.js';
 
 export { normalizeSubstituteMode };
 
@@ -34,13 +35,32 @@ export async function updateBotSubstituteMode(
     return { ok: false, reason: 'targets_required' };
   }
 
+  // 意图判定插件选择：缺省/空串表示不接插件（清回默认）；非空必须通过与
+  // bots.json 解析同一道 isValidPluginId 校验，拒绝伪造 id 落盘。
+  const intentPlugin = typeof rec.substituteIntentPlugin === 'string' ? rec.substituteIntentPlugin.trim() : undefined;
+  if (intentPlugin !== undefined && intentPlugin !== '' && !isValidPluginId(intentPlugin)) {
+    return { ok: false, reason: 'invalid_substitute_intent_plugin' };
+  }
+  const topicSessions = rec.substituteTopicSessions;
+
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
     if (normalized) entry.substituteMode = normalized;
     else delete entry.substituteMode;
+    if (intentPlugin !== undefined) {
+      if (intentPlugin === '') delete entry.substituteIntentPlugin;
+      else entry.substituteIntentPlugin = intentPlugin;
+    }
+    if (topicSessions !== undefined) {
+      // 只持久化显式 true；false/其它值清掉，保持「等于默认值不写盘」。
+      if (topicSessions === true) entry.substituteTopicSessions = true;
+      else delete entry.substituteTopicSessions;
+    }
     return { write: true, result: normalized ?? null };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   bot.config.substituteMode = r.result ?? undefined;
+  if (intentPlugin !== undefined) bot.config.substituteIntentPlugin = intentPlugin || undefined;
+  if (topicSessions !== undefined) bot.config.substituteTopicSessions = topicSessions === true ? true : undefined;
   return { ok: true, substituteMode: r.result };
 }
 
@@ -52,6 +72,7 @@ export interface SubstituteTargetResolution {
   /** What the user typed (email / ou_ / on_ / u_ — trimmed). */
   input: string;
   ok: boolean;
+  appId?: string;
   openId?: string;
   name?: string;
   avatarUrl?: string;
@@ -79,7 +100,7 @@ export interface SubstituteResolveDeps {
   >;
 }
 
-type RawTarget = { openId?: string; userId?: string; unionId?: string; email?: string; name?: string };
+type RawTarget = { appId?: unknown; openId?: string; userId?: string; unionId?: string; email?: string; name?: string };
 
 /**
  * Resolve dashboard-submitted targets into runtime-matchable ones: every
@@ -95,7 +116,7 @@ export async function resolveSubstituteTargets(
   larkAppId: string,
   rawTargets: unknown,
   deps: SubstituteResolveDeps,
-): Promise<{ targets: SubstituteTarget[]; resolution: SubstituteTargetResolution[] }> {
+): Promise<{ targets: SubstituteTarget[]; resolution: SubstituteTargetResolution[]; invalidAppId: boolean }> {
   const list: RawTarget[] = Array.isArray(rawTargets)
     ? rawTargets.filter((t): t is RawTarget => !!t && typeof t === 'object' && !Array.isArray(t))
     : [];
@@ -103,10 +124,10 @@ export async function resolveSubstituteTargets(
   // The single identifier we resolve per target, preferring the most stable id.
   const inputs = list.map(t => ({
     t,
-    raw: String(t.openId ?? t.unionId ?? t.email ?? t.userId ?? '').trim(),
+    raw: String(t.appId ?? t.openId ?? t.unionId ?? t.email ?? t.userId ?? '').trim(),
   }));
 
-  const rawList = inputs.map(i => i.raw).filter(Boolean);
+  const rawList = inputs.filter(i => i.t.appId === undefined).map(i => i.raw).filter(Boolean);
   let map = new Map<string, string>();
   let resolveErrored = false;
   if (rawList.length) {
@@ -120,9 +141,24 @@ export async function resolveSubstituteTargets(
   const targets: SubstituteTarget[] = [];
   const resolution: SubstituteTargetResolution[] = [];
   const seen = new Set<string>();
+  let invalidAppId = false;
 
   for (const { t, raw } of inputs) {
-    if (!raw) continue;
+    if (!raw && t.appId === undefined) continue;
+    if (t.appId !== undefined) {
+      const appId = raw.toLowerCase();
+      if (typeof t.appId !== 'string' || !/^cli_[a-z0-9]+$/.test(appId)) {
+        invalidAppId = true;
+        resolution.push({ input: raw, ok: false, reason: 'unresolvable' });
+        continue;
+      }
+      resolution.push({ input: raw, ok: true, appId, name: t.name });
+      if (!seen.has(appId)) {
+        seen.add(appId);
+        targets.push({ appId, ...(t.name ? { name: t.name } : {}) });
+      }
+      continue;
+    }
     const isRawOpenId = !!t.openId;
     const openId = map.get(raw) ?? (t.openId && map.has(t.openId) ? map.get(t.openId) : undefined);
 
@@ -169,5 +205,5 @@ export async function resolveSubstituteTargets(
     }
   }
 
-  return { targets, resolution };
+  return { targets, resolution, invalidAppId };
 }

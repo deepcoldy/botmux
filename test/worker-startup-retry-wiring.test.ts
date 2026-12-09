@@ -77,6 +77,7 @@ vi.mock('../src/services/session-lifecycle-hooks.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),
@@ -120,6 +121,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 import { initWorkerPool, __testOnly_setupWorkerHandlers, restartCounts } from '../src/core/worker-pool.js';
 import { MAX_STARTUP_AUTO_RETRIES } from '../src/core/worker-startup-retry.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { logger } from '../src/utils/logger.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function makeFakeWorker() {
@@ -270,7 +272,7 @@ describe("worker-pool 'error' transient self-heal wiring", () => {
       'text',
       'app_test',
       undefined,
-      undefined,
+      { sourceSessionId: 'sid-budget' },
     );
   });
 
@@ -288,6 +290,21 @@ describe("worker-pool 'error' transient self-heal wiring", () => {
 
     expect(ds.startupAutoRetry).toBeUndefined();
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('the failure notice names the session and where its daemon log is', async () => {
+    vi.stubEnv('BOTMUX_BOT_INDEX', '42');
+    try {
+      const ds = makeDs('feedface-0000-4000-8000-000000000001', makeFakeWorker());
+      await failOnce(ds, '启动命令过长，被 tmux 拒绝（tmux：command too long，本次 16812 字节，tmux 单条命令上限 16364 字节）');
+      expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+      const notice = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
+      expect(notice).toContain('启动命令过长，被 tmux 拒绝');
+      expect(notice).toContain('feedface');
+      expect(notice).toContain('~/.botmux/logs/daemon-42-*.log');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('does not double-notify via the pre-ready exit guard once a retry is scheduled', async () => {
@@ -345,5 +362,98 @@ describe("worker-pool 'error' transient self-heal wiring", () => {
     await vi.advanceTimersByTimeAsync(300_000);
     expect(ds.worker).toBe(revived);
     expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('worker-pool startup failure × suppressRecoveryCard', () => {
+  const DETERMINISTIC_REASON = 'spawn codex ENOENT';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    restartCounts.clear();
+    initWorkerPool({
+      sessionReply: sessionReplyMock,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    } as any);
+  });
+
+  it('suppresses the startup-failure card in recovery mode but still logs (daemon-restart restore)', async () => {
+    const ds = makeDs('sid-recovery-suppressed', makeFakeWorker());
+    ds.suppressRecoveryCard = true;
+    const worker = makeFakeWorker();
+    ds.worker = worker;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'error', message: DETERMINISTIC_REASON });
+    await flush();
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('suppressRecoveryCard'));
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(DETERMINISTIC_REASON));
+  });
+
+  it('suppresses a turn-carrying startup failure in recovery mode too (guard precedes turn handling)', async () => {
+    const ds = makeDs('sid-recovery-turn', makeFakeWorker());
+    ds.suppressRecoveryCard = true;
+    const worker = makeFakeWorker();
+    ds.worker = worker;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', {
+      type: 'error',
+      message: DETERMINISTIC_REASON,
+      turnId: 'turn-recovery-1',
+      dispatchAttempt: 1,
+    });
+    await flush();
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('suppressRecoveryCard'));
+  });
+
+  it('posts the startup-failure card when suppressRecoveryCard is off (regression guard)', async () => {
+    const ds = makeDs('sid-recovery-off', makeFakeWorker());
+    const worker = makeFakeWorker();
+    ds.worker = worker;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'error', message: DETERMINISTIC_REASON });
+    await flush();
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(sessionReplyMock).toHaveBeenCalledWith(
+      'om_root',
+      expect.stringContaining(DETERMINISTIC_REASON),
+      'text',
+      'app_test',
+      undefined,
+      { sourceSessionId: 'sid-recovery-off' },
+    );
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('suppressRecoveryCard'));
+  });
+
+  it('does not permanently mute the session: a failure after the flag clears still notifies', async () => {
+    const ds = makeDs('sid-recovery-transient', makeFakeWorker());
+    ds.suppressRecoveryCard = true;
+    const worker = makeFakeWorker();
+    ds.worker = worker;
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'error', message: DETERMINISTIC_REASON });
+    await flush();
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+
+    ds.suppressRecoveryCard = undefined;
+    worker.emit('message', { type: 'error', message: DETERMINISTIC_REASON });
+    await flush();
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(sessionReplyMock).toHaveBeenCalledWith(
+      'om_root',
+      expect.stringContaining(DETERMINISTIC_REASON),
+      'text',
+      'app_test',
+      undefined,
+      { sourceSessionId: 'sid-recovery-transient' },
+    );
   });
 });

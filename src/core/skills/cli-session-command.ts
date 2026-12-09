@@ -1,7 +1,11 @@
-import { readSessionSkillManifest } from './manifest-store.js';
+import { readSessionSkillManifest, SkillManifestReadError, SkillManifestParseError } from './manifest-store.js';
 import { listSkillResources, readSkillEntrypoint, readSkillResource } from './resource-reader.js';
-import { builtinSkillContent, builtinSkillEntries } from '../../skills/injection-mode.js';
+import { extractLegacySourcePathCandidates, isSafeRedactionCandidate, mergeRedactionCandidates } from './source-health.js';
+import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSession } from '../../skills/injection-mode.js';
+import type { SessionSkillManifest, SkillDiagnostic, SkillSource } from './types.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
+import { workflowSessionKind } from '../../workflows/session-kind.js';
+import { findActiveSessionIdByCliSessionId } from '../../services/session-store.js';
 
 export interface SkillCommandResult {
   code: number;
@@ -13,19 +17,619 @@ function sessionIdFromEnv(env: Record<string, string | undefined>): string | und
   return env.BOTMUX_SESSION_ID;
 }
 
-/** name\tdescription lines for the built-in botmux bridge skills — the ones the
- *  `prompt`-mode catalog advertises, so `botmux skill list` stays consistent
- *  with what the model was told even when there is no user-skill manifest. */
-function builtinListLines(): string[] {
-  return builtinSkillEntries({ asksViaHook: false, whiteboardEnabled: whiteboardEnabled() })
-    .map((e) => `${e.name}\t${e.description}`.trimEnd());
+/** Doubao native conversation ids are decimal snowflakes. Mirrors
+ *  DOUBAO_SESSION_ID in adapters/cli/doubao.ts; kept local so the lightweight
+ *  skill CLI path does not pull in the TUI adapter module. */
+const DOUBAO_CONVERSATION_ID_RE = /^\d{10,24}$/;
+
+/** Reverse lookup handed to resolveSessionId. Kept narrower than the real
+ *  store function (no dataDir) so the gating logic can be tested with a plain
+ *  recording fake instead of a SQLite fixture. */
+export type CliSessionIdLookup = (opts: { cliId: string; cliSessionId: string }) => string | undefined;
+
+/**
+ * Resolve the owning botmux session for a skill invocation.
+ *
+ * Normally BOTMUX_SESSION_ID is inherited from the CLI's tool shell. Doubao's
+ * sbox launches tool shells from the shared resident service with a sanitized
+ * environment (BOTMUX_SESSION_ID/BASH_ENV are stripped, no config knob exists),
+ * but it keeps the native conversation id in MCP_VM_CONVERSATION_ID. Map that
+ * back to the botmux session via the persisted doubao cliSessionId binding.
+ * Unknown / ambiguous / malformed ids stay undefined so the caller fails
+ * closed; any other CLI keeps the env-only path untouched.
+ */
+export function resolveSessionId(
+  env: Record<string, string | undefined>,
+  lookup: CliSessionIdLookup = findActiveSessionIdByCliSessionId,
+): string | undefined {
+  const explicit = env.BOTMUX_SESSION_ID?.trim();
+  if (explicit) return explicit;
+  const nativeId = env.MCP_VM_CONVERSATION_ID?.trim();
+  if (!nativeId || !DOUBAO_CONVERSATION_ID_RE.test(nativeId)) return undefined;
+  try {
+    return lookup({ cliId: 'doubao', cliSessionId: nativeId });
+  } catch {
+    // An unreadable session store must not guess a session: fail closed.
+    return undefined;
+  }
+}
+
+/** The built-in botmux bridge skills — the ones the `prompt`-mode catalog
+ *  advertises, so `botmux skill list` stays consistent with what the model was
+ *  told even when there is no user-skill manifest. */
+function builtinListEntries(env: Record<string, string | undefined>): Array<{ name: string; description: string }> {
+  return builtinSkillEntries({
+    asksViaHook: false,
+    whiteboardEnabled: whiteboardEnabled(),
+    sessionKind: workflowSessionKind(env),
+  }).map((e) => ({ name: e.name, description: e.description }));
+}
+
+/** name\tdescription lines for the built-in bridge skills. */
+function builtinListLines(env: Record<string, string | undefined>): string[] {
+  return builtinListEntries(env).map((e) => `${e.name}\t${e.description}`.trimEnd());
+}
+
+function skillUsage(): string {
+  return [
+    'usage:',
+    '  botmux skill list [--json]           list the skills available in this session (user + built-in)',
+    '  botmux skill show <name>             print a skill\'s full SKILL.md',
+    '  botmux skill resources <name>        list a skill\'s resource files',
+    '  botmux skill read <name> <path>      print one of a skill\'s resource files',
+  ].join('\n') + '\n';
+}
+
+/** JSON-safe view of a skill source: the kind plus non-path identifiers.
+ *  Host roots (`root`, `path`, `originalPath`, `url`) are deliberately dropped
+ *  so `skill list --json` never leaks where a skill lives on this machine. */
+function jsonSkillSource(source: SkillSource | undefined): Record<string, string> {
+  if (!source) return { type: 'unknown' };
+  switch (source.type) {
+    case 'bundled':
+      return { type: 'bundled', packageName: source.packageName };
+    case 'plugin':
+      return { type: 'plugin', pluginId: source.pluginId };
+    case 'git':
+      return {
+        type: 'git',
+        ...(source.ref ? { ref: source.ref } : {}),
+        ...(source.commit ? { commit: source.commit } : {}),
+      };
+    case 'github':
+      return {
+        type: 'github',
+        owner: source.owner,
+        repo: source.repo,
+        ...(source.ref ? { ref: source.ref } : {}),
+        ...(source.commit ? { commit: source.commit } : {}),
+      };
+    case 'agentbuddy':
+      return {
+        type: 'agentbuddy',
+        identifier: source.identifier,
+        ...(source.protocol ? { protocol: source.protocol } : {}),
+        ...(source.collection ? { collection: source.collection } : {}),
+        ...(source.group ? { group: source.group } : {}),
+        ...(source.skill ? { skill: source.skill } : {}),
+        ...(source.version ? { version: source.version } : {}),
+      };
+    case 'user':
+    case 'project':
+    case 'admin':
+    case 'local-copy':
+    case 'local-link':
+      return { type: source.type };
+    default: {
+      const type = (source as { type?: unknown }).type;
+      return { type: typeof type === 'string' && type ? type : 'unknown' };
+    }
+  }
+}
+
+interface KnownHostRedactions {
+  urls: string[];
+  paths: string[];
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeHostCandidate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const normalized = /^[A-Za-z]:[\\/]+$/.test(trimmed)
+    ? trimmed.slice(0, 3)
+    : trimmed.replace(/[\\/]+$/, '');
+  return normalized.length > 1 ? normalized : null;
+}
+
+function isKnownUrlCandidate(value: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value) || /^[^\s/@]+@[^\s/:]+:/.test(value);
+}
+
+function isHostAbsolutePath(value: string): boolean {
+  return value.startsWith('/')
+    || value.startsWith('~/')
+    || value.startsWith('~\\')
+    || /^[A-Za-z]:[\\/]/.test(value)
+    || value.startsWith('\\\\')
+    || /^file:\/\//i.test(value);
+}
+
+/** Host paths and git source URLs a manifest diagnostic may mention: the
+ *  working dir, every skill root / snapshot origin, and host-local path fields
+ *  inside each source descriptor. Repo-relative `git`/`github` `source.path`
+ *  values (e.g. `"skills"`, `"deploy"`) are intentionally excluded so ordinary
+ *  diagnostic prose is never corrupted. Deduplicated and sorted longest-first
+ *  so a short prefix (such as `workingDir=/home/alice`) cannot shadow a longer
+ *  path (such as `rootDir=/home/alice/.botmux/skills/store/deploy`). */
+function manifestHostPaths(manifest: SessionSkillManifest | null): KnownHostRedactions {
+  if (!manifest) return { urls: [], paths: [] };
+  const urls = new Set<string>();
+  const paths = new Set<string>();
+  const addPath = (raw: unknown): void => {
+    const candidate = normalizeHostCandidate(raw);
+    if (!candidate) return;
+    if (isKnownUrlCandidate(candidate)) {
+      urls.add(candidate);
+      return;
+    }
+    if (isHostAbsolutePath(candidate)) paths.add(candidate);
+  };
+  const addGitUrl = (raw: unknown): void => {
+    const candidate = normalizeHostCandidate(raw);
+    if (!candidate) return;
+    if (isKnownUrlCandidate(candidate)) urls.add(candidate);
+    else if (isHostAbsolutePath(candidate)) paths.add(candidate);
+  };
+
+  addPath(manifest.workingDir);
+  for (const skill of manifest?.prioritySkills ?? []) {
+    addPath(skill.rootDir);
+    if (skill.snapshotOf) addPath(skill.snapshotOf);
+    const source = skill.source;
+    if (!source) continue;
+    switch (source.type) {
+      case 'user':
+      case 'project':
+      case 'admin':
+      case 'plugin':
+        addPath(source.root);
+        break;
+      case 'local-copy':
+        addPath(source.originalPath);
+        break;
+      case 'local-link':
+        addPath(source.path);
+        break;
+      case 'git':
+        addGitUrl(source.url);
+        break;
+      case 'github':
+        break;
+      default:
+        break;
+    }
+  }
+  return {
+    urls: [...urls].sort((a, b) => b.length - a.length),
+    paths: [...paths].sort((a, b) => b.length - a.length),
+  };
+}
+
+/** Preserve non-manifest http(s) URLs so path rules never turn `https://…` into `https:<path>`. */
+const HTTP_URL_RE = /https?:\/\/[^\s"'`()<>\[\],;]+/gi;
+
+/** Common top-level POSIX directories that are host paths even as a single
+ *  segment (unlike slash commands such as `/workflow` or `/compact`). */
+const POSIX_TOP_LEVEL_ROOTS =
+  '(?:Users|home|root|tmp|var|etc|opt|usr|srv|mnt|private|Volumes|proc|sys|dev|Library|Applications|System)';
+
+const PATH_TOKEN_CHAR = `[^\\s"'\`()<>\\[\\],;]`;
+const PATH_LEFT_BOUNDARY = '(^|[^A-Za-z0-9._/\\\\~-])';
+const PATH_RIGHT_BOUNDARY = `(?=$|[^A-Za-z0-9_\\\\/.-]|\\.(?=$|[\\s"'\`()<>\\[\\],;]))`;
+/** Right boundary for a path whose final component itself contains spaces:
+ *  stop only at sentence punctuation, quotes/brackets, a newline, end of text,
+ *  or whitespace followed by such a delimiter. A plain space followed by prose
+ *  is not a boundary, so repair-guidance words are never absorbed. */
+const PATH_SPACED_FINAL_BOUNDARY = `(?=$|[,;:!?)\\]}"'\`\\n]|\\.(?=$|[\\s"'\`()<>\\[\\],;])|\\s+(?:[.,;:!?)\\]}"'\`]|$))`;
+
+function makeQuotedPathRe(quote: string): RegExp {
+  const q = escapeRegExp(quote);
+  const notQ = `[^\\r\\n${q}]`;
+  const notQOrSep = `[^\\s\\\\/${q}]`;
+  const body = [
+    `[Ff][Ii][Ll][Ee]:\\/\\/${notQ}+`,
+    `~[\\\\/]${notQ}*`,
+    `[A-Za-z]:[\\\\/]${notQ}*`,
+    `\\\\\\\\${notQOrSep}+\\\\[^\\\\/\\r\\n${q}]+(?:[\\\\/]${notQ}*)?`,
+    `(?:\\.\\.[\\\\/])+${notQ}*`,
+    `\\/${notQOrSep}+\\/${notQ}+`,
+    `\\/${POSIX_TOP_LEVEL_ROOTS}\\/?`,
+  ].join('|');
+  return new RegExp(`(^|[\\s(=:,;\\[{<：，；（）【】])${q}(?:${body})${q}`, 'g');
+}
+
+const QUOTED_PATH_RES: ReadonlyArray<{ quote: string; re: RegExp }> = [
+  { quote: '"', re: makeQuotedPathRe('"') },
+  { quote: "'", re: makeQuotedPathRe("'") },
+  { quote: '`', re: makeQuotedPathRe('`') },
+];
+
+const FILE_URI_RE = new RegExp(`${PATH_LEFT_BOUNDARY}([Ff][Ii][Ll][Ee]:\\/\\/${PATH_TOKEN_CHAR}+)`, 'g');
+const UNC_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}(\\\\\\\\[^\\s\\\\/"'\`()<>\\[\\],;]+\\\\[^\\s\\\\/"'\`()<>\\[\\],;]+(?:[\\\\/]${PATH_TOKEN_CHAR}+)*)`,
+  'g',
+);
+const WINDOWS_DRIVE_PATH_RE = new RegExp(`${PATH_LEFT_BOUNDARY}([A-Za-z]:[\\\\/]${PATH_TOKEN_CHAR}*)`, 'g');
+const HOME_PATH_RE = new RegExp(`${PATH_LEFT_BOUNDARY}(~[\\\\/]${PATH_TOKEN_CHAR}*)`, 'g');
+const RELATIVE_UP_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}((?:${PATH_TOKEN_CHAR}*[\\\\/])?(?:\\.\\.[\\\\/])+${PATH_TOKEN_CHAR}*)`,
+  'g',
+);
+const POSIX_ABS_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}(\\/(?:[^\\s/"'\`()<>\\[\\],;]+\\/${PATH_TOKEN_CHAR}+|${POSIX_TOP_LEVEL_ROOTS}\\/?(?=$|[^A-Za-z0-9_/-])))`,
+  'g',
+);
+const PATH_SUBPATH_COLLAPSE_RE = new RegExp(`<path>(?:[\\\\/]${PATH_TOKEN_CHAR}+)+`, 'g');
+
+/** Strict (space-free) path component: no whitespace, separators, quotes,
+ *  brackets, or sentence punctuation. */
+const PATH_STRICT_SEG = `[^\\s\\\\/"'\`()<>\\[\\],;]+`;
+/** Word atom inside a space-bearing component. Separators, quotes, brackets and
+ *  sentence punctuation ('.', ':', ';') are excluded so a spaced component stops
+ *  at the path boundary or the trailing sentence period (`at /path/My Skills.`)
+ *  instead of absorbing following prose; the ':' exclusion also keeps it from
+ *  swallowing a following `D:\` drive prefix. */
+const PATH_SPACED_WORD = `[^\\s\\\\/"'\`()<>\\[\\],;.:]+`;
+/** A path component that contains spaces (e.g. `Application Support`).
+ *  Separators are horizontal whitespace only, so a component never crosses a
+ *  newline into the next diagnostic line; the word count is capped so a greedy
+ *  tail cannot swallow an unbounded run of guidance words. */
+const PATH_SPACED_SEG = `${PATH_SPACED_WORD}(?:[ \\t]+${PATH_SPACED_WORD}){1,6}`;
+/** One path component that is either strict or space-bearing. */
+const PATH_COMP = `(?:${PATH_STRICT_SEG}|${PATH_SPACED_SEG})`;
+
+/** Context that introduces a source path in the real diagnostic templates:
+ *  `at ${sourcePath}.`, `from ${path}:`, and `: ${sourcePath}`. Anchoring the
+ *  final-spaced rules to these delimiters keeps ordinary prose (e.g. a path
+ *  followed by "because ...") from being mistaken for a spaced component. */
+const DIAG_PATH_CONTEXT = `(^|[^A-Za-z0-9._/\\\\~-])((?:at|from|for)\\s|:\\s)`;
+
+/** Rooted POSIX path whose FINAL component contains spaces, in a real
+ *  diagnostic context (`at /home/alice/My Skills.`, `at /Users/Alice/Library/
+ *  Application Support.`). The strict right boundary preserves the
+ *  sentence-ending `.` and the repair guidance that follows it. */
+const SPACED_FINAL_POSIX_PATH_RE = new RegExp(
+  `${DIAG_PATH_CONTEXT}(`
+    + `\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*`
+    + `|\\/${PATH_STRICT_SEG}(?:\\/${PATH_COMP})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*`
+    + `)${PATH_SPACED_FINAL_BOUNDARY}`,
+  'g',
+);
+
+/** Windows drive path whose FINAL component contains spaces, in a real
+ *  diagnostic context (`at D:\\Program Files.`, `at D:\\Acme Confidential
+ *  Plans.`). */
+const SPACED_FINAL_WINDOWS_PATH_RE = new RegExp(
+  `${DIAG_PATH_CONTEXT}([A-Za-z]:[\\\\/]`
+    + `(?:${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*`
+    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*)`
+    + `)${PATH_SPACED_FINAL_BOUNDARY}`,
+  'g',
+);
+
+/** `file://` URI whose path (or final component) contains spaces, in a real
+ *  diagnostic context (`at file:///home/alice/Acme Confidential Plans.`).
+ *  Space-free file URIs keep using FILE_URI_RE below. */
+const SPACED_FINAL_FILE_URI_RE = new RegExp(
+  `${DIAG_PATH_CONTEXT}([Ff][Ii][Ll][Ee]:\\/\\/[^\\s"'\`()<>\\[\\],;]*?${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*)${PATH_SPACED_FINAL_BOUNDARY}`,
+  'g',
+);
+
+/** Rooted POSIX path that contains a space in one of its components, with a
+ *  space-free final component and a right boundary so trailing prose is never
+ *  swallowed. Only space-bearing paths match; ordinary paths keep using the
+ *  existing POSIX rule below. Closes the gap for real diagnostics embedding
+ *  unquoted paths such as `/Users/Alice/Library/Application Support/Some Skill/foo`. */
+const SPACED_POSIX_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}(`
+    + `\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*\\/${PATH_STRICT_SEG}`
+    + `|`
+    + `\\/${PATH_STRICT_SEG}(?:\\/${PATH_STRICT_SEG})*\\/${PATH_SPACED_SEG}(?:\\/${PATH_COMP})*\\/${PATH_STRICT_SEG}`
+    + `)${PATH_RIGHT_BOUNDARY}`,
+  'g',
+);
+
+/** Windows drive path containing a space in a component, e.g.
+ *  `D:\\Program Files\\Acme Tool\\SKILL.md` (separators may be `/` or `\\`). */
+const SPACED_WINDOWS_PATH_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}([A-Za-z]:[\\\\/]`
+    + `(?:${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_STRICT_SEG}`
+    + `|${PATH_STRICT_SEG}(?:[\\\\/]${PATH_STRICT_SEG})*[\\\\/]${PATH_SPACED_SEG}(?:[\\\\/]${PATH_COMP})*[\\\\/]${PATH_STRICT_SEG})`
+    + `)${PATH_RIGHT_BOUNDARY}`,
+  'g',
+);
+
+/** SCP-style git source addresses (`git@host:org/repo.git`) that are not among
+ *  the manifest's known source URLs. Public http(s) URLs are split out and
+ *  preserved before this segment is processed; everything matched here is a
+ *  host/source identifier and is redacted. */
+const SCP_GIT_URL_RE = new RegExp(`${PATH_LEFT_BOUNDARY}([A-Za-z0-9._-]+@[A-Za-z0-9.-]+:${PATH_TOKEN_CHAR}+)`, 'g');
+
+/** Non-HTTP scheme URLs inside a text segment (`ssh://`, `git://`, `ftp://`);
+ *  http(s) URLs were already preserved by the segment splitter. */
+const NON_HTTP_SCHEME_URL_RE = new RegExp(
+  `${PATH_LEFT_BOUNDARY}([A-Za-z][A-Za-z0-9+.-]*:\\/\\/${PATH_TOKEN_CHAR}+)`,
+  'gi',
+);
+
+function replaceTokenPreservingPunctuation(token: string): string {
+  if (token.endsWith(':')) return '<path>:';
+  if (token.endsWith('.') && token.length >= 2) {
+    const prev = token[token.length - 2];
+    if (prev !== '.' && prev !== '/' && prev !== '\\') return '<path>.';
+  }
+  return '<path>';
+}
+
+function isWindowsDriveColonPrefix(text: string, colonOffset: number): boolean {
+  if (colonOffset < 1 || text[colonOffset] !== ':') return false;
+  const drive = text[colonOffset - 1] ?? '';
+  if (!/[A-Za-z]/.test(drive)) return false;
+  return colonOffset === 1 || !/[A-Za-z0-9_]/.test(text[colonOffset - 2] ?? '');
+}
+
+/** Replacement for a POSIX-shaped path match that must not split a Windows
+ *  drive path (`C:/Users/...`): the match can start at the colon with the
+ *  drive letter left outside, which would render `C:<path>`. Leave the whole
+ *  match for the Windows drive rule. */
+function replacePosixPathToken(
+  text: string,
+  match: string,
+  prefix: string,
+  token: string,
+  offset: number,
+): string {
+  if (prefix === ':' && isWindowsDriveColonPrefix(text, offset)) return match;
+  return `${prefix}${replaceTokenPreservingPunctuation(token)}`;
+}
+
+function replaceKnownEntries(text: string, entries: readonly string[]): string {
+  let out = text;
+  for (const entry of entries) {
+    const isPosixEntry = entry.startsWith('/');
+    const re = new RegExp(
+      `${PATH_LEFT_BOUNDARY}(${escapeRegExp(entry)}(?:[\\\\/]${PATH_TOKEN_CHAR}+)*)${PATH_RIGHT_BOUNDARY}`,
+      'g',
+    );
+    out = out.replace(re, (match, prefix: string, token: string, offset: number) => {
+      // Do not split a Windows drive path like `C:/Users/alice/...` into `C:<path>`.
+      if (isPosixEntry && prefix === ':' && isWindowsDriveColonPrefix(out, offset)) return match;
+      return `${prefix}${replaceTokenPreservingPunctuation(token)}`;
+    });
+  }
+  return out;
+}
+
+function redactNonUrlSegment(segment: string, knownPaths: readonly string[]): string {
+  let out = segment;
+  for (const { quote, re } of QUOTED_PATH_RES) {
+    out = out.replace(re, (_match, prefix: string) => `${prefix}${quote}<path>${quote}`);
+  }
+  // Context-anchored final-spaced rules run FIRST: a path with several
+  // space-bearing components (e.g. `/data00/work trees/my project/Acme Plans`)
+  // must be claimed whole here; the unanchored intermediate rules below could
+  // otherwise grab a strict word inside the final spaced component and leave
+  // its tail (`Plans`) behind.
+  out = out.replace(SPACED_FINAL_POSIX_PATH_RE, (_match, prefix: string, context: string, token: string) =>
+    `${prefix}${context}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(SPACED_FINAL_WINDOWS_PATH_RE, (_match, prefix: string, context: string, token: string) =>
+    `${prefix}${context}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(SPACED_FINAL_FILE_URI_RE, (_match, prefix: string, context: string, token: string) =>
+    `${prefix}${context}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(SPACED_POSIX_PATH_RE, (match, prefix: string, token: string, offset: number) =>
+    replacePosixPathToken(out, match, prefix, token, offset));
+  out = out.replace(SPACED_WINDOWS_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(SCP_GIT_URL_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(FILE_URI_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(NON_HTTP_SCHEME_URL_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = replaceKnownEntries(out, knownPaths);
+  out = out.replace(PATH_SUBPATH_COLLAPSE_RE, (match) => replaceTokenPreservingPunctuation(match));
+  out = out.replace(UNC_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(WINDOWS_DRIVE_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(HOME_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(RELATIVE_UP_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(POSIX_ABS_PATH_RE, (_match, prefix: string, token: string) =>
+    `${prefix}${replaceTokenPreservingPunctuation(token)}`);
+  out = out.replace(PATH_SUBPATH_COLLAPSE_RE, (match) => replaceTokenPreservingPunctuation(match));
+  return out;
+}
+
+/** Exact literal source-path candidates recorded by the preflight, longest
+ *  first. The boundary check avoids replacing a prefix of a longer path and
+ *  keeps the sentence-ending `.` and repair guidance intact. */
+function redactExactCandidates(message: string, candidates: readonly string[] | undefined): string {
+  if (!candidates || candidates.length === 0) return message;
+  const ordered = [...candidates]
+    .filter(isSafeRedactionCandidate)
+    .sort((a, b) => b.length - a.length);
+  let out = message;
+  for (const candidate of ordered) {
+    const re = new RegExp(
+      `${PATH_LEFT_BOUNDARY}(${escapeRegExp(candidate)})${PATH_RIGHT_BOUNDARY}`,
+      'g',
+    );
+    out = out.replace(re, (_match, prefix: string) => `${prefix}<path>`);
+  }
+  return out;
+}
+
+/** Redact one diagnostic message: exact internal source paths first, then the
+ *  generic host-path rules for any free text left over. */
+function redactDiagnosticMessage(
+  message: string,
+  manifest: SessionSkillManifest | null,
+  known: KnownHostRedactions = manifestHostPaths(manifest),
+): string {
+  // New manifests carry structured redactionCandidates from preflight. Old
+  // manifests lack the field; recover exact paths from the deterministic
+  // formatter diagnostics so dotted / over-long / multi-space paths are
+  // replaced precisely instead of falling through the capped regex rules.
+  const candidates = mergeRedactionCandidates(
+    manifest?.redactionCandidates,
+    extractLegacySourcePathCandidates(manifest?.diagnostics),
+  );
+  return redactHostPaths(redactExactCandidates(message, candidates), known);
+}
+
+function redactHostPaths(message: string, known: KnownHostRedactions): string {
+  // Manifest-owned git source URLs are redacted first, before preserving other http(s) URLs.
+  const afterKnownUrls = replaceKnownEntries(message, known.urls);
+  let out = '';
+  let lastIndex = 0;
+  for (const match of afterKnownUrls.matchAll(HTTP_URL_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += redactNonUrlSegment(afterKnownUrls.slice(lastIndex, idx), known.paths);
+    }
+    out += match[0];
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < afterKnownUrls.length) {
+    out += redactNonUrlSegment(afterKnownUrls.slice(lastIndex), known.paths);
+  }
+  return out;
+}
+
+function parseSkillListArgs(listArgs: readonly string[]): { ok: true; json: boolean } | { ok: false; error: string } {
+  let json = false;
+  for (const arg of listArgs) {
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    return {
+      ok: false,
+      error: `unknown argument for skill list: ${arg}\nusage: botmux skill list [--json]\n`,
+    };
+  }
+  return { ok: true, json };
+}
+
+interface SkillListJsonSkill {
+  name: string;
+  description: string;
+  source: Record<string, string>;
+  tags: string[];
+  version: string | null;
+  /** Why this session resolved the skill: bot:include, bot:pack:<id>,
+   *  plugin:<id>, or builtin. */
+  priorityReason: string;
+  /** True when the manifest entry points at this session's frozen snapshot. */
+  snapshot: boolean;
+}
+
+interface SkillListJsonDiagnostic {
+  level: SkillDiagnostic['level'];
+  code: string;
+  skillName?: string;
+  message: string;
+}
+
+/** `skill list --json`: one parseable object with the same skill set the text
+ *  listing shows, minus anything host-specific (absolute paths, file names). */
+function skillListJson(
+  sessionId: string,
+  manifest: SessionSkillManifest | null,
+  env: Record<string, string | undefined>,
+): string {
+  const knownPaths = manifestHostPaths(manifest);
+  const skills: SkillListJsonSkill[] = [];
+  for (const skill of manifest?.prioritySkills ?? []) {
+    skills.push({
+      name: skill.name,
+      description: skill.description ?? '',
+      source: jsonSkillSource(skill.source),
+      tags: [...(skill.tags ?? [])],
+      version: skill.version ?? null,
+      priorityReason: skill.priorityReason,
+      snapshot: !!skill.snapshotOf,
+    });
+  }
+  for (const entry of builtinListEntries(env)) {
+    skills.push({
+      name: entry.name,
+      description: entry.description,
+      source: { type: 'builtin' },
+      tags: [],
+      version: null,
+      priorityReason: 'builtin',
+      snapshot: false,
+    });
+  }
+  const diagnostics: SkillListJsonDiagnostic[] = (manifest?.diagnostics ?? []).map((d) => ({
+    level: d.level,
+    code: d.code,
+    ...(d.skillName ? { skillName: d.skillName } : {}),
+    message: redactDiagnosticMessage(typeof d.message === 'string' ? d.message : String(d.message ?? ''), manifest, knownPaths),
+  }));
+  return JSON.stringify({
+    sessionId,
+    delivery: manifest?.delivery ?? null,
+    generatedAt: manifest?.generatedAt ?? null,
+    skills,
+    diagnostics,
+  }, null, 2) + '\n';
+}
+
+/** `skill --help` / `-h` / `help` and `skill <sub> --help` must print usage
+ *  without touching the session id or manifest. */
+function isSkillHelpRequest(args: string[]): boolean {
+  return args[0] === 'help' || args.some((arg) => arg === '--help' || arg === '-h');
 }
 
 export function runSkillSessionCommand(
   args: string[],
   env: Record<string, string | undefined> = process.env,
 ): SkillCommandResult {
+  if (isSkillHelpRequest(args)) return { code: 0, stdout: skillUsage(), stderr: '' };
   const sub = args[0] ?? 'list';
+  let listJson = false;
+  if (sub === 'list') {
+    const parsed = parseSkillListArgs(args.slice(1));
+    if (!parsed.ok) return { code: 2, stdout: '', stderr: parsed.error };
+    listJson = parsed.json;
+  }
+  // doubao sbox shells arrive without BOTMUX_SESSION_ID; resolve it from the
+  // native conversation id and expose it through the canonical env so manifest
+  // lookup and downstream helpers observe the same session identity.
+  const resolvedSessionId = resolveSessionId(env);
+  if (resolvedSessionId && resolvedSessionId !== env.BOTMUX_SESSION_ID) {
+    env = { ...env, BOTMUX_SESSION_ID: resolvedSessionId };
+  }
+  // A session executing a workflow node does that node itself: it is not
+  // offered the multi-bot dispatch skills or the workflow skills its kind does
+  // not use, and asking for one by name gets the reason instead of "not found".
+  if ((sub === 'show' || sub === 'resources' || sub === 'read') && args[1]
+    && isWithheldFromWorkflowNodeSession(args[1], env)) {
+    return {
+      code: 1,
+      stdout: '',
+      stderr: `${args[1]} is not available while executing a workflow node: do this node's work in this session instead of starting a workflow or handing it to another bot.\n`,
+    };
+  }
   // Built-in botmux bridge skills are delivered by prompt-catalog (no user-skill
   // manifest), so `show <builtin>` must resolve even when a session has no user
   // skills registered. Check built-ins first for `show`.
@@ -46,21 +650,54 @@ export function runSkillSessionCommand(
     const builtin = builtinSkillContent(name, builtinEnv);
     if (builtin) return { code: 0, stdout: builtin.endsWith('\n') ? builtin : builtin + '\n', stderr: '' };
   }
+  if (sub === 'resources') {
+    const name = args[1];
+    if (!name) return { code: 2, stdout: '', stderr: 'usage: botmux skill resources <name>\n' };
+    // Built-ins are generated in-memory and currently have no sidecar files.
+    // They remain valid skills even when the session has no user-skill
+    // manifest, so enumerate their empty resource set instead of reporting a
+    // misleading "skill manifest not found" error.
+    if (builtinSkillContent(name, env)) return { code: 0, stdout: '\n', stderr: '' };
+  }
+  if (sub === 'read') {
+    const name = args[1];
+    const path = args[2];
+    if (!name || !path) return { code: 2, stdout: '', stderr: 'usage: botmux skill read <name> <path>\n' };
+    if (builtinSkillContent(name, env)) {
+      return { code: 1, stdout: '', stderr: `built-in skill ${name} has no resources\n` };
+    }
+  }
   const sessionId = sessionIdFromEnv(env);
   if (!sessionId) return { code: 2, stdout: '', stderr: 'missing BOTMUX_SESSION_ID\n' };
-  const manifest = readSessionSkillManifest(sessionId);
+  let manifest;
+  try {
+    manifest = readSessionSkillManifest(sessionId);
+  } catch (err) {
+    // Present-but-unreadable (sandbox/policy) or corrupt manifest — a real
+    // fault, NOT "not found". Distinct message + exit 1 so the sandbox misconfig
+    // is diagnosable instead of masquerading as an absent manifest (exit 2).
+    if (err instanceof SkillManifestReadError) {
+      return { code: 1, stdout: '', stderr: `skill manifest exists but is unreadable for session ${sessionId} (${(err.cause as any)?.code ?? 'read error'}) — check the file sandbox read-only policy: ${err.path}\n` };
+    }
+    if (err instanceof SkillManifestParseError) {
+      return { code: 1, stdout: '', stderr: `skill manifest is corrupt for session ${sessionId}: ${err.path}\n` };
+    }
+    throw err;
+  }
   if (!manifest) {
     // No user-skill manifest — still surface built-ins for discovery.
     if (sub === 'list') {
-      const lines = builtinListLines();
+      if (listJson) return { code: 0, stdout: skillListJson(sessionId, null, env), stderr: '' };
+      const lines = builtinListLines(env);
       return { code: 0, stdout: lines.join('\n') + (lines.length > 0 ? '\n' : ''), stderr: '' };
     }
     return { code: 2, stdout: '', stderr: `skill manifest not found for session ${sessionId}\n` };
   }
   try {
     if (sub === 'list') {
+      if (listJson) return { code: 0, stdout: skillListJson(sessionId, manifest, env), stderr: '' };
       const userLines = manifest.prioritySkills.map((skill) => `${skill.name}\t${skill.description ?? ''}`.trimEnd());
-      const lines = [...userLines, ...builtinListLines()];
+      const lines = [...userLines, ...builtinListLines(env)];
       return { code: 0, stdout: lines.join('\n') + (lines.length > 0 ? '\n' : ''), stderr: '' };
     }
     if (sub === 'show') {
@@ -82,6 +719,40 @@ export function runSkillSessionCommand(
     }
     return { code: 2, stdout: '', stderr: `unknown skill command: ${sub}\n` };
   } catch (err: any) {
-    return { code: 1, stdout: '', stderr: `${err?.message ?? err}\n` };
+    const reason = unavailableSkillReason(manifest, args[1], err, env);
+    return { code: 1, stdout: '', stderr: `${reason ?? err?.message ?? err}\n` };
   }
+}
+
+/** A skill whose source this session cannot read: explain WHY instead of a raw
+ *  ENOENT/EPERM. Only botmux-managed skills (store / plugin bundles) are
+ *  snapshotted into the session (snapshot.ts); linked / external ones keep
+ *  their own path, which the file sandbox does not expose. */
+function unavailableSkillReason(
+  manifest: SessionSkillManifest,
+  name: string | undefined,
+  err: any,
+  env: Record<string, string | undefined>,
+): string | null {
+  if (!name) return null;
+  const skill = manifest.prioritySkills.find((candidate) => candidate.name === name);
+  if (!skill) {
+    const skipped = manifest.diagnostics.find((d) => d.skillName === name && d.code === 'skill_source_missing');
+    if (skipped) return `skill ${name} was skipped at session start because its source is unavailable: ${skipped.message}`;
+    return null;
+  }
+  if (skill.snapshotOf || skill.source?.type === 'project') return null;
+  if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP'].includes(err?.code)) return null;
+  const sandboxed = env.BOTMUX_READ_ISOLATION === '1';
+  const where = sandboxed ? 'inside this sandboxed session' : 'from this session';
+  const failed = manifest.diagnostics.find((d) => d.skillName === skill.name && d.level === 'error'
+    && d.code.startsWith('skill_snapshot_'));
+  if (failed) return `skill ${skill.name} is not available ${where}: ${failed.message}`;
+  if (!sandboxed && err?.code === 'ENOENT') {
+    return `skill ${skill.name} (${skill.source?.type ?? 'unknown'}) source path no longer exists (${skill.rootDir}) — `
+      + 'reinstall it in copy mode (`botmux skills install <path>` without --link) or run `botmux skills doctor`.';
+  }
+  return `skill ${skill.name} is a linked/external skill (source ${skill.source?.type ?? 'unknown'}: ${skill.rootDir}) and is not available ${where} — `
+    + 'only skills installed into the botmux skill store are snapshotted into sandboxed sessions. '
+    + 'Install it in copy mode (`botmux skills install <path>` without --link) to use it here.';
 }

@@ -1,10 +1,10 @@
-import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import type { CliAdapter, PtyHandle } from './types.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveRunnerPath } from './runner-path.js';
+import { runnerIdentityArgs } from './shared-hints.js';
+import { isNativeGatewayCoreProcess } from '../../core/runtime-mode.js';
+import { resolveCommandEntry } from './registry.js';
 
 /**
  * Mir CLI (mircli) adapter — drives the local `mircli` in non-interactive Print
@@ -23,15 +23,6 @@ import { resolveCommandReal } from './registry.js';
  * mircli itself via `--session-id` (the runner passes botmux's session id).
  */
 
-function runnerPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const compiledSibling = resolve(here, '..', '..', 'mir-runner.js');
-  if (existsSync(compiledSibling)) return compiledSibling;
-  const builtFromSourceTree = resolve(here, '..', '..', '..', 'dist', 'mir-runner.js');
-  if (existsSync(builtFromSourceTree)) return builtFromSourceTree;
-  return compiledSibling;
-}
-
 function pushOpt(args: string[], key: string, value: string | undefined): void {
   if (value === undefined || value.length === 0) return;
   args.push(key, value);
@@ -43,15 +34,10 @@ export function createMirAdapter(pathOverride?: string): CliAdapter {
   // path and hand it to the runner via --mircli-bin; the runner falls back to
   // MIRCLI_BIN / `mircli` on PATH when unset.
   //
-  // CANONICAL (resolveCommandReal): mir-runner.ts spawns this path verbatim
-  // (`this.mircliBin || MIRCLI_BIN || 'mircli'`), and the file sandbox authorizes
-  // `dirname(canonical(p))` — so a symlink-installed mircli would be
-  // authorized-as-canonical yet spawned-as-symlink and ENOENT inside the sandbox.
-  // Same defect class as codex-app / dsh.
   let cachedMircliBin: string | undefined;
   const mircliBin = (): string | undefined => {
     if (!pathOverride || !pathOverride.trim()) return undefined;
-    return (cachedMircliBin ??= resolveCommandReal(pathOverride.trim()));
+    return (cachedMircliBin ??= resolveCommandEntry(pathOverride.trim()));
   };
   return {
     id: 'mir',
@@ -67,10 +53,11 @@ export function createMirAdapter(pathOverride?: string): CliAdapter {
       return bin ? [bin] : [];
     },
 
-    buildArgs({ sessionId, botName, botOpenId, locale }) {
-      const args = [runnerArgv0('mir-runner', runnerPath()), '--session-id', sessionId];
-      pushOpt(args, '--bot-name', botName);
-      pushOpt(args, '--bot-open-id', botOpenId);
+    buildArgs({ sessionId, botName, botOpenId, larkAppId, locale, noTransport }) {
+      const args = [runnerArgv0('mir-runner', resolveRunnerPath('mir-runner.js')), '--session-id', sessionId];
+      // Native gateway core: display name only, never an open_id (runnerIdentityArgs).
+      args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));
+      if (noTransport || isNativeGatewayCoreProcess()) args.push('--no-transport');
       pushOpt(args, '--locale', locale);
       pushOpt(args, '--mircli-bin', mircliBin());
       return args;
@@ -99,5 +86,3 @@ export function createMirAdapter(pathOverride?: string): CliAdapter {
     altScreen: false,
   };
 }
-
-export const create = createMirAdapter;

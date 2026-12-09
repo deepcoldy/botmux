@@ -1,12 +1,18 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
+import { config } from '../config.js';
+import { atomcodeLocalResumeHomeForSession } from '../services/atomcode-launch-home.js';
+import { qoderLocalResumeConfigDirForSession } from '../services/qoder-launch-home.js';
 import { delimiter } from 'node:path';
 import type { DaemonSession } from './types.js';
 import { resolveSessionLaunchModel } from './session-model.js';
 import { getBot } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { buildWrappedLaunch, decorateResumeForWrapper, parseWrapperCli } from '../setup/cli-selection.js';
+import { buildForgeTraexLaunch, decorateResumeForCliLaunchMode, type CliLaunchMode } from './cli-launch-mode.js';
 import { stripPm2GracefulExitMarker } from '../pm2-graceful-exit.js';
 
 type LocalTerminalBackend = 'cli' | 'app';
@@ -30,8 +36,15 @@ type LocalCliCommandResult =
 interface EffectiveCliConfig {
   cliId: CliId;
   cliPathOverride?: string;
+  cliConfigDir?: string;
   wrapperCli?: string;
+  cliLaunchMode?: CliLaunchMode;
   model?: string;
+  readIsolation?: boolean;
+  /** Live bot config readIsolation, before initConfig folding. */
+  botReadIsolation?: boolean;
+  env?: Record<string, string>;
+  envUnset?: readonly string[];
 }
 
 function shellQuote(value: string): string {
@@ -52,16 +65,38 @@ function onPath(bin: string): boolean {
 }
 
 function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
-  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; model?: string } | undefined;
+  let botCfg: { cliId?: CliId; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; readIsolation?: boolean; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
   try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
+  const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
+  const cliId = (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId;
   return {
-    cliId: (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId,
+    cliId,
     cliPathOverride: ds.session.cliPathOverride ?? ds.initConfig?.cliPathOverride ?? botCfg?.cliPathOverride,
+    // Frozen session dir wins; an unfrozen session that still inherits the Bot
+    // launch shape picks up the live Bot cliConfigDir so a fresh local launch
+    // (no native id yet) carries CODEX_HOME/CLAUDE_CONFIG_DIR too.
+    cliConfigDir: resolveSessionCliConfigDir({
+      cliId,
+      agentFrozen: ds.session.agentFrozen,
+      sessionCliConfigDir: ds.session.cliConfigDir,
+      codexProfileHome: ds.session.codexProfileHome,
+      botCliConfigDir: botCfg?.cliConfigDir,
+      adoptedFrom: ds.session.adoptedFrom,
+      cliLaunchSnapshot: ds.session.cliLaunchSnapshot,
+      cliInstanceBinding: ds.session.cliInstanceBinding,
+    }),
     wrapperCli: ds.session.wrapperCli ?? ds.initConfig?.wrapperCli ?? botCfg?.wrapperCli,
+    cliLaunchMode: ds.session.cliLaunchMode ?? ds.initConfig?.cliLaunchMode ?? (ds.session.agentFrozen ? undefined : botCfg?.cliLaunchMode),
     // The model is not frozen onto the session: prefer what this session was
     // actually spawned with (initConfig), then what botmux would launch next
     // (live bot config — see resolveSessionLaunchModel).
     model: ds.initConfig?.model ?? resolveSessionLaunchModel(ds, botCfg),
+    readIsolation: ds.initConfig?.readIsolation ?? botCfg?.readIsolation,
+    // Raw live-bot fallback for the resume resolver; the resolver applies
+    // initConfig.readIsolation explicit precedence itself.
+    botReadIsolation: botCfg?.readIsolation,
+    env: ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env),
+    envUnset: ds.initConfig?.envUnset ?? botCfg?.envUnset,
   };
 }
 
@@ -72,6 +107,8 @@ function isCodexFamily(cliId: string): boolean {
 function defaultLocalExecutable(cliId: CliId, adapterResolvedBin: string, cliPathOverride?: string): string | null {
   if (cliPathOverride?.trim()) return cliPathOverride.trim();
   if (cliId === 'codex-app') return 'codex';
+  if (cliId === 'atomcode') return 'atomcode';
+  if (cliId === 'qodercli') return 'qodercli';
   if (cliId === 'mira' || cliId === 'dsh') return null;
   if (cliId === 'mir') return 'mircli';
   return adapterResolvedBin;
@@ -84,6 +121,11 @@ function replaceFirstToken(command: string, executable: string): string {
 
 function shellJoin(parts: ReadonlyArray<string>): string {
   return parts.map(shellQuote).join(' ');
+}
+
+function commandForForgeLaunch(args: ReadonlyArray<string>): { command: string; executable: string } {
+  const launch = buildForgeTraexLaunch(args);
+  return { command: shellJoin([launch.bin, ...launch.args]), executable: launch.bin };
 }
 
 function commandForWrapperLaunch(wrapperCli: string, args: ReadonlyArray<string>, model?: string): { command: string; executable: string } {
@@ -105,30 +147,115 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   const cd = `cd ${shellQuote(cwd)}`;
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try {
-    adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride);
+    adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride, { configDir: cfg.cliConfigDir });
   } catch (err) {
     return { ok: false, error: 'adapter_error', cliId: cfg.cliId, detail: err instanceof Error ? err.message : String(err) };
   }
 
-  const rawResume = adapter.buildResumeCommand?.({
-    sessionId: ds.session.sessionId,
-    cliSessionId: ds.session.cliSessionId,
-  }) ?? null;
+  let rawResume: string | null;
+  let resumeEnv: Readonly<Record<string, string>> | undefined;
+  let resumeEnvUnset: readonly string[] | undefined;
+  try {
+    rawResume = adapter.buildResumeCommand?.({
+      sessionId: ds.session.sessionId,
+      cliSessionId: ds.session.cliSessionId,
+    }) ?? null;
+    const localAtomcodeHome = cfg.cliId === 'atomcode'
+      ? atomcodeLocalResumeHomeForSession({
+          larkAppId: ds.larkAppId,
+          session: ds.session,
+          initConfig: ds.initConfig,
+          cliId: cfg.cliId,
+          botReadIsolation: cfg.botReadIsolation,
+          botWrapperCli: cfg.wrapperCli,
+          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          env: cfg.env,
+          envUnset: cfg.envUnset,
+          // Probes must use the same live cwd/id the `cd` + resume command use.
+          cliSessionIdOverride: ds.session.cliSessionId,
+          workingDirOverride: cwd,
+        })
+      : undefined;
+    // Qoder's isolated root is deterministic from the same launch facts as
+    // AtomCode; without this the local resume command unsets QODER_CONFIG_DIR
+    // and looks the native id up in the host default library. Legacy sessions
+    // are the exception: if only the host target exists, resume from that host.
+    const localQoderHome = cfg.cliId === 'qodercli'
+      ? qoderLocalResumeConfigDirForSession({
+          larkAppId: ds.larkAppId,
+          session: ds.session,
+          initConfig: ds.initConfig,
+          cliId: cfg.cliId,
+          botReadIsolation: cfg.botReadIsolation,
+          botWrapperCli: cfg.wrapperCli,
+          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          env: cfg.env,
+          envUnset: cfg.envUnset,
+          // Probes must use the same live cwd/id the `cd` + resume command use.
+          cliSessionIdOverride: ds.session.cliSessionId,
+          workingDirOverride: cwd,
+        })
+      : undefined;
+    // A redirected session with an unsafe path chain or no valid target must
+    // not print an exact-resume command or leak a host/outside root. Let the
+    // ordinary launch/fresh UX take over.
+    const resumeSuppressed = localAtomcodeHome === null || localQoderHome === null;
+    if (resumeSuppressed) rawResume = null;
+    const envOpts = {
+      env: localAtomcodeHome
+        ? { ...cfg.env, ATOMCODE_HOME: localAtomcodeHome }
+        : localQoderHome
+          ? { ...cfg.env, QODER_CONFIG_DIR: localQoderHome }
+          : cfg.env,
+      envUnset: cfg.envUnset,
+    };
+    if (!resumeSuppressed) {
+      resumeEnv = adapter.buildResumeCommandEnv?.(envOpts);
+      resumeEnvUnset = adapter.buildResumeCommandEnvUnset?.(envOpts);
+    }
+  } catch (err) {
+    // Adapter configuration error (e.g. an NCA home resolving to the filesystem
+    // root). Surface it instead of falling through to a silent fresh launch.
+    return {
+      ok: false,
+      error: 'adapter_error',
+      cliId: cfg.cliId,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const finalizeCommand = (command: string) => `${cd} && ${withResumeCommandEnv(`exec ${command}`, resumeEnv, resumeEnvUnset)}`;
 
   if (rawResume) {
-    const decorated = decorateResumeForWrapper(rawResume, cfg.wrapperCli, { ttadkModel: cfg.model });
+    const decorated = cfg.cliLaunchMode
+      ? decorateResumeForCliLaunchMode(rawResume, cfg.cliLaunchMode)
+      : decorateResumeForWrapper(rawResume, cfg.wrapperCli, { ttadkModel: cfg.model });
+    if (cfg.cliLaunchMode === 'forge-traex') {
+      if (!onPath('forge')) {
+        return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable: 'forge' };
+      }
+      return { ok: true, mode: 'resume', executable: 'forge', command: finalizeCommand(decorated) };
+    }
     if (cfg.wrapperCli?.trim()) {
       const executable = parseWrapperCli(cfg.wrapperCli)[0];
       if (!executable || !onPath(executable)) {
         return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable };
       }
-      return { ok: true, mode: 'resume', executable, command: `${cd} && exec ${decorated}` };
+      return { ok: true, mode: 'resume', executable, command: finalizeCommand(decorated) };
     }
     const executable = defaultLocalExecutable(cfg.cliId, adapter.resolvedBin, cfg.cliPathOverride);
     if (!executable || !onPath(executable)) {
       return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable: executable ?? cfg.cliId };
     }
-    return { ok: true, mode: 'resume', executable, command: `${cd} && exec ${replaceFirstToken(rawResume, executable)}` };
+    return { ok: true, mode: 'resume', executable, command: finalizeCommand(replaceFirstToken(rawResume, executable)) };
+  }
+
+  if (cfg.cliLaunchMode === 'forge-traex') {
+    const { command, executable } = commandForForgeLaunch([]);
+    if (!onPath(executable)) {
+      return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable };
+    }
+    return { ok: true, mode: 'launch', executable, command: finalizeCommand(command) };
   }
 
   if (cfg.wrapperCli?.trim()) {
@@ -136,7 +263,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
     if (!executable || !onPath(executable)) {
       return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable };
     }
-    return { ok: true, mode: 'launch', executable, command: `${cd} && exec ${command}` };
+    return { ok: true, mode: 'launch', executable, command: finalizeCommand(command) };
   }
 
   const executable = defaultLocalExecutable(cfg.cliId, adapter.resolvedBin, cfg.cliPathOverride);
@@ -146,7 +273,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   if (!onPath(executable)) {
     return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable };
   }
-  return { ok: true, mode: 'launch', executable, command: `${cd} && exec ${shellQuote(executable)}` };
+  return { ok: true, mode: 'launch', executable, command: finalizeCommand(shellQuote(executable)) };
 }
 
 function spawnDetached(command: string, args: string[]): { ok: true } | { ok: false; error: string } {

@@ -25,7 +25,15 @@ describe('built-in botmux-send skill', () => {
     expect(skill!.content).toContain('只有 `--card-json` / `--card-file` 的卡片输入才按 JSON 解析');
     expect(skill!.content).toContain('JSON.stringify');
     expect(skill!.content).toContain('外层工具协议会自行编码命令字符串');
+    expect(skill!.content).toContain('字面量 `\\n\\n` 还原为段落空行');
     expect(skill!.content).toContain('字面量 `\\n` 反解成换行');
+    expect(skill!.content).toContain('正文包含反引号（`code`）');
+    expect(skill!.content).toContain('禁止放进双引号 `botmux send "..."`');
+    expect(skill!.content).toContain('命令替换');
+    expect(skill!.content).toContain('apostrophe');
+    expect(skill!.content).toContain('unmatched quote');
+    expect(skill!.content).toContain("botmux send '分析完成，核心问题是 `service_name` 配置缺失'");
+    expect(skill!.content).not.toContain('（\\`code\\`）');
   });
 
   it('warns that mention-back/no-mention are switches without values', () => {
@@ -66,6 +74,47 @@ describe('built-in botmux-send skill', () => {
     expect(skill!.content).toContain('使用 `botmux ask`');
     expect(skill!.content).toContain('不要在普通回复里画不能点击的按钮');
     expect(skill!.content).not.toContain('纯文本走普通消息');
+  });
+
+  it('keeps attachments/cards/cross-chat/collaboration in botmux-send without banning progress sends or calling auto-forward the default', () => {
+    const skill = BUILTIN_SKILLS.find(s => s.name === 'botmux-send');
+    expect(skill).toBeDefined();
+    expect(skill!.content).toContain('--images');
+    expect(skill!.content).toContain('--files');
+    expect(skill!.content).toContain('--card-json');
+    expect(skill!.content).toContain('--mention');
+    // 自动转发的工具边界是操作契约：先发附件/卡片，再写工具后的尾部最终答复。
+    expect(skill!.content).toMatch(/附件或卡片时先执行发送工具，再写最终答复/);
+    expect(skill!.content).toContain('最后一次工具调用之后');
+    expect(skill!.content).toContain('工具调用前写出的分析不会被转发');
+    expect(skill!.content).toContain('自动转发最终回复');
+    expect(skill!.content).not.toContain('转写回复');
+    expect(skill!.content).not.toContain('进度播报');
+    expect(skill!.content).not.toContain('不要用 botmux send 发进度');
+    expect(skill!.content).not.toContain('「收到」「在看」');
+    expect(ASK_SKILL).not.toContain('转写回复（默认）');
+    expect(WHITEBOARD_SKILL).not.toContain('转写回复（默认）');
+  });
+});
+
+describe('built-in botmux-session-rename skill', () => {
+  it('is registered and teaches the self-scoped rename command + naming rules', () => {
+    const skill = BUILTIN_SKILLS.find(s => s.name === 'botmux-session-rename');
+    expect(skill).toBeDefined();
+    expect(skill!.content).toContain('botmux session rename');
+    // No escape hatch to target another session.
+    expect(skill!.content).toContain('--session-id');
+    // Naming convention + examples + stability rules.
+    expect(skill!.content).toContain('类型｜具体事项');
+    expect(skill!.content).toContain('排障｜支付链路超时');
+    expect(skill!.content).toContain('开发｜权限黑名单');
+    expect(skill!.content).toMatch(/阶段/);
+    // Distinct from the whole-chat rename skill.
+    expect(skill!.content).toContain('botmux-chat-rename');
+    expect(skill!.content).toContain('群名');
+    // Feishu thread titles are not changeable; only the botmux/Dashboard title is.
+    expect(skill!.content).toMatch(/omt|话题/);
+    expect(skill!.content).toContain('Dashboard');
   });
 });
 

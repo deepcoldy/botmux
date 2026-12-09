@@ -1,4 +1,5 @@
 // Sessions page shared helpers: pure display helpers and small API utilities.
+import { isWecomSource, providerBotKey, sessionSupports } from './providers/registry.js';
 import {
   botDisplayName,
   chatDisplayTitle,
@@ -10,6 +11,79 @@ import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { sessionTerminalHref } from './session-terminal.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
+import { sessionMutationBlockedText } from './session-mutation-blocked.js';
+import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
+import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
+import { hasManualSessionTitle, isBootstrapDisplayTitle } from '../../core/session-title-content.js';
+
+export function sessionDisplayTitle(row: Record<string, any>): string {
+  const title = String(row.title ?? '').trim();
+  if (!hasManualSessionTitle(row as { titleSource?: string; nativeSessionTitleUserDefined?: boolean }) && isBootstrapDisplayTitle(title)) {
+    return chatDisplayTitle(row) || title;
+  }
+  return title;
+}
+
+export function sessionLastActivityAt(row: Record<string, any>): number | undefined {
+  const times = [row.lastActivityAt, row.lastMessageAt].map(value => {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : typeof value === 'string' ? Date.parse(value) : NaN;
+  }).filter(value => Number.isFinite(value) && value > 0);
+  return times.length ? Math.max(...times) : undefined;
+}
+
+export function sessionSupportReason(row: Record<string, any>, translate: typeof t = t): string {
+  if (typeof row.agentAttention?.reason === 'string' && row.agentAttention.reason.trim()) return row.agentAttention.reason;
+  if (row.agentAttention) return translate('sessions.board.signalAgent');
+  if (row.pendingRepo === true) return translate('sessions.board.signalRepo');
+  if (row.tuiPromptActive === true) return translate('sessions.board.signalPrompt');
+  if (row.status === 'limited') return translate('sessions.board.signalLimited');
+  if (row.status === 'stalled') return translate('sessions.board.signalStalled');
+  return '';
+}
+
+export function resumeErrorMessage(reason: unknown, translate: typeof t = t): string {
+  if (reason === 'workspace_retired') return translate('sessions.resumeWorkspaceRetired');
+  return `${translate('sessions.resumeFailed')}: ${reason}`;
+}
+
+/** 「重启失败」提示：被未处理完的会话挡住时说清卡在什么、怎么办，其余沿用 daemon 的 message / error。 */
+export function restartErrorMessage(body: any, status: number, translate: typeof t = t): string {
+  const blocked = sessionMutationBlockedText(body, translate);
+  const reason = blocked
+    ? translate('sessions.restartBlocked', { detail: blocked })
+    : body?.message ?? body?.error ?? status;
+  return `${translate('sessions.restartFailed')}: ${reason}`;
+}
+
+export interface SessionRowTokenUsage {
+  in?: number | null;
+  out?: number | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreateTokens?: number;
+  turns?: number;
+  model?: string;
+}
+
+export interface SessionRowContextUsage {
+  usedTokens: number;
+  windowTokens: number | null;
+  percentUsed?: number;
+  compactions: number | null;
+  measuredAt: number;
+  source: string;
+}
+
+export interface SessionRowUsageDisplay {
+  tokenInText: string;
+  tokenOutText: string;
+  contextPercentText: string | null;
+  creditsText: string | null;
+  summaryText: string | null;
+  isRatioOrCreditsOnly: boolean;
+}
 
 export function tokenCount(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -18,6 +92,67 @@ export function tokenCount(value: unknown): number | null {
 export function formatTokenCount(value: unknown): string {
   const n = tokenCount(value);
   return n === null ? '-' : n.toLocaleString('en-US');
+}
+
+export function formatContextPercentUsed(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) return null;
+  return `ctx ${Math.round(value)}%`;
+}
+
+export function formatCredits(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  const formatted = value.toFixed(2);
+  return Number(formatted) > 0 ? `${formatted} credits` : null;
+}
+
+export function formatSessionRowUsage(
+  row: {
+    tokenUsage?: SessionRowTokenUsage | null;
+    contextUsage?: Partial<SessionRowContextUsage> | null;
+    credits?: unknown;
+  } | null | undefined,
+): SessionRowUsageDisplay {
+  const inCount = tokenCount(row?.tokenUsage?.in);
+  const outCount = tokenCount(row?.tokenUsage?.out);
+  const contextPercentText = formatContextPercentUsed(row?.contextUsage?.percentUsed);
+  const creditsText = formatCredits(row?.credits);
+
+  const hasPositiveTokens = (inCount !== null && inCount > 0) || (outCount !== null && outCount > 0);
+  const hasAnyTokenCount = inCount !== null || outCount !== null;
+  const hasRatioOrCredits = contextPercentText !== null || creditsText !== null;
+  const isRatioOrCreditsOnly = !hasPositiveTokens && hasRatioOrCredits;
+
+  if (isRatioOrCreditsOnly) {
+    const parts = [contextPercentText, creditsText].filter((part): part is string => part !== null);
+    return {
+      tokenInText: contextPercentText ?? '-',
+      tokenOutText: creditsText ?? '-',
+      contextPercentText,
+      creditsText,
+      summaryText: parts.length > 0 ? parts.join(' · ') : null,
+      isRatioOrCreditsOnly: true,
+    };
+  }
+
+  const tokenInText = formatTokenCount(inCount);
+  const baseTokenOutText = formatTokenCount(outCount);
+  const tokenOutText = creditsText
+    ? (outCount !== null ? `${baseTokenOutText} · ${creditsText}` : creditsText)
+    : baseTokenOutText;
+  const summaryParts = hasAnyTokenCount
+    ? [`${tokenInText} / ${baseTokenOutText}`, contextPercentText, creditsText].filter(
+      (part): part is string => part !== null,
+    )
+    : [];
+
+  return {
+    tokenInText,
+    tokenOutText,
+    contextPercentText,
+    creditsText,
+    summaryText: summaryParts.length > 0 ? summaryParts.join(' · ') : null,
+    isRatioOrCreditsOnly: false,
+  };
 }
 
 export interface SessionExchangePreview {
@@ -67,73 +202,20 @@ export function sessionExchangePreview(row: Record<string, any>): SessionExchang
   };
 }
 
-/** Reducer backing the session-card preview overlay's open/focus state. The
- * component drives its `useReducer` with these exact actions (not a parallel
- * mirror), so this unit-tests the real transitions — in particular the
- * Escape→refocus race: Escape closes the overlay AND returns focus to the
- * trigger, whose `focus` action would otherwise reopen it in the same event, so
- * `escape-refocus` arms a one-shot `suppressFocusOpen` that the immediately
- * following `focus` consumes instead of opening. */
-export interface PreviewOverlayState {
-  open: boolean;
-  /** One-shot: the next trigger `focus` must NOT open (set by escape-refocus). */
-  suppressFocusOpen: boolean;
-}
-
-export type PreviewOverlayAction = 'open' | 'close' | 'focus' | 'escape-refocus' | 'toggle';
-
-export const previewOverlayInitialState: PreviewOverlayState = { open: false, suppressFocusOpen: false };
-
-export function previewOverlayReducer(state: PreviewOverlayState, action: PreviewOverlayAction): PreviewOverlayState {
-  switch (action) {
-    case 'open':
-      return { open: true, suppressFocusOpen: false };
-    case 'close':
-      return { open: false, suppressFocusOpen: false };
-    case 'toggle':
-      return { open: !state.open, suppressFocusOpen: false };
-    case 'focus':
-      // Consume the one-shot: a refocus armed by Escape does NOT reopen.
-      if (state.suppressFocusOpen) return { open: state.open, suppressFocusOpen: false };
-      return { open: true, suppressFocusOpen: false };
-    case 'escape-refocus':
-      return { open: false, suppressFocusOpen: true };
-    default:
-      return state;
-  }
-}
-
 // CLI 过滤选项从 setup 的单一事实源 CLI_OPTIONS 派生，新增 CLI 自动跟随，
 // 不再手抄一份（手抄版曾漏 antigravity/traex/mir/kimi/genius）。
 // 'unknown' 兜底：没有 cliId 的会话在 filtered() 里按 'unknown' 归类。
 export const CLI_FILTER_OPTIONS = [...CLI_OPTIONS.map(o => o.id), 'unknown'];
 
-// 状态列收敛：「启动中」并入「进行中」（starting 归到 working 列）；「待办」重定义为
-// 任务态（有未完成 TODO），不再拿 idle 冒充——idle 且无未完成 todo 才是真「空闲」。
-export type BoardColumnId = 'needs-you' | 'working' | 'todo' | 'idle';
-
-export const BOARD_COLUMNS: Array<{ id: BoardColumnId; labelKey: string; hintKey: string }> = [
-  { id: 'needs-you', labelKey: 'sessions.board.needsYou', hintKey: 'sessions.board.needsYouHint' },
-  { id: 'working', labelKey: 'sessions.board.working', hintKey: 'sessions.board.workingHint' },
-  { id: 'todo', labelKey: 'sessions.board.todo', hintKey: 'sessions.board.todoHint' },
-  { id: 'idle', labelKey: 'sessions.board.idle', hintKey: 'sessions.board.idleHint' },
-];
+// 看板卡片左侧状态色条的语义分组，与会话任务状态一一对应：需要你 / 进行中 / 没做完 /
+// 本轮已交付 / 空闲。
+export type BoardColumnId = 'needs-you' | 'working' | 'todo' | 'done' | 'idle';
 
 export function cssToken(value: unknown): string {
   return String(value ?? 'unknown').toLowerCase().replace(/[^a-z0-9_-]/g, '-');
 }
 
-export const SESSION_STATUS_OPTIONS = [
-  'starting',
-  'working',
-  'idle',
-  'dormant',
-  'analyzing',
-  'stalled',
-  'active',
-  'limited',
-  'closed',
-];
+export const SESSION_STATUS_OPTIONS: readonly string[] = SESSION_STATUS_FILTERS.filter(status => status !== 'dormant' && status !== 'closed');
 
 export function sessionStatusText(status: unknown): string {
   const raw = String(status ?? 'unknown');
@@ -151,10 +233,9 @@ export function sessionRuntimeCounts(rows: Iterable<any>): {
   let resident = 0;
   let dormant = 0;
   for (const row of rows) {
-    if (row?.status === 'closed') continue;
-    logical++;
-    if (typeof row?.workerPid === 'number') resident++;
-    if (row?.status === 'dormant') dormant++;
+    if (matchesSessionRuntimeFilter(row, SESSION_SCOPE_OPEN)) logical++;
+    if (matchesSessionRuntimeFilter(row, SESSION_SCOPE_RESIDENT)) resident++;
+    if (matchesSessionRuntimeFilter(row, 'dormant')) dormant++;
   }
   return { logical, resident, dormant };
 }
@@ -183,6 +264,13 @@ export function sessionDirectChatText(s: any): string {
 }
 
 export function sessionLocationText(s: any): string {
+  if (isWecomSource(s)) {
+    const kind = s.chatType === 'single' || s.chatType === 'p2p' ? t('sessions.wecomDirectChat') : t('sessions.wecomGroupChat');
+    const name = String(s.chatDisplayName ?? '').trim();
+    // 服务端给没取到群名的会话填的是「企微私聊」这类占位名，不重复显示。
+    const showName = name && !/^(?:企微|企业微信)?(?:私聊|单聊|群聊)$/.test(name);
+    return `${t('provider.wecom')} · ${kind}${showName ? ` · ${name}` : ''}`;
+  }
   const chatId = String(s?.chatId ?? '').trim();
   if (s?.chatType === 'p2p') return sessionDirectChatText(s);
   const name = chatDisplayTitle(s);
@@ -236,117 +324,85 @@ export function sessionLocationTitle(s: any): string {
   return chatId && !label.includes(chatId) ? `${label} · ${chatId}` : label;
 }
 
+/** 会话范围与任务状态独立；空串表示当前视图的默认范围。 */
+export const SESSION_SCOPE_ANY = '__any';
+/** 显式范围不随视图变化：看板默认含已关闭，但点击「可继续」后只看未关闭。 */
+export const SESSION_SCOPE_OPEN = '__open';
+export const SESSION_SCOPE_RESIDENT = '__resident';
+
+export function resolveSessionScope(scope: string, keepClosed: boolean): string {
+  return scope || (keepClosed ? SESSION_SCOPE_ANY : SESSION_SCOPE_OPEN);
+}
+
+export function matchesSessionRuntimeFilter(row: Record<string, any>, status: string): boolean {
+  if (status === 'closed') return row?.status === 'closed';
+  if (row?.status === 'closed') return false;
+  if (status === SESSION_SCOPE_OPEN) return true;
+  if (status === SESSION_SCOPE_RESIDENT) return typeof row?.workerPid === 'number';
+  return status === 'dormant' && row?.status === 'dormant';
+}
+
+export interface SessionRowFilters {
+  q: string;
+  /** '' = 当前视图默认；__any / __open / __resident / dormant / closed = 会话范围。 */
+  scope: string;
+  /** '' = 全部任务状态；其它 = 任务状态（与会话范围取交集）。 */
+  status: string;
+  /** '' | 'yes'（/adopt 接入）| 'no'（飞书原生） */
+  adopt: string;
+  bot: string;
+  chat: string;
+  /** '' = 全部 CLI；没有 cliId 的会话按 'unknown' 归类。 */
+  cli: string;
+  showUnknownChats: boolean;
+}
+
+/** 会话范围与任务状态取交集；keepClosed 只决定未显式选择范围时的默认值。 */
+export function filterSessionRows<T extends Record<string, any>>(
+  rows: readonly T[],
+  filters: SessionRowFilters,
+  options: { keepClosed: boolean },
+): T[] {
+  const q = filters.q.trim().toLowerCase();
+  const scope = resolveSessionScope(filters.scope, options.keepClosed);
+  return rows.filter(s => {
+    if (filters.cli && String(s.cliId ?? 'unknown') !== filters.cli) return false;
+    if (!filters.showUnknownChats && isUnknownChatSession(s)) return false;
+    if (scope !== SESSION_SCOPE_ANY && !matchesSessionRuntimeFilter(s, scope)) return false;
+    if (filters.status && !matchesStatusFilter(s, filters.status)) return false;
+    if (filters.adopt === 'wecom') { if (!isWecomSource(s)) return false; }
+    else if (filters.adopt === 'lark') { if (isWecomSource(s)) return false; }
+    else if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
+    if (filters.bot && providerBotKey(s) !== filters.bot) return false;
+    if (filters.chat && String(s.chatId ?? '') !== filters.chat) return false;
+    if (q && !sessionSearchText(s).includes(q)) return false;
+    return true;
+  });
+}
+
+/** 用户是否施加了真正收窄结果的筛选维度。「显示未知聊天」是独立显示设置（有自己的
+ *  开关、默认开启），不算筛选——把它计入会让全新页面在零操作时就出现「清除筛选」。 */
+export function hasActiveSessionFilters(filters: SessionRowFilters): boolean {
+  return !!(filters.scope || filters.status || filters.bot || filters.chat || filters.cli || filters.adopt);
+}
+
+/** 清除筛选：清空范围、任务状态及其它筛选维度，搜索词与「显示未知聊天」显示设置原样保留
+ *  （清除筛选不应反过来隐藏一批会话，也不该改写用户的显示偏好）。 */
+export function clearSessionFilters(filters: SessionRowFilters): SessionRowFilters {
+  return {
+    q: filters.q,
+    scope: '',
+    status: '',
+    adopt: '',
+    bot: '',
+    chat: '',
+    cli: '',
+    showUnknownChats: filters.showUnknownChats,
+  };
+}
+
 export function sessionSearchText(s: any): string {
   return `${JSON.stringify(s)} ${sessionLocationText(s)} ${sessionLocationTitle(s)}`.toLowerCase();
-}
-
-export type SessionTopicKind = 'thread' | 'chat' | 'session';
-
-/** Location-level grouping used by the Dashboard topic view.
- *
- * This is intentionally not called a collaboration graph. A thread anchor
- * proves that sessions live in the same Lark topic, while chat-scope sessions
- * can only be grouped at whole-chat granularity. Neither relation proves which
- * session woke another one.
- */
-export interface SessionTopicGroup<T = any> {
-  key: string;
-  kind: SessionTopicKind;
-  chatId: string;
-  rootMessageId?: string;
-  title: string;
-  rows: T[];
-  botCount: number;
-  activeCount: number;
-  closedCount: number;
-  inferredBotInputCount: number;
-  latestActivityAt: number;
-  multiBot: boolean;
-  inferredBotTriggered: boolean;
-}
-
-function nonEmptyString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function sessionTopicKind(s: any): SessionTopicKind {
-  const chatId = nonEmptyString(s?.chatId);
-  const rootMessageId = nonEmptyString(s?.rootMessageId);
-  if (s?.scope === 'chat') return chatId ? 'chat' : 'session';
-  return chatId && rootMessageId ? 'thread' : 'session';
-}
-
-/** Stable location key for the current schema. Keep it separate from any
- * future `collaborationId`: location and logical task identity are different
- * dimensions and must not silently alias each other. */
-export function sessionTopicKey(s: any): string {
-  const chatId = nonEmptyString(s?.chatId);
-  const rootMessageId = nonEmptyString(s?.rootMessageId);
-  const kind = sessionTopicKind(s);
-  if (kind === 'thread') {
-    return `thread:${encodeURIComponent(chatId)}:${encodeURIComponent(rootMessageId)}`;
-  }
-  if (kind === 'chat') return `chat:${encodeURIComponent(chatId)}`;
-  return `session:${encodeURIComponent(nonEmptyString(s?.sessionId) || 'unknown')}`;
-}
-
-function topicTitle(rows: any[], fallback: string): string {
-  const ordered = [...rows].sort((a, b) => Number(a?.spawnedAt ?? 0) - Number(b?.spawnedAt ?? 0));
-  for (const row of ordered) {
-    const title = nonEmptyString(row?.title);
-    if (title) return title;
-  }
-  return fallback;
-}
-
-/** Group arbitrary Dashboard rows by their best available Lark conversation
- * anchor. Groups and members are sorted by recent activity for deterministic
- * rendering. */
-export function groupSessionsByTopic<T extends Record<string, any>>(rows: readonly T[]): SessionTopicGroup<T>[] {
-  const grouped = new Map<string, T[]>();
-  for (const row of rows) {
-    const key = sessionTopicKey(row);
-    const bucket = grouped.get(key);
-    if (bucket) bucket.push(row);
-    else grouped.set(key, [row]);
-  }
-
-  const result: SessionTopicGroup<T>[] = [];
-  for (const [key, members] of grouped) {
-    const sorted = [...members].sort((a, b) => Number(b.lastMessageAt ?? 0) - Number(a.lastMessageAt ?? 0));
-    const first = sorted[0] ?? ({} as T);
-    const kind = sessionTopicKind(first);
-    const chatId = nonEmptyString(first.chatId);
-    const rootMessageId = kind === 'thread' ? nonEmptyString(first.rootMessageId) : '';
-    const botIds = new Set(sorted
-      .map(row => nonEmptyString(row.larkAppId) || nonEmptyString(row.botName))
-      .filter(Boolean));
-    // Missing identity must not turn two sessions into a false multi-Bot
-    // signal. Count the group as one unknown Bot, but only claim multi-Bot
-    // collaboration when at least two distinct identities are present.
-    const botCount = Math.max(1, botIds.size);
-    const activeCount = sorted.filter(row => row.status !== 'closed').length;
-    const inferredBotInputCount = sorted.filter(row => row.lastInputFromBot === true).length;
-    const latestActivityAt = sorted.reduce((max, row) => Math.max(max, Number(row.lastMessageAt ?? 0)), 0);
-    const fallback = rootMessageId || chatId || nonEmptyString(first.sessionId) || key;
-    result.push({
-      key,
-      kind,
-      chatId,
-      ...(rootMessageId ? { rootMessageId } : {}),
-      title: topicTitle(sorted, fallback),
-      rows: sorted,
-      botCount,
-      activeCount,
-      closedCount: sorted.length - activeCount,
-      inferredBotInputCount,
-      latestActivityAt,
-      multiBot: botIds.size > 1,
-      inferredBotTriggered: inferredBotInputCount > 0,
-    });
-  }
-
-  return result.sort((a, b) => b.latestActivityAt - a.latestActivityAt || a.key.localeCompare(b.key));
 }
 
 export const terminalHref = sessionTerminalHref;
@@ -440,15 +496,14 @@ export function historySenderKey(message: any): string {
 }
 
 export function deriveSessionBoardColumn(s: any): BoardColumnId | null {
-  if (s.status === 'closed') return null;
-  // needs-you 保留 master 新增的 stalled 触发；starting 并入「进行中」(P1 命名收敛)。
-  if (s.pendingRepo || s.tuiPromptActive || s.agentAttention || s.status === 'limited' || s.status === 'stalled') return 'needs-you';
-  // 「启动中」并入「进行中」：starting / working / analyzing / active 同列。
-  if (s.status === 'starting' || s.status === 'working' || s.status === 'analyzing' || s.status === 'active') return 'working';
-  // 任务态优先于「空闲」：机器停了但还有未完成 TODO → 待办（真），正是要抓的
-  // 「活没干完」。读不到 todo（其它 CLI / 无 transcript）时退回空闲，不硬判。
-  if (hasOpenTodos(s)) return 'todo';
-  return 'idle';
+  switch (deriveDisplayTaskStatus(s).kind) {
+    case 'closed': return null;
+    case 'needs_you': return 'needs-you';
+    case 'working': return 'working';
+    case 'unfinished': return 'todo';
+    case 'delivered': return 'done';
+    default: return 'idle';
+  }
 }
 
 /** 会话是否有未完成 TODO（任务态）。openTodos 缺失 = 未知/不支持 → 视为无。 */
@@ -475,7 +530,22 @@ export function canRestartSession(s: any): boolean {
   // No restart for ANY remote CLI, matching the Feishu card render surface and
   // the server's 409 (remote_restart_unsupported): a riff worker refuses the
   // IPC, and a mojo worker executes it — cancelling the remote session.
-  return s.status !== 'closed' && !s.adopt && !s.pendingRepo && !isRemoteCliId(s.cliId);
+  return sessionSupports(s, 'restart') && s.status !== 'closed' && !s.adopt && !s.pendingRepo && !isRemoteCliId(s.cliId);
+}
+
+/**
+ * 会话详情抽屉底部的主操作组：'resume' 只放「恢复」，'live' 放接管 / 重启 / 关闭等
+ * 运行中操作，'none' 两组都不放。
+ *
+ * 飞书（不带 provider 的 legacy 行）只有 closed 才是「恢复」：dormant 只是 worker 退出后
+ * 的展示状态，底层会话没有关闭，对它发 resume 会被服务端以 not_closed 拒绝，所以它仍然
+ * 走运行中操作。企业微信行按服务端下发的能力：dormant 且声明可恢复时只放「恢复」。
+ */
+export function drawerFootActions(s: any): 'resume' | 'live' | 'none' {
+  const closed = s.status === 'closed';
+  if (!isWecomSource(s)) return closed ? 'resume' : 'live';
+  if ((closed || s.status === 'dormant') && sessionSupports(s, 'resume')) return 'resume';
+  return closed ? 'none' : 'live';
 }
 
 export interface PickerBot { larkAppId: string; botName: string; }

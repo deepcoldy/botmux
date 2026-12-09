@@ -25,26 +25,6 @@ let tempDir: string;
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
-// Mock config so dataDir points to our temp directory. `tempDir` acts as the
-// botmux home root: dataDir = <tempDir>/data, so the per-bot store lands at
-// <tempDir>/bots/<appId>/schedules.json (inside the cleaned-up temp tree).
-// We update tempDir in beforeEach; the getter ensures the latest value is used.
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
-const TEST_APP = 'cli_testapp0000000001';
-/** The per-bot store file for the bound test bot. */
-function storeFp(appId: string = TEST_APP): string {
-  return join(tempDir, 'bots', appId, 'schedules.json');
-}
-
 // Suppress log output during tests.
 vi.mock('../src/utils/logger.js', () => ({
   logger: {
@@ -55,6 +35,14 @@ vi.mock('../src/utils/logger.js', () => ({
   },
 }));
 
+import * as scheduleStore from '../src/services/schedule-store.js';
+
+const TEST_APP = 'cli_testapp0000000001';
+/** The per-bot store file for the bound test bot. */
+function storeFp(appId: string = TEST_APP): string {
+  return join(tempDir, 'bots', appId, 'schedules.json');
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 const TASK_PARAMS = {
@@ -64,28 +52,34 @@ const TASK_PARAMS = {
   prompt: 'Run the build pipeline',
   workingDir: '/workspace/project',
   chatId: 'oc_test_chat',
+  owner: { kind: 'ownerless' as const },
 };
 
 /**
- * Dynamically import a fresh copy of schedule-store.
- * Each call resets the module registry so the module-level `loaded` flag
- * and `tasks` Map start from scratch — simulating a process restart.
+ * Reset schedule-store's in-memory file snapshots and scope — simulating a
+ * process restart without vi.resetModules().
  */
 async function freshImport() {
-  vi.resetModules();
-  const mod = await import('../src/services/schedule-store.js');
-  mod.setScheduleScope(TEST_APP);
-  return mod;
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
+  scheduleStore.__resetScheduleStoreForTest();
+  scheduleStore.setScheduleScope(TEST_APP);
+  return scheduleStore;
 }
 
 // ─── Lifecycle ───────────────────────────────────────────────────────────────
 
+let cleanupDir: string;
+
 beforeEach(() => {
-  tempDir = mkdtempSync(join(tmpdir(), 'schedule-store-test-'));
+  cleanupDir = mkdtempSync(join(tmpdir(), 'schedule-store-test-'));
+  tempDir = cleanupDir;
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 
 afterEach(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
+  rmSync(cleanupDir, { recursive: true, force: true });
 });
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -178,10 +172,10 @@ describe('schedule-store', () => {
       expect(explicitTrue).not.toBe(absent);
 
       // create-or-return-identical: same id + silent flip must conflict, not no-op.
-      createTask({ ...TASK_PARAMS, id: 'fixed-id1', silent: true });
-      expect(() => createTask({ ...TASK_PARAMS, id: 'fixed-id1' })).toThrow(IdempotencyConflictError);
-      const same = createTask({ ...TASK_PARAMS, id: 'fixed-id1', silent: true });
-      expect(same.id).toBe('fixed-id1');
+      createTask({ ...TASK_PARAMS, id: 'fixed_id1', silent: true });
+      expect(() => createTask({ ...TASK_PARAMS, id: 'fixed_id1' })).toThrow(IdempotencyConflictError);
+      const same = createTask({ ...TASK_PARAMS, id: 'fixed_id1', silent: true });
+      expect(same.id).toBe('fixed_id1');
     });
 
     it('keeps the legacy single-chat canonical hash and persisted shape byte-for-byte compatible', async () => {
@@ -215,6 +209,125 @@ describe('schedule-store', () => {
         chatId: 'oc_primary',
         chatIds: ['oc_primary', 'oc_second', 'oc_third'],
       });
+    });
+
+    it('accepts workflow-derived wf3_/wf_ task ids within the 50-char alphabet', async () => {
+      const { createTask, getTask } = await freshImport();
+      const wf3 = createTask({ ...TASK_PARAMS, id: `wf3_${'a'.repeat(46)}` });
+      expect(wf3.id).toHaveLength(50);
+      const wf = createTask({ ...TASK_PARAMS, name: 'v2', id: `wf_${'b'.repeat(47)}` });
+      expect(wf.id).toHaveLength(50);
+      expect(getTask(wf3.id)?.id).toBe(wf3.id);
+      expect(getTask(wf.id)?.id).toBe(wf.id);
+    });
+
+    it('rejects task ids outside the [0-9a-z_]{1,50} alphabet', async () => {
+      const { createTask, listTasks } = await freshImport();
+      expect(() => createTask({ ...TASK_PARAMS, id: 'has-dash' })).toThrow();
+      expect(() => createTask({ ...TASK_PARAMS, id: 'UpperCase' })).toThrow();
+      expect(() => createTask({ ...TASK_PARAMS, id: 'a/b' })).toThrow();
+      expect(() => createTask({ ...TASK_PARAMS, id: 'a'.repeat(51) })).toThrow();
+      expect(listTasks()).toHaveLength(0);
+    });
+
+    it('canonical hash: ownerOpenId is absent for ownerless input and distinguishes owners', async () => {
+      const { canonicalScheduleInput, createTask } = await freshImport();
+      const { computeInputHash } = await import('../src/utils/canonical-input-hash.js');
+
+      const ownerless = computeInputHash(canonicalScheduleInput(TASK_PARAMS));
+      // Undefined ownerOpenId is dropped by the canonical serializer, so old
+      // inputs hash exactly as before the field existed.
+      expect(computeInputHash(canonicalScheduleInput({ ...TASK_PARAMS, ownerOpenId: undefined })))
+        .toBe(ownerless);
+      const ownerA1 = computeInputHash(canonicalScheduleInput({ ...TASK_PARAMS, ownerOpenId: 'ou_a' }));
+      const ownerA2 = computeInputHash(canonicalScheduleInput({ ...TASK_PARAMS, ownerOpenId: 'ou_a' }));
+      const ownerB = computeInputHash(canonicalScheduleInput({ ...TASK_PARAMS, ownerOpenId: 'ou_b' }));
+      expect(ownerA1).toBe(ownerA2);
+      expect(ownerA1).not.toBe(ownerless);
+      expect(ownerA1).not.toBe(ownerB);
+
+      // ownerOpenId is part of create-or-return-identical input: same id with a
+      // different owner is an idempotency conflict, not a silent no-op.
+      createTask({ ...TASK_PARAMS, id: 'wf_owner_hash', owner: { kind: 'human', openId: 'ou_a' } });
+      expect(() => createTask({ ...TASK_PARAMS, id: 'wf_owner_hash', owner: { kind: 'human', openId: 'ou_b' } }))
+        .toThrow('IdempotencyConflict');
+    });
+
+    it('persists ownerOpenId across reloads', async () => {
+      const store1 = await freshImport();
+      const task = store1.createTask({ ...TASK_PARAMS, owner: { kind: 'human', openId: 'ou_creator' } });
+      expect(task.ownerOpenId).toBe('ou_creator');
+      const store2 = await freshImport();
+      expect(store2.getTask(task.id)?.ownerOpenId).toBe('ou_creator');
+    });
+
+    it('keeps a claim-card run-as identity across reloads and drops a malformed one', async () => {
+      const store1 = await freshImport();
+      const task = store1.createTask(TASK_PARAMS);
+      const claim = {
+        openId: 'ou_claimant', unionId: 'on_claimant', larkAppId: TEST_APP,
+        claimedAt: '2026-10-26T10:00:00.000Z',
+      };
+      store1.projectAuthoritativeTask({ ...task, runAsClaim: claim }, TEST_APP);
+      const store2 = await freshImport();
+      expect(store2.getTask(task.id)?.runAsClaim).toEqual(claim);
+      store2.projectAuthoritativeTask({ ...task, runAsClaim: { ...claim, unionId: 'ou_not_a_union' } }, TEST_APP);
+      const store3 = await freshImport();
+      expect(store3.getTask(task.id)?.runAsClaim).toBeUndefined();
+    });
+  });
+
+  describe('until-done state and run ledger', () => {
+    const ONCE = { kind: 'once' as const, runAt: '2026-10-30T02:00:00.000Z', display: 'once' };
+
+    it('survives reloads and leaves pre-existing canonical hashes unchanged', async () => {
+      const store1 = await freshImport();
+      const plain = store1.createTask({ ...TASK_PARAMS });
+      const plainHash = store1.canonicalScheduleInput(plain);
+      const task = store1.createTask({ ...TASK_PARAMS, parsed: ONCE, schedule: ONCE.runAt,
+        untilDone: { status: 'open', attempts: 0, deadline: '2026-11-20T00:00:00.000Z', retryMinutes: 360 },
+        notify: ['failing'] });
+      const store2 = await freshImport();
+      expect(store2.getTask(task.id)).toMatchObject({
+        untilDone: { status: 'open', attempts: 0, deadline: '2026-11-20T00:00:00.000Z', retryMinutes: 360 },
+        notify: ['failing'],
+      });
+      expect(store2.canonicalScheduleInput(store2.getTask(plain.id)!)).toEqual(plainHash);
+      expect(store2.canonicalScheduleInput(store2.getTask(task.id)!))
+        .not.toEqual(store2.canonicalScheduleInput({ ...store2.getTask(task.id)!, untilDone: undefined }));
+    });
+
+    it('does not consume an until-done one-shot on the legacy settlement path', async () => {
+      const store1 = await freshImport();
+      const plain = store1.createTask({ ...TASK_PARAMS, parsed: ONCE, schedule: ONCE.runAt });
+      const task = store1.createTask({ ...TASK_PARAMS, parsed: ONCE, schedule: ONCE.runAt,
+        untilDone: { status: 'open', attempts: 0 } });
+      for (const id of [plain.id, task.id]) {
+        expect(store1.claimRun(id, { lastRunAt: new Date().toISOString(), nextRunAt: undefined, lastRunId: `run-${id}` }).ok)
+          .toBe(true);
+        store1.markRun(id, false, 'dispatch failed', undefined, `run-${id}`);
+      }
+      const store2 = await freshImport();
+      expect(store2.getTask(plain.id)).toMatchObject({ enabled: false, disabledReason: 'once_completed',
+        runStats: { failed: 1, consecutiveFailures: 1 } });
+      expect(store2.getTask(task.id)).toMatchObject({ enabled: true, lastStatus: 'error',
+        runStats: { failed: 1, consecutiveFailures: 1 }, untilDone: { status: 'open' } });
+      expect(Date.parse(store2.getTask(task.id)!.nextRunAt!)).toBeGreaterThan(Date.now());
+    });
+
+    it('keeps a manual pause taken while the run was in flight on the legacy path', async () => {
+      const store1 = await freshImport();
+      const task = store1.createTask({ ...TASK_PARAMS, parsed: ONCE, schedule: ONCE.runAt,
+        untilDone: { status: 'open', attempts: 0, retryMinutes: 120 } });
+      expect(store1.claimRun(task.id, { lastRunAt: new Date().toISOString(), nextRunAt: undefined,
+        lastRunId: 'run-paused' }).ok).toBe(true);
+      // A person pauses while the claimed run is still in flight.
+      store1.updateTask(task.id, { enabled: false, disabledReason: 'manual' });
+      store1.markRun(task.id, true, undefined, undefined, 'run-paused');
+      const store2 = await freshImport();
+      expect(store2.getTask(task.id)).toMatchObject({ enabled: false, disabledReason: 'manual',
+        lastStatus: 'ok', runStats: { dispatched: 1 }, untilDone: { status: 'open', attempts: 1 } });
+      expect(Date.parse(store2.getTask(task.id)!.nextRunAt!)).toBeGreaterThan(Date.now());
     });
   });
 
@@ -270,6 +383,16 @@ describe('schedule-store', () => {
       updateTask(task.id, { enabled: false });
       const updated = getTask(task.id);
       expect(updated!.enabled).toBe(false);
+      expect(updated!.disabledReason).toBe('manual');
+    });
+
+    it('clears the disable reason when a task is re-enabled', async () => {
+      const { createTask, updateTask, getTask } = await freshImport();
+      const task = createTask(TASK_PARAMS);
+      updateTask(task.id, { enabled: false });
+      updateTask(task.id, { enabled: true });
+      expect(getTask(task.id)).toMatchObject({ enabled: true });
+      expect(getTask(task.id)?.disabledReason).toBeUndefined();
     });
 
     it('should update lastRunAt', async () => {
@@ -424,7 +547,33 @@ describe('schedule-store', () => {
       const reloaded = store2.getTask(task.id);
       expect(reloaded).toBeDefined();
       expect(reloaded!.enabled).toBe(false);
+      expect(reloaded!.disabledReason).toBe('manual');
       expect(reloaded!.lastRunAt).toBe('2026-01-01T00:00:00.000Z');
+    });
+
+    it('persists a valid disable reason and drops unknown legacy values', async () => {
+      const store1 = await freshImport();
+      const task = store1.createTask(TASK_PARAMS);
+      store1.updateTask(task.id, { enabled: false, disabledReason: 'once_completed' });
+      expect((await freshImport()).getTask(task.id)?.disabledReason).toBe('once_completed');
+
+      const raw = JSON.parse(readFileSync(storeFp(), 'utf-8'));
+      raw[task.id].disabledReason = 'unknown';
+      writeFileSync(storeFp(), JSON.stringify(raw));
+      expect((await freshImport()).getTask(task.id)?.disabledReason).toBeUndefined();
+    });
+
+    it('marks one-shot completion separately from an operator pause', async () => {
+      const store = await freshImport();
+      const task = store.createTask({
+        ...TASK_PARAMS,
+        schedule: '2026-09-20T03:00:00.000Z',
+        parsed: { kind: 'once', runAt: '2026-09-20T03:00:00.000Z', display: 'once' },
+      });
+      store.markRun(task.id, true);
+      expect(store.getTask(task.id)).toMatchObject({
+        enabled: false, disabledReason: 'once_completed', lastStatus: 'ok',
+      });
     });
 
     // 每次 reload 都按 normalizeTask 的字段白名单重建任务对象，白名单漏一个字段就
@@ -474,7 +623,7 @@ describe('schedule-store', () => {
 
     it('preserves modern and legacy scope values across reload/migration', async () => {
       const store1 = await freshImport();
-      const modern = store1.createTask({ ...TASK_PARAMS, id: 'modern-scope', scope: 'thread' });
+      const modern = store1.createTask({ ...TASK_PARAMS, id: 'modern_scope', scope: 'thread' });
       expect(modern.scope).toBe('thread');
 
       const fp = storeFp();
@@ -494,7 +643,7 @@ describe('schedule-store', () => {
       writeFileSync(fp, JSON.stringify(onDisk, null, 2), 'utf-8');
 
       const store2 = await freshImport();
-      expect(store2.getTask('modern-scope')?.scope).toBe('thread');
+      expect(store2.getTask('modern_scope')?.scope).toBe('thread');
       expect(store2.getTask('legacy-scope')?.scope).toBe('chat');
       expect(store2.getTask('legacy-scope')?.parsed).toEqual({
         kind: 'cron',
@@ -534,51 +683,31 @@ describe('schedule-store', () => {
 
     it('rolls back memory and disk when persistence fails before rename', async () => {
       const store = await freshImport();
-      const original = store.createTask({ ...TASK_PARAMS, id: 'durable-original' });
+      const original = store.createTask({ ...TASK_PARAMS, id: 'durable_original' });
       const fp = storeFp();
       const before = readFileSync(fp, 'utf-8');
 
       store.__setScheduleStoreBeforeRenameTestHook(() => {
         throw new Error('injected persistence failure');
       });
-      expect(() => store.updateTask(original.id, { enabled: false })).toThrow(
+      expect(() => store.updateTask(original.id, { enabled: false, prompt: 'new prompt' })).toThrow(
         'injected persistence failure',
       );
       store.__setScheduleStoreBeforeRenameTestHook(undefined);
 
       expect(readFileSync(fp, 'utf-8')).toBe(before);
       expect(store.getTask(original.id)?.enabled).toBe(true);
+      expect(store.getTask(original.id)?.prompt).toBe(original.prompt);
       expect(readdirSync(tempDir).filter(name => name.includes('.tmp.'))).toEqual([]);
 
       // The store remains usable after the failed transaction.
-      store.updateTask(original.id, { enabled: false });
+      store.updateTask(original.id, { enabled: false, prompt: 'new prompt' });
       expect(store.getTask(original.id)?.enabled).toBe(false);
     });
 
-    it('does not lose updates when a stale module instance mutates later', async () => {
-      const store1 = await freshImport();
-      store1.createTask({ ...TASK_PARAMS, id: 'from-store-1-a', name: 'one-a' });
-
-      const store2 = await freshImport();
-      expect(store2.listTasks().map(task => task.id)).toEqual(['from-store-1-a']);
-
-      // store2 now has a stale in-memory map. store1 commits another task,
-      // then store2 writes. The lock-internal forced reload must retain both.
-      store1.createTask({ ...TASK_PARAMS, id: 'from-store-1-b', name: 'one-b' });
-      store2.createTask({ ...TASK_PARAMS, id: 'from-store-2', name: 'two' });
-
-      const persisted = JSON.parse(readFileSync(storeFp(), 'utf-8'));
-      expect(Object.keys(persisted).sort()).toEqual([
-        'from-store-1-a',
-        'from-store-1-b',
-        'from-store-2',
-      ]);
-      expect(store1.listTasks().map(task => task.id).sort()).toEqual([
-        'from-store-1-a',
-        'from-store-1-b',
-        'from-store-2',
-      ]);
-    });
+    // 跨实例并发写（两个独立模块/进程快照）的三个场景已移至
+    // test/schedule-store-cross-instance.test.ts（vi.resetModules 真隔离，
+    // Vitest-only 白名单）；本文件的 freshImport 用重置钩子模拟单实例重启。
   });
 
   // ── Edge cases ──────────────────────────────────────────────────────────

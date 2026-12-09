@@ -21,7 +21,7 @@ import {
   requestGrantForAskClicker,
   type AskGrantRequestDeps,
 } from '../src/im/lark/ask-grant-request.js';
-import { _resetForTest as _resetPending, isThrottled, markDenied } from '../src/im/lark/grant-pending.js';
+import { _resetForTest as _resetPending, _simulateRestartForTest, checkNonce, isThrottled, markDenied } from '../src/im/lark/grant-pending.js';
 import { DEFAULT_GRANT_QUOTA, DEFAULT_GRANT_DURATION_MS } from '../src/services/grant-policy.js';
 
 const ASK = {
@@ -88,6 +88,34 @@ describe('requestGrantForAskClicker', () => {
     expect(flat).not.toContain('grant_global');
     // 目标是点击者本人。
     expect(flat).toContain('ou_pm');
+  });
+
+  // 接线钉：卡发出去之后才落盘，daemon 重启后 owner 照样能点；发卡失败则什么都不留。
+  it('发卡成功 → 卡片落盘，daemon 重启后 nonce 仍有效', async () => {
+    let sent: string | undefined;
+    requestGrantForAskClicker(ASK, 'ou_pm', okDeps({
+      deliverCard: async (_t, json) => { sent = json; },
+    }));
+    await vi.waitFor(() => expect(sent).toBeDefined());
+    const nonce = /"nonce":"([^"]+)"/.exec(sent!)?.[1];
+    expect(nonce).toBeTruthy();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    _simulateRestartForTest();
+    expect(checkNonce('cli_ask', 'oc_chat', 'ou_pm', nonce!)).toBe(true);
+    expect(isThrottled('cli_ask', 'oc_chat', 'ou_pm')).toBe(true);
+  });
+
+  it('发卡失败 → 不落盘，daemon 重启后不留节流', async () => {
+    let attempted: string | undefined;
+    requestGrantForAskClicker(ASK, 'ou_pm', okDeps({
+      deliverCard: async (_t, json) => { attempted = json; throw new Error('send failed'); },
+    }));
+    await vi.waitFor(() => expect(attempted).toBeDefined());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const nonce = /"nonce":"([^"]+)"/.exec(attempted!)?.[1];
+    _simulateRestartForTest();
+    expect(checkNonce('cli_ask', 'oc_chat', 'ou_pm', nonce!)).toBe(false);
+    expect(isThrottled('cli_ask', 'oc_chat', 'ou_pm')).toBe(false);
   });
 
   it('已 pending / 冷却期 → pending（不重复发卡）', () => {
@@ -186,6 +214,37 @@ describe('ask 卡片点击：unauthorized → 授权卡', () => {
     // 授权卡带的是这个 ask 的 chat / 卡片锚点，target 是点击者。
     expect(requestGrant).toHaveBeenCalledWith(
       expect.objectContaining({ larkAppId: 'cli_ask', chatId: 'oc_chat', cardMessageId: 'om_askcard' }),
+      'ou_pm',
+    );
+  });
+
+  it('chat-scope 话题内 ask 被非授权人点击时，授权卡保留冻结话题 cardRootMessageId', async () => {
+    let captured: { askId: string; nonce: string } | undefined;
+    setCardDispatcher({
+      async send(ask) {
+        captured = { askId: ask.askId, nonce: ask.nonce };
+        return { messageId: 'om_topic_card' };
+      },
+    });
+    void registerAsk({
+      larkAppId: 'cli_ask',
+      chatId: 'oc_chat',
+      rootMessageId: null,
+      cardRootMessageId: 'om_frozen_topic',
+      sessionId: 'sess-chat-topic',
+      questions: [{
+        prompt: '要发布吗？',
+        options: [{ key: 'deploy', label: '发布' }, { key: 'rollback', label: '回滚' }],
+        multiSelect: false,
+      }],
+      timeoutMs: 10_000,
+    });
+    await vi.waitFor(() => expect(captured).toBeDefined());
+    const requestGrant = vi.fn(() => 'sent' as const);
+    const res: any = await click(captured!.askId, captured!.nonce, 'ou_pm', { requestGrant });
+    expect(res.toast.content).toContain('再点一次');
+    expect(requestGrant).toHaveBeenCalledWith(
+      expect.objectContaining({ larkAppId: 'cli_ask', chatId: 'oc_chat', rootMessageId: 'om_frozen_topic', cardMessageId: 'om_topic_card' }),
       'ou_pm',
     );
   });

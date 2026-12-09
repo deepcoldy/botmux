@@ -23,6 +23,9 @@ import {
   type WorkbenchCapabilityActor,
 } from '../src/dashboard/auth.js';
 import { defaultWorkbenchLayout, type WorkbenchSessionRow } from '../src/dashboard/web/agent-workbench-model.js';
+import { store } from '../src/dashboard/web/store.js';
+import { useDashboardStore } from '../src/dashboard/web/react-hooks.js';
+import { CLOSED_HISTORY_SEARCH_DEBOUNCE_MS } from '../src/dashboard/web/closed-history-search.js';
 import {
   workbenchLayoutStorageKey,
   type WorkbenchStorage,
@@ -266,6 +269,32 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
+  it('opens the Dock chat through a real link, never scripted navigation', async () => {
+    // Feishu places the chat beside the Dock only for a genuine link activation;
+    // scripting the open (window.open / location.assign) navigated the Dock away.
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchDockView, {
+        sessions: sessions(3),
+        online: true,
+        authenticated: true,
+        initialSessionId: 'session-0',
+        api,
+        sdk: null,
+        h5Context: { enabled: true, appId: 'cli_x', brand: 'feishu', entryPath: '/auth/feishu' },
+        targetOrigin: 'https://dash.example',
+        location: null,
+        onRouteChange: () => {},
+      }));
+    });
+    const chat = renderer.root.findAll(node => node.type === 'a' && textOf(node) === '打开聊天');
+    expect(chat).toHaveLength(1);
+    expect(chat[0].props.href).toContain('openChatId=');
+    expect(chat[0].props.target).toBe('_blank');
+    expect(chat[0].props.onClick).toBeUndefined();
+    act(() => renderer.unmount());
+  });
+
   it('renders the full Sessions list in the fixed mobile page stack', async () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
@@ -355,13 +384,13 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
-  it('keeps the original locate action and adds a direct jump link for a native topic', async () => {
+  it.each(['group', 'p2p'] as const)('keeps locate and direct jump for a native %s topic', async (chatType) => {
     const located: string[] = [];
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(
         kindSession({
-          chatType: 'group',
+          chatType,
           scope: 'thread',
           feishuThreadLink: 'https://applink.feishu.cn/client/thread/open?open_thread_id=omt_0',
         }),
@@ -370,9 +399,8 @@ describe('Agent Workbench components', () => {
     });
     const badges = kindBadges(renderer);
     expect(badges).toHaveLength(1);
-    expect(textOf(badges[0])).toBe('话题');
-    expect(badges[0].props.className).toContain('is-thread');
-    expect(badges[0].props.title).toBe('话题会话');
+    expect(textOf(badges[0])).toBe(chatType === 'p2p' ? '单聊' : '话题');
+    expect(badges[0].props.className).toContain(chatType === 'p2p' ? 'is-p2p' : 'is-thread');
 
     // 原定位仍走 POST /locate，并保留服务端一致的冷却状态。
     const locate = locateButtons(renderer);
@@ -395,15 +423,17 @@ describe('Agent Workbench components', () => {
     expect(jump[0].props.rel).toBe('noopener');
     expect(jump[0].props['aria-label']).toContain('跳转到原话题');
     expect(textOf(jump[0])).toBe('跳转');
+    await act(async () => { jump[0].props.onClick({ stopPropagation() {} }); });
+    expect(located).toEqual(['session-0']);
     act(() => renderer.unmount());
   });
 
-  it('keeps locate but hides jump for a legacy thread row without its native topic id', async () => {
+  it.each(['group', 'p2p'] as const)('keeps locate but hides jump for a legacy %s thread without its native topic id', async (chatType) => {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(
         AgentWorkbenchView,
-        kindViewProps(kindSession({ chatType: 'group', scope: 'thread' })),
+        kindViewProps(kindSession({ chatType, scope: 'thread' })),
       ));
     });
     expect(locateButtons(renderer)).toHaveLength(1);
@@ -413,24 +443,106 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
-  it('leaves a group-chat row with chat only and no redundant locate or jump action', async () => {
+  it.each(['group', 'p2p'] as const)('leaves a %s chat-scope row without redundant topic actions', async (chatType) => {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(
         AgentWorkbenchView,
-        kindViewProps(kindSession({ chatType: 'group', scope: 'chat' })),
+        kindViewProps(kindSession({ chatType, scope: 'chat', feishuThreadLink: 'https://applink.feishu.cn/client/thread/open?open_thread_id=omt_stale' })),
       ));
     });
     const badges = kindBadges(renderer);
     expect(badges).toHaveLength(1);
-    expect(textOf(badges[0])).toBe('群');
-    expect(badges[0].props.className).toContain('is-group');
+    expect(textOf(badges[0])).toBe(chatType === 'p2p' ? '单聊' : '群');
+    expect(badges[0].props.className).toContain(chatType === 'p2p' ? 'is-p2p' : 'is-group');
     // 群会话没有原话题定位；聊天已经是 chat/open，因此不再重复渲染跳转。
     expect(locateButtons(renderer)).toHaveLength(0);
     expect(jumpLinks(renderer)).toHaveLength(0);
     // 但聊天入口照旧在，否则这条断言会把「按钮全没了」也当成通过。
     expect(renderer.root.findAll(node =>
       node.type === 'a' && String(node.props.className ?? '').includes('is-chat')).length).toBeGreaterThan(0);
+    act(() => renderer.unmount());
+  });
+
+  it.each(['working', 'closed', 'dormant'])('keeps p2p topic actions across %s session snapshots', async (status) => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const session = kindSession({ chatType: 'p2p', scope: 'thread', status });
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(session)));
+    });
+    expect(locateButtons(renderer)).toHaveLength(1);
+    expect(jumpLinks(renderer)).toHaveLength(0);
+    // A later server snapshot may backfill the native topic, including after restore.
+    await act(async () => {
+      renderer.update(React.createElement(AgentWorkbenchView, kindViewProps({
+        ...session, status: 'working',
+        feishuThreadLink: 'https://applink.feishu.cn/client/thread/open?open_thread_id=omt_restored',
+      })));
+    });
+    expect(locateButtons(renderer)).toHaveLength(1);
+    expect(jumpLinks(renderer)[0].props.href).toContain('open_thread_id=omt_restored');
+    expect(kindBadges(renderer)[0].props.className).toContain('is-p2p');
+    act(() => renderer.unmount());
+  });
+
+  it('does not infer native topic actions from a legacy p2p routing anchor or mode', async () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(kindSession({
+        chatType: 'p2p', p2pMode: 'thread', threadId: 'om_legacy',
+      }))));
+    });
+    expect(locateButtons(renderer)).toHaveLength(0);
+    expect(jumpLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('reports p2p locate failures and allows retry without creating a jump link', async () => {
+    const locateSession = vi.fn().mockRejectedValueOnce(new Error('root unavailable')).mockResolvedValueOnce(undefined);
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(
+        kindSession({ chatType: 'p2p', scope: 'thread' }), { api: { ...api, locateSession } },
+      )));
+    });
+    await act(async () => { locateButtons(renderer)[0].props.onClick({ stopPropagation() {} }); });
+    expect(locateSession).toHaveBeenCalledWith('session-0');
+    expect(locateButtons(renderer)[0].props.title).toContain('root unavailable');
+    expect(locateButtons(renderer)[0].props.disabled).toBe(false);
+    expect(jumpLinks(renderer)).toHaveLength(0);
+    await act(async () => { locateButtons(renderer)[0].props.onClick({ stopPropagation() {} }); });
+    expect(locateSession).toHaveBeenCalledTimes(2);
+    expect(locateButtons(renderer)[0].props.disabled).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('dedupes repeated locate activations while the same session request is in flight', async () => {
+    // e2e 钉住真实浏览器里 pending 时按钮 disabled；这里直接调 onClick，覆盖绕过
+    // DOM 禁用态的重复激活（键盘/程序化），钉住列表级在途集合的重入守卫。
+    let resolveLocate: (() => void) | undefined;
+    const locateSession = vi.fn(() => new Promise<void>(resolve => { resolveLocate = resolve; }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(
+        kindSession({ chatType: 'thread', scope: 'thread' }),
+        { api: { ...api, locateSession } },
+      )));
+    });
+    const locateButton = () => locateButtons(renderer)[0];
+    await act(async () => { locateButton().props.onClick({ stopPropagation() {} }); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('发送中');
+    // 首次请求未结算时重复激活同一个 handler：在途集合必须挡住后续调用。
+    await act(async () => {
+      locateButton().props.onClick({ stopPropagation() {} });
+      locateButton().props.onClick({ stopPropagation() {} });
+    });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(locateButton().props.disabled).toBe(true);
+    // 结算后只进入确认冷却，不补发请求。
+    await act(async () => { resolveLocate?.(); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('已发送');
     act(() => renderer.unmount());
   });
 
@@ -698,7 +810,7 @@ describe('Agent Workbench 未读与分组维度', () => {
     // 默认维度是「状态」，也就是改版前那套分组。
     expect(select.props.value).toBe('status');
     expect(select.findAllByType('option').map(textOf))
-      .toEqual(['状态', '机器人', '会话位置', '类型', 'CLI', '活跃时间']);
+      .toEqual(['状态', '机器人', '会话位置', '类型', 'CLI', '活跃时间', 'Worktree']);
     expect(groupHeaderLabels(renderer)).toEqual(['进行中']);
 
     // 切到「机器人」：组头换成机器人名，按最新活跃排序（session-1 更新）。
@@ -752,6 +864,42 @@ describe('Agent Workbench 未读与分组维度', () => {
     // 未读的 session-1 被抽走后，剩下的只有 Builder 那一组——空桶不产出组头。
     expect(groupHeaderLabels(renderer)).toEqual(['待你处理', 'Builder']);
     expect(unreadRowLabels(renderer)).toEqual(['Full title for session 1. 待你处理. 有新回复']);
+    act(() => renderer.unmount());
+  });
+});
+
+describe('Agent Workbench 搜索覆盖更早的已关闭会话', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    store.replaceSnapshot([], []);
+  });
+
+  /** 与真实路由页一致：会话列表来自共享 store。 */
+  function StoreBackedWorkbench(): React.JSX.Element {
+    const snapshot = useDashboardStore();
+    const rows = [...snapshot.sessions.values()] as WorkbenchSessionRow[];
+    return React.createElement(AgentWorkbenchView, kindViewProps(rows[0], { sessions: rows }));
+  }
+
+  it('输入搜索词后去服务端补查更早的已关闭会话，结果出现在列表里', async () => {
+    vi.useFakeTimers();
+    store.replaceSnapshot(sessions(3), [], undefined, { closedCursor: 'older', closedTotal: 900 });
+    const fetchMock = vi.fn(async (url: string) => new Response(JSON.stringify(
+      url === '/api/sessions?view=closed&q=ledger'
+        ? { sessions: [{ sessionId: 'session-archived', status: 'closed', title: 'Archived ledger migration', botName: 'Builder', lastMessageAt: 1_700_000_000_000 }], closedCursor: null }
+        : {},
+    )));
+    vi.stubGlobal('fetch', fetchMock);
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(StoreBackedWorkbench)); });
+    const search = renderer.root.find(node => node.type === 'input' && node.props.type === 'search');
+    await act(async () => { search.props.onChange({ currentTarget: { value: 'ledger' } }); });
+    const titles = () => renderer.root.findAll(node => node.props.role === 'option').map(node => String(node.props['aria-label']));
+    expect(titles().some(label => label.includes('Archived ledger migration'))).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(CLOSED_HISTORY_SEARCH_DEBOUNCE_MS); });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions?view=closed&q=ledger', '/api/sessions?view=content&q=ledger']);
+    expect(titles().some(label => label.includes('Archived ledger migration'))).toBe(true);
     act(() => renderer.unmount());
   });
 });
@@ -1616,13 +1764,13 @@ describe('P1-4 操作入口按最小能力集渲染', () => {
     return renderer.root.findAllByType('button').map(node => textOf(node));
   }
 
-  it('六类身份矩阵：定位遵循写能力，跳转不依赖写能力，接管仍遵循投影', async () => {
+  it.each(['group', 'p2p'] as const)('六类身份矩阵（%s）：定位遵循写能力，跳转只读，接管遵循投影', async (chatType) => {
     for (const { name, actor, authenticated } of MATRIX) {
       const capabilities = projectWorkbenchOperationCapabilities(actor);
       let renderer!: TestRenderer.ReactTestRenderer;
       await act(async () => {
         renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, {
-          sessions: [fullSurfaceSession()],
+          sessions: [{ ...fullSurfaceSession(), chatType }],
           online: true,
           authenticated,
           capabilities,
@@ -1946,6 +2094,101 @@ describe('会话坞：终端链接的触屏契约（P1-17）', () => {
 
     expect(viewLinkCalls).toEqual([]);
     expect(actionLinks(renderer)[0].props.href).toBe('https://riff.example/terminal/abc');
+    act(() => renderer.unmount());
+  });
+
+  // P2 回归（复审 6200604604）：真实挂起路径 suspendWorker 会清空 session.webPort
+  // 并下发 status=dormant + webPort:null。workbenchTerminalHref 把 webPort 非空当作
+  // 终端入口存在的信号，于是 Dock 旧门控 Boolean(cookieTerminalLink) 为假、hook 不启用，
+  // 新增的「会话已挂起」文案对真实挂起行不可达，坞里反而显示「无终端」。
+  it('真实 dormant 行（webPort 被挂起清空）触屏下仍取链并显示挂起态，而不是「无终端」', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'dormant', webPort: null, proxyPort: 7682 },
+      viewLink: async () => ({ url: null, suspended: true, expiresAt: null }),
+    });
+
+    expect(viewLinkCalls).toEqual(['session-0']);
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('会话已挂起');
+    expect(json).not.toContain('无终端');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('Dock 挂起态每 8 秒重试，唤醒后用新签发的只读链接恢复「终端链接」', async () => {
+    vi.useFakeTimers();
+    try {
+      setTouchEnvironment(true);
+      const sequence = [
+        { url: null as string | null, suspended: true as const, expiresAt: null },
+        { url: VIEW_LINK, expiresAt: Date.now() + 35_000 },
+      ];
+      let issued = 0;
+      const { renderer, viewLinkCalls } = await renderDock({
+        session: { status: 'dormant', webPort: null, proxyPort: 7682 },
+        viewLink: async () => sequence[Math.min(issued++, sequence.length - 1)],
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      expect(viewLinkCalls).toEqual(['session-0']);
+      expect(JSON.stringify(renderer.toJSON())).toContain('会话已挂起');
+      expect(actionLinks(renderer)).toHaveLength(0);
+
+      // hook 在挂起响应后安排 8s 退避重试；唤醒后服务端回新链，坞里恢复终端链接入口。
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+      expect(viewLinkCalls).toEqual(['session-0', 'session-0']);
+      const anchors = actionLinks(renderer);
+      expect(anchors).toHaveLength(1);
+      expect(anchors[0].props.href).toBe(VIEW_LINK);
+      act(() => renderer.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('已关闭会话在触屏下维持「无终端」语义，不发起 view-link 请求', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'closed', webPort: null, proxyPort: null, closedAt: 1_900_000_000_000 },
+    });
+
+    expect(viewLinkCalls).toEqual([]);
+    expect(JSON.stringify(renderer.toJSON())).toContain('无终端');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  // R3 回归（复审 6200666440 P2）：门控与 webPort 解耦后不能丢掉后端 Web Terminal
+  // 能力判断。ZMX 只有纯文本 history 屏、不支持 xterm Web 终端（backendSupportsWebTerminal
+  // 唯一返回 false 的后端）；非 closed 的 ZMX 行即使 webPort 为空，也必须维持「不发请求、
+  // 显示无终端」，而不是进入 view-link 失败态反复显示「终端重试」并每 8 秒轮询。
+  it('非 closed 的 ZMX 后端在触屏下不发 view-link，显示「无终端」而非「终端重试」', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'working', backendType: 'zmx', webPort: null, proxyPort: null },
+      viewLink: async () => null,
+    });
+
+    expect(viewLinkCalls).toEqual([]);
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('无终端');
+    expect(json).not.toContain('终端重试');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  // 能力门控不能反向把支持终端的 dormant 行绑回 webPort：tmux 后端挂起后 webPort
+  // 同样被清空，但它支持 Web Terminal，必须照常取链并进入挂起态（R1 P2 的回归保护）。
+  it('支持 Web Terminal 的 tmux dormant 行（webPort 清空）仍取链显示挂起态', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'dormant', backendType: 'tmux', webPort: null, proxyPort: 7682 },
+      viewLink: async () => ({ url: null, suspended: true, expiresAt: null }),
+    });
+
+    expect(viewLinkCalls).toEqual(['session-0']);
+    expect(JSON.stringify(renderer.toJSON())).toContain('会话已挂起');
     act(() => renderer.unmount());
   });
 });
