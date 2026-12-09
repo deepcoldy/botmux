@@ -301,6 +301,9 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
   });
 
   it('waitFor continues fake pumping when the callback switches real -> fake', async () => {
+    // R5 P2-2 on #4916: waitFor itself must advance the fake clock BEFORE the
+    // next probe (no manual advance inside the callback), so with a 50ms fake
+    // timer and 20ms interval the probes run at 0/20/40/60ms -> calls === 4.
     let calls = 0;
     let ready = false;
     try {
@@ -310,7 +313,6 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
           if (calls === 1) {
             vi.useFakeTimers();
             setTimeout(() => { ready = true; }, 50);
-            vi.advanceTimersByTime(60);
             throw new Error('switched-to-fake');
           }
           if (ready) return 'fake-ok';
@@ -319,7 +321,50 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
         { interval: 20, timeout: 500 },
       );
       expect(got).toBe('fake-ok');
-      expect(calls).toBe(2);
+      expect(calls).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // R5 P2-1 on #4916: switching timer mode inside a callback that SUCCEEDS
+  // (synchronously or asynchronously) must resolve immediately with that value
+  // rather than discarding it and re-invoking the callback in the new mode.
+  it('waitFor preserves the returned value when a callback switches real -> fake and succeeds', async () => {
+    let syncCalls = 0;
+    try {
+      const syncGot = await vi.waitFor(
+        () => {
+          syncCalls += 1;
+          if (syncCalls === 1) {
+            vi.useFakeTimers();
+            return 'first-ok';
+          }
+          return 'later-ok';
+        },
+        { interval: 20, timeout: 200 },
+      );
+      expect(syncGot).toBe('first-ok');
+      expect(syncCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    let asyncCalls = 0;
+    try {
+      const asyncGot = await vi.waitFor(
+        async () => {
+          asyncCalls += 1;
+          if (asyncCalls === 1) {
+            vi.useFakeTimers();
+            return 'async-first-ok';
+          }
+          return 'async-later-ok';
+        },
+        { interval: 20, timeout: 200 },
+      );
+      expect(asyncGot).toBe('async-first-ok');
+      expect(asyncCalls).toBe(1);
     } finally {
       vi.useRealTimers();
     }

@@ -363,52 +363,80 @@ function tryAdvanceFakeTimers(ms: number): boolean {
 // Real-timer waitFor scheduling must not depend on live global clock/timer
 // properties: test suites spy on Date.now() (CI: ipc-platform-lark-renewal /
 // ipc-current-execution-route), performance.now(), or global timers while
-// keeping real timers. Capture native timer primitives once at preload time —
+// keeping real timers. Capture native primitives once at preload time —
 // matching Vitest's `getSafeTimers()` — before any test file runs.
+//
+// Note: unlike Node/Vitest, Bun's `jest.useFakeTimers()` intercepts even
+// preload-captured `setTimeout` / `setInterval` at the runtime timer queue, so
+// a single `setInterval`-driven loop deadlocks whenever fake timers are active.
+// We therefore drive fake ticks via `waitForFakeTimers` and real ticks via
+// `waitForRealTimers`, sharing ONE `WaitForState` (remaining timeout, lastError,
+// and skipInitialCheck) across any mid-wait mode switch so neither phase ever
+// drops a successful result, repeats the failed probe, or resets the timeout.
 const safeSetTimeout = globalThis.setTimeout.bind(globalThis);
 const safeClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const safeSetInterval = globalThis.setInterval.bind(globalThis);
 const safeClearInterval = globalThis.clearInterval.bind(globalThis);
+const safePerfNow = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  ? performance.now.bind(performance)
+  : undefined;
+const safeDateNow = Date.now.bind(Date);
+const safeNowMs = (): number => (safePerfNow ? safePerfNow() : safeDateNow());
 
-// Internal signal that the callback switched timer mode (fake<->real) mid-wait.
-// The orchestrator re-enters the matching phase so polling continues, matching
-// Vitest which re-checks `vi.isFakeTimers()` on every tick rather than choosing a
-// branch once at entry (R4 P2 on #4916).
+// Internal signal that a failed probe switched timer mode (fake<->real) mid-wait.
 const MODE_SWITCH = Symbol('waitFor-mode-switch');
+
+interface WaitForState {
+  remainingTimeout: number;
+  lastError: unknown;
+  skipInitialCheck: boolean;
+}
 
 /**
  * Fake-timer branch for `vi.waitFor`: pumps the faked clock by `step` per poll
- * with a hard `fakeElapsed >= timeout` bound so a condition arriving only after
- * the timeout is never observed and no wall-clock timer is depended on.
+ * with a hard `fakeElapsed >= remainingTimeout` bound so a condition arriving
+ * only after the timeout is never observed and no wall-clock timer is depended on.
  */
 async function waitForFakeTimers<T>(
   callback: () => T | Promise<T>,
   timeout: number,
   step: number,
+  state: WaitForState,
 ): Promise<T | typeof MODE_SWITCH> {
   let fakeElapsed = 0;
-  let lastError: unknown;
+
+  if (state.skipInitialCheck && state.remainingTimeout <= 0) {
+    throw state.lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
+  }
 
   for (;;) {
-    try {
-      return await callback();
-    } catch (err) {
-      lastError = err;
-    }
-    if (!tryAdvanceFakeTimers(step)) {
-      // The callback switched to real timers (vi.useRealTimers) mid-wait: hand
-      // off to the real phase instead of rejecting with the first-round error.
-      return MODE_SWITCH;
-    }
-    fakeElapsed += step;
-    // Stop as soon as the pumped time reaches the timeout. The probe above
-    // already ran for this tick, so the condition still gets its observation at
-    // exactly `timeout` — but never beyond it.
-    if (fakeElapsed >= timeout) {
+    if (state.skipInitialCheck) {
+      // Handoff from a failed real-timer probe: advance the fake clock FIRST
+      // before probing again (matching Vitest's per-tick advance-then-call order).
+      state.skipInitialCheck = false;
+    } else {
       try {
         return await callback();
       } catch (err) {
-        throw err ?? lastError;
+        state.lastError = err;
+      }
+    }
+    if (!tryAdvanceFakeTimers(step)) {
+      // The callback switched to real timers (vi.useRealTimers) mid-wait: hand
+      // off to the real phase with the remaining budget without re-probing at t=0.
+      state.remainingTimeout = Math.max(0, state.remainingTimeout - fakeElapsed);
+      state.skipInitialCheck = true;
+      return MODE_SWITCH;
+    }
+    fakeElapsed += step;
+    // Stop as soon as the pumped time reaches the remaining timeout. The probe
+    // above already ran for this tick, so the condition still gets its
+    // observation at exactly the deadline — but never beyond it.
+    if (fakeElapsed >= state.remainingTimeout) {
+      try {
+        return await callback();
+      } catch (err) {
+        throw err ?? state.lastError;
       }
     }
     // Let the just-fired timers' continuations settle before probing again.
@@ -428,18 +456,24 @@ async function waitForFakeTimers<T>(
  *     (#4866).
  *   - Never reads live `Date.now()` / `performance.now()` properties, so clock
  *     spies cannot stall polling.
+ *   - Resolves unconditionally when a callback succeeds even if it switched
+ *     timer mode; hands off to `waitForFakeTimers` ONLY after a failed probe
+ *     that installed fake timers.
  */
 function waitForRealTimers<T>(
   callback: () => T | Promise<T>,
   timeout: number,
   step: number,
+  state: WaitForState,
 ): Promise<T | typeof MODE_SWITCH> {
   return new Promise<T | typeof MODE_SWITCH>((resolve, reject) => {
     let settled = false;
-    let lastError: unknown;
     let promiseStatus: 'idle' | 'pending' | 'resolved' | 'rejected' = 'idle';
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     let intervalId: ReturnType<typeof setInterval> | undefined;
+    // Anchored only after timers are installed and read solely to compute
+    // remaining budget if a failed probe switches real -> fake mid-wait.
+    let timersInstalledAt: number | undefined;
 
     const cleanup = () => {
       if (timeoutId !== undefined) {
@@ -459,13 +493,16 @@ function waitForRealTimers<T>(
       resolve(result);
     };
 
-    // The callback switched to fake timers mid-wait (vi.useFakeTimers): hand
-    // off to the fake pump. Resolving with the sentinel keeps the outer
-    // orchestrator in control of the next phase.
+    // Only invoked after a callback FAILS while fakeTimersInstalled is true.
     const switchToFake = () => {
       if (settled) return;
       settled = true;
       cleanup();
+      const elapsed = timersInstalledAt === undefined
+        ? 0
+        : Math.max(0, safeNowMs() - timersInstalledAt);
+      state.remainingTimeout = Math.max(0, state.remainingTimeout - elapsed);
+      state.skipInitialCheck = true;
       resolve(MODE_SWITCH);
     };
 
@@ -473,7 +510,7 @@ function waitForRealTimers<T>(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`));
+      reject(state.lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`));
     };
 
     const checkCallback = (): void => {
@@ -489,34 +526,31 @@ function waitForRealTimers<T>(
           (result as PromiseLike<T>).then(
             resolvedValue => {
               promiseStatus = 'resolved';
-              if (fakeTimersInstalled) {
-                switchToFake();
-                return;
-              }
               onResolve(resolvedValue);
             },
             rejectedValue => {
               promiseStatus = 'rejected';
-              lastError = rejectedValue;
-              if (fakeTimersInstalled) switchToFake();
+              state.lastError = rejectedValue;
+              if (!settled && fakeTimersInstalled) switchToFake();
             },
           );
         } else {
-          if (fakeTimersInstalled) {
-            switchToFake();
-            return;
-          }
           onResolve(result as T);
         }
       } catch (err) {
-        lastError = err;
+        state.lastError = err;
         if (fakeTimersInstalled) switchToFake();
       }
     };
 
-    checkCallback();
-    if (settled) return;
-    timeoutId = safeSetTimeout(handleTimeout, Math.max(0, timeout));
+    if (!state.skipInitialCheck) {
+      checkCallback();
+      if (settled) return;
+    } else {
+      state.skipInitialCheck = false;
+    }
+    timersInstalledAt = safeNowMs();
+    timeoutId = safeSetTimeout(handleTimeout, Math.max(0, state.remainingTimeout));
     intervalId = safeSetInterval(checkCallback, step);
   });
 }
@@ -531,21 +565,24 @@ fill('waitFor', <T>(
   return runWaitForModes<T>(callback, timeout, step);
 });
 
-// Drive the fake/real phases so a callback that switches timer mode mid-wait is
-// followed in the new mode instead of rejecting/stalling (R4 P2). Each phase runs
-// its own faithful loop/state machine; MODE_SWITCH signals a mode change.
+// Drive the fake/real phases sharing one WaitForState so a failed probe that
+// switches timer mode continues seamlessly in the new mode without losing
+// successful return values, re-probing early, or resetting the timeout budget.
 async function runWaitForModes<T>(
   callback: () => T | Promise<T>,
   timeout: number,
   step: number,
 ): Promise<T> {
-  let useFake = fakeTimersInstalled;
+  const state: WaitForState = {
+    remainingTimeout: timeout,
+    lastError: undefined,
+    skipInitialCheck: false,
+  };
   for (;;) {
-    const outcome = useFake
-      ? await waitForFakeTimers<T>(callback, timeout, step)
-      : await waitForRealTimers<T>(callback, timeout, step);
+    const outcome = fakeTimersInstalled
+      ? await waitForFakeTimers<T>(callback, timeout, step, state)
+      : await waitForRealTimers<T>(callback, timeout, step, state);
     if (outcome !== MODE_SWITCH) return outcome as T;
-    useFake = !useFake;
   }
 }
 
