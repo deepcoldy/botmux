@@ -2070,6 +2070,7 @@ export const messages: Record<string, string> = {
   'card.voice.toast_session_gone': '⚠️ 会话已不在线，无法生成语音总结',
   'card.voice.toast_need_auth': '🔒 你没有该机器人的使用权限，无法生成语音总结，请联系管理员授权',
   'card.voice.toast_worker_busy': '⚠️ 会话当前还在执行中，请等它空闲后再生成语音总结。',
+  'card.voice.toast_stale': '⚠️ 这张卡片已过期：语音总结只能总结最新一条回复，请在最新的回复卡片上点。',
   'card.repo.toast_stale_picker': '⚠️ 此仓库选择卡已失效，请使用最新卡片。',
   'card.voice.user_message': '生成语音总结',
   'card.action.takeover_retired': '⚠️ 旧版"接管"按钮已停用。bridge 模式下原 CLI 由 botmux 桥接，无需接管即可在飞书中收到回答。如需 /resume 完整接管能力，请等待 /adopt --takeover 命令上线。',

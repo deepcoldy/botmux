@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
@@ -20,7 +21,7 @@ import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
-import { analyzeImprovement, analyzerFor, prepareImprovementTargets, type DroppedEdit } from './analyzer.js';
+import { analyzeImprovement, analyzerFor, prepareImprovementTargets, supportsCurrentBotCli, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
@@ -464,7 +465,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           const edits = await analyzeImprovement({
             analyze: (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
-              return analyzer.analyze(system, payload, analysisSignal);
+              // This mode follows the Bot's live launch configuration. Eligibility
+              // can change while evidence is collected or during a multi-part review.
+              const provider = settings.analyzer.kind === 'bot-cli'
+                ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
+                  if (!valid(epoch, owner)) throw new Error('authority_changed');
+                  return deps.bot();
+                }) : analyzer;
+              return provider.analyze(system, payload, analysisSignal);
             },
           }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), settings.reviewPrompt);
           signal.throwIfAborted();
@@ -503,7 +511,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
             if (state.run.state !== 'failed' || manual) return { value: undefined };
-            if (settings.analyzer.kind !== 'isolated-cli' || !failure.startsWith('isolated_cli_')) {
+            // bot-cli runs the same native isolated analyzer and emits the same
+            // isolated_cli_* recovery causes (e.g. an expired native login).
+            const nativeIsolatedAnalyzer = settings.analyzer.kind === 'isolated-cli'
+              || settings.analyzer.kind === 'bot-cli';
+            if (!nativeIsolatedAnalyzer || !failure.startsWith('isolated_cli_')) {
               delete state.failureNotice;
               return { value: undefined };
             }
@@ -572,6 +584,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
+      botCliEligible: supportsCurrentBotCli(ctx.bot),
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
       candidates: candidates(), run: run ?? null,
@@ -839,6 +852,12 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+    if (draft?.analyzer.kind === 'bot-cli') {
+      // A disk owner change can precede hot reload of the registry.
+      if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
+        || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
+      if (draft.enabled && !supportsCurrentBotCli({ ...bot.config, ...entry })) throw new Error('isolated_cli_unsupported');
+    }
     // The allowlist was scanned against this entry's original workspace. Never mix
     // project paths from that stale draft with a newer working directory published while waiting for the config lock.
     if (projectSkillSelected && entry.defaultOncall?.workingDir !== scannedWorkingDir) throw new Error('configuration_changed');

@@ -1352,6 +1352,9 @@ export interface DaemonSession {
     terminalErrorCode?: string;
     /** Fresh virtual HTTP admission has deferred, and no worker owns the input yet. */
     awaitingWorkerAdmission?: true;
+    /** The native gateway that dispatched this turn shows its asks
+     *  (options.nativeGatewayShowsAsks). In memory only. */
+    nativeGatewayShowsAsks?: true;
     /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
     hostMemoryRejectedAt?: number;
     /** A deferred worker launch failure (marginal re-entry throw or refusal)
