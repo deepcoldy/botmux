@@ -731,6 +731,8 @@ import {
   MIN_RENDER_COLS,
   MIN_RENDER_ROWS,
   clamp,
+  isValidTerminalGrid,
+  resolveInheritedSpawnGrid,
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
@@ -850,6 +852,7 @@ import { zellijEnv } from './setup/ensure-zellij.js';
 import { locateExecutable } from './utils/executable.js';
 import {
   AmbiguousSubmissionBlockedError,
+  headlessRendererFollowsWebResize,
   isObserveBackend,
   type AmbiguousSubmissionRecoveryFailure,
   type ObserveBackend,
@@ -27358,19 +27361,26 @@ function applyHerdrWebBindingResult(
   }
 }
 
-/** Keep already-connected read-only viewers aligned with an owned tmux/hc grid.
+/** Keep already-connected read-only viewers aligned with an owned pty/tmux/hc grid.
  *
- * A read-only socket never drives the shared pane, but a writable socket may
+ * A read-only socket never drives the shared terminal, but a writable socket may
  * resize it later (and on hc, another viewer may take the size). Without a
  * fresh pin those existing followers keep rendering at their connection-time
- * dimensions until they reload the page. TmuxPipeBackend and HcBackend
- * resize/getPaneSize are synchronous, so publish the authoritative post-resize
- * grid rather than trusting the browser request.
+ * dimensions until they reload the page. tmux/hc report the authoritative size
+ * via getPaneSize(); PtyBackend has no such query, so fall back to the grid the
+ * last writable web resize applied (webResizedBackendGrid).
  */
 function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
-  if ((effectiveBackendType !== 'tmux' && effectiveBackendType !== 'hc') || !isPipeMode || lastInitConfig?.adoptMode) return;
-  const size = backend?.getPaneSize?.();
-  if (!size) return;
+  if (lastInitConfig?.adoptMode) return;
+  const supported = effectiveBackendType === 'pty'
+    || effectiveBackendType === 'tmux'
+    || (effectiveBackendType === 'hc' && isPipeMode);
+  if (!supported) return;
+  const size = backend?.getPaneSize?.()
+    ?? (typeof webResizedBackendGrid !== 'undefined' && webResizedBackendGrid?.backend === backend
+      ? { cols: webResizedBackendGrid.cols, rows: webResizedBackendGrid.rows }
+      : undefined);
+  if (!size || size.cols <= 0 || size.rows <= 0) return;
   const payload = `\x1b]1989;follower;${size.cols};${size.rows}\x07`;
   for (const client of wsClients) {
     if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) {
@@ -29568,8 +29578,10 @@ async function captureAndUpload(): Promise<void> {
         const term = renderer.xterm;
         const startY = term.buffer.active.baseY;
         const snap = renderer.rawSnapshot();
+        const shotCols = clamp(term.cols, MIN_RENDER_COLS, MAX_RENDER_COLS);
+        const shotRows = clamp(term.rows, MIN_RENDER_ROWS, MAX_RENDER_ROWS);
         usageLimitContent = snap;
-        pixelHash = createHash('md5').update(snap).digest('hex');
+        pixelHash = `${shotCols}x${shotRows}:${createHash('md5').update(snap).digest('hex')}`;
         if (cliAdapter?.id !== 'antigravity' && dedupKey(pixelHash) === lastShotHash) return;
         usageAware = classifyScreenUsageLimit(snap, projectedRuntimeScreenStatus());
         const key = cliAdapter?.id === 'antigravity' ? dedupKey(pixelHash, usageAware) : dedupKey(pixelHash);
@@ -29577,8 +29589,6 @@ async function captureAndUpload(): Promise<void> {
         previousShotHash = lastShotHash;
         ownedKey = key;
         lastShotHash = key;
-        const shotCols = clamp(term.cols, MIN_RENDER_COLS, MAX_RENDER_COLS);
-        const shotRows = clamp(term.rows, MIN_RENDER_ROWS, MAX_RENDER_ROWS);
         // `captureToPng` is the module-scope lazy wrapper above: the canvas native
         // is still only loaded on first use, never at worker init.
         png = await captureToPng(term, { cols: shotCols, rows: shotRows, startY });
@@ -49134,10 +49144,18 @@ async function spawnCliBody(
         if (!willReattachPersistent) {
           writeCredentialSourceStamp(config.session.dataDir, cfg.sessionId, credentialSourceDir);
         }
+        // An in-worker CLI restart builds a fresh PtyBackend; inherit the grid
+        // the last writable web resize applied (the saved record may still point
+        // at the previous instance, so read dimensions without an identity
+        // check). Otherwise the replacement PTY comes back at 160x50 while the
+        // renderer and read-only pins keep the browser grid.
+        const inheritedPtyGrid = effectiveBackendType === 'pty'
+          ? resolveInheritedSpawnGrid(webResizedBackendGrid)
+          : null;
         backend.spawn(spawnBin, spawnArgs, {
           cwd: spawnCwd,
-          cols: PTY_COLS,
-          rows: PTY_ROWS,
+          cols: inheritedPtyGrid?.cols ?? PTY_COLS,
+          rows: inheritedPtyGrid?.rows ?? PTY_ROWS,
           env: spawnEnvPlan.childEnv as Record<string, string>,
           injectEnv: spawnEnvPlan.injectEnv,
           gitConfigPairs,
@@ -49166,6 +49184,12 @@ async function spawnCliBody(
           retryPaneAgentStart: opts.retryPaneAgentStart,
           resumeCliSessionId: resolveHerdrResumeCliSessionId(effectiveResume, cfg.forkSession, nativeResumeTarget),
         });
+        // Re-bind the inherited grid to the replacement instance so identity
+        // checks (read-only pin fallback, follower broadcast) resolve against
+        // the live backend instead of the disposed predecessor.
+        if (inheritedPtyGrid && backend) {
+          webResizedBackendGrid = { backend, cols: inheritedPtyGrid.cols, rows: inheritedPtyGrid.rows };
+        }
       },
     });
     if (cfg.codexModelPinApply && !codexRpcEngine && nativeModelLaunch?.nativeSessionId
@@ -53083,7 +53107,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.on('message', bindSessionInputCallback(async (raw) => {
           try {
             const msg = JSON.parse(String(raw));
-            if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
+            if (msg.type === 'resize' && isValidTerminalGrid(msg.cols, msg.rows)) {
               if (!cp) {
                 clearTimeout(spawnTimer);
                 startAttach(msg.cols, msg.rows);
@@ -53165,7 +53189,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.on('message', bindSessionInputCallback(async (raw) => {
           try {
             const msg = JSON.parse(String(raw));
-            if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
+            if (msg.type === 'resize' && isValidTerminalGrid(msg.cols, msg.rows)) {
               if (!cp) { clearTimeout(spawnTimer); startAttach(msg.cols, msg.rows); }
               else cp.resize(msg.cols, msg.rows);
             } else if (msg.type === 'input' && typeof msg.data === 'string') {
@@ -53192,12 +53216,15 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         const initialHerdrSize = herdrWebBinding.sync().initialSize;
         // A view capability is observational: it must not resize a shared
         // terminal. Remote Runner already follows the provider grid; owned
-        // tmux pipe and hc sessions need the same rule because their live pane also
-        // drives the Lark screenshot. Letting a narrow read-only browser resize
-        // that pane leaves later screenshots permanently wrapped at its width.
+        // tmux, pty, and hc sessions need the same rule because their live pane/PTY
+        // also drives the Lark screenshot. Letting a read-only browser resize
+        // that shared terminal desyncs or permanently wraps later screenshots.
         const readOnlyFollowsBackendGrid = !hasWrite
           && (effectiveBackendType === 'remote-runner'
-            || ((effectiveBackendType === 'tmux' || effectiveBackendType === 'hc') && isPipeMode && !lastInitConfig?.adoptMode));
+            || (!lastInitConfig?.adoptMode
+              && (effectiveBackendType === 'pty'
+                || effectiveBackendType === 'tmux'
+                || (effectiveBackendType === 'hc' && isPipeMode))));
         if (initialHerdrSize) {
           ws.send(`\x1b]1989;follower;${initialHerdrSize.cols};${initialHerdrSize.rows}\x07`);
         }
@@ -53228,7 +53255,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         // seed. Its FitAddon may still report the browser viewport below, but
         // that resize stays display-local and is not forwarded to the backend.
         if (readOnlyFollowsBackendGrid) {
-          const sz = backend?.getPaneSize?.() ?? { cols: renderCols, rows: renderRows };
+          const sz = backend?.getPaneSize?.() ?? currentWebResizedGridFor(backend) ?? { cols: renderCols, rows: renderRows };
           ws.send(`\x1b]1989;${sz.cols};${sz.rows}\x07`);
         }
         const seed = backend instanceof OrcaBackend
@@ -53261,11 +53288,22 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.on('message', bindSessionInputCallback(async (raw) => {
           try {
             const msg = JSON.parse(String(raw));
-            if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
+            if (msg.type === 'resize' && isValidTerminalGrid(msg.cols, msg.rows)) {
               const result = herdrWebBinding.resize(msg.cols, msg.rows);
               applyHerdrWebBindingResult(ws, result);
               if (!result.backend && !readOnlyFollowsBackendGrid) {
                 backend?.resize(msg.cols, msg.rows);
+                if (backend && headlessRendererFollowsWebResize(effectiveBackendType, backend) && renderer) {
+                  // Local PTY backends render Lark screenshots from the long-lived
+                  // headless renderer. Keep its grid aligned with the live PTY so
+                  // wide Ink/TUI relative redraws (`\x1b[<n>A`) do not wrap and stack
+                  // duplicated frames in the screenshot while looking normal in the
+                  // web terminal. Remote Runner is excluded: its provider grid is
+                  // authoritative and its resize may be a no-op/async (see helper).
+                  renderer.resize(msg.cols, msg.rows);
+                  renderCols = msg.cols;
+                  renderRows = msg.rows;
+                }
                 if (backend) webResizedBackendGrid = { backend, cols: msg.cols, rows: msg.rows };
                 observedPaneGridRevision++;
                 if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();

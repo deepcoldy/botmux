@@ -764,6 +764,39 @@ describe('V3 capture await boundaries (sequence 8)', () => {
     expect(t.snapshotToPng).toHaveBeenCalledTimes(1);
   });
 
+  it('fallback hash binds the renderer grid: identical text after a resize is a new frame', async () => {
+    // rawSnapshot() trims trailing spaces, so a grid resize that leaves the
+    // visible text unchanged still must not be deduped away. The pipe snapshot
+    // path already prefixes cols x rows; the long-lived renderer path must match.
+    const { createHash } = await import('node:crypto');
+    const send = vi.fn();
+    const uploadImageBuffer = vi.fn(async () => 'img_grid');
+    const term = { cols: 80, rows: 24, buffer: { active: { baseY: 0 } } };
+    const harness = executeProductionCapture({
+      logScreenshotSkip: vi.fn(),
+      snapshotToPng: vi.fn(async () => null),
+      backend: {}, renderCols: 80, renderRows: 24,
+      renderer: { xterm: term, rawSnapshot: () => 'same visible text' },
+      createHash, clamp: (v: number) => v,
+      captureToPng: vi.fn(async () => Buffer.from('png')),
+      uploadImageBuffer, logError: vi.fn(), log: vi.fn(),
+      projectedRuntimeScreenStatus: () => 'working', send,
+      classifyScreenUsageLimit: () => ({ status: 'working' }),
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+    });
+
+    await harness.captureAndUpload();
+    expect(uploadImageBuffer).toHaveBeenCalledTimes(1);
+    expect(harness.lastHash()).toContain('80x24:');
+
+    // A writable web resize syncs the headless renderer to the wider grid while
+    // the trimmed snapshot text is identical; the resized frame must upload.
+    term.cols = 211;
+    await harness.captureAndUpload();
+    expect(uploadImageBuffer).toHaveBeenCalledTimes(2);
+    expect(harness.lastHash()).toContain('211x24:');
+  });
+
   it('an old upload failing after an identity change neither restores its key over the new one nor blocks the new frame', async () => {
     const t = pipeHarness('px');
     t.deferNextUpload();
