@@ -47,7 +47,7 @@ export async function deliverLarkDocument(request: LarkDocumentRequest, context:
       // Preserve external-write evidence even when the caller disconnected, paused or changed turn.
       const committed = store.commitCreatedResult(record); record = committed.record;
       if (!committed.persisted) return response(record, 'journal_persist_failed');
-    } else if (record.status === 'creating') {
+    } else if (record.status === 'creating' || record.recoveryMarker) {
       const recovered = store.recoverCreatedResult(record);
       if (!recovered) throw new Error('document_delivery_create_outcome_unknown');
       record = recovered.record;
@@ -79,7 +79,7 @@ export async function finalizeLarkDocumentDelivery(record: LarkDocumentDeliveryR
   inflight.add(key);
   try {
     let live = store.get(record, record.requestId);
-    if (live?.kind === 'creation' && live.status === 'creating') {
+    if (live?.kind === 'creation' && (live.status === 'creating' || live.recoveryMarker)) {
       const recovered = store.recoverCreatedResult(live);
       if (recovered) { live = recovered.record; if (!recovered.persisted) return response(live, 'journal_persist_failed'); }
     }

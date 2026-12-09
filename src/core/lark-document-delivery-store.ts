@@ -33,6 +33,9 @@ export interface LarkDocumentDeliveryRecord {
   status: 'creating' | 'created' | 'transferring' | 'verified';
   documentId?: string;
   nativeResult?: Record<string, unknown>;
+  /** Durable identity/provenance without the much larger native response.
+   * The in-memory record may still carry nativeResult for the current caller. */
+  recoveryMarker?: true;
   resources: string[];
 }
 export const documentDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -125,7 +128,9 @@ export class LarkDocumentDeliveryStore {
         || !id(record.recipient.openId) || typeof record.recipient.memberId !== 'string'
         || !['requester', 'machine'].includes(record.recipient.source)
         || !Array.isArray(record.resources) || !record.resources.every(id)
-        || record.status !== 'creating' && (!id(record.documentId) || !record.nativeResult)) throw new Error('document_delivery_invalid_record');
+        || record.recoveryMarker !== undefined && (record.recoveryMarker !== true || record.kind !== 'creation'
+          || record.status === 'creating' || record.nativeResult !== undefined)
+        || record.status !== 'creating' && (!id(record.documentId) || !record.recoveryMarker && !record.nativeResult)) throw new Error('document_delivery_invalid_record');
       return record;
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
   }
@@ -152,7 +157,11 @@ export class LarkDocumentDeliveryStore {
   }
   private persist(key: string, record: LarkDocumentDeliveryRecord): void {
     this.checkPrivate(this.root, true);
-    atomicWriteFileSync(this.path(key), JSON.stringify(record), { mode: 0o600, durable: true, followTargetSymlink: false });
+    // A degraded record can retain the full native result in memory for its
+    // current caller, but only the compact marker is written to the journal.
+    const durable = { ...record };
+    if (durable.recoveryMarker) delete durable.nativeResult;
+    atomicWriteFileSync(this.path(key), JSON.stringify(durable), { mode: 0o600, durable: true, followTargetSymlink: false });
   }
   private receiptKey(record: Pick<LarkDocumentDeliveryRecord, 'appId' | 'sessionId' | 'requestId'>): string {
     return `${this.root}/${this.key(record, record.requestId)}`;
@@ -168,6 +177,7 @@ export class LarkDocumentDeliveryStore {
   commitCreatedResult(record: LarkDocumentDeliveryRecord): { record: LarkDocumentDeliveryRecord; persisted: boolean } {
     if (record.kind !== 'creation' || record.status !== 'created' || !record.documentId
       || nativeDocument(record.nativeResult ?? {})?.document_id !== record.documentId) throw new Error('document_delivery_invalid_creation_receipt');
+    const recordKey = this.key(record, record.requestId);
     const key = this.receiptKey(record), frozen = structuredClone(record), bytes = Buffer.byteLength(JSON.stringify(frozen));
     recoveryReceipts.delete(key);
     if (bytes <= RECOVERY_RECEIPT_MAX_BYTES) recoveryReceipts.set(key, { record: frozen, bytes });
@@ -175,23 +185,40 @@ export class LarkDocumentDeliveryStore {
       || [...recoveryReceipts.values()].reduce((total, receipt) => total + receipt.bytes, 0) > RECOVERY_RECEIPT_MAX_BYTES) {
       recoveryReceipts.delete(recoveryReceipts.keys().next().value!);
     }
+    const commit = (compact: boolean) => withFileLockSync(this.path(recordKey), () => {
+      const durable = this.get(record, record.requestId);
+      if (!durable || !this.matchesReservation(durable, record)
+        || durable.documentId && durable.documentId !== record.documentId) throw new Error('document_delivery_receipt_reservation_changed');
+      // Never roll back a later owner state. Re-persist it so a visible rename
+      // whose directory fsync failed is not mistaken for durable evidence.
+      if (durable.status === 'transferring' || durable.status === 'verified') {
+        this.persist(recordKey, durable); return durable;
+      }
+      // Creating/created records likewise need a successful write: after a
+      // post-rename directory fsync failure, reading alone proves nothing.
+      const next = compact ? { ...record, recoveryMarker: true as const } : record;
+      this.persist(recordKey, next); return next;
+    });
     try {
-      const actual = withFileLockSync(this.path(this.key(record, record.requestId)), () => {
-        const durable = this.get(record, record.requestId);
-        if (!durable || !this.matchesReservation(durable, record)
-          || durable.documentId && durable.documentId !== record.documentId) throw new Error('document_delivery_receipt_reservation_changed');
-        // A delayed receipt must never roll back a committed creation or owner verification.
-        if (durable.status !== 'creating') return durable;
-        this.persist(this.key(record, record.requestId), record); return record;
-      });
+      const actual = commit(false);
       recoveryReceipts.delete(key); return { record: actual, persisted: true };
-    } catch { return { record: frozen, persisted: false }; }
+    } catch {
+      // The provider has already created the document. If the full native
+      // response cannot be journaled, retain its id/recipient/resources in a
+      // second locked write so a restart can still finish the owner transfer.
+      try {
+        const actual = commit(true);
+        recoveryReceipts.delete(key); return { record: actual, persisted: true };
+      } catch { return { record: frozen, persisted: false }; }
+    }
   }
   recoverCreatedResult(reservation: LarkDocumentDeliveryRecord): { record: LarkDocumentDeliveryRecord; persisted: boolean } | undefined {
     if (reservation.kind !== 'creation') return undefined;
     const receipt = recoveryReceipts.get(this.receiptKey(reservation));
-    if (!receipt || !this.matchesReservation(reservation, receipt.record)) return undefined;
-    return this.commitCreatedResult(receipt.record);
+    if (receipt && this.matchesReservation(reservation, receipt.record)) return this.commitCreatedResult(receipt.record);
+    // A compact marker is already durable evidence; no memory receipt is needed.
+    if (reservation.recoveryMarker && reservation.documentId) return { record: reservation, persisted: true };
+    return undefined;
   }
   findObject(appId: string, _sessionId: string, objectId: string): LarkDocumentDeliveryRecord | undefined {
     if (!id(objectId)) return undefined;
@@ -208,7 +235,7 @@ export class LarkDocumentDeliveryStore {
       }
     }
     const creation = records.find(record => record.kind === 'creation' && record.status !== 'creating'
-      && nativeDocument(record.nativeResult ?? {})?.document_id === record.documentId
+      && (record.recoveryMarker === true || nativeDocument(record.nativeResult ?? {})?.document_id === record.documentId)
       && (record.documentId === objectId || record.resources.includes(objectId)));
     if (creation) return creation;
     // Successful mutation receipts may contain newly created resources whose
@@ -218,7 +245,7 @@ export class LarkDocumentDeliveryStore {
       const original = this.readKey(mutation.creationKey!);
       if (original?.kind === 'creation' && original.appId === appId && original.status !== 'creating'
         && original.documentId === mutation.documentId
-        && nativeDocument(original.nativeResult ?? {})?.document_id === original.documentId) return original;
+        && (original.recoveryMarker === true || nativeDocument(original.nativeResult ?? {})?.document_id === original.documentId)) return original;
     }
     return undefined;
   }
