@@ -289,4 +289,27 @@ describe('staged card response rebind (P2-4 two-phase commit)', () => {
     expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
     expect(() => rollbackStagedCardRebind('prb_does_not_exist')).not.toThrow();
   });
+
+  it('retains the stage and propagates when the durable commit write fails, then retries successfully', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    store.record({ messageId: MESSAGE, larkAppId: APP, pluginId: 'plugin-a', source: 'cli-send' });
+    const failingStore = {
+      ...store,
+      record: () => {
+        throw new Error('provenance disk full');
+      },
+    };
+    setCardActionProvenanceStoreForTest(failingStore as any);
+
+    const token = stageCardResponseRebind({ messageId: MESSAGE, larkAppId: APP, pluginId: 'plugin-b' });
+    // The commit must surface the write failure and MUST NOT drop the stage.
+    expect(() => commitStagedCardRebind(token)).toThrow('provenance disk full');
+    // The committed owner is still A (rebind not persisted).
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-a');
+
+    // Once the store is healthy again, the retained stage commits.
+    setCardActionProvenanceStoreForTest(store);
+    expect(() => commitStagedCardRebind(token)).not.toThrow();
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+  });
 });

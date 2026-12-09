@@ -533,18 +533,19 @@ export function commitStagedCardRebind(token: string | undefined): void {
   if (!token) return;
   const staged = stagedCardRebinds.get(token);
   if (!staged) return;
+  // Durable commit FIRST; only drop the stage after persistence succeeds.
+  // A write failure keeps the stage (still retryable) and propagates so the
+  // caller stays fail-closed instead of silently losing the rebind and leaving
+  // the old owner routing a card whose visible content already changed
+  // (Kimi P2-4b / 管家 R31 收口).
+  getCardActionProvenanceStore().record({
+    messageId: staged.messageId,
+    larkAppId: staged.larkAppId,
+    pluginId: staged.toPluginId,
+    source: 'plugin-card-response',
+    rebind: true,
+  });
   stagedCardRebinds.delete(token);
-  try {
-    getCardActionProvenanceStore().record({
-      messageId: staged.messageId,
-      larkAppId: staged.larkAppId,
-      pluginId: staged.toPluginId,
-      source: 'plugin-card-response',
-      rebind: true,
-    });
-  } catch (err) {
-    logger.warn(`[card-provenance] commit staged rebind failed: ${(err as Error)?.message ?? String(err)}`);
-  }
 }
 
 /** Discard a staged rebind after the Lark update failed; the old owner stays. */

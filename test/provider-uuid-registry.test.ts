@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   MemoryProviderUuidRegistry,
   PROVIDER_UUID_REGISTRY_TTL_MS,
@@ -185,4 +186,40 @@ describe('SqliteProviderUuidRegistry', () => {
     expect(existsSync(dirPath)).toBe(true);
     expect(readdirSync(dir).some(name => name.includes('.corrupt-'))).toBe(false);
   });
+
+  it('serializes concurrent corrupt-DB recovery across processes (P3 lock regression)', async () => {
+    // Kimi P3 (review 6253286726): without the cross-process quarantine lock
+    // a storm of openers races renames/recreate and surfaces BUSY/IO errors.
+    // Six real child processes open the same corrupt registry concurrently;
+    // the locked recovery must let every child succeed on the converged DB.
+    const dbPath = join(dir, 'concurrent-corrupt.sqlite');
+    writeFileSync(dbPath, 'not a sqlite database '.repeat(64));
+    const childSource = `
+      import { SqliteProviderUuidRegistry } from './src/services/provider-uuid-registry.js';
+      const store = SqliteProviderUuidRegistry.open(${JSON.stringify(dbPath)});
+      store.bindOrGet({ lineageKey: 'concurrent-lineage', providerUuid: 'bts_concurrent_seed', ledgerId: 'L' });
+      console.log('CHILD_OK');
+    `;
+    const children = Array.from({ length: 6 }, () => spawnTsEvalWithRepoImports(childSource, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+    const outcomes = await Promise.all(children.map(ch => new Promise<{ code: number | null; out: string; err: string }>(resolve => {
+      let out = '';
+      let err = '';
+      ch.stdout?.on('data', d => { out += String(d); });
+      ch.stderr?.on('data', d => { err += String(d); });
+      ch.on('close', code => resolve({ code, out, err }));
+      ch.on('error', e => resolve({ code: -1, out: '', err: String(e) }));
+    })));
+    for (const r of outcomes) {
+      expect(r.code, r.err.slice(-500)).toBe(0);
+      expect(r.out).toContain('CHILD_OK');
+    }
+    const reopened = SqliteProviderUuidRegistry.open(dbPath);
+    try {
+      expect(reopened.get('concurrent-lineage')?.providerUuid).toBe('bts_concurrent_seed');
+    } finally {
+      reopened.close();
+    }
+  }, 120_000);
 });

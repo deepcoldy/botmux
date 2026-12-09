@@ -1786,15 +1786,29 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
     ? (card as { provenanceRebindToken: string }).provenanceRebindToken
     : undefined;
   const token = cardActionToken(data);
+  // The Lark update itself is the only condition that justifies discarding the
+  // staged rebind. Update failures roll the stage back (old owner stays).
   try {
     if (token) {
       const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
       if (delayedCard) {
         await updateInteractiveCardByToken(larkAppId, token, delayedCard);
-        commitStagedCardRebind(rebindToken);
-        return;
+      } else {
+        await patchMessageCard();
       }
+    } else {
+      await patchMessageCard();
     }
+  } catch (error) {
+    rollbackStagedCardRebind(rebindToken);
+    throw error;
+  }
+  // The card update is confirmed applied. Commit the rebind durably; if the
+  // provenance write fails, commitStagedCardRebind retains the stage and
+  // throws — do NOT roll back (the visible card is already the new content).
+  commitStagedCardRebind(rebindToken);
+
+  async function patchMessageCard(): Promise<void> {
     if (!messageId) {
       rollbackStagedCardRebind(rebindToken);
       return;
@@ -1805,10 +1819,6 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
       return;
     }
     await updateMessage(larkAppId, messageId, body);
-    commitStagedCardRebind(rebindToken);
-  } catch (error) {
-    rollbackStagedCardRebind(rebindToken);
-    throw error;
   }
 }
 
