@@ -1068,19 +1068,22 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const durable = vi.fn(async () => ({ kind: 'delivered' as const, messageId: 'om_durable' }));
     setDurableBridgeFinalOutputHandler(durable);
     const ds = makeDs();
+    const turnId = 'om_ordinary_durable';
+    ds.managedTurnOrigin = { turnId, capability: 'ordinary-capability', preexistingProcessIdentities: [] };
     const onComplete = vi.fn();
 
-    deliver(ds, finalOutputMsg(), 'tag', 0, onComplete, () => true,
+    deliver(ds, { ...finalOutputMsg(), turnId }, 'tag', 0, onComplete, () => true,
       { mode: 'thread', rootMessageId: 'om_root' });
     await vi.advanceTimersByTimeAsync(10);
 
     expect(durable).toHaveBeenCalledWith(expect.objectContaining({
       daemonSession: ds,
-      turnId: 'turn-1',
+      turnId,
       providerUuid: expect.stringMatching(/^bf_/),
       target: { kind: 'reply', messageId: 'om_root', replyInThread: true },
       msgType: 'interactive',
     }));
+    expect(durable.mock.calls[0][0]).not.toHaveProperty('frozenScheduledTurnId');
     expect(sessionReply).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_durable'));
   });
@@ -5363,6 +5366,58 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }
 
     const ats = (card: string) => [...card.matchAll(/<at id=([^>]+)><\/at>/g)].map(m => m[1]);
+
+    it.each([false, true])(
+      'keeps the initiating peer bot @ on an ordinary om_* reply (managed origin retained=%s)',
+      async retained => {
+        const turnId = 'om_peer_review_turn';
+        const ds = zeroPromptDs({ openId: 'ou_peer_bot', isBot: true });
+        ds.session.turnReplyContexts = { [turnId]: ds.session.turnReplyContexts!['turn-1'] };
+        if (retained) {
+          ds.managedTurnOrigin = { turnId, capability: 'ordinary-turn-capability', preexistingProcessIdentities: [] };
+        }
+
+        const { card, onZeroPromptFinal } = await deliver(ds, '复审完成，请继续。', { turnId });
+
+        expect(ats(card)).toEqual(['ou_peer_bot']);
+        expect(card).toContain('<at id=ou_peer_bot></at> 复审完成，请继续。');
+        expect(onZeroPromptFinal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('keeps the ordinary peer bot @ across a retry after the live origin is revoked', async () => {
+      const turnId = 'om_peer_retry_turn';
+      const sessionReply = vi.fn()
+        .mockRejectedValueOnce(new Error('transient'))
+        .mockResolvedValueOnce('om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = zeroPromptDs({ openId: 'ou_peer_bot', isBot: true });
+      ds.session.turnReplyContexts = { [turnId]: ds.session.turnReplyContexts!['turn-1'] };
+      ds.managedTurnOrigin = { turnId, capability: 'ordinary-turn-capability', preexistingProcessIdentities: [] };
+      const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+
+      __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), turnId, content: '复审完成，请继续。' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      ds.managedTurnOrigin = undefined;
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+      for (const call of sessionReply.mock.calls) {
+        expect(ats(String(call[1]))).toEqual(['ou_peer_bot']);
+      }
+    });
+
+    it.each([
+      'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000000',
+      'scheduled-fire-1',
+    ])('does not turn a genuine scheduled final into an ordinary zero-prompt reply: %s', async turnId => {
+      const replyTurnId = 'om_scheduled_anchor';
+      const ds = zeroPromptDs({ openId: 'ou_peer_bot', isBot: true });
+      ds.session.turnReplyContexts = { [replyTurnId]: ds.session.turnReplyContexts!['turn-1'] };
+      ds.managedTurnOrigin = { turnId, capability: 'scheduled-turn-capability', preexistingProcessIdentities: [] };
+      const { card } = await deliver(ds, '定时任务已完成。', { turnId, replyTurnId });
+      expect(ats(card)).toEqual([]);
+    });
 
     it('@s the named bot where it is written instead of the human who started the turn', async () => {
       seedPeerBots();
