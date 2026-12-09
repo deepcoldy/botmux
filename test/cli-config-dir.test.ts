@@ -192,6 +192,37 @@ describe('resolveSessionCliConfigDir (daemon auxiliary entries)', () => {
     })).toBe('/pool-home');
   });
 
+  it('does not let a synthesized legacy binding override the frozen custom home', () => {
+    // legacyCodexInstanceBinding backfills source:'legacy' from the bot's
+    // default home without reading the session's real frozen cliConfigDir.
+    // A migrated custom-home session must keep its frozen dir so the resume
+    // command still finds the home that owns its history.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      sessionCliConfigDir: '/frozen-custom-home',
+      cliInstanceBinding: { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: '/default-codex', authMode: 'global' },
+    })).toBe('/frozen-custom-home');
+    // The frozen Codex profile home keeps its historical precedence too.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      codexProfileHome: '/profile-home',
+      cliInstanceBinding: { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: '/default-codex', authMode: 'global' },
+    })).toBe('/profile-home');
+  });
+
+  it('keeps the historical fallback for a legacy binding without a frozen dir', () => {
+    // No frozen/profile dir: the pre-change resolver returned undefined (the
+    // binding blocks the Bot-dir fallback); legacy stays on that path rather
+    // than introducing a new top-priority home here.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      cliInstanceBinding: { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: '/bot-home/codex', authMode: 'isolated' },
+    })).toBeUndefined();
+  });
+
   it('does not use a non-Codex binding as a config directory', () => {
     expect(resolveSessionCliConfigDir({
       cliId: 'claude-code',
