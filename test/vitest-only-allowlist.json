@@ -236,6 +236,7 @@
   "test/list-chat-messages-until-abort.test.ts",
   "test/listener-foreign-bot-owner-behavior.test.ts",
   "test/listener-merge-forward-wiring.test.ts",
+  "test/listener-precheck-ingress.test.ts",
   "test/live-worker-cap-pending-final.integration.test.ts",
   "test/long-task-reminder-adversarial.test.ts",
   "test/manual-resume-usage-limit.test.ts",

@@ -9,6 +9,10 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import {
+  normalizeMessageListenerPrecheck,
+  type MessageListenerPrecheckConfig,
+} from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
@@ -114,6 +118,7 @@ import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/o
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -295,6 +300,8 @@ export type ContentTriggerMatchType = 'keyword' | 'regex';
 export type ContentTriggerActionType = 'start-or-wake-session';
 export type MessageListenerSenderType = 'user' | 'bot';
 
+export type { MessageListenerPrecheckConfig };
+
 export interface MessageListenerConfig {
   enabled: boolean;
   /** Opt in to closing listener-created sessions after successful completion. */
@@ -357,6 +364,11 @@ export interface MessageListenerConfig {
     /** V1 starts one session per matched message. */
     sessionMode?: 'per_message';
   };
+  /**
+   * Optional pre-session command hook evaluated before spawning a new listener
+   * topic session. Disabled by default (`enabled !== true` skips completely).
+   */
+  precheck?: MessageListenerPrecheckConfig;
 }
 
 /** A group may opt out of its bot's default listener or replace it entirely. */
@@ -1255,6 +1267,12 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
   const contentPolicy = normalizeListenerContentPolicy(contentRaw);
   const preflight = chatId === 'global' ? undefined : normalizeListenerPreflight(entry.preflight);
 
+  const precheckRaw = entry.precheck;
+  const precheck = normalizeMessageListenerPrecheck(precheckRaw);
+  if (precheckRaw !== undefined && !precheck && typeof precheckRaw === 'object' && precheckRaw !== null && (precheckRaw as Record<string, unknown>).enabled === true) {
+    logger.warn(`Bot config [${botIndex}] messageListeners[${chatId}] precheck ignored: enabled precheck requires a non-empty command array`);
+  }
+
   return {
     enabled,
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
@@ -1271,6 +1289,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
         ? (entry.replyPolicy as Record<string, unknown>).mode : undefined),
       sessionMode: 'per_message',
     },
+    ...(precheck ? { precheck } : {}),
   };
 }
 
@@ -1772,6 +1791,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * settles a pending automatic continuation.
    */
   providerRecovery?: ProviderRecoveryConfig;
+  /**
+   * Default `/idlecompact` for this bot's sessions that set none themselves,
+   * and which idle-compact notices reach the topic (`notify`). Each field
+   * overrides the machine-wide `idleAutoCompact` in config.json; unset fields
+   * inherit it (services/idle-auto-compact-policy.ts). Missing on both layers =
+   * off unless a session turns it on, every notice sent. Read live by the
+   * daemon's idle sweep.
+   */
+  idleAutoCompact?: IdleAutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -5166,6 +5194,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid providerRecovery: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      idleAutoCompact: (() => {
+        if (entry.idleAutoCompact === undefined) return undefined;
+        try {
+          return normalizeIdleAutoCompactConfig(entry.idleAutoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;

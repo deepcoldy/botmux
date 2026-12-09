@@ -9,8 +9,10 @@ import {
   QoderAcpSession,
   normalizeQoderAcpMcpServers,
   parseQoderIdleTimeout,
+  type QoderAcpAvailableCommand,
   type QoderAcpMcpServer,
   type QoderAcpModeId,
+  type QoderAcpRuntime,
   type QoderAcpSessionInfo,
   type QoderAcpUsageUpdate,
   type QoderImagePromptBlock,
@@ -18,8 +20,10 @@ import {
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
 import {
+  boundQoderAvailableCommands,
   compactQoderSessionInfo,
   compactQoderUsageUpdate,
+  sanitizeQoderRuntimeMode,
 } from './services/qoder-live-notifications.js';
 import {
   findQoderBuiltinModel,
@@ -200,8 +204,39 @@ let nativeSessionId = values.get('--native-session-id')?.trim() || undefined;
 let observedModeId: string | undefined;
 let hasPublishedReasoningEffort = false;
 let lastPublishedReasoningEffort: string | null | undefined;
+let lastPublishedRuntimeKey: string | undefined;
+let lastPublishedAvailableCommandsKey: string | undefined;
 let lastPublishedUsageKey: string | undefined;
 let lastPublishedSessionInfoKey: string | undefined;
+
+function publishRuntime(runtime: QoderAcpRuntime, modeOverride?: string): void {
+  if (closing || !nativeSessionId) return;
+  const mode = sanitizeQoderRuntimeMode(modeOverride ?? observedModeId ?? session.getState().currentModeId);
+  if (runtime.model === undefined && runtime.reasoningEffort === undefined && mode === undefined) return;
+  const payload = {
+    threadId: nativeSessionId,
+    ...runtime,
+    ...(mode !== undefined ? { mode } : {}),
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPublishedRuntimeKey) return;
+  lastPublishedRuntimeKey = key;
+  output.marker('runtime', payload);
+}
+
+function publishAvailableCommands(commands: readonly QoderAcpAvailableCommand[]): void {
+  if (closing || !nativeSessionId) return;
+  const bounded = boundQoderAvailableCommands(commands);
+  if (bounded === undefined) return;
+  const payload = {
+    threadId: nativeSessionId,
+    commands: bounded,
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPublishedAvailableCommandsKey) return;
+  lastPublishedAvailableCommandsKey = key;
+  output.marker('available_commands', payload);
+}
 
 function publishReasoningEffort(reasoningEffort: string | null): void {
   if (closing || !nativeSessionId) return;
@@ -270,12 +305,24 @@ const session = new QoderAcpSession({
     observedModeId = undefined;
     hasPublishedReasoningEffort = false;
     lastPublishedReasoningEffort = undefined;
+    lastPublishedRuntimeKey = undefined;
+    lastPublishedAvailableCommandsKey = undefined;
     lastPublishedUsageKey = undefined;
     lastPublishedSessionInfoKey = undefined;
     if (!closing) output.marker('thread', { threadId: sessionId });
   },
   onStateChange(state) {
-    observedModeId = state.currentModeId;
+    const prevMode = observedModeId;
+    observedModeId = sanitizeQoderRuntimeMode(state.currentModeId);
+    if (observedModeId !== prevMode && observedModeId !== undefined) {
+      const runtimeFromState: QoderAcpRuntime = {
+        ...(state.currentModelId && state.currentModelId.length <= 256 ? { model: state.currentModelId } : {}),
+        ...(state.currentReasoningEffort && isQoderReasoningEffort(state.currentReasoningEffort)
+          ? { reasoningEffort: state.currentReasoningEffort }
+          : {}),
+      };
+      publishRuntime(runtimeFromState, observedModeId);
+    }
     // Publish explicit `null` when a session reports configOptions without any
     // reasoning_effort control (e.g., models that do not support reasoning effort).
     if (
@@ -289,16 +336,13 @@ const session = new QoderAcpSession({
     }
   },
   onRuntime(runtime) {
-    if (closing || !nativeSessionId) return;
-    const mode = observedModeId ?? session.getState().currentModeId;
-    output.marker('runtime', {
-      threadId: nativeSessionId,
-      ...runtime,
-      ...(mode ? { mode } : {}),
-    });
+    publishRuntime(runtime);
   },
   onReasoningEffort(reasoningEffort) {
     publishReasoningEffort(reasoningEffort);
+  },
+  onAvailableCommands(commands) {
+    publishAvailableCommands(commands);
   },
   onSessionInfo(info) {
     publishSessionInfo(info);
@@ -455,6 +499,7 @@ async function drain(): Promise<void> {
           chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
           rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID,
           originTurnId: turn.turnId,
+          originDispatchAttempt: turn.dispatchAttempt,
           env: nativeEnv,
         });
         const budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);

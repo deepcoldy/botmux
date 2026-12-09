@@ -2001,6 +2001,16 @@ const RESOLVED_TEXT_KEY = '__botmux_card_text__';
 /** Renderer-produced names surviving beside the merged card text. */
 const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
 
+export function hasResolvedCardText(content: unknown): boolean {
+  if (typeof content !== 'string' || !content.includes(RESOLVED_TEXT_KEY)) return false;
+  try {
+    const parsed = JSON.parse(content);
+    return typeof parsed?.[RESOLVED_TEXT_KEY] === 'string';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Marker for sub-cards Lark renders only client-side (collapsible panels,
  * lazy "展开" sections). Neither `im.message.get` representation returns their

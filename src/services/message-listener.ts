@@ -26,6 +26,7 @@ export interface MessageListenerMatch {
   senderOpenId?: string;
   senderName?: string;
   senderType: MessageListenerSenderType;
+  precheck?: MessageListenerConfig['precheck'];
 }
 
 export interface MessageListenerPreviewMatch extends MessageListenerMatch {
@@ -137,7 +138,11 @@ export function extractListenerMessageText(message: any): string {
  * SAME text as match time, so guarding on a non-empty result never blanks a
  * match — it only ever upgrades. Mutates `match` in place.
  */
-export function refreshListenerCardTextFromResolved(match: MessageListenerMatch, message: any): void {
+export function refreshListenerCardTextFromResolved(
+  match: MessageListenerMatch,
+  message: any,
+  options: { upgradeNonsupport?: boolean } = {},
+): void {
   const safe = redactProtectedLarkEvent({ message }).message;
   if (safe !== message) {
     match.messageText = extractListenerMessageText(safe);
@@ -145,7 +150,17 @@ export function refreshListenerCardTextFromResolved(match: MessageListenerMatch,
     match.msgType = 'text';
     return;
   }
-  if (match.msgType !== 'interactive') return;
+  const resolvedType = messageTypeOf(message);
+  const upgradedFromNonsupport = options.upgradeNonsupport === true
+    && match.msgType === 'nonsupport'
+    && resolvedType !== 'nonsupport';
+  if (upgradedFromNonsupport) {
+    match.msgType = resolvedType;
+  }
+  // Keep the historical behavior for every caller that did not opt in: only
+  // interactive matches are refreshed. The precheck path explicitly opts in
+  // because it must inspect a nonsupport card resolved before the hook runs.
+  if (!upgradedFromNonsupport && match.msgType !== 'interactive') return;
   const text = extractListenerMessageText(message);
   if (text.trim()) match.messageText = text;
   const title = extractListenerMessageTitle(message);
@@ -402,6 +417,7 @@ export function evaluateMessageListener(input: {
     sourceMessageId: messageId || undefined,
     ...(listener.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
     ...(listener.preflight?.enabled ? { preflight: { config: listener.preflight, revision: listenerPreflightRevision(listener) } } : {}),
+    ...(listener.precheck ? { precheck: listener.precheck } : {}),
     messageText,
     messageTitle,
     msgType,

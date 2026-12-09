@@ -38,6 +38,14 @@ Botmux 提供的短期 bot token。
 
 与按触发人鉴权的叠加：`triggerUserAuth` 开启且覆盖 lark-cli（勾了「飞书用户身份」，或旧配置的 `tools` 含 `lark-cli`）时，`--as user` 只认发起人本人，这个开关不生效，行为与以前完全一致（含无人值守回合的私信通知、平台授权卡片）。`triggerUserAuth` 开启但不含飞书用户身份时，`--as user` 原生执行（见下表），同样不涉及这个开关。只有 `triggerUserAuth` 关闭，或开启但只覆盖其他工具（旧配置 `tools: ["bytedcli"]`）时才会回退。`larkToolBinding` 关闭时 lark-cli 走宿主原生环境，也不涉及这个开关。
 
+## 显式绑定的个人 Bot 回合（`botActorOwnerBindings` + `triggerUserAuth.allowBotActorOwner`）
+
+接收方 Bot 在 canonical `bots.json` 中配置了 `botActorOwnerBindings`（双 ID 精确匹配发送方 Bot 的 `sourceBotOpenId` + `sourceBotUnionId`，并经目标 App 通讯录实时核验 `ownerUnionId` 与 `ownerEmail`），且显式开启 `triggerUserAuth.enabled: true` 与 `triggerUserAuth.allowBotActorOwner: true`（默认关闭）时，已核验的 `trustedCaller.botOwner` 可用于本机 `botmux actor current`、`botmux auth request / status`、`lark-cli --as user` 与按触发人发布的 CLI 身份：
+
+- 仅当当前回合是飞书盖章的 Bot 消息、`botOwner.source === "bot_config"`、来源完整（`provenanceIncomplete` 为假）、Owner 不在黑名单内、且回合内没有其他真人插话合并时生效；任何条件不满足或配置中途关闭均 fail-closed 拒绝。
+- 每次授权/取票均记录审计日志 `[bot-actor-owner:audit] route=... bot=... session=... turn=... source_bot=... owner=...`，并在异步调用后再次复核实时配置与回合归属。
+- 该策略只认目标 Bot 自己的 canonical `bots.json` 显式绑定，不自动反查任意 Bot 的飞书应用创建人，也不改变 `BOTMUX_AS` 或已签发委派（`delegated`）回合的既有规则。
+
 ## 与按触发人鉴权（triggerUserAuth）的关系
 
 `larkToolBinding` 与 `triggerUserAuth` 职责明确分立：

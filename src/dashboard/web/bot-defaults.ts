@@ -247,6 +247,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
+    'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
   ], legacyFieldKeys: [
     // Keep legacy field links pointing at this section.
@@ -678,6 +679,8 @@ export type BotDefaultsRow = {
     bytecloudExecution?: 'trigger-user' | 'read-machine-write-actor';
     bytedcliOperationPolicy?: import('../../core/bytedcli-operation-policy-config.js').BytedcliOperationPolicy | null;
     allowOwnerActor?: boolean;
+    /** Bound source bots in `botActorOwnerBindings` may act as their verified human owner. Absent = off. */
+    allowBotActorOwner?: boolean;
     dispatchOnly?: import('../../services/trigger-user-auth.js').TriggerUserAuthConfig['dispatchOnly'];
     /** `--mention` handoffs to bots on this machine carry this turn's sender.
      *  Absent = on (the default); only `false` is stored. */

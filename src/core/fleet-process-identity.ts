@@ -1,6 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
-import { readFleetDurableProcessIdentity } from '../utils/process-identity.js';
+import {
+  DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
+  readFleetDurableProcessIdentity,
+  readPosixFleetProcessSnapshot,
+} from '../utils/process-identity.js';
 import { pidNotProvablyGone } from '../utils/process-alive.js';
 import type { FleetState } from './fleet-supervisor-policy.js';
 import type { BotmuxEntry } from './self-spawn.js';
@@ -14,10 +18,31 @@ export interface FleetProcessAttestation {
 }
 
 export interface FleetProcessIdentityRuntime {
-  readIdentity(pid: number, recordedProcessStart?: string): string | undefined;
-  readCommandLine(pid: number): string | undefined;
+  readIdentity(pid: number, recordedProcessStart?: string, timeoutMs?: number): string | undefined;
+  readCommandLine(pid: number, timeoutMs?: number): string | undefined;
+  /** Optional combined birth-identity + command-line probe (reduces POSIX `ps` spawns). */
+  readIdentityAndCommandLine?(
+    pid: number,
+    recordedProcessStart?: string,
+    timeoutMs?: number,
+  ): { identity: string; commandLine: string } | 'unsupported' | undefined;
   readPidNamespace(pid: number): string | undefined;
   pidExists(pid: number): boolean;
+}
+
+export interface InspectFleetProcessOptions {
+  timeoutMs?: number;
+  /**
+   * Opt-in: when the first inspection is `unverifiable` but the PID still
+   * exists, run the whole inspection once more with this timeout (the
+   * `botmux status` snapshot passes `RETRY_PROCESS_IDENTITY_TIMEOUT_MS`).
+   * Omit or set `<= 0` for the shared default of a single inspection: list
+   * scanners (Dashboard connection lists, gateway generation checks, the
+   * retire kill loop) bind each PID once per scan and count every probe as a
+   * `ps` fork, so an implicit second round doubles their call count and
+   * breaks the once-per-list contract.
+   */
+  retryTimeoutMs?: number;
 }
 
 export type FleetProcessInspection =
@@ -64,7 +89,10 @@ function systemPsBin(): string | undefined {
   return undefined;
 }
 
-export function readFleetProcessCommandLine(pid: number): string | undefined {
+export function readFleetProcessCommandLine(
+  pid: number,
+  timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
+): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   if (process.platform === 'linux') {
     try {
@@ -82,7 +110,7 @@ export function readFleetProcessCommandLine(pid: number): string | undefined {
         '-NonInteractive',
         '-Command',
         `$p = Get-CimInstance Win32_Process -Filter \"ProcessId = ${pid}\"; if ($p) { $p.CommandLine }`,
-      ], { encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      ], { encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
       return value || undefined;
     } catch { return undefined; }
   }
@@ -90,7 +118,7 @@ export function readFleetProcessCommandLine(pid: number): string | undefined {
   if (!ps) return undefined;
   try {
     const value = execFileSync(ps, ['-ww', '-o', 'command=', '-p', String(pid)], {
-      encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'],
       env: { PATH: '/usr/bin:/bin', LANG: 'C' },
     }).trim();
     return value || undefined;
@@ -100,6 +128,7 @@ export function readFleetProcessCommandLine(pid: number): string | undefined {
 export const fleetProcessIdentityRuntime: FleetProcessIdentityRuntime = {
   readIdentity: readFleetDurableProcessIdentity,
   readCommandLine: readFleetProcessCommandLine,
+  readIdentityAndCommandLine: readPosixFleetProcessSnapshot,
   readPidNamespace(pid): string | undefined {
     if (process.platform !== 'linux') return undefined;
     try { return readlinkSync(`/proc/${pid}/ns/pid`) || undefined; }
@@ -109,36 +138,49 @@ export const fleetProcessIdentityRuntime: FleetProcessIdentityRuntime = {
   pidExists: pidNotProvablyGone,
 };
 
-/**
- * Bind a persisted PID to one exact process generation. The command matcher is
- * only a one-release compatibility bridge for old rows without processStart; a
- * newly-computed checkout path must never override a persisted birth identity.
- * Identity is sampled twice so a PID recycled during inspection is stale.
- */
-export function inspectFleetProcess(
+function inspectFleetProcessOnce(
   pid: number,
   recordedProcessStart: string | undefined,
   recordedPidNamespace: string | undefined,
   legacyCommandMatches: (commandLine: string) => boolean,
-  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
-  verifyPersistedCommand = true,
+  runtime: FleetProcessIdentityRuntime,
+  verifyPersistedCommand: boolean,
+  timeoutMs?: number,
 ): FleetProcessInspection {
   if (!Number.isSafeInteger(pid) || pid <= 1) return { status: 'stale' };
-  const first = runtime.readIdentity(pid, recordedProcessStart);
+  const needCommand = !recordedProcessStart || verifyPersistedCommand;
+  let first: string | undefined;
+  let commandLine: string | undefined;
+  let combinedAttempted = false;
+
+  if (needCommand && runtime.readIdentityAndCommandLine) {
+    const combined = runtime.readIdentityAndCommandLine(pid, recordedProcessStart, timeoutMs);
+    if (combined !== 'unsupported') {
+      combinedAttempted = true;
+      if (combined) {
+        first = combined.identity;
+        commandLine = combined.commandLine;
+      }
+    }
+  }
+
+  if (!combinedAttempted) {
+    first = runtime.readIdentity(pid, recordedProcessStart, timeoutMs);
+  }
   if (recordedProcessStart && first && first !== recordedProcessStart) return { status: 'stale' };
   const pidNamespace = runtime.readPidNamespace(pid);
   if (recordedPidNamespace && pidNamespace && pidNamespace !== recordedPidNamespace) return { status: 'stale' };
   if (!first || (recordedPidNamespace && !pidNamespace)) {
     return runtime.pidExists(pid) ? { status: 'unverifiable' } : { status: 'stale' };
   }
-  const commandLine = recordedProcessStart && !verifyPersistedCommand
-    ? undefined
-    : runtime.readCommandLine(pid);
-  if (commandLine === undefined && (!recordedProcessStart || verifyPersistedCommand)) {
+  if (!combinedAttempted && needCommand) {
+    commandLine = runtime.readCommandLine(pid, timeoutMs);
+  }
+  if (commandLine === undefined && needCommand) {
     return runtime.pidExists(pid) ? { status: 'unverifiable' } : { status: 'stale' };
   }
   if (commandLine !== undefined && !legacyCommandMatches(commandLine)) return { status: 'stale' };
-  const second = runtime.readIdentity(pid, first);
+  const second = runtime.readIdentity(pid, first, timeoutMs);
   if (!second) return runtime.pidExists(pid) ? { status: 'unverifiable' } : { status: 'stale' };
   return first === second
     ? {
@@ -153,6 +195,45 @@ export function inspectFleetProcess(
     : { status: 'stale' };
 }
 
+/**
+ * Bind a persisted PID to one exact process generation. The command matcher is
+ * only a one-release compatibility bridge for old rows without processStart; a
+ * newly-computed checkout path must never override a persisted birth identity.
+ * Identity is sampled twice so a PID recycled during inspection is stale.
+ */
+export function inspectFleetProcess(
+  pid: number,
+  recordedProcessStart: string | undefined,
+  recordedPidNamespace: string | undefined,
+  legacyCommandMatches: (commandLine: string) => boolean,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  verifyPersistedCommand = true,
+  options?: InspectFleetProcessOptions,
+): FleetProcessInspection {
+  const firstResult = inspectFleetProcessOnce(
+    pid,
+    recordedProcessStart,
+    recordedPidNamespace,
+    legacyCommandMatches,
+    runtime,
+    verifyPersistedCommand,
+    options?.timeoutMs,
+  );
+  if (firstResult.status !== 'unverifiable') return firstResult;
+  const retryTimeoutMs = options?.retryTimeoutMs;
+  if (retryTimeoutMs === undefined || retryTimeoutMs <= 0) return firstResult;
+  if (!runtime.pidExists(pid)) return { status: 'stale' };
+  return inspectFleetProcessOnce(
+    pid,
+    recordedProcessStart,
+    recordedPidNamespace,
+    legacyCommandMatches,
+    runtime,
+    verifyPersistedCommand,
+    retryTimeoutMs,
+  );
+}
+
 function supervisorCommandMatches(state: FleetState, commandLine: string): boolean {
   if (state.supervisorEntry && !commandLine.includes(state.supervisorEntry)) return false;
   // Pre-identity fleet-state rows have no persisted entry/command. Keep their
@@ -165,6 +246,7 @@ function supervisorCommandMatches(state: FleetState, commandLine: string): boole
 export function inspectSupervisorState(
   state: FleetState,
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  options?: InspectFleetProcessOptions,
 ): FleetProcessInspection {
   const pid = state?.supervisorPid ?? 0;
   return inspectFleetProcess(
@@ -175,6 +257,8 @@ export function inspectSupervisorState(
       ? commandLine === state.supervisorCommand
       : supervisorCommandMatches(state, commandLine),
     runtime,
+    true,
+    options,
   );
 }
 

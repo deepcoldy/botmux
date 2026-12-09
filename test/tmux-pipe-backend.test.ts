@@ -98,8 +98,10 @@ import {
   __testOnly_liveFifoReaderCount,
   resolveReportedExitCode,
   literalSendKeysArgs,
+  splitLiteralTextChunks,
 } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { pipePaneShellCommand } from '../src/adapters/backend/tmux-pipe-relay.js';
+import { TMUX_COMMAND_MAX_BYTES, tmuxCommandBytes } from '../src/adapters/backend/pane-launch.js';
 import { resetTmuxVersionCacheForTests, getTmuxVersionCached } from '../src/setup/ensure-tmux.js';
 import { bufferSpawnResult } from './helpers/spawn-result.js';
 import { takePaneLaunchFile } from './helpers/pane-launch.js';
@@ -4046,5 +4048,158 @@ describe('TmuxPipeBackend anti-fork gate wiring', () => {
     } finally {
       errSpy.mockRestore();
     }
+  });
+});
+
+describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)', () => {
+  /** Rebuild what the pane receives from the recorded send-keys commands. */
+  function deliveredInput(calls: string[][]): string {
+    let out = '';
+    for (const argv of calls) {
+      const commands: string[][] = [[]];
+      for (const arg of argv) {
+        if (arg === ';') commands.push([]);
+        else commands[commands.length - 1]!.push(arg);
+      }
+      for (const command of commands) {
+        if (command[0] !== 'send-keys') continue;
+        const literal = command.indexOf('--');
+        if (command.includes('-l') && literal >= 0) out += command.slice(literal + 1).join('');
+        else if (command.includes('-H')) out += command.slice(command.indexOf('-H') + 1).map(hex => String.fromCharCode(parseInt(hex, 16))).join('');
+        else out += `<${command[command.length - 1]}>`;
+      }
+    }
+    return out;
+  }
+  const sendKeyCalls = () => getExecFileCalls()
+    .map(call => call[1] as string[])
+    .filter(argv => argv.includes('send-keys'));
+  // ~25 KiB of mixed CJK/ASCII group context in 40 lines, as an agy turn carries.
+  const lines = Array.from({ length: 40 }, (_, i) => `<msg seq="${i}">${'群聊上下文;'.repeat(60)}${'x'.repeat(40)}</msg>`);
+
+  it('never packs more than one tmux imsg and delivers every line and soft newline in order', () => {
+    expect(Buffer.byteLength(lines.join('\n'))).toBeGreaterThan(TMUX_COMMAND_MAX_BYTES);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendLines(lines, 'M-Enter')).toBe(true);
+    const calls = sendKeyCalls();
+    expect(calls.length).toBeGreaterThan(1);
+    for (const argv of calls) expect(tmuxCommandBytes(argv)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
+    expect(deliveredInput(calls)).toBe(lines.join('<M-Enter>'));
+  });
+
+  it('splits one oversized line across literal sends without losing a byte (sendLines path)', () => {
+    const line = `${'长'.repeat(7_000)};tail;`;
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    // Byte chunking lives on the sendLines (antigravity) path; shared sendText
+    // keeps master's single-command semantics (covered by the atomic test).
+    expect(be.sendLines([line], 'M-Enter')).toBe(true);
+    const calls = sendKeyCalls();
+    for (const argv of calls) expect(tmuxCommandBytes(argv)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
+    expect(deliveredInput(calls)).toBe(line);
+  });
+
+  it('keeps a boundary-band line (atomic argv between the old half budget and the hard cap) as one send', () => {
+    // Kimi R2 P2-4 shape: 1025 leading semicolons + x + padding, 16200 bytes;
+    // the whole literal argv measures ~16226 — above the old 16108 atomic
+    // threshold but under TMUX_COMMAND_MAX_BYTES (16364). It must stay one
+    // atomic command so tmux < 3.0 never sees a chunk ending in ';'.
+    const boundary = `${';'.repeat(1025)}x${'g'.repeat(16_320 - 1025 - 1)}`;
+    expect(Buffer.byteLength(boundary)).toBe(16_320);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendLines([boundary], 'M-Enter')).toBe(true);
+    const calls = sendKeyCalls();
+    expect(calls).toHaveLength(1);
+    expect(tmuxCommandBytes(calls[0]!)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
+    expect(deliveredInput(calls)).toBe(boundary);
+  });
+
+  it('keeps text that fits one tmux command as one atomic send', () => {
+    const text = 'y'.repeat(12_000);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(text)).toBe(true);
+    expect(sendKeyCalls()).toEqual([['send-keys', '-t', '0:3.1', '-l', '--', text]]);
+  });
+
+  it('keeps shared sendText on master single-call semantics even for very long or semicolon-heavy text', () => {
+    // R4 P2-3: shared sendText must be one atomic guardedSend/exec (master
+    // shape), not re-batched through runInputCommands. Under the mocked exec
+    // the call is recorded once with the full argv; a real tmux rejects an
+    // over-cap command atomically (zero prefix), unlike a split batch.
+    const big = 'g'.repeat(20_000);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(big)).toBe(true);
+    expect(sendKeyCalls()).toEqual([['send-keys', '-t', '0:3.1', '-l', '--', big]]);
+
+    // Trailing-semicolon-heavy text decomposes into the literal body plus the
+    // -H 3b hex separator but stays within ONE recorded tmux invocation.
+    const semi = `${'g'.repeat(1_000)}${';'.repeat(6_000)}`;
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(semi)).toBe(true);
+    const calls = sendKeyCalls();
+    expect(calls).toHaveLength(1);
+    expect(deliveredInput(calls)).toBe(semi);
+  });
+
+  it('refuses before writing anything when a later batch could never be sent', () => {
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    // A NUL cannot cross execve: the 20 KB prefix must not reach the pane
+    // ahead of a batch that is bound to fail.
+    expect(be.sendLines(['a'.repeat(20_000), 'tail\0'], 'M-Enter')).toBe(false);
+    expect(sendKeyCalls()).toEqual([]);
+  });
+
+  it('stops at the first rejected batch: nothing after it reaches the pane', () => {
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    let sends = 0;
+    mockedExecFileSync.mockImplementation(((_file: string, argv: readonly string[]) => {
+      if (argv.includes('send-keys') && ++sends === 2) throw new Error('failed to send command');
+      return '' as any;
+    }) as any);
+    expect(be.sendLines(lines, 'M-Enter')).toBe(false);
+    expect(sendKeyCalls()).toHaveLength(2);
+  });
+});
+
+describe('splitLiteralTextChunks', () => {
+  it('keeps code points whole, respects the byte budget and never ends a chunk in ";" mid-text', () => {
+    const text = `${'é'.repeat(5)};;${'𝄞'.repeat(3)}abc`;
+    const chunks = splitLiteralTextChunks(text, 6);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks.slice(0, -1)) {
+      expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(6);
+      expect(chunk.endsWith(';')).toBe(false);
+    }
+    expect(chunks.every(chunk => !/[\uD800-\uDBFF]$/.test(chunk))).toBe(true);
+  });
+
+  it('never emits a chunk over the byte budget when a semicolon run is moved across a boundary', () => {
+    // R2 P2-4 probe: the old accumulator moved a trailing ';' run into the
+    // remainder and then appended the overflowing code point, producing a
+    // 9-byte chunk for maxBytes=6.
+    const text = 'a;;;;;𝄞';
+    const chunks = splitLiteralTextChunks(text, 6);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(6);
+  });
+
+  it('keeps a long pure-semicolon run code-point/byte bounded and reconstructs it', () => {
+    const text = `${';'.repeat(1025)}x`;
+    const chunks = splitLiteralTextChunks(text);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(1024);
   });
 });

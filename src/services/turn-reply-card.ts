@@ -27,6 +27,23 @@ export interface TurnReplyCardKey {
   dispatchAttempt?: number;
 }
 
+/**
+ * Evidence about what the transport actually published during one
+ * `TurnReplyCardStore.update` call, consumed by the CLI provenance wiring to
+ * choose the durable card owner. It distinguishes a fresh create, a replay of
+ * an unresolved pendingCreate (whose body/owner belong to the original
+ * attempt), and a subsequent replacement PATCH that genuinely publishes a
+ * different card under the current event's plugin (Kimi reviews
+ * 6252876691 P2-A/P2-B).
+ */
+export interface ReplyCardDeliveryEvidence {
+  action: 'created' | 'create-replayed' | 'patched' | 'none';
+  /** Owner plugin of the content actually published, when known. */
+  senderPluginId?: string;
+  /** A pre-owner-field legacy pendingCreate was replayed with no known owner. */
+  legacyReplayWithoutOwner?: boolean;
+}
+
 export type ReplyCardPhase = 'queued' | 'working' | 'waiting' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded';
 export interface ReplyCardTool { id: string; name: string; subject: string; completed?: boolean; result?: string }
 export type ReplyCardActivity =
@@ -66,15 +83,26 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   finalCard?: string;
   finalText?: string;
   finalSource?: 'explicit' | 'bridge';
+  /**
+   * Plugin attribution (`--plugin-card-action`) of the process that actually
+   * published the authoritative final card. Persisted in the same record commit
+   * as finalCard/finalDelivered so a crash-recovery retry that hits the
+   * finalDelivered early-return can recover the REAL card owner from durable
+   * evidence instead of trusting the retry invocation's plugin argument
+   * (Kimi review 6252471190 P2-2: a same-text/different-card retry must not
+   * attribute the still-visible old card to the retry party). Absent for
+   * pre-feature records; recovery then fails closed (no provenance write).
+   */
+  senderPluginId?: string;
   feedback?: { policy: import('./feedback-policy.js').FeedbackPolicy; requesterSubjectId?: string };
   finalDelivered?: boolean;
   /** Persist a provider-confirmed image rejection across publishers/retries. */
   omitImages?: boolean;
   messageId?: string;
-  pendingCreate?: { content: string; atMs: number };
+  pendingCreate?: { content: string; atMs: number; /** Owner of the create whose acceptance is uncertain; reused on replay (Kimi 6252876691 P2-2). */ senderPluginId?: string };
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
-  pendingPatch?: { content: string; final: boolean };
+  pendingPatch?: { content: string; final: boolean; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
   /** The published card must be re-PATCHed once even when the rendered body is
    *  unchanged: a forcePatch attempt (provider ACK can restore the pre-click
    *  view) failed and its same-content pendingPatch was invalidated by a later
@@ -125,7 +153,7 @@ export type TurnReplyCardEvent =
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
   | { kind: 'ask'; entry: ReplyCardAsk }
   | { kind: 'progress'; text: string }
-  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback'] }
+  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
   | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number }
   | { kind: 'display_retired'; notice?: string; silent?: boolean; phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number }
@@ -392,8 +420,8 @@ export class TurnReplyCardStore {
         // Re-render instead of replaying a body cached before that state changed.
         const pendingAsk = (record.asks ?? []).some(entry => !entry.result && !entry.ask.settled);
         if (replyCardIsTerminal(record) && record.pendingPatch && !pendingAsk && !reconciledAsk) {
-          await this.retryPendingPatchLocked(key, record, io);
-          return { messageId: record.messageId, delivered: true, card: record.lastCard, record };
+          const delivery = await this.retryPendingPatchLocked(key, record, io);
+          return { messageId: record.messageId, delivered: true, card: record.lastCard, record, delivery };
         }
         if (cleanTerminal && !pendingAsk) {
           // A confirmed terminal phase was already acknowledged. Reconcile only
@@ -500,10 +528,27 @@ export class TurnReplyCardStore {
         // The first explicit final is authoritative. Transcript fallback and
         // command retries may acknowledge it, but must not replace it.
         if (!record.finalDelivered && (record.finalSource !== 'explicit' || event.source === 'explicit')) {
+          // An unresolved pendingCreate means a prior create was accepted by
+          // Lark but its response was lost; the publish block below replays
+          // the STORED create body (and its idempotency key), so the retry
+          // event's card/plugin must not replace the persisted owner —
+          // otherwise A's pending-create replay gets attributed to retry
+          // party B (Kimi 6252876691 P2-2).
+          const replayingPendingCreate = !!record.pendingCreate;
           record.finalCard = event.card;
           record.finalText = event.text;
           record.finalSource = event.source;
           record.feedback = event.feedback;
+          if (!replayingPendingCreate) {
+            // Bind the durable owner to the authoritative final card commit. A
+            // later retry that reaches the finalDelivered early-return (same
+            // text, different card/plugin) does NOT re-apply this event, so the
+            // original owner survives and crash recovery can attribute the
+            // visible card correctly (Kimi 6252471190 P2-2).
+            record.senderPluginId = typeof event.senderPluginId === 'string' && event.senderPluginId.trim()
+              ? event.senderPluginId.trim()
+              : undefined;
+          }
           if (record.displayRetired && record.phase === 'ambiguous') {
             record.phase = 'completed';
             delete record.disconnected;
@@ -717,12 +762,19 @@ export class TurnReplyCardStore {
           return effect(body);
         }, imageFallback);
 
+      const delivery: ReplyCardDeliveryEvidence = { action: 'none' };
       try {
         if (!record.messageId) {
           // Reuse the exact first POST body and provider UUID after an unknown
           // send result. Beyond Feishu's dedupe window we fail rather than mint
           // a second message whose predecessor may already be visible.
-          record.pendingCreate ??= { content: card, atMs: Date.now() };
+          const replayingPendingCreate = !!record.pendingCreate;
+          const pendingOwner = record.pendingCreate?.senderPluginId;
+          record.pendingCreate ??= {
+            content: card,
+            atMs: Date.now(),
+            ...(record.senderPluginId ? { senderPluginId: record.senderPluginId } : {}),
+          };
           if (Date.now() - record.pendingCreate.atMs > 4 * 60_000) {
             throw new Error('Reply-card send result is unknown; automatic resend window expired');
           }
@@ -732,15 +784,39 @@ export class TurnReplyCardStore {
           const createdTarget = io.deliveredTarget?.();
           if (createdTarget) record.deliveredTarget = createdTarget;
           record.lastCard = record.pendingCreate.content;
+          const createOwner = pendingOwner ?? record.senderPluginId;
           delete record.pendingCreate;
+          delivery.action = replayingPendingCreate ? 'create-replayed' : 'created';
+          delivery.senderPluginId = createOwner;
+          if (replayingPendingCreate && !createOwner) delivery.legacyReplayWithoutOwner = true;
           this.write(key, record);
         }
-        if (record.lastCard !== card || io.forcePatch || record.forceRepublish) {
+        const contentChanged = record.lastCard !== card;
+        if (contentChanged || io.forcePatch || record.forceRepublish) {
           const messageId = record.messageId;
-          record.pendingPatch = { content: card, final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected) };
+          const patchEventOwner = (event as { senderPluginId?: unknown }).senderPluginId;
+          const patchOwner = typeof patchEventOwner === 'string' && patchEventOwner.trim()
+            ? patchEventOwner.trim()
+            : undefined;
+          record.pendingPatch = {
+            content: card,
+            final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected),
+            ...(patchOwner ? { senderPluginId: patchOwner } : {}),
+          };
           this.write(key, record);
           await publish(card, body => io.patch(messageId, body));
           record.lastCard = card;
+          if (contentChanged) {
+            // A genuinely different card was successfully PATCHed by this
+            // event's sender: ownership follows the new visible content.
+            record.senderPluginId = patchOwner;
+            delivery.action = 'patched';
+            delivery.senderPluginId = patchOwner;
+            delete delivery.legacyReplayWithoutOwner;
+          } else {
+            // Force/republish of the same content: keep the durable owner.
+            delivery.senderPluginId = record.senderPluginId;
+          }
         }
         delete record.pendingPatch;
         delete record.publishPending;
@@ -754,7 +830,7 @@ export class TurnReplyCardStore {
           }
         }
         this.write(key, record);
-        return { messageId: record.messageId, delivered: true, card, record };
+        return { messageId: record.messageId, delivered: true, card, record, delivery };
       } catch (error) {
         if (record.messageId && io.isWithdrawn(error)) {
           record.withdrawn = true;
@@ -848,8 +924,12 @@ export class TurnReplyCardStore {
   }
 
   /** The caller holds the publication lock; replay never uploads or creates. */
-  private async retryPendingPatchLocked(key: TurnReplyCardKey, record: TurnReplyCardRecord, io: Pick<TurnReplyCardTransport, 'beforeEffect' | 'patch' | 'isWithdrawn'>): Promise<void> {
+  private async retryPendingPatchLocked(key: TurnReplyCardKey, record: TurnReplyCardRecord, io: Pick<TurnReplyCardTransport, 'beforeEffect' | 'patch' | 'isWithdrawn'>): Promise<ReplyCardDeliveryEvidence> {
     const pending = record.pendingPatch!;
+    // Compare against the pre-replay lastCard (the failed PATCH never updated
+    // it) to decide whether this replay publishes a genuinely different card.
+    const contentChanged = record.lastCard !== pending.content;
+    const evidence: ReplyCardDeliveryEvidence = { action: 'patched' };
     const imageFallback = { omitImages: record.omitImages === true };
     try {
       await replyWithImageFallback(pending.content, 'interactive', async content => {
@@ -863,6 +943,21 @@ export class TurnReplyCardStore {
         await io.patch(record.messageId!, content);
       }, imageFallback);
       record.lastCard = pending.content;
+      if (contentChanged) {
+        // The recovered PATCH publishes the replacement card; commit the owner
+        // snapshotted with the pendingPatch (symmetric to pendingCreate). A
+        // legacy pendingPatch without an owner commits undefined so later
+        // finalDelivered recovery fails closed (Kimi 6253156567).
+        const targetOwner = typeof pending.senderPluginId === 'string' && pending.senderPluginId.trim()
+          ? pending.senderPluginId.trim()
+          : undefined;
+        record.senderPluginId = targetOwner;
+        evidence.senderPluginId = targetOwner;
+        if (!targetOwner) evidence.legacyReplayWithoutOwner = true;
+      } else {
+        // Same-content/force replay: preserve the existing durable owner.
+        evidence.senderPluginId = record.senderPluginId;
+      }
       if (pending.final) {
         record.finalDelivered = true;
         if (record.displayRetired && record.phase === 'ambiguous') {
@@ -884,5 +979,6 @@ export class TurnReplyCardStore {
       }
       throw error;
     }
+    return evidence;
   }
 }

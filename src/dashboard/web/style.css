@@ -2121,8 +2121,146 @@ button.primary {
   flex-wrap: wrap;
 }
 
-.drawer-status-line .session-lock-badge {
+.drawer-status-line .session-lock-badge,
+.drawer-status-line .session-runtime-mode-badge {
   margin-left: 0;
+}
+
+.session-runtime-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  margin-left: 6px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.session-runtime-mode-badge[data-runtime-mode-tone="yolo"] {
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-muted));
+  color: var(--danger);
+}
+
+.session-runtime-mode-badge[data-runtime-mode-tone="warning"] {
+  border-color: color-mix(in srgb, var(--warning) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface-muted));
+  color: var(--warning);
+}
+
+.session-runtime-mode-badge[data-runtime-mode-tone="accent"] {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-muted));
+  color: var(--accent-strong);
+}
+
+.kanban-card-head .session-runtime-mode-badge {
+  margin-left: 0;
+}
+
+.drawer-qoder-commands {
+  margin-top: var(--sp-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.drawer-qoder-commands-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  cursor: pointer;
+  font-size: var(--fs-12);
+  font-weight: 700;
+  color: var(--fg);
+  list-style: none;
+}
+
+.drawer-qoder-commands-summary::-webkit-details-marker {
+  display: none;
+}
+
+.drawer-qoder-commands-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.drawer-qoder-commands-note {
+  margin: var(--sp-2) 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.drawer-qoder-commands-empty {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-12);
+  color: var(--muted);
+}
+
+.drawer-qoder-commands-list {
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+  display: grid;
+  gap: 6px;
+}
+
+.drawer-qoder-cmd-item {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+}
+
+.drawer-qoder-cmd-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drawer-qoder-cmd-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent-strong);
+}
+
+.drawer-qoder-cmd-hint {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.drawer-qoder-cmd-desc {
+  font-size: 11px;
+  color: var(--fg);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* 任务态徽标：告诉人「这张卡为什么在待办列」——机器空闲但还有未完成 TODO。
@@ -33342,6 +33480,28 @@ body:has(.workbench-route-host) { min-width: 0; }
   word-break: break-all;
 }
 
+/* 可点击的历史预览热区渲染成 <button>：清掉全局 button 基类的边框/居中/最小高度与
+   UA 文本居中，外观保持与只读预览框一致；透明 1px 边框常驻以免 hover 加边框时布局跳动，
+   hover 给浅底 + 边框反馈，键盘 focus 走全局 accent 轮廓。 */
+.kanban-card-preview-history {
+  width: 100%;
+  border: 1px solid transparent;
+  text-align: left;
+  justify-content: flex-start;
+  cursor: pointer;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+
+.kanban-card-preview-history:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-soft);
+}
+
+.kanban-card-preview-history:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .kanban-card-foot {
   margin-top: 1px;
 }
@@ -33737,62 +33897,41 @@ a.card-menu-item {
   box-shadow: var(--sh-lg);
 }
 
-.drawer-more-pop > button,
-.drawer-more-item {
+/* 菜单内每一行（直接 <button>、LocateButton 的 <button id="locate-btn">、
+   以及「打开群聊」<a>）都带同一个 drawer-more-item class，且都是弹层的直接子项。
+   全局 button 基类带 justify-content:center，不显式写回 flex-start 会让按钮文案居中；
+   旧规则里的 .drawer-more-item{padding:0} 又把链接项（和定位按钮的包裹层）内边距清零，
+   导致 <a> 靠左贴边。这里与看板卡片菜单 .card-menu-item 用同一套下拉项口径。 */
+.drawer-more-pop > .drawer-more-item {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   width: 100%;
   min-height: 32px;
+  margin: 0;
   padding: 0 10px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg);
+  font: inherit;
   font-size: var(--fs-13);
+  line-height: 1.4;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
+  box-sizing: border-box;
   transition: background var(--t-fast);
 }
 
-.drawer-more-pop > button:hover:not(:disabled),
-.drawer-more-item:hover {
+.drawer-more-pop > .drawer-more-item:hover:not(:disabled),
+.drawer-more-pop > .drawer-more-item:focus-visible {
   background: var(--surface-hover);
 }
 
-.drawer-more-pop > button:disabled {
+.drawer-more-pop > .drawer-more-item:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.drawer-more-item {
-  padding: 0;
-}
-
-.drawer-more-item > #locate-btn {
-  width: 100%;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-13);
-  text-align: left;
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-}
-
-.drawer-more-item > #locate-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.drawer-more-item > #locate-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.drawer-more-link {
-  text-decoration: none;
-  box-sizing: border-box;
 }
 
 /* ── 7. 骨架屏：首个快照到达前不闪「空」 ───────────────────────────── */
@@ -38484,22 +38623,44 @@ dialog.workspace-agents-dialog {
   background: var(--surface);
   color: var(--fg);
   box-shadow: var(--modal-shadow);
+  overflow: auto;
 }
 dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+dialog.workspace-agents-dialog > :not(.workspace-agents-body) { flex-shrink: 0; }
+dialog.workspace-agents-dialog.is-fullscreen {
+  position: fixed;
+  inset: var(--workspace-agents-viewport-top, 0px) auto auto var(--workspace-agents-viewport-left, 0px);
+  margin: 0; width: var(--workspace-agents-viewport-width, 100vw); max-width: none;
+  height: var(--workspace-agents-viewport-height, 100dvh); max-height: none;
+  border: 0; border-radius: 0; box-shadow: none;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
 .workspace-agents-dialog::backdrop { background: var(--modal-backdrop); }
 .workspace-agents-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .workspace-agents-header h3 { margin: 0; display: flex; align-items: center; gap: 8px; }
+.workspace-agents-header-actions { display: flex; gap: 8px; align-items: center; }
+.workspace-agents-fullscreen { width: 34px; min-width: 34px; height: 34px; padding: 8px; border-radius: var(--radius-full); }
+.workspace-agents-fullscreen svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .workspace-agents-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--mut); font-size: 12px; }
 .workspace-agents-path { font-family: var(--mono); }
 .workspace-agents-tabs { display: flex; gap: 8px; }
 .workspace-agents-tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
 .workspace-agents-body { min-height: 180px; min-width: 0; overflow: auto; }
+/* Keep an editable area when a keyboard leaves less room than the controls need.
+   The dialog scrolls as a fallback; sticky actions remain reachable. */
+.workspace-agents-dialog.is-fullscreen .workspace-agents-body { flex: 1; min-height: 120px; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-header,
+.workspace-agents-dialog.is-fullscreen .workspace-agents-actions { position: sticky; z-index: 1; background: var(--surface); }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-header { top: 0; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-actions { bottom: 0; }
 .workspace-agents-body textarea {
   display: block; box-sizing: border-box; width: 100%; height: min(48dvh, 440px); min-height: 180px;
   resize: vertical; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-lg);
   background: var(--bg); color: var(--fg); font: 13px/1.65 var(--mono); tab-size: 2;
 }
 .workspace-agents-preview { min-height: min(48dvh, 440px); overflow-wrap: anywhere; line-height: 1.65; }
+.workspace-agents-dialog.is-fullscreen textarea { height: 100% !important; min-height: 0; resize: none; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-preview { min-height: 100%; }
 .workspace-agents-preview pre { overflow: auto; padding: 12px; background: var(--bg); border-radius: var(--radius-lg); }
 .workspace-agents-preview table { max-width: 100%; border-collapse: collapse; }
 .workspace-agents-preview td, .workspace-agents-preview th { padding: 6px; border: 1px solid var(--border-soft); }

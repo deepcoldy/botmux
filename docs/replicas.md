@@ -1,10 +1,26 @@
-# `botmux replicas`：多副本资源池运维命令
+# 多副本集群部署与 `botmux replicas` 运维指南
 
-`botmux replicas` 是多副本协调资源池（见
-[`docs/design/2026-12-01-durable-replica-pool.md`](design/2026-12-01-durable-replica-pool.md)）
-的宿主 shell 运维入口，与 Dashboard「监控 → 多副本资源池」面板操作同一份持久化控制态。
+在 `BOTMUX_COORDINATION_MODE=primary` 下，多个 Botmux 副本通过统一的外置持久协调存储
+（`DurableCoordinationStore`）协同运行，提供副本池注册、容量感知认领门控、排空与滚动发布、
+定时任务跨副本防重、只读集群观测与 Prometheus 指标、跨副本签名 Trigger 转发、Dashboard 跨副本持久会话、
+Webhook 跨副本幂等以及持久化辅助状态统一保留 GC。
+
+`botmux replicas` 是多副本协调资源池的宿主 shell 运维入口，与 Dashboard「监控 → 多副本资源池」面板操作同一份持久化控制态。
 后端存储与聚合由 `src/services/durable-replica-pool.ts` 提供，HTTP 接口由
 `src/dashboard/replica-pool-api.ts` 提供。
+
+### 相关设计文档索引
+
+| 能力模块 | 设计文档 |
+| --- | --- |
+| 持久协调契约与 Provider 运行时 | [`durable-coordination-contract.md`](design/2026-10-04-durable-coordination-contract.md) · [`durable-coordination-provider-runtime.md`](design/2026-10-05-durable-coordination-provider-runtime.md) |
+| 多副本资源池、容量门控与排空 | [`2026-12-01-durable-replica-pool.md`](design/2026-12-01-durable-replica-pool.md) |
+| 定时任务跨副本租约防重与排空让渡 | [`2026-12-02-durable-schedule-coordination.md`](design/2026-12-02-durable-schedule-coordination.md) |
+| 只读集群观测、Prometheus 与 `/__ready` | [`2026-12-03-cluster-observability-and-readiness.md`](design/2026-12-03-cluster-observability-and-readiness.md) |
+| 跨副本 Peer 发现与 Trigger 双向签名转发 | [`2026-12-05-durable-peer-trigger-forwarding.md`](design/2026-12-05-durable-peer-trigger-forwarding.md) |
+| Dashboard 跨副本持久会话与集群级撤销 | [`2026-12-05-durable-dashboard-sessions.md`](design/2026-12-05-durable-dashboard-sessions.md) |
+| 跨副本持久化 Webhook 幂等 | [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md) |
+| 持久化辅助状态统一保留 GC | [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md) |
 
 ## 生效前提
 
@@ -119,15 +135,56 @@ provider（见上「超时不等于变更未发生」），清理不再额外等
 
 ## Dashboard 面板
 
-Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本命令操作同一 API：
+Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本命令操作同一套集群 API：
 
-- 仅当 `/api/replicas` 返回 `coordinationMode === 'primary'` 时渲染；
-  单机默认模式下面板不出现，监控页只多一个只读轮询请求。
+- 仅当 `/api/replicas` 返回 `coordinationMode === 'primary'` 时渲染并拉取 `/api/cluster/overview`；
+  单机默认模式下面板不出现，监控页不会发起 `/api/cluster/overview` 请求。
+- 顶部展示副本在线/接单/排空状态、会话与在途轮次容量、推荐落点，以及来自 `/api/cluster/overview` 的
+  持久会话数、跨副本定时任务租约与可接管数、集群均值/峰值 CPU、集群总内存和部分分区降级告警。
 - 排空/恢复按钮调用 `POST /api/replicas/:replicaId/drain|resume`，
   携带页面注入的 CSRF 票据（`x-botmux-csrf`）；服务端要求管理员身份
   （`canManageHost`）与 CSRF 校验，非 primary 模式写请求返回 409。
-- 操作失败在面板内以 `role="alert"` 显示服务端错误；成功后立即刷新快照，
+- 操作失败在面板内以 `role="alert"` 显示服务端错误；成功后立即刷新副本池与集群概览快照，
   10 秒常规轮询继续。
+
+## 集群观测、Prometheus 指标与 `/__ready` 探针
+
+多副本部署可直接对接 Kubernetes / 负载均衡探针与 Prometheus 采集（设计见
+[`docs/design/2026-12-03-cluster-observability-and-readiness.md`](design/2026-12-03-cluster-observability-and-readiness.md)）：
+
+- **无鉴权就绪探针 `GET/HEAD /__ready`**：
+  - `serving` 返回 `200 { ok: true, ready: true, mode, status: "serving" }`；
+  - `draining` / `shutting_down` / `unavailable` 返回 `503`（不泄露 `replicaId`、主机名或存储报错细节）。
+  - 配合 `botmux replicas drain --wait`，滚动发布时负载均衡会自动摘除正在排空的副本，再等待在途任务清零。
+- **鉴权只读集群聚合接口**（要求 Dashboard 已鉴权会话）：
+  - `GET /api/cluster/overview[?larkAppId=<appId>]`：聚合副本池、集群资源、持久会话统计、定时任务认领状态与 `degradedSections`。
+  - `GET /api/cluster/metrics[?format=prometheus|json]`：输出 Prometheus 0.0.4 文本指标（`botmux_cluster_replicas`、`botmux_cluster_active_sessions`、`botmux_cluster_active_turns`、`botmux_cluster_schedule_claims` 等）或 JSON 摘要。
+  - `GET /api/cluster/schedule-claims[?larkAppId=<appId>&state=live_fence|reclaimable|settled_retained|gc_eligible|all]`：按生命周期状态分页检索定时任务认领记录。
+
+Kubernetes `readinessProbe` 最小示例。`httpGet.port` 必须填 Dashboard 容器内实际监听的
+端口（默认 `7891`，可用 `BOTMUX_DASHBOARD_PORT` 覆盖；也可填容器 `ports[].name` 对应的
+named port）。kubelet 直接探测 Pod IP 与该容器端口，不经过 Service/NodePort；即使 Service
+暴露的端口与容器端口不同，探针仍须填容器监听端口，否则 readiness 会持续失败。
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /__ready
+    port: 7891
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 2
+```
+
+## 定时任务防重、跨副本会话、Webhook 幂等与统一 GC
+
+在 `BOTMUX_COORDINATION_MODE=primary` 下，以下多副本可靠性能力由运行时自动启用，无需额外开启开关：
+
+- **定时任务跨副本防重与排空让渡**：同一任务触发窗口（`occurrenceKey`）通过持久租约与 CAS 防重，确保多副本仅单次执行；排空中的副本主动让渡新窗口，崩溃遗留的可接管租约由健康副本接手（见 [`2026-12-02-durable-schedule-coordination.md`](design/2026-12-02-durable-schedule-coordination.md)）。
+- **Dashboard 跨副本持久会话与集群级撤销**：H5 登录会话写入持久辅助存储，任意副本均可冷启动回水校验；登出或撤销写入集群撤销墓碑，由各副本后台轮询并在有界时间内断开活跃 SSE / 终端连接（见 [`2026-12-05-durable-dashboard-sessions.md`](design/2026-12-05-durable-dashboard-sessions.md)）。
+- **Webhook 跨副本持久化幂等**：携带幂等键的 Webhook 请求在副本间共享 `in_flight / settled / released` 状态，避免重试落到另一副本导致重复触发（见 [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md)）。
+- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Webhook 幂等与副本池历史记录；活跃记录严格保留，损坏记录保留 24 小时取证窗口（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
+- **端到端混沌与交接回归套件**：仓库内置 `test/durable-cluster-chaos.test.ts`，在单进程内确定性覆盖多副本认领、排空交接、崩溃恢复、定时防重、观测指标与 GC 闭环，可通过 `bun test test/durable-cluster-chaos.test.ts` 或 `bun run vitest run test/durable-cluster-chaos.test.ts` 运行。
 
 ## 跨副本 Trigger 转发（可选）
 

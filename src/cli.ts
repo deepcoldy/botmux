@@ -201,7 +201,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { SHARED_ROUTE, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
@@ -277,6 +277,13 @@ import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './service
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
+import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
+import {
+  recordUnifiedReplyCardProvenance,
+  hasPersistedFinalDeliveryEvidence,
+  getPersistedCardSenderPluginId,
+  selectUnifiedTransportProvenanceOwner,
+} from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -442,6 +449,7 @@ import {
 } from './utils/bot-routing.js';
 import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { getDefaultLocale, isLocale, localeForBot, setDefaultLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n/index.js';
+import { inNativeGatewaySession } from './core/native-gateway-session.js';
 import { sanitizeLocalAddressText, sanitizeLocalAddressNode } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import {
@@ -4881,22 +4889,29 @@ async function cmdStatus(): Promise<void> {
     process.exit(1);
   }
   warnIfLegacyBotmuxAlive();
-  const { readFleetStatusSnapshot } = await import('./core/fleet-runtime.js');
+  const {
+    formatSupervisorStatusHeader,
+    isFleetStatusStoppedEmpty,
+    readFleetStatusSnapshot,
+  } = await import('./core/fleet-runtime.js');
+  const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
   const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
-  const { kind, status } = readFleetStatusSnapshot();
+  // The longer retry is opt-in for the one-shot status command only: shared
+  // list/scan callers keep a single inspection per PID (see
+  // InspectFleetProcessOptions).
+  const { kind, status } = readFleetStatusSnapshot(undefined, undefined, {
+    retryTimeoutMs: RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
+  });
   if (kind === 'unreadable') {
     console.error('❌ 无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。');
     process.exit(1);
   }
-  if (!status.supervisorAlive && status.rows.length === 0) {
+  if (isFleetStatusStoppedEmpty(status)) {
     console.log('daemon 未在运行。（用 `botmux start` 启动）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
     return;
   }
-  const sup = status.supervisorAlive
-    ? `supervisor 在线 (pid ${status.supervisorPid}${status.supervisorStartedAt ? `, 自 ${status.supervisorStartedAt}` : ''})`
-    : 'supervisor 未在运行（下方为上次记录的状态）';
-  console.log(sup);
+  console.log(formatSupervisorStatusHeader(status));
   if (status.rows.length === 0) {
     console.log('  （无已配置机器人）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
@@ -15186,8 +15201,7 @@ async function cmdSend(
     sourceChatId: (originSession ?? s).chatId,
     noFollowThread,
   });
-  const turnRequestIdentity = canonicalJson({
-    version: 1,
+  const turnRequestIdentityInput: TurnRequestIdentityInput = {
     content: expectedLinkRenderedContent,
     destination: isOriginDocCommentTurn
       ? {
@@ -15247,7 +15261,15 @@ async function cmdSend(
       files: durableFileIdentities,
       videos: durableVideoIdentities,
     },
-  });
+    // Plugin attribution is part of the request identity: A and B sending the
+    // same card bytes are distinct ledger requests, so a replay can never hand
+    // A's delivered message id to B's provenance binding (R9 P2 replay takeover).
+    pluginCardActionId,
+  };
+  const turnRequestIdentity = buildTurnRequestIdentity(turnRequestIdentityInput);
+  // Fingerprint shape for ledger finals written before the plugin dimension
+  // existed; the ledger's legacy replay bridge accepts it for upgrade retries.
+  const legacyTurnRequestIdentity = buildLegacyTurnRequestIdentity(turnRequestIdentityInput);
   if (turnSendKey && effectiveResponseKind === 'final'
     && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
       || !frozenTurnReplyTarget || turnSendKey.larkAppId !== appId || turnSendKey.sessionId !== sid)
@@ -15504,11 +15526,16 @@ async function cmdSend(
     dispatch: (providerUuid?: string) => Promise<string>,
     sentAtMs?: number,
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
-  ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number }> => {
+    legacyRenderedContent?: string,
+  ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean }> => {
     return turnSendKey
       ? turnSendLedger.execute(turnSendKey, effectiveResponseKind, renderedContent, dispatch, {
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
           ...(marker ? { marker } : {}),
+          ...(legacyRenderedContent !== undefined ? { legacyRenderedContent } : {}),
+          // Structured identity (not the version-pinned serialization) drives
+          // the version-independent provider-UUID lineage key (R22 Option B).
+          identityInput: turnRequestIdentityInput,
           beforeDispatch: persistOffBeforeProvider,
           resolveSettledAbsorbedTurnIds: resolveSettledAbsorbedTurnIdsForLedger,
           absorbedSettlementIneligible: explicitReplyTo !== undefined
@@ -15529,7 +15556,7 @@ async function cmdSend(
           };
         })();
   };
-  const turnRequestIdentityForReplayHost = (hostTurnId: string): string => {
+  const turnRequestIdentityForReplayHost = (hostTurnId: string, legacy = false): string => {
     const crossOrigin = crossChatOriginForSend({
       replyContext: s.turnReplyContexts?.[hostTurnId],
       replyTarget: s.replyTargets?.[hostTurnId],
@@ -15545,7 +15572,9 @@ async function cmdSend(
       originLastCaller: s.lastCallerOpenId,
       originOwner: s.ownerOpenId,
     });
-    const identity = JSON.parse(turnRequestIdentity) as any;
+    // Legacy host replays must derive from the v1 (pre-plugin-dimension)
+    // serialization so upgrade-era catch-up/promoted finals match the bridge.
+    const identity = JSON.parse(legacy ? legacyTurnRequestIdentity : turnRequestIdentity) as any;
     return canonicalJson({
       ...identity,
       addressing: { ...identity.addressing, replyTargetSenderOpenId: sender },
@@ -15608,7 +15637,47 @@ async function cmdSend(
     });
   };
 
-  let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number } | undefined;
+  // Best-effort card-sender provenance write shared by the early ledger-replay
+  // return, dispatchPrimary and the unified reply-card branch. The store binds
+  // a message id to its FIRST plugin/app owner immutably; a conflicting
+  // attribution is reported, never overwritten. A legacy-ledger replay
+  // (final fingerprint from before the plugin-identity schema v2) only restores
+  // dedupe and must not claim a fresh owner from the retry argument (those
+  // pre-feature cards keep the built-in fallback posture).
+  //
+  // Cross-boundary (sandboxed/isolated) sessions do not write here as the
+  // authoritative record: their `botmux send` is relayed through the outbox
+  // watcher which re-executes `send` OUTSIDE the sandbox with the forwarded
+  // `--plugin-card-action` flag (see buildRelayHostArgs / validateRelayRequest
+  // in adapters/backend/sandbox.ts), and that host-side process reaches this
+  // same write against the host store. A disjoint-FS remote CLI that sends
+  // directly has no host-visible delivery receipt and therefore cannot securely
+  // establish the binding; its name channel fails closed to the built-in
+  // handler rather than exposing a self-reported write primitive.
+  const recordCliCardProvenance = async (
+    messageId: string,
+    opts: { legacyBridge?: boolean } = {},
+  ): Promise<void> => {
+    if (!pluginCardActionId || !messageId.startsWith('om_')) return;
+    if (opts.legacyBridge === true) return;
+    try {
+      const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
+      const result = getCardActionProvenanceStore().record({
+        messageId,
+        larkAppId: appId ?? s.larkAppId ?? '',
+        pluginId: pluginCardActionId,
+        source: 'cli-send',
+      });
+      if (result?.conflict) {
+        console.error(
+          `⚠️ 卡片消息 ${messageId} 的发卡归属已绑定插件 ${result.record.pluginId}`
+          + `（app ${result.record.larkAppId || '?'}）；拒绝改写为 ${pluginCardActionId}`,
+        );
+      }
+    } catch { /* best-effort; absence fails closed at click */ }
+  };
+
+  let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean } | undefined;
   try {
     // Catch-up may have moved the active turn before request identity was
     // computed. Try the original host first so an exact replay can never turn
@@ -15617,6 +15686,7 @@ async function cmdSend(
       try {
         const originalReplay = await turnSendLedger.replayOrThrow(
           preCatchupKey, effectiveResponseKind, turnRequestIdentityForReplayHost(preCatchupTurnId!),
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, true),
         );
         if (originalReplay) {
           existingTurnPrimary = originalReplay;
@@ -15647,6 +15717,7 @@ async function cmdSend(
       try {
         const previousReplay = await turnSendLedger.replayOrThrow(
           previousKey, effectiveResponseKind, turnRequestIdentityForReplayHost(previousTurnId),
+          turnRequestIdentityForReplayHost(previousTurnId, true),
         );
         if (previousReplay) {
           existingTurnPrimary = previousReplay;
@@ -15665,7 +15736,9 @@ async function cmdSend(
     }
     if (!existingTurnPrimary) {
       existingTurnPrimary = turnSendKey
-        ? await turnSendLedger.replayOrThrow(turnSendKey, effectiveResponseKind, turnRequestIdentity)
+        ? await turnSendLedger.replayOrThrow(
+            turnSendKey, effectiveResponseKind, turnRequestIdentity, legacyTurnRequestIdentity,
+          )
         : undefined;
     }
   } catch (error) {
@@ -15719,6 +15792,14 @@ async function cmdSend(
       markerTurnId: replayMarkerTurnId,
       allowAdvance: !scheduleRemoveSelfTaskId || scheduleSelfCleanup?.removed === true,
       writeMarker: recordReplayPrimaryBridgeMarker,
+    });
+    // The reused primary was the card delivery of this plugin-card send;
+    // record provenance here too, since this early return bypasses the normal
+    // post-delivery write inside dispatchPrimary. The store refuses to rebind
+    // a message already owned by another plugin. A legacy-fingerprint replay
+    // (pre-identity-schema-v2 ledger record) is dedupe-only and writes no owner.
+    await recordCliCardProvenance(existingTurnPrimary.messageId, {
+      legacyBridge: existingTurnPrimary.matchedLegacy === true,
     });
     console.error(`✓ 已复用本轮最终回答 ${existingTurnPrimary.messageId}`);
     console.log(JSON.stringify({
@@ -15989,7 +16070,7 @@ async function cmdSend(
           }
         }
         return deliveredMessageId;
-      }, sentAtMs, voiceMarkerMetadata);
+      }, sentAtMs, voiceMarkerMetadata, legacyTurnRequestIdentity);
       const messageId = voiceDelivery.messageId;
       recordVcMeetingPrimaryOutput(messageId, voicePrimaryOutputChatId);
       // 语音也是一次可见回复。当前会话和具备精确 source turn 的 detour
@@ -16164,7 +16245,7 @@ async function cmdSend(
               );
             },
             docMessageId,
-            { sentAtMs, marker: docMarkerMetadata },
+            { sentAtMs, marker: docMarkerMetadata, legacyRenderedContent: legacyTurnRequestIdentity },
           )
         : await (async () => {
             for (let i = 0; i < chunks.length; i++) {
@@ -17086,6 +17167,7 @@ async function cmdSend(
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
+        legacyTurnRequestIdentity,
       );
     } catch (error) {
       await bindMentionHandoff(handoffDeliveryId, undefined);
@@ -17098,6 +17180,14 @@ async function cmdSend(
     // A replayed primary was sent (and bound) by the concurrent attempt that
     // won; this registration has nothing of its own to bind, so withdraw it.
     await bindMentionHandoff(handoffDeliveryId, result.replayed ? undefined : result.messageId);
+    // Record card-sender provenance for `botmux send --card-json --plugin-card-action`
+    // so the legacy action.name channel can be bound back to this plugin at click.
+    // Also covers ledger replays returned by executeTurnPrimary; the store keeps
+    // the first owner and reports a conflict if a different plugin reuses the id.
+    // A legacy-fingerprint replay writes no owner (pre-v2 record).
+    await recordCliCardProvenance(result.messageId, {
+      legacyBridge: result.matchedLegacy === true,
+    });
     return result.messageId;
   };
 
@@ -17512,7 +17602,7 @@ async function cmdSend(
           false,
           providerUuid,
         );
-      }, sentAtMs, () => primaryMarkerMetadata(text, 'non_patchable'));
+      }, sentAtMs, () => primaryMarkerMetadata(text, 'non_patchable'), legacyTurnRequestIdentity);
       if (fileDelivery.replayed) {
         turnPrimaryReplayed = true;
         turnPrimaryReplayedSentAtMs ??= fileDelivery.sentAtMs;
@@ -17760,12 +17850,19 @@ async function cmdSend(
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
+        // Set only when the reply-store actually invokes the Lark create/PATCH
+        // transport for this delivery. The store's finalDelivered idempotent
+        // early-return and progress-text saves do not publish plugin card
+        // content and must not establish/rebind provenance.
+        let unifiedContentPublished = false;
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
         const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
           delivered = await replyStore.update(replyKey, effectiveResponseKind === 'final'
             ? { kind: 'final', text, card: replyCardJson, source: 'explicit',
-                ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}) }
+                ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
+                // Durable owner evidence for crash-recovery attribution (R26 P2-2).
+                ...(pluginCardActionId ? { senderPluginId: pluginCardActionId } : {}) }
             : { kind: 'progress', text }, {
             beforeEffect: async () => { await revalidateIsolatedOriginBeforeEffect(); revalidateVcMeetingManagedSend(); },
             beforeCreate: async () => {
@@ -17784,14 +17881,20 @@ async function cmdSend(
             deliveredTarget: () => deferredTopicRootMessageIdForOutput
               ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
               : sendTarget,
-            send: (body, uuid) => dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid)),
-            patch: (id, body) => patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
+            send: (body, uuid) => {
+              unifiedContentPublished = true;
+              return dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+            },
+            patch: (id, body) => {
+              unifiedContentPublished = true;
+              return patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
               effectiveResponseKind === 'final' ? groupContextAuthorOrigin : undefined,
               async (lookup) => {
                 await revalidateIsolatedOriginBeforeEffect(lookup);
                 revalidateVcMeetingManagedSend();
                 beginScheduledProviderEffect();
-              }),
+              });
+            },
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
               const botCfg = getBot(appId).config;
@@ -17833,7 +17936,7 @@ async function cmdSend(
             undeliveredProgressHint = '进度已记录到本轮：执行过程由原生思考区展示，进度会随最终答复卡一并归档。中间进度继续按默认方式发送即可；完成后再用 botmux send --response-kind final 发送完整答复。';
           }
           return delivered.messageId ?? '';
-        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', true));
+        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', true), legacyTurnRequestIdentity);
         if (replyDelivery.replayed) {
           turnPrimaryReplayed = true;
           turnPrimaryReplayedSentAtMs ??= replyDelivery.sentAtMs;
@@ -17845,6 +17948,48 @@ async function cmdSend(
           return;
         }
         messageId = replyDelivery.messageId;
+        // The unified reply-card lifecycle (create OR PATCH of the turn card)
+        // delivers through replyStore.update's send/patch callbacks and bypasses
+        // dispatchPrimary's provenance write. Record the card-sender binding via
+        // the tested seam for a final delivery with REAL publication evidence:
+        //  - unifiedContentPublished: this process invoked the Lark create/PATCH
+        //    transport (a real final replacement may rebind to the new content
+        //    plugin; ledger replays skip);
+        //  - persistedFinalDelivery: no transport fired here because the
+        //    reply-store hit its durable finalDelivered early-return — the
+        //    previous process already committed the delivered card (crash after
+        //    the reply-store write, before the ledger final/provenance). Recover
+        //    the missing binding with first-owner-immutable semantics.
+        // Progress text saves and bare idempotent early-returns publish nothing
+        // new and must not write/rebind. Best-effort: never fail delivery.
+        const persistedFinalDelivery = !unifiedContentPublished
+          && effectiveResponseKind === 'final'
+          && hasPersistedFinalDeliveryEvidence(delivered);
+        // Owner selection follows the content actually published (Kimi
+        // 6252876691 P2-A/P2-B): the store delivery evidence distinguishes a
+        // fresh create, an original pendingCreate replay (owner preserved), a
+        // legacy ownerless replay (fail closed), and a real replacement PATCH
+        // by the current plugin (owner switches). The no-transport
+        // finalDelivered recovery path uses only the durable record owner.
+        const provenancePluginId = unifiedContentPublished
+          ? selectUnifiedTransportProvenanceOwner(delivered, pluginCardActionId)
+          : getPersistedCardSenderPluginId(delivered);
+        if (effectiveResponseKind === 'final'
+            && (unifiedContentPublished || persistedFinalDelivery)
+            && provenancePluginId) {
+          try {
+            recordUnifiedReplyCardProvenance({
+              messageId,
+              pluginId: provenancePluginId,
+              larkAppId: appId ?? s.larkAppId ?? '',
+              responseKind: effectiveResponseKind,
+              legacyBridge: replyDelivery.matchedLegacy === true,
+              deliveryReplayed: replyDelivery.replayed === true,
+              contentPublished: unifiedContentPublished,
+              persistedDelivery: persistedFinalDelivery,
+            });
+          } catch { /* absence fails closed at click */ }
+        }
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson
           : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
@@ -19098,7 +19243,12 @@ function dispatchTreeWantsJson(rest: readonly string[]): boolean {
 }
 
 function isDispatchTreeJsonInvocation(cmd: string | undefined, rest: readonly string[]): boolean {
-  return cmd === 'dispatch' && rest[0] === 'tree' && dispatchTreeWantsJson(rest.slice(1));
+  if (cmd !== 'dispatch' || rest[0] !== 'tree') return false;
+  const treeArgs = rest.slice(1);
+  // The shared-run query promises a fixed JSON contract even without --json, so
+  // the early workflow/Riff/transport guards must emit structured errors too.
+  const sharedQuery = treeArgs.some(token => token === '--shared-run' || token.startsWith('--shared-run='));
+  return dispatchTreeWantsJson(treeArgs) || sharedQuery;
 }
 
 /** Exit a `dispatch tree` invocation with either the human line or the
@@ -19116,6 +19266,8 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
 用法:
   botmux dispatch tree [--task-id <需求id>] [--task-url <需求链接>] [--session-id <id>]
                        [--root <派发根消息id>] [--json]
+  botmux dispatch tree --shared-run <派发回执 runId> [--row <目标ID> --report-id <报告ID>] [--json]
+  共享查询固定输出 JSON，可在原会话的 schedule 中调用。仅读取批次或完整报告，卡片关闭时也可用。
 
 说明:
   任务树卡片默认关闭，先在 Dashboard「全局设置 → 多话题编排 → 任务树卡片」开启。
@@ -19128,28 +19280,39 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     return;
   }
   const wantsJson = dispatchTreeWantsJson(rest);
+  // Detect the shared query from raw argv before parsing so even parse-time
+  // errors (missing value / unknown option) honor its fixed-JSON contract.
+  const sharedQueryArg = rest.some(token => token === '--shared-run' || token.startsWith('--shared-run='));
+  const jsonErrors = wantsJson || sharedQueryArg;
   const flags = new Map<string, string>();
-  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root']);
+  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root', '--shared-run', '--row', '--report-id']);
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
     const eq = token.indexOf('=');
     const flag = eq >= 0 ? token.slice(0, eq) : token;
     if (flag === '--json') {
-      if (eq >= 0) dispatchTreeFail(wantsJson, 2, 'invalid_flag_value', '--json 不接受值。');
+      if (eq >= 0) dispatchTreeFail(jsonErrors, 2, 'invalid_flag_value', '--json 不接受值。');
       flags.set(flag, '');
       continue;
     }
     if (!valueFlags.has(flag)) {
-      dispatchTreeFail(wantsJson, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
+      dispatchTreeFail(jsonErrors, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
     }
     const inlineValue = eq >= 0;
     const value = inlineValue ? token.slice(eq + 1) : rest[++i];
     // Only the separated form can mistake the next flag for a value. An
     // inline `--task-id=--release-1` is unambiguous and must keep its value.
     if (value === undefined || value === '' || (!inlineValue && value.startsWith('--'))) {
-      dispatchTreeFail(wantsJson, 2, 'missing_value', `${flag} 需要一个值。`);
+      dispatchTreeFail(jsonErrors, 2, 'missing_value', `${flag} 需要一个值。`);
     }
     flags.set(flag, value);
+  }
+  const runId = flags.get('--shared-run');
+  const row = flags.get('--row');
+  const reportId = flags.get('--report-id');
+  if (invalidSharedTreeQuery({ runId, row, reportId,
+    conflictsWithTreeFlags: ['--root', '--task-id', '--task-url'].some(flag => flags.has(flag)) })) {
+    dispatchTreeFail(jsonErrors, 2, 'invalid_shared_query', '用法见 botmux dispatch tree --help');
   }
   const taskUrl = flags.get('--task-url');
   if (taskUrl !== undefined && !safeRequirementUrl(taskUrl)) {
@@ -19159,7 +19322,7 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   if (root !== undefined && !/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) {
     dispatchTreeFail(wantsJson, 2, 'invalid_dispatch_root', '--root 必须是话题根消息 ID（om_...）。');
   }
-  if (wantsJson) {
+  if (jsonErrors) {
     const transportRefusal = turnTransportRefusalDetail('dispatch');
     if (transportRefusal) dispatchTreeFail(true, 2, 'no_feishu_transport', transportRefusal);
   } else {
@@ -19168,19 +19331,31 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   const sid = flags.get('--session-id') ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
-    dispatchTreeFail(wantsJson, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
+    dispatchTreeFail(jsonErrors, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
   }
   const originClaim = freezeDispatchOriginClaim(sid);
   // Session resolution may throw (e.g. a SQLite store exists but the runtime
   // has no engine). `--json` must still keep the one-JSON-object stderr
   // contract; text mode keeps the original error and stack.
   const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir() }).catch((error: unknown) => {
-    if (!wantsJson) throw error;
+    if (!jsonErrors) throw error;
     dispatchTreeFail(true, 1, 'session_resolution_failed', error instanceof Error ? error.message : String(error));
   });
-  if (!resolved.ok) dispatchTreeFail(wantsJson, 1, 'session_not_found', resolved.message);
+  if (!resolved.ok) dispatchTreeFail(jsonErrors, 1, 'session_not_found', resolved.message);
   const s = resolved.session as unknown as SessionData;
-  if (!s.larkAppId) dispatchTreeFail(wantsJson, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
+  if (!s.larkAppId) dispatchTreeFail(jsonErrors, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
+  if (runId) {
+    try {
+      const response = await postCurrentSessionDaemonRoute({ path: SHARED_ROUTE, sessionId: sid, larkAppId: s.larkAppId,
+        originClaim, requireOriginClaim: true, body: { op: reportId ? 'read-report' : 'show', runId, row, reportId } });
+      const receipt = await response.json();
+      if (!response.ok || !receipt.ok) throw new Error(receipt.error ?? 'shared_query_failed');
+      console.log(JSON.stringify(receipt));
+    } catch (error) {
+      dispatchTreeFail(true, 1, 'shared_query_failed', error instanceof Error ? error.message : String(error));
+    }
+    return;
+  }
   if (isSilentMessageListenerSession(s)) {
     if (wantsJson) {
       dispatchTreeFail(true, 1, 'silent_message_listener', '来源群已设置静默执行，不能在来源群更新任务树卡片。');
@@ -19970,11 +20145,12 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       now: () => new Date(),
     });
     const prepared = await coordinator.prepare(request);
-    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, ...prepared };
+    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
     const started = await coordinator.start(dispatchId);
-    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, ...started };
+    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
       taskSent: operation.state === 'awaiting_proof',
@@ -19986,6 +20162,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       threadId: null,
       chatId: targetChatId,
       repo: startTopic?.workingDir ?? repo ?? null,
+      ...(launchStage ? { stage: launchStage } : {}),
       ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
       ...dispatchLaunchInspection(operation),
     };
@@ -20026,8 +20203,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const { getChatModeStrict } = await import('./im/lark/client.js');
     const chatMode = await getChatModeStrict(appId, targetChatId);
     const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
-    const failures: Array<{ row: string; error: string }> = [];
+    const failures: Array<{ row: string; error: string; failure?: SharedFailure }> = [];
     for (const target of targets) {
+      let failure: SharedFailure | undefined;
       try {
         const row = run.rows.find(r => r.target === target.id)!;
         if (row.accepted || row.status || (target.id.startsWith('ou_') && row.kickoff)) continue;
@@ -20046,7 +20224,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (!turnId && repo) {
           const reservation: SharedView = await request(SHARED_ROUTE, { op: 'reserve-launch', runId: run.runId, row: target.id });
           const receipt = await launchTarget({ appId: target.id, role: target.role }, { runId: run.runId, root: run.root, brief: instruction, launchedAt: reservation.rows.find(r => r.target === target.id)!.startedAt! });
-          if (!receipt.success) throw new Error(receipt.errorCode ?? 'launch_failed');
+          if (!receipt.success) {
+            const code = receipt.errorCode ?? 'launch_failed';
+            const stage = 'stage' in receipt ? receipt.stage : 'resume';
+            failure = sharedFailureFromLaunch({
+              code, stage,
+              message: 'message' in receipt ? receipt.message : undefined,
+              prior: row.failure, priorError: row.error,
+            });
+            throw new Error(code);
+          }
           turnId = findAncestorSessionContext()?.turnId;
         } else if (!turnId) {
           let openId = target.id;
@@ -20067,15 +20254,25 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (exact && turnId) await waitForExactDispatchAcceptance({ targetAppIds: [target.id], chatId: targetChatId, threadRootId: run.root, turnId, sentAtMs: 0 });
         await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id });
       } catch (error) {
+        // Always persist the real error code (e.g. launch_origin_changed); the
+        // server merges it against the live row. A stale snapshot may suggest a
+        // cross-turn display diagnosis, but must never replace the persisted code.
         const detail = error instanceof Error ? error.message : String(error);
-        failures.push({ row: target.id, error: detail });
-        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail }).catch(() => {});
+        const previous = run.rows.find(r => r.target === target.id);
+        const snapshotFailure = detail === 'launch_origin_changed' ? originSnapshotFailure(previous) : undefined;
+        failure = snapshotFailure ?? failure;
+        failure ??= sharedFailureFromDispatchError(detail);
+        failures.push({ row: target.id, error: detail, failure });
+        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail, failure }).catch(() => {});
       }
     }
     const result: SharedView = await request(SHARED_ROUTE, { op: 'show', runId: run.runId });
-    const success = !failures.length && result.rows.every((row: { target: string; accepted?: boolean; kickoff?: string }) =>
+    // Use the server's merged diagnosis for the top-level list so it matches the
+    // inline rows (cross-turn recovery, report-cleared errors, normalization).
+    const reconciledFailures = authoritativeSharedFailures(failures, result.rows);
+    const success = !reconciledFailures.length && result.rows.every((row: { target: string; accepted?: boolean; kickoff?: string }) =>
       row.target.startsWith('ou_') ? !!row.kickoff : row.accepted);
-    console.log(JSON.stringify({ ...result, success, failures }));
+    console.log(JSON.stringify({ ...result, success, failures: reconciledFailures }));
     if (!success) process.exitCode = 1;
     return;
   }
@@ -25533,6 +25730,38 @@ const LARK_FACING_COMMANDS = new Set([
   'tabs', 'top-notice',
   'vc-agent', 'report', 'actor', 'auth',
 ]);
+// `botmux send` in a native gateway (WeCom) session: that session has no Lark
+// transport, so the gate below would refuse it — but its gateway delivers what
+// the model sends (cli/native-gateway-send.ts). Only plain text, only there.
+if (command === 'send' && inNativeGatewaySession()) {
+  // The native path deliberately bypasses the Feishu transport gate below (a
+  // WeCom core session is apiOnly/virtual by design), but it must NOT bypass
+  // the tamper-resistant ancestry-vs-env session conflict check: a CLI whose
+  // ancestor pid-marker names another live session while BOTMUX_SESSION_ID
+  // names this one would otherwise hand the body to the env-named turn's core
+  // queue (trusted-host HMAC passes the core auth). Refuse through the same
+  // path as every Lark-facing command; a honest native session has no conflict.
+  const nativeOriginVerdict = resolveManagedOriginTransport();
+  if (nativeOriginVerdict.sessionConflict) {
+    console.error(managedOriginConflictMessage('send', nativeOriginVerdict.sessionConflict));
+    process.exit(2);
+  }
+  const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
+  const { readFileSync: readContentFile } = await import('node:fs');
+  process.exit(await runNativeGatewaySend(process.argv.slice(3), {
+    env: process.env,
+    readStdin,
+    readFile: path => readContentFile(path, 'utf-8'),
+    sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
+    post: async (path, body) => {
+      const daemon = findDaemon(process.env.BOTMUX_LARK_APP_ID);
+      if (!daemon) throw new Error('core not found');
+      return postAskIpc(daemon.ipcPort, path, body);
+    },
+    out: line => console.log(line),
+    err: line => console.error(line),
+  }));
+}
 const managedOriginVerdict = LARK_FACING_COMMANDS.has(command)
   ? resolveManagedOriginTransport()
   : undefined;

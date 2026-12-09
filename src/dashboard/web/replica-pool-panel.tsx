@@ -60,6 +60,70 @@ export type ReplicaPoolApiSnapshot = {
   replicas: ReplicaPoolRow[];
 };
 
+export type ClusterOverviewScheduleClaim = {
+  larkAppId: string;
+  taskId: string;
+  occurrenceKey: string;
+  ownerReplicaId: string;
+  runId: string;
+  claimedAt: number;
+  expiresAt: number;
+  state: 'live_fence' | 'reclaimable' | 'settled_retained' | 'gc_eligible';
+  gcEligible: boolean;
+  settlementOutcome?: 'ok' | 'error' | 'skipped';
+};
+
+export type ClusterOverviewApiSnapshot = {
+  ok?: boolean;
+  coordinationMode: 'disabled' | 'shadow' | 'primary';
+  localReplicaId?: string;
+  observedAt?: number;
+  resources?: {
+    onlineReplicas: number;
+    reportingCpuReplicas: number;
+    avgCpuPercent?: number;
+    maxCpuPercent?: number;
+    reportingMemoryReplicas: number;
+    totalMemoryUsedBytes?: number;
+    totalMemoryLimitBytes?: number;
+    memoryUtilizationRatio?: number;
+  };
+  sessions?: {
+    supported: boolean;
+    total: number;
+    active: number;
+    closed: number;
+    quarantined: number;
+    truncated: boolean;
+  };
+  schedules?: {
+    supported: boolean;
+    liveFenceClaims: number;
+    settledRetainedClaims: number;
+    reclaimableClaims: number;
+    gcEligibleClaims: number;
+    quarantined: number;
+    recentClaims: ClusterOverviewScheduleClaim[];
+    truncated: boolean;
+  };
+  degradedSections?: Array<{
+    section: 'replicas' | 'sessions' | 'schedules';
+    // Wire contract of ClusterDegradedSection: `error` is the sanitized detail
+    // code; `reason` is only the failed|truncated classification.
+    error: string;
+    reason?: 'failed' | 'truncated';
+  }>;
+};
+
+function formatScheduleStateBadge(
+  state: ClusterOverviewScheduleClaim['state'],
+): { key: string; tone: string } {
+  if (state === 'live_fence') return { key: 'monitoring.replicas.scheduleStateLiveFence', tone: 'ok' };
+  if (state === 'reclaimable') return { key: 'monitoring.replicas.scheduleStateReclaimable', tone: 'warn' };
+  if (state === 'gc_eligible') return { key: 'monitoring.replicas.scheduleStateGcEligible', tone: 'accent' };
+  return { key: 'monitoring.replicas.scheduleStateSettled', tone: 'accent' };
+}
+
 function formatReplicaStatusBadge(row: ReplicaPoolRow): { key: string; tone: string } {
   if (row.liveness === 'offline') return { key: 'monitoring.replicas.statusOffline', tone: 'warn' };
   if (row.drained) return { key: 'monitoring.replicas.statusDrained', tone: 'accent' };
@@ -75,10 +139,12 @@ function formatMemPair(used?: number, limit?: number): string | undefined {
 
 export function ReplicaPoolPanel({
   snapshot,
+  overview = null,
   onMutated,
   mutateReplica,
 }: {
   snapshot: ReplicaPoolApiSnapshot | null;
+  overview?: ClusterOverviewApiSnapshot | null;
   onMutated?: () => void | Promise<void>;
   mutateReplica?: (replicaId: string, action: 'drain' | 'resume') => Promise<{ ok: boolean; error?: string }>;
 }) {
@@ -130,6 +196,16 @@ export function ReplicaPoolPanel({
   const capSummary = s.totalMaxSessions !== undefined
     ? `${s.totalActiveSessions}/${s.totalMaxSessions}`
     : String(s.totalActiveSessions);
+  const activeOverview = overview && overview.coordinationMode === 'primary' ? overview : null;
+  const clusterMemVal = formatMemPair(
+    activeOverview?.resources?.totalMemoryUsedBytes,
+    activeOverview?.resources?.totalMemoryLimitBytes,
+  );
+  const totalQuarantined = (snapshot.quarantinedCount ?? 0)
+    + (activeOverview?.sessions?.quarantined ?? 0)
+    + (activeOverview?.schedules?.quarantined ?? 0);
+  const recentScheduleClaims = (activeOverview?.schedules?.recentClaims ?? []).slice(0, 5);
+  const degradedSections = activeOverview?.degradedSections ?? [];
 
   return (
     <section className="overview-block resource-block replica-pool-block">
@@ -166,6 +242,72 @@ export function ReplicaPoolPanel({
             </span>
           ) : null}
         </div>
+
+        {activeOverview ? (
+          <div className="resource-pill-group replica-pool-observability" data-cluster-observability="">
+            {activeOverview.sessions?.supported ? (
+              <span className="resource-pill">
+                <span>{tr('monitoring.replicas.durableSessions')}</span>
+                <strong>
+                  {activeOverview.sessions.active}/{activeOverview.sessions.total}
+                  {activeOverview.sessions.truncated ? '+' : ''}
+                </strong>
+              </span>
+            ) : null}
+            {activeOverview.schedules?.supported ? (
+              <>
+                <span className="resource-pill is-ok">
+                  <span>{tr('monitoring.replicas.scheduleFences')}</span>
+                  <strong>
+                    {activeOverview.schedules.liveFenceClaims}
+                    {activeOverview.schedules.truncated ? '+' : ''}
+                  </strong>
+                </span>
+                {activeOverview.schedules.reclaimableClaims > 0 ? (
+                  <span className="resource-pill is-warn">
+                    <span>{tr('monitoring.replicas.scheduleReclaimable')}</span>
+                    <strong>{activeOverview.schedules.reclaimableClaims}</strong>
+                  </span>
+                ) : null}
+                {activeOverview.schedules.settledRetainedClaims > 0 ? (
+                  <span className="resource-pill">
+                    <span>{tr('monitoring.replicas.scheduleSettled')}</span>
+                    <strong>{activeOverview.schedules.settledRetainedClaims}</strong>
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+            {activeOverview.resources?.avgCpuPercent !== undefined ? (
+              <span className="resource-pill">
+                <span>{tr('monitoring.replicas.clusterCpu')}</span>
+                <strong>
+                  {activeOverview.resources.avgCpuPercent.toFixed(1)}%
+                  {activeOverview.resources.maxCpuPercent !== undefined
+                    ? ` / ${activeOverview.resources.maxCpuPercent.toFixed(1)}%`
+                    : ''}
+                </strong>
+              </span>
+            ) : null}
+            {clusterMemVal ? (
+              <span className="resource-pill">
+                <span>{tr('monitoring.replicas.clusterMemory')}</span>
+                <strong>{clusterMemVal}</strong>
+              </span>
+            ) : null}
+            {totalQuarantined > 0 ? (
+              <span className="resource-pill is-warn" data-cluster-quarantined="">
+                <span>{tr('monitoring.replicas.quarantined')}</span>
+                <strong>{totalQuarantined}</strong>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {degradedSections.length > 0 ? (
+          <p className="replica-pool-error" role="status" data-cluster-degraded="">
+            {tr('monitoring.replicas.degradedNotice')}: {degradedSections.map(d => `${d.section} (${d.error || d.reason || 'unknown'})`).join(', ')}
+          </p>
+        ) : null}
 
         {errorMsg ? (
           <p className="replica-pool-error" role="alert">{errorMsg}</p>
@@ -243,6 +385,41 @@ export function ReplicaPoolPanel({
             }) : <li className="empty">{tr('monitoring.replicas.empty')}</li>}
           </OverviewList>
         </div>
+
+        {recentScheduleClaims.length > 0 ? (
+          <div className="resource-list-shell" data-cluster-schedule-claims="">
+            <p className="muted">{tr('monitoring.replicas.recentSchedulesTitle')}</p>
+            <OverviewList className="resource-runtime-list replica-pool-schedule-list">
+              {recentScheduleClaims.map(claim => {
+                const badge = formatScheduleStateBadge(claim.state);
+                const sub = [
+                  claim.ownerReplicaId,
+                  claim.larkAppId,
+                  claim.occurrenceKey,
+                  claim.settlementOutcome ? claim.settlementOutcome : undefined,
+                ].filter(Boolean).join(' · ');
+                return (
+                  <OverviewListItem
+                    className="resource-list-item replica-pool-schedule-item"
+                    key={`${claim.larkAppId}:${claim.taskId}:${claim.occurrenceKey}`}
+                  >
+                    <OverviewListMain>
+                      <strong>{claim.taskId}</strong>
+                      <span>{sub}</span>
+                    </OverviewListMain>
+                    <OverviewListTail>
+                      <span className={`resource-pill is-${badge.tone}`}>
+                        <strong>{tr(badge.key)}</strong>
+                      </span>
+                    </OverviewListTail>
+                  </OverviewListItem>
+                );
+              })}
+            </OverviewList>
+          </div>
+        ) : null}
+
+        <p className="muted" data-cluster-metrics-hint="">{tr('monitoring.replicas.metricsHint')}</p>
       </section>
     </section>
   );

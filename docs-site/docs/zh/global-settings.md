@@ -24,6 +24,7 @@
 | 定时任务按某个时区算 | 通用设置 → 定时任务 → 时区 | `scheduleTimeZone` | 跟随主机 |
 | `/g` 建的群自动加前缀 | 通用设置 → 群聊创建 | `groupNamePrefix` | 不加 |
 | Codex 桌面的自动会话标题加前缀 | [仅配置文件](#codex-app-title-prefix) | `codexAppTitlePrefix` | 不加 |
+| 所有会话默认开闲置自动压缩、少发通知 | [仅配置文件](#idle-auto-compact) | `idleAutoCompact` | 关，每条通知都发 |
 | 选仓卡里不显示 worktree | 通用设置 → 仓库选择 | `repoPickerMode` | 仓库 + worktree |
 | 新建的 worktree 放到大数据盘 | 通用设置 → Worktree | `worktreeRoot` | 建在主仓库旁边 |
 | 模型服务临时出错时让 Claude 自动接着做 | 通用设置 → 暂态故障自动续跑 | `providerRecovery` | 关 |
@@ -106,6 +107,27 @@ Botmux 用首条有效任务的正文给新建的 `codex-app` 会话命名。要
 ```
 
 例如，首条任务是「排查图片上传报错」，标题就会是 `botmux：排查图片上传报错`。空格和分隔符按配置保留；前缀最多 24 个 Unicode 码点，整个标题最多 48 个。省略或留空就不加前缀。只影响本机所有 `codex-app` Bot 后续新建会话的自动标题，不改旧会话、已有标题、其他 CLI 或飞书群名。
+
+## 闲置自动压缩默认值 {#idle-auto-compact}
+
+[`/idlecompact`](/slash-commands) 默认要逐个会话打开。想让这台机器上的会话默认就开，或者少发几条压缩通知，在 `~/.botmux/config.json` 顶层加入（保留已有设置）：
+
+```json
+{
+  "idleAutoCompact": { "enabled": true, "minutes": 50, "notify": "compacted" }
+}
+```
+
+| 选项 | 含义 | 默认 |
+|---|---|---|
+| `enabled` | 没单独设置过的会话是否默认开启 | 关 |
+| `minutes` | 这些会话闲置多少分钟后压缩，1–59 | 55 |
+| `notify` | 话题里发哪些通知：`all` 每条都发；`compacted` 不发「上下文太小跳过」，压缩完成和失败（没能写入、被打断）照发；`none` 都不发，只写日志 | `all` |
+
+- 优先级：会话里设过的（`/idlecompact on|off|分钟` 或卡片按钮，包括显式关）> Bot 的 `idleAutoCompact`（bots.json，逐字段覆盖这里）> 这里。
+- 会话的 worker 启动就绪时套用一次默认值；之后每分钟的闲置巡检再核对一次，所以改了配置一分钟内生效，不用重启。默认开的会话和手动开的会话处理完全一样。
+- 注意：`idleSuspendMinutes`（空闲超时休眠）和 `maxLiveWorkers`（常驻会话上限）不会等压缩。要先压再休眠，把 `minutes` 设得比 `idleSuspendMinutes` 小几分钟。反过来，开着闲置自动压缩（手动开或默认开）、跑过一轮的会话，会被运维批量挂起（`botmux maintenance suspend-idle`）、CPU 空转回收和内存压力回收跳过，直到它被休眠或 worker 重启；全局默认开启时这会覆盖所有支持的会话。
+- 只对支持 `/idlecompact` 的会话生效：Claude Code；tmux/hc 后端且未开启 RPC 输入的 Codex；以及 Qoder CLI（不限本地后端，remote-runner、adopted、headless、会议接收等会话除外）。
 
 ## 定时清理空闲会话
 

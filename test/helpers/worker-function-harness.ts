@@ -81,7 +81,7 @@ import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessio
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
 import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE } from '../../src/services/codex-transcript.js';
-import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
 import { bytecloudBrokerEnabled } from '../../src/core/identity-policy.js';
@@ -146,6 +146,7 @@ import { sanitizeClaudeInput } from '../../src/adapters/cli/claude-code.js';
 import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
+import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -342,6 +343,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'resolveInitEffectivePrompt') return resolveInitEffectivePrompt;
   if (key === 'compatibleAuthorityPrincipal') return compatibleAuthorityPrincipal;
   if (key === 'bytecloudBrokerEnabled') return bytecloudBrokerEnabled;
+  if (key === 'antigravitySupersededHostDeferIndex') return antigravitySupersededHostDeferIndex;
   if (key === 'attributableSupersededFinalMarkers') return attributableSupersededFinalMarkers;
   // Queue/terminal fixtures that do not model bridge delivery have no final
   // evidence. Focused marker suites inject the real reader explicitly.
@@ -359,12 +361,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'deferTurnInputCommitUntilSubmission') {
     return (scope.deferTurnInputCommitUntilSubmission ??= () => false);
   }
-  if (key === 'traexLeaseSettlements') return (scope.traexLeaseSettlements ??= new Set());
-  if (key === 'settleTraexLeasesForShutdown') {
-    return (scope.settleTraexLeasesForShutdown ??= async () => {});
-  }
-  if (key === 'stopOwnedProcessesForTraexSettlement') {
-    return (scope.stopOwnedProcessesForTraexSettlement ??= async () => true);
+  if (key === 'stopOwnedProcessesForShutdown') {
+    return (scope.stopOwnedProcessesForShutdown ??= async () => true);
   }
   if (key === 'traexFirstPromptReadinessPoller') {
     return (scope.traexFirstPromptReadinessPoller ??= new TraexFirstPromptReadinessPoller());
@@ -496,6 +494,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
+    // Real spawn paths validate request env even when no overrides are present.
+    // Share the caller's scope so environment policy checks stay executable.
+    if (key === 'validatedLaunchEnv') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'WebTerminalInputController') return WebTerminalInputController;
     if (key === 'TmuxPipeBackend') return TmuxPipeBackend;
     if (key === 'WebTerminalInputWireState') return WebTerminalInputWireState;
@@ -549,6 +553,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // worker functions lose the module import, so the harness supplies the
     // real predicate for scopes that do not stub it (atomcode-runtime etc.).
     if (key === 'isNativeReasoningEffortForCli') return isNativeReasoningEffortForCli;
+    if (key === 'sanitizeQoderRuntimeMode') return sanitizeQoderRuntimeMode;
+    if (key === 'validateQoderAvailableCommandsPayload') return validateQoderAvailableCommandsPayload;
     if (key === 'readNativeReasoningFooter') return readNativeReasoningFooter;
     if (key === 'readGrokRuntimeObservation') return readGrokRuntimeObservation;
     if (typeof key === 'string' && Object.hasOwn(runtimeReservation, key)) return (runtimeReservation as Record<string, unknown>)[key];
