@@ -2719,6 +2719,62 @@ describe('input held in Claude\'s own queue', () => {
       .toEqual(['lark-A', 'lark-B']);
   });
 
+  it('previews conflict-group expiry and settles only that group before a later FIFO mark', () => {
+    const a = 'echo foo\nbar with enough content to identify the turn';
+    const b = 'echo foo\\\nbar with enough content to identify the turn';
+    const q = new BridgeTurnQueue();
+    q.mark('lark-A', makeFingerprint(a), markAt, normaliseForFingerprint(a), 1);
+    q.mark('lark-B', makeFingerprint(b), markAt + 1, normaliseForFingerprint(b), 1);
+    q.mark('later', makeFingerprint('later unmatched mark'), markAt, normaliseForFingerprint('later unmatched mark'));
+    q.ingest([
+      queueOp('enqueue', 1_000, withSoftNewlineResidue(a)),
+      queueOp('enqueue', 2_000, withSoftNewlineResidue(b)),
+    ]);
+
+    const at = markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000;
+    expect(q.peekExpired(TTL, at).map(turn => turn.turnId)).toEqual(['lark-A', 'lark-B', 'later']);
+    const first = q.peek().find(turn => turn.turnId === 'lark-A')!;
+    expect(q.pruneExpired(TTL, at, first).map(turn => turn.turnId)).toEqual(['lark-A', 'lark-B']);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['later']);
+    expect(q.pruneExpired(TTL, at).map(turn => turn.turnId)).toEqual(['later']);
+  });
+
+  it('does not expire a later conflict group when only an earlier ordinary turn is settled', () => {
+    const a = 'echo foo\nbar with enough content to identify the turn';
+    const b = 'echo foo\\\nbar with enough content to identify the turn';
+    const q = new BridgeTurnQueue();
+    q.mark('ordinary-first', makeFingerprint('ordinary expired head'), markAt, normaliseForFingerprint('ordinary expired head'));
+    q.mark('lark-A', makeFingerprint(a), markAt, normaliseForFingerprint(a), 1);
+    q.mark('lark-B', makeFingerprint(b), markAt + 1, normaliseForFingerprint(b), 1);
+    q.ingest([
+      queueOp('enqueue', 1_000, withSoftNewlineResidue(a)),
+      queueOp('enqueue', 2_000, withSoftNewlineResidue(b)),
+    ]);
+
+    const at = markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000;
+    const ordinary = q.peek().find(turn => turn.turnId === 'ordinary-first')!;
+    expect(q.pruneExpired(TTL, at, ordinary).map(turn => turn.turnId)).toEqual(['ordinary-first']);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['lark-A', 'lark-B']);
+  });
+
+  it('expires an active no-fingerprint conflict group after its fingerprinted member is tombstoned', () => {
+    const a = 'echo foo\nbar with enough content to identify the turn';
+    const b = 'echo foo\\\nbar with enough content to identify the turn';
+    const q = new BridgeTurnQueue();
+    q.mark('lark-A', makeFingerprint(a), markAt, normaliseForFingerprint(a), 1);
+    q.mark('no-fp-active', undefined, markAt + 1, normaliseForFingerprint(b), 1);
+    q.ingest([
+      queueOp('enqueue', 1_000, withSoftNewlineResidue(a)),
+      queueOp('enqueue', 2_000, withSoftNewlineResidue(b)),
+    ]);
+    expect(q.dropPendingTurn('lark-A', 1)?.turnId).toBe('lark-A');
+
+    const at = markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000;
+    expect(q.peekExpired(TTL, at).map(turn => turn.turnId)).toEqual(['no-fp-active']);
+    expect(q.pruneExpired(TTL, at, undefined, true).map(turn => turn.turnId)).toEqual(['no-fp-active']);
+    expect(q.peek()).toEqual([]);
+  });
+
   it('expires a conflict group atomically when a member is write-held', () => {
     const a = 'echo foo\nbar with enough content to identify the turn';
     const b = 'echo foo\\\nbar with enough content to identify the turn';

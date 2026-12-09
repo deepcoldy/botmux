@@ -18538,6 +18538,10 @@ function bridgeForeignSessionIds(): Set<string> {
 function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullScan = false): boolean {
   if (!bridgeJsonlDir) return false;
   const pending = bridgeQueue.peek();
+  // Expiry previews are only borrowings of live queue objects. A previous
+  // rescue may have started or removed this candidate before a later forced
+  // scan gets to it; never rotate for a stale preview entry.
+  if (forcedCandidate && (forcedCandidate.started || !pending.includes(forcedCandidate))) return false;
   const candidate = forcedCandidate ?? pending.find(t => !t.started && !!t.contentFingerprint);
   if (!candidate || !candidate.contentFingerprint) return false;
   const now = Date.now();
@@ -20351,41 +20355,68 @@ function bridgeIngest(): void {
   // until daemon restart — the 99% CPU bug. The explicit dropPendingTurn
   // path in scheduleSubmitFailureNotify handles the known offender;
   // this catches everything else.
-  // Last-chance completeness scan: a turn that the TTL sweep is about to drop
-  // may hold its only valid transcript in a file whose mtime is skewed by a
-  // lagging network-filesystem clock (or an event written in the final window).
-  // Run one mtime-unbounded fingerprint switch for each such turn BEFORE the
-  // prune. A successful switch ingests the live event and starts the turn, so
-  // pruneExpired's `started` guard retains it; only turns with no match expire.
-  // This runs outside the queue's filter to avoid re-entrant queue mutation.
-  if (typeof bridgeQueue.peekExpired === 'function') {
-    for (const t of bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS)) {
-      if (!t.contentFingerprint) continue;
-      try {
-        maybeSwitchBridgeJsonl(t, true);
-      } catch (err) {
-        log(`Bridge expiry rescue scan failed for turnId=${t.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+  // Last-chance completeness scan and expiry settlement share one timestamp
+  // and advance in strict FIFO order. Each no-match/abstain head is settled
+  // before the next mark is considered; each successful switch is followed by
+  // a fresh queue read because its synchronous ingest may start or remove
+  // several previewed turns. Never rotate to a later mark behind an earlier
+  // unmatched head, and never reuse a stale expiry preview.
+  const settleExpiredTurns = (turns: BridgePendingTurn[]): void => {
+    for (const t of turns) {
+      if (t.contentFingerprint) bridgeFingerprintScanLastMs.delete(t.contentFingerprint);
+      bridgeFingerprintLastFullScanMs.delete(t.turnId);
+      bridgeFingerprintLastAbstain.delete(t.turnId);
+      journalBridgeTurnClear(t.turnId, t.dispatchAttempt);
+      // Only settle ordinary (non-durable) turns here: durable attempts keep
+      // their acceptedInputTurns guard until turn_terminal / durable_expiry_ready.
+      if (!t.isLocal && t.turnId && t.dispatchAttempt === undefined && typeof send === 'function') {
+        send({
+          type: 'turn_input_superseded',
+          turnId: t.turnId,
+          reason: 'bridge_mark_expired',
+          rememberTerminal: false,
+        });
       }
+      log(`Bridge mark expired (${Math.round(BRIDGE_PENDING_TURN_TTL_MS / 1000)}s without a matching jsonl user line, or held past the queue cap) (turnId=${t.turnId}) — dropped to prevent rotation-fallback scan loop.`);
+    }
+  };
+  const expiryNow = Date.now();
+  const canPreviewExpiry = typeof bridgeQueue.peekExpired === 'function';
+  if (canPreviewExpiry) {
+    const rescued = new Set<BridgePendingTurn>();
+    for (;;) {
+      const candidate = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow)
+        .find(t => !t.started && !!t.contentFingerprint);
+      if (!candidate) break;
+      const fifoHead = bridgeQueue.peek().find(t => !t.started && !!t.contentFingerprint);
+      if (fifoHead !== candidate) break;
+      if (rescued.has(candidate)) {
+        // A queue-only switch may leave the same head unstarted. If it is
+        // still expired, settle just this head before advancing; never let a
+        // repeated success spin, and never drop its successors in a batch.
+        const settled = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, candidate);
+        if (settled.length === 0) break;
+        settleExpiredTurns(settled);
+        continue;
+      }
+      let switched = false;
+      try {
+        switched = maybeSwitchBridgeJsonl(candidate, true);
+      } catch (err) {
+        log(`Bridge expiry rescue scan failed for turnId=${candidate.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (switched) {
+        rescued.add(candidate);
+        continue;
+      }
+      const settled = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, candidate);
+      if (settled.length === 0) break;
+      settleExpiredTurns(settled);
     }
   }
-  const expired = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS);
-  for (const t of expired) {
-    if (t.contentFingerprint) bridgeFingerprintScanLastMs.delete(t.contentFingerprint);
-    bridgeFingerprintLastFullScanMs.delete(t.turnId);
-    bridgeFingerprintLastAbstain.delete(t.turnId);
-    journalBridgeTurnClear(t.turnId, t.dispatchAttempt);
-    // Only settle ordinary (non-durable) turns here: durable attempts keep
-    // their acceptedInputTurns guard until turn_terminal / durable_expiry_ready.
-    if (!t.isLocal && t.turnId && t.dispatchAttempt === undefined && typeof send === 'function') {
-      send({
-        type: 'turn_input_superseded',
-        turnId: t.turnId,
-        reason: 'bridge_mark_expired',
-        rememberTerminal: false,
-      });
-    }
-    log(`Bridge mark expired (${Math.round(BRIDGE_PENDING_TURN_TTL_MS / 1000)}s without a matching jsonl user line, or held past the queue cap) (turnId=${t.turnId}) — dropped to prevent rotation-fallback scan loop.`);
-  }
+  // Fingerprint-bearing turns not reached by the FIFO rescue stay pending for
+  // the next tick; the final sweep expires only marks without a recovery anchor.
+  settleExpiredTurns(bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, undefined, canPreviewExpiry));
   // Drain secondary paths first so any trailing assistant text on an old
   // jsonl reaches the queue before the rotation check considers retiring
   // the path. Strictly read-only on the polling rotation; never triggers
