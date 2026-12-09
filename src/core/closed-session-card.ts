@@ -7,6 +7,7 @@ import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
 import { decorateResumeForWrapper } from '../setup/cli-selection.js';
 import { decorateResumeForCliLaunchMode } from './cli-launch-mode.js';
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { buildSessionClosedCard } from '../im/lark/card-builder.js';
 import type { Session } from '../types.js';
 import { sessionAnchorId, storedSessionAnchorId, type DaemonSession } from './types.js';
@@ -88,8 +89,15 @@ export function buildClosedSessionCard(
   const cliResumeCommand = (() => {
     try {
       const adapter = createCliAdapterSync(closedCliId, frozenPath, {
-        configDir: session.adoptedFrom ? undefined : session.cliConfigDir
-          ?? (closedCliId === 'codex' ? session.codexProfileHome : undefined),
+        configDir: resolveSessionCliConfigDir({
+          cliId: closedCliId,
+          agentFrozen: session.agentFrozen,
+          sessionCliConfigDir: session.cliConfigDir,
+          codexProfileHome: session.codexProfileHome,
+          adoptedFrom: session.adoptedFrom,
+          cliLaunchSnapshot: session.cliLaunchSnapshot,
+          cliInstanceBinding: session.cliInstanceBinding,
+        }),
       });
       const raw = adapter.buildResumeCommand?.({
         sessionId: closedSessionId,
