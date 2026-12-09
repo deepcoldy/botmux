@@ -78,6 +78,8 @@ export interface MockStackControls {
   nextBusinessError?: { code: number; msg: string };
   httpFaults: HttpFault[];
   uploadFaults: UploadFault[];
+  /** Optional application-info scope payload for setup/daemon self-checks. */
+  applicationScopes?: Array<string | { scope: string; token_types?: string[] }>;
 }
 
 export interface MockStack {
@@ -339,6 +341,84 @@ export async function startMockStack(): Promise<MockStack> {
         return;
       }
 
+      if (req.method === 'GET' && url.pathname === '/open-apis/bot/v3/info/') {
+        sendJson(res, 200, { code: 0, msg: 'ok', bot: {
+          open_id: 'ou_hosted_bot', app_name: 'Hosted Contract Bot', avatar_url: 'https://example.com/bot.png',
+        } });
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/open-apis/application/v6/scopes') {
+        sendJson(res, 200, { code: 0, msg: 'ok', data: { scopes: [
+          { scope_name: 'im:message', scope_type: 'tenant', grant_status: 1 },
+          { scope_name: 'scope:0', scope_type: 'user', grant_status: 1 },
+        ] } });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/open-apis/application/v6/scopes/apply') {
+        sendJson(res, 200, { code: 0, msg: 'ok' });
+        return;
+      }
+
+      const versionsMatch = /^\/open-apis\/application\/v6\/applications\/[^/]+\/app_versions$/.test(url.pathname);
+      if (req.method === 'GET' && versionsMatch) {
+        sendJson(res, 200, { code: 0, msg: 'ok', data: { items: [{
+          version: '1.2.3', version_id: 'ov_hosted_pending', status: 3,
+          scopes: [{ scope: 'im:resource', token_types: ['user'] }],
+        }] } });
+        return;
+      }
+      const appInfoMatch = /^\/open-apis\/application\/v6\/applications\/[^/]+$/.test(url.pathname);
+      if (req.method === 'GET' && appInfoMatch) {
+        sendJson(res, 200, { code: 0, msg: 'ok', data: { app: {
+          online_version_id: 'ov_hosted_online',
+          scopes: stack.controls.applicationScopes ?? [
+            { scope: 'im:message', token_types: ['tenant', 'user'] },
+            { scope: 'contact:user.base:readonly', token_types: ['tenant'] },
+          ],
+          security: { redirect_urls: [] },
+          event: { subscription_type: 'websocket', subscribed_events: ['im.message.receive_v1'] },
+          callback_info: { callback_type: 'websocket', subscribed_callbacks: ['card.action.trigger'] },
+        } } });
+        return;
+      }
+      const configMatch = /^\/open-apis\/application\/v7\/applications\/[^/]+\/config$/.test(url.pathname);
+      if (req.method === 'PATCH' && configMatch) {
+        sendJson(res, 200, { code: 0, msg: 'ok' });
+        return;
+      }
+
+      const contactMatch = /^\/open-apis\/contact\/v3\/users\/([^/]+)$/.exec(url.pathname);
+      if (req.method === 'GET' && contactMatch) {
+        const id = decodeURIComponent(contactMatch[1]!);
+        sendJson(res, 200, { code: 0, msg: 'ok', data: { user: {
+          open_id: id.startsWith('ou_') ? id : 'ou_hosted_owner',
+          union_id: id.startsWith('on_') ? id : 'on_hosted_owner',
+          user_id: id,
+          email: 'owner@example.com',
+        } } });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/open-apis/contact/v3/users/batch_get_id') {
+        const raw = await readBody(req);
+        rec.bodyText = raw.toString('utf8');
+        rec.bodySha256 = sha256(raw);
+        const body = JSON.parse(rec.bodyText || '{}') as { emails?: string[]; mobiles?: string[] };
+        const values = [...(body.emails ?? []), ...(body.mobiles ?? [])];
+        const union = url.searchParams.get('user_id_type') === 'union_id';
+        sendJson(res, 200, { code: 0, msg: 'ok', data: { user_list: values.map(value => ({
+          ...(value.includes('@') ? { email: value } : { mobile: value }),
+          user_id: union ? 'on_hosted_owner' : 'ou_hosted_owner',
+        })) } });
+        return;
+      }
+
+      const memberProbe = /^\/open-apis\/im\/v1\/chats\/[^/]+\/members\/is_in_chat$/.test(url.pathname);
+      if (req.method === 'GET' && memberProbe) {
+        sendJson(res, 200, { code: 0, msg: 'ok', data: { is_in_chat: true } });
+        return;
+      }
+
       // multipart 上传：im.image.create / im.file.create
       const isImageUpload = req.method === 'POST' && url.pathname === '/open-apis/im/v1/images';
       const isFileUpload = req.method === 'POST' && url.pathname === '/open-apis/im/v1/files';
@@ -456,6 +536,14 @@ export async function startMockStack(): Promise<MockStack> {
     const appId = decodeURIComponent(proxyMatch[1]);
     const upstreamPath = proxyMatch[2] || '/';
 
+    const machineRecord: RecordedRequest = {
+      id: ++requestSeq, role: 'machine->edge', method: req.method ?? 'GET', url: req.url ?? '/',
+      path: url.pathname, headers: req.headers, at: Date.now(),
+    };
+    // Record denied requests too; otherwise a wrong-hbt regression is invisible
+    // to the very canary/header assertions intended to catch it.
+    stack.requests.push(machineRecord);
+
     if (appId !== HOSTED_APP_ID) {
       sendJson(res, 403, { error: 'hosted_auth_failed', reason: 'wrong_app' });
       return;
@@ -473,12 +561,6 @@ export async function startMockStack(): Promise<MockStack> {
       sendJson(res, 400, { error: 'hosted_auth_failed', reason: 'bad_hosted_headers' });
       return;
     }
-
-    const machineRecord: RecordedRequest = {
-      id: ++requestSeq, role: 'machine->edge', method: req.method ?? 'GET', url: req.url ?? '/',
-      path: url.pathname, headers: req.headers, at: Date.now(),
-    };
-    stack.requests.push(machineRecord);
 
     const upstreamUrlPath = `${upstreamPath}${url.search}`;
     const forwardHeaders: Record<string, string | string[] | undefined> = {};

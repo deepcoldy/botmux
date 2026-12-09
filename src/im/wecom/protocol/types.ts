@@ -21,6 +21,8 @@ export interface WecomCardEvent {
   messageId: string; botId: string; userId: string; conversationId: string;
   chatType: 'single' | 'group'; requestId: string; taskId: string; eventKey: string;
   receivedAt: number;
+  /** What a vote / multiple-choice card's submit carried: per question key, the option ids chosen. */
+  selectedItems?: Array<{ questionKey: string; optionIds: string[] }>;
 }
 export interface WecomTemplateCard {
   card_type: 'button_interaction' | 'text_notice' | 'news_notice' | 'vote_interaction' | 'multiple_interaction'; task_id: string;

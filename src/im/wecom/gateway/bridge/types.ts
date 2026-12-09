@@ -36,12 +36,12 @@ export interface BridgeTransport {
   reply(message: WecomInboundMessage, text: string, options?: { streamId?: string; finish?: boolean }): Promise<void>;
   send(conversationId: string, text: string): Promise<void>;
   sendCard?(conversationId: string, card: WecomTemplateCard): Promise<void>;
-  updateCard?(event: WecomCardEvent, card: WecomTemplateCard): Promise<void>;
+  updateCard?(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
 }
 
 export interface WecomCore {
   asks?(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;
-  answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string }>;
+  answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }>;
   trigger(request: TriggerRequest): Promise<TriggerResponse>;
   result(sessionId: string, triggerId: string): Promise<TriggerResponse>;
   interrupt(sessionId: string, triggerId: string): Promise<void>;

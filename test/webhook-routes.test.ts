@@ -267,16 +267,40 @@ describe('webhook route verification helpers', () => {
     const proof = `${data}.${signEd25519(null, Buffer.from(data), key).toString('base64url')}`;
     const res = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
       method: 'POST',
-      headers: { ...fixture.headers, [webhookAssertionHeader]: proof, 'x-botmux-daemon-webhook-tool-proof': 'caller override' },
+      headers: { ...fixture.headers, [webhookAssertionHeader]: proof, 'x-botmux-daemon-webhook-tool-proof': 'caller override', 'x-botmux-daemon-webhook-chat-scope': '["oc_forged"]' },
       body: fixture.body,
     });
     expect(res.status).toBe(200);
     const [, path, init] = dispatch.mock.calls[0]!;
     expect(path).toBe('/api/trigger/webhook-user');
     expect(new Headers(init.headers).get('x-botmux-daemon-webhook-tool-proof')).toBe(proof);
+    expect(new Headers(init.headers).get('x-botmux-daemon-webhook-chat-scope')).toBe('["oc_fixed"]');
     expect(String(init.body)).not.toContain(proof);
     expect(String(init.body)).not.toContain('caller override');
   });
+
+  it.each([{ allowChats: [] }, { allowChats: ['oc_fixed'] }, { allowChats: ['oc_fixed', 'oc_other'] }])(
+    'derives the dynamic connector chat scope from allowChats ($allowChats)',
+    async ({ allowChats }) => {
+      const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+      const dispatch = vi.fn(async () => new Response(JSON.stringify({ ok: true, triggerId: 'dynamic-verified' })));
+      await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+      const connector = await seedTokenConnector();
+      const { upsertConnector } = await import('../src/services/connector-store.js');
+      upsertConnector({ ...connector, target: { mode: 'dynamic', kind: 'turn', botId: 'app1', allowChats } });
+      const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+      registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+      vi.spyOn(Date, 'now').mockReturnValue(fixture.at * 1000);
+      const res = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
+        method: 'POST',
+        headers: { ...fixture.headers, [webhookAssertionHeader]: fixture.assertion },
+        body: fixture.body,
+      });
+      expect(res.status).toBe(200);
+      const [, , init] = dispatch.mock.calls[0]!;
+      expect(new Headers(init.headers).get('x-botmux-daemon-webhook-chat-scope')).toBe(JSON.stringify(allowChats));
+    },
+  );
 
   it.each(['Rpc-Persist-Jwt-Token', 'X-Botmux-Webhook-User-Auth'])(
     'keeps the legacy %s HMAC header usable by direct connectors', async (headerName) => {

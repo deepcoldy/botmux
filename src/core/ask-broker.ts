@@ -280,6 +280,8 @@ export function answerNativeGatewayAsk(input: {
   questionIndex?: number;
   key?: string;
   text?: string;
+  /** `choose`: the whole answer, submitted as it is (never the draft). */
+  selections?: ReadonlyArray<ReadonlyArray<string>>;
   confirmEmpty?: boolean;
 }): AskClickOutcome {
   if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
@@ -291,12 +293,18 @@ export function answerNativeGatewayAsk(input: {
   if (target && isHookPermissionAsk(target)) {
     if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
     if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+    if (input.action === 'choose' && input.selections?.some(keys => keys.includes(PERMISSION_ALLOW_ALWAYS_KEY))) return 'unauthorized';
   }
   if (input.action === 'toggle') {
     return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
   }
   if (input.action === 'submit') {
     return submitAskWith({ askId, nonce, by, confirmEmpty: input.confirmEmpty }, authority);
+  }
+  if (input.action === 'choose') {
+    // Without a whole answer there is nothing to submit: the draft is never a fallback here.
+    if (!input.selections) return 'stale';
+    return submitAskWith({ askId, nonce, by, selections: input.selections, confirmEmpty: input.confirmEmpty }, authority);
   }
   const ask = pending.get(askId);
   // A text answer carries no nonce of its own downstream; bind it to this ask

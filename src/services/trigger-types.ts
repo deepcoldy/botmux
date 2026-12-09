@@ -114,6 +114,14 @@ export interface TriggerRequest {
      * The wire name predates the native gateway naming and is kept: the gateway
      * persists each frozen request in its state file and replays it on retry. */
     connectorWorkingDirectory?: string;
+    /** A native gateway declares that it shows this turn's `botmux ask` cards
+     * (it polls the turn's native gateway asks). Without it, an ask from the
+     * turn on a native gateway core fails at once as unsupported instead of
+     * waiting for a card nobody shows (a DingTalk gateway, a turn handed over
+     * from another WeCom bot). Not authenticated, like the rest of core-only
+     * `/api/trigger`: it grants nothing — answering an ask still takes the
+     * gateway's credential. Turn-local. */
+    nativeGatewayShowsAsks?: true;
     /** Permit explicit botmux send for messages authorized by this request in the
      * existing real group. The caller determines message content and timing.
      * Final output still returns to the caller. Defaults to false; turn-local.

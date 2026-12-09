@@ -6,8 +6,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import type { Client } from '@larksuiteoapi/node-sdk';
-import { larkSdk } from './lark-sdk.js';
-import { getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError } from '../../bot-registry.js';
+import { createDetachedLarkClient, getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError, type BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
@@ -22,7 +21,6 @@ import { botsInfoObjectEntries, isBotsInfoRouteEntry } from '../../services/bots
 import type { GroupContextDeliveryBinding } from '../../services/group-context-delivery-store.js';
 import { resolveTeamRoleFile } from '../../core/role-resolver.js';
 import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-runtime-hosts.js';
-import { larkCredentialParams, type LarkClientAssertionConfig } from './client-assertion.js';
 import { canonicalMobileKey, isMobileEntry, normalizeMobileEntry } from '../../setup/bot-config-editor.js';
 import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
@@ -87,30 +85,16 @@ export async function getLatestThreadPosition(larkAppId: string, threadId: strin
 }
 
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
-//
-// These clients exist solely for the is_in_chat probe below, where failures are
-// EXPECTED for configured bots that can't be checked against this chat
-// (other-tenant bot → 232010, app missing im:chat scopes → 99991672). The SDK's
-// generic request() dumps the full AxiosError through its logger before
-// rethrowing, so with the default console logger every probe miss splashed a
-// ~100-line stack/config blob into `botmux bots list` stdout / daemon logs.
-// Silencing via loggerLevel is impossible — the SDK's LoggerProxy does
-// `params.loggerLevel || LoggerLevel.info` and `LoggerLevel.fatal` is 0/falsy —
-// so route the SDK's own logging to a condensed debug line instead. The probe's
-// catch below stays the primary reporter (also one debug line per miss).
-const fmtProbe = (msg: any[]) => msg.map((m) => formatLarkError(m) ?? (typeof m === 'string' ? m : String(m))).join(' ');
-const probeLarkLogger = {
-  fatal: (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
-  error: (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
-  warn:  (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
-  info:  (..._msg: any[]) => { /* 'client ready' × every configured bot — noise */ },
-  debug: (..._msg: any[]) => { /* dropped */ },
-  trace: (..._msg: any[]) => { /* dropped */ },
-};
+// Detached clients retain the redacting debug logger: probe misses are expected
+// for other-tenant bots and must not splash Axios config into daemon logs.
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
 let allBotClientsFingerprint: string | null = null;
 
-function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig }> {
+type AllBotProbeConfig = Pick<BotConfig,
+  'larkAppId' | 'larkAppSecret' | 'cliId' | 'brand' | 'openApiBaseUrl' | 'clientAssertion' | 'larkTransport'
+>;
+
+function loadAllBotClientConfigs(): AllBotProbeConfig[] {
   // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
   // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
   // instantiating a Client for them is useless AND actively harmful — a NORMAL
@@ -139,16 +123,17 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
     const fingerprint = JSON.stringify(cfgs.map(cfg => [
       cfg.larkAppId,
       cfg.cliId,
-      cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
+      cfg.larkTransport?.mode === 'hosted'
+        ? JSON.stringify(cfg.larkTransport)
+        : cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
       normalizeBrand(cfg.brand as any),
       sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
-      const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
-        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl), logger: probeLarkLogger }),
+        client: createDetachedLarkClient(cfg),
       }));
       allBotClientsFingerprint = fingerprint;
     }
@@ -164,7 +149,7 @@ export function __testOnly_resetAllBotClients(): void {
 
 /**
  * Find the first locally-configured (non-apiOnly) bot that is a member of
- * `chatId`, using the QUIET probe clients (probeLarkLogger) — so misses for
+ * `chatId`, using quiet detached probe clients — so misses for
  * bots not in the chat don't splash AxiosError blobs to stdout/logs the way a
  * plain getBotClient()+isInChat loop does.
  *

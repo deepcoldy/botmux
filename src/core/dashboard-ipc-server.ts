@@ -12,7 +12,7 @@ import { terminalSessionSuspended } from './terminal-wake-policy.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
-import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
+import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, nativeGatewaySettledAnswers, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
   NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
@@ -93,7 +93,7 @@ import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, 
 import { resolveWorkspace } from './workspace-metadata.js';
 // src/core/dashboard-ipc-server.ts
 import { canOperate, canTalk, shouldSilenceSubstituteHistoryMessage } from '../im/lark/event-dispatcher.js';
-import { resolveRunAs } from './run-as.js';
+import { resolveRunAs, resolveWebhookUserIdentity } from './run-as.js';
 import {
   DASHBOARD_SCHEDULE_CREATOR_HEADER,
   dashboardCreatorFromRequest,
@@ -780,6 +780,14 @@ import {
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
+import {
+  HOSTED_LARK_CARD_EVENT_TYPE,
+  HOSTED_LARK_DELIVERY_IPC_PATH,
+  HostedLarkDeliveryError,
+  hostedCardResponse,
+  parseHostedLarkEnvelope,
+} from '../im/lark/hosted/hosted-delivery.js';
+import { deliverHostedLarkEnvelope } from '../im/lark/transport/hosted-connection.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
@@ -799,7 +807,7 @@ import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
-import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { webhookCredentialProofHeader, webhookChatScopeHeader, isWebhookChatScope } from '../platform/webhook-user.js';
 import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
 import { assertEntryAgentBackend } from './opening-backend.js';
 import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
@@ -2428,14 +2436,11 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || !capabilityOn(policy, 'bytecloud')) return jsonRes(res, 403, blocked('unattended_turn'));
       const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
       const exchangeUrl = policy?.gitTokenExchangeUrl;
-      let verifiedUnionId: string | undefined;
-      const webhookExecutionStillCurrent = (unionId: string): boolean => {
+      const webhookExecutionStillCurrent = (): boolean => {
         if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
         try {
           const livePolicy = currentPolicy();
-          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)
-            || !canOperate(ds.larkAppId, ds.chatId, callerOpenId, unionId)) return false;
-          verifiedUnionId = unionId;
+          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)) return false;
           return true;
         } catch {
           return false;
@@ -2449,7 +2454,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         executionStillCurrent: webhookExecutionStillCurrent,
       });
       if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
-      if (peer.current?.() === false || !executionStillCurrent() || (verifiedUnionId && !webhookExecutionStillCurrent(verifiedUnionId))) {
+      if (!webhookExecutionStillCurrent()) {
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       return jsonRes(res, 200, {
@@ -2726,6 +2731,65 @@ function composeDashboardSessionRows(
 // endpoints below which proxy calls into groups-store on this bot's behalf.
 let cachedLarkAppId = '';
 export function setLarkAppId(id: string): void { cachedLarkAppId = id; }
+
+const HOSTED_LARK_BODY_LIMIT = 17 << 20;
+
+async function readHostedLarkBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const bytes = Buffer.from(chunk);
+    total += bytes.length;
+    if (total > HOSTED_LARK_BODY_LIMIT) throw new HostedLarkDeliveryError('hosted_delivery_body_too_large');
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks);
+}
+
+ipcRoute('POST', HOSTED_LARK_DELIVERY_IPC_PATH, async (req, res) => {
+  // Keep the explicit marker as a second boundary for lightweight/dev servers.
+  // This route is deliberately absent from routeHasNarrowUntrustedAuth.
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { error: 'trusted_host_required' });
+  }
+  if (!cachedLarkAppId) {
+    return jsonRes(res, 503, { status: 'retry', error: 'hosted_ingress_not_ready', retryAfterMs: 500 });
+  }
+  let hosted = false;
+  try {
+    hosted = getBot(cachedLarkAppId).config.larkTransport?.mode === 'hosted';
+  } catch { /* an unknown target is a binding conflict, not an event acceptance */ }
+  if (!hosted) return jsonRes(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
+
+  let body: Buffer;
+  try {
+    body = await readHostedLarkBody(req);
+  } catch {
+    return jsonRes(res, 413, { error: 'hosted_delivery_body_too_large' });
+  }
+  let parsed: ReturnType<typeof parseHostedLarkEnvelope>;
+  try {
+    parsed = parseHostedLarkEnvelope(body);
+  } catch (error) {
+    if (error instanceof HostedLarkDeliveryError) {
+      return jsonRes(res, error.statusCode, { error: error.code });
+    }
+    throw error;
+  }
+  if (parsed.envelope.appId !== cachedLarkAppId) {
+    return jsonRes(res, 409, { status: 'conflict', error: 'hosted_event_app_mismatch' });
+  }
+  const result = await deliverHostedLarkEnvelope(cachedLarkAppId, parsed);
+  if (result.status === 'conflict') return jsonRes(res, 409, result);
+  if (result.status === 'retry') return jsonRes(res, 503, result);
+  if (parsed.envelope.eventType === HOSTED_LARK_CARD_EVENT_TYPE) {
+    return jsonRes(res, 200, {
+      status: 'accepted',
+      response: hostedCardResponse(result.response),
+    });
+  }
+  return jsonRes(res, 200, { status: result.status });
+});
 
 export type CardClickTurnPostResult =
   | { ok: true; messageId: string; exp: number }
@@ -9795,7 +9859,8 @@ ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.asks, async (req, res, params) =>
   const current = currentNativeGatewayAskOrigin(params.sessionId, origin?.turnId ?? '');
   if (!current) return jsonRes(res, 409, { ok: false, error: 'stale_execution' });
   const outcome = nativeGatewayAskDecision(body, current.origin, current.appId, current.chatId);
-  const response: NativeGatewayAskCallbackResponse = { ok: true, outcome };
+  const answers = outcome === 'accepted' && body.action !== 'delivered' ? nativeGatewaySettledAnswers(body.askId) : undefined;
+  const response: NativeGatewayAskCallbackResponse = { ok: true, outcome, ...(answers ? { answers } : {}) };
   return jsonRes(res, 200, response);
 });
 
@@ -9807,10 +9872,10 @@ const NATIVE_GATEWAY_SEND_WAIT_MS = 55_000;
  * turn its gateway dispatched (core/trigger-session.ts beginAsyncTrigger),
  * while that turn's result is still pending.
  *
- * Not the interactive-turn record `currentNativeGatewayAskOrigin` reads (via
- * projectCoreOnlyProgress): a gateway session has no Lark owner, so its turns
- * carry no trusted caller and the core never records them as the active
- * interactive turn — with that check every send would be refused.
+ * Not the active interactive turn: a gateway session has no Lark owner, so its
+ * turns carry no trusted caller and the core never records one — checking it
+ * would refuse every send. projectCoreOnlyProgress falls back to the same rule
+ * for such ownerless sessions.
  */
 function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
   const ds = findActiveBySessionId(sessionId);
@@ -11820,6 +11885,17 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
+  let webhookChatScope: string[] | undefined;
+  if (webhookUser && req.headers[webhookChatScopeHeader] !== undefined) {
+    try {
+      const raw = req.headers[webhookChatScopeHeader];
+      const scope: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+      if (!isWebhookChatScope(scope)) throw new Error('invalid scope');
+      webhookChatScope = scope;
+    } catch {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: 'invalid webhook chat scope' });
+    }
+  }
   const activeSessions = getActiveSessionsRegistry();
   if (!activeSessions) return jsonRes(res, 503, { ok: false, errorCode: 'trigger_failed', error: 'active session registry unavailable' });
   let body: unknown;
@@ -11900,10 +11976,13 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       triggerEnv,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
+      webhookChatScope,
       connectorAgent,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
-      resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
+      resolveRunAs: (chatId: string, runAs: string) => webhookUser && webhookChatScope !== undefined
+        ? resolveWebhookUserIdentity(cachedLarkAppId, runAs)
+        : resolveRunAs(cachedLarkAppId, chatId, runAs),
     });
     const status = result.ok
       ? 200
@@ -11918,7 +11997,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       : (ownerActorEndpoint || (hostFieldsEndpoint && valid.request.actor === 'owner')) && result.errorCode === 'session_not_runnable'
         ? 409
       : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
-        || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved'
+        || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved' || result.errorCode === 'chat_not_allowed'
         ? 403
         : result.errorCode === 'webhook_tool_credential_unavailable' || result.errorCode === 'bot_chat_membership_unverified'
           ? 503

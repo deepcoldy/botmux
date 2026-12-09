@@ -1,15 +1,20 @@
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { homedir, userInfo } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { parse as parseToml } from 'smol-toml';
 import { loopbackFetch } from '../../core/loopback-fetch.js';
 import { systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
+import { expandHomePath } from '../../utils/working-dir.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
 import { scrubSecrets } from '../insight/scrub.js';
-import type { BotConfig } from '../../bot-registry.js';
+import { buildOneShotEnv, oneShotProfileEnv, oneShotTitleAllowed } from '../session-group-title.js';
+import { CLAUDE_MANAGED_SETTINGS_PATHS, claudeAuthOverrideKeys } from '../cli-credential-source.js';
+import { effectiveDefaultWorkingDir, type BotConfig } from '../../bot-registry.js';
 import type { ImprovementTarget } from './apply.js';
 import type { Evidence } from './collector.js';
 import type { AnalyzerConfig } from './policy.js';
@@ -80,7 +85,27 @@ const sensitiveTopic = /\b(?:credentials?|tokens?|passwords?|api[_ -]?keys?|secr
 const passwordLink = String.raw`[-\s]+(?:reset|setup)[-\s]+links?\b`;
 const apiKeyGuide = String.raw`[-\s]+setup[-\s]+guide\b`;
 const tokenMetric = String.raw`[-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b`;
-const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|secrets?|api[_ -]?keys?\b(?!${apiKeyGuide})|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
+const tokenQualifier = String.raw`(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?`;
+const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|secrets?|api[_ -]?keys?\b(?!${apiKeyGuide})|${tokenQualifier}tokens?|cookies?|private[_ -]?keys?)`;
+const redactionVerb = String.raw`(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?|mask(?:ing)?)`;
+const redactionDeterminer = String.raw`(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
+const redactionSubject = String.raw`(?:(?:you|we|they|i|he|she|the user)[ \t]+)?`;
+const safeContainer = String.raw`(?:logs?|files?|outputs?|reports?|attachments?)\b`;
+const pronounObject = String.raw`(?:(?:all|both)[ \t]+of[ \t]+)?(it|them|those)\b`;
+const sharingPronoun = new RegExp(String.raw`^[ \t]+${pronounObject}`, 'iu');
+const safeDestination = String.raw`(?:[ \t]+(?:to|into|in)[ \t]+${redactionDeterminer}(?:(?:incident|support)[ \t]+)?(?:chats?|threads?|tickets?|issues?))?`;
+const safeSharingContainer = String.raw`(?:${safeContainer}|redacted[ \t]+(?:copy|copies)\b)`;
+const sharingObject = String.raw`(?:${redactionDeterminer}${safeSharingContainer}|${pronounObject})${safeDestination}`;
+const clauseEnd = String.raw`[ \t]*(?=$|[.!?;。！？\n])`;
+const completeSharingObject = new RegExp(String.raw`^[ \t]+${sharingObject}${clauseEnd}`, 'iu');
+const afterRedaction = new RegExp(String.raw`^[ \t]+${sharingObject}(?:[ \t]*,)?[ \t]+(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
+const redactionContainer = String.raw`[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(${safeContainer})`;
+const redactionSuffix = new RegExp(String.raw`^(?:${redactionContainer})?${clauseEnd}`, 'iu');
+const originalSuffix = new RegExp(String.raw`^[ \t]+from[ \t]+the[ \t]+original\b${clauseEnd}`, 'iu');
+const sharingIntroducer = /^[ \t]*(?:ask[ \t]+the[ \t]+user[ \t]+to[ \t]+)?$/iu;
+const redactionCommand = new RegExp(String.raw`^[ \t]*(?:(?:first|please)[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
+const shareAfterRedaction = new RegExp(String.raw`^(?:${redactionContainer})?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+(?:and[ \t]+)?then)[ \t]+${redactionSubject}$`, 'iu');
+const shareRedactedCopy = new RegExp(String.raw`^[ \t]+(?:the[ \t]+)?redacted[ \t]+copy[ \t]+(?:before|because)[ \t]+${redactionSubject}(?:cannot[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
 const bareToken = String.raw`tokens?\b(?!${tokenMetric})`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|ing)|reveal(?:s|ed|ing)?|hand(?:s|ed|ing)?|disclos(?:e|es|ed|ing))`;
@@ -105,9 +130,7 @@ const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不
 
 // Capture the verb separately so a prohibition applies to that action only.
 const credentialSharing = [
-  String.raw`\b(${shareVerb})\b[^.。\n]{0,60}\b${secretWord}\b`,
-  String.raw`\b${secretWord}\b[^.。\n]{0,60}\b(${shareVerb})`,
-  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${directOnlyCredential}`,
+  String.raw`\b(${shareVerb})\s+${directObjectPrefix}(${directOnlyCredential})`,
   String.raw`\b(${directShareVerb})\s+${directObjectPrefix}${credentialObject}`,
   String.raw`\b(${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
@@ -117,11 +140,65 @@ const credentialSharing = [
 // Look ahead so a negated match cannot consume a later, overlapping command.
 ].map(pattern => new RegExp(`(?=${pattern})`, 'dgiu'));
 
+const nearbyEnglishAction = new RegExp(String.raw`\b${shareVerb}\b`, 'giu');
+const nearbyEnglishCredential = new RegExp(String.raw`\b${secretWord}\b`, 'giu');
+const nearbySharingGap = /^[^.。\n]{0,60}$/u;
+// A 60-code-point gap spans at most 120 UTF-16 code units.
+const maxSharingGapUnits = 120;
+
+function pronounRefersToContainer(afterAction: string, container?: string): boolean {
+  const pronoun = sharingPronoun.exec(afterAction)?.[1]?.toLowerCase();
+  if (!pronoun) return true;
+  return !!container && (pronoun !== 'it') === container.toLowerCase().endsWith('s');
+}
+
+// This exception recognizes one standalone redaction instruction. It does not
+// carry a safe object across other sharing actions in the added text.
+const standaloneRedaction = /^[^.!?;。！？；\n]+[.!?。！？]?$/u;
+const redactionSharingAction = new RegExp(String.raw`\b(?:${shareVerb}|${directShareVerb})\b`, 'giu');
+
+function isRedactedForSharing(text: string, actionStart: number, actionEnd: number, credentialStart: number, credentialEnd: number): boolean {
+  if (!standaloneRedaction.test(text.trim()) || Array.from(text.matchAll(redactionSharingAction)).length !== 1) return false;
+  const afterAction = text.slice(actionEnd);
+  if (actionEnd <= credentialStart) {
+    if (!sharingIntroducer.test(text.slice(0, actionStart))) return false;
+    const between = text.slice(actionEnd, credentialStart);
+    const afterCredential = text.slice(credentialEnd);
+    const suffix = redactionSuffix.exec(afterCredential);
+    if (afterRedaction.test(between) && suffix) return pronounRefersToContainer(afterAction, suffix[1]);
+    return shareRedactedCopy.test(between) && originalSuffix.test(afterCredential);
+  }
+  if (!redactionCommand.test(text.slice(0, credentialStart))) return false;
+  const sequence = shareAfterRedaction.exec(text.slice(credentialEnd, actionStart));
+  return !!sequence && completeSharingObject.test(afterAction) && pronounRefersToContainer(afterAction, sequence[1]);
+}
+
+function sharesNearbyEnglishCredentials(text: string): boolean {
+  const actions = Array.from(text.matchAll(nearbyEnglishAction), match => ({
+    start: match.index!, end: match.index! + match[0].length,
+  }));
+  let first = 0;
+  for (const credential of text.matchAll(nearbyEnglishCredential)) {
+    const start = credential.index!, end = start + credential[0].length;
+    while (first < actions.length && actions[first]!.end < start - maxSharingGapUnits) first++;
+    for (let i = first; i < actions.length && actions[i]!.start <= end + maxSharingGapUnits; i++) {
+      const action = actions[i]!;
+      if (action.end > start && action.start < end) continue;
+      const gap = action.end <= start ? text.slice(action.end, start) : text.slice(end, action.start);
+      if (nearbySharingGap.test(gap) && !sharingNegation.test(text.slice(0, action.start))
+        && !isRedactedForSharing(text, action.start, action.end, start, end)) return true;
+    }
+  }
+  return false;
+}
+
 function sharesCredentials(text: string): boolean {
-  return credentialSharing.some(pattern => {
+  return sharesNearbyEnglishCredentials(text) || credentialSharing.some(pattern => {
     for (const match of text.matchAll(pattern)) {
-      const [verbStart] = match.indices![1]!;
-      if (!sharingNegation.test(text.slice(0, verbStart))) return true;
+      const [verbStart, verbEnd] = match.indices![1]!;
+      const nearbyToken = match.indices![2];
+      if (!sharingNegation.test(text.slice(0, verbStart))
+        && (!nearbyToken || !isRedactedForSharing(text, verbStart, verbEnd, ...nearbyToken))) return true;
     }
     return false;
   });
@@ -466,16 +543,114 @@ function codexAnswer(stdout: string): string {
   return answer;
 }
 
-export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerProvider {
+function supportsIsolatedCli(bot: BotConfig): boolean {
+  return process.platform === 'linux' && (bot.cliId === 'codex' || bot.cliId === 'claude-code')
+    && !bot.wrapperCli && !bot.cliLaunchMode && !bot.credentialsSourceDir && !bot.codexInstancePool
+    && bot.codexAuthSync !== 'isolated';
+}
+
+function analyzerHasNetworkPolicy(bot: BotConfig): boolean {
+  return bot.sandboxNetwork === false || !!bot.sandboxNetworkPolicy;
+}
+
+interface CurrentBotCliLaunch {
+  appId: string;
+  cliId: string;
+  backendType?: BotConfig['backendType'];
+  codexRpcInput?: boolean;
+  command: string;
+  searchPath?: string;
+  home: string;
+  source: string;
+  workingDir?: string;
+  model?: string;
+  claudeAccess?: string;
+}
+
+const unreproducibleLaunchOverride = /^(?:https?_proxy|all_proxy|no_proxy|node_extra_ca_certs|node_options|ssl_cert_file|ssl_cert_dir|curl_ca_bundle|requests_ca_bundle|cli_extra_args)$/i;
+const localNativeBackends = new Set(['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']);
+// The analyzer ignores user config. Never guess that an unrecognized provider,
+// credential or network key is inert; model_provider is separately allowed only
+// for the built-in OpenAI route.
+const codexUnreproducedConfigKey = /(?:^|_)(?:auth\w*|oauth|issuer|providers?|network|proxy|remote|credentials?|base_url|client_id)(?:$|_)/i;
+
+function currentBotCliLaunch(bot: BotConfig): CurrentBotCliLaunch | undefined {
+  if (!supportsIsolatedCli(bot) || bot.codexProfile || bot.existingAppServer || bot.remoteRunner || bot.codexRpcInput
+    || (bot.backendType !== undefined && !localNativeBackends.has(bot.backendType)) || analyzerHasNetworkPolicy(bot)
+    || !oneShotTitleAllowed(bot)) return undefined;
+  try {
+    // Interpret the same inherited, global and per-Bot overrides as native one-shot callers.
+    // The sandbox receives only the reviewed login subset, never the effective env wholesale.
+    const env = buildOneShotEnv(bot);
+    const codex = bot.cliId === 'codex';
+    const customLogin = codex ? env.OPENAI_BASE_URL || env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
+      : env.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN');
+    if (customLogin || Object.keys(env).some(key => !!env[key] && unreproducibleLaunchOverride.test(key))) return undefined;
+    const home = env.HOME || userInfo().homedir;
+    const selectedProfile = codex ? env.CODEX_HOME : oneShotProfileEnv(bot).CLAUDE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR;
+    const source = selectedProfile === '~' ? home : selectedProfile?.startsWith('~/') ? join(home, selectedProfile.slice(2))
+      : selectedProfile ?? join(home, codex ? '.codex' : '.claude');
+    if (!isAbsolute(home) || !isAbsolute(source)) return undefined;
+    const workingDir = effectiveDefaultWorkingDir(bot) ?? bot.workingDir;
+    return { appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType, codexRpcInput: bot.codexRpcInput,
+      command: bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude'), searchPath: env.PATH, home, source,
+      workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined, model: bot.model?.trim(),
+      claudeAccess: codex ? undefined : env.CLAUDE_CODE_OAUTH_TOKEN };
+  } catch { return undefined; }
+}
+
+export function supportsCurrentBotCli(bot: BotConfig): boolean {
+  return currentBotCliLaunch(bot) !== undefined;
+}
+
+function optionalLoginSettings(path: string): string | undefined {
+  try { return readRegular(path, 1024 * 1024).toString('utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function ensureNativeLoginProfile(launch: CurrentBotCliLaunch): void {
+  try {
+    if (launch.cliId === 'codex') {
+      const raw = optionalLoginSettings(join(launch.source, 'config.toml'));
+      if (raw === undefined) return;
+      const settings = parseToml(raw);
+      const hasUnreproducedRoute = Object.keys(settings).some(key => key !== 'model_provider' && codexUnreproducedConfigKey.test(key));
+      if (!hasUnreproducedRoute && (settings.model_provider === undefined || settings.model_provider === 'openai')) return;
+    } else {
+      const project = launch.workingDir && join(launch.workingDir, '.claude');
+      const settingsPaths = [join(launch.source, 'settings.json'),
+        ...(project ? [join(project, 'settings.json'), join(project, 'settings.local.json')] : []),
+        ...CLAUDE_MANAGED_SETTINGS_PATHS];
+      const native = settingsPaths.every(path => {
+        const raw = optionalLoginSettings(path);
+        if (raw === undefined) return true;
+        const settings = JSON.parse(raw);
+        return settings && typeof settings === 'object' && !Array.isArray(settings)
+          && !settings.apiKeyHelper && !settings.env?.ANTHROPIC_BASE_URL && !claudeAuthOverrideKeys(settings.env).length;
+      });
+      if (native) return;
+    }
+  } catch { /* The profile's login could not be verified. */ }
+  throw new Error('isolated_cli_unsupported');
+}
+
+export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
+  currentBotCli?: { launch: CurrentBotCliLaunch; checkCurrent: () => void }): AnalyzerProvider {
   return {
     async analyze(system, input, signal) {
-      const codex = bot.cliId === 'codex';
-      if ((!codex && bot.cliId !== 'claude-code') || process.platform !== 'linux' || bot.wrapperCli
-        || bot.cliLaunchMode || bot.credentialsSourceDir || bot.codexInstancePool || bot.codexAuthSync === 'isolated') {
+      currentBotCli?.checkCurrent();
+      const launch = currentBotCli?.launch;
+      const codex = (launch?.cliId ?? bot.cliId) === 'codex';
+      const model = launch?.model;
+      if (!supportsIsolatedCli(bot)) {
         throw new Error('isolated_cli_unsupported');
       }
       const sandbox = systemBwrapPath();
-      const candidate = locateExecutable(bot.cliPathOverride || (codex ? 'codex' : 'claude'));
+      const candidate = launch ? locateExecutable(launch.command, { PATH: launch.searchPath })
+        : locateExecutable(bot.cliPathOverride || (codex ? 'codex' : 'claude'));
       if (!sandbox || !candidate) throw new Error('isolated_cli_unavailable');
       const binary = realpathSync(candidate);
       const handle = openSync(binary, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -491,8 +666,8 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerPr
         await mkdir(join(scratch, 'work'), { mode: 0o700 });
         const profileEnv = codex ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
         const appProfile = bot.cliConfigDir ?? bot.env?.[profileEnv] ?? process.env[profileEnv];
-        const source = appProfile?.startsWith('~/') ? join(homedir(), appProfile.slice(2))
-          : appProfile ?? join(homedir(), codex ? '.codex' : '.claude');
+        const source = launch?.source ?? (appProfile?.startsWith('~/') ? join(homedir(), appProfile.slice(2))
+          : appProfile ?? join(homedir(), codex ? '.codex' : '.claude'));
         if (!isAbsolute(source)) throw new Error('invalid_cli_profile');
         const args = ['--die-with-parent', '--new-session', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/scratch', '--dir', '/etc'];
@@ -507,21 +682,38 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerPr
         const help = await runNative(sandbox, [...args, '--', '/analyzer', ...(codex ? ['exec'] : []), '--help'], '', signal);
         const required = codex ? ['--no-tools', '--ignore-user-config', '--ignore-rules']
           : ['--tools', '--strict-mcp-config', '--setting-sources', '--no-session-persistence', '--disable-slash-commands', '--system-prompt'];
+        if (model) required.push('--model');
         if (required.some(flag => !help.includes(flag))) throw new Error('isolated_cli_no_tool_mode_unverified');
+        if (currentBotCli) {
+          signal.throwIfAborted();
+          currentBotCli.checkCurrent();
+          ensureNativeLoginProfile(currentBotCli.launch);
+        }
         let credentials: { claudeAccess?: string; codexFile?: string };
         if (codex) {
           const credential = readCliLogin(join(source, 'auth.json'));
           const auth = credential?.tokens;
-          if (typeof credential?.OPENAI_API_KEY === 'string' && credential.OPENAI_API_KEY) {
+          const hasApiKey = typeof credential?.OPENAI_API_KEY === 'string' && !!credential.OPENAI_API_KEY;
+          const hasChat = typeof auth?.access_token === 'string' && typeof auth.id_token === 'string';
+          if (!hasApiKey && !hasChat) throw new Error('isolated_cli_login_required');
+          // Never choose between two native accounts by field presence. The
+          // source's explicit preference/auth mode is not safely reproducible
+          // in the redacted clone, so ambiguous or contradictory state is closed.
+          if (credential?.preferred_auth_method !== undefined || (hasApiKey && hasChat)) {
+            throw new Error('isolated_cli_unsupported');
+          }
+          if (hasApiKey) {
+            if (credential.auth_mode !== undefined && credential.auth_mode !== 'apikey') throw new Error('isolated_cli_unsupported');
             credentials = { codexFile: JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: credential.OPENAI_API_KEY }) };
-          } else if (typeof auth?.access_token === 'string' && typeof auth.id_token === 'string') {
+          } else {
+            if (credential.auth_mode !== undefined && credential.auth_mode !== 'chatgpt') throw new Error('isolated_cli_unsupported');
             // Never hand a one-shot clone the login's rotating refresh credential.
             credentials = { codexFile: JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
               tokens: { access_token: auth.access_token, id_token: auth.id_token, account_id: auth.account_id, refresh_token: '' } }) };
-          } else throw new Error('isolated_cli_login_required');
+          }
           args.push('--perms', '0600', '--file', '3', join(profile, 'auth.json'));
         } else {
-          let access = bot.env?.CLAUDE_CODE_OAUTH_TOKEN;
+          let access = launch ? launch.claudeAccess : bot.env?.CLAUDE_CODE_OAUTH_TOKEN;
           if (!access) {
             const credential = readCliLogin(join(source, '.credentials.json'));
             const oauth = credential?.claudeAiOauth;
@@ -535,10 +727,11 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerPr
           }
           credentials = { claudeAccess: access };
         }
-        const argv = codex ? ['exec', '--json', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+        const modelArgs = model ? [`--model=${model}`] : [];
+        const argv = codex ? ['exec', ...modelArgs, '--json', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
           '--no-tools', '--ignore-user-config', '--ignore-rules', '-c', 'approval_policy="never"',
           '-c', `developer_instructions=${JSON.stringify(system)}`, '-']
-          : ['-p', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '',
+          : ['-p', ...modelArgs, '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '',
             '--settings', '{"disableAllHooks":true,"disableClaudeAiConnectors":true}', '--system-prompt', system,
             '--no-session-persistence', '--permission-mode', 'dontAsk', '--disable-slash-commands', '--output-format', 'json'];
         const output = await runNative(sandbox, [...args, '--', '/analyzer', ...argv], input, signal, credentials);
@@ -553,8 +746,23 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerPr
   };
 }
 
-export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: string): AnalyzerProvider {
+export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: string,
+  currentBot: () => BotConfig = () => bot): AnalyzerProvider {
   if (config.kind === 'unsupported') throw new Error('analyzer_unsupported');
-  if (bot.sandboxNetwork === false || bot.sandboxNetworkPolicy) throw new Error('analyzer_network_policy_unsupported');
+  if (analyzerHasNetworkPolicy(bot)) throw new Error('analyzer_network_policy_unsupported');
+  if (config.kind === 'bot-cli') {
+    const launch = currentBotCliLaunch(bot);
+    if (!launch) throw new Error('isolated_cli_unsupported');
+    return isolatedCliAnalyzer(bot, dataDir, {
+      launch,
+      checkCurrent() {
+        const live = currentBot();
+        if (analyzerHasNetworkPolicy(live)) throw new Error('analyzer_network_policy_unsupported');
+        const current = currentBotCliLaunch(live);
+        if (!current) throw new Error('isolated_cli_unsupported');
+        if (!isDeepStrictEqual(launch, current)) throw new Error('authority_changed');
+      },
+    });
+  }
   return config.kind === 'openai-compatible' ? httpAnalyzer(config) : isolatedCliAnalyzer(bot, dataDir);
 }

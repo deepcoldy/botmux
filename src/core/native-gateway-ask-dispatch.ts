@@ -27,7 +27,10 @@ export type AskDeliveryRoute =
  *    froze them when its invocation started): the turn it asked from has ended,
  *    and it must not be re-bound to the execution that happens to be live now.
  * A caller's claim can only refuse; it never selects or grants a route. A
- * caller without a claim is routed to the live turn.
+ * caller without a claim is routed to the live turn — when the gateway that
+ * dispatched it shows its asks (`gatewayShowsAsks`, the turn's
+ * options.nativeGatewayShowsAsks). Otherwise nothing would ever show the ask,
+ * so it is `unsupported` at once rather than left to its delivery window.
  */
 export function resolveAskDeliveryRoute(input: {
   nativeGatewayCore: boolean;
@@ -36,6 +39,7 @@ export function resolveAskDeliveryRoute(input: {
   workerGeneration?: number;
   claimedTurnId?: string;
   claimedDispatchAttempt?: number;
+  gatewayShowsAsks?: boolean;
 }): AskDeliveryRoute {
   if (!input.nativeGatewayCore) return input.larkTransport ? { kind: 'lark' } : { kind: 'unsupported' };
   const turnId = input.turnOrigin?.turnId;
@@ -50,6 +54,7 @@ export function resolveAskDeliveryRoute(input: {
   if (claimsAnotherTurn || claimsAnotherAttempt) {
     return { kind: 'ended', result: nativeGatewayExecutionEndedResult() };
   }
+  if (!input.gatewayShowsAsks) return { kind: 'unsupported' };
   return { kind: 'native_gateway', origin: { turnId, workerGeneration: generation, dispatchAttempt } };
 }
 

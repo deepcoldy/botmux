@@ -225,8 +225,13 @@ export interface NativeGatewayAsksResponse {
   asks: NativeGatewayAskSnapshot[];
 }
 
-/** What a person can do to an ask through the gateway. */
-export type NativeGatewayAnswerAction = 'toggle' | 'submit' | 'text';
+/**
+ * What a person can do to an ask through the gateway. `toggle` and `submit`
+ * build the answer in the ask's shared draft and then submit the draft;
+ * `choose` submits a whole answer (`selections`) at once, whatever the draft
+ * holds, so two people answering together cannot mix their choices.
+ */
+export type NativeGatewayAnswerAction = 'toggle' | 'submit' | 'choose' | 'text';
 
 /** POST asks: one gateway callback, for exactly the execution in `origin`.
  *  A type alias (not an interface) so it stays assignable to the
@@ -246,7 +251,9 @@ export type NativeGatewayAskCallback = {
   key?: string;
   /** `text`: the reply (JSON for a form ask). */
   text?: string;
-  /** `submit`: confirm an empty answer. */
+  /** `choose`: the option keys chosen for each question, in question order. */
+  selections?: string[][];
+  /** `submit` / `choose`: confirm an empty answer. */
   confirmEmpty?: boolean;
 };
 
@@ -257,6 +264,8 @@ export type NativeGatewayAskCallback = {
 export interface NativeGatewayAskCallbackResponse {
   ok: true;
   outcome: string;
+  /** `accepted` answer: the answer the ask was settled with (a `submit` takes the shared draft, which the gateway cannot see at that moment). */
+  answers?: string[][];
 }
 
 /**

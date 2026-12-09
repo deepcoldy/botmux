@@ -19,6 +19,7 @@ let deployment: NodeJS.ProcessEnv;
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.bot.brand = 'feishu'; mocks.bot.oncallGroup.identitySource = 'shared';
+  delete (mocks.bot as any).larkTransport;
   deployment = { ONCALL_IDENTITY_APP_ID: 'cli_directory', ONCALL_IDENTITY_APP_SECRET: `secret-${++generation}` };
   mocks.sender.mockResolvedValue({ email: 'own@example.test' });
   mocks.request.mockImplementation(async ({ url }) => url.includes('/tenant/')
@@ -48,6 +49,19 @@ describe('Oncall identity sources', () => {
     expect(mocks.clients).toHaveBeenCalledTimes(2);
     expect(mocks.request.mock.calls.filter(([request]) => request.url.includes('/tenant/'))).toHaveLength(2);
   });
+  it('keeps the independent directory credential isolated from a hosted business Bot', async () => {
+    (mocks.bot as any).larkTransport = {
+      mode: 'hosted', platformUrl: 'https://platform.example.com', hostedBotId: 'hb_business',
+    };
+    expect(await resolveOncallUsername('app', operator, target, deployment)).toBe('employee');
+    expect(mocks.clients).toHaveBeenCalledWith(expect.objectContaining({
+      appId: 'cli_directory', appSecret: deployment.ONCALL_IDENTITY_APP_SECRET,
+    }));
+    const args = mocks.clients.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(args).not.toHaveProperty('clientAssertionProvider');
+    expect(JSON.stringify(args)).not.toContain('hb_business');
+  });
+
   it('rejects missing callback identity and platform mismatch before contacting the directory', async () => {
     for (const actor of [{ open_id: operator.open_id }, { ...operator, user_id: 'ou_foreign' }, { ...operator, tenant_key: '' }]) {
       await expect(resolveOncallUsername('app', actor, target, deployment)).rejects.toThrow('回调');

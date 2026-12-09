@@ -83,6 +83,7 @@ vi.mock('../src/utils/user-token.js', () => ({
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: vi.fn(() => state.botConfigs),
   getBotClient: vi.fn((appId: string) => new MockClient({ appId })),
+  createDetachedLarkClient: vi.fn((cfg: { larkAppId: string }) => new MockClient({ appId: cfg.larkAppId })),
   formatLarkError: vi.fn(() => ''),
 }));
 

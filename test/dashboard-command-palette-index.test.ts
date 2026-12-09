@@ -334,6 +334,7 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.autoWorktreeNotifyInherited', 'Agent 工作区模板未显式设置提示偏好时的「保留各 Bot 当前偏好」状态说明，不是配置项；显式设置时落到已登记的 botDefaults.autoWorktreeNotify'],
   ['botDefaults.quotaFallbackKinds', '额度回退条件的小组标题；各条件行已经登记，标题不另增同义搜索项'],
   ['botDefaults.ownerReminderStates', '主人提醒状态的小组标题；搜索落到已登记的主人提醒配置行'],
+  ['botDefaults.oncallImproveCurrentBotCliHelp', '当前 Bot CLI 选项的资格说明；搜索入口是已登记的分析器区块'],
   ['botDefaults.oncallImproveUseFollow', '自我改进筛选模式下的复用开关；搜索入口是已登记的扫描范围'],
 ]);
 
