@@ -923,6 +923,15 @@ describe('ask-card — allow_always admin guard + in-place 「关闭自动允许
       questionIndex: 0,
       key: PERMISSION_ALLOW_ALWAYS_KEY,
     })).toBe('unauthorized');
+    // Nor as a whole answer submitted at once.
+    expect(answerNativeGatewayAsk({
+      askId: ask.askId,
+      nonce: ask.nonce,
+      by: 'gw_user_1',
+      action: 'choose',
+      selections: [[PERMISSION_ALLOW_ALWAYS_KEY]],
+    })).toBe('unauthorized');
+    expect(getAskSnapshot(ask.askId)?.settled).toBe(false);
 
     // Missing receiving larkAppId on disable callback must fail closed
     await setBotAutoApprovePermissionRequests(APP_ID, true, { path: botsPath, syncMemory: false });

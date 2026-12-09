@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   buildFsPolicy,
+  canonicalizeUserAllowRules,
   mergeFsRules,
   accessForPath,
   normalizeFsPath,
@@ -110,6 +111,24 @@ describe('Linux 沙箱 lark-cli 数据根', () => {
       mkdirSync(join(root, 'keys'));
       symlinkSync(join(root, 'keys'), join(data, 'lark-cli'));
       expect(decide(share)).toEqual({ mode: 'unset', reason: 'non-lark-cli-leaf' });
+      for (const flags of [
+        { larkTransportEnabled: false },
+        { withholdSendCredential: true },
+        { assistantMode: true },
+      ]) {
+        expect(resolveSandboxLarkCliDataDirPin({
+          rawEnvDataDir: share,
+          sandboxHome: realpathSync(alias),
+          allowDefaultUnset: allowsLarkCliOwnKeys(flags),
+          canonicalStore: realpathSync(resolveLarkCliLinuxStoreDir(share, alias)),
+        })).toEqual({ mode: 'set', path: join(realpathSync(alias), '.local/share') });
+      }
+      expect(() => resolveSandboxLarkCliDataDirPin({
+        rawEnvDataDir: share,
+        sandboxHome: 'relative-home',
+        allowDefaultUnset: false,
+        canonicalStore: join(root, 'keys'),
+      })).toThrow(FsPolicyConfigError);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -130,6 +149,55 @@ describe('Linux 沙箱 lark-cli 数据根', () => {
         expect(accessForPath(policy.rules, store + '/' + name).access).toBe(larkTransportEnabled ? 'readOnly' : 'deny');
       }
     }
+  });
+
+  it('策略层与编译层归一用户 symlink 授权，阻止别名绕过物理库 deny', () => {
+    const custom = '/data/custom/lark-cli';
+    const storeAlias = '/tmp/alias-store';
+    const siblingAlias = '/tmp/alias-sibling';
+    const okDir = '/tmp/normal-dir';
+    const okAlias = '/tmp/alias-normal';
+    const links: Record<string, string> = {
+      [storeAlias]: custom,
+      [siblingAlias]: custom + '/appsecret_cli_other.enc',
+      [okAlias]: okDir,
+    };
+    const resolveRealPath = (p: string) => links[p] ?? p;
+
+    for (const larkTransportEnabled of [true, false]) {
+      const direct = buildFsPolicy(ctx({
+        platform: 'linux', homeDir: sandboxHome, larkTransportEnabled,
+        larkCliLinuxStore: custom,
+        userPaths: { readOnly: [storeAlias, okAlias], readWrite: [siblingAlias] },
+        resolveRealPath,
+      }));
+      expect(accessForPath(direct.rules, storeAlias).access).toBe('none');
+      expect(accessForPath(direct.rules, custom).access).toBe('deny');
+      expect(accessForPath(direct.rules, okDir).access).toBe('readOnly');
+      if (!larkTransportEnabled) {
+        expect(accessForPath(direct.rules, custom + '/appsecret_cli_other.enc').access).toBe('deny');
+      }
+    }
+
+    const rawPolicy = buildFsPolicy(ctx({
+      platform: 'linux', homeDir: sandboxHome, larkTransportEnabled: true,
+      larkCliLinuxStore: custom,
+      userPaths: { readOnly: [storeAlias, siblingAlias, okAlias] },
+    }));
+    const normalizedRules = canonicalizeUserAllowRules(rawPolicy.rules, resolveRealPath);
+    expect(accessForPath(normalizedRules, storeAlias).access).toBe('none');
+    expect(accessForPath(normalizedRules, siblingAlias).access).toBe('none');
+    expect(accessForPath(normalizedRules, custom).access).toBe('deny');
+    expect(accessForPath(normalizedRules, custom + '/appsecret_cli_other.enc').access).toBe('deny');
+    expect(accessForPath(normalizedRules, okDir).access).toBe('readOnly');
+
+    const compiled = compileToBwrap(
+      { ...rawPolicy, rules: normalizedRules },
+      { emptyDir: '/tmp/empty', emptiesDir: '/tmp/empties', chdir: '/Users/u/proj' },
+    );
+    expect(compiled.args).not.toContain(storeAlias);
+    expect(compiled.args).not.toContain(siblingAlias);
+    expect(compiled.args).toContain(okDir);
   });
 });
 

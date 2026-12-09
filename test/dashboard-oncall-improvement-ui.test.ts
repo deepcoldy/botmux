@@ -401,6 +401,25 @@ it('shows target file and line number when save is blocked by sensitive_target_c
   expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('') === expected)).toBe(true);
 });
 
+it.each([false, true])('only offers the current Bot CLI when the backend marks it eligible (%s)', async botCliEligible => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+    const config = init?.method === 'PUT' ? JSON.parse(String(init.body)).config : null;
+    return Response.json({ config, botCliEligible, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const analyzer = root.findAllByType('select').find(select => select.props.value === 'isolated-cli')!;
+  expect(analyzer.findByProps({ value: 'bot-cli' }).props.disabled).toBe(!botCliEligible);
+  if (!botCliEligible) return;
+  await act(async () => analyzer.props.onChange({ currentTarget: { value: 'bot-cli' } }));
+  const save = root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallV2Save')))!;
+  await act(async () => save.props.onClick());
+  const request = fetcher.mock.calls.find(([, init]) => init?.method === 'PUT');
+  expect(JSON.parse(String(request?.[1]?.body)).config.analyzer).toEqual({ kind: 'bot-cli', scope: 'current-bot' });
+});
+
 it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to HTTP analyzer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const enabledConfig = {

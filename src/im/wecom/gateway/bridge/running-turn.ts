@@ -140,6 +140,10 @@ async function dispatchAsks(bridge: WecomBridge, task: Task, asks: AskDispatches
       message: task.message,
       save: () => bridge.save(),
       allowed: () => !bridge.halted && !task.revoked && !task.stopRequested && bridge.taskAllowed(task),
+      // An ask card is a message of its own, not a template card attached to
+      // the reply stream (stream_with_template_card): attached mid-turn, the
+      // stream stopped rendering at its last frame in the client and the card
+      // never showed, with no error from the platform (live, 2026-12-09).
       sendCard: (recipient, card) => bridge.sendCard(recipient, card),
     });
     asks.dispatched = true;

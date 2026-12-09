@@ -106,7 +106,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants } from './core/reply-target.js';
+import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -5587,6 +5587,8 @@ interface SessionData {
   /** Chat-scope quote chain — see Session.quoteTargetId in types.ts. */
   quoteTargetId?: string;
   currentReplyTarget?: { rootMessageId: string; turnId: string; updatedAt: string; quoteOnly?: boolean; substitute?: boolean };
+  /** See Session.lastCliInputTurnId in types.ts. */
+  lastCliInputTurnId?: string;
   /** Per-turn reply targets（见 Session.replyTargets in types.ts）——排队/并发轮次各自的回复锚点。 */
   replyTargets?: Record<string, { rootMessageId?: string; updatedAt: string; quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: import('./types.js').TurnParticipant[]; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } }>;
   /** Frozen per-turn reply contexts（见 Session.turnReplyContexts in types.ts）。
@@ -17779,9 +17781,17 @@ async function cmdSend(
           const { isVoiceConfigured } = await import('./services/voice/index.js');
           if (isVoiceConfigured(appId)) {
             const anchorId = (isChatScope ? s.chatId : s.rootMessageId) ?? s.chatId;
+            // source_turn_id is the session's voice summary source as this card
+            // is sent, so a click after a newer input can be told apart from
+            // the latest reply. A card sent into another session carries none:
+            // its content is not that session's reply.
+            const sourceTurnId = originSessionId === sid ? voiceSummarySourceTurnId(s) : undefined;
             voiceButton = {
               tag: 'button', text: { tag: 'plain_text', content: '🔊 语音总结' }, type: 'default',
-              behaviors: [{ type: 'callback', value: { action: 'voice_summary', session_id: sid, root_id: anchorId, lark_app_id: appId, chat_id: targetChatId } }],
+              behaviors: [{ type: 'callback', value: {
+                action: 'voice_summary', session_id: sid, root_id: anchorId, lark_app_id: appId, chat_id: targetChatId,
+                ...(sourceTurnId ? { source_turn_id: sourceTurnId } : {}),
+              } }],
             };
           }
         } catch { /* voice module/config unavailable */ }
