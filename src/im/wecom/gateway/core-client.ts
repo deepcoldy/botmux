@@ -89,7 +89,7 @@ export class WecomHttpCore implements WecomCore {
     return response.ok ? response.asks ?? [] : [];
   }
 
-  async answerAsk(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string }> {
+  async answerAsk(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }> {
     return await this.json(nativeGatewayAskCallbackPath(sessionId), body) as any;
   }
 

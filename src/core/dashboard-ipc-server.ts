@@ -12,7 +12,7 @@ import { terminalSessionSuspended } from './terminal-wake-policy.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
-import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
+import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, nativeGatewaySettledAnswers, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
   NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
@@ -9789,7 +9789,8 @@ ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.asks, async (req, res, params) =>
   const current = currentNativeGatewayAskOrigin(params.sessionId, origin?.turnId ?? '');
   if (!current) return jsonRes(res, 409, { ok: false, error: 'stale_execution' });
   const outcome = nativeGatewayAskDecision(body, current.origin, current.appId, current.chatId);
-  const response: NativeGatewayAskCallbackResponse = { ok: true, outcome };
+  const answers = outcome === 'accepted' && body.action !== 'delivered' ? nativeGatewaySettledAnswers(body.askId) : undefined;
+  const response: NativeGatewayAskCallbackResponse = { ok: true, outcome, ...(answers ? { answers } : {}) };
   return jsonRes(res, 200, response);
 });
 

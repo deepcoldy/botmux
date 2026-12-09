@@ -487,8 +487,13 @@ describe('native gateway & WeCom core IPC routes', () => {
     });
     const asks = await core.asks!('session', 'turn');
     expect(asks).toHaveLength(1);
-    expect(await core.answerAsk!('session', { action: 'toggle', askId: asks[0].ask.askId, nonce: asks[0].ask.nonce, by: 'alice', questionIndex: 0, key: 'yes', origin: asks[0].origin })).toMatchObject({ ok: true });
-    expect(await core.answerAsk!('session', { action: 'submit', askId: asks[0].ask.askId, nonce: asks[0].ask.nonce, by: 'alice', origin: asks[0].origin })).toMatchObject({ ok: true });
+    const toggled = await core.answerAsk!('session', { action: 'toggle', askId: asks[0].ask.askId, nonce: asks[0].ask.nonce, by: 'alice', questionIndex: 0, key: 'yes', origin: asks[0].origin });
+    expect(toggled).toMatchObject({ ok: true, outcome: 'toggled' });
+    expect(toggled.answers).toBeUndefined();
+    // Mutation: leaving the settled answer out of the accepted response turns this red.
+    // A submit takes the shared draft: the response says which answer it settled.
+    expect(await core.answerAsk!('session', { action: 'submit', askId: asks[0].ask.askId, nonce: asks[0].ask.nonce, by: 'alice', origin: asks[0].origin }))
+      .toMatchObject({ ok: true, outcome: 'accepted', answers: [['yes']] });
     expect(await result).toMatchObject({ kind: 'answered', by: 'alice', answers: [['yes']] });
 
     // Once its result is in, the turn is no longer running: no progress, no asks.

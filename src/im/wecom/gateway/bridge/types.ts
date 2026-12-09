@@ -40,7 +40,7 @@ export interface BridgeTransport {
 
 export interface WecomCore {
   asks?(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;
-  answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string }>;
+  answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }>;
   trigger(request: TriggerRequest): Promise<TriggerResponse>;
   result(sessionId: string, triggerId: string): Promise<TriggerResponse>;
   interrupt(sessionId: string, triggerId: string): Promise<void>;

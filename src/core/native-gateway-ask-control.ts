@@ -104,6 +104,16 @@ export function nativeGatewayAskDecision(
   });
 }
 
+/**
+ * The answer an ask was settled with, for the response to the callback that
+ * settled it: a `submit` takes the shared draft as the core holds it at that
+ * moment, which the gateway has no other way to know.
+ */
+export function nativeGatewaySettledAnswers(askId: unknown): string[][] | undefined {
+  const result = typeof askId === 'string' ? getAskSnapshot(askId)?.result : undefined;
+  return result?.kind === 'answered' ? result.answers.map(keys => [...keys]) : undefined;
+}
+
 /** The live-session fields the gateway's own poll reads. */
 export type NativeGatewayAskLiveSession =
   Parameters<typeof projectCoreOnlyProgress>[0] & Pick<DaemonSession, 'managedTurnOrigin'>;

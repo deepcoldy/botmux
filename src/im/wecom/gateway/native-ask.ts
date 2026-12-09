@@ -6,7 +6,7 @@ import { wecomNoticeCard } from './presentation.js';
 
 export interface NativeAskCore {
   asks(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;
-  answerAsk(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string }>;
+  answerAsk(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }>;
 }
 
 interface AskReceipt {
@@ -78,7 +78,7 @@ async function answerOrStale(
   core: NativeAskCore,
   sessionId: string,
   body: NativeGatewayAskCallback,
-): Promise<{ outcome: string } | 'stale'> {
+): Promise<AskAnswer> {
   try {
     return await core.answerAsk(sessionId, body);
   } catch (error) {
@@ -359,19 +359,10 @@ export async function wecomAskCardEvent(ctx: {
     // Commit the core's current draft atomically with `submit`: a gateway
     // read-then-`choose` could interleave with a concurrent toggle and overwrite
     // it with a stale snapshot. The draft is what the broker validates and
-    // settles, so the CLI always gets one consistent answer. A best-effort read
-    // only keeps the answer card's labels fresh; its failure must not block the
-    // atomic commit.
-    let displaySelections = ask.questions.map((_, index) => [...(ask.selections?.[index] ?? [])]);
-    try {
-      const fresh = (await ctx.core.asks(snapshot.origin.sessionId, snapshot.origin.turnId))
-        .find(item => item.ask.askId === ask.askId);
-      if (fresh) {
-        row.snapshot = fresh;
-        displaySelections = fresh.ask.questions.map((_, index) => [...(fresh.ask.selections?.[index] ?? [])]);
-      }
-    } catch { /* display falls back to the last snapshot; commit is independent */ }
-    return settleAskClick(ctx, row, await answer({ action: 'submit' }), displaySelections);
+    // settles, so the CLI always gets one consistent answer — and the core
+    // returns that answer, so the card shows it too (a read before the submit
+    // can miss a toggle landing in between, or fail).
+    return settleAskClick(ctx, row, await answer({ action: 'submit' }));
   }
   return true;
 }
@@ -394,12 +385,14 @@ function votedSelections(
   return [keys];
 }
 
-type AskAnswer = { outcome: string } | 'stale';
+/** The core's word on an answer (with the answer it settled, once accepted), or 'stale' for a 409 stale_execution. */
+type AskAnswer = { outcome: string; answers?: string[][] } | 'stale';
 
 /**
- * Show on the clicked card what the core made of the click. `submitted`: the
- * whole answer a `choose` sent (it is the answer the core keeps when it
- * accepts). `votePrompt`: the click came from a vote card with this question.
+ * Show on the clicked card what the core made of the click. An accepted answer
+ * is shown as the core settled it; `submitted` (the whole answer a `choose`
+ * sent) stands in for a core that does not return it. `votePrompt`: the click
+ * came from a vote card with this question.
  */
 async function settleAskClick(
   ctx: Parameters<typeof wecomAskCardEvent>[0],
@@ -416,7 +409,7 @@ async function settleAskClick(
   }
   const outcome = result.outcome;
   if (outcome === 'accepted') {
-    row.answer = (submitted ?? []).map(keys => [...keys]);
+    row.answer = (result.answers ?? submitted ?? ask.selections ?? []).map(keys => [...keys]);
     row.answerEveryoneConfirmed = false;
     ctx.save();
     // The answer is settled in core; the group card is best-effort. A failed
@@ -440,10 +433,12 @@ async function settleAskClick(
       : wecomNoticeCard(event.taskId, '这个提问已经回答过了', '以最先提交的答案为准。'));
     return true;
   }
+  // The draft was empty when the core asked for this confirmation: the card
+  // shows nothing ticked, whatever the gateway's copy last held.
   if (outcome === 'needs_empty_confirm') {
     await ctx.update(votePrompt !== undefined
       ? voteEmptyConfirmCard(event.taskId, votePrompt)
-      : buildWecomAskCard(row.snapshot, 0, true));
+      : buildWecomAskCard({ ...row.snapshot, ask: { ...ask, selections: ask.questions.map(() => []) } }, 0, true));
     return true;
   }
   // A toggle, or an answer not taken: show the ask as the core holds it now.

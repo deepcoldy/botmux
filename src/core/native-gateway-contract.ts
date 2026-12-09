@@ -264,6 +264,8 @@ export type NativeGatewayAskCallback = {
 export interface NativeGatewayAskCallbackResponse {
   ok: true;
   outcome: string;
+  /** `accepted` answer: the answer the ask was settled with (a `submit` takes the shared draft, which the gateway cannot see at that moment). */
+  answers?: string[][];
 }
 
 /**

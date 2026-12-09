@@ -6,7 +6,7 @@ import { WecomBridge, type WecomCore } from '../src/im/wecom/gateway/bridge.js';
 import { WecomHttpCore } from '../src/im/wecom/gateway/core-client.js';
 import { _resetForTest, setCardDispatcher, registerAsk, listPendingAsks, submitAsk } from '../src/core/ask-broker.js';
 import { createNativeGatewayAskDispatcher } from '../src/core/native-gateway-ask-dispatch.js';
-import { nativeGatewayAskDecision, nativeGatewayAskSnapshots, type NativeGatewayAskOrigin } from '../src/core/native-gateway-ask-control.js';
+import { nativeGatewayAskDecision, nativeGatewayAskSnapshots, nativeGatewaySettledAnswers, type NativeGatewayAskOrigin } from '../src/core/native-gateway-ask-control.js';
 import { dispatchWecomAsks, wecomAskCardEvent, wecomAskText, buildWecomAskCard, type NativeAskState, type NativeAskCore } from '../src/im/wecom/gateway/native-ask.js';
 import type { WecomCardEvent, WecomInboundMessage, WecomTemplateCard } from '../src/im/wecom/protocol/types.js';
 import type { WecomBridgePolicy } from '../src/im/wecom/gateway/bridge/types.js';
@@ -17,13 +17,15 @@ const message:WecomInboundMessage={messageId:'m',userId:'alice',conversationId:'
 const questions=[{prompt:'Choose environment',multiSelect:true,options:[{key:'linux',label:'Linux'},{key:'mac',label:'macOS'}]},{prompt:'Choose action',multiSelect:false,options:[{key:'build',label:'Build'},{key:'test',label:'Test'}]}];
 const register=(extra:Record<string,unknown>={})=>registerAsk({sessionId:'session',larkAppId:'local_bot',chatId:'http:test',rootMessageId:null,questions,timeoutMs:10000,nativeGatewayOrigin:origin,...extra});
 const event=(taskId:string,key:string,extra:Partial<WecomCardEvent>={}):WecomCardEvent=>({messageId:`event-${key}`,botId:'bot',userId:'alice',conversationId:'alice',chatType:'single',requestId:'callback',taskId,eventKey:key,receivedAt:Date.now(),...extra});
+/** The core's ask-answer route: the decision, and the settled answer once accepted (dashboard-ipc-server.ts). */
+const routeAnswer=(body:Record<string,unknown>)=>{const outcome=nativeGatewayAskDecision(body,origin,'local_bot','http:test');const answers=outcome==='accepted'&&body.action!=='delivered'?nativeGatewaySettledAnswers(body.askId):undefined;return {outcome,...(answers?{answers}:{})};};
 /** Whether a card still lets anyone answer: options to tick, or a button that acts on the ask. */
 const offersChoices=(card:WecomTemplateCard)=>!!card.checkbox||(card.button_list??[]).some(button=>button.key.startsWith('ask:'));
 beforeEach(()=>{vi.useFakeTimers();_resetForTest();setCardDispatcher(createNativeGatewayAskDispatcher());});
 afterEach(()=>{_resetForTest();vi.useRealTimers();});
 function setup(){
  const state:NativeAskState={},cards:Array<[string,WecomTemplateCard]>=[],updates:WecomTemplateCard[]=[],forEveryone:boolean[]=[];
- const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_sid,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+ const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_sid,body)=>routeAnswer(body)};
  const sendCard=async(recipient:string,card:WecomTemplateCard)=>{cards.push([recipient,card]);};
  const dispatch=()=>dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message,sendCard,save(){},allowed:()=>true});
  const click=(key:string,extra:Partial<WecomCardEvent>={})=>wecomAskCardEvent({state,core,event:event(cards[0][1].task_id,key,extra),save(){},allowed:user=>user==='alice',update:async(card,options)=>{updates.push(card);forEveryone.push(options?.everyone===true);}});
@@ -162,7 +164,7 @@ describe('a vote card submits its whole answer at once', () => {
   const wait=()=>latencyMs?new Promise(resolve=>setTimeout(resolve,latencyMs)):Promise.resolve();
   const core:NativeAskCore={
    asks:async()=>{await wait();return nativeGatewayAskSnapshots(origin,'local_bot','http:test');},
-   answerAsk:async(_sid,body)=>{await wait();return {outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')};},
+   answerAsk:async(_sid,body)=>{await wait();return routeAnswer(body);},
   };
   const dispatch=()=>dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:group,sendCard:async(_to,card)=>{cards.push(card);},save(){},allowed:()=>true});
   const click=(user:string,key:string,options:{ids?:string[];questionKey?:string;messageId?:string}={})=>{
@@ -270,7 +272,7 @@ describe('a vote card submits its whole answer at once', () => {
 describe('button-card submit commits the atomic draft', () => {
  const group={...message,conversationId:'g',chatType:'group' as const};
  function coreWith(asks: NativeAskCore['asks']): NativeAskCore {
-  return {asks,answerAsk:async(_sid,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+  return {asks,answerAsk:async(_sid,body)=>routeAnswer(body)};
  }
  it('commits the toggled draft even when the post-toggle snapshot refresh failed',async()=>{
   const options=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
@@ -289,24 +291,6 @@ describe('button-card submit commits the atomic draft', () => {
   await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async(card,o)=>{updates.push({card,everyone:o?.everyone===true});}});
   expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
  });
- it('commits the atomic draft even when the best-effort display refresh fails',async()=>{
-  const options=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
-  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options,defaultSelectedKeys:['k0']}]});
-  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const broadcasts:boolean[]=[];
-  let refreshDown=false;
-  const core:NativeAskCore=coreWith(async()=>{
-   if(refreshDown)throw new Error('refresh down');
-   return nativeGatewayAskSnapshots(origin,'local_bot','http:test');
-  }) as NativeAskCore;
-  await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:group,sendCard:async(_r,card)=>{cards.push(card);},save(){},allowed:()=>true});
-  const taskId=cards[0]!.task_id;
-  refreshDown=true;
-  await wecomAskCardEvent({state,core,event:event(taskId,'ask:toggle:0:1',{messageId:'toggle-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}}).catch(()=>{});
-  await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async(_card,o)=>{broadcasts.push(o?.everyone===true);}});
-  // The commit is the atomic draft submit, independent of the failed display read.
-  expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
-  expect(broadcasts.at(-1)).toBe(true);
- });
 });
 
 // Review: after an answer is accepted, a late callback of the same card (a new
@@ -315,7 +299,7 @@ describe('a late callback after acceptance', () => {
  it('shows the recorded answer to the late clicker instead of broadcasting invalidation',async()=>{
   const result=register({questions:[questions[0]]});
   const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const updates:Array<{card:WecomTemplateCard;everyone:boolean}>=[];
-  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_sid,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_sid,body)=>routeAnswer(body)};
   const current=vi.fn(()=>true);
   await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,card)=>{cards.push(card);},save(){},allowed:()=>true});
   const taskId=cards[0]!.task_id;
@@ -333,39 +317,76 @@ describe('a late callback after acceptance', () => {
  });
 });
 
-// Review R2: a submit must commit the core's atomic draft, not a snapshot read
-// before a concurrent toggle (GET-then-choose could overwrite the toggle).
-describe('concurrent submit and toggle', () => {
- it('a toggle landing during the submit display read is not overwritten by a stale snapshot',async()=>{
-  const options=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
-  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options,defaultSelectedKeys:['k0']}]});
-  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];
-  let arm=false,captured=false;
-  let enterGate:()=>void=()=>{};const entered=new Promise<void>(r=>{enterGate=r;});
-  let releaseGate:()=>void=()=>{};const released=new Promise<void>(r=>{releaseGate=r;});
-  const answerBodies: Array<Record<string,unknown>>=[];
+// A button card builds its answer in the core's shared draft, toggle by
+// toggle; submitting it is one request to the core, which settles the draft as
+// it is then and says which answer that was.
+describe('a button card answers with the core\u2019s draft', () => {
+ const many=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
+ const twoMultiple=[{prompt:'Pick A',multiSelect:true,options:[{key:'a',label:'Alpha'},{key:'b',label:'Beta'}]},{prompt:'Pick B',multiSelect:true,options:[{key:'c',label:'Gamma'},{key:'d',label:'Delta'}]}];
+ function fixture(){
+  const state:NativeAskState={},cards:WecomTemplateCard[]=[],updates:Array<{card:WecomTemplateCard;everyone:boolean}>=[];
+  let asksFailing=false;let beforeAnswer:((body:Record<string,unknown>)=>void)|undefined;
   const core:NativeAskCore={
-   asks:async()=>{
-    if(arm&&!captured){captured=true;enterGate();const snap=await nativeGatewayAskSnapshots(origin,'local_bot','http:test');await released;return snap;}
-    return nativeGatewayAskSnapshots(origin,'local_bot','http:test');
-   },
-   answerAsk:async(_s,body)=>{answerBodies.push(body as Record<string,unknown>);return {outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')};},
+   asks:async()=>{if(asksFailing)throw new Error('core unreachable');return nativeGatewayAskSnapshots(origin,'local_bot','http:test');},
+   answerAsk:async(_sid,body)=>{beforeAnswer?.(body);return routeAnswer(body);},
   };
-  await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,c)=>{cards.push(c);},save(){},allowed:()=>true});
-  const taskId=cards[0]!.task_id;
-  arm=true;
-  const submitP=wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
-  await entered;
-  // The display read is parked on the k0 snapshot; a toggle commits k1 meanwhile.
-  await wecomAskCardEvent({state,core,event:event(taskId,'ask:toggle:0:1',{messageId:'toggle',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
-  expect(listPendingAsks()[0]!.selections).toEqual([['k1']]);
-  releaseGate();
-  await submitP;
+  const dispatch=()=>dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_to,card)=>{cards.push(card);},save(){},allowed:()=>true});
+  const click=(user:string,key:string,messageId:string)=>wecomAskCardEvent({state,core,event:event(cards[0]!.task_id,key,{userId:user,conversationId:'g',chatType:'group',messageId}),save(){},allowed:()=>true,
+   update:async(card,o)=>{updates.push({card,everyone:o?.everyone===true});}});
+  return {cards,updates,dispatch,click,readsDown:(down:boolean)=>{asksFailing=down;},beforeAnswer:(hook:(body:Record<string,unknown>)=>void)=>{beforeAnswer=hook;}};
+ }
+ const text=(card:WecomTemplateCard)=>JSON.stringify(card);
+ // Mutation: building the answer from a read of the core followed by a
+ // separate choose (or from the gateway's copy) turns this red.
+ it('a toggle the core takes just before the submit is part of the answer, and the card shows the answer settled',async()=>{
+  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options:many,defaultSelectedKeys:['k0']}]});
+  const f=fixture();await f.dispatch();
+  // Another person's toggle lands at the core right before this submit is decided.
+  f.beforeAnswer(body=>{
+   if(body.action==='toggle')return;
+   f.beforeAnswer(()=>{});
+   const ask=listPendingAsks()[0]!;
+   expect(nativeGatewayAskDecision({action:'toggle',askId:ask.askId,nonce:ask.nonce,by:'bob',origin,questionIndex:0,key:'k1'},origin,'local_bot','http:test')).toBe('toggled');
+  });
+  await f.click('alice','ask:submit','submit');
   expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
-  // The commit is the atomic draft submit, not an explicit stale choose.
-  const submitBody=answerBodies.find(b=>b.action==='submit');
-  expect(submitBody).toBeDefined();
-  expect(submitBody!.selections).toBeUndefined();
+  expect(text(f.updates.at(-1)!.card)).toContain('Option 1');
+  expect(text(f.updates.at(-1)!.card)).not.toContain('Option 0');
+ });
+ // Mutation: showing the gateway's copy of the draft instead of the answer the core settled turns this red.
+ it('submits without reading the core back first: a toggle the core took is answered and shown, though the reads fail',async()=>{
+  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options:many,defaultSelectedKeys:['k0']}]});
+  const f=fixture();await f.dispatch();
+  f.readsDown(true);
+  await expect(f.click('alice','ask:toggle:0:1','toggle')).rejects.toThrow();
+  await f.click('alice','ask:submit','submit');
+  expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
+  expect(f.updates.at(-1)!.everyone).toBe(true);
+  expect(text(f.updates.at(-1)!.card)).toContain('Option 1');
+  expect(text(f.updates.at(-1)!.card)).not.toContain('Option 0');
+ });
+ // Mutation: confirming with the draft instead of an empty answer turns this red.
+ it('confirming the empty answer answers nothing, whatever was ticked since',async()=>{
+  const result=register({questions:twoMultiple});const f=fixture();await f.dispatch();
+  await f.click('alice','ask:submit','submit-empty');
+  expect(listPendingAsks()).toHaveLength(1);
+  await f.click('bob','ask:toggle:0:0','bob-ticks');
+  expect(listPendingAsks()[0]!.selections).toEqual([['a'],[]]);
+  await f.click('alice','ask:confirm','confirm');
+  expect(await result).toMatchObject({kind:'answered',answers:[[],[]]});
+  expect(text(f.updates.at(-1)!.card)).not.toContain('Alpha');
+ });
+ // Mutation: drawing the confirmation from the gateway's copy turns this red.
+ it('the empty-answer confirmation shows nothing ticked, though the gateway\u2019s copy still had a tick',async()=>{
+  register({questions:[{...twoMultiple[0]!,defaultSelectedKeys:['a']},twoMultiple[1]!]});const f=fixture();await f.dispatch();
+  expect(text(f.cards[0]!)).toContain('✓');
+  f.readsDown(true);
+  await expect(f.click('alice','ask:toggle:0:0','untick')).rejects.toThrow();
+  f.readsDown(false);
+  await f.click('alice','ask:submit','submit-empty');
+  const confirm=f.updates.at(-1)!.card;
+  expect(confirm.button_list?.some(button=>button.key==='ask:confirm')).toBe(true);
+  expect(text(confirm)).not.toContain('✓');
  });
 });
 
@@ -376,7 +397,7 @@ describe('the empty-answer confirmation stays empty', () => {
   const qs=[{prompt:'a',multiSelect:true,options:[{key:'a',label:'A'}]},{prompt:'b',multiSelect:true,options:[{key:'b',label:'B'}]}];
   const result=register({questions:qs});
   const state:NativeAskState={};const cards:WecomTemplateCard[]=[];
-  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_s,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_s,body)=>routeAnswer(body)};
   await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,c)=>{cards.push(c);},save(){},allowed:()=>true});
   const taskId=cards[0]!.task_id;
   await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'s1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
@@ -393,7 +414,7 @@ describe('a failed everyone answer update is replayed', () => {
   const result=register({questions:[questions[0]]});
   const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const broadcasts:boolean[]=[];
   let failFirst=true;
-  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_s,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_s,body)=>routeAnswer(body)};
   const update=async(_card:WecomTemplateCard,o?:{everyone?:boolean})=>{const everyone=o?.everyone===true;broadcasts.push(everyone);if(everyone&&failFirst){failFirst=false;throw new Error('platform rejected');}};
   await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,c)=>{cards.push(c);},save(){},allowed:()=>true});
   const taskId=cards[0]!.task_id;
@@ -405,6 +426,9 @@ describe('a failed everyone answer update is replayed', () => {
   await wecomAskCardEvent({state,core,current:()=>false,event:event(taskId,'ask:vote',{messageId:'v2',conversationId:'g',chatType:'group',...vote}),save(){},allowed:()=>true,update});
   expect(row.answerEveryoneConfirmed).toBe(true);
   expect(broadcasts).toEqual([true,true]);
+  // Shown to everyone once: later clicks go to the clicker alone.
+  await wecomAskCardEvent({state,core,current:()=>false,event:event(taskId,'ask:vote',{messageId:'v3',userId:'bob',conversationId:'g',chatType:'group',...vote}),save(){},allowed:()=>true,update});
+  expect(broadcasts).toEqual([true,true,false]);
  });
 });
 
