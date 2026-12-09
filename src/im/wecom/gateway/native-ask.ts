@@ -17,7 +17,11 @@ interface AskReceipt {
   chatType: 'single' | 'group';
   status: 'sending' | 'sent' | 'uncertain';
   eventIds: Record<string, true>;
-  /** The answer a click on this card got accepted, so a later click on it shows that answer again. */
+  /**
+   * The answer a click on this card got accepted, so a later click on it shows
+   * that answer again. `[]` when the core did not say which answer it settled
+   * (a core older than the gateway): the card then claims no choice.
+   */
   answer?: string[][];
   /** Whether the everyone-visible "answer submitted" card update was confirmed by the platform. */
   answerEveryoneConfirmed?: boolean;
@@ -60,6 +64,11 @@ function answeredAskCard(
   ask: NativeGatewayAskSnapshot['ask'],
   selections: ReadonlyArray<ReadonlyArray<string>>,
 ): WecomTemplateCard {
+  // An answer not known to the gateway names the questions and nothing chosen.
+  if (selections.length !== ask.questions.length) {
+    const prompts = ask.questions.map((question, index) => `${ask.questions.length > 1 ? `${index + 1}. ` : ''}${question.prompt}`);
+    return wecomNoticeCard(taskId, '答案已提交', prompts.join('\n').slice(0, 2000), '已提交');
+  }
   const lines = ask.questions.map((question, index) => {
     const labels = question.options
       .filter(option => selections[index]?.includes(option.key))
@@ -391,8 +400,10 @@ type AskAnswer = { outcome: string; answers?: string[][] } | 'stale';
 /**
  * Show on the clicked card what the core made of the click. An accepted answer
  * is shown as the core settled it; `submitted` (the whole answer a `choose`
- * sent) stands in for a core that does not return it. `votePrompt`: the click
- * came from a vote card with this question.
+ * sent, which is what the core keeps when it accepts) stands in for a core
+ * that does not return it. A `submit` of the draft has no such stand-in: the
+ * gateway's copy of the draft may be stale, so the card claims no choice.
+ * `votePrompt`: the click came from a vote card with this question.
  */
 async function settleAskClick(
   ctx: Parameters<typeof wecomAskCardEvent>[0],
@@ -409,7 +420,7 @@ async function settleAskClick(
   }
   const outcome = result.outcome;
   if (outcome === 'accepted') {
-    row.answer = (result.answers ?? submitted ?? ask.selections ?? []).map(keys => [...keys]);
+    row.answer = (result.answers ?? submitted ?? []).map(keys => [...keys]);
     row.answerEveryoneConfirmed = false;
     ctx.save();
     // The answer is settled in core; the group card is best-effort. A failed

@@ -325,15 +325,15 @@ describe('a button card answers with the core\u2019s draft', () => {
  const twoMultiple=[{prompt:'Pick A',multiSelect:true,options:[{key:'a',label:'Alpha'},{key:'b',label:'Beta'}]},{prompt:'Pick B',multiSelect:true,options:[{key:'c',label:'Gamma'},{key:'d',label:'Delta'}]}];
  function fixture(){
   const state:NativeAskState={},cards:WecomTemplateCard[]=[],updates:Array<{card:WecomTemplateCard;everyone:boolean}>=[];
-  let asksFailing=false;let beforeAnswer:((body:Record<string,unknown>)=>void)|undefined;
+  let asksFailing=false,saysAnswer=true;let beforeAnswer:((body:Record<string,unknown>)=>void)|undefined;
   const core:NativeAskCore={
    asks:async()=>{if(asksFailing)throw new Error('core unreachable');return nativeGatewayAskSnapshots(origin,'local_bot','http:test');},
-   answerAsk:async(_sid,body)=>{beforeAnswer?.(body);return routeAnswer(body);},
+   answerAsk:async(_sid,body)=>{beforeAnswer?.(body);const routed=routeAnswer(body);return saysAnswer?routed:{outcome:routed.outcome};},
   };
   const dispatch=()=>dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_to,card)=>{cards.push(card);},save(){},allowed:()=>true});
   const click=(user:string,key:string,messageId:string)=>wecomAskCardEvent({state,core,event:event(cards[0]!.task_id,key,{userId:user,conversationId:'g',chatType:'group',messageId}),save(){},allowed:()=>true,
    update:async(card,o)=>{updates.push({card,everyone:o?.everyone===true});}});
-  return {cards,updates,dispatch,click,readsDown:(down:boolean)=>{asksFailing=down;},beforeAnswer:(hook:(body:Record<string,unknown>)=>void)=>{beforeAnswer=hook;}};
+  return {cards,updates,dispatch,click,readsDown:(down:boolean)=>{asksFailing=down;},olderCore:()=>{saysAnswer=false;},beforeAnswer:(hook:(body:Record<string,unknown>)=>void)=>{beforeAnswer=hook;}};
  }
  const text=(card:WecomTemplateCard)=>JSON.stringify(card);
  // Mutation: building the answer from a read of the core followed by a
@@ -364,6 +364,25 @@ describe('a button card answers with the core\u2019s draft', () => {
   expect(f.updates.at(-1)!.everyone).toBe(true);
   expect(text(f.updates.at(-1)!.card)).toContain('Option 1');
   expect(text(f.updates.at(-1)!.card)).not.toContain('Option 0');
+ });
+ // A core older than the gateway accepts without saying which answer it settled.
+ // Mutation: falling back to the gateway's copy of the draft turns this red.
+ it('a core that does not say which answer it settled gets an answer card that claims no choice',async()=>{
+  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options:many,defaultSelectedKeys:['k0']}]});
+  const f=fixture();await f.dispatch();f.olderCore();
+  // The gateway's copy keeps k0: the read after the toggle to k1 failed.
+  f.readsDown(true);
+  await expect(f.click('alice','ask:toggle:0:1','toggle')).rejects.toThrow();
+  await f.click('alice','ask:submit','submit');
+  expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
+  const answered=f.updates.at(-1)!;
+  expect(answered.everyone).toBe(true);
+  expect(offersChoices(answered.card)).toBe(false);
+  expect(text(answered.card)).toContain('Pick one');
+  // Not the cached k0, not k1 either, and not "nothing chosen": no claim at all.
+  expect(text(answered.card)).not.toContain('Option 0');
+  expect(text(answered.card)).not.toContain('Option 1');
+  expect(text(answered.card)).not.toContain('已选');
  });
  // Mutation: confirming with the draft instead of an empty answer turns this red.
  it('confirming the empty answer answers nothing, whatever was ticked since',async()=>{
@@ -448,7 +467,7 @@ describe('an ask card sent by the gateway bridge', () => {
       result: vi.fn(async () => ({ ok: true, state: 'running' as const })),
       interrupt: vi.fn(async () => {}),
       asks: async () => nativeGatewayAskSnapshots(origin, 'local_bot', 'http:test'),
-      answerAsk: async (_sid, body) => ({ outcome: nativeGatewayAskDecision(body, origin, 'local_bot', 'http:test') }),
+      answerAsk: async (_sid, body) => routeAnswer(body),
     };
     const transport = {
       reply: vi.fn(async (_message: WecomInboundMessage, _text: string, _options?: { streamId?: string; finish?: boolean }) => {}),
@@ -488,7 +507,7 @@ describe('answering an ask that can no longer be answered, through the gateway b
     const answerRoute = vi.fn(async (_url: unknown, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       if (body.action === 'delivered' || route.mode === 'live') {
-        return Response.json({ ok: true, outcome: nativeGatewayAskDecision(body, origin, 'local_bot', 'http:test') });
+        return Response.json({ ok: true, ...routeAnswer(body) });
       }
       if (route.mode === 'stale409') {
         return Response.json({ ok: false, error: 'stale_execution' }, { status: 409 });
