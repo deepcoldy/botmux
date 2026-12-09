@@ -575,7 +575,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
@@ -12954,6 +12954,7 @@ const codexAppPendingDaemonAcks = new Map<string, {
   timer: NodeJS.Timeout;
 }>();
 let codexAppCompletionAwaitingFinal = false;
+let codexAppSteeredRateLimitCapture: { nativeTurnId: string; turnId: string; dispatchAttempt?: number } | undefined;
 let codexAppControlBootstrapPathForSpawn: string | undefined;
 let codexAppControlStateValue: CodexAppControlState | undefined;
 let codexAppControlProven = false;
@@ -13012,6 +13013,7 @@ async function waitForCodexAppEngineRoot(
 /** Authentication proves identity, not app-server readiness. These become true
  * only after the active generation publishes a valid signed state marker. */
 let codexAppSignedStateObserved = false;
+let codexAppRunnerEmitsTerminalRateLimit = false;
 let codexAppInputReady = false;
 let codexAppControlFatal = false;
 let codexAppControlPersistentGeneration = false;
@@ -14151,36 +14153,13 @@ function codexAppLivenessStatus(base: RuntimeScreenStatus, nowMs = Date.now()): 
   return liveness.active && base === 'idle' ? 'working' : base;
 }
 
-/**
- * True when this CLI has an authoritative STRUCTURED rate-limit signal that is
- * actually PUBLISHED as a `limited` screen_update. Two families qualify: the
- * Claude family, whose `bridgeIngest → maybeEmitStructuredRateLimit()` reads the
- * transcript's `error:"rate_limit"` record; and codex, whose
- * `maybeEmitCodexStructuredRateLimit()` reads the rollout's `codex_rate_limited`
- * terminal (`isCodexRateLimitEvent`). For those CLIs the screen-text `rate`
- * heuristic is not just redundant but harmful: the model's own output or a dev
- * editing rate-limit code/tests puts phrases like "429 Too Many Requests" /
- * "exceeded retry limit" on screen, which the scraper cannot distinguish from a
- * real limit. So we suppress the screen-scan `rate` verdict and let the
- * structured path be the sole authority. `usage` (quota "hit your limit …") is
- * never suppressed on screen; for codex it is ALSO structured (a
- * `usage_limit_exceeded` terminal, including a collaboration sub-agent's),
- * because the screen scan is muted while the CLI is still working.
- *
- * Gate on the two capability fields (`claudeDataDir` for the Claude family;
- * `emitsStructuredRateLimit` for codex), NOT on `reliableTurnTerminal`. The
- * structured rate-limit EMIT only exists where those fields are set: codex's
- * emit runs under the `structuredBridgeIs('codex')` gate, so among the
- * codexBridgeQueue CLIs only codex carries the flag. The rest (grok / traex /
- * pi / hermes / mtr / cursor) map an `error` terminal to a failed/ambiguous
- * receipt but publish NO `limited` state — suppressing their screen `rate`
- * verdict would silently drop the Dashboard「需要你」signal + backoff on a real
- * 429. Most set `reliableTurnTerminal`, so gating on that flag would wrongly
- * suppress them; gating on the explicit capability fields keeps the split
- * exact. (A future structured rate-limit emit for another CLI just sets its
- * `emitsStructuredRateLimit`.)
- */
+/** Screen rate heuristics are only for adapters without a structured signal.
+ * Account quota banners remain eligible for every adapter. */
 function structuredRateLimitAuthoritative(): boolean {
+  // A surviving runner keeps its original protocol after the worker upgrades.
+  if (isCodexAppCliId(lastInitConfig?.cliId) && codexAppSignedStateObserved) {
+    return codexAppRunnerEmitsTerminalRateLimit;
+  }
   return isStructuredRateLimitAuthoritative(cliAdapter);
 }
 
@@ -33163,6 +33142,7 @@ async function handleTrustedCodexAppMarker(
     }
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
+    codexAppRunnerEmitsTerminalRateLimit = payload.emitsTerminalRateLimit === true;
     codexAppSignedStateObserved = true;
     codexAppInputReady = true;
     codexAppProofDeadline.clear();
@@ -33442,6 +33422,25 @@ async function handleTrustedCodexAppMarker(
       }
     }
 
+    // The real final can belong to the last steered input while capture still
+    // belongs to an earlier member. An unrelated capture change ends that proof.
+    const ownsCapture = turnId === currentBotmuxTurnId && dispatchAttempt === currentBotmuxDispatchAttempt;
+    const steerCapture = codexAppSteeredRateLimitCapture;
+    const ownsSteeredCapture = steerCapture !== undefined && steerCapture.nativeTurnId === nativeTurnId
+      && steerCapture.turnId === currentBotmuxTurnId
+      && steerCapture.dispatchAttempt === currentBotmuxDispatchAttempt;
+    const nativeRateLimit = isCodexAppCliId(lastInitConfig?.cliId) && !isSuperseded
+      && payload.errorCode === CODEX_RATE_LIMIT_ERROR_CODE
+      ? structuredRateLimitState(finalContent, new Date(completedAtMs)) : undefined;
+    if (nativeRateLimit && (ownsCapture || ownsSteeredCapture)) {
+      const usageLimit: CliUsageLimitState = { ...nativeRateLimit, source: 'codex-app-terminal' };
+      usageLimitTracker.noteStructuredLimit(usageLimit);
+      send({
+        type: 'screen_update', status: 'limited', content: currentUsageLimitSnapshot(), usageLimit,
+        structuredNativeGatewayLimit: true, ...backgroundWaitPayload(), turnId, dispatchAttempt,
+        ...(ownsSteeredCapture && codexAppDispatchId ? { codexAppSteerDispatchId: codexAppDispatchId } : {}),
+      });
+    }
     if (codexAppDispatchId) {
       if (!control || codexAppDispatchHandle === undefined) return false;
       const requestId = randomBytes(16).toString('hex');
@@ -33467,6 +33466,7 @@ async function handleTrustedCodexAppMarker(
         ...(outcome.status === 'failed' ? {
           turnFailed: true,
           turnFailureCode: outcome.errorCode,
+          ...(nativeRateLimit ? { codexAppRateLimitRetryLabel: nativeRateLimit.retryLabel } : {}),
           turnFailureNotice: deliverableContent,
         } : {}),
         codexAppSettlement: {
@@ -33531,6 +33531,7 @@ async function handleTrustedCodexAppMarker(
         ...(outcome.status === 'failed' ? {
           turnFailed: true,
           turnFailureCode: outcome.errorCode,
+          ...(nativeRateLimit ? { codexAppRateLimitRetryLabel: nativeRateLimit.retryLabel } : {}),
           turnFailureNotice: deliverableContent,
         } : {}),
       });
@@ -33558,6 +33559,9 @@ async function handleTrustedCodexAppMarker(
     // or fallback commit — a failed commit returned above without touching state):
     if (isCodexAppCliId(lastInitConfig?.cliId)) {
       if (isSuperseded) {
+        if (ownsCapture && nativeTurnId) {
+          codexAppSteeredRateLimitCapture = { nativeTurnId, turnId, dispatchAttempt };
+        }
         // A superseded member retires exactly ONE extra logical liveness slot
         // (worker flush created N slots for the group; the single native
         // activity:completed already retired the first). Keep awaiting-final TRUE
@@ -33568,6 +33572,7 @@ async function handleTrustedCodexAppMarker(
         // the old worker had already acknowledged activity:completed.
         codexAppCompletionAwaitingFinal = true;
       } else {
+        codexAppSteeredRateLimitCapture = undefined;
         if (!codexAppCompletionAwaitingFinal) {
           // turn/start failures emit a final transaction without an app-server
           // completed activity edge. Close exactly one liveness slot here.
@@ -51376,6 +51381,7 @@ async function spawnCliBody(
     codexAppTurnLiveness.clear();
     codexAppReadyAuthority.reset();
     codexAppCompletionAwaitingFinal = false;
+    codexAppSteeredRateLimitCapture = undefined;
     const terminalTail = recentTerminalLogTail();
     const logTail = sandboxWrapperAwaitingFirstPrompt
       ? [terminalTail, wrapperSandboxExitHint(sandboxWrapperAwaitingFirstPrompt.wrapperCli, sandboxWrapperAwaitingFirstPrompt.mode)].filter(Boolean).join('\n')
@@ -52001,6 +52007,7 @@ function killCli(opts: {
   codexAppTurnLiveness.clear();
   codexAppReadyAuthority.reset();
   codexAppCompletionAwaitingFinal = false;
+  codexAppSteeredRateLimitCapture = undefined;
   if (!opts.preservePending) cleanupPiInitialPromptFiles();
   destroyCrashDiagnosticTerminal('killCli');
   idleDetector?.dispose();
