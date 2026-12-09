@@ -52,7 +52,8 @@ export async function executeHostLarkDocument(request: LarkDocumentRequest, inpu
     return await new Promise<Record<string, unknown>>((resolve, reject) => {
       const group = process.platform !== 'win32';
       const child = spawn(binary, executionArgs, { env, cwd: directory, detached: group, stdio: ['ignore', 'pipe', 'pipe'] });
-      let output = '', size = 0, settled = false;
+      const stdoutChunks: Buffer[] = [];
+      let size = 0, settled = false;
       const stop = () => { try { if (group && child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* already exited */ } };
       const finish = (error?: Error, result?: Record<string, unknown>) => {
         if (settled) return; settled = true; clearTimeout(timer); input.signal?.removeEventListener('abort', abort); stop();
@@ -61,15 +62,19 @@ export async function executeHostLarkDocument(request: LarkDocumentRequest, inpu
       const abort = () => finish(new Error('document_delivery_native_aborted'));
       const timer = setTimeout(() => finish(new Error('document_delivery_native_timeout')), input.timeoutMs ?? LARK_DOCUMENT_NATIVE_TIMEOUT_MS);
       input.signal?.addEventListener('abort', abort, { once: true });
+      // Count both streams against the byte cap, but decode stdout only once at
+      // close: decoding each chunk independently corrupts a multibyte character
+      // whose bytes are split across chunks (replacement chars reach the journal).
       const consume = (chunk: Buffer, stdout: boolean) => {
         size += chunk.length; if (size > 8 * 1024 * 1024) return finish(new Error('document_delivery_native_output_limit'));
-        if (stdout) output += chunk.toString('utf8');
+        if (stdout) stdoutChunks.push(chunk);
       };
       child.stdout.on('data', c => consume(c, true)); child.stderr.on('data', c => consume(c, false));
       child.once('error', () => finish(new Error('document_delivery_native_cli_unavailable')));
       child.once('close', code => {
         if (settled) return;
         try {
+          const output = Buffer.concat(stdoutChunks).toString('utf8');
           const result = JSON.parse(output) as Record<string, unknown>;
           if (!result || typeof result !== 'object' || Array.isArray(result)
             || (code !== 0 || result.ok === false) && !nativeDocument(result)?.document_id) throw new Error('invalid_native_output');

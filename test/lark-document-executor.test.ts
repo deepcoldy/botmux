@@ -41,6 +41,23 @@ describe('host native document execution', () => {
       appId: 'cli_target', brand: 'feishu', token: 'bot-token', binary, timeoutMs: 30,
     })).rejects.toThrow('timeout');
   });
+  it('decodes a multibyte title whose bytes are split across stdout chunks', async () => {
+    // 报 = E6 8A A5; split after its first two bytes so a per-chunk UTF-8
+    // decode would insert U+FFFD and corrupt the persisted title.
+    const binary = join(dir, 'native-cli-utf8');
+    const script = [
+      `printf '%s' '{"data":{"document":{"document_id":"doc_utf8","title":"'`,
+      `printf '\\346\\212'`,
+      'sleep 0.1',
+      `printf '\\245\\345\\221\\212'`,
+      `printf '%s' '"}}}'`,
+    ].join('\n');
+    writeFileSync(binary, '#!/bin/sh\n' + metadata + script + '\n'); chmodSync(binary, 0o700);
+    const result = await executeHostLarkDocument({ command: 'docs +create', requestId: 'req', options: { title: '报告' } }, {
+      appId: 'cli_target', brand: 'feishu', token: 'bot-token', binary,
+    });
+    expect((result as any).data.document.title).toBe('报告');
+  });
 });
 describe('owner transfer API protocol', () => {
   it('keeps old Bot edit and verifies exact returned document and owner ids', async () => {
