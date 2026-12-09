@@ -7,10 +7,9 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isHeadlessSessionChatId, larkTransportEnabled } from './types.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import { normalizeBrand, type Brand } from '../im/lark/lark-hosts.js';
-import { findRealToolBinary, installLoginShellPathShim, sessionIdentityDataDir, sessionIdentityBinDir, sessionVisiblePath } from './cli-identity.js';
+import { applyLoginShellPathShim, findRealToolBinary, sessionIdentityDataDir, sessionIdentityBinDir, sessionVisiblePath } from './cli-identity.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import { headlessChatId, isHeadlessId } from '../services/headless-session-store.js';
-import { resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import type { ProtectedLoopbackService } from './protected-http-egress-host.js';
@@ -241,6 +240,7 @@ export function prepareLarkToolEnv(input: {
   defaultAs?: 'bot' | 'user';
   userNative?: boolean;
   effectivePath?: string;
+  effectiveShell?: string;
   runner?: { command: string; args: string[] };
   /** Sandboxed session: the wrapper must name its runner by realpath, since a
    *  fresh bwrap root has no alias for a symlinked home. */
@@ -292,12 +292,12 @@ export function prepareLarkToolEnv(input: {
     ...(sourceTsconfigPath ? [`TSX_TSCONFIG_PATH=${quote(sourceTsconfigPath)}`, 'export TSX_TSCONFIG_PATH'] : []),
     `exec ${[...[runner.command, ...runner.args].map(p => sessionVisiblePath(p, input.canonicalPaths)), '--binding', bindingPath, '--'].map(quote).join(' ')} "$@"`, '',
   ].join('\n'), { mode: 0o755 });
-  const { zdotdir, bashEnv } = installLoginShellPathShim(binDir);
   input.env.PATH = [binDir, ...(input.env.PATH ?? '').split(':').filter(p => p !== binDir)].join(':');
-  input.env.BOTMUX_IDENTITY_BIN = binDir;
-  input.env.BOTMUX_WRAPPER_BIN = resolveBotmuxWrapperBinDir(input.env);
-  input.env.ZDOTDIR = zdotdir;
-  input.env.BASH_ENV = bashEnv;
+  applyLoginShellPathShim(input.env, binDir, {
+    pathValue: input.effectivePath ?? input.env.PATH,
+    effectiveShell: input.effectiveShell,
+    canonicalPaths: input.canonicalPaths,
+  });
   input.env.SESSION_DATA_DIR = rootDir;
   input.env.BOTMUX_SESSION_ID = input.sessionId;
   input.env.BOTMUX_LARK_TOOL_BINDING = bindingPath;

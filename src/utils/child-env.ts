@@ -923,6 +923,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // every governed call silently resolves the real tool and runs as the machine
   // account.
   'BOTMUX_IDENTITY_BIN',
+  'BOTMUX_IDENTITY_ORIG_SHELL',
   'BOTMUX_WRAPPER_BIN',
   'BOTMUX_LARK_TOOL_BINDING',
   'ZDOTDIR',
@@ -1318,6 +1319,11 @@ export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   }
   for (const key of ['ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS']) {
     if (managed(env[key])) delete env[key];
+  }
+  if (managed(env.SHELL)) {
+    const origShell = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+    if (origShell && !managed(origShell)) env.SHELL = origShell;
+    else delete env.SHELL;
   }
   for (const key of Object.keys(env)) {
     if (key.startsWith('BOTMUX_IDENTITY_')) delete env[key];
