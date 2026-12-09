@@ -458,6 +458,26 @@ describe('answering an ask that can no longer be answered, through the gateway b
     expect(f.transport.updateCard).not.toHaveBeenCalled();
   });
 
+  // Mutation: looking at the answer the card got only once the gateway sees
+  // the task ended turns this red: the core can end the execution first.
+  it('after an answer went through the card, a late click the core refuses as stale_execution (409) shows that answer to the clicker alone', async () => {
+    const f = await bridgeFixture();
+    const taskId = f.transport.sendCard.mock.calls[0][1].task_id;
+    for (const [key, id] of [['ask:toggle:0:0', 'pick-linux'], ['ask:toggle:1:1', 'pick-test'], ['ask:submit', 'submit']] as const) {
+      await f.bridge.receiveCardEvent(event(taskId, key, { messageId: id, botId: 'bot' }));
+    }
+    expect(listPendingAsks()).toHaveLength(0);
+    const answeredForAll = f.transport.updateCard.mock.calls.at(-1)!;
+    expect(answeredForAll[2]).toEqual({ everyone: true });
+    // The turn's execution ends in the core; the gateway has not seen its task end yet.
+    f.route.mode = 'stale409';
+    await f.bridge.receiveCardEvent(event(taskId, 'ask:submit', { messageId: 'late-submit', botId: 'bot' }));
+    const late = f.transport.updateCard.mock.calls.at(-1)!;
+    expect(late[2]?.everyone).not.toBe(true);
+    expect(offersChoices(late[1])).toBe(false);
+    expect(JSON.stringify(late[1])).toContain('Linux');
+  });
+
   it('a card click the core refuses as stale_execution (409) turns the card into a notice without buttons', async () => {
     const f = await bridgeFixture();
     f.route.mode = 'stale409';

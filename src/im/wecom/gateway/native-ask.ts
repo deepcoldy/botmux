@@ -297,15 +297,16 @@ export async function wecomAskCardEvent(ctx: {
   }
   row.eventIds[event.messageId] = true;
   ctx.save();
+  // An answer this card already got accepted is the chat's final state: a
+  // later click — a repeat, a late or redelivered callback (a new message id),
+  // a click after the task stopped or after the core ended the execution —
+  // shows the recorded answer to the clicker only, before anything that could
+  // turn the card into an invalidation for everyone.
+  if (row.answer) {
+    await ctx.update(answeredAskCard(event.taskId, ask, row.answer));
+    return true;
+  }
   if (ctx.current?.(snapshot.origin) === false) {
-    // An answer this card already got accepted must not be overwritten by an
-    // invalidation on a late/redelivered callback (a new message id after the
-    // task stopped). Show the recorded answer to the clicker only; the
-    // everyone answer card from acceptance stays the group's final state.
-    if (row.answer) {
-      await ctx.update(answeredAskCard(event.taskId, ask, row.answer));
-      return true;
-    }
     await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
