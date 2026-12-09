@@ -1,3 +1,4 @@
+import { readPersistedBotNameMap } from './bot-display-name.js';
 import { assertReplayWindow, effectId, sharedCard, sharedEffectLock, sharedRow, sharedTransaction, type SharedStore } from '../core/shared-dispatch.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { getMessageThreadId, updateMessage, replyMessage, sendMessage } from '../im/lark/client.js';
@@ -18,7 +19,7 @@ async function relay(app: string, body: Record<string, unknown>) {
 }
 const transport = { relay, replyMessage, updateMessage, sendMessage, getMessageThreadId, isDispatchTaskTreeCardEnabled, isTaskTreeCardGone };
 /** Only the source daemon publishes the signed run's outbox and owns its card. */
-export async function projectSharedRun(store: SharedStore, id: string, app: string, brand?: Brand, io = transport) {
+export async function projectSharedRun(store: SharedStore, id: string, app: string, brand?: Brand, io = transport, resolveName?: (larkAppId: string) => string | undefined) {
   return sharedEffectLock(store, id, 'projection', async () => {
     const read = () => sharedTransaction(store, id, async current => current);
     let run = await read();
@@ -27,9 +28,11 @@ export async function projectSharedRun(store: SharedStore, id: string, app: stri
     for (const row of run.rows) {
       for (const report of row.reports) {
         const save = () => sharedTransaction(store, id, async (current, commit) => {
-          const entry = sharedRow(current, row.target).reports.find(r => r.id === report.id)!;
+          const targetRow = sharedRow(current, row.target);
+          const entry = targetRow.reports.find(r => r.id === report.id)!;
           entry.publish = report.publish;
           entry.relay = report.relay;
+          targetRow.updatedAt = Date.now();
           commit();
         });
         if (report.publish.id) continue;
@@ -54,8 +57,10 @@ export async function projectSharedRun(store: SharedStore, id: string, app: stri
     for (const row of run.rows) {
       for (const report of row.reports) {
         const save = () => sharedTransaction(store, id, async (current, commit) => {
-          const entry = sharedRow(current, row.target).reports.find(r => r.id === report.id)!;
+          const targetRow = sharedRow(current, row.target);
+          const entry = targetRow.reports.find(r => r.id === report.id)!;
           entry.relay = report.relay;
+          targetRow.updatedAt = Date.now();
           commit();
         });
         if (!report.relay || report.relay.id || report.relay.unknown || !report.publish.id) continue;
@@ -88,11 +93,20 @@ export async function projectSharedRun(store: SharedStore, id: string, app: stri
       current.checkedAt = run.checkedAt;
       commit();
     });
-    const digest = computeInputHash([run.title, run.thread ?? null, run.rows.map(row => [row.target, row.role ?? '', row.kickoff?.id ?? '',
+    const persistedNames = readPersistedBotNameMap(store.dir);
+    // Honor the unified display-name priority (bots.json displayName > live >
+    // persisted Feishu name) when the daemon injects a resolver; otherwise the
+    // persisted map alone (unit tests / standalone callers) is used.
+    const names = new Map<string, string>();
+    for (const row of run.rows) {
+      const resolved = resolveName?.(row.target) ?? persistedNames.get(row.target);
+      if (resolved) names.set(row.target, resolved);
+    }
+    const digest = computeInputHash([run.title, run.thread ?? null, run.rows.map(row => [row.target, names.get(row.target) ?? row.target, row.role ?? '', row.kickoff?.id ?? '',
       row.accepted ?? false, row.timedOut ?? false, row.error ?? '', row.reports.at(-1)?.id ?? ''])]);
     if (run.card?.id && run.cardDigest === digest && Date.now() - (run.checkedAt ?? 0) < TASK_TREE_CARD_VERIFY_MS) return;
     if (!run.thread) run.thread = await io.getMessageThreadId(app, root, { timeoutMs: 2000 }).catch(() => null) ?? undefined;
-    const content = JSON.stringify(sharedCard(run, brand));
+    const content = JSON.stringify(sharedCard(run, brand, names));
     if (run.card?.id) {
       try { await io.updateMessage(app, run.card.id, content); }
       catch (err) {
