@@ -33,6 +33,20 @@ export interface ProviderAuthResult {
   delivery?: AuthLinkDelivery;
   /** For the agent. Never carries the link. */
   message: string;
+  /** Which authorization completion channel may resume the blocked turn, when
+   *  the caller arms an automatic continuation. The Meego link path completes
+   *  via the per-person login event; the shared-login consent path only via
+   *  the consent card click (an already-ready login must not bypass consent). */
+  continuationChannel?: 'meego-login-event' | 'shared-consent-click';
+}
+
+/** One dedup-window entry. While the first delivery for a key is still in
+ *  flight, `inflight` shares its outcome with concurrent callers so they never
+ *  mistake the claimed `pending` state for a successfully delivered link. */
+interface RecentAuthEntry {
+  at: number;
+  status: 'pending' | 'undeliverable' | 'out_of_range';
+  inflight?: Promise<ProviderAuthResult>;
 }
 
 export interface ProviderAuthDeps {
@@ -74,10 +88,10 @@ export function meegoLoginCommand(tenant?: MeegoTenant): string {
   return tenant ? `/login meego ${tenant}` : '/login meego';
 }
 
-const recent = new Map<string, { at: number; status: 'pending' | 'undeliverable' | 'out_of_range' }>();
+const recent = new Map<string, RecentAuthEntry>();
 
 export async function requestProviderAuth(
-  input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
+  input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant; autoContinue?: boolean },
   deps: ProviderAuthDeps,
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, tenant } = input;
@@ -97,7 +111,8 @@ export async function requestProviderAuth(
     link = {
       authUrl: login.authUrl,
       ...(login.deliveryId ? { deliveryId: login.deliveryId } : {}),
-      text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '', t('auth_link.meego_footer', undefined, locale)].join('\n'),
+      text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '',
+        t(input.autoContinue ? 'auth_link.meego_footer_auto_continue' : 'auth_link.meego_footer', undefined, locale)].join('\n'),
       command: meegoLoginCommand(tenant),
     };
   } else {
@@ -154,17 +169,26 @@ export async function offerSharedLoginConsent(
   const key = JSON.stringify(['consent', provider, openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {
+    // Each concurrent caller gets its own result object: the IPC layer appends
+    // per-call agent instructions to `message`, and sharing the mutable object
+    // would cross sessions/requests.
+    if (last.inflight) return { ...(await last.inflight) };
     return last.status === 'pending'
-      ? { status: 'pending', message: t('provider_auth.consent_pending', vars, locale) }
+      ? { status: 'pending', continuationChannel: 'shared-consent-click', message: t('provider_auth.consent_pending', vars, locale) }
       : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) };
   }
-  const claimed = { at: now(), status: 'pending' as const };
+  const claimed: RecentAuthEntry = { at: now(), status: 'pending' };
   recent.set(key, claimed);
-  const delivery = await consent.offer();
-  if (recent.get(key) === claimed) recent.set(key, { at: claimed.at, status: delivery === 'failed' ? 'undeliverable' : 'pending' });
-  return delivery === 'failed'
-    ? { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) }
-    : { status: 'delivered', delivery, message: t('provider_auth.consent_delivered', vars, locale) };
+  const run = async (): Promise<ProviderAuthResult> => {
+    const delivery = await consent.offer();
+    if (recent.get(key) === claimed) recent.set(key, { at: claimed.at, status: delivery === 'failed' ? 'undeliverable' : 'pending' });
+    return delivery === 'failed'
+      ? { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) }
+      : { status: 'delivered', delivery, continuationChannel: 'shared-consent-click', message: t('provider_auth.consent_delivered', vars, locale) };
+  };
+  const inflight = run();
+  claimed.inflight = inflight;
+  return inflight;
 }
 
 /** The platform credentials page: one entry for lark-user and ByteCloud. */
@@ -185,44 +209,60 @@ export async function deliverProviderLink(
   const { provider, openId, locale, chatId, tenant } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
   const now = deps.now ?? Date.now;
+  // Only the Meego link flow arms the login-event continuation channel.
+  const continuationChannel: ProviderAuthResult['continuationChannel'] = provider === 'meego'
+    ? 'meego-login-event'
+    : undefined;
+  const withChannel = (result: ProviderAuthResult): ProviderAuthResult =>
+    continuationChannel ? { ...result, continuationChannel } : result;
   // Keyed by the link: the platform page serves lark-user and ByteCloud alike.
   const key = JSON.stringify([link.authUrl, tenant ?? '', openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {
+    // A delivery still in flight shares its outcome; the claimed `pending`
+    // state must not be read as "the link was delivered" by a concurrent caller.
+    // Return a per-call copy so the IPC layer's per-call `message` augmentation
+    // cannot mutate the object another concurrent request serializes.
+    if (last.inflight) return { ...(await last.inflight) };
     if (last.status === 'out_of_range') {
-      return { status: 'undeliverable', delivery: 'out_of_range', message: t('provider_auth.out_of_range', vars, locale) };
+      return withChannel({ status: 'undeliverable', delivery: 'out_of_range', message: t('provider_auth.out_of_range', vars, locale) });
     }
-    return last.status === 'pending'
+    return withChannel(last.status === 'pending'
       ? { status: 'pending', message: t('provider_auth.pending', vars, locale) }
-      : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) };
+      : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) });
   }
   const at = now();
   for (const [k, v] of recent) if (at - v.at >= LINK_RESEND_MS) recent.delete(k);
   // Claimed before sending, so refusals that arrive while it goes out wait for it.
-  const claimed = { at, status: 'pending' as const };
+  const claimed: RecentAuthEntry = { at, status: 'pending' };
   recent.set(key, claimed);
-  const delivery = await deps.deliver(link.text, link.command);
-  if (delivery === 'cancelled_before_write') {
-    if (recent.get(key) === claimed) recent.delete(key);
-  } else if (recent.get(key) === claimed) {
-    // A delivery that outlived its claim must not overwrite a newer attempt.
-    // dm_failed is also used for unknown post-write outcomes, so it never
-    // proves that releasing the claim would be safe.
-    recent.set(key, { at, status: delivery === 'out_of_range' ? 'out_of_range' : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
-  }
-  if (provider === 'meego' && link.deliveryId
-    && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral' || delivery === 'platform_dm')) {
-    deps.meegoLinkDelivered?.(link.deliveryId);
-  }
-  switch (delivery) {
-    case 'inline': return { status: 'delivered', delivery, message: t('provider_auth.delivered_inline', vars, locale) };
-    case 'dm': return { status: 'delivered', delivery, message: t('provider_auth.delivered_dm', vars, locale) };
-    case 'ephemeral': return { status: 'delivered', delivery, message: t('provider_auth.delivered_ephemeral', vars, locale) };
-    case 'platform_dm': return { status: 'delivered', delivery, message: t('provider_auth.delivered_platform', vars, locale) };
-    case 'cancelled_before_write':
-    case 'dm_failed': return { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) };
-    case 'out_of_range': return { status: 'undeliverable', delivery, message: t('provider_auth.out_of_range', vars, locale) };
-  }
+  const run = async (): Promise<ProviderAuthResult> => {
+    const delivery = await deps.deliver(link.text, link.command);
+    if (delivery === 'cancelled_before_write') {
+      if (recent.get(key) === claimed) recent.delete(key);
+    } else if (recent.get(key) === claimed) {
+      // A delivery that outlived its claim must not overwrite a newer attempt.
+      // dm_failed is also used for unknown post-write outcomes, so it never
+      // proves that releasing the claim would be safe.
+      recent.set(key, { at, status: delivery === 'out_of_range' ? 'out_of_range' : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
+    }
+    if (provider === 'meego' && link.deliveryId
+      && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral' || delivery === 'platform_dm')) {
+      deps.meegoLinkDelivered?.(link.deliveryId);
+    }
+    switch (delivery) {
+      case 'inline': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_inline', vars, locale) });
+      case 'dm': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_dm', vars, locale) });
+      case 'ephemeral': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_ephemeral', vars, locale) });
+      case 'platform_dm': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_platform', vars, locale) });
+      case 'cancelled_before_write':
+      case 'dm_failed': return withChannel({ status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) });
+      case 'out_of_range': return withChannel({ status: 'undeliverable', delivery, message: t('provider_auth.out_of_range', vars, locale) });
+    }
+  };
+  const inflight = run();
+  claimed.inflight = inflight;
+  return inflight;
 }
 
 /** @internal test-only */

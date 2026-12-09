@@ -15341,6 +15341,14 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     envelope: { sourceName: 'Example client', format: 'text', trusted: false },
   });
 
+  const envTriggerBody = JSON.stringify({
+    source: { type: 'webhook' },
+    target: { kind: 'turn', botId: 'local_smoke' },
+    instruction: 'Run the analysis',
+    envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+    options: { asyncReturnSessionId: true, env: { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' } },
+  });
+
   it('refuses runAs on the unauthenticated core-only public trigger route', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -15381,6 +15389,7 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
   it.each([
     ['workingDir', workingDirTriggerBody, 'working_dir_not_allowed'],
     ['runAs', runAsTriggerBody, 'run_as_not_allowed'],
+    ['env', envTriggerBody, 'trigger_env_not_allowed'],
   ] as const)('rejects %s on the legacy ordinary route even with a trusted-host signature', async (_field, body, errorCode) => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -15395,6 +15404,31 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
       });
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({ errorCode });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('rejects an invalid options.env map on the trusted-host trigger route with 400', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...trustedHostHeaders('POST', '/api/trigger/host', handle.port) },
+        body: JSON.stringify({
+          source: { type: 'webhook' },
+          target: { kind: 'turn', botId: 'local_smoke' },
+          instruction: 'Run the analysis',
+          envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+          options: { asyncReturnSessionId: true, env: { CODEX_HOME: '/invalid' } },
+        }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ errorCode: 'bad_request' });
     } finally {
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }

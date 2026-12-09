@@ -3,8 +3,8 @@
  * No live daemon, real provider or real Lark transport is used. */
 import { execFileSync } from 'node:child_process';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/im/lark/client.js', async original => ({
@@ -15,6 +15,7 @@ vi.mock('../src/im/lark/client.js', async original => ({
 }));
 import { updateMessage } from '../src/im/lark/client.js';
 import { config } from '../src/config.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { t } from '../src/i18n/index.js';
 import * as bots from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -38,8 +39,50 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+function installEarlyPiExitGate(shimDir: string, sessionName: string, exitProof: string): void {
+  mkdirSync(shimDir);
+  const shim = join(shimDir, 'tmux');
+  // Let the real private tmux launch Pi, then hold the new-session result
+  // until tmux has recorded the exit. Node startup and tmux scheduling can
+  // otherwise let the worker publish ready before the fake Pi exits.
+  writeFileSync(shim, `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const { writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const env = { ...process.env, PATH: ${JSON.stringify(process.env.PATH)} };
+const creation = args.indexOf('new-session');
+const result = spawnSync('tmux', args, { env, stdio: 'inherit' });
+const sessionOption = creation < 0 ? -1 : args.indexOf('-s', creation);
+const session = sessionOption < 0 ? undefined : args[sessionOption + 1];
+if (result.status !== 0 || session !== ${JSON.stringify(sessionName)}) process.exit(result.status ?? 1);
+const deadline = Date.now() + 4000;
+let lastPane;
+while (Date.now() < deadline) {
+  const pane = spawnSync('tmux', [...args.slice(0, creation), 'display-message', '-p',
+    '-t', session, '#{pane_dead}:#{pane_dead_status}'], { env, encoding: 'utf8', timeout: 500 });
+  lastPane = pane.stdout?.trim() || pane.stderr?.trim();
+  if (lastPane === '1:1') {
+    writeFileSync(${JSON.stringify(exitProof)}, '');
+    process.exit(0);
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+}
+console.error('Test fixture did not observe Pi exit 1 before returning from new-session:', lastPane);
+process.exit(1);
+`);
+  chmodSync(shim, 0o755);
+}
+
 function setupStartupHarness(instant = false) {
-  const h = setupFakeClaude({ turnMs: 50 });
+  // Keep the private tmux server and its keeper out of host login-shell setup.
+  const workerEnv: Record<string, string> = { SHELL: '/bin/sh' };
+  const h = setupFakeClaude({ turnMs: 50, workerEnv });
+  const earlyExitProof = join(h.root, 'early-pi-exit');
+  if (instant) {
+    const shimDir = join(h.root, 'early-pi-bin');
+    installEarlyPiExitGate(shimDir, TmuxBackend.sessionName(h.sessionId), earlyExitProof);
+    workerEnv.PATH = [shimDir, process.env.PATH].join(delimiter);
+  }
   const launches = join(h.root, 'pi-launches');
   const cli = join(h.root, 'pi');
   writeFileSync(cli, `#!/usr/bin/env node
@@ -83,7 +126,7 @@ function setupStartupHarness(instant = false) {
   pool.setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
   pool.__testOnly_setupWorkerHandlers(ds, g.child, undefined, 1);
   const count = () => existsSync(launches) ? readFileSync(launches, 'utf8').trim().split('\n').length : 0;
-  return { h, ds, g, reply, count, controller };
+  return { h, ds, g, reply, count, controller, earlyExitProof };
 }
 
 describe.skipIf(!claudeHarnessRunnable)('CLI startup crash circuit end to end', () => {
@@ -140,11 +183,12 @@ describe.skipIf(!claudeHarnessRunnable)('CLI startup crash circuit end to end', 
   }, 150_000);
 
   it('fails closed with a safe card even when exit 1 occurs before backend observers are installed', async () => {
-    const { ds, g, reply, count } = setupStartupHarness(true);
+    const { ds, g, reply, count, earlyExitProof } = setupStartupHarness(true);
     await vi.waitFor(() => expect(g.messages.some(m => m.type === 'error')).toBe(true), { timeout: 45_000 });
     await vi.waitFor(() => expect(ds.cliStartupFailureReason).toBeDefined());
     await vi.waitFor(() => expect(vi.mocked(updateMessage).mock.calls.some(call =>
       call[1] === 'om_starting_card' && String(call[2]).includes(JSON.stringify(ds.cliStartupFailureReason).slice(1, -1)))).toBe(true));
+    expect(existsSync(earlyExitProof)).toBe(true);
     expect(g.messages.some(m => m.type === 'ready')).toBe(false);
     expect(count()).toBe(1);
     expect(JSON.stringify(reply.mock.calls)).not.toContain('SECRET_MUST_NOT_LEAK');

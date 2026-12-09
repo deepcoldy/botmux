@@ -79,14 +79,16 @@ vi.mock('../src/config.js', async (importOriginal) => {
 
 import { registerBot, getBot } from '../src/bot-registry.js';
 import {
+  crossChatFollowCandidateRoots,
   resolveCrossChatFollowedThread,
   __clearCrossChatFollowBindingCacheForTest,
   type CrossChatCandidateSession,
 } from '../src/services/cross-chat-thread-binding.js';
+import { larkThreadReply, larkTopicReply, type LarkTopicReply } from '../src/im/lark/thread-placement.js';
 import { crossChatFollowThreadPath } from '../src/services/cross-chat-follow-thread-store.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { cleanupSessionBridgeSendMarkersNow } from '../src/services/session-store.js';
-import { renderCrossChatReplyHint, renderInboundMessageLocation, crossChatOriginForSend, crossChatSenderForSend } from '../src/core/reply-message.js';
+import { buildInboundMessageLocation, renderCrossChatReplyHint, renderInboundMessageLocation, crossChatOriginForSend, crossChatSenderForSend } from '../src/core/reply-message.js';
 import {
   beginReplyTargetTurn,
   pickTurnReplyRequester,
@@ -508,12 +510,12 @@ describe('cross-chat followed thread binding', () => {
       handleCardAction: vi.fn(async () => ({})),
       isSessionOwner: vi.fn((anchor: string) => anchor === GROUP_A),
       hasAnySessionAtAnchor: vi.fn(() => false),
-      resolveCrossChatFollowedThread: vi.fn((candidateRootIds: readonly string[], chatId: string) =>
+      resolveCrossChatFollowedThread: vi.fn((threadReply: LarkTopicReply, chatId: string) =>
         resolveCrossChatFollowedThread({
           dataDir: tempDir,
           larkAppId: APP_ID,
           chatId,
-          candidateRootIds,
+          candidateRootIds: crossChatFollowCandidateRoots(threadReply),
           sessions: [
             {
               sessionId: 'sess-a',
@@ -677,5 +679,247 @@ describe('cross-chat followed thread binding', () => {
     expect(handleThreadReply.mock.calls[0]![1].summaryCommand).toBeUndefined();
     expect(mockReplyMessage).not.toHaveBeenCalled();
     expect(mockSendUserMessage).not.toHaveBeenCalled();
+  });
+
+  // 真实事件形态：A 群会话用 --chat-id --top-level 跨群发到 B 群的顶层消息，B 群里有人
+  // 在主时间线上引用它回复（root_id=parent_id=那条消息、没有 thread_id）。按飞书位置
+  // 这是 B 群的一条顶层消息，必须留在 B 群自己的会话，不能被拉回 A 群会话。
+  it('keeps a main-timeline quote reply to a cross-chat top-level send in the followed chat', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER_OPEN_ID, 'ou_sibling_worker_bot'],
+    });
+    const bot = getBot(APP_ID);
+    bot.botOpenId = BOT_OPEN_ID;
+    bot.botName = 'zzh-美国豆包';
+    bot.resolvedAllowedUsers = [OWNER_OPEN_ID, 'ou_sibling_worker_bot'];
+
+    writeHostBindings('sess-a', [
+      {
+        sentAtMs: 1000,
+        messageId: SENT_ROOT_IN_B,
+        deliveryKind: 'detoured_send',
+        targetChatId: GROUP_B,
+        crossChatFollowThread: 'at',
+      },
+    ]);
+    const sessions: CrossChatCandidateSession[] = [{
+      sessionId: 'sess-a', larkAppId: APP_ID, chatId: GROUP_A, rootMessageId: GROUP_A, scope: 'chat', status: 'active',
+    }];
+    const resolve = vi.fn((threadReply: LarkTopicReply, chatId: string) => resolveCrossChatFollowedThread({
+      dataDir: tempDir, larkAppId: APP_ID, chatId, candidateRootIds: crossChatFollowCandidateRoots(threadReply), sessions,
+    }));
+    const handleThreadReply = vi.fn(async (_data: any, ctx: any) => {
+      ctx.ingressAdmission = { admitted: true };
+    });
+    const handleNewTopic = vi.fn(async (_data: any, ctx: any) => {
+      ctx.ingressAdmission = { admitted: true };
+    });
+    startLarkEventDispatcher(APP_ID, 'secret', {
+      handleNewTopic,
+      handleThreadReply,
+      handleCardAction: vi.fn(async () => ({})),
+      isSessionOwner: vi.fn(() => false),
+      hasAnySessionAtAnchor: vi.fn(() => false),
+      resolveCrossChatFollowedThread: resolve,
+    } as EventHandlers);
+    markForwardFollowupsSessionsReady(APP_ID);
+    const onMessage = capturedHandlers['im.message.receive_v1'];
+    const mentions = [{ key: '@_user_1', name: 'zzh-美国豆包', id: { open_id: BOT_OPEN_ID } }];
+    const routed = () => [...handleThreadReply.mock.calls, ...handleNewTopic.mock.calls].map(call => call[1]);
+
+    // Bot sender (the worker handing over a Review) quoting the send on B's main timeline.
+    await onMessage({
+      sender: { sender_id: { open_id: 'ou_sibling_worker_bot' }, sender_type: 'bot' },
+      message: {
+        message_id: 'om_bot_quote_on_timeline',
+        root_id: SENT_ROOT_IN_B,
+        parent_id: SENT_ROOT_IN_B,
+        chat_id: GROUP_B,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '@_user_1 Review 交接' }),
+        mentions,
+      },
+    });
+    await new Promise(r => setTimeout(r, 10));
+    expect(routed()).toHaveLength(1);
+    expect(routed()[0]).toMatchObject({ scope: 'chat', anchor: GROUP_B, larkAppId: APP_ID });
+    expect(routed()[0].chatId ?? GROUP_B).toBe(GROUP_B);
+    expect(routed()[0].crossChatThreadFollowUp).toBeUndefined();
+
+    // Human sender, same main-timeline quote shape.
+    handleThreadReply.mockClear();
+    handleNewTopic.mockClear();
+    await onMessage({
+      sender: { sender_id: { open_id: OWNER_OPEN_ID }, sender_type: 'user' },
+      message: {
+        message_id: 'om_human_quote_on_timeline',
+        root_id: SENT_ROOT_IN_B,
+        parent_id: SENT_ROOT_IN_B,
+        chat_id: GROUP_B,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '@_user_1 看下这条' }),
+        mentions,
+      },
+    });
+    await new Promise(r => setTimeout(r, 10));
+    expect(routed()).toHaveLength(1);
+    expect(routed()[0]).toMatchObject({ scope: 'chat', anchor: GROUP_B, larkAppId: APP_ID });
+    expect(routed()[0].chatId ?? GROUP_B).toBe(GROUP_B);
+    expect(routed()[0].crossChatThreadFollowUp).toBeUndefined();
+
+    // A reply inside the topic opened on that send still follows back to Group A.
+    handleThreadReply.mockClear();
+    handleNewTopic.mockClear();
+    await onMessage({
+      sender: { sender_id: { open_id: 'ou_sibling_worker_bot' }, sender_type: 'bot' },
+      message: {
+        message_id: 'om_bot_reply_in_topic',
+        root_id: SENT_ROOT_IN_B,
+        parent_id: SENT_ROOT_IN_B,
+        thread_id: 'omt_thread_b',
+        chat_id: GROUP_B,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '@_user_1 话题里的回复' }),
+        mentions,
+      },
+    });
+    await new Promise(r => setTimeout(r, 10));
+    expect(routed()).toHaveLength(1);
+    expect(routed()[0]).toMatchObject({
+      chatId: GROUP_A,
+      scope: 'chat',
+      anchor: GROUP_A,
+      crossChatThreadFollowUp: { sourceSessionId: 'sess-a', followedChatId: GROUP_B, followedRootMessageId: SENT_ROOT_IN_B },
+    });
+  });
+
+  // 话题根撤回后的真实形态：A 群会话用 --into 跨群发到 B 群既有话题 R 的消息 M 还在，
+  // R 已撤回。话题里对 M 的回复只带 thread_id 与 parent_id=M，没有 root_id。它仍是
+  // 话题内的回复，必须凭存活的 M 回到 A 群会话。
+  it('still follows a reply to a surviving cross-chat message after its topic root is withdrawn', async () => {
+    const WITHDRAWN_ROOT = 'om_withdrawn_topic_root_b';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER_OPEN_ID, 'ou_sibling_worker_bot'],
+    });
+    const bot = getBot(APP_ID);
+    bot.botOpenId = BOT_OPEN_ID;
+    bot.botName = 'zzh-美国豆包';
+    bot.resolvedAllowedUsers = [OWNER_OPEN_ID, 'ou_sibling_worker_bot'];
+
+    writeHostBindings('sess-a', [
+      {
+        sentAtMs: 1000,
+        messageId: SENT_ROOT_IN_B,
+        deliveryKind: 'detoured_send',
+        targetChatId: GROUP_B,
+        targetRootMessageId: WITHDRAWN_ROOT,
+        crossChatFollowThread: 'at',
+      },
+    ]);
+    const sessions: CrossChatCandidateSession[] = [{
+      sessionId: 'sess-a', larkAppId: APP_ID, chatId: GROUP_A, rootMessageId: GROUP_A, scope: 'chat', status: 'active',
+    }];
+    const resolve = vi.fn((topicReply: LarkTopicReply, chatId: string) => resolveCrossChatFollowedThread({
+      dataDir: tempDir, larkAppId: APP_ID, chatId, candidateRootIds: crossChatFollowCandidateRoots(topicReply), sessions,
+    }));
+    const handleThreadReply = vi.fn(async (_data: any, ctx: any) => {
+      ctx.ingressAdmission = { admitted: true };
+    });
+    const handleNewTopic = vi.fn(async (_data: any, ctx: any) => {
+      ctx.ingressAdmission = { admitted: true };
+    });
+    startLarkEventDispatcher(APP_ID, 'secret', {
+      handleNewTopic,
+      handleThreadReply,
+      handleCardAction: vi.fn(async () => ({})),
+      isSessionOwner: vi.fn(() => false),
+      hasAnySessionAtAnchor: vi.fn(() => false),
+      resolveCrossChatFollowedThread: resolve,
+    } as EventHandlers);
+    markForwardFollowupsSessionsReady(APP_ID);
+    const onMessage = capturedHandlers['im.message.receive_v1'];
+    const mentions = [{ key: '@_user_1', name: 'zzh-美国豆包', id: { open_id: BOT_OPEN_ID } }];
+    const routed = () => [...handleThreadReply.mock.calls, ...handleNewTopic.mock.calls].map(call => call[1]);
+    const followsBackToA = {
+      chatId: GROUP_A,
+      scope: 'chat',
+      anchor: GROUP_A,
+      crossChatThreadFollowUp: { sourceSessionId: 'sess-a', followedChatId: GROUP_B, followedRootMessageId: WITHDRAWN_ROOT },
+    };
+
+    for (const [senderId, senderType, messageId] of [
+      ['ou_sibling_worker_bot', 'bot', 'om_bot_reply_after_root_withdrawn'],
+      [OWNER_OPEN_ID, 'user', 'om_human_reply_after_root_withdrawn'],
+    ] as const) {
+      handleThreadReply.mockClear();
+      handleNewTopic.mockClear();
+      await onMessage({
+        sender: { sender_id: { open_id: senderId }, sender_type: senderType },
+        message: {
+          message_id: messageId,
+          parent_id: SENT_ROOT_IN_B,
+          thread_id: 'omt_thread_b',
+          chat_id: GROUP_B,
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 根撤回后的回复' }),
+          mentions,
+        },
+      });
+      await new Promise(r => setTimeout(r, 10));
+      expect(routed()).toHaveLength(1);
+      expect(routed()[0]).toMatchObject(followsBackToA);
+    }
+  });
+
+  it('derives the injected location from the same thread placement as routing', () => {
+    const crossChatOrigin = { sourceChatId: GROUP_A, followedChatId: GROUP_B, followedRootMessageId: SENT_ROOT_IN_B };
+    // Cross-chat follow-up: a real topic reply in Group B.
+    const inTopic = larkThreadReply({ root_id: SENT_ROOT_IN_B, parent_id: SENT_ROOT_IN_B, thread_id: 'omt_thread_b' });
+    expect(renderInboundMessageLocation(buildInboundMessageLocation({
+      messageId: 'om_reply_in_b', threadReply: inTopic, crossChatOrigin,
+    }))).toContain(
+      `<message_location message_id="om_reply_in_b" placement="thread" chat_id="${GROUP_B}" root_message_id="${SENT_ROOT_IN_B}" default_reply_chat_id="${GROUP_A}" />`,
+    );
+
+    // Main-timeline quote reply in a chat-scope session: not a topic message.
+    const quote = { root_id: SENT_ROOT_IN_B, parent_id: SENT_ROOT_IN_B };
+    expect(larkThreadReply(quote)).toBeUndefined();
+    expect(renderInboundMessageLocation(buildInboundMessageLocation({
+      messageId: 'om_quote_on_timeline', threadReply: larkThreadReply(quote),
+    }))).toBe('<message_location message_id="om_quote_on_timeline" placement="chat" />');
+
+    // Same quote reaching a thread-scope session: labelled with the session's own
+    // topic root, never with the quoted message.
+    expect(renderInboundMessageLocation(buildInboundMessageLocation({
+      messageId: 'om_quote_on_timeline', threadReply: larkThreadReply(quote), sessionTopicRootId: 'om_session_topic_root',
+    }))).toBe('<message_location message_id="om_quote_on_timeline" placement="thread" root_message_id="om_session_topic_root" />');
+
+    // Reply after the topic root was withdrawn (thread_id + parent_id, no root_id):
+    // still inside a topic, so it may follow; labelled with the followed root.
+    const afterRootWithdrawn = { parent_id: SENT_ROOT_IN_B, thread_id: 'omt_thread_b' };
+    expect(larkTopicReply(afterRootWithdrawn)).toEqual({ threadId: 'omt_thread_b', parentMessageId: SENT_ROOT_IN_B });
+    expect(renderInboundMessageLocation(buildInboundMessageLocation({
+      messageId: 'om_reply_after_root_withdrawn', threadReply: larkThreadReply(afterRootWithdrawn), opensTopic: true, crossChatOrigin,
+    }))).toContain(
+      `<message_location message_id="om_reply_after_root_withdrawn" placement="thread" chat_id="${GROUP_B}" root_message_id="${SENT_ROOT_IN_B}" default_reply_chat_id="${GROUP_A}" />`,
+    );
+
+    // Native topic root (thread_id without root_id) is itself the topic root.
+    expect(larkThreadReply({ thread_id: 'omt_native' })).toBeUndefined();
+    expect(larkTopicReply({ thread_id: 'omt_native' })).toBeUndefined();
+    expect(larkTopicReply(quote)).toBeUndefined();
+    expect(renderInboundMessageLocation(buildInboundMessageLocation({
+      messageId: 'om_native_topic_root', opensTopic: true,
+    }))).toBe('<message_location message_id="om_native_topic_root" placement="thread" root_message_id="om_native_topic_root" />');
   });
 });

@@ -43,12 +43,15 @@ export interface CustomizationBundle {
   promptOverrides?: Partial<Record<Locale, Record<string, string>>>;
   /** Conditional-line forced values. */
   conditionalLines?: Record<string, boolean>;
+  /** Extra response-style contract per locale (the additive
+   *  `<botmux_response_style>` block; no shipped factory text). */
+  responseStyle?: Partial<Record<Locale, string>>;
   /** Built-in skill overrides — each carries the FULL body inline (not a ref). */
   builtinSkills?: Record<string, { body?: string; disabled?: boolean }>;
 }
 
 export interface BundleDiffEntry {
-  kind: 'prompt' | 'conditional' | 'skill';
+  kind: 'prompt' | 'conditional' | 'responseStyle' | 'skill';
   /** i18n key or skill name. */
   id: string;
   locale?: Locale;
@@ -88,6 +91,9 @@ export function exportBundle(
   }
   if (state.conditionalLines && Object.keys(state.conditionalLines).length) {
     bundle.conditionalLines = state.conditionalLines;
+  }
+  if (state.responseStyle && Object.keys(state.responseStyle).length) {
+    bundle.responseStyle = state.responseStyle;
   }
   if (state.builtinSkills && Object.keys(state.builtinSkills).length) {
     const skills: Record<string, { body?: string; disabled?: boolean }> = {};
@@ -157,6 +163,19 @@ export function parseBundle(rawJson: string): CustomizationBundle {
     if (Object.keys(cl).length) out.conditionalLines = cl;
   }
 
+  if (r.responseStyle && typeof r.responseStyle === 'object') {
+    const rs: Partial<Record<Locale, string>> = {};
+    for (const [loc, v] of Object.entries(r.responseStyle as Record<string, unknown>)) {
+      if (!(SUPPORTED_LOCALES as readonly string[]).includes(loc)) continue;
+      if (typeof v !== 'string' || !v.trim()) continue;
+      if (Buffer.byteLength(v, 'utf-8') > MAX_PROMPT_OVERRIDE_BYTES) {
+        throw new BundleError(`response-style 过大：${loc}`);
+      }
+      rs[loc as Locale] = v;
+    }
+    if (Object.keys(rs).length) out.responseStyle = rs;
+  }
+
   if (r.builtinSkills && typeof r.builtinSkills === 'object') {
     const bs: Record<string, { body?: string; disabled?: boolean }> = {};
     for (const [name, ov] of Object.entries(r.builtinSkills as Record<string, unknown>)) {
@@ -213,6 +232,15 @@ export function previewBundleImport(
     diff.push({ kind: 'conditional', id: key, action, before: existing === undefined ? undefined : String(existing), after: String(val) });
   }
 
+  // Response-style contracts (per locale)
+  for (const loc of Object.keys(bundle.responseStyle ?? {}) as Locale[]) {
+    const val = bundle.responseStyle![loc];
+    if (val === undefined) continue;
+    const existing = current.responseStyle?.[loc];
+    const action = existing === undefined ? 'add' : existing === val ? 'unchanged' : 'replace';
+    diff.push({ kind: 'responseStyle', id: 'responseStyle', locale: loc, action, before: preview(existing), after: preview(val) });
+  }
+
   // Skills
   for (const [name, ov] of Object.entries(bundle.builtinSkills ?? {})) {
     const existing = current.builtinSkills?.[name];
@@ -252,6 +280,7 @@ export function applyBundle(
   const next: CustomizationState = { schemaVersion: 1 };
   if (bundle.promptOverrides) next.promptOverrides = bundle.promptOverrides;
   if (bundle.conditionalLines) next.conditionalLines = bundle.conditionalLines;
+  if (bundle.responseStyle) next.responseStyle = bundle.responseStyle;
   const skillBodies: Record<string, string> = {};
   if (bundle.builtinSkills) {
     const bs: NonNullable<CustomizationState['builtinSkills']> = {};

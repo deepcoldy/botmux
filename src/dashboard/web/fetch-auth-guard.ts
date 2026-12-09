@@ -13,8 +13,12 @@ const PLUGIN_SERVICE_PROXY_PATH_RE = /^\/api\/plugins\/[^/]+\/service(?:\/|$)/;
  * - Same-origin 401s from `/api/plugins/:id/service/*` carrying
  *   `x-botmux-plugin-proxy: 1` came from the upstream plugin service, not
  *   Dashboard session expiry, so pass them straight to the plugin caller.
- * - Unmarked 401s (excluding expected `x-botmux-auth-scope: workbench` denials)
- *   indicate Dashboard session expiry or read-only mode.
+ * - `x-botmux-auth-scope: workbench` denials are narrow Workbench identities.
+ * - `x-botmux-auth-scope: feishu-user` on `/api/feed-groups` is a missing/
+ *   revoked Feishu label user OAuth, handled by the label dialog's own
+ *   authorize button, not the Dashboard login overlay.
+ * - Unmarked 401s (excluding the scoped denials above) indicate Dashboard
+ *   session expiry or read-only mode.
  */
 export function classifyFetchUnauthorized(params: {
   input: RequestInfo | URL;
@@ -50,6 +54,16 @@ export function classifyFetchUnauthorized(params: {
     return { kind: 'ignore' };
   }
   if (response.headers.get('x-botmux-auth-scope') === 'workbench') {
+    return { kind: 'ignore' };
+  }
+  // /api/feed-groups 的 401 user_login_required 表示「飞书标签的 owner 用户授权」
+  // 缺失或已被上游吊销，Dashboard 登录本身仍然有效；该失败由标签对话框自己的
+  // 「立即授权」入口处理，不能弹 Dashboard 登录失效遮罩。服务端只对这个路由的
+  // 授权类 401 打 feishu-user scope，且这里再用路径收窄，避免豁免扩散。
+  if (
+    response.headers.get('x-botmux-auth-scope') === 'feishu-user'
+    && pathname === '/api/feed-groups'
+  ) {
     return { kind: 'ignore' };
   }
 
