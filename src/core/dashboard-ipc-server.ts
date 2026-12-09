@@ -428,6 +428,7 @@ import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLi
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
+import { meegoAuthorizationContinuation } from './meego-authorization-continuation.js';
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
@@ -6651,12 +6652,26 @@ async function handleProviderAuthRequest(
         && (source === 'local' || !platformAuthorizeUrl());
     } catch { return false; }
   } : undefined;
+  // The continuation is admitted as the turn principal, so only their own
+  // authorization resumes the turn. A promoted botActorOwner turn is excluded:
+  // its recorded turn caller is the source bot, which the continuation core
+  // cannot resolve as a human caller (no_human_caller); #4822 keeps the
+  // authorize-then-manual-retry semantics for that identity shape.
+  const autoContinue = provider === 'meego' && openId === callerOpenId && !botActorOwner;
+  // Freeze the human-activity baseline and the request window BEFORE the async
+  // login/delivery await: a steer arriving inside it must supersede the wait,
+  // and a completion event firing before registration must be reconciled.
+  const humanAtBaseline = ds.lastHumanMessageAt;
+  const authRequestStartedAt = Date.now();
+  // The verified botActorOwner promotion and the credential route must stay
+  // current across the async auth request; a stale authority fails closed.
   const providerAuthorizationStillCurrent = () => botActorOwnerExecutionStillCurrent()
     && localBytecloudPolicyCurrent?.() !== false;
   const supersededMeegoRequest = () => ({ state: 'unavailable' as const, detail: 'authorization context changed' });
   const result = await requestProviderAuth({
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
+    autoContinue,
   }, {
     requestMeegoLogin: async (person, meegoTenant) => {
       // Cancellation before the provider call avoids creating a fresh private
@@ -6695,7 +6710,32 @@ async function handleProviderAuthRequest(
       ? 'the ByteCloud credential route changed; retry under the current policy'
       : 'the current owner or turn changed; retry under the current policy');
   }
-  return jsonRes(res, 200, { ok: true, provider, ...result });
+  // The auto-continue instruction is composed into the RESPONSE object only;
+  // `result` may be a shared in-flight outcome object from the provider dedup
+  // layer, so mutating `result.message` would bleed the text into concurrent
+  // requests (including a non-arming BOTMUX_AS caller).
+  let autoContinueMessage: string | undefined;
+  if (autoContinue && (result.status === 'delivered' || result.status === 'pending')) {
+    const armed = meegoAuthorizationContinuation.register(ds, {
+      openId,
+      tenant: tenant as MeegoTenant | undefined,
+      turnId: origin.turnId,
+      humanAt: humanAtBaseline,
+      since: authRequestStartedAt,
+      channel: result.continuationChannel === 'shared-consent-click' ? 'shared-consent-click' : 'meego-login-event',
+    });
+    // If a newer human input landed during the request window the wait is not
+    // armed; do not tell the agent the turn continues by itself.
+    if (armed) {
+      autoContinueMessage = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
+    }
+  }
+  return jsonRes(res, 200, {
+    ok: true,
+    provider,
+    ...result,
+    ...(autoContinueMessage ? { message: autoContinueMessage } : {}),
+  });
 }
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;
