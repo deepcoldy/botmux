@@ -380,6 +380,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `regularGroupMentionMode` | 什么时候必须 @ 才回：`always`（默认）、`topic`、`never`、`ambient`。单个群可用 `/mention-mode` 覆盖。见 [@ 策略](/mention-mode) |
 | `maxLiveWorkers` | 同时常驻的会话数上限，默认 30。超过后最久没用的会话自动休眠（结束后台进程回收内存，下条消息再恢复） |
 | `idleSuspendMinutes` | 会话连续空闲多少分钟后自动休眠。默认不设，即空闲不超时 |
+| `idleAutoCompact` | 闲置自动压缩（[`/idlecompact`](/slash-commands)）的默认值和通知，例如 `{"enabled":true,"minutes":50,"notify":"compacted"}`。`enabled` / `minutes`（1–59，默认 55）只管没单独设置过的会话，会话里用 `/idlecompact on\|off\|分钟` 或卡片按钮设过的（包括显式关）以会话为准；`notify` 管本 bot 所有会话的话题通知：`all`（默认，每条都发）、`compacted`（不发「上下文太小跳过」，压缩完成和失败照发）、`none`（都不发，只写日志）。没写的字段沿用[全局设置](/global-settings#idle-auto-compact)，两层都没设时和以前一样：默认关、每条通知都发 |
 | `env` | 注入到这个 bot 会话的环境变量 `{ "KEY": "值" }`。见上方[接入 GLM / 第三方服务商](#glm-provider)和下方[会话环境变量](#session-env) |
 | `envUnset` | 在这个 bot 的会话里去掉的继承变量名，如 `["HTTPS_PROXY"]`。`PATH` / `HOME` 和 botmux 保留变量不能去掉 |
 | `envPolicy` | 进程环境继承策略，默认继承宿主环境；`strict` 只保留基础变量和你列出的名字。见下方[严格进程环境继承](#strict-env) |
