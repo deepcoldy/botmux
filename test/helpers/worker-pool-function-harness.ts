@@ -25,6 +25,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
+import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
@@ -69,6 +70,8 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   inFlightStreamingCardPatchVisibleStatus: () => new WeakMap(),
   completedTerminalTurns: () => new WeakMap(),
   postTerminalDirectSubmitSessions: () => new WeakSet(),
+  supersededLiveTurnKeys: () => new WeakMap(),
+  turnDispatchAttemptHighWaterTransitions: () => new WeakMap(),
   // Streaming-card idempotent-uuid module-scope state (worker-pool.ts). Sliced
   // lifecycle closures such as clearWorkerRuntimeProvenance reach these.
   activeReadyFallbackPosts: () => new WeakMap(),
@@ -152,6 +155,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'scheduledSessionRunWithEvidence') return scheduledSessionRunWithEvidence;
   if (key === 'settleScheduledSessionRun') return settleScheduledSessionRun;
   if (key === 'findScheduleRunTrigger') return findScheduleRunTrigger;
+  if (key === 'hasPendingSessionTurns') return hasPendingSessionTurns;
   // worker-pool's sliced suspend/close closures call the opt-in preview-card
   // session-close hook; the slice runs with module imports erased, so wire the
   // real function here instead of letting the Proxy fall back to globalThis.
@@ -190,11 +194,20 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
+    'acceptedInputTurnKey', 'currentTurnDispatchAttempt', 'hasOpenCurrentTurnExecution', 'isSupersededLiveTurn',
+    'isTerminalTypedTurnId', 'sessionHasLiveTurn', 'sessionHasLiveWorkAfterTerminal', 'backgroundOnlyTerminalBoundary',
+    'backgroundOnlyPatch', 'syncBackgroundOnlyProjection', 'turnDispatchAttemptHighWaterTransition',
+    'hasUnsettledAcceptedInput',
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
     'canSafelyReplaceIdleWorker',
-    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter'].includes(key)) {
+    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
+    // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
+    // module-local lifecycle clearer; sliced legacy handlers erase the module
+    // scope, so resolve the real extracted function (its dashboardEventBus
+    // publish is best-effort wrapped and resolves through the same proxy).
+    'clearQoderLiveMetadata'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];

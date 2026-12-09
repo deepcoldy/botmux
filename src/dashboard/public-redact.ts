@@ -179,6 +179,8 @@ const PRIVATE_SESSION_FIELDS = new Set([
   // sufficient for the existing fallback label.
   'runtimeId',
   'runtimeDisplayName',
+  'runtimeMode',
+  'qoderAvailableCommands',
   'previewUserText',
   'previewBotText',
   'previewUserFullText',

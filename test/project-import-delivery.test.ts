@@ -65,7 +65,7 @@ beforeEach(async () => {
   vi.spyOn(sessionManager, 'ensureSessionWhiteboard').mockImplementation(() => {});
   vi.spyOn(sessionManager, 'rememberLastCliInput').mockImplementation(() => {});
   vi.spyOn(sessionManager, 'buildFollowUpCliInput').mockImplementation(prompt => ({ content: prompt }));
-  vi.spyOn(groups, 'isInChat').mockResolvedValue(true);
+  vi.spyOn(groups, 'botInChat').mockResolvedValue(true);
   replyCardSpy = vi.spyOn(client, 'replyMessage').mockResolvedValue('om_import_topic_card');
   updateCardSpy = vi.spyOn(client, 'updateMessage').mockResolvedValue(undefined);
   fork = vi.spyOn(pool, 'forkWorker').mockImplementation(() => {});
@@ -168,7 +168,7 @@ describe('project import actual delivery endpoint with real trigger and durable 
   it.each(['closed', 'moved', 'policy', 'coordinator'] as const)(
     'rejects %s during the real trigger await before lease claim and can safely retry the same key', async change => {
       const body = request();
-      vi.mocked(groups.isInChat).mockImplementationOnce(async () => {
+      vi.mocked(groups.botInChat).mockImplementationOnce(async () => {
         if (change === 'closed') source.status = 'closed';
         else if (change === 'moved') { source.rootMessageId = 'om_moved'; source.routeRevision = 2; }
         else if (change === 'policy') await writeGroupCollaborationMode(dataDir, { chatId: CHAT, mode: 'standard' });

@@ -54,7 +54,21 @@ export const NATIVE_GATEWAY_ROUTE_PATTERNS = {
   sourceIdentity: '/api/core/source-identity',
   /** POST NativeGatewayCoreProfileRequest: the core settings new sessions use. */
   coreProfile: '/api/native-gateway/core-profile',
+  /**
+   * GET: the messages the model of one live turn sent with `botmux send` and
+   * the gateway has not settled yet (`?triggerId=`). POST NativeGatewaySendSettlement:
+   * how the gateway delivered one of them.
+   */
+  sends: '/api/sessions/:sessionId/native-gateway-sends',
 } as const;
+
+/**
+ * POST NativeGatewayCliSendRequest: `botmux send` in a native gateway session
+ * hands one message to its core. Called by the session's own CLI with the
+ * session's rotating turn capability (never the gateway credential), so it is
+ * not a gateway-exclusive route.
+ */
+export const NATIVE_GATEWAY_CLI_SEND_PATTERN = '/api/sessions/:sessionId/native-gateway-send';
 
 /**
  * The routes only the gateway calls (the Dashboard proves a core through
@@ -67,6 +81,7 @@ export const NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS: readonly string[] = [
   NATIVE_GATEWAY_ROUTE_PATTERNS.progress,
   NATIVE_GATEWAY_ROUTE_PATTERNS.reminderState,
   NATIVE_GATEWAY_ROUTE_PATTERNS.coreProfile,
+  NATIVE_GATEWAY_ROUTE_PATTERNS.sends,
   // The general exact-turn interrupt (nativeGatewayInterruptPath): the
   // Dashboard stops a turn of this core through the gateway, never directly.
   '/api/sessions/:sessionId/turns/:triggerId/interrupt',
@@ -162,6 +177,21 @@ export function nativeGatewayProgressPath(sessionId: string, triggerId: string):
 /** GET exact-turn recipient reminder state. */
 export function nativeGatewayReminderStatePath(sessionId: string, triggerId: string): string {
   return `${sessionRoute(NATIVE_GATEWAY_ROUTE_PATTERNS.reminderState, sessionId)}${triggerQuery(triggerId)}`;
+}
+
+/** GET the unsettled model messages of one live turn. */
+export function nativeGatewaySendsPath(sessionId: string, triggerId: string): string {
+  return `${sessionRoute(NATIVE_GATEWAY_ROUTE_PATTERNS.sends, sessionId)}${triggerQuery(triggerId)}`;
+}
+
+/** POST NativeGatewaySendSettlement. */
+export function nativeGatewaySendSettlePath(sessionId: string): string {
+  return sessionRoute(NATIVE_GATEWAY_ROUTE_PATTERNS.sends, sessionId);
+}
+
+/** POST NativeGatewayCliSendRequest (the session's CLI). */
+export function nativeGatewayCliSendPath(sessionId: string): string {
+  return sessionRoute(NATIVE_GATEWAY_CLI_SEND_PATTERN, sessionId);
 }
 
 /** POST NativeGatewayCoreProfileRequest. */
@@ -260,4 +290,67 @@ export interface NativeGatewaySourceIdentity {
     workerProcessStart: string | undefined;
     proxyPort: number;
   };
+}
+
+/**
+ * `botmux send --response-kind`, as in Feishu: `progress` (the default) for
+ * intermediate reports, `final` for the turn's answer (once), `auxiliary` for
+ * an addition after it.
+ */
+export type NativeGatewaySendKind = 'progress' | 'final' | 'auxiliary';
+
+/** One message the model of a live turn sent, as the gateway is to deliver it. */
+export interface NativeGatewaySendSnapshot {
+  id: string;
+  kind: NativeGatewaySendKind;
+  text: string;
+}
+
+/** GET sends: 200 body. Empty when the turn is not the session's live execution. */
+export interface NativeGatewaySendsResponse {
+  ok: true;
+  sends: NativeGatewaySendSnapshot[];
+}
+
+/**
+ * How the gateway settled one message. `delivered`: in the turn's stream card
+ * (`card`) or as a message of its own (`message`). `rejected`: not sent, for a
+ * reason the model can act on. `uncertain`: the platform may or may not have
+ * taken it; it is never sent again.
+ */
+export type NativeGatewaySendOutcome =
+  | { status: 'delivered'; via: 'card' | 'message' }
+  | { status: 'rejected'; reason: 'rate_limited' | 'send_failed' | 'not_allowed' }
+  | { status: 'uncertain' };
+
+/** POST sends: one settlement, for a message of the live turn `triggerId`. */
+export type NativeGatewaySendSettlement = {
+  triggerId: string;
+  id: string;
+  outcome: NativeGatewaySendOutcome;
+};
+
+/** POST sends: 200 body. `settled` is false for a message the core does not hold (any more). */
+export interface NativeGatewaySendSettleResponse {
+  ok: true;
+  settled: boolean;
+}
+
+/** POST CLI send: what the session's `botmux send` hands its core. */
+export type NativeGatewayCliSendRequest = {
+  text: string;
+  responseKind?: NativeGatewaySendKind;
+  originCapability?: string;
+  originTurnId?: string;
+  originDispatchAttempt?: number;
+};
+
+/**
+ * POST CLI send: 200 body. `timeout`: the gateway did not settle the message
+ * in time; it may still be sent while the turn runs.
+ */
+export interface NativeGatewayCliSendResponse {
+  ok: true;
+  id: string;
+  outcome: NativeGatewaySendOutcome | { status: 'timeout' };
 }

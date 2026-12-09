@@ -54,8 +54,7 @@ async function mount(element: Parameters<typeof TestRenderer.create>[0]) {
   return renderer;
 }
 async function edit(renderer: ReactTestRenderer, draft = 'submitted draft') {
-  await act(async () => renderer.root.findAllByType('dialog').find(dialog => dialog.props.className === 'workspace-agents-dialog')!
-    .findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+  await act(async () => renderer.root.findByProps({ 'data-workspace-agents-view': 'source' }).props.onClick());
   await act(async () => renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.onChange({ currentTarget: { value: draft } }));
 }
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });

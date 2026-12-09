@@ -42,6 +42,30 @@ function runNodeScript(script: string, env: NodeJS.ProcessEnv) {
 }
 
 /**
+ * Resolve a bare `botmux` through a login bash with a fixture-controlled PATH.
+ *
+ * `--noprofile` is mandatory on the Linux self-hosted runners (and any
+ * Debian/Ubuntu host): a plain `bash -lc` sources /etc/profile, whose stock
+ * Debian snippet UNCONDITIONALLY reassigns PATH to the system directories
+ * (and /etc/profile.d/*.sh then appends host paths), wiping the PATH the test
+ * injects to stand in for Volta's `~/.volta/bin` entry. That exact wash-out
+ * produced `bash: line 1: botmux: command not found` (status 127) for both
+ * Volta cases in CI run 48115696583 (bun-test 3/3, jobs 147661572159).
+ *
+ * Skipping profile startup files loses no coverage here: the fixture HOME is
+ * intentionally empty of .bashrc/.bash_profile/.profile, and the postinstall's
+ * refusal to write those files for a Volta staging layout is asserted by the
+ * callers (existsSync(...) === false). The rc-writing contract itself is
+ * pinned by the install-path-entry cases above.
+ */
+function runLoginShellBotmux(home: string, pathEntries: string[]) {
+  return spawnSync('bash', ['--noprofile', '-lc', 'botmux --version'], {
+    encoding: 'utf-8',
+    env: { HOME: home, PATH: pathEntries.join(':') },
+  });
+}
+
+/**
  * Pins the npm single-version binary distribution (PR #873).
  *
  * GOAL BEING PROTECTED: `npm i -g botmux` must produce exactly ONE global botmux
@@ -319,6 +343,8 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     reuseHome?: string;
     /** PNPM_HOME exported to the child, relative to the tmp base. */
     pnpmHomeRelPath?: string;
+    /** VOLTA_HOME exported to the child, relative to the tmp base. */
+    voltaHomeRelPath?: string;
     /** Symlinks created in the tmp base first, as [link, target] relative paths. */
     symlinks?: Array<[string, string]>;
   }) {
@@ -387,9 +413,10 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     if (opts.binDirOnPath) env.PATH = `${join(home, '.botmux', 'bin')}:${process.env.PATH}`;
     if (opts.shell) env.SHELL = opts.shell;
     if (opts.pnpmHomeRelPath) env.PNPM_HOME = join(base, opts.pnpmHomeRelPath);
+    if (opts.voltaHomeRelPath) env.VOLTA_HOME = join(base, opts.voltaHomeRelPath);
 
     const r = runNodeScript(join(pkg, 'scripts', 'postinstall-bin.mjs'), env);
-    return { ...r, launcher, binary, home, wrote: existsSync(launcher) };
+    return { ...r, base, pkg, launcher, binary, home, wrote: existsSync(launcher) };
   }
 
   it('global install → writes a launcher that execs the platform binary', () => {
@@ -595,6 +622,158 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     const r = runPostinstall({ global: 'true', sourceCheckout: true });
     expect(r.status).toBe(0);
     expect(r.wrote).toBe(false);
+  });
+
+  it('Volta staging install (default ~/.volta/tmp/image/packages/...) skips launcher and rc edits so bare botmux resolves to Volta shim (#4833)', () => {
+    const stagingRel = join('home', '.volta', 'tmp', 'image', 'packages', '.tmpAbCdEf', 'lib', 'node_modules', 'botmux');
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: stagingRel,
+      shell: '/bin/bash',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(false);
+    expect(existsSync(join(r.home, '.bashrc'))).toBe(false);
+    expect(existsSync(join(r.home, '.bash_profile'))).toBe(false);
+    expect(existsSync(join(r.home, '.profile'))).toBe(false);
+
+    // Simulate Volta finishing install: delete staging dir and expose working shim at $VOLTA_HOME/bin/botmux.
+    rmSync(join(r.base, 'home', '.volta', 'tmp'), { recursive: true, force: true });
+    const voltaBin = join(r.home, '.volta', 'bin');
+    mkdirSync(voltaBin, { recursive: true });
+    const voltaShim = join(voltaBin, 'botmux');
+    writeFileSync(voltaShim, '#!/bin/sh\necho "VOLTA-SHIM:$*"\n', { mode: 0o755 });
+    chmodSync(voltaShim, 0o755);
+
+    const shellRun = runLoginShellBotmux(r.home, [voltaBin, '/usr/bin', '/bin']);
+    expect(shellRun.status, shellRun.stderr).toBe(0);
+    expect(shellRun.stdout.trim()).toBe('VOLTA-SHIM:--version');
+  });
+
+  it('Volta staging install under custom VOLTA_HOME without VOLTA_HOME in env still skips ephemeral launcher (#4833)', () => {
+    const stagingRel = join('custom-volta', 'tmp', 'image', 'packages', '.tmp987654', 'lib', 'node_modules', 'botmux');
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: stagingRel,
+      shell: '/usr/bin/zsh',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(false);
+    expect(existsSync(join(r.home, '.zshenv'))).toBe(false);
+  });
+
+  it('ordinary npm global install under /tmp/image/packages/stable (without Volta .tmp segment or VOLTA_HOME) still writes launcher (#4833)', () => {
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('tmp', 'image', 'packages', 'stable', 'lib', 'node_modules', 'botmux'),
+      shell: '/usr/bin/zsh',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(true);
+    expect(r.stdout).not.toContain('Volta staging install detected');
+    expect(readFileSync(r.launcher, 'utf-8')).toBe(`#!/bin/sh\nexec "${realpathSync(r.binary)}" "$@"\n`);
+    expect(existsSync(join(r.home, '.zshenv'))).toBe(true);
+  });
+
+  it('Volta staging install matched via custom VOLTA_HOME env prefix (including symlinked VOLTA_HOME) skips launcher (#4833)', () => {
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('real-volta', 'tmp', 'staging', 'lib', 'node_modules', 'botmux'),
+      symlinks: [['link-volta', 'real-volta']],
+      voltaHomeRelPath: 'link-volta',
+      shell: '/usr/bin/zsh',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(false);
+    expect(existsSync(join(r.home, '.zshenv'))).toBe(false);
+  });
+
+  it('Volta reinstall removes a previously written stale Volta staging launcher so Volta shim works again (#4833)', () => {
+    const deadStagedBinary = '/nonexistent-home/.volta/tmp/image/packages/.tmpOLD999/lib/node_modules/botmux/node_modules/botmux-linux-x64/botmux';
+    const staleLauncher = `#!/bin/sh\nexec "${deadStagedBinary}" "$@"\n`;
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('home', '.volta', 'tmp', 'image', 'packages', '.tmpNEW123', 'lib', 'node_modules', 'botmux'),
+      existingLauncher: staleLauncher,
+      shell: '/bin/bash',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(false);
+    expect(existsSync(r.launcher)).toBe(false);
+
+    // Even when ~/.botmux/bin sits ahead of $VOLTA_HOME/bin on PATH (from an older install),
+    // removing the dead launcher lets the shell fall through cleanly to $VOLTA_HOME/bin/botmux.
+    const voltaBin = join(r.home, '.volta', 'bin');
+    mkdirSync(voltaBin, { recursive: true });
+    writeFileSync(join(voltaBin, 'botmux'), '#!/bin/sh\necho "VOLTA-SHIM-OK"\n', { mode: 0o755 });
+    chmodSync(join(voltaBin, 'botmux'), 0o755);
+
+    const shellRun = runLoginShellBotmux(r.home, [
+      join(r.home, '.botmux', 'bin'),
+      voltaBin,
+      '/usr/bin',
+      '/bin',
+    ]);
+    expect(shellRun.status, shellRun.stderr).toBe(0);
+    expect(shellRun.stdout.trim()).toBe('VOLTA-SHIM-OK');
+  });
+
+  it('Volta staging install preserves an existing healthy non-Volta launcher byte-for-byte (#4833)', () => {
+    const healthy = '#!/bin/sh\necho HEALTHY_NON_VOLTA\n';
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('home', '.volta', 'tmp', 'image', 'packages', '.tmpKEEP1', 'lib', 'node_modules', 'botmux'),
+      existingLauncher: healthy,
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(r.launcher, 'utf-8')).toBe(healthy);
+  });
+
+  it('Volta self-heal keeps an exact-format launcher whose Volta staging target still exists (#4833)', () => {
+    // Safety positive control for the destructive half of the self-heal: the
+    // stale launcher is only removed when the target is already gone. A live
+    // target (a staging tree that still exists during this very install) must
+    // leave the launcher byte-for-byte untouched.
+    const liveDir = tmp();
+    const liveTarget = join(
+      liveDir, '.volta', 'tmp', 'image', 'packages', '.tmpLIVE1',
+      'lib', 'node_modules', 'botmux', 'node_modules', `botmux-${process.platform}-${process.arch}`, 'botmux',
+    );
+    mkdirSync(dirname(liveTarget), { recursive: true });
+    writeFileSync(liveTarget, '#!/bin/sh\nprintf "LIVE-TARGET:%s\\n" "$@"\n', { mode: 0o755 });
+    chmodSync(liveTarget, 0o755);
+    const liveLauncher = `#!/bin/sh\nexec "${liveTarget}" "$@"\n`;
+
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('home', '.volta', 'tmp', 'image', 'packages', '.tmpKEEP2', 'lib', 'node_modules', 'botmux'),
+      existingLauncher: liveLauncher,
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(true);
+    expect(readFileSync(r.launcher, 'utf-8')).toBe(liveLauncher);
+    expect(existsSync(liveTarget)).toBe(true);
+  });
+
+  it('Volta staging install still fails loudly if the platform binary fails the host compatibility probe (#4833)', () => {
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('home', '.volta', 'tmp', 'image', 'packages', '.tmpBAD1', 'lib', 'node_modules', 'botmux'),
+      brokenBinary: true,
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('cannot run on this host');
+    expect(r.wrote).toBe(false);
+  });
+
+  it('permanent Volta tools/image/packages path (outside tmp/) is not misclassified as staging (#4833)', () => {
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('home', '.volta', 'tools', 'image', 'packages', 'botmux', 'lib', 'node_modules', 'botmux'),
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(true);
+    expect(readFileSync(r.launcher, 'utf-8')).toBe(`#!/bin/sh\nexec "${realpathSync(r.binary)}" "$@"\n`);
   });
 
   it('missing platform subpackage → FAILS the install (there is no Node fallback)', () => {

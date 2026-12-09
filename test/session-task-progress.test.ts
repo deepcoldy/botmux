@@ -230,6 +230,39 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     ]);
   });
 
+  it("reads Codex App plans and tracks native subagent completion from the original rollout", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "11", "30");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abcdef";
+    const rollout = join(day, `rollout-2026-11-30T18-00-00-${cliSessionId}.jsonl`);
+    const item = (payload: Record<string, unknown>) => JSON.stringify({ type: "response_item", payload });
+    mkdirSync(day, { recursive: true });
+    writeFileSync(rollout, [
+      JSON.stringify({ type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } }),
+      item({ type: "function_call", name: "update_plan", arguments: JSON.stringify({
+        plan: [{ step: "验证卡片", status: "in_progress" }],
+      }) }),
+      item({ type: "function_call", name: "spawn_agent", call_id: "spawn", arguments: JSON.stringify({
+        agent_type: "explorer", message: "检查卡片渲染",
+      }) }),
+      item({ type: "function_call_output", call_id: "spawn", output: JSON.stringify({ agent_id: "agent_abc" }) }),
+    ].join("\n") + "\n");
+
+    const session = { sessionId: "botmux-session", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    const running = readSessionTaskProgress(session);
+    expect(running.todos).toMatchObject({ total: 1, done: 0, hasInProgress: true });
+    expect(running.children).toEqual([
+      { kind: "subagent", id: "agent_abc", title: "检查卡片渲染", assignee: "explorer", state: "running" },
+    ]);
+    expect(shouldRenderTaskProgress(running)).toBe(true);
+
+    writeFileSync(rollout, item({
+      type: "function_call_output", call_id: "wait", output: JSON.stringify({ status: { agent_abc: { completed: "完成" } } }),
+    }) + "\n", { flag: "a" });
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: "agent_abc", state: "done" }]);
+  });
+
   it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
     const conv1 = "11111111-2222-3333-4444-555555555555";
     const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -268,8 +301,31 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
       },
     ];
     expect(parseNativeSubagents(entries, "antigravity")).toEqual([
-      { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "done" },
+      { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "reported" },
       { kind: "subagent", id: conv2, title: "Test Runner", assignee: "self", state: "closed" },
+    ]);
+  });
+
+  it("tracks Antigravity child reports from system messages without treating the reported result as success", () => {
+    const childId = "11111111-2222-3333-4444-555555555555";
+    const otherId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const notice = (header: string) => `System notice\n\n<SYSTEM_MESSAGE>\n${header}\n</SYSTEM_MESSAGE>`;
+    const entries = [
+      { type: "PLANNER_RESPONSE", step_index: 142, tool_calls: [
+        { name: "invoke_subagent", args: { Role: "Overview", TypeName: "image-generator" } },
+        { name: "invoke_subagent", args: { Role: "Comparison", TypeName: "image-generator" } },
+      ] },
+      { type: "GENERIC", step_index: 143, content: `Created the following subagent:\n${JSON.stringify({ conversationId: childId })}` },
+      { type: "GENERIC", step_index: 144, content: `Created the following subagent:\n${JSON.stringify({ conversationId: otherId })}` },
+      { type: "USER_INPUT", source: "USER_EXPLICIT", content: notice(`[Message] sender=${otherId} content=Quoted result`) },
+      { type: "SYSTEM_MESSAGE", source: "SYSTEM", status: "DONE", content: notice(
+        `[Message] timestamp=2026-12-08T08:55:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=Image service returned HTTP 503 (quoted sender=${otherId})`,
+      ) },
+    ];
+
+    expect(parseNativeSubagents(entries, "antigravity")).toMatchObject([
+      { id: childId, state: "reported" },
+      { id: otherId, state: "running" },
     ]);
   });
 

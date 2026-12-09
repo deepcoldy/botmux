@@ -24,6 +24,7 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Run scheduled tasks in a specific timezone | General → Scheduled tasks → Timezone | `scheduleTimeZone` | Follow host |
 | Prefix group names created by `/g` | General → Group Creation | `groupNamePrefix` | None |
 | Prefix automatic session titles in Codex Desktop | [Config file only](#codex-app-title-prefix) | `codexAppTitlePrefix` | None |
+| Turn idle auto-compact on for every session by default, with fewer notices | [Config file only](#idle-auto-compact) | `idleAutoCompact` | Off, every notice posted |
 | Hide worktrees in the repo picker | General → Repo Picker | `repoPickerMode` | Repos + worktrees |
 | Put new worktrees on a larger disk | General → Worktrees | `worktreeRoot` | Next to the main repo |
 | Let Claude carry on by itself after a transient model-service failure | General → Auto-continue after provider failures | `providerRecovery` | Off |
@@ -106,6 +107,27 @@ Botmux names new `codex-app` sessions after the first actual task. To identify t
 ```
 
 For example, “Debug image uploads” becomes `botmux: Debug image uploads`. Spaces and separators are kept as configured. The prefix is limited to 24 Unicode code points and the full title to 48. Omit the field or leave it empty for no prefix. It applies to automatic titles for new sessions from all `codex-app` bots on this machine. It doesn't change existing titles or sessions, other CLIs, or Feishu group names.
+
+## Idle auto-compact defaults {#idle-auto-compact}
+
+[`/idlecompact`](/en/slash-commands) is turned on session by session. To have sessions on this machine start with it on, or to post fewer compact notices, add this top-level field to `~/.botmux/config.json`, keeping your other settings:
+
+```json
+{
+  "idleAutoCompact": { "enabled": true, "minutes": 50, "notify": "compacted" }
+}
+```
+
+| Option | Meaning | Default |
+|---|---|---|
+| `enabled` | Whether sessions with no setting of their own start with it on | Off |
+| `minutes` | Idle minutes before those sessions are compacted, 1–59 | 55 |
+| `notify` | Which notices are posted in the topic: `all` every one; `compacted` no "skipped, context too small" notice, while completed compacts and failures (write refused, interrupted) are still posted; `none` nothing, log only | `all` |
+
+- Precedence: a session's own setting (`/idlecompact on|off|minutes` or the card button, an explicit off included) > the bot's `idleAutoCompact` in bots.json (overrides this field by field) > this.
+- The default is applied when a session's worker becomes ready, and checked again by the once-a-minute idle sweep, so a change takes effect within a minute without a restart. A session on by default is handled exactly like one turned on by hand.
+- Note: `idleSuspendMinutes` (idle timeout) and `maxLiveWorkers` (live session cap) do not wait for the compact. To compact before suspending, set `minutes` a few minutes below `idleSuspendMinutes`. Conversely, a session with idle auto-compact on (by hand or by default) that has run a turn is skipped by the operator idle sweep (`botmux maintenance suspend-idle`), CPU idle-spin reclaim and memory-pressure reclaim until it is suspended or its worker restarts; with the global default on, that covers every supported session.
+- Applies only to sessions that support `/idlecompact`: Claude Code; Codex on the tmux/hc backend without RPC input; and the Qoder CLI (any local backend; remote-runner, adopted, headless, and VC-receiver sessions excluded).
 
 ## Scheduled cleanup of idle sessions
 

@@ -424,7 +424,7 @@ import { buildTopicThreadContext } from './im/lark/topic-root-context.js';
 import { logger } from './utils/logger.js';
 import { errorMessage } from './utils/error-message.js';
 import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
-import { applyAllowedUsersResolve, shouldSilenceAllowedUsersOwnerDm, classifyAllowedUsersTerminalNotice } from './utils/allowed-users-apply.js';
+import { applyAllowedUsersResolve, shouldSilenceAllowedUsersOwnerDm, classifyAllowedUsersTerminalNotice, shouldOfferUserIdLookupGuidance } from './utils/allowed-users-apply.js';
 import { withFileLock, withFileLockSync } from './utils/file-lock.js';
 import {
   hasUnsettledCodexAppDispatch,
@@ -689,6 +689,7 @@ import {
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
   sessionAcceptsDirectCommand,
+  scheduleActiveRuntimePatch,
   postTurnStartingCard,
   reconcileBotStreamingCardPins,
   reconcileRestoredStreamingCardPins,
@@ -728,7 +729,8 @@ import {
   rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
-import { invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
 import { listeningServersOnPath, probeTmuxOwner, tmuxSocketPath, procIsBotmuxListener } from './core/tmux-server-guard.js';
@@ -750,6 +752,7 @@ import {
 } from './core/session-ready-handshake.js';
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
+import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -7213,7 +7216,7 @@ function sendStartupWelcomeMessages(coordinationMode: DurableCoordinationMode): 
   }
 }
 
-function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1): void {
+function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPermanentBatchError = false): void {
   if (attempt > 3) {
     // Retries exhausted (startup + 3 retries all degraded). Don't just fall
     // silent — the owner has been locked out or degraded for ~7.5 min and auto-recovery
@@ -7226,18 +7229,27 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1): void 
         configuredCount: (bot.config.allowedUsers ?? []).length,
         resolvedCount: bot.resolvedAllowedUsers?.length ?? 0,
       });
+      const offerUserIdLookupGuidance = shouldOfferUserIdLookupGuidance(
+        bot.config.allowedUsers ?? [], hasPermanentBatchError,
+      );
       if (terminalKind === 'allowlist-empty') {
         notifyAllowedUsersResolveFailure(
           larkAppId,
           `allowedUsers 自动解析在启动后重试 3 次仍失败，运行时白名单为空 —— 期间包括你在内的所有人都会被拒。` +
-          `请检查网络 / 飞书 contact API 后执行 \`botmux restart\` 重新解析。`,
+          `请检查网络 / 飞书 contact API 后执行 \`botmux restart\` 重新解析。` +
+          (offerUserIdLookupGuidance
+            ? `邮箱/手机号条目需要通讯录权限 contact:user.id:readonly；也可以改用该用户的 union_id（on_…），它只需要 contact:user.base:readonly。`
+            : ''),
           bot.resolvedAllowedUsers ?? [],
         );
       } else if (terminalKind === 'cache-degraded') {
         notifyAllowedUsersResolveFailure(
           larkAppId,
           `allowedUsers 自动解析在启动后重试 3 次仍失败，当前仍依赖本地缓存兜底运行（对话暂未受阻，但无法同步最新人员变更）。` +
-          `请检查飞书通讯录权限（如 contact:user.id:readonly 权限）或网络后执行 \`botmux restart\` 重新解析。`,
+          `请检查飞书通讯录权限或网络后执行 \`botmux restart\` 重新解析。` +
+          (offerUserIdLookupGuidance
+            ? `邮箱/手机号条目需要通讯录权限 contact:user.id:readonly；也可以改用该用户的 union_id（on_…），它只需要 contact:user.base:readonly。`
+            : ''),
           bot.resolvedAllowedUsers ?? [],
         );
       }
@@ -7301,12 +7313,12 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1): void 
           `[${larkAppId}] allowedUsers resolve retry #${attempt} still degraded` +
           `${applied.usedFallback ? ' (on cache)' : applied.resolved.length ? '' : ' (allowlist empty)'}`,
         );
-        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1);
+        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1, applied.hasPermanentBatchError === true);
       } catch (err: any) {
         logger.warn(
           `[${larkAppId}] allowedUsers resolve retry #${attempt} threw: ${err?.message ?? err}`,
         );
-        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1);
+        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1, false);
       }
     })();
   }, delayMs);
@@ -7962,10 +7974,62 @@ function idleAutoCompactNoticeText(ds: DaemonSession, notice: IdleAutoCompactNot
     : tr('idle_compact.notice.compacted_unknown', { minutes: notice.idleMinutes }, loc);
 }
 
+/** The bot / global `idleAutoCompact` layers, read live. */
+function idleAutoCompactPolicy(
+  ds: DaemonSession,
+  globalLayer = readGlobalConfig().idleAutoCompact,
+): ResolvedIdleAutoCompactPolicy {
+  return resolveIdleAutoCompactPolicy(globalLayer, getBot(ds.larkAppId).config.idleAutoCompact);
+}
+
+/** One session's step of the default (see followIdleAutoCompactDefault). */
+function syncIdleAutoCompactDefaultFor(ds: DaemonSession, globalLayer: IdleAutoCompactConfig | undefined): void {
+  try {
+    if (ds.session.idleAutoCompact && ds.session.idleAutoCompact.fromDefault !== true) return;
+    if (followIdleAutoCompactDefault(ds.session, {
+      supported: sessionSupportsIdleAutoCompact(ds),
+      started: ds.initConfig !== undefined,
+      policy: () => idleAutoCompactPolicy(ds, globalLayer),
+    })) {
+      sessionStore.updateSession(ds.session);
+      // The live card's toggle shows the new state without waiting for the next patch.
+      try { scheduleActiveRuntimePatch(ds); } catch { /* card refresh is cosmetic */ }
+      const now = ds.session.idleAutoCompact;
+      const state = now?.enabled
+        ? `on (${now.minutes !== undefined ? `${now.minutes}m` : `${IDLE_AUTO_COMPACT_DEFAULT_MINUTES}m, built-in`})`
+        : 'off';
+      logger.info(`[idle-compact] ${tag(ds)} follows the idleAutoCompact default: ${state}`);
+    }
+  } catch (error) {
+    logger.warn(`[idle-compact] ${tag(ds)} default sync failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Apply the bot / global `/idlecompact` default to every supported session
+ *  that has no setting of its own. Runs at the top of the 60s idle sweep,
+ *  before the idle reclaims, so a default-on session is handled exactly like one
+ *  turned on by hand. Only a session whose worker was started is turned on:
+ *  a cold one restored after a daemon restart has no launch config yet, and
+ *  support (Codex RPC input) cannot be judged from the row alone. A session
+ *  that follows the default and turns out unsupported is switched off again,
+ *  so nothing it cannot use keeps holding its reclaim. */
+function syncIdleAutoCompactDefaults(): void {
+  let globalLayer: IdleAutoCompactConfig | undefined;
+  try {
+    globalLayer = readGlobalConfig().idleAutoCompact;
+  } catch (error) {
+    logger.warn(`[idle-compact] default sync skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  for (const ds of activeSessions.values()) syncIdleAutoCompactDefaultFor(ds, globalLayer);
+}
+
 /** Per-session opt-in idle auto-compact (core/idle-auto-compact.ts), run from
  *  the 60s idle sweep. The compact itself goes through the same passthrough
  *  path as the card 「🗜️ 压缩」 button, gated like the threshold auto-compact. */
 function runIdleAutoCompact(): void {
+  let notifyGlobalLayer: IdleAutoCompactConfig | undefined;
+  try { notifyGlobalLayer = readGlobalConfig().idleAutoCompact; } catch { /* unreadable: bot layer or the default */ }
   runIdleAutoCompactSweep(activeSessions.values(), {
     supported: sessionSupportsIdleAutoCompact,
     // The sweep gates on these in the same synchronous tick it sends in, and
@@ -7989,10 +8053,17 @@ function runIdleAutoCompact(): void {
       return delivered;
     },
     notify: (ds, notice) => {
+      let mode: ResolvedIdleAutoCompactPolicy['notify'] = 'all';
+      try { mode = idleAutoCompactPolicy(ds, notifyGlobalLayer).notify; } catch { /* unreadable config: keep the default */ }
+      if (!idleAutoCompactNoticeAllowed(notice.kind, mode)) {
+        logger.info(`[idle-compact] ${tag(ds)} ${notice.kind} notice not posted (notify=${mode})`);
+        return;
+      }
       void sessionReply(sessionAnchorId(ds), idleAutoCompactNoticeText(ds, notice), 'text', ds.larkAppId)
         .catch(err => logger.warn(`[${tag(ds)}] idle auto-compact notice failed: ${err instanceof Error ? err.message : String(err)}`));
     },
     log: message => logger.info(message),
+    debug: message => logger.debug(message),
   });
 }
 
@@ -8004,6 +8075,8 @@ function runIdleAutoCompact(): void {
  * this, passthrough commands silently PATCH the previous card and the user
  * sees no visible response.
  */
+// The re-fork branches cannot call this (no live card to freeze) and share
+// core/refork-turn-start.ts instead: keep worker-independent steps in both.
 function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
   noteTurnStarted(ds, turnId);
   // The previous turn's「下一步」row stops being the last card's.
@@ -27016,6 +27089,14 @@ function forkReservedInitialSession(
   // caller's object identity so durablePrimaryWorkerAdmission can observe the
   // deferred path and hold the Inbox claim until the final admission result.
   const admissionOpts = forkOptions;
+  let openingAdmission: WorkerForkAdmission | undefined;
+  let openingTurn: ReturnType<typeof noteOpeningTurnStarted> | undefined;
+  if (turnId) {
+    observeForkAdmission(admissionOpts, admission => {
+      openingAdmission = admission;
+      openingTurn?.onForkAdmission(admission);
+    });
+  }
   try {
     accepted = forkWorker(ds, input, turnId ? {
       turnId,
@@ -27075,6 +27156,14 @@ function forkReservedInitialSession(
     ds.initialStartPending = false;
     clearInitialStartBuffers(ds);
     return false;
+  }
+  // The opening turn bypasses beginNewTurn too. A synchronous refusal is not a
+  // launch; true without an admission may still be preparing asynchronously and
+  // must stay registered until its accepted/deferred/rejected callback.
+  if (turnId && openingAdmission !== 'rejected') {
+    openingTurn = noteOpeningTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
+    openingTurn.markForkReturned(accepted);
+    if (openingAdmission) openingTurn.onForkAdmission(openingAdmission);
   }
   rememberLastCliInput(ds, userPrompt, input, turnId);
   if (turnId && trustedCaller) {
@@ -34571,6 +34660,7 @@ async function handleThreadReplyAdmittedInner(
   let initialStartClaimToken: string | undefined;
   let initialStartClaimWaitsForQueuedAck = false;
   let retainInitialStartClaim = false;
+  let reforkTurn: ReturnType<typeof noteReforkTurnStarted> | undefined;
   // The opening marker has a separate one-shot lifetime from the route gate.
   // Keep its lease until an actual worker/durable queue accepts the turn; the
   // outer finally below covers builder/ack failures and every silent early return.
@@ -35794,20 +35884,9 @@ async function handleThreadReplyAdmittedInner(
     // new Worker card until the next screenshot upload, which makes a fresh
     // @mention appear to resurrect the wrong CLI UI.
     advancePendingStreamingCardTurn(ds, parsed.messageId);
-    // Same new-turn bookkeeping as beginNewTurn (this branch bypasses it):
-    // without clearing, a previous turn's deliberate-silence marker survives the
-    // re-fork and mislabels THIS turn's idle card 「已处理 · 判定无需回复」.
-    ds.messageListenerCompletedTurnId = undefined;
-    ds.silentIdleTurnId = undefined;
-    ds.completedIdleTurnId = undefined;
-    ds.failedIdleTurnId = undefined;
-    ds.currentTurnId = parsed.messageId;
-    // A suspended/exited worker is the usual way back to a session, so this
-    // turn must also take the「下一步」row off the previous turn's card;
-    // otherwise that row stays clickable and this turn's own row is refused
-    // as belonging to an older turn.
-    noteReplyCardTurnStarted(ds, parsed.messageId);
-    ds.currentImageKey = undefined;
+    // The new-turn bookkeeping beginNewTurn does outside the live card
+    // (this branch bypasses it); shared with the doc-comment re-fork.
+    reforkTurn = noteReforkTurnStarted(ds, parsed.messageId, () => sessionStore.updateSession(ds.session));
     try {
       persistStreamCardState(ds);
     } catch (error) {
@@ -35901,6 +35980,8 @@ async function handleThreadReplyAdmittedInner(
         const recoverThroughCodexLedger = isCodexAppCliId(
           ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId,
         );
+        const queuedForkOptions: ForkWorkerOptions = {};
+        observeForkAdmission(queuedForkOptions, admission => reforkTurn?.onForkAdmission(admission));
         const queuedReforkAccepted = forkWorker(
           ds,
           recoverThroughCodexLedger ? '' : (ds.session.queuedActivationInput ?? ''),
@@ -35912,7 +35993,9 @@ async function handleThreadReplyAdmittedInner(
               ? { trustedCaller: ds.session.queuedActivationInput.trustedCaller }
               : {}),
           },
+          queuedForkOptions,
         );
+        reforkTurn?.markForkReturned(queuedReforkAccepted);
         // A user-triggered refork ends the post-restart recovery silence. This
         // queued path returns without rememberLastCliInput (the ordinary place
         // that clears suppressRecoveryCard), so without this line the flag
@@ -35943,12 +36026,15 @@ async function handleThreadReplyAdmittedInner(
     if (retainedQueuedActivation) {
       await stageCurrentBehindQueuedActivation();
       try {
+        const retainedForkOptions: ForkWorkerOptions = {};
+        observeForkAdmission(retainedForkOptions, admission => reforkTurn?.onForkAdmission(admission));
         const retainedReforkAccepted = forkWorker(ds, retainedQueuedActivation, {
           resume: ds.hasHistory,
           turnId: ds.session.queuedActivationTurnId,
           dispatchAttempt: ds.session.queuedActivationDispatchAttempt,
           ...(retainedQueuedActivation.trustedCaller ? { trustedCaller: retainedQueuedActivation.trustedCaller } : {}),
-        });
+        }, retainedForkOptions);
+        reforkTurn?.markForkReturned(retainedReforkAccepted);
         // Same recovery-silence contract as the queuedActivationPending branch
         // above: only an ACCEPTED fork (true, same predicate as the main
         // refork path) means the user has intervened and clears
@@ -36186,6 +36272,8 @@ async function handleThreadReplyAdmittedInner(
               }
             : {}),
         }) === 'accepted';
+        if (reforkAccepted) reforkTurn?.markAccepted();
+        reforkTurn?.markForkReturned(reforkAccepted);
       } else {
         // R4-B1: freeze the admission-time steer authorization onto this opening
         // payload — but ONLY for a genuine interactive current turn, never a
@@ -36197,6 +36285,8 @@ async function handleThreadReplyAdmittedInner(
         if (reforkTrustedCaller && !queuedHasDurableTail) {
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }
+        const forkOptions = primaryAdmission?.options ?? {};
+        observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
         reforkAccepted = forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
           // input cold-spawns rather than `--resume`-ing an empty session.
@@ -36230,13 +36320,15 @@ async function handleThreadReplyAdmittedInner(
                 },
               }
             : {}),
-        }, primaryAdmission?.options);
+        }, forkOptions);
+        reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
     } catch (e) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
       if (openingTurn) releaseClaimedInitialUserTurn();
+      reforkTurn?.releaseIdleCompactArmIfUnadmitted();
       throw e;
     }
     // refork 成功才算本轮已交给 CLI。fork 抛错（rethrow）或返回 false（quarantine /
@@ -36245,6 +36337,7 @@ async function handleThreadReplyAdmittedInner(
     if (!reforkAccepted
       || (ds.session.xpiSharedCwdAdmissionGroupId && !xpiAdmissionAcquired)) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
+      reforkTurn?.releaseIdleCompactArm();
       if (threadTrustedCaller) {
         const queued = queueXpiSharedCwdTurn({
           ds,
@@ -36314,6 +36407,10 @@ async function handleThreadReplyAdmittedInner(
     }
   }
   } finally {
+    // Every early return/throw after the re-fork turn bookkeeping bypasses the
+    // explicit fork-failure branches above. Only an accepted or still-deferred
+    // fork keeps its arm; a late terminal rejection withdraws the exact arm.
+    reforkTurn?.releaseIdleCompactArmIfUnadmitted();
     // Includes prompt-builder / acknowledgement failures and current-generation
     // early returns. Accepted queue branches settle or release the lease above.
     releaseClaimedInitialUserTurn();
@@ -37518,63 +37615,73 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       ds.streamCardId = undefined;
       ds.streamCardNonce = undefined;
       advancePendingStreamingCardTurn(ds, turnId);
-      // Same new-turn bookkeeping as beginNewTurn (this branch bypasses it) —
-      // see the Lark-message re-fork branch above.
-      ds.messageListenerCompletedTurnId = undefined;
-      ds.silentIdleTurnId = undefined;
-      ds.completedIdleTurnId = undefined;
-      ds.failedIdleTurnId = undefined;
-      ds.currentTurnId = turnId;
-      noteReplyCardTurnStarted(ds, turnId);
-      ds.currentImageKey = undefined;
+      // Same new-turn bookkeeping as the Lark-message re-fork branch above.
+      const reforkTurn = noteReforkTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
       try {
-        persistStreamCardState(ds);
-      } catch (error) {
-        scheduleUsageLimitPersistenceRetry(ds);
-        throw error;
-      }
-      // Skip whiteboard ensure for adopted (bridge) sessions on re-fork — mirrors
-      // the live-worker branch above (if (!isBridge) ensure…).
-      if (!ds.adoptedFrom) ensureSessionWhiteboard(ds);
-      const { promptContent, cliInput: wrappedInput } = buildDocCommentTurnInput({
-        ds,
-        promptInput,
-        botCliId: dsBotCfg.cliId,
-        botCliPathOverride: dsBotCfg.cliPathOverride,
-        botIdentity: { name: selfBot.botName, openId: selfBot.botOpenId },
-        sender,
-        mode: 'refork',
-        turnId,
-      });
-      (ds.session.docCommentTargets ??= {})[turnId] = docTarget; // per-turn map，不覆盖其他并发轮
-      rememberLastCliInput(ds, promptContent, wrappedInput, turnId);
-      await noteTurnReceived(ds, commentId, text, sender, turnId);
-      ensureCurrentRoutingGeneration(generation, 'comment:refork-note');
-      sub = currentDocSubscriptionForDelivery(larkAppId, sub);
-      if (ds.worker && !ds.worker.killed) {
-        throw new Error('worker became active during comment:refork-note');
-      }
-      sessionStore.updateSession(ds.session);
-      if (ds.adoptedFrom) {
-        if (forkAdoptWorker(ds, { payload: wrappedInput, turnId }) !== 'accepted') {
-          throw new Error('adopt worker fork did not accept document comment input');
+        try {
+          persistStreamCardState(ds);
+        } catch (error) {
+          scheduleUsageLimitPersistenceRetry(ds);
+          throw error;
         }
-        acceptDocCommentSession(ds);
-      } else {
-        let forkAdmission: WorkerForkAdmission | undefined;
-        const forked = forkWorker(
+        // Skip whiteboard ensure for adopted (bridge) sessions on re-fork — mirrors
+        // the live-worker branch above (if (!isBridge) ensure…).
+        if (!ds.adoptedFrom) ensureSessionWhiteboard(ds);
+        const { promptContent, cliInput: wrappedInput } = buildDocCommentTurnInput({
           ds,
-          wrappedInput,
-          { resume: ds.hasHistory, turnId },
-          {
-            onAdmission: admission => { forkAdmission = admission; },
-            deferDuringDeviceIsolation: false,
-          },
-        );
-        if (!forked || forkAdmission === undefined || forkAdmission === 'rejected') {
-          throw new Error('worker fork did not accept document comment input');
+          promptInput,
+          botCliId: dsBotCfg.cliId,
+          botCliPathOverride: dsBotCfg.cliPathOverride,
+          botIdentity: { name: selfBot.botName, openId: selfBot.botOpenId },
+          sender,
+          mode: 'refork',
+          turnId,
+        });
+        (ds.session.docCommentTargets ??= {})[turnId] = docTarget; // per-turn map，不覆盖其他并发轮
+        rememberLastCliInput(ds, promptContent, wrappedInput, turnId);
+        await noteTurnReceived(ds, commentId, text, sender, turnId);
+        ensureCurrentRoutingGeneration(generation, 'comment:refork-note');
+        sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+        if (ds.worker && !ds.worker.killed) {
+          throw new Error('worker became active during comment:refork-note');
         }
-        acceptDocCommentSession(ds);
+        sessionStore.updateSession(ds.session);
+        if (ds.adoptedFrom) {
+          if (forkAdoptWorker(ds, { payload: wrappedInput, turnId }) !== 'accepted') {
+            reforkTurn.releaseIdleCompactArm();
+            throw new Error('adopt worker fork did not accept document comment input');
+          }
+          reforkTurn.markAccepted();
+          reforkTurn.markForkReturned(true);
+          acceptDocCommentSession(ds);
+        } else {
+          let forkAdmission: WorkerForkAdmission | undefined;
+          const forked = forkWorker(
+            ds,
+            wrappedInput,
+            { resume: ds.hasHistory, turnId },
+            {
+              onAdmission: admission => {
+                forkAdmission = admission;
+                reforkTurn.onForkAdmission(admission);
+              },
+              deferDuringDeviceIsolation: false,
+            },
+          );
+          reforkTurn.markForkReturned(forked);
+          if (!forked || forkAdmission === undefined || forkAdmission === 'rejected') {
+            // This entry has always required a synchronous admission; an
+            // undefined callback is a failure here even if the boolean is true.
+            reforkTurn.releaseIdleCompactArm();
+            throw new Error('worker fork did not accept document comment input');
+          }
+          acceptDocCommentSession(ds);
+        }
+      } catch (error) {
+        // Not handed to a new CLI: this turn's idle auto-compact arm goes too.
+        // An accepted/deferred fork keeps it if later projection work throws.
+        reforkTurn.releaseIdleCompactArmIfUnadmitted();
+        throw error;
       }
       markDocCommentActivityAfterAdmission(ds, turnId);
     }, cleanupFailedDelivery);
@@ -38487,7 +38594,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 republishResolvedAllowedUsers(cfg.larkAppId, live.resolvedAllowedUsers);
                 if (allowed.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved allowedUsers in degraded mode; scheduling retry`);
-                  scheduleAllowedUsersResolveRetry(cfg.larkAppId);
+                  scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, allowed.applied.hasPermanentBatchError === true);
                 }
                 if (blocked.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved blockedUsers in degraded mode`);
@@ -39409,6 +39516,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onExternalAuthorizationRequested: async (ds, turnId) => {
       await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);
     },
+    // A session the idleAutoCompact default covers shows it from its first
+    // card on, not only after the next 60s sweep.
+    onSessionWorkerReady: (ds) => {
+      let globalLayer: IdleAutoCompactConfig | undefined;
+      try { globalLayer = readGlobalConfig().idleAutoCompact; } catch { return; }
+      syncIdleAutoCompactDefaultFor(ds, globalLayer);
+    },
     closeSession(ds: DaemonSession): Promise<boolean> {
       // Route through the dashboard-aware helper so session.exited / session.update
       // events fire for withdrawn-message / crash / adopt-exit teardown paths too,
@@ -40212,6 +40326,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
           throw new Error('dispatch launch worker was not synchronously admitted');
         }
+        // The kickoff turn bypasses beginNewTurn: register it for idle auto-compact.
+        noteOpeningTurnStarted(ds, operation.sourceTurnId, () => sessionStore.updateSession(ds.session));
         return { kickoffTurnId: operation.sourceTurnId, workerGeneration };
       },
       isLaunchSessionActive: (operation) => {
@@ -40668,7 +40784,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             } else {
               notifyAllowedUsersResolveFailure(cfg.larkAppId, applied.notice, applied.resolved);
             }
-            scheduleAllowedUsersResolveRetry(cfg.larkAppId);
+            scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, applied.hasPermanentBatchError === true);
           }
         } catch (err: any) {
           // A full throw is a transient outage: mark every contact-resolvable
@@ -42067,6 +42183,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   }, REMOTE_ELAPSED_SWEEP_MS);
   remoteElapsedTimer.unref?.();
   const idleWorkerSweepTimer = setInterval(() => {
+    // Before the idle reclaims: a session the idleAutoCompact default turns on
+    // is treated like one turned on by hand (the strict reclaims hold for it;
+    // idleSuspendMinutes and maxLiveWorkers do not wait for the compact).
+    syncIdleAutoCompactDefaults();
     // Dashboard config edits need no restart; the timer also backstops any
     // missed lifecycle edge. Normal new/resumed sessions enforce immediately.
     enforceLiveSessionCap('periodic');

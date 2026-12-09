@@ -36,6 +36,7 @@ export const WECOM_GATEWAY_LINE_LOCALE: Locale = 'zh';
 
 export const WECOM_GATEWAY_LINE_KEYS = [
   'wecom.task.delivery_auto',
+  'wecom.task.delivery_self_send',
   'wecom.task.channel_private',
   'wecom.task.channel_group',
 ] as const;
@@ -47,6 +48,7 @@ const CHANNEL_TAIL = '结果由通道网关发送；不要调用飞书消息、�
 /** Factory text of each gateway line (byte-identical to the pre-catalog gateway). */
 export const WECOM_GATEWAY_LINE_FACTORY: Readonly<Record<WecomGatewayLineKey, string>> = {
   'wecom.task.delivery_auto': '结果通过当前通道的自动最终回包发送。',
+  'wecom.task.delivery_self_send': '你需要自己用 `botmux send` 把消息发到当前聊天（只支持纯文字）：中间进度直接 `botmux send "进度内容"`，可以发多次；完成或受阻时用 `botmux send --response-kind final "完整答复或具体阻碍"`，每轮只发一次，之后如需补充用 `--response-kind auxiliary`。最终答复发出后，最终输出只写 BOTMUX_NOTHING_TO_SEND。多行正文用 <<\'EOF\' 或 --content-file 传入；发送失败或结果未确认时，按命令输出的提示处理。',
   'wecom.task.channel_private': `${CHANNEL_HEAD}这是私聊，回复只发给当前用户。${CHANNEL_TAIL}`,
   'wecom.task.channel_group': `${CHANNEL_HEAD}这是群聊，回复会发到群里，群成员都能看到。${CHANNEL_TAIL}`,
 };
@@ -63,7 +65,12 @@ export const WECOM_GATEWAY_PROMPT_FRAGMENTS: readonly PromptFragmentSpec[] = [
   line({
     key: 'wecom.task.delivery_auto', block: 'wecom_delivery', ...EVERY_TURN, kind: 'editable',
     label: '回复方式：自动回包',
-    gateLabel: '每轮都有：结果由网关自动回包',
+    gateLabel: '最终回复投递方式为 transcript 时每轮都有：结果由网关自动回包',
+  }),
+  line({
+    key: 'wecom.task.delivery_self_send', block: 'wecom_delivery', ...EVERY_TURN, kind: 'editable',
+    label: '回复方式：模型自己发送',
+    gateLabel: '最终回复投递方式为 send（除 doubao 外的缺省）时每轮都有：模型用 botmux send 发进度与最终答复',
   }),
   line({
     key: 'wecom.task.channel_private', block: 'wecom_channel', ...EVERY_TURN, kind: 'editable',
