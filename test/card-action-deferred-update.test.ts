@@ -42,12 +42,16 @@ function loadDispatcherSeams(): {
     token: vi.fn(async () => undefined),
     patch: vi.fn(async () => undefined),
     warn: vi.fn(),
+    commitRebind: vi.fn(),
+    rollbackRebind: vi.fn(),
   };
   const scope: Record<string, unknown> = {
     updateInteractiveCardByToken: calls.token,
     updateMessage: calls.patch,
     logger: { warn: calls.warn },
     extractLarkErrorShape: (err: unknown) => ({ message: err instanceof Error ? err.message : String(err) }),
+    commitStagedCardRebind: calls.commitRebind,
+    rollbackStagedCardRebind: calls.rollbackRebind,
   };
   const proxy = new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
@@ -104,5 +108,27 @@ describe('card action deferred update routing', () => {
       .rejects.toThrow('token failed');
     expect(seams.calls.token).toHaveBeenCalled();
     expect(seams.calls.patch).not.toHaveBeenCalled();
+  });
+
+  it('commits a staged cross-plugin rebind only after the token update succeeds (P2-4)', async () => {
+    const seams = loadDispatcherSeams();
+    const card = { schema: '2.0', body: { elements: [{ tag: 'button' }] } };
+    await seams.patchTimedOutCardActionResult('app', click, {
+      deferredCard: { type: 'raw', data: card, provenanceRebindToken: 'prb_commit_ok' },
+    });
+    expect(seams.calls.token).toHaveBeenCalledOnce();
+    expect((seams.calls as any).commitRebind).toHaveBeenCalledWith('prb_commit_ok');
+    expect((seams.calls as any).rollbackRebind).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a staged rebind when the token update fails (P2-4)', async () => {
+    const seams = loadDispatcherSeams();
+    seams.calls.token.mockRejectedValueOnce(new Error('simulated Lark token rejection'));
+    const card = { schema: '2.0', body: { elements: [{ tag: 'button' }] } };
+    await expect(seams.patchTimedOutCardActionResult('app', click, {
+      deferredCard: { type: 'raw', data: card, provenanceRebindToken: 'prb_rollback' },
+    })).rejects.toThrow('simulated Lark token rejection');
+    expect((seams.calls as any).rollbackRebind).toHaveBeenCalledWith('prb_rollback');
+    expect((seams.calls as any).commitRebind).not.toHaveBeenCalled();
   });
 });

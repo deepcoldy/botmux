@@ -9,6 +9,10 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import {
+  normalizeMessageListenerPrecheck,
+  type MessageListenerPrecheckConfig,
+} from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
@@ -295,6 +299,8 @@ export type ContentTriggerMatchType = 'keyword' | 'regex';
 export type ContentTriggerActionType = 'start-or-wake-session';
 export type MessageListenerSenderType = 'user' | 'bot';
 
+export type { MessageListenerPrecheckConfig };
+
 export interface MessageListenerConfig {
   enabled: boolean;
   /** Opt in to closing listener-created sessions after successful completion. */
@@ -357,6 +363,11 @@ export interface MessageListenerConfig {
     /** V1 starts one session per matched message. */
     sessionMode?: 'per_message';
   };
+  /**
+   * Optional pre-session command hook evaluated before spawning a new listener
+   * topic session. Disabled by default (`enabled !== true` skips completely).
+   */
+  precheck?: MessageListenerPrecheckConfig;
 }
 
 /** A group may opt out of its bot's default listener or replace it entirely. */
@@ -1255,6 +1266,12 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
   const contentPolicy = normalizeListenerContentPolicy(contentRaw);
   const preflight = chatId === 'global' ? undefined : normalizeListenerPreflight(entry.preflight);
 
+  const precheckRaw = entry.precheck;
+  const precheck = normalizeMessageListenerPrecheck(precheckRaw);
+  if (precheckRaw !== undefined && !precheck && typeof precheckRaw === 'object' && precheckRaw !== null && (precheckRaw as Record<string, unknown>).enabled === true) {
+    logger.warn(`Bot config [${botIndex}] messageListeners[${chatId}] precheck ignored: enabled precheck requires a non-empty command array`);
+  }
+
   return {
     enabled,
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
@@ -1271,6 +1288,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
         ? (entry.replyPolicy as Record<string, unknown>).mode : undefined),
       sessionMode: 'per_message',
     },
+    ...(precheck ? { precheck } : {}),
   };
 }
 
