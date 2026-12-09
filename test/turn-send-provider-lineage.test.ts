@@ -16,7 +16,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TurnSendLedger, type TurnSendLedgerKey } from '../src/services/turn-send-ledger.js';
@@ -197,5 +197,129 @@ describe('TurnSendLedger provider UUID lineage (Option B)', () => {
     // The string-content lineage key (no identityInput) learned the UUID.
     const lineageKey = lineageKeyForRenderedContent(ledger.id(KEY), content);
     expect(registry.get(lineageKey)?.providerUuid).toBe('bts_pub0000000000000000000000000000001');
+  });
+
+  it('closes Kimi literal string-only v1-primary -> deleted -> v2+legacy retry via the lossy legacy alias', async () => {
+    // Independent adversarial P1-1 / Kimi R17-R20 probe shape (review
+    // 6251917980 context): phase 1 mints from the v1 serialization of the
+    // plugin-A request as the PRIMARY content with NO structured identity and
+    // NO legacy option (simulating an old-schema caller); the ledger record is
+    // then entirely deleted; phase 2 retries with the v2 plugin-aware string
+    // plus legacyRenderedContent=v1, still without identityInput. The v1
+    // string is lossy (plugin dimension stripped), so the primary v2 lineage
+    // key cannot match the v1-primary row; the read-only legacy-alias lookup
+    // recovers the original UUID instead of minting a duplicate provider key.
+    const ledger1 = new TurnSendLedger(dir);
+    const uuid1: string[] = [];
+    await ledger1.execute(
+      KEY, 'final', buildLegacyTurnRequestIdentity(identityA),
+      async uuid => { uuid1.push(uuid ?? ''); return 'om_literal_phase1'; },
+    );
+    expect(uuid1[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+    rmSync(ledger1.recordPath(KEY), { force: true });
+    ledger1.close();
+
+    const ledger2 = new TurnSendLedger(dir);
+    const uuid2: string[] = [];
+    try {
+      await ledger2.execute(
+        KEY, 'final', buildTurnRequestIdentity(identityA),
+        async uuid => { uuid2.push(uuid ?? ''); return 'om_literal_phase2'; },
+        { legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
+      );
+      expect(uuid2[0]).toBe(uuid1[0]);
+    } finally {
+      ledger2.close();
+    }
+  });
+
+  it('does not let the legacy alias merge the A/B collision on the v2-primary path', async () => {
+    // The R19 A/B invariant must hold for string-only v2 callers too: a v2
+    // primary mint never writes the lossy legacy alias key, so B's alias
+    // read misses A's v2-primary lineage and B keeps its own UUID. (The
+    // production cli additionally supplies identityInput; this guards the
+    // fallback path.)
+    const ledgerA = new TurnSendLedger(dir);
+    const uuidA: string[] = [];
+    await ledgerA.execute(
+      KEY, 'final', buildTurnRequestIdentity(identityA),
+      async uuid => { uuidA.push(uuid ?? ''); return 'om_ab_a'; },
+      { legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
+    );
+    rmSync(ledgerA.recordPath(KEY), { force: true });
+    ledgerA.close();
+
+    const ledgerB = new TurnSendLedger(dir);
+    const uuidB: string[] = [];
+    try {
+      await ledgerB.execute(
+        KEY, 'final', buildTurnRequestIdentity(identityB),
+        async uuid => { uuidB.push(uuid ?? ''); return 'om_ab_b'; },
+        { legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
+      );
+      expect(uuidB[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+      expect(uuidB[0]).not.toBe(uuidA[0]);
+    } finally {
+      ledgerB.close();
+    }
+  });
+
+  it('tolerates a corrupt registry DB for authoritative explicit UUID sends and self-heals', async () => {
+    // P2-2 hardening: a corrupt lineage registry must not veto a caller-
+    // supplied worker bridge UUID; open() quarantines the corrupt file and
+    // recreates an empty registry.
+    const dbPath = join(dir, 'provider-uuid-registry.sqlite');
+    writeFileSync(dbPath, 'this is definitely not a sqlite database '.repeat(64), { mode: 0o600 });
+
+    const ledger = new TurnSendLedger(dir);
+    const seen: string[] = [];
+    const result = await ledger.execute(
+      { ...KEY, turnId: 'turn_corrupt_explicit' }, 'final', 'bridge-payload',
+      async uuid => { seen.push(uuid ?? ''); return 'om_corrupt_ok'; },
+      { providerUuid: 'ca_corrupt_healthy_1' },
+    );
+    expect(result.messageId).toBe('om_corrupt_ok');
+    expect(seen[0]).toBe('ca_corrupt_healthy_1');
+    expect(existsSync(dbPath)).toBe(true);
+    const quarantined = readdirSync(dir).some((name: string) =>
+      name.startsWith('provider-uuid-registry.sqlite.corrupt-'));
+    expect(quarantined).toBe(true);
+    ledger.close();
+
+    // A fresh-mint send after self-heal still works and yields a bts_ UUID.
+    const ledger2 = new TurnSendLedger(dir);
+    const fresh: string[] = [];
+    try {
+      await ledger2.execute(
+        { ...KEY, turnId: 'turn_corrupt_fresh' }, 'final', buildTurnRequestIdentity(identityA),
+        async uuid => { fresh.push(uuid ?? ''); return 'om_corrupt_fresh'; },
+        { identityInput: identityA },
+      );
+      expect(fresh[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+    } finally {
+      ledger2.close();
+    }
+  });
+
+  it('close() releases the lazy registry and the ledger reopens on later execute', async () => {
+    const ledger = new TurnSendLedger(dir);
+    const first: string[] = [];
+    await ledger.execute(
+      KEY, 'final', buildTurnRequestIdentity(identityA),
+      async uuid => { first.push(uuid ?? ''); return 'om_close_1'; },
+      { identityInput: identityA },
+    );
+    expect(first[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+    expect(() => ledger.close()).not.toThrow();
+    expect(() => ledger.close()).not.toThrow(); // idempotent
+
+    const second: string[] = [];
+    await ledger.execute(
+      { ...KEY, turnId: 'turn_after_close' }, 'final', buildTurnRequestIdentity(identityA),
+      async uuid => { second.push(uuid ?? ''); return 'om_close_2'; },
+      { identityInput: identityA },
+    );
+    expect(second[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+    ledger.close();
   });
 });

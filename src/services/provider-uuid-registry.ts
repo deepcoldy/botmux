@@ -37,7 +37,7 @@
  * boundary as provenance; host-side outbox-relay re-execution uses the host
  * data dir.
  */
-import { mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
@@ -221,6 +221,29 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   static open(dbPath?: string): SqliteProviderUuidRegistry {
     const path = dbPath ?? join(botmuxHome(), 'provider-uuid-registry.sqlite');
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    try {
+      return SqliteProviderUuidRegistry.openHealthy(path);
+    } catch (err) {
+      // A corrupt/unreadable registry must not permanently veto every send:
+      // quarantine the sidecar files and recreate an empty registry once. The
+      // ledger record (publication/final) remains the authoritative in-record
+      // recovery path; lineage bindings are a cross-record enhancement.
+      const message = (err as Error)?.message ?? String(err);
+      logger.warn(`[provider-uuid-registry] open failed (${message}); quarantining and recreating`);
+      const stamp = Date.now();
+      for (const suffix of ['', '-wal', '-shm']) {
+        const file = `${path}${suffix}`;
+        if (existsSync(file)) {
+          try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
+            logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
+          }
+        }
+      }
+      return SqliteProviderUuidRegistry.openHealthy(path);
+    }
+  }
+
+  private static openHealthy(path: string): SqliteProviderUuidRegistry {
     const db = openDatabaseSyncOrThrow(path);
     db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
     db.exec(`
@@ -236,6 +259,7 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       CREATE INDEX IF NOT EXISTS idx_provider_uuid_lineage_created
         ON provider_uuid_lineage(created_at);
     `);
+    try { chmodSync(path, 0o600); } catch { /* data dir is 0700 in production; defense-in-depth only */ }
     const store = new SqliteProviderUuidRegistry(db);
     try {
       store.prune();
@@ -299,17 +323,4 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   close(): void {
     try { this.db.close(); } catch { /* already closed */ }
   }
-}
-
-/** Process-wide singleton for callers that do not own a ledger data dir. */
-let singleton: ProviderUuidRegistryStore | undefined;
-
-export function getProviderUuidRegistry(dbPath?: string): ProviderUuidRegistryStore {
-  if (!singleton) singleton = SqliteProviderUuidRegistry.open(dbPath);
-  return singleton;
-}
-
-/** Test seam: inject an in-memory/fake registry or reset the singleton. */
-export function setProviderUuidRegistryForTest(store: ProviderUuidRegistryStore | undefined): void {
-  singleton = store;
 }

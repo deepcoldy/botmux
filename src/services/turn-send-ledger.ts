@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, un
 import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 import { buildBridgeSendMarkerContent } from './bridge-fallback-gate.js';
 import {
@@ -174,6 +175,19 @@ export class TurnSendLedger {
       this.lazyRegistry = SqliteProviderUuidRegistry.open(join(this.dataDir, 'provider-uuid-registry.sqlite'));
     }
     return this.lazyRegistry;
+  }
+
+  /**
+   * Release the lazily-opened registry connection. Injected registries are
+   * owned by the caller (tests); the per-ledger SQLite handle is closed here
+   * so long-lived daemon paths that construct a fresh ledger per delivery do
+   * not leak WAL/SHM fds. One-shot CLI processes rely on process exit.
+   */
+  close(): void {
+    if (this.lazyRegistry) {
+      try { this.lazyRegistry.close?.(); } catch { /* best effort */ }
+      this.lazyRegistry = undefined;
+    }
   }
 
   id(key: TurnSendLedgerKey): string {
@@ -655,13 +669,15 @@ export class TurnSendLedger {
       // which includes the plugin attribution dimension, so two different
       // plugin requests in the same turn get distinct Feishu keys even when
       // their stripped v1 legacy bases coincide (R19 providerUuidCollision).
-      // The lineage registry additionally persists the UUID under a key that
-      // ignores the identity schema `version` tag but keeps every semantic
-      // field (incl. pluginCardActionId): when the ledger record is entirely
-      // deleted and a retry presents a drifted/legacy serialization, the same
-      // logical request recovers its original UUID instead of minting a second
-      // provider effect. `bindOrGet` is atomic first-writer-wins and runs
+      // The lineage registry persists the UUID under a key that ignores the
+      // identity schema `version` tag but keeps every semantic field (incl.
+      // pluginCardActionId); `bindOrGet` is atomic first-writer-wins and runs
       // BEFORE dispatch, so concurrent retries converge on one UUID.
+      //
+      // The registry is a cross-record recovery enhancement, NOT a new send
+      // fence: a registry fault must never veto an authoritative publication/
+      // explicit UUID, and the fresh-mint path falls back to the deterministic
+      // derivation (pre-R22 behavior).
       let providerUuid: string | undefined;
       if (kind === 'final') {
         const ledgerId = this.id(key);
@@ -669,22 +685,65 @@ export class TurnSendLedger {
         const lineageKey = options.identityInput
           ? buildProviderLineageKey({ ledgerId, identity: options.identityInput })
           : lineageKeyForRenderedContent(ledgerId, renderedContent);
-        const registry = this.providerUuidRegistry();
         const lineageMeta = {
           lineageKey,
           ledgerId,
           currentFingerprint: fingerprint,
           ...(legacyFingerprint !== undefined ? { legacyFingerprint } : {}),
         };
+        let registry: ProviderUuidRegistryStore | undefined;
+        try {
+          registry = this.providerUuidRegistry();
+        } catch (err) {
+          logger.warn(`[turn-send-ledger] provider UUID registry unavailable: ${(err as Error)?.message ?? String(err)}`);
+        }
+        const associateLineage = (uuid: string): void => {
+          if (!registry) return;
+          try {
+            registry.bindOrGet({ ...lineageMeta, providerUuid: uuid });
+          } catch (err) {
+            logger.warn(`[turn-send-ledger] lineage bind failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        };
         if (publication?.providerUuid) {
           providerUuid = publication.providerUuid;
-          registry.bindOrGet({ ...lineageMeta, providerUuid });
+          associateLineage(providerUuid);
         } else if (options.providerUuid) {
           providerUuid = options.providerUuid;
-          registry.bindOrGet({ ...lineageMeta, providerUuid });
+          associateLineage(providerUuid);
+        } else if (registry) {
+          try {
+            // String-only schema-drift recovery (Kimi review 6251917980 /
+            // independent adversarial P1-1): a legacy v1 serialization is
+            // lossy (the plugin dimension is stripped), so a v1-shaped
+            // primary mint persisted its lineage under the legacy core key.
+            // When this retry has no structured identity — the production cli
+            // always supplies identityInput plus a v2 primary, so this only
+            // affects legacy-shaped callers/probes — and carries
+            // legacyRenderedContent, read that alias BEFORE creating the
+            // primary binding. v2/structured mints never write alias rows
+            // (the legacy key is only read here), so the R19 A/B collision
+            // cannot reopen on the production path.
+            if (!options.identityInput && options.legacyRenderedContent !== undefined) {
+              const legacyLineageKey = lineageKeyForRenderedContent(ledgerId, options.legacyRenderedContent);
+              if (legacyLineageKey !== lineageKey) {
+                const alias = registry.get(legacyLineageKey);
+                if (alias?.providerUuid) {
+                  const recovered = registry.bindOrGet({ ...lineageMeta, providerUuid: alias.providerUuid });
+                  providerUuid = recovered.providerUuid;
+                }
+              }
+            }
+            if (!providerUuid) {
+              const binding = registry.bindOrGet({ ...lineageMeta, providerUuid: deterministicUuid });
+              providerUuid = binding.providerUuid;
+            }
+          } catch (err) {
+            logger.warn(`[turn-send-ledger] lineage resolution failed, using deterministic UUID: ${(err as Error)?.message ?? String(err)}`);
+            providerUuid = deterministicUuid;
+          }
         } else {
-          const binding = registry.bindOrGet({ ...lineageMeta, providerUuid: deterministicUuid });
-          providerUuid = binding.providerUuid;
+          providerUuid = deterministicUuid;
         }
       }
       options.beforeDispatch?.();
