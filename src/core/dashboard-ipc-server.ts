@@ -9693,10 +9693,10 @@ const NATIVE_GATEWAY_SEND_WAIT_MS = 55_000;
  * turn its gateway dispatched (core/trigger-session.ts beginAsyncTrigger),
  * while that turn's result is still pending.
  *
- * Not the interactive-turn record `currentNativeGatewayAskOrigin` reads (via
- * projectCoreOnlyProgress): a gateway session has no Lark owner, so its turns
- * carry no trusted caller and the core never records them as the active
- * interactive turn — with that check every send would be refused.
+ * Not the active interactive turn: a gateway session has no Lark owner, so its
+ * turns carry no trusted caller and the core never records one — checking it
+ * would refuse every send. projectCoreOnlyProgress falls back to the same rule
+ * for such ownerless sessions.
  */
 function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
   const ds = findActiveBySessionId(sessionId);
