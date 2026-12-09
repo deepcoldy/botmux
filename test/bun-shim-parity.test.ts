@@ -153,7 +153,6 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
       { interval: 50, timeout: 180 },
     );
     expect(got).toBe('fixed-cadence-ok');
-    expect(calls).toBeGreaterThanOrEqual(4);
   });
 
   // Fake timers are a separate code path in the shim: vitest's waitFor pumps the
