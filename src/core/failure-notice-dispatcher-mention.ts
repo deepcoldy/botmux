@@ -40,11 +40,24 @@ export interface FailureDispatcherMentionInput {
 }
 
 interface LastMention { atMs: number; turnId: string }
+interface InFlightMention {
+  turnId: string;
+  done: Promise<void>;
+  finish: () => void;
+}
 
 const lastMentions = new Map<string, LastMention>();
+const inFlightMentions = new Map<string, InFlightMention>();
 
 function cooldownKey(sessionId: string, openId: string): string {
   return `${sessionId}|${openId}`;
+}
+
+function finishInFlightMention(key: string, turnId: string): void {
+  const inFlight = inFlightMentions.get(key);
+  if (!inFlight || inFlight.turnId !== turnId) return;
+  inFlightMentions.delete(key);
+  inFlight.finish();
 }
 
 /**
@@ -66,17 +79,56 @@ export function decideFailureDispatcherMention(input: FailureDispatcherMentionIn
   return openId;
 }
 
+/**
+ * 为一次失败通知取得派活方 @ 的 in-flight ownership。不同 turn 在同一 session×bot 下串行：
+ * 前一个 turn 成功登记或彻底失败释放之前，后续 turn 等待，而不是同时携带 @。
+ * 同一 turn 的投递重试直接复用 ownership；已发出卡片的同 turn 重放无需再占 ownership。
+ */
+export async function acquireFailureDispatcherMention(
+  input: Omit<FailureDispatcherMentionInput, 'nowMs'>,
+  nowMs: () => number = Date.now,
+): Promise<string | undefined> {
+  while (true) {
+    const openId = decideFailureDispatcherMention({ ...input, nowMs: nowMs() });
+    if (!openId) return undefined;
+    const key = cooldownKey(input.sessionId, openId);
+    const inFlight = inFlightMentions.get(key);
+    if (inFlight?.turnId === input.turnId) return openId;
+    if (inFlight) {
+      await inFlight.done;
+      continue;
+    }
+    // 已发出的同 turn 重放保留原 @，但无需阻止其他 turn 读取既有冷却。
+    if (lastMentions.get(key)?.turnId === input.turnId) return openId;
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    inFlightMentions.set(key, { turnId: input.turnId, done, finish });
+    return openId;
+  }
+}
+
 /** 带派活方 @ 的失败卡片已发出（拿到 message_id）后登记冷却。同一 turn 重复登记不刷新时间。 */
 export function recordFailureDispatcherMention(sessionId: string, openId: string, turnId: string, nowMs: number): void {
   const key = cooldownKey(sessionId, openId);
-  if (lastMentions.get(key)?.turnId === turnId) return;
+  if (lastMentions.get(key)?.turnId === turnId) {
+    finishInFlightMention(key, turnId);
+    return;
+  }
   for (const [k, value] of lastMentions) {
     if (nowMs - value.atMs >= FAILURE_DISPATCHER_MENTION_COOLDOWN_MS) lastMentions.delete(k);
   }
   lastMentions.set(key, { atMs: nowMs, turnId });
+  finishInFlightMention(key, turnId);
+}
+
+/** 带派活方 @ 的卡片彻底未发出时释放 ownership；等待中的其他 turn 会重新判定。 */
+export function releaseFailureDispatcherMention(sessionId: string, openId: string, turnId: string): void {
+  finishInFlightMention(cooldownKey(sessionId, openId), turnId);
 }
 
 /** 测试隔离用。 */
 export function resetFailureDispatcherMentionsForTest(): void {
+  for (const inFlight of inFlightMentions.values()) inFlight.finish();
+  inFlightMentions.clear();
   lastMentions.clear();
 }

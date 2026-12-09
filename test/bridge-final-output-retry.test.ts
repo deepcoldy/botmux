@@ -1840,6 +1840,78 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(mentions(next![1])).toContain('ou_dispatcher_bot');
     });
 
+    it('serializes overlapping failed turns so only the first card wakes the dispatcher', async () => {
+      const pending: Array<{ turnId: string; card: string; resolve: (messageId: string) => void }> = [];
+      const sessionReply = vi.fn(async (...args: unknown[]) => await new Promise<string>(resolve => {
+        pending.push({ turnId: String(args[4]), card: String(args[1]), resolve });
+      }));
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_setupWorkerHandlers: setup } = await import('../src/core/worker-pool.js') as any;
+      setup(ds, ds.worker);
+      seedRequester(ds, 'om_overlap_a', 'ou_dispatcher_bot', true);
+      seedRequester(ds, 'om_overlap_b', 'ou_dispatcher_bot', true);
+
+      ds.worker!.emit('message', { ...failedTurn('om_overlap_a'), sessionId: ds.session.sessionId });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']);
+
+      // The second failure arrives while the first provider send is unresolved.
+      ds.worker!.emit('message', { ...failedTurn('om_overlap_b'), sessionId: ds.session.sessionId });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']);
+
+      pending[0]!.resolve('om_overlap_a_sent');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a', 'om_overlap_b']);
+      expect(mentions(pending[0]!.card)).toContain('ou_dispatcher_bot');
+      expect(mentions(pending[1]!.card)).not.toContain('ou_dispatcher_bot');
+      expect(mentions(pending[1]!.card)).toContain('ou_admin_human');
+      pending[1]!.resolve('om_overlap_b_sent');
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    it('releases dispatcher ownership after terminal failure so a waiting turn can still wake', async () => {
+      let rejectFirst!: (error: Error) => void;
+      let firstAttempt = true;
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[4] === 'om_overlap_lost') {
+          if (firstAttempt) {
+            firstAttempt = false;
+            return new Promise<string>((_resolve, reject) => { rejectFirst = reject; });
+          }
+          throw new Error('lark 500');
+        }
+        return 'om_waiting_sent';
+      });
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      const lostComplete = vi.fn();
+      seedRequester(ds, 'om_overlap_lost', 'ou_dispatcher_bot', true);
+      seedRequester(ds, 'om_overlap_waiting', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_overlap_lost'), 'tag', 0, lostComplete);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(sessionReply).toHaveBeenCalledOnce();
+
+      deliver(ds, failedTurn('om_overlap_waiting'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(sessionReply.mock.calls.some(call => call[4] === 'om_overlap_waiting')).toBe(false);
+
+      rejectFirst(new Error('lark 500'));
+      await vi.advanceTimersByTimeAsync(60_000);
+      const lostCalls = sessionReply.mock.calls.filter(call => call[4] === 'om_overlap_lost');
+      expect(lostCalls).toHaveLength(3);
+      // Retries of the original turn keep its ownership and original wakeup.
+      expect(lostCalls.every(call => mentions(call[1]).includes('ou_dispatcher_bot'))).toBe(true);
+      expect(lostComplete).toHaveBeenCalledExactlyOnceWith(false);
+      const waiting = sessionReply.mock.calls.find(call => call[4] === 'om_overlap_waiting');
+      expect(waiting).toBeDefined();
+      expect(mentions(waiting![1])).toContain('ou_dispatcher_bot');
+    });
+
     it('does not @mention the dispatcher inside a signed dispatch-report topic', async () => {
       vi.stubEnv('BOTMUX_CORE_ONLY', '1');
       const { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } = await import('../src/core/dispatch-report-binding.js');

@@ -8,7 +8,7 @@ import {
 import { withActiveSessionKeyLock } from './active-session-key-lock.js';
 export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
-import { decideFailureDispatcherMention, recordFailureDispatcherMention } from './failure-notice-dispatcher-mention.js';
+import { acquireFailureDispatcherMention, recordFailureDispatcherMention, releaseFailureDispatcherMention } from './failure-notice-dispatcher-mention.js';
 import { rememberCredentialRevision } from './credential-recovery.js';
 import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
@@ -42525,19 +42525,34 @@ function deliverFinalOutput(
       // 同一会话对同一 Bot 30 分钟只 @ 一次，防两个失败的 Bot 互相唤醒（见模块注释）。
       const failureRequesterIsBot = msg.turnFailed === true && !managedReceiver
         && effectiveRequesterEvidence === 'bot' && effectiveRequesterOpenId !== undefined;
-      const failureDispatcherOpenId = decideFailureDispatcherMention({
-        turnFailed: msg.turnFailed === true,
-        managedReceiver: Boolean(managedReceiver),
-        reportInsteadOfAt,
-        // 只在确有 Bot 请求方的失败轮读签名绑定文件，避免每个回合多一次磁盘读。
-        dispatchReportBound: failureRequesterIsBot && topicReportsToDispatcher(ds),
-        requesterOpenId: effectiveRequesterOpenId,
-        requesterEvidence: effectiveRequesterEvidence,
-        selfBotOpenId: getBot(ds.larkAppId).botOpenId,
-        sessionId: ds.session.sessionId,
-        turnId: msg.turnId,
-        nowMs: Date.now(),
-      });
+      const failureDispatcherOpenId = failureRequesterIsBot
+        ? await acquireFailureDispatcherMention({
+            turnFailed: msg.turnFailed === true,
+            managedReceiver: Boolean(managedReceiver),
+            reportInsteadOfAt,
+            // 只在确有 Bot 请求方的失败轮读签名绑定文件，避免每个回合多一次磁盘读。
+            dispatchReportBound: topicReportsToDispatcher(ds),
+            requesterOpenId: effectiveRequesterOpenId,
+            requesterEvidence: effectiveRequesterEvidence,
+            selfBotOpenId: getBot(ds.larkAppId).botOpenId,
+            sessionId: ds.session.sessionId,
+            turnId: msg.turnId,
+          }, Date.now)
+        : undefined;
+      if (failureDispatcherOpenId) {
+        // ownership 覆盖整段有界重试；最终未发出必须释放，让等待中的其他 turn 重新判定。
+        // 成功路径会在拿到 message_id 时先 record，下面的 release 因而成为幂等兜底。
+        const completed = onComplete;
+        onComplete = (...args) => {
+          releaseFailureDispatcherMention(ds.session.sessionId, failureDispatcherOpenId, msg.turnId);
+          completed?.(...args);
+        };
+      }
+      if (failureRequesterIsBot && !ownsOpenSession()) {
+        // 无论本轮最终是否携带 @，等待后都必须重验会话/worker ownership。
+        onComplete?.(false);
+        return;
+      }
       // 管理员名单里恰好配了这个派活 Bot、名册还没学到它时，管理员回退不能绕过上面的冷却再 @ 它。
       const adminFallbackOpenId = failureRequesterIsBot && failureMentionOpenId === effectiveRequesterOpenId
         ? undefined
