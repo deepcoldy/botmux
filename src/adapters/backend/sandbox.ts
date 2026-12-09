@@ -1537,7 +1537,7 @@ export function prepareDirectSandbox(opts: {
     args.push('--dir', dirname(target), '--symlink', source, target);
   }
   if (opts.networkPolicy) {
-    args.push('--cap-drop', 'ALL', '--disable-userns', '--add-seccomp-fd', '5');
+    args.push('--add-seccomp-fd', '5');
     const resolver = join(sessionRoot, 'resolv.conf');
     writeFileSync(resolver, (opts.networkPolicy.dnsServers ?? []).map(ip => `nameserver ${ip}`).join('\n') + '\n', { mode: 0o600 });
     // systemd-resolved links /etc/resolv.conf into /run, which the sandbox

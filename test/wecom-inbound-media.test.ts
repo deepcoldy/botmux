@@ -581,6 +581,47 @@ describe('企微入站媒体：复审回归（符号链接、/stop 归属、文�
     expect(messageDirs(join(dir, 'media'), 'bob')).toEqual([]);
   });
 
+  it('/stop：共享群中他人任务已活动时，仍优先消费这条停止的取消回执', async () => {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
+    const trigger = vi.fn(async () => ({ ok: true, triggerId: 'turn', target: { kind: 'turn', sessionId: 'session' } }));
+    const core: WecomCore = {
+      trigger,
+      result: vi.fn(async () => ({ ok: true, state: 'running' })),
+      interrupt: vi.fn(async () => {}),
+    };
+    let releaseFirst!: (response: Response) => void;
+    const download = vi.fn((input: string | URL | Request) => {
+      if (String(input).endsWith('/a1')) return new Promise<Response>(resolve => { releaseFirst = resolve; });
+      return Promise.resolve(new Response(encrypt(png, aesKey)));
+    }) as unknown as typeof fetch;
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice', 'bob'], transport, core,
+      policy: () => ({ allowedUsers: ['alice', 'bob'], disableStreamingCard: true, sessionMode: { regularGroupReplyMode: 'chat' } }),
+      media: { dir: join(dir, 'media'), download },
+    });
+    bridge.localPeerIds = () => [];
+    const mediaMessage = (id: string, userId: string): WecomInboundMessage => ({
+      messageId: id, userId, conversationId: 'shared-room', chatType: 'group', text: '',
+      attachments: [{ type: 'image', url: `https://w/${id}`, aesKey }], replyContext: { requestId: id },
+    });
+
+    const first = bridge.receive(mediaMessage('a1', 'alice'));
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+    const second = bridge.receive(mediaMessage('a2', 'alice'));
+    const bob = bridge.receive(mediaMessage('bob-media', 'bob'));
+    const tick = bridge.tick();
+    const stop = bridge.receive(stopFrom('alice-stop', 'alice', { chatType: 'group', conversationId: 'shared-room' }));
+    releaseFirst(new Response(encrypt(png, aesKey)));
+    await Promise.all([first, second, bob, tick, stop]);
+
+    expect(trigger.mock.calls.map(call => call[0].source.requestId)).toEqual(['bob-media']);
+    expect(transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'alice-stop' }), '已停止该消息的处理。');
+    expect(bridge.stopCancelledAdmissions.size).toBe(0);
+    const bobTask = Object.values(bridge.state.tasks).find(task => task.message.messageId === 'bob-media');
+    expect(bobTask?.stopRequested).toBeUndefined();
+  });
+
   it('/stop：同一发送人的多张排队媒体一并取消，并立即 abort 当前下载', async () => {
     const dir = tempDir();
     const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };

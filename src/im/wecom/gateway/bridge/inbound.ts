@@ -477,7 +477,8 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
   // /stop of a task someone else started.
   {
     when(ctx) {
-      return ctx.command === '/stop' && !!ctx.active && ctx.active.message.userId !== ctx.message.userId;
+      return ctx.command === '/stop' && !!ctx.active && ctx.active.message.userId !== ctx.message.userId
+        && !this.stopCancelledAdmissions.has(messageKey(this, ctx.message));
     },
     async handle(ctx) {
       await saveThenReply.call(this, ctx, '当前任务由其他成员发起，请由发起人停止任务。');

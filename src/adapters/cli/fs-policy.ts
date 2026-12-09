@@ -2110,6 +2110,10 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   unshares.push('--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try');
   a.push(...unshares);
   if (!policy.net) a.push('--unshare-net');
+  // Namespace-root must not remount a read-only attachment bind writable.
+  // Apply the same capability seal to every direct sandbox, not only network
+  // policy sessions: without it CAP_SYS_ADMIN permits mount remounts.
+  a.push('--cap-drop', 'ALL', '--disable-userns');
   a.push('--die-with-parent', '--new-session', '--chdir', opts.chdir);
   return { args: a, emptyFiles, maskMounts };
 }
