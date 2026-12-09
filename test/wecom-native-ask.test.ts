@@ -263,16 +263,16 @@ describe('a vote card submits its whole answer at once', () => {
  });
 });
 
-// Review: a button card carries no selection in its submit event, so its whole
-// answer must come from a fresh core read — never from a snapshot whose refresh
-// after a toggle failed. Mutation: building the submit selections from the
-// cached row.snapshot turns the first test red.
-describe('button-card submit never uses a stale snapshot', () => {
+// Review R1/R2: a button card's submit commits the core draft atomically, so a
+// stale gateway snapshot (a refresh after a toggle failed) can never overwrite
+// the choice. Mutation: sending cached/fresh selections via `choose` turns the
+// concurrency test below red.
+describe('button-card submit commits the atomic draft', () => {
  const group={...message,conversationId:'g',chatType:'group' as const};
  function coreWith(asks: NativeAskCore['asks']): NativeAskCore {
   return {asks,answerAsk:async(_sid,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
  }
- it('re-reads the core draft before choose and submits the toggled choice, not the cached default',async()=>{
+ it('commits the toggled draft even when the post-toggle snapshot refresh failed',async()=>{
   const options=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
   const result=register({questions:[{prompt:'Pick one',multiSelect:false,options,defaultSelectedKeys:['k0']}]});
   const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const updates:Array<{card:WecomTemplateCard;everyone:boolean}>=[];
@@ -289,10 +289,10 @@ describe('button-card submit never uses a stale snapshot', () => {
   await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async(card,o)=>{updates.push({card,everyone:o?.everyone===true});}});
   expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
  });
- it('fails closed for the clicker when the submit-time refresh fails too, and answers nothing',async()=>{
+ it('commits the atomic draft even when the best-effort display refresh fails',async()=>{
   const options=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
-  register({questions:[{prompt:'Pick one',multiSelect:false,options,defaultSelectedKeys:['k0']}]});
-  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const updates:Array<{card:WecomTemplateCard;everyone:boolean}>=[];
+  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options,defaultSelectedKeys:['k0']}]});
+  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const broadcasts:boolean[]=[];
   let refreshDown=false;
   const core:NativeAskCore=coreWith(async()=>{
    if(refreshDown)throw new Error('refresh down');
@@ -302,12 +302,10 @@ describe('button-card submit never uses a stale snapshot', () => {
   const taskId=cards[0]!.task_id;
   refreshDown=true;
   await wecomAskCardEvent({state,core,event:event(taskId,'ask:toggle:0:1',{messageId:'toggle-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}}).catch(()=>{});
-  await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async(card,o)=>{updates.push({card,everyone:o?.everyone===true});}});
-  expect(listPendingAsks()).toHaveLength(1);
-  expect(updates.at(-1)!.everyone).toBe(false);
-  expect(JSON.stringify(updates.at(-1)!.card)).toMatch(/刷新|重试/);
-  // No answer settled: the registered waiter is still pending (the ask stays in the broker).
-  expect(listPendingAsks()[0]!.askId).toBeDefined();
+  await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit-1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async(_card,o)=>{broadcasts.push(o?.everyone===true);}});
+  // The commit is the atomic draft submit, independent of the failed display read.
+  expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
+  expect(broadcasts.at(-1)).toBe(true);
  });
 });
 
@@ -332,6 +330,81 @@ describe('a late callback after acceptance', () => {
   expect(updates.some(u=>u.everyone&&/已失效/.test(JSON.stringify(u.card)))).toBe(false);
   expect(JSON.stringify(updates.at(-1)!.card)).toContain('答案已提交');
   expect(updates.at(-1)!.everyone).toBe(false);
+ });
+});
+
+// Review R2: a submit must commit the core's atomic draft, not a snapshot read
+// before a concurrent toggle (GET-then-choose could overwrite the toggle).
+describe('concurrent submit and toggle', () => {
+ it('a toggle landing during the submit display read is not overwritten by a stale snapshot',async()=>{
+  const options=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
+  const result=register({questions:[{prompt:'Pick one',multiSelect:false,options,defaultSelectedKeys:['k0']}]});
+  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];
+  let arm=false,captured=false;
+  let enterGate:()=>void=()=>{};const entered=new Promise<void>(r=>{enterGate=r;});
+  let releaseGate:()=>void=()=>{};const released=new Promise<void>(r=>{releaseGate=r;});
+  const answerBodies: Array<Record<string,unknown>>=[];
+  const core:NativeAskCore={
+   asks:async()=>{
+    if(arm&&!captured){captured=true;enterGate();const snap=await nativeGatewayAskSnapshots(origin,'local_bot','http:test');await released;return snap;}
+    return nativeGatewayAskSnapshots(origin,'local_bot','http:test');
+   },
+   answerAsk:async(_s,body)=>{answerBodies.push(body as Record<string,unknown>);return {outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')};},
+  };
+  await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,c)=>{cards.push(c);},save(){},allowed:()=>true});
+  const taskId=cards[0]!.task_id;
+  arm=true;
+  const submitP=wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'submit',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
+  await entered;
+  // The display read is parked on the k0 snapshot; a toggle commits k1 meanwhile.
+  await wecomAskCardEvent({state,core,event:event(taskId,'ask:toggle:0:1',{messageId:'toggle',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
+  expect(listPendingAsks()[0]!.selections).toEqual([['k1']]);
+  releaseGate();
+  await submitP;
+  expect(await result).toMatchObject({kind:'answered',answers:[['k1']]});
+  // The commit is the atomic draft submit, not an explicit stale choose.
+  const submitBody=answerBodies.find(b=>b.action==='submit');
+  expect(submitBody).toBeDefined();
+  expect(submitBody!.selections).toBeUndefined();
+ });
+});
+
+// Review R2: the empty-answer confirmation must commit explicit empties even if
+// the shared draft changed after the confirmation card was armed.
+describe('the empty-answer confirmation stays empty', () => {
+ it('does not pick up a toggle that landed between arming and confirming',async()=>{
+  const qs=[{prompt:'a',multiSelect:true,options:[{key:'a',label:'A'}]},{prompt:'b',multiSelect:true,options:[{key:'b',label:'B'}]}];
+  const result=register({questions:qs});
+  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];
+  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_s,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+  await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,c)=>{cards.push(c);},save(){},allowed:()=>true});
+  const taskId=cards[0]!.task_id;
+  await wecomAskCardEvent({state,core,event:event(taskId,'ask:submit',{messageId:'s1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
+  await wecomAskCardEvent({state,core,event:event(taskId,'ask:toggle:0:0',{messageId:'t1',userId:'bob',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
+  await wecomAskCardEvent({state,core,event:event(taskId,'ask:confirm',{messageId:'c1',conversationId:'g',chatType:'group'}),save(){},allowed:()=>true,update:async()=>{}});
+  expect(await result).toMatchObject({kind:'answered',answers:[[],[]]});
+ });
+});
+
+// Review R2: a rejected everyone answer card is replayed to the whole chat on a
+// later click, rather than leaving the group on the old interactive card.
+describe('a failed everyone answer update is replayed', () => {
+ it('retries the everyone card on the next click and marks it confirmed',async()=>{
+  const result=register({questions:[questions[0]]});
+  const state:NativeAskState={};const cards:WecomTemplateCard[]=[];const broadcasts:boolean[]=[];
+  let failFirst=true;
+  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_s,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
+  const update=async(_card:WecomTemplateCard,o?:{everyone?:boolean})=>{const everyone=o?.everyone===true;broadcasts.push(everyone);if(everyone&&failFirst){failFirst=false;throw new Error('platform rejected');}};
+  await dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:{...message,conversationId:'g',chatType:'group'},sendCard:async(_r,c)=>{cards.push(c);},save(){},allowed:()=>true});
+  const taskId=cards[0]!.task_id;
+  const vote={selectedItems:[{questionKey:'q0',optionIds:['o0']}]};
+  await wecomAskCardEvent({state,core,event:event(taskId,'ask:vote',{messageId:'v1',conversationId:'g',chatType:'group',...vote}),save(){},allowed:()=>true,update});
+  expect(await result).toMatchObject({kind:'answered',answers:[['linux']]});
+  const row=state.nativeAsks![taskId]!;
+  expect(row.answerEveryoneConfirmed).toBe(false);
+  await wecomAskCardEvent({state,core,current:()=>false,event:event(taskId,'ask:vote',{messageId:'v2',conversationId:'g',chatType:'group',...vote}),save(){},allowed:()=>true,update});
+  expect(row.answerEveryoneConfirmed).toBe(true);
+  expect(broadcasts).toEqual([true,true]);
  });
 });
 

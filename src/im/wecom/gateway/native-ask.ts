@@ -19,6 +19,8 @@ interface AskReceipt {
   eventIds: Record<string, true>;
   /** The answer a click on this card got accepted, so a later click on it shows that answer again. */
   answer?: string[][];
+  /** Whether the everyone-visible "answer submitted" card update was confirmed by the platform. */
+  answerEveryoneConfirmed?: boolean;
 }
 
 export interface NativeAskState {
@@ -300,9 +302,19 @@ export async function wecomAskCardEvent(ctx: {
   // An answer this card already got accepted is the chat's final state: a
   // later click — a repeat, a late or redelivered callback (a new message id),
   // a click after the task stopped or after the core ended the execution —
-  // shows the recorded answer to the clicker only, before anything that could
-  // turn the card into an invalidation for everyone.
+  // shows the recorded answer before anything that could turn the card into an
+  // invalidation for everyone. If the original everyone update was not
+  // confirmed (platform rejection or the 5s window), replay the same answer
+  // card to the whole chat once; otherwise answer the clicker alone.
   if (row.answer) {
+    if (!row.answerEveryoneConfirmed) {
+      try {
+        await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
+        row.answerEveryoneConfirmed = true;
+        ctx.save();
+        return true;
+      } catch { /* fall through to the clicker-only view */ }
+    }
     await ctx.update(answeredAskCard(event.taskId, ask, row.answer));
     return true;
   }
@@ -336,24 +348,30 @@ export async function wecomAskCardEvent(ctx: {
     const option = ask.questions[questionIndex]?.options[Number(parts[3])];
     return option ? settleAskClick(ctx, row, await answer({ action: 'toggle', questionIndex, key: option.key })) : true;
   }
-  if (parts[1] === 'submit' || parts[1] === 'confirm') {
-    // The button-card event carries no choices. Build the whole answer from a
-    // fresh core read: row.snapshot can be stale when the refresh after the
-    // last toggle failed, and submitting that cache would answer with the
-    // pre-toggle choice. If the read fails, do not guess — keep the card
-    // answerable and tell the clicker to retry.
-    let selections: string[][];
+  if (parts[1] === 'confirm') {
+    // The confirm button promises an EMPTY answer. Commit explicit empty slots
+    // rather than re-reading the shared draft: another click may have toggled an
+    // option after the empty-answer card was armed.
+    const empty = ask.questions.map(() => [] as string[]);
+    return settleAskClick(ctx, row, await answer({ action: 'choose', selections: empty, confirmEmpty: true }), empty);
+  }
+  if (parts[1] === 'submit') {
+    // Commit the core's current draft atomically with `submit`: a gateway
+    // read-then-`choose` could interleave with a concurrent toggle and overwrite
+    // it with a stale snapshot. The draft is what the broker validates and
+    // settles, so the CLI always gets one consistent answer. A best-effort read
+    // only keeps the answer card's labels fresh; its failure must not block the
+    // atomic commit.
+    let displaySelections = ask.questions.map((_, index) => [...(ask.selections?.[index] ?? [])]);
     try {
       const fresh = (await ctx.core.asks(snapshot.origin.sessionId, snapshot.origin.turnId))
         .find(item => item.ask.askId === ask.askId);
-      selections = fresh
-        ? fresh.ask.questions.map((_, index) => [...(fresh.ask.selections?.[index] ?? [])])
-        : ask.questions.map((_, index) => [...(ask.selections?.[index] ?? [])]);
-    } catch {
-      await ctx.update(buildWecomAskCard(row.snapshot, 0, false, '状态刷新失败，请重试提交'));
-      return true;
-    }
-    return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty: parts[1] === 'confirm' }), selections);
+      if (fresh) {
+        row.snapshot = fresh;
+        displaySelections = fresh.ask.questions.map((_, index) => [...(fresh.ask.selections?.[index] ?? [])]);
+      }
+    } catch { /* display falls back to the last snapshot; commit is independent */ }
+    return settleAskClick(ctx, row, await answer({ action: 'submit' }), displaySelections);
   }
   return true;
 }
@@ -399,8 +417,18 @@ async function settleAskClick(
   const outcome = result.outcome;
   if (outcome === 'accepted') {
     row.answer = (submitted ?? []).map(keys => [...keys]);
+    row.answerEveryoneConfirmed = false;
     ctx.save();
-    await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
+    // The answer is settled in core; the group card is best-effort. A failed
+    // everyone update (platform rejection / 5s window) is marked so a later
+    // click replays the same answer card to the whole chat.
+    try {
+      await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
+      row.answerEveryoneConfirmed = true;
+    } catch {
+      row.answerEveryoneConfirmed = false;
+    }
+    ctx.save();
     return true;
   }
   // Answered before this click (a double click, a second person, a text
