@@ -12,8 +12,10 @@ import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
-import { renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { buildInboundMessageLocation, renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { larkThreadReply } from './im/lark/thread-placement.js';
 import {
+  crossChatFollowCandidateRoots,
   resolveCrossChatFollowedThread,
   type CrossChatCandidateSession,
   type CrossChatFollowedThreadMatch,
@@ -33860,11 +33862,13 @@ async function handleThreadReplyAdmittedInner(
         followedRootMessageId: ctx.crossChatThreadFollowUp.followedRootMessageId,
       }
     : undefined;
-  const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => ({
+  const inboundThreadReply = larkThreadReply({ root_id: parsed.rootId, thread_id: parsed.threadId, parent_id: parsed.parentId });
+  const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => buildInboundMessageLocation({
     messageId: parsed.messageId,
-    ...(crossChatOrigin
-      ? { rootMessageId: crossChatOrigin.followedRootMessageId, crossChatOrigin }
-      : (targetDs.scope === 'thread' || parsed.threadId ? { rootMessageId: parsed.rootId || parsed.messageId } : {})),
+    threadReply: inboundThreadReply,
+    opensTopic: !!parsed.threadId && !parsed.rootId,
+    sessionTopicRootId: targetDs.scope === 'thread' ? (targetDs.session.rootMessageId || parsed.messageId) : undefined,
+    crossChatOrigin,
   });
 
   // `let` (not const): the v3 grill gate below may replace this with a
@@ -41092,7 +41096,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ctx.larkAppId,
       ))?.session,
       resolveReplyThreadAlias: (rootId, chatId, appId) => findChatReplyAlias(rootId, chatId, appId),
-      resolveCrossChatFollowedThread: (rootIds, chatId, appId) => findCrossChatFollowedThread(rootIds, chatId, appId),
+      resolveCrossChatFollowedThread: (topicReply, chatId, appId) => findCrossChatFollowedThread(
+        crossChatFollowCandidateRoots(topicReply), chatId, appId,
+      ),
       chatSessionAnsweredRootAtTopLevel: (rootId, chatId, appId) => {
         for (const ds of activeSessions.values()) {
           if (ds.larkAppId !== appId || ds.scope !== 'chat' || ds.chatId !== chatId) continue;
