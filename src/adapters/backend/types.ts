@@ -769,3 +769,20 @@ export function isObserveBackend(b: unknown): b is ObserveBackend {
     typeof (b as ObserveBackend).captureCurrentScreen === 'function'
   );
 }
+
+/**
+ * Whether a writable web-terminal resize must also resize the long-lived
+ * headless renderer that produces Lark screenshots.
+ *
+ * Local PTY backends resize the very process whose bytes feed that renderer,
+ * so the renderer grid has to track the browser grid. Observe backends render
+ * screenshots from a fresh capture-pane snapshot and never use the long-lived
+ * renderer for the PNG path. Remote Runner's grid is owned by the remote
+ * provider: its `resize()` is capability-gated (`terminal_resize`) and may be
+ * a no-op or only acknowledged asynchronously, so resizing the local renderer
+ * to the browser width wraps the authoritative provider screen.
+ */
+export function headlessRendererFollowsWebResize(backendType: string | undefined, backend: unknown): boolean {
+  if (backendType === 'remote-runner') return false;
+  return !isObserveBackend(backend);
+}

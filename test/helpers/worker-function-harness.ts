@@ -80,7 +80,8 @@ import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
-import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE } from '../../src/services/codex-transcript.js';
+import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
+import { CodexAppEngineRootWaitCancelled } from '../../src/services/codex-app-engine-identity.js';
 import { antigravitySupersededHostDeferIndex, attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
@@ -718,6 +719,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'shouldInterruptRemovedModel') return shouldInterruptRemovedModel;
     if (key === 'modelRemovalReceiptKey') return modelRemovalReceiptKey;
     if (key === 'CODEX_MODEL_UNAVAILABLE_ERROR_CODE') return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+    // PR #4845's Codex App 429 classification references the rate-limit code
+    // inside the extracted marker; the control line's cancel path also evaluates
+    // this engine error class with instanceof. Both are module imports invisible
+    // to the with(scope) eval and must be wired like the other worker symbols.
+    if (key === 'CODEX_RATE_LIMIT_ERROR_CODE') return CODEX_RATE_LIMIT_ERROR_CODE;
+    if (key === 'CodexAppEngineRootWaitCancelled') return CodexAppEngineRootWaitCancelled;
     // The per-turn receipt Map is worker-module state; an extracted function
     // gets one stable map per harness scope (tests may seed it beforehand).
     if (key === 'modelRemovalReceipts') {
