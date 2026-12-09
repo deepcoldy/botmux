@@ -31,11 +31,17 @@ afterEach(() => {
   for (const d of [dataDir, ...dirs.splice(0)]) rmSync(d, { recursive: true, force: true });
 });
 
-type Scenario = { chatType: 'single' | 'group' };
+type Scenario = { chatType: 'single' | 'group'; replyDelivery?: 'send' | 'transcript'; cli?: string };
 const SCENARIOS: Record<string, Scenario> = {
   private: { chatType: 'single' },
   group: { chatType: 'group' },
+  transcript: { chatType: 'single', replyDelivery: 'transcript' },
+  doubao: { chatType: 'group', cli: 'doubao' },
 };
+/** The delivery line a scenario's turn starts with: as in Feishu, `send` unless configured or the CLI's default (doubao) says `transcript`. */
+const deliveryLine = (sc: Scenario) => (sc.replyDelivery ?? (sc.cli === 'doubao' ? 'transcript' : 'send')) === 'send'
+  ? 'wecom.task.delivery_self_send'
+  : 'wecom.task.delivery_auto';
 
 /** Admit one message through a real bridge; the instruction it froze. */
 async function admit(sc: Scenario): Promise<{ instruction: string }> {
@@ -48,7 +54,7 @@ async function admit(sc: Scenario): Promise<{ instruction: string }> {
   const bridge = new WecomBridge({
     botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
     transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) }, core,
-    policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true }),
+    policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, ...(sc.replyDelivery ? { replyDelivery: sc.replyDelivery } : {}), ...(sc.cli ? { cli: sc.cli } : {}) }),
   } as any);
   const message: WecomInboundMessage = {
     messageId: 'm1', userId: 'alice', conversationId: sc.chatType === 'single' ? 'alice' : 'group-1', chatType: sc.chatType,
@@ -79,15 +85,18 @@ describe('WeCom gateway lines through the WeCom customization store', () => {
     const got = await admitAll();
     const all = Object.values(got).map(r => r.instruction).join('\n');
     for (const key of WECOM_GATEWAY_LINE_KEYS) expect(all, key).toContain(`WX:${key}`);
-    // Every turn carries the automatic-reply line, then the line of its audience.
-    expect(got.private.instruction).toBe('WX:wecom.task.delivery_auto\n\nWX:wecom.task.channel_private');
-    expect(got.group.instruction).toBe('WX:wecom.task.delivery_auto\n\nWX:wecom.task.channel_group');
+    // Every turn carries the line of its reply delivery, then the line of its audience.
+    expect(got.private.instruction).toBe('WX:wecom.task.delivery_self_send\n\nWX:wecom.task.channel_private');
+    expect(got.group.instruction).toBe('WX:wecom.task.delivery_self_send\n\nWX:wecom.task.channel_group');
+    expect(got.transcript.instruction).toBe('WX:wecom.task.delivery_auto\n\nWX:wecom.task.channel_private');
+    expect(got.doubao.instruction).toBe('WX:wecom.task.delivery_auto\n\nWX:wecom.task.channel_group');
   });
 
-  it('without overrides, every turn starts with the factory automatic-reply line', async () => {
+  // Mutation: choosing the line without the configured value or the CLI's default turns this red.
+  it('without overrides, every turn starts with the factory line of its reply delivery', async () => {
     const got = await admitAll();
-    for (const name of Object.keys(SCENARIOS)) {
-      expect(got[name].instruction.split('\n\n')[0], name).toBe(WECOM_GATEWAY_LINE_FACTORY['wecom.task.delivery_auto']);
+    for (const [name, sc] of Object.entries(SCENARIOS)) {
+      expect(got[name].instruction.split('\n\n')[0], name).toBe(WECOM_GATEWAY_LINE_FACTORY[deliveryLine(sc)]);
     }
   });
 

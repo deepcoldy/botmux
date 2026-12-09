@@ -106,6 +106,7 @@ export interface ObserveTask {
   at?: number;
   busySinceAt?: number;
   summary?: string;
+  background?: number;
   remaining?: number;
 }
 
@@ -278,7 +279,12 @@ export function observeTaskFromRow(row: RawSessionRow, now: number): ObserveTask
     case 'working':
       return { kind: status.kind, ...(status.since !== undefined ? { busySinceAt: status.since } : {}) };
     case 'delivered':
-      return { kind: status.kind, at: status.at, ...(status.summary ? { summary: status.summary } : {}) };
+      return {
+        kind: status.kind,
+        at: status.at,
+        ...(status.summary ? { summary: status.summary } : {}),
+        ...(status.background !== undefined ? { background: status.background } : {}),
+      };
     case 'unfinished':
       return { kind: status.kind, remaining: status.remaining };
     case 'closed':
@@ -491,6 +497,7 @@ export interface RawSessionRow {
   queuedActivationPending?: unknown;
   queuedActivationTailCount?: unknown;
   backgroundTaskCount?: unknown;
+  backgroundOnly?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
   agentAttention?: unknown;

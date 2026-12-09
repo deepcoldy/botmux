@@ -186,3 +186,24 @@ describe('daemon persistent-reattach screen handling', () => {
     expect(ds.promptCacheKeepalive?.inFlightWorkerGeneration).toBe(2);
   });
 });
+
+describe('session worker-ready hook', () => {
+  afterEach(() => {
+    setActiveSessionsRegistry(undefined);
+    vi.useRealTimers();
+  });
+
+  it('runs on every ready of the session, so the idleAutoCompact default applies from the first card', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOON);
+    const onSessionWorkerReady = vi.fn();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/repo',
+      getActiveCount: () => 1, closeSession: vi.fn(), onSessionWorkerReady,
+    } as any);
+    const { ds, worker } = setupDaemon();
+    worker.emit('message', { type: 'ready', port: 0, token: 'tok' });
+    expect(onSessionWorkerReady).toHaveBeenCalledTimes(1);
+    expect(onSessionWorkerReady).toHaveBeenCalledWith(ds);
+  });
+});

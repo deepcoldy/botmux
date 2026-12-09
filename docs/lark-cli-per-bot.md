@@ -39,7 +39,8 @@ Linux  $HOME/.local/share/lark-cli/master.key               ← 注意文件名�
 Linux 侧还多两件事，都是因为它的 store 位置可被环境变量改：
 
 - `LARKSUITE_CLI_DATA_DIR` 为**合法绝对路径**时，store 是 `<该路径>/lark-cli`，否则退回 `$HOME/.local/share/lark-cli`。**lark-cli 不读 `XDG_DATA_HOME`**（设了没有任何效果）。
-- 策略不去猜 lark-cli 最终会选哪个：**两个候选 store 都上锁**（各自 deny + 各自的自身两项 carve-out），同时把解析出的 data root 用 `--setenv LARKSUITE_CLI_DATA_DIR` pin 进沙盒子进程。无论它打开哪个，兄弟密文都读不到，自己的凭据都读得到。
+- 文件策略同时保护默认库、自定义库及其物理路径。普通飞书会话只开放本 bot 的两项密钥，无飞书传输或扣留凭据（含助理模式）的会话封住整个库。
+- 对普通飞书会话，宿主未设置该变量或设为空串，且默认库位于沙盒 `$HOME/.local/share/lark-cli` 时，bwrap 清除该变量，条件式 wrapper 可以选用已授权的个人工具目录。宿主给出非空值、默认库发生路径偏移或会话扣留凭据、禁用传输时，bwrap 固定到解析出的物理数据根。物理库目录名不是 `lark-cli` 时无法用该变量表达，仍清除变量。
 
 > **版本下限**：Linux 侧这条边界是 [#777](https://github.com/deepcoldy/botmux/pull/777) 收口的。在那之前，Linux 基线把整个 `~/.local/share` 开成 readOnly、下面没有更深的 deny，沙盒里的 bot **能读到兄弟 bot 的 appsecret 密文和共享 master key**，还能改自己那份可写的 `config.json` 指向兄弟 appId，从而以兄弟 app 的身份调用 lark-cli。**跑在早于 #777 的版本上时，Linux 下不要把本文的隔离当成 secret 边界。** macOS 一直有这条 carve-out，不受影响。
 

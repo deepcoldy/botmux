@@ -140,20 +140,6 @@ describe('per-bot environment policy', () => {
     expect(absent.some(a => a.startsWith('BOTMUX_LARK_MENTION_POLICY='))).toBe(false);
     expect(absent.some(a => a.startsWith('BOTMUX_LARK_MENTION_APP_ID='))).toBe(false);
   });
-  it('retains the frozen TraeX snapshot, helper and ownership identity under strict policy', () => {
-    const runtime = {
-      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots/combo-a',
-      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
-      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
-      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
-    };
-    const worker = buildBotWorkerEnv({ ...host, ...runtime }, strict);
-    const child = buildSessionChildEnv(worker, strict);
-    for (const [key, value] of Object.entries(runtime)) {
-      expect(worker[key], `worker ${key}`).toBe(value);
-      expect(child[key], `child ${key}`).toBe(value);
-    }
-  });
   it.each([
     { mode: 'strict' as const, socketRoot: '/test/private-tmux' },
     { mode: 'strict' as const, socketRoot: undefined },

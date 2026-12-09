@@ -126,6 +126,11 @@ import {
 } from './sessions-kanban.js';
 import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
+import {
+  QoderAvailableCommandsPanel,
+  RuntimeModeBadge,
+  type DashboardQoderAvailableCommand,
+} from './session-qoder-metadata.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
@@ -153,6 +158,8 @@ type SessionRow = Record<string, any> & {
   tokenUsage?: SessionRowTokenUsage | null;
   credits?: number | null;
   contextUsage?: SessionRowContextUsage | null;
+  runtimeMode?: string | null;
+  qoderAvailableCommands?: DashboardQoderAvailableCommand[] | null;
 };
 
 type FiltersState = SessionRowFilters;
@@ -777,7 +784,7 @@ function CopyButton(props: { value: string }): React.JSX.Element {
   );
 }
 
-function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean> }): React.JSX.Element {
+function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
   const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -789,6 +796,8 @@ function LocateButton(props: { row: any; locateSession: (row: any) => Promise<bo
     <button
       id="locate-btn"
       type="button"
+      className={props.className}
+      role="menuitem"
       disabled={busy || cooldown > 0}
       onClick={async () => {
         setBusy(true);
@@ -1210,7 +1219,7 @@ export function SessionsTableBase(props: {
       case 'cliId':
         return <td data-label={labels.cliId}><span className={`badge cli-${cssToken(row.cliId)}`} title={row.runtimeId && row.runtimeId !== row.cliId ? `${row.cliId} / ${row.runtimeId}` : undefined}>{sessionCliDisplayName(row)}</span></td>;
       case 'status':
-        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
+        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><RuntimeModeBadge row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
       case 'chat':
         return <td className="session-location-cell" data-label={labels.chat} title={sessionLocationTitle(row)}>{sessionLocationText(row)}</td>;
       case 'tokenIn': {
@@ -1786,6 +1795,7 @@ export function SessionDetailsDrawer(props: {
               <StatusBadge row={row} />
               <TodoBadge row={row} />
               <LockChip row={row} />
+              <RuntimeModeBadge row={row} />
             </span>
             <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
@@ -1803,6 +1813,7 @@ export function SessionDetailsDrawer(props: {
             {!isWecomSource(row) && row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
             <p><b>{t('sessions.workingDir')}:</b> {row.workingDir ?? '-'}</p>
             {usage?.summaryText ? <p className="drawer-usage"><b>{t('sessions.usage')}:</b> {usage.summaryText}</p> : null}
+            <QoderAvailableCommandsPanel row={row} />
             {sessionSupports(row, 'insight') ? <InsightPanel row={row} /> : null}
           </div>
           <footer className="drawer-foot">
@@ -1875,6 +1886,7 @@ export function SessionDetailsDrawer(props: {
                 {sessionSupports(row, 'history') ? <button
                   id="history-drawer-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={() => props.openHistory(row)}
                 >
@@ -1885,6 +1897,7 @@ export function SessionDetailsDrawer(props: {
                     <button
                       id="copy-cmd-btn"
                       type="button"
+                      className="drawer-more-item"
                       role="menuitem"
                       onClick={event => void copySpawnCommand(row, event.currentTarget)}
                     >
@@ -1895,13 +1908,14 @@ export function SessionDetailsDrawer(props: {
                 {sessionSupports(row, 'lock') ? <button
                   id="lock-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={event => void props.setSessionLocked(row, !row.locked, event.currentTarget)}
                 >
                   {lockActionLabel(row)}
                 </button> : null}
                 {!sessionSupports(row, 'locate') ? null : !row.feishuChatLink || row.scope !== 'chat' ? (
-                  <span className="drawer-more-item"><LocateButton row={row} locateSession={props.locateSession} /></span>
+                  <LocateButton row={row} locateSession={props.locateSession} className="drawer-more-item" />
                 ) : (
                   <a
                     className="drawer-more-item drawer-more-link"
@@ -1917,6 +1931,7 @@ export function SessionDetailsDrawer(props: {
                   <button
                     id="start-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
                     onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
@@ -1927,6 +1942,7 @@ export function SessionDetailsDrawer(props: {
                   <button
                     id="session-env-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
                     data-action="open-session-env"
                     onClick={() => setEnvOpen(true)}

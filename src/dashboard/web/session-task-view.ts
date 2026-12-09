@@ -53,7 +53,12 @@ const KIND_LABEL_KEYS: Record<Exclude<SessionTaskKind, 'needs_you'>, string> = {
 
 /** 状态短语：需要你时直接给原因（等你拍板或回答 / 本轮中断 / …）。 */
 export function taskStatusLabel(status: SessionTaskStatus): string {
-  return status.kind === 'needs_you' ? needsYouReasonLabel(status.reason) : t(KIND_LABEL_KEYS[status.kind]);
+  if (status.kind === 'needs_you') return needsYouReasonLabel(status.reason);
+  const base = t(KIND_LABEL_KEYS[status.kind]);
+  if (status.kind === 'delivered' && status.background) {
+    return `${base} · ${t('sessions.task.deliveredBackground', { n: status.background })}`;
+  }
+  return base;
 }
 
 export function taskKindLabel(kind: SessionTaskKind): string {
@@ -114,12 +119,16 @@ export function sessionTaskCardLine(status: SessionTaskStatus, now: number = Dat
       const span = status.since !== undefined ? taskDurationText(now - status.since) : '';
       return { tone: 'work', label: t('sessions.task.working'), detail: sessionExecutionActivityText(activity, now) + (span ? ` · ${t('sessions.task.runningFor', { time: span })}` : '') };
     }
-    case 'delivered':
+    case 'delivered': {
+      const deliveredLabel = t('sessions.task.deliveredAgo', { ago: agoText(status.at, now) });
       return {
         tone: 'done',
-        label: t('sessions.task.deliveredAgo', { ago: agoText(status.at, now) }),
+        label: status.background
+          ? `${deliveredLabel} · ${t('sessions.task.deliveredBackground', { n: status.background })}`
+          : deliveredLabel,
         ...(status.summary ? { detail: status.summary } : {}),
       };
+    }
     case 'unfinished':
       return { tone: 'todo', label: t('sessions.task.unfinished'), detail: t('sessions.task.todoRemaining', { n: status.remaining }) };
     default:

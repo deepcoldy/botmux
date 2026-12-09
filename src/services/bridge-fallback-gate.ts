@@ -1153,6 +1153,48 @@ export function resolveAntigravityFoldedHostDeliveredFinalMarkers(input: {
 }
 
 /**
+ * Index of the earliest managed Antigravity `antigravity_turn_superseded`
+ * host turn in `ready` that must still be held in `CodexBridgeQueue` rather
+ * than emitted as `ambiguous` prematurely while a folded successor is open,
+ * or `-1` when the entire `ready` prefix may emit.
+ *
+ * Checking every entry (not only `ready[0]`) preserves strict FIFO ordering
+ * when an earlier completed turn `A` sits ahead of a superseded host `B` while
+ * a managed successor `C` is still running: `A` can emit immediately
+ * (`ready.slice(0, deferIndex)`), while `B` and everything after it stay queued
+ * until `B`'s exact final receipt lands or `C` ends.
+ */
+export function antigravitySupersededHostDeferIndex(input: {
+  cliId: string | undefined;
+  adoptMode: boolean;
+  endedWithError?: boolean;
+  ready: ReadonlyArray<BridgeGateInput & { terminalErrorCode?: string }>;
+  remaining: ReadonlyArray<{ started: boolean; finalText?: string; isLocal?: boolean }>;
+  markers: readonly BridgeSendMarker[];
+}): number {
+  if (input.cliId !== 'antigravity' || input.adoptMode) return -1;
+  if (input.endedWithError === true) return -1;
+  if (!input.remaining.some(turn => turn.started && turn.finalText === undefined && !turn.isLocal)) {
+    return -1;
+  }
+  for (let i = 0; i < input.ready.length; i++) {
+    const turn = input.ready[i];
+    if (!turn || turn.isLocal) continue;
+    if (turn.terminalStatus !== 'ambiguous' || turn.terminalErrorCode !== ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE) {
+      continue;
+    }
+    const successorFailed = input.ready.slice(i + 1).some(next => !next.isLocal
+      && (next.terminalStatus === 'failed'
+        || (next.terminalStatus === 'ambiguous' && next.terminalErrorCode === 'structured_turn_aborted')));
+    if (successorFailed) continue;
+    if (exactDeliveredFinalBridgeSendMarkers(turn, input.markers).length === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
  * Whether `emitReadyCodexTurns` should keep a leading managed Antigravity
  * `antigravity_turn_superseded` host turn in `CodexBridgeQueue` rather than
  * emitting `ambiguous` prematurely while a folded successor is still open.
@@ -1173,15 +1215,5 @@ export function shouldDeferAntigravitySupersededHostEmit(input: {
   remaining: ReadonlyArray<{ started: boolean; finalText?: string; isLocal?: boolean }>;
   markers: readonly BridgeSendMarker[];
 }): boolean {
-  if (input.cliId !== 'antigravity' || input.adoptMode) return false;
-  if (input.endedWithError === true) return false;
-  const head = input.ready[0];
-  if (!head || head.isLocal) return false;
-  if (head.terminalStatus !== 'ambiguous' || head.terminalErrorCode !== ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE) {
-    return false;
-  }
-  if (!input.remaining.some(turn => turn.started && turn.finalText === undefined && !turn.isLocal)) {
-    return false;
-  }
-  return exactDeliveredFinalBridgeSendMarkers(head, input.markers).length === 0;
+  return antigravitySupersededHostDeferIndex(input) === 0;
 }
