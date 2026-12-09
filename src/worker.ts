@@ -221,7 +221,7 @@ import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.j
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
-import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
+import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
@@ -18498,6 +18498,10 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
 // mark otherwise rescans every jsonl each tick, 100s of MB at 99% CPU). The
 // values and rationale live with the queue-hold policy in bridge-turn-queue.ts.
 const bridgeFingerprintScanLastMs = new Map<string, number>();
+/** Turn ids that have already had their one mtime-unbounded completeness
+ *  scan (see BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS). Keyed by turnId, not
+ *  fingerprint: the same message text can be marked again as a new turn. */
+const bridgeFingerprintFullMtimeScanDone = new Set<string>();
 
 /** Pending+unstarted bridge marks expire after this long. Defensive TTL:
  *  every known path that creates a mark also has an explicit
@@ -18548,6 +18552,17 @@ function maybeSwitchBridgeJsonl(): boolean {
     ? candidate.markTimeMs - 5_000
     : undefined;
 
+  // The mtime floor is a cross-clock signal: `timestamp` is stamped by the
+  // Claude process host while a network filesystem (NFS/SSHFS) can assign mtime
+  // from a lagging server clock. A file holding the valid fresh event could
+  // then be pruned at stat() on every bounded scan. Every turn therefore gets
+  // exactly one scan past the flush window with the mtime floor removed; the
+  // event-timestamp floor (same clock as the mark) stays in place.
+  const ageMs = candidate.markTimeMs !== undefined ? now - candidate.markTimeMs : 0;
+  const fullMtimeScan = !bridgeFingerprintFullMtimeScanDone.has(candidate.turnId)
+    && ageMs >= BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS;
+  if (fullMtimeScan) bridgeFingerprintFullMtimeScanDone.add(candidate.turnId);
+
   const fingerprintScanOptions = {
     excludePath: bridgeJsonlPath,
     includeQueueOperations: true,
@@ -18556,11 +18571,12 @@ function maybeSwitchBridgeJsonl(): boolean {
     // The event timestamp floor alone is applied only after each file's
     // <=1MiB tail is read and parsed, so a long-lived project dir (thousands
     // of session files) otherwise pays the full read/parse cost on every
-    // rate-limited fallback scan, pinning a worker core. An eligible event
-    // is written no earlier than its timestamp, so its file mtime is >= the
-    // same floor; the writeInput submit-confirm path already relies on this
-    // identical mtime guard.
-    minMtimeMs: minEventTimestampMs,
+    // rate-limited fallback scan, pinning a worker core. On a local
+    // filesystem an eligible event is written no earlier than its timestamp,
+    // so its file mtime is >= the same floor. The one unbounded scan above
+    // covers cross-clock filesystems; the writeInput submit-confirm path uses
+    // the same mtime-floor mechanism with a wider 60s window.
+    minMtimeMs: fullMtimeScan ? undefined : minEventTimestampMs,
   };
   const decision = decideFingerprintSwitch({
     contentFingerprint: candidate.contentFingerprint,
@@ -18601,6 +18617,7 @@ function maybeSwitchBridgeJsonl(): boolean {
     // eligibility floor.
     const historyCutoffMs = ((candidate.markTimeMs ?? Date.now()) - 5_000) - 1;
     bridgeApplyFingerprintSwitch(decision.path, reason, historyCutoffMs);
+    bridgeFingerprintFullMtimeScanDone.delete(candidate.turnId);
     return true;
   }
   if (decision.action === 'abstain') {
@@ -20264,6 +20281,7 @@ function bridgeIngest(): void {
   const expired = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS);
   for (const t of expired) {
     if (t.contentFingerprint) bridgeFingerprintScanLastMs.delete(t.contentFingerprint);
+    bridgeFingerprintFullMtimeScanDone.delete(t.turnId);
     journalBridgeTurnClear(t.turnId, t.dispatchAttempt);
     // Only settle ordinary (non-durable) turns here: durable attempts keep
     // their acceptedInputTurns guard until turn_terminal / durable_expiry_ready.
@@ -20700,6 +20718,7 @@ function stopBridgeWatcher(): void {
   bridgeSecondaryPaths.clear();
   orcaClaudeWebHistorySignature = undefined;
   bridgeFingerprintScanLastMs.clear();
+  bridgeFingerprintFullMtimeScanDone.clear();
   settleUnreadClaudeTurnLookOnTeardown();
   bridgeBlindTurnWatch.reset();
   claudeCompactionInputSnapshot = undefined;
@@ -20857,6 +20876,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   for (const dropped of bridgeQueue.takeDroppedNeedingJournalClear()) {
     journalBridgeTurnClear(dropped.turnId, dropped.dispatchAttempt);
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
+    bridgeFingerprintFullMtimeScanDone.delete(dropped.turnId);
     if (dropped.absorbedIntoTurnId && typeof dropQueuedTurnRecord === 'function'
       && dropQueuedTurnRecord(dropped.turnId, dropped.dispatchAttempt, { tombstone: dropped.dispatchAttempt === undefined })) {
       droppedAbsorbedFromQueue = true;
@@ -36233,6 +36253,7 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, d
     ? preStartDiagnosticReaders.get(droppedStructured)?.() : undefined;
   if (dropped) {
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
+    bridgeFingerprintFullMtimeScanDone.delete(dropped.turnId);
     journalBridgeTurnClear(bridgeTurnId, dispatchAttempt);
     log(`Bridge mark dropped after submit failure (turnId=${bridgeTurnId}) — rotation-fallback scan will stop spinning on this fingerprint.`);
   }

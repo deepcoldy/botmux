@@ -415,6 +415,15 @@ export const BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS = 10_000;
  *  even less often — but not never: an in-pane `/clear` while the input waits
  *  moves it to another file. Must stay strictly larger than the normal gap. */
 export const BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS = 60_000;
+/** Age at which a pending turn gets its one fingerprint scan WITHOUT the
+ *  mtime pre-filter. The routine scans pass `minMtimeMs = markTime - 5s`,
+ *  which is only safe when the filesystem clock that assigns mtime matches
+ *  the clock Claude stamps `timestamp` with; network filesystems (NFS/SSHFS)
+ *  can assign mtime from a lagging server clock, so a file holding the valid
+ *  fresh event could be pruned forever. One mtime-unbounded scan per turn
+ *  closes that hole. 30s is past Claude's ~20s deferred recheck/flush window
+ *  and well inside the 120s base pending TTL (see BRIDGE_PENDING_TURN_TTL_MS). */
+export const BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS = 30_000;
 
 /** The mark is being held past the normal TTL: either Claude's transcript shows
  *  the input in its queue, or it was pending while an earlier turn was still
