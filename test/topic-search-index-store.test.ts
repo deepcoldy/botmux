@@ -268,7 +268,7 @@ describe('topic index synchronization and merge', () => {
 
     const afterLink = documents().find(doc => doc.message_id === 'om_link');
     expect(afterLink?.id).toBe(beforeLink!.id);
-    expect(afterLink).toMatchObject({ anchor: 'om_target', related_session_ids: [source.sessionId] });
+    expect(afterLink).toMatchObject({ anchor: 'om_target', related_session_ids: [source.sessionId], lark_app_id: app });
     // The higher-id untouched row stays in place too; the previous delete+insert
     // rebuild would have allocated om_link a fresh id above om_other.
     expect(documents().find(doc => doc.message_id === 'om_other')?.id).toBe(beforeOther!.id);
@@ -353,6 +353,8 @@ describe('topic index synchronization and merge', () => {
     jsonl(`turn-sends/${own.sessionId}.jsonl`,[{ sessionId: own.sessionId,messageId: 'om_reply',sentAtMs: 2000,previewText: 'reply body' }]);
     const pending = group('group body');
     await syncTopicIndex(dataDir);
+    const replyDocBefore = documents().find(doc => doc.message_id === 'om_reply');
+    expect(replyDocBefore).toMatchObject({ anchor: 'om_fallback' });
     const db = openTopicIndex(dataDir);
     const sql = "SELECT id,kind,anchor FROM entries WHERE kind IN ('reply','final') ORDER BY kind";
     const rowSchema = z.object({ id: z.number(),kind: z.string(),anchor: z.string() });
@@ -379,6 +381,10 @@ describe('topic index synchronization and merge', () => {
         .toEqual(before.map(row => ({ ...row,anchor: 'om_root' })));
     } finally { check.close(); }
     expect(documents().find(doc => doc.kind === 'group')?.anchor).toBe('om_root');
+    // The metadata-only fast path moves the reply doc's anchor in place and keeps its id.
+    const replyDocAfter = documents().find(doc => doc.message_id === 'om_reply');
+    expect(replyDocAfter?.id).toBe(replyDocBefore?.id);
+    expect(replyDocAfter).toMatchObject({ anchor: 'om_root' });
   });
 
   it('keeps explicit reply/final targets through merges and later source-session metadata changes', async () => {
