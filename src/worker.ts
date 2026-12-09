@@ -16417,7 +16417,9 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
 const absorbedReplyCollectors = new WeakMap<BridgePendingTurn, AbsorbedReplyCollector>();
 
 /** Opt-in per bot (followUpReply), as this worker process started with it.
- *  Off, a folded input is handled exactly as before: no reply of its own. */
+ *  Off, a folded input is handled exactly as before: no reply of its own
+ *  (one folded into a private terminal-typed turn is still answered once at
+ *  the host's end, see emitReadyTurns: that is its only reply). */
 function followUpReplyEnabled(): boolean {
   return lastInitConfig?.followUpReply === true;
 }
@@ -21144,6 +21146,27 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       continue;
     }
+    // Not adopted: a Lark message folded into a terminal-typed turn whose output
+    // stays out of the chat has no reply at all — everything after the fold is
+    // the host's, and the host's final is suppressed as local-typed. Answer it
+    // the way adopt does, with the model's first text after the fold, posted
+    // through the ordinary final path below. The rest of the terminal turn
+    // stays private: only the model's first response after the fold counts —
+    // text written after a tool call, or after a Stop hook made it continue,
+    // is the terminal task's. Any `botmux send` after the fold may already
+    // be the answer and is credited to the host, not to this turn, so it
+    // keeps the old silence. Not gated on followUpReply: this is the message's
+    // only reply, not an extra mid-turn one.
+    const privateHostFoldReply = !adoptMode && !zeroPromptTerminalSync() && !turn.isLocal
+      && turn.assistantUuids.length === 0 && turn.absorbedAtUuid && !turn.absorbedReplyAmbiguous
+      && absorbedHost?.isLocal === true && !absorbedHost.isScheduled && absorbedHost.isBackgroundWake !== true
+      && turn.markTimeMs !== undefined
+      && !markers.some(marker => marker.terminalIndependent !== true
+        && (marker.sessionId === undefined || marker.sessionId === sessionId)
+        && marker.sentAtMs >= turn.markTimeMs! && marker.sentAtMs < (nextBoundaryMs ?? Number.POSITIVE_INFINITY))
+      ? absorbedInputReplyText(drained.events, turn.absorbedAtUuid, { firstResponseOnly: true })
+      : undefined;
+    const foldReplyText = privateHostFoldReply?.source === 'text' ? privateHostFoldReply : undefined;
     const set = new Set(turn.assistantUuids);
     // Actual delivery is a historical fact: keep confirmed live text out even
     // if the switch has since been turned off. Unconfirmed replies have an empty
@@ -21162,7 +21185,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // Transcript delivery also has no other channel: an answer written before
     // Claude Code's post-answer memory writes must not be cut down to the
     // postscript that follows them.
-    const assistantText = adoptMode
+    const assistantText = foldReplyText ? foldReplyText.text : adoptMode
       ? joinAssistantText(matched)
       : trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
         ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
@@ -21176,7 +21199,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       continue;
     }
-    const lastUuid = turn.assistantUuids[turn.assistantUuids.length - 1];
+    const lastUuid = foldReplyText ? foldReplyText.lastUuid : turn.assistantUuids[turn.assistantUuids.length - 1];
 
     const gateTurn = sendDedupTurnId === turn.turnId ? turn : { ...turn, turnId: sendDedupTurnId };
     const gateInput = bridgeGateInputForTurn(sessionId, gateTurn, {

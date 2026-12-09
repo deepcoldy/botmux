@@ -62,7 +62,7 @@ import { noteFinalReplyText, noteLateFinalReply, noteTurnStarted, recordTurnOutc
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
-import { drainTranscript, joinAssistantText, trailingAssistantText } from '../src/services/claude-transcript.js';
+import { absorbedInputReplyText, drainTranscript, joinAssistantText, trailingAssistantText } from '../src/services/claude-transcript.js';
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -394,6 +394,7 @@ describe('worker emitReadyTurns & acknowledgeNativeInputConsumed absorption prot
       handoffTurnIds: new Set<string>(),
       bridgeFingerprintScanLastMs: new Map<string, number>(),
       noteHostFinalCarried: () => {},
+      absorbedInputReplyText,
       drainTranscript,
       joinAssistantText,
       trailingAssistantText,
