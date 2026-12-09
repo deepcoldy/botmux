@@ -1,6 +1,11 @@
 import { readSessionRowCopiesAcrossStores } from '../services/session-store.js';
 import { findAuthenticatedAncestorSessionContext } from './session-marker.js';
-import { registryEntryProvesHumanSender, registryTurnMayAuthenticateHuman } from './reply-target.js';
+import {
+  registryCrossChatHumanSender,
+  registryEntryProvesHumanSender,
+  registryTurnMayAuthenticateHuman,
+  type CrossChatTurnOrigin,
+} from './reply-target.js';
 import {
   authorizeScheduledTurn,
   parseScheduledTurnId,
@@ -39,7 +44,10 @@ interface PersistedTurnSession {
     rootMessageId?: string;
     senderOpenId?: string;
     participants?: Array<{ openId?: string; isBot?: boolean }>;
+    crossChatOrigin?: CrossChatTurnOrigin;
   }>;
+  /** Per-turn reply contexts; only their cross-chat origin is consulted here. */
+  turnReplyContexts?: Record<string, { crossChatOrigin?: unknown }>;
   /** Recovery state markers consulted by registryTurnMayAuthenticateHuman. */
   ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
   failedTurnRecovery?: { turnId: string };
@@ -84,6 +92,13 @@ export interface CurrentTurnProvenance {
    * Consumers that record "the person who confirmed" require it.
    */
   callerProvenHuman?: true;
+  /**
+   * Set only when the caller opted in with `allowCrossChatFollowedTurn` and
+   * the turn was routed in from a cross-chat followed thread: the human spoke
+   * in `followedChatId`, not in this session's `chatId`. A consumer that opts
+   * in must scope its effect to that chat and apply its own operator gate.
+   */
+  crossChatOrigin?: CrossChatTurnOrigin;
 }
 
 export class CurrentTurnProvenanceError extends Error {
@@ -138,6 +153,14 @@ export interface ResolveCurrentTurnProvenanceOptions {
   /** Run-bound verifier for daemon-minted workflow event turns. Without it
    *  such a turn is refused (it has no human sender to authenticate). */
   verifyWorkflowEventTurn?: WorkflowEventTurnVerifier;
+  /**
+   * Accept a human turn routed in from a cross-chat followed thread (refused by
+   * default, see registryTurnMayAuthenticateHuman). The result then carries
+   * `crossChatOrigin`. Only for consumers that gate the caller themselves and
+   * act on the followed chat; never for credential borrowing or session-chat
+   * mutations.
+   */
+  allowCrossChatFollowedTurn?: boolean;
 }
 
 /**
@@ -300,7 +323,12 @@ export function resolveCurrentTurnProvenance(
     };
   }
 
-  const human = authenticateHumanTurn(marker.sessionId, marker.turnId, session);
+  const crossChat = options.allowCrossChatFollowedTurn
+    ? registryCrossChatHumanSender(session, marker.turnId)
+    : undefined;
+  const human = crossChat
+    ? crossChatHumanProvenance(marker.sessionId, marker.turnId, session, crossChat)
+    : authenticateHumanTurn(marker.sessionId, marker.turnId, session);
   // Backstop for a wake turn folded into this one (a type-ahead CLI merges
   // input that arrives mid-turn, and the marker keeps naming the running
   // turn; the daemon only delivers wakes to an idle session, so this should
@@ -309,6 +337,37 @@ export function resolveCurrentTurnProvenance(
   // bot's own decision, `--reason` required — never as this person's turn.
   const queuedWake = queuedWakeRunOf(marker, session, options.verifyWorkflowEventTurn);
   return queuedWake ? { ...human, overtakenWorkflowRunEvent: { runId: queuedWake } } : human;
+}
+
+function crossChatHumanProvenance(
+  sessionId: string,
+  turnId: string,
+  session: PersistedTurnSession,
+  crossChat: { senderOpenId: string; crossChatOrigin: CrossChatTurnOrigin },
+): CurrentTurnProvenance {
+  if (!nonEmpty(session.larkAppId) || !nonEmpty(session.chatId)) {
+    throw new CurrentTurnProvenanceError(`session ${sessionId} 缺少 larkAppId/chatId`);
+  }
+  let rootMessageId: string | undefined;
+  if ((session.scope ?? 'thread') === 'thread') {
+    if (!nonEmpty(session.rootMessageId)) {
+      throw new CurrentTurnProvenanceError(`thread session ${sessionId} 缺少 rootMessageId`);
+    }
+    rootMessageId = session.rootMessageId;
+  }
+  return {
+    sessionId,
+    turnId,
+    callerOpenId: crossChat.senderOpenId,
+    larkAppId: session.larkAppId,
+    chatId: session.chatId,
+    ...(session.chatType === 'group' || session.chatType === 'p2p'
+      ? { chatType: session.chatType }
+      : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    callerProvenHuman: true,
+    crossChatOrigin: crossChat.crossChatOrigin,
+  };
 }
 
 /** The run of an issued wake turn of THIS session waiting in the marker's

@@ -450,3 +450,93 @@ describe('bots invite --bot incomplete remote roster gate (R4 P2-2 / R7 strict a
     }
   }, 240_000);
 });
+
+const FOLLOWED_CHAT = 'oc_followed_chat';
+
+/** A turn the daemon routed in from a cross-chat followed thread: the human
+ *  spoke in FOLLOWED_CHAT, the live quote slot still names an older same-chat
+ *  turn, and only the per-turn registry records this turn's sender. */
+function seedCrossChatMarkerTurn(f: Fixture, callerOpenId: string): void {
+  const crossChatOrigin = {
+    sourceChatId: CHAT, followedChatId: FOLLOWED_CHAT, followedRootMessageId: 'om_followed_root',
+  };
+  seedPersistedSessionRows(f.dataDir, APP, {
+    [SID]: {
+      sessionId: SID,
+      status: 'active',
+      larkAppId: APP,
+      chatId: CHAT,
+      rootMessageId: 'om_root',
+      scope: 'chat',
+      chatType: 'group',
+      workingDir: f.root,
+      cliId: 'claude-code',
+      quoteTargetId: 'om_previous_same_chat',
+      lastCallerOpenId: callerOpenId,
+      replyTargets: {
+        [TURN]: {
+          updatedAt: '2026-12-01T08:00:00.000Z',
+          senderOpenId: callerOpenId,
+          participants: [{ openId: callerOpenId, isBot: false }],
+          crossChatOrigin,
+        },
+      },
+      turnReplyContexts: {
+        [TURN]: { target: { mode: 'plain', chatId: CHAT }, crossChatOrigin },
+      },
+    },
+  });
+  const procStart = readProcessStartIdentity(process.pid);
+  if (!procStart) throw new Error('cannot read test process start identity');
+  writeFileSync(
+    join(f.dataDir, '.botmux-cli-pids', String(process.pid)),
+    JSON.stringify({ sessionId: SID, turnId: TURN, procStart }),
+    { mode: 0o600 },
+  );
+}
+
+describe('bots invite --bot from a cross-chat followed turn (real CLI)', () => {
+  it('lets the allowed operator who spoke in the followed chat invite into that chat', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      // Stops at roster resolution: provenance, operator gate and chat scope passed.
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('无法核验本轮的发起人');
+      expect(r.out).not.toContain('会话内只能往当前群补人');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('refuses a third chat that is neither the session chat nor the followed chat', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', 'oc_unrelated', '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('会话内只能往当前群补人');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('still applies the operator gate to a cross-chat sender', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_stranger');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('会话内补人只允许');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+});

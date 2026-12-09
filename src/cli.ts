@@ -23673,11 +23673,15 @@ async function tryAutoAddPlatformBot(
 
 interface BotsInviteTurn {
   sessionId: string;
+  turnId: string;
   larkAppId: string;
   chatId: string;
   chatType?: 'group' | 'p2p';
   callerOpenId: string;
   attested?: ManagedOriginAttestation;
+  /** The verified human spoke in a cross-chat followed thread of this session:
+   *  `followedChatId` is the chat they actually spoke in. */
+  crossChatOrigin?: import('./core/reply-target.js').CrossChatTurnOrigin;
 }
 
 /**
@@ -23734,9 +23738,17 @@ async function proveLiveScheduledTurn(
 async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   const dataDir = resolveDataDir();
   let attested: ManagedOriginAttestation | undefined;
-  let provenance: { sessionId: string; turnId: string; callerOpenId: string; larkAppId: string } | null;
+  let provenance: {
+    sessionId: string; turnId: string; callerOpenId: string; larkAppId: string;
+    crossChatOrigin?: import('./core/reply-target.js').CrossChatTurnOrigin;
+  } | null;
   try {
-    provenance = resolveCurrentTurnProvenance({ dataDir, envSessionId: process.env.BOTMUX_SESSION_ID });
+    // A human reply in a cross-chat followed thread is routed into this
+    // session; accept it here (the operator gate below still applies and the
+    // target chat is scoped to where that human spoke).
+    provenance = resolveCurrentTurnProvenance({
+      dataDir, envSessionId: process.env.BOTMUX_SESSION_ID, allowCrossChatFollowedTurn: true,
+    });
   } catch (hostError) {
     // Auto-completed one-shot scheduled tasks are disabled while their turn is
     // still running; bridge via the daemon's exact-turn liveness proof before
@@ -23788,11 +23800,13 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   if (!s.chatId) throw new Error('current session has no chat');
   return {
     sessionId: provenance.sessionId,
+    turnId: provenance.turnId,
     larkAppId: provenance.larkAppId,
     chatId: s.chatId,
     chatType: s.chatType,
     callerOpenId: provenance.callerOpenId,
     attested,
+    ...(provenance.crossChatOrigin ? { crossChatOrigin: provenance.crossChatOrigin } : {}),
   };
 }
 
@@ -23813,7 +23827,17 @@ async function assertBotsInviteCallerIsOperator(
   if (!attested) {
     try { attested = await attestCurrentManagedOrigin(dataDir); } catch { attested = undefined; }
   }
-  if (attested) {
+  if (attested && turn.crossChatOrigin) {
+    // The daemon deliberately publishes no CLI principal for a cross-chat
+    // followed turn, so its proof carries no caller (and no operator verdict
+    // for one). It still pins the live turn; the caller read from the per-turn
+    // registry is then gated by the registry allowlist below.
+    if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
+      || attested.turnId !== turn.turnId
+      || (attested.callerOpenId !== undefined && attested.callerOpenId !== turn.callerOpenId)) {
+      throw new Error('caller provenance changed during authorization');
+    }
+  } else if (attested) {
     if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
       || attested.callerOpenId !== turn.callerOpenId) {
       throw new Error('caller provenance changed during authorization');
@@ -23880,12 +23904,17 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     }
     assertSessionTransportOrExit({ chatId: turn.chatId, larkAppId: turn.larkAppId }, 'bots invite');
     if (turn.chatType === 'p2p') fail('私聊里不能补人：bots invite 只能往群里补 bot。');
-    if (mode.chatId && mode.chatId !== turn.chatId) {
-      fail(`会话内只能往当前群补人（当前群 ${turn.chatId}，你传的是 ${mode.chatId}）。`
+    // A cross-chat followed turn: the human spoke in the followed chat, so that
+    // chat (where this session's bot also is) is the natural target and the
+    // only other chat allowed besides the session's own.
+    const followedChatId = turn.crossChatOrigin?.followedChatId;
+    const allowedChats = followedChatId ? [followedChatId, turn.chatId] : [turn.chatId];
+    if (mode.chatId && !allowedChats.includes(mode.chatId)) {
+      fail(`会话内只能往当前群补人（当前群 ${allowedChats.join(' 或 ')}，你传的是 ${mode.chatId}）。`
         + '往别的群补人请在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
     }
     proxyAppId = turn.larkAppId;
-    chatId = turn.chatId;
+    chatId = mode.chatId ?? allowedChats[0];
     // Credentials only after authorization, and only for the session's own bot.
     const cfg = configs.find(c => c.larkAppId === proxyAppId);
     if (cfg) {
@@ -24063,6 +24092,8 @@ botmux bots invite — 往「已存在的群」补人。两种模式，按参数
   权限与边界:
   - 会话内：只有本轮发起人是会话 bot 的 owner / 授权用户时才执行（daemon 核验发起人，
     与 schedule 管理同一套），群里其他人诱导不了；代理固定是当前会话的 bot，不借用本机其他 bot。
+    目标群默认是本轮发起人说话的群：跨群追踪转进来的回合是被追踪的那个群，否则是会话所在群；
+    --chat 只能取这两者之一。
   - 会话外（宿主终端）：用本机已在目标群里的 bot 当代理（飞书要求拉人的 bot 自己在群里）。
   - 拒绝私聊和机器人大厅；查不到群类型时也拒绝。
   - 走飞书原生加成员（member_id_type=app_id），已在群内的跳过（幂等），批量失败逐个重试。
