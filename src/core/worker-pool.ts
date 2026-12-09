@@ -1011,7 +1011,17 @@ function readDaemonSessionUsageSnapshot(
             contextObservation?.measuredAtMs,
           );
         })()
-      : getSessionUsageSnapshot(usageQuery);
+      : resolvedCliId === 'atomcode' && ds.atomcodeLiveUsage
+        ? (() => {
+            const { snapshot: baseSnapshot, contextObservation } = getSessionUsageWithContext(usageQuery);
+            return mergeAtomcodeLiveUsageWithSnapshot(
+              baseSnapshot,
+              ds.atomcodeLiveUsage,
+              cliSessionId,
+              contextObservation?.measuredAtMs,
+            );
+          })()
+        : getSessionUsageSnapshot(usageQuery);
     // Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘的 ctx / 5h / 7d 百分比）：
     // 回复卡页脚、流式卡用量行、IPC /usage 三个读取点都经本函数，只在这里合并一次。
     // 校验启动代际时间下界（statuslineNotBeforeMs）与当前期望模型兼容性，避免切换模型后
@@ -1400,6 +1410,10 @@ export function mergeModelFallbackObservation(
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
+import {
+  mergeAtomcodeLiveUsage,
+  mergeAtomcodeLiveUsageWithSnapshot,
+} from '../services/atomcode-live-notifications.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -25318,6 +25332,10 @@ export type ForkWorkerOptions = {
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
   onAdmission?: (admission: WorkerForkAdmission) => void;
+  /** Internal: onAdmission only observes this fork and must not suppress the
+   *  usual no-callback resume-import settlement. Consumed by the outermost
+   *  forkWorker call so deferred replays do not wrap the settlement again. */
+  preserveResumeImportSettlement?: boolean;
   /** Privileged Remote Runner lifecycle intent for this exact worker spawn. */
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
@@ -25861,21 +25879,26 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
-  const hasAdmissionCallback = opts.onAdmission !== undefined;
+  const preserveResumeImportSettlement = opts.preserveResumeImportSettlement === true;
+  if (preserveResumeImportSettlement) delete opts.preserveResumeImportSettlement;
+  const hasAdmissionCallback = opts.onAdmission !== undefined && !preserveResumeImportSettlement;
+  const observingOnAdmission = opts.onAdmission;
   let observedAdmission: WorkerForkAdmission | undefined;
   if (!hasAdmissionCallback) {
     // Preserve the options object identity used by existing out-flag contracts.
-    // The observer is only installed when the caller supplied no callback; the
-    // durable fallback below remains gated by the ORIGINAL absence. Deferred
-    // replays forward this observer, so async terminal admissions settle too.
+    // The durable fallback below remains gated by the ORIGINAL callback absence
+    // unless the caller explicitly marked its callback as observational.
+    // Deferred replays forward this callback, so async terminal admissions settle too.
     opts.onAdmission = value => {
       observedAdmission = value;
-      if (value === 'deferred') return;
-      try {
-        settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, value);
-      } catch (error) {
-        logger.warn(`[${tag(ds)}] Failed to settle deferred resume import: ${String(error)}`);
+      if (value !== 'deferred') {
+        try {
+          settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, value);
+        } catch (error) {
+          logger.warn(`[${tag(ds)}] Failed to settle deferred resume import: ${String(error)}`);
+        }
       }
+      observingOnAdmission?.(value);
     };
   }
   const settleWithoutCallback = (result: boolean): void => {
@@ -28777,6 +28800,7 @@ function setupWorkerHandlers(
     persistStreamCardState(ds);
   }
   ds.pendingActiveRuntimeCardRefresh = undefined;
+  ds.atomcodeLiveUsage = undefined;
   const sessionController = ds.initConfig?.sessionContract ? controllerForSession(ds) : undefined;
   const contractWorker = sessionController?.bindWorker(workerGeneration).worker;
   if (sessionController) {
@@ -33441,6 +33465,9 @@ function setupWorkerHandlers(
           && (ds.session.cliAutoTitle || ds.session.titleSource === 'cli')) {
           ds.session.cliTitleNativeSessionId = previousNativeId;
         }
+        if (nativeEpisodeChanged) {
+          ds.atomcodeLiveUsage = undefined;
+        }
         if (nativeEpisodeChanged && !ds.session.pendingForkSession) {
           ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
           // Native /clear or /resume is a new execution episode, not another
@@ -33564,6 +33591,73 @@ function setupWorkerHandlers(
         });
         goalStatusCard.update(msg.goal, msg.turnId);
         if (msg.signature) worker.send({ type: 'goal_update_ack', signature: msg.signature });
+        break;
+      }
+
+      case 'atomcode_usage_update': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored atomcode_usage_update from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'atomcode') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        const merged = mergeAtomcodeLiveUsage(ds.atomcodeLiveUsage, msg.nativeSessionId, msg.usage);
+        if (!merged) break;
+        ds.atomcodeLiveUsage = merged;
+        try {
+          publishLiveSessionUsagePatch(ds, { fresh: false });
+        } catch { /* best-effort live SSE usage patch */ }
+        break;
+      }
+
+      case 'atomcode_session_info': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored atomcode_session_info from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'atomcode') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        if (Object.hasOwn(msg.info, 'title')) {
+          if (msg.info.title === null) {
+            if (!hasManualSessionTitle(ds.session)) {
+              let changed = false;
+              const prevAutoTitle = ds.session.cliAutoTitle;
+              const prevNativeTitle = ds.session.nativeSessionTitle;
+              if (
+                ds.session.cliAutoTitle !== undefined
+                && (ds.session.cliTitleNativeSessionId === msg.nativeSessionId || ds.session.cliTitleNativeSessionId === undefined)
+              ) {
+                ds.session.cliAutoTitle = undefined;
+                changed = true;
+              }
+              if (ds.session.nativeSessionTitle !== undefined) {
+                ds.session.nativeSessionTitle = undefined;
+                changed = true;
+              }
+              if (changed) {
+                try {
+                  sessionStore.updateSession(ds.session);
+                  scheduleStreamingCardTitlePatch(ds);
+                } catch (error) {
+                  ds.session.cliAutoTitle = prevAutoTitle;
+                  ds.session.nativeSessionTitle = prevNativeTitle;
+                  logger.warn(`[${t}] AtomCode session_info title clear persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+              }
+            }
+          } else if (typeof msg.info.title === 'string') {
+            const title = msg.info.title.trim();
+            if (title) applyNativeTitle(title);
+          }
+        }
         break;
       }
 

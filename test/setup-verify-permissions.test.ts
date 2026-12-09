@@ -52,6 +52,7 @@ import {
   VC_MEETING_REALTIME_VOICE_SCOPES,
   checkVcMeetingPreflightScopes,
   APP_SLASH_COMMAND_FEATURE_SCOPES,
+  requiredScopesForBotConfig,
 } from '../src/setup/verify-permissions.js';
 import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../src/utils/user-token.js';
@@ -367,6 +368,49 @@ describe('deep-link builders', () => {
       registerBotmuxRedirectUrlCollector(() => []);
       expect(buildRemainingSteps('cli_x')[1].title).toContain('http://127.0.0.1:9768/callback');
     });
+  });
+});
+
+describe('requiredScopesForBotConfig', () => {
+  // batch_get_id（邮箱/手机号 → open_id）需要的飞书 tenant 权限名，外部协议值。
+  const USER_ID_LOOKUP = 'contact:user.id:readonly';
+  const names = (cfg: Parameters<typeof requiredScopesForBotConfig>[0]) =>
+    requiredScopesForBotConfig(cfg).map(scope => scope.name);
+
+  it('keeps the default required list for ou_/on_-only or empty identity configs', () => {
+    for (const cfg of [
+      {},
+      { allowedUsers: [] },
+      { allowedUsers: ['ou_owner', 'on_teammate'] },
+      { allowedUsers: ['on_owner'], blockedUsers: ['ou_blocked', 'on_blocked'] },
+    ]) {
+      expect(names(cfg)).toEqual(BOTMUX_REQUIRED_SCOPES.map(scope => scope.name));
+      expect(names(cfg)).not.toContain(USER_ID_LOOKUP);
+    }
+  });
+
+  it.each([
+    ['email owner', { allowedUsers: ['owner@example.com'] }],
+    ['mainland mobile owner', { allowedUsers: ['13011112222'] }],
+    ['E.164 mobile owner with separators', { allowedUsers: ['+86 130-1111-2222'] }],
+    ['email mixed with on_', { allowedUsers: ['on_owner', 'teammate@example.com'] }],
+    ['email only in blockedUsers', { allowedUsers: ['on_owner'], blockedUsers: ['blocked@example.com'] }],
+  ])('requires the user-id lookup scope as critical for %s', (_label, cfg) => {
+    const scope = requiredScopesForBotConfig(cfg).find(s => s.name === USER_ID_LOOKUP);
+    expect(scope?.critical).toBe(true);
+    // 默认清单里的每一项仍然保留，条件项只是追加。
+    expect(names(cfg)).toEqual(expect.arrayContaining(BOTMUX_REQUIRED_SCOPES.map(s => s.name)));
+  });
+
+  it('the conditional scope can be imported by startup self-heal on both brands', async () => {
+    // 启动自愈只能导入默认 manifest 里的 tenant 权限；Lark 国际版另有不支持导入的清单。
+    const { readFileSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const { dirname, join } = await import('node:path');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(readFileSync(join(here, '..', 'src', 'setup', 'lark-scopes.json'), 'utf-8'));
+    expect(manifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+    expect(LARK_UNSUPPORTED_IMPORT_SCOPES.tenant).not.toContain(USER_ID_LOOKUP);
   });
 });
 

@@ -84,6 +84,7 @@ botmux start
 - **支持的 AI 工具**：已适配包括本地 NCA、AtomCode、CodeBuddy Code、Qoder CLI 在内的 30+ CLI / Agent。[查看完整列表与配置](https://deepcoldy.github.io/botmux/adapters)。
 - **按需进阶**：[命令参考](https://deepcoldy.github.io/botmux/cli-commands) · [bots.json 配置](https://deepcoldy.github.io/botmux/bots-json) · [零注入](https://deepcoldy.github.io/botmux/bots-json#zero-prompt-injection) · [最佳实践](https://deepcoldy.github.io/botmux/best-practices) · [架构原理](https://deepcoldy.github.io/botmux/architecture)
 - **多机器与团队协作**：可自托管开源的[中心化平台](https://deepcoldy.github.io/botmux/platform)，单机使用不需要它。
+- **多副本集群部署**：支持多副本资源池、排空滚动发布、跨副本 Trigger 转发与 Prometheus 集群观测，详见[多副本集群运维指南](docs/replicas.md)（单机默认模式无需配置）。
 - **升级与维护**：[升级指南](https://deepcoldy.github.io/botmux/cli-commands#upgrade) · [全局设置](https://deepcoldy.github.io/botmux/global-settings) · [常见踩坑](https://deepcoldy.github.io/botmux/pitfalls)
 
 ## 社区 · 贡献

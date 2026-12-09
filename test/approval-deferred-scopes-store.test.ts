@@ -87,6 +87,48 @@ describe('persistNewApprovalDeferredScopes', () => {
     expect(onCommitted).not.toHaveBeenCalled();
   });
 
+  it('aborts a stale generation before rename without publishing its memory snapshot', async () => {
+    const file = configFile();
+    const before = read(file);
+    let current = true;
+    let checks = 0;
+    let enteredCommit!: () => void;
+    const commitStarted = new Promise<void>(resolve => { enteredCommit = resolve; });
+    let releaseCommit!: () => void;
+    const commitGate = new Promise<void>(resolve => { releaseCommit = resolve; });
+    const onCommitted = vi.fn();
+
+    const pending = persistNewApprovalDeferredScopes('cli_partial', [
+      deferred('tenant', 'contact:user.id:readonly'),
+    ], {
+      path: file,
+      isCurrent: async () => {
+        checks++;
+        if (checks === 2) {
+          enteredCommit();
+          await commitGate;
+        }
+        return current;
+      },
+      onCommitted,
+    });
+    await commitStarted;
+    // This must still be the pre-commit disk. Without beforeCommit the stale
+    // generation has already renamed here, so the test cannot be rescued by the
+    // later nextGeneration write below.
+    expect(read(file)).toEqual(before);
+    const nextGeneration = [{
+      larkAppId: 'cli_partial', larkAppSecret: 'secret', allowedUsers: ['ou_owner'],
+    }];
+    writeFileSync(file, JSON.stringify(nextGeneration));
+    current = false;
+    releaseCommit();
+
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'stale_generation' });
+    expect(read(file)).toEqual(nextGeneration);
+    expect(onCommitted).not.toHaveBeenCalled();
+  });
+
   it('returns a structured failure and does not publish when persistence fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-approval-deferred-missing-'));
     dirs.push(dir);

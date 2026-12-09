@@ -218,7 +218,13 @@ import {
   __testOnly_resolveXpiHumanOpenId as resolveXpiHumanOpenId,
   __testOnly_restoreSessionsAndScheduleStartupRecovery as restoreSessionsAndScheduleStartupRecovery,
 } from '../src/daemon.js';
-import { getActiveSessionsRegistry, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { getActiveSessionsRegistry, setActiveSessionsRegistry, stampIdleSinceAt } from '../src/core/worker-pool.js';
+import {
+  applyIdleAutoCompactSetting,
+  runIdleAutoCompactSweep,
+  type IdleAutoCompactSweepDeps,
+} from '../src/core/idle-auto-compact.js';
+import { noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import {
@@ -3566,5 +3572,283 @@ describe('durable admission then failing status reply → no resend advice (PR #
     // Timing contract: the flag is cleared only AFTER forkWorker returns. A
     // sync throw keeps the silence and routes to the ingress-notice catch.
     expect(ds.suppressRecoveryCard).toBe(true);
+  });
+
+  describe('idle auto-compact arm release when worker admission fails', () => {
+    const MIN = 60_000;
+
+    function enableIdleCompact(ds: DaemonSession): void {
+      applyIdleAutoCompactSetting(ds.session, { enabled: true, minutes: 20 });
+    }
+
+    /** A message-less CLI boot whose working→idle repaint must not open a warm stretch. */
+    function bareColdBoot(ds: DaemonSession): number {
+      ds.idleAutoCompactWarmSince = undefined;
+      ds.idleSinceAt = undefined;
+      delete ds.session.idleAutoCompact!.idleSince;
+      const bootedAt = Date.now();
+      ds.lastScreenStatus = 'working';
+      stampIdleSinceAt(ds, undefined, bootedAt);
+      const idleAt = bootedAt + 5 * MIN;
+      ds.lastScreenStatus = 'idle';
+      stampIdleSinceAt(ds, 'working', idleAt);
+      return idleAt;
+    }
+
+    function sweepTwentyMinutesAfterIdle(ds: DaemonSession, idleAt: number) {
+      const compact = vi.fn(() => true);
+      const deps: IdleAutoCompactSweepDeps = {
+        now: () => idleAt + 20 * MIN,
+        supported: () => true,
+        blockers: () => [],
+        contextTokens: () => 150_000,
+        persist: () => {},
+        compact,
+        notify: () => {},
+        log: () => {},
+      };
+      const sent = runIdleAutoCompactSweep([ds], deps);
+      return { sent, compact };
+    }
+
+    function expectNoCompactAfterBareColdBoot(ds: DaemonSession): void {
+      const idleAt = bareColdBoot(ds);
+      const { sent, compact } = sweepTwentyMinutesAfterIdle(ds, idleAt);
+      expect(sent).toBe(0);
+      expect(compact).not.toHaveBeenCalled();
+    }
+
+    function seedQueuedRefork(branch: 'pending' | 'retained', tag: string) {
+      const anchor = `om_idle_${tag}`;
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      enableIdleCompact(ds);
+      if (branch === 'pending') {
+        ds.session.queuedActivationPending = true;
+        ds.session.queuedActivationInput = '';
+      } else {
+        ds.session.queued = true;
+        ds.session.queuedActivationInput = { content: 'retained opening task' };
+      }
+      ds.session.queuedActivationTurnId = `om_idle_opening_${tag}`;
+      return { ds, anchor, turnId: `om_idle_follower_${tag}` };
+    }
+
+    function seedMainRefork(tag: string) {
+      const anchor = `om_idle_main_${tag}`;
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      enableIdleCompact(ds);
+      const turnId = `om_idle_main_turn_${tag}`;
+      const ctx = makeCtx(anchor, turnId);
+      // This makes the existing durable-primary admission options the ones
+      // forwarded to forkWorker, including their terminal callback.
+      ctx.queuePostAdmissionOutput = vi.fn();
+      return { ds, anchor, turnId, ctx };
+    }
+
+    function seedReservedOpening(tag: string) {
+      const anchor = `om_idle_opening_${tag}`;
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      const turnId = `om_idle_reserved_turn_${tag}`;
+      ds.pendingPrompt = 'opening task';
+      ds.pendingTurnId = turnId;
+      ds.pendingTrustedCaller = {
+        requestLarkAppId: APP,
+        requestUserOpenId: OWNER,
+        senderType: 'user' as const,
+      };
+      enableIdleCompact(ds);
+      return { ds, turnId, trustedCaller: ds.pendingTrustedCaller };
+    }
+
+    function admit(
+      target: any,
+      resume: any,
+      options: any,
+      generation: number,
+      admission: 'accepted' | 'deferred' | 'rejected',
+    ): void {
+      resume?.onWorkerGenerationReserved?.(generation);
+      target.workerGeneration = generation;
+      target.session.workerGeneration = generation;
+      options?.onAdmission?.(admission);
+    }
+
+    it.each([
+      ['pending', 'false'],
+      ['pending', 'throw'],
+      ['retained', 'false'],
+      ['retained', 'throw'],
+    ] as const)('%s activation refork with %s releases the arm before a bare cold boot', async (branch, failure) => {
+      const tag = `${branch}_${failure}`;
+      const { ds, anchor, turnId } = seedQueuedRefork(branch, tag);
+      if (failure === 'throw') {
+        mocks.forkWorker.mockImplementationOnce(() => { throw new Error('idle probe fork failure'); });
+      } else {
+        mocks.forkWorker.mockImplementationOnce(() => false);
+      }
+
+      const handling = handleThreadReply(makeEventData(turnId, '继续', anchor), makeCtx(anchor, turnId));
+      if (failure === 'throw') {
+        await expect(handling).rejects.toThrow('idle probe fork failure');
+      } else {
+        await handling;
+      }
+
+      expect(ds.idleAutoCompactArm).toBeUndefined();
+      expectNoCompactAfterBareColdBoot(ds);
+    });
+
+    it('main refork treats true plus synchronous rejected as no admitted turn', async () => {
+      const { ds, anchor, turnId, ctx } = seedMainRefork('main_rejected');
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, resume: any, options: any) => {
+        admissionOptions = options;
+        admit(target, resume, options, 7, 'rejected');
+        return true;
+      });
+
+      await handleThreadReply(makeEventData(turnId, '继续', anchor), ctx);
+
+      expect(admissionOptions.onAdmission).toBeTypeOf('function');
+      expect(ds.idleAutoCompactArm).toBeUndefined();
+      expectNoCompactAfterBareColdBoot(ds);
+    });
+
+    it('main refork withdraws a deferred arm on terminal rejection', async () => {
+      const { ds, anchor, turnId, ctx } = seedMainRefork('main_deferred');
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, resume: any, options: any) => {
+        admissionOptions = options;
+        admit(target, resume, options, 7, 'deferred');
+        return true;
+      });
+
+      await handleThreadReply(makeEventData(turnId, '继续', anchor), ctx);
+      expect(ds.idleAutoCompactArm).toBeDefined();
+
+      // Capacity replay can reserve a new generation without forwarding the
+      // reservation callback. The arm object is still this attempt's identity.
+      ds.workerGeneration = 8;
+      ds.session.workerGeneration = 8;
+      admissionOptions.onAdmission('rejected');
+
+      expect(ds.idleAutoCompactArm).toBeUndefined();
+      expectNoCompactAfterBareColdBoot(ds);
+    });
+
+    it('an old deferred rejection cannot remove a newer turn arm', async () => {
+      const { ds, anchor, turnId, ctx } = seedMainRefork('main_stale');
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, resume: any, options: any) => {
+        admissionOptions = options;
+        admit(target, resume, options, 7, 'deferred');
+        return true;
+      });
+      await handleThreadReply(makeEventData(turnId, '继续', anchor), ctx);
+
+      ds.workerGeneration = 8;
+      ds.session.workerGeneration = 8;
+      noteReforkTurnStarted(ds, 'om_idle_newer_turn', vi.fn(), Date.now() + 1_000);
+      const newerArm = ds.idleAutoCompactArm;
+      expect(newerArm).toBeDefined();
+
+      admissionOptions.onAdmission('rejected');
+
+      expect(ds.idleAutoCompactArm).toBe(newerArm);
+    });
+
+    it.each(['synchronous', 'late'] as const)('main refork keeps the arm after %s accepted and compacts the warm stretch', async admissionTiming => {
+      const { ds, anchor, turnId, ctx } = seedMainRefork(`main_accepted_${admissionTiming}`);
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, resume: any, options: any) => {
+        admissionOptions = options;
+        target.worker = { killed: false, send: vi.fn() };
+        if (admissionTiming === 'synchronous') admit(target, resume, options, 7, 'accepted');
+        else {
+          target.workerGeneration = 7;
+          target.session.workerGeneration = 7;
+        }
+        return true;
+      });
+
+      await handleThreadReply(makeEventData(turnId, '继续', anchor), ctx);
+      expect(ds.idleAutoCompactArm).toBeDefined();
+      if (admissionTiming === 'late') admissionOptions.onAdmission('accepted');
+
+      const idleAt = bareColdBoot(ds);
+      const { sent, compact } = sweepTwentyMinutesAfterIdle(ds, idleAt);
+      expect(sent).toBe(1);
+      expect(compact).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['pending', 'retained'] as const)('%s activation refork keeps an accepted arm', async branch => {
+      const { ds, anchor, turnId } = seedQueuedRefork(branch, `${branch}_accepted`);
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, resume: any, options: any) => {
+        target.worker = { killed: false, send: vi.fn() };
+        admit(target, resume, options, 7, 'accepted');
+        return true;
+      });
+
+      await handleThreadReply(makeEventData(turnId, '继续', anchor), makeCtx(anchor, turnId));
+      expect(ds.idleAutoCompactArm).toBeDefined();
+
+      const idleAt = bareColdBoot(ds);
+      expect(sweepTwentyMinutesAfterIdle(ds, idleAt).sent).toBe(1);
+    });
+
+    it('reserved opening does not leave an arm for true plus rejected', () => {
+      const { ds, trustedCaller } = seedReservedOpening('reserved_rejected');
+      const onAdmission = vi.fn();
+      const forkOptions = { onAdmission };
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, _resume: any, options: any) => {
+        admit(target, _resume, options, 9, 'rejected');
+        return true;
+      });
+
+      const returned = forkReservedInitialSession(ds, [], trustedCaller, forkOptions);
+
+      expect(returned).toBe(true);
+      expect(onAdmission).toHaveBeenCalledWith('rejected');
+      expect(ds.idleAutoCompactArm).toBeUndefined();
+      expectNoCompactAfterBareColdBoot(ds);
+    });
+
+    it('reserved opening withdraws a deferred arm on terminal rejection', () => {
+      const { ds, trustedCaller } = seedReservedOpening('reserved_deferred');
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, resume: any, options: any) => {
+        admissionOptions = options;
+        admit(target, resume, options, 9, 'deferred');
+        return true;
+      });
+
+      expect(forkReservedInitialSession(ds, [], trustedCaller, {})).toBe(true);
+      expect(ds.idleAutoCompactArm).toBeDefined();
+
+      admissionOptions.onAdmission('rejected');
+
+      expect(ds.idleAutoCompactArm).toBeUndefined();
+      expectNoCompactAfterBareColdBoot(ds);
+    });
+
+    it('reserved opening keeps a true-but-pending arm until late accepted', () => {
+      const { ds, trustedCaller } = seedReservedOpening('reserved_accepted');
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, _resume: any, options: any) => {
+        admissionOptions = options;
+        target.worker = { killed: false, send: vi.fn() };
+        target.workerGeneration = 9;
+        target.session.workerGeneration = 9;
+        return true;
+      });
+
+      expect(forkReservedInitialSession(ds, [], trustedCaller, {})).toBe(true);
+      expect(ds.idleAutoCompactArm).toBeDefined();
+
+      admissionOptions.onAdmission('accepted');
+      const idleAt = bareColdBoot(ds);
+      expect(sweepTwentyMinutesAfterIdle(ds, idleAt).sent).toBe(1);
+    });
   });
 });
