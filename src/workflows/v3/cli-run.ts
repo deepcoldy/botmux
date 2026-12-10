@@ -44,6 +44,7 @@ import {
   freezeDagBotSnapshots,
   parseFrozenBotSnapshots,
   serializeFrozenBotSnapshots,
+  workflowLarkSecretById,
 } from './bot-resolve.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../../utils/file-lock.js';
@@ -357,7 +358,7 @@ export async function cmdV3(sub: string, rest: string[]): Promise<void> {
   }
 
   // Secret resolver: by larkAppId from live bots.json; no env fallback (contract).
-  const secretById = new Map(bots.map((b) => [b.larkAppId, b.larkAppSecret]));
+  const secretById = workflowLarkSecretById(bots);
   const resolveLarkAppSecret = (larkAppId: string): string | undefined => secretById.get(larkAppId);
 
   // codex's throw-based validator → the runtime's result-style seam.

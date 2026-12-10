@@ -220,6 +220,8 @@ export interface BotSnapshot {
   cliInstanceBinding?: import('../../services/codex-instance-pool.js').SessionCliInstanceBindingV1;
   cliRuntime?: import('../../adapters/cli/runtime.js').CliRuntimeSnapshot;
   larkAppId: string;
+  /** Secret-free marker used to select authenticated host capabilities. */
+  larkHosted?: true;
   cliId: CliId;
   cliPathOverride?: string;
   /** Frozen per-bot Claude credential source. This is a directory path, not a

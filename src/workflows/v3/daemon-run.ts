@@ -56,6 +56,7 @@ import {
   freezeDagBotSnapshots,
   parseFrozenBotSnapshots,
   serializeFrozenBotSnapshots,
+  workflowLarkSecretById,
 } from './bot-resolve.js';
 import {
   loadAuthorizedV3Run,
@@ -959,7 +960,7 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
   }
   const binding = context.binding;
   // Secret resolver by larkAppId from live bots.json; no env fallback (contract).
-  const secretById = new Map(bots.map((b) => [b.larkAppId, b.larkAppSecret]));
+  const secretById = workflowLarkSecretById(bots);
   const resolveLarkAppSecret = (larkAppId: string): string | undefined => secretById.get(larkAppId);
 
   // codex's throw-based validator → runtime's result-style seam (override-able for tests).

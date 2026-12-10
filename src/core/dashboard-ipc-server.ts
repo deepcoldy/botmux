@@ -181,6 +181,7 @@ import { recoverAsyncCompletion, resolveAsyncCompletionSession } from './async-c
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { projectCoreOnlyProgress } from './core-only-progress.js';
 import { resolveAsyncTriggerState, decideAsyncOwnership } from '../services/async-trigger-state.js';
+import { executionCapacityTerminalForTurn } from '../services/execution-capacity.js';
 import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
@@ -779,10 +780,12 @@ import {
 } from './dashboard-rows.js';
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
-import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
+import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import {
   HOSTED_LARK_CARD_EVENT_TYPE,
   HOSTED_LARK_DELIVERY_IPC_PATH,
+  HOSTED_LARK_IMAGE_UPLOAD_IPC_PATH,
+  HOSTED_LARK_TURN_PROOF_INVALID_HEADER,
   HostedLarkDeliveryError,
   hostedCardResponse,
   parseHostedLarkEnvelope,
@@ -2755,6 +2758,51 @@ async function readHostedLarkBody(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+async function readHostedImageBody(req: IncomingMessage): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const bytes = Buffer.from(chunk);
+    total += bytes.length;
+    if (total > 10 * 1024 * 1024) return null;
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks);
+}
+
+ipcRoute('POST', HOSTED_LARK_IMAGE_UPLOAD_IPC_PATH, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  if (!cachedLarkAppId) return jsonRes(res, 503, { error: 'hosted_ingress_not_ready' });
+  try {
+    if (getBot(cachedLarkAppId).config.larkTransport?.mode !== 'hosted') {
+      return jsonRes(res, 409, { error: 'hosted_binding_changed' });
+    }
+  } catch {
+    return jsonRes(res, 409, { error: 'hosted_binding_changed' });
+  }
+  if (req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/octet-stream') {
+    return jsonRes(res, 415, { error: 'hosted_image_requires_octet_stream' });
+  }
+  const png = await readHostedImageBody(req);
+  if (!png || png.length < 8 || !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    return jsonRes(res, 400, { error: 'invalid_png' });
+  }
+  try {
+    const uploaded = await getBotUploadClient(cachedLarkAppId).im.v1.image.create({
+      data: { image_type: 'message', image: png },
+    });
+    const imageKey = (uploaded as { image_key?: unknown })?.image_key;
+    if (typeof imageKey !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(imageKey)) {
+      return jsonRes(res, 502, { error: 'hosted_image_upload_failed' });
+    }
+    return jsonRes(res, 200, { ok: true, imageKey });
+  } catch {
+    // Upstream errors can echo request/config material; keep them out of this
+    // worker-facing response and let the normal screenshot retry policy run.
+    return jsonRes(res, 502, { error: 'hosted_image_upload_failed' });
+  }
+});
+
 ipcRoute('POST', HOSTED_LARK_DELIVERY_IPC_PATH, async (req, res) => {
   // Keep the explicit marker as a second boundary for lightweight/dev servers.
   // This route is deliberately absent from routeHasNarrowUntrustedAuth.
@@ -2787,6 +2835,12 @@ ipcRoute('POST', HOSTED_LARK_DELIVERY_IPC_PATH, async (req, res) => {
   }
   if (parsed.envelope.appId !== cachedLarkAppId) {
     return jsonRes(res, 409, { status: 'conflict', error: 'hosted_event_app_mismatch' });
+  }
+  if (req.headers[HOSTED_LARK_TURN_PROOF_INVALID_HEADER] === '1') {
+    // The Dashboard's authenticated route verified a bad/missing proof key.
+    // Remove only the credential source; eventBytes and ordinary UI stay intact.
+    delete parsed.envelope.turnProof;
+    delete parsed.envelope.turnGrantId;
   }
   const result = await deliverHostedLarkEnvelope(cachedLarkAppId, parsed);
   if (result.status === 'conflict') return jsonRes(res, 409, result);
@@ -6585,7 +6639,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const page = resolved.authorizeUrl;
     const tag = resolved.error.match(/\[reason=[a-z_]+\]/)?.[0];
     if (!delegated && ds && definitelyNotAuthorized(resolved.error)) {
-      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender, isCurrent: credentialRequestStillCurrent });
+      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
+        sessionId: params.sessionId, turnId, isCurrent: credentialRequestStillCurrent });
       if (!credentialRequestStillCurrent()) return refusalIfChanged();
       const result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, credentialRequestStillCurrent)
         : page ? await deliverPlatformAuthorization(ds, bot, sender, page, 'lark-cli', undefined, credentialRequestStillCurrent) : undefined;
@@ -6842,7 +6897,7 @@ async function handleProviderAuthRequest(
       if (renewed !== 'not_authorized' && renewed !== 'consent_missing') return renewalUnavailable(renewed === 'superseded');
       needsRenewalAuthorization = true;
     }
-    const asked = await askPlatformToAuthorize({ botConfig: cfg, openId,
+    const asked = await askPlatformToAuthorize({ botConfig: cfg, openId, sessionId, turnId,
       ...(needsRenewalAuthorization ? { stillAllowed: canRequestRenewalAuthorization } : larkAuthorization),
     });
     if (needsRenewalAuthorization && !canRequestRenewalAuthorization()) return renewalUnavailable(true);
@@ -7447,7 +7502,8 @@ for (const action of ['auth-request', 'auth-status']) {
     if (platformRedirect) {
       let result: ProviderAuthResult | undefined;
       if (!delegated) {
-        const asked = await askPlatformToAuthorize({ botConfig: cfg, openId: callerOpenId, scopes, isCurrent: authorizationOriginStillCurrent });
+        const asked = await askPlatformToAuthorize({ botConfig: cfg, openId: callerOpenId, scopes,
+          sessionId: params.sessionId, turnId, isCurrent: authorizationOriginStillCurrent });
         if (!authorizationOriginStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
         const page = platformRedirect.authorizeUrl;
         result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, authorizationOriginStillCurrent)
@@ -9179,6 +9235,11 @@ function buildAsyncTriggerLookupResponse(
     }
   }
 
+  const capacityTurnId = memTriggerId ?? persisted?.triggerId;
+  const hasTerminalResult = [memResult, persisted?.result].some(result => result && result.status !== 'pending');
+  const capacityTerminal = cachedLarkAppId && capacityTurnId && stored?.executionCapacity && !hasTerminalResult
+    && (memResult?.status === 'pending' || persisted?.result.status === 'pending')
+    ? executionCapacityTerminalForTurn(cachedLarkAppId, sessionId, capacityTurnId) : undefined;
   const resolved = resolveAsyncTriggerState({
     sessionId,
     liveActive: !!ds,
@@ -9201,6 +9262,7 @@ function buildAsyncTriggerLookupResponse(
     storedStatus: stored ? (stored.status === 'closed' ? 'closed' : 'open') : undefined,
     closedAt: stored?.closedAt,
     requestedTriggerId: triggerId,
+    capacityTerminal,
   });
 
   // Form C: attach the read-only web-terminal URL ONLY in core-only mode, and

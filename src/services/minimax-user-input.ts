@@ -1,9 +1,18 @@
-import { bridgeCodexUserInput, type CodexUserInputContext } from './codex-user-input.js';
+import { bridgeCodexUserInput, CodexAskAnswerInvalidError, type CodexUserInputContext } from './codex-user-input.js';
 
 type Field = { id: string; prompt: string; multi: boolean; required: boolean;
   options?: Array<{ value: string; label: string }>; other?: Field };
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const unsupported = () => new Error('mcode ACP 表单包含不支持或不完整的字段');
+
+function isAskCancellationError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // Anchor to the exact message prefix produced by codexUserInputAnswer.
+  // Transport/delivery errors wrap remote body/detail text (e.g.
+  // "ask broker HTTP 503: …" or "Confirmation card could not be delivered: …")
+  // which must stay propagated even if the remote text contains this phrase.
+  return /^ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i.test(error.message);
+}
 
 /** Accept the native questionnaire's bounded schema subset. Preserve native
  * option ids separately from labels; never infer questions from prose. */
@@ -122,7 +131,10 @@ export async function bridgeMinimaxForm(context: CodexUserInputContext, params: 
 }
 
 export async function bridgeMinimaxPermission(context: CodexUserInputContext, params: unknown,
-  signal: AbortSignal, ask: Ask = bridgeCodexUserInput): Promise<{ outcome: { outcome: 'selected'; optionId: string } }> {
+  signal: AbortSignal, ask: Ask = bridgeCodexUserInput): Promise<
+  { outcome: { outcome: 'selected'; optionId: string } } | { outcome: { outcome: 'cancelled' } }
+> {
+  signal.throwIfAborted();
   if (!object(params) || !Array.isArray(params.options) || params.options.length < 2 || params.options.length > 10) throw unsupported();
   const ids = new Set<string>();
   const options = params.options.map((option: unknown, i: number) => {
@@ -131,9 +143,23 @@ export async function bridgeMinimaxPermission(context: CodexUserInputContext, pa
     return { id: option.optionId, label: `${typeof option.name === 'string' ? option.name : option.optionId} (${i + 1})` };
   });
   const title = typeof params.toolCall?.title === 'string' ? params.toolCall.title : '执行工具';
-  const result = await ask(context, { questions: [{ id: 'permission', question: `MiniMax Code 请求权限：${title}`,
-    options: options.map(o => ({ label: o.label })) }] }, signal);
-  const selected = options.find(o => o.label === result.answers.permission?.answers[0]);
-  if (!selected) throw new Error('mcode ACP 权限请求没有有效答案');
+  let result;
+  try {
+    result = await ask({ ...context, permission: true }, { questions: [{ id: 'permission',
+      question: `MiniMax Code 请求权限：${title}`, allowCustom: false,
+      options: options.map(o => ({ label: o.label })) }] }, signal);
+  } catch (error) {
+    if (!signal.aborted && (error instanceof CodexAskAnswerInvalidError || isAskCancellationError(error))) {
+      return { outcome: { outcome: 'cancelled' } };
+    }
+    throw error;
+  }
+  signal.throwIfAborted();
+  const answers = result.answers.permission?.answers;
+  if (!Array.isArray(answers) || answers.length !== 1 || typeof answers[0] !== 'string') {
+    return { outcome: { outcome: 'cancelled' } };
+  }
+  const selected = options.find(o => o.label === answers[0]);
+  if (!selected) return { outcome: { outcome: 'cancelled' } };
   return { outcome: { outcome: 'selected', optionId: selected.id } };
 }

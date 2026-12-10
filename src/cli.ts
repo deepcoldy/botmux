@@ -55,6 +55,7 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
+import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -11673,19 +11674,34 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
  */
 async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
-  if (!relayDir || process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
+  if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
+  const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
+  const sd = process.env.SESSION_DATA_DIR?.trim();
+  // Read the own cred file whenever it is addressed: isolation may be enforced
+  // by the filesystem (bots.json denied) without the BOTMUX_READ_ISOLATION hint
+  // reaching a minimal subprocess env. The live-registry-wins rule lives in
+  // registerSelfFromCredFile; here the cred only decides direct vs host relay.
+  const cred = appId && sd
+    ? readSendCredJsonWithRetry(sendCredFilePath(sd, appId))
+    : undefined;
+  // Live transport wins over a stale hosted descriptor after a switch back to
+  // direct; only an unavailable registry (filesystem isolation) falls back to cred.
+  const hostedCredential = resolveCliHostedTransport(appId, cred);
+  if (!relayDir) {
+    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    return;
+  }
   // Only a watcher that serves session tools advertises it (credential-only
   // relays and bots without the flag never do).
-  if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) return;
+  if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) {
+    if (hostedCredential) throw new Error('托管凭据不可用：当前宿主 relay 不支持 history/quoted');
+    return;
+  }
   let protectedResultsMarker = false;
   try { protectedResultsMarker = readFileSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER), 'utf8').trim() === 'protected-results'; }
   catch { /* An unreadable marker cannot grant anything; retain the direct redacted fallback. */ }
   if (!protectedResultsMarker) {
-    const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
-    const sd = process.env.SESSION_DATA_DIR?.trim();
-    if (appId && sd) {
-      try { if (readSendCredJsonWithRetry(sendCredFilePath(sd, appId))) return; } catch { /* withheld → relay */ }
-    }
+    if (cred && !hostedCredential) return;
   }
   // A protected-results marker selects the host reader even when this pane can read its
   // bot credential. protectedResults keeps a read-only index as a fail-closed
@@ -12832,56 +12848,6 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
     `Feishu read/write is not possible for that session.`,
   );
   process.exit(2);
-}
-
-/** Under read isolation the CLI is denied bots.json, so `loadBotConfigs()` reads
- *  nothing. The worker instead wrote THIS bot's own secret to a per-bot cred file
- *  (its own is readable; siblings' are denied). Register just this bot from that
- *  file so send/history find the Lark client WITHOUT reading bots.json and WITHOUT
- *  the secret ever crossing env/argv (no cross-bot `ps aux` leak). No file /
- *  non-isolated session → no-op, falls through to bots.json unchanged. */
-async function registerSelfFromCredFile(): Promise<void> {
-  const appId = process.env.BOTMUX_LARK_APP_ID;
-  const sd = process.env.SESSION_DATA_DIR;
-  if (!appId || !sd) return;
-  const { sendCredFilePath, readSendCredJsonWithRetry } = await import('./adapters/cli/read-isolation.js');
-  // send-cred lives in the bot's BOT_HOME (<BOTMUX_HOME>/bots/<appId>/send-cred.json);
-  // sendCredFilePath takes SESSION_DATA_DIR and derives BOTMUX_HOME (its parent).
-  // A short parse retry covers an in-place update without treating EPERM as transient.
-  const cred = readSendCredJsonWithRetry(sendCredFilePath(sd, appId)) as {
-    larkAppSecret?: string; brand?: string; apiOnly?: boolean;
-    feedback?: import('./services/feedback-policy.js').FeedbackPolicyInput;
-  } | undefined;
-  if (!cred) return; // no cred file → not isolated (or first layer supplies creds elsewhere)
-  // apiOnly bots legitimately have an empty secret — don't bail on that, but DO
-  // carry the apiOnly flag through so the reconstructed config keeps the
-  // transport boundary (getBotClient throws for apiOnly). A non-apiOnly bot with
-  // no secret is still a no-op (nothing to register).
-  if (!cred.larkAppSecret && cred.apiOnly !== true) return;
-  const { registerBot, resolveHideLocalAddresses } = await import('./bot-registry.js');
-  // Read before registering: a host session can read bots.json (the live
-  // setting); only an isolated sandbox falls back to the worker's snapshot.
-  // The cred file outlives the sandboxed session that wrote it.
-  const hideLocalAddresses = resolveHideLocalAddresses(appId);
-  const showUsageQuota = resolveShowUsageQuota(appId);
-  registerBot({
-    larkAppId: appId,
-    larkAppSecret: cred.larkAppSecret ?? '',
-    apiOnly: cred.apiOnly === true || undefined,
-    cliId: 'claude-code',
-    brand: cred.brand as 'feishu' | 'lark' | undefined,
-    feedback: cred.feedback,
-    replyStyle: resolveReplyStyleConfig(appId),
-    ...resolveReplyFooterPreferences(appId),
-    usageDisplay:
-      process.env.BOTMUX_USAGE_DISPLAY === 'streaming' ||
-      process.env.BOTMUX_USAGE_DISPLAY === 'footer' ||
-      process.env.BOTMUX_USAGE_DISPLAY === 'off'
-        ? (process.env.BOTMUX_USAGE_DISPLAY as import('./bot-registry.js').UsageDisplayMode)
-        : undefined,
-    showUsageQuota: showUsageQuota ? undefined : false,
-    hideLocalAddresses: hideLocalAddresses || undefined,
-  } as import('./bot-registry.js').BotConfig);
 }
 
 /**

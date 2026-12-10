@@ -49,7 +49,7 @@ import {
 import { loadDag as realLoadDag } from './dag-loader.js';
 import { DagValidationError, validateDag, type V3Dag, type V3Node } from './dag.js';
 import { validateSpec } from './spec.js';
-import { freezeDagBotSnapshots } from './bot-resolve.js';
+import { freezeDagBotSnapshots, workflowLarkSecretById } from './bot-resolve.js';
 import { V3_RUN_ENVELOPE_FILE, artifactRef, readRunEnvelope, type V3RunInitiator } from './run-envelope.js';
 import { ParamCoerceFailure, type RawParamInput } from '../shared/params.js';
 import {
@@ -2826,7 +2826,7 @@ export class WorkflowDraftService {
         const spec = validateSpec(JSON.parse(readFileSync(grill.specJsonPath, 'utf-8')) as unknown);
         const botAssignment = { roster, assignees: planV3SketchAssignees(spec, roster, bots, nameOf) };
         const botSnapshot = resolveArchitectBotSnapshot(runDir, bots, this.deps.appId);
-        const secrets = new Map(bots.map((bot) => [bot.larkAppId, bot.larkAppSecret]));
+        const secrets = workflowLarkSecretById(bots);
         // 「重新编排」's instruction rides on a copy of the narrative spec the
         // Architect reads; the confirmed spec.md / spec.json stay untouched.
         let runArchitect = this.deps.runArchitect;

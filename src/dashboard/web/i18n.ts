@@ -1,3 +1,11 @@
+import { currentBotCliFailureMessages, type CurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
+
+function currentBotCliErrorLabels(locale: 'zh' | 'en') {
+  const entries = Object.entries(currentBotCliFailureMessages).map(([code, labels]) =>
+    [`botDefaults.oncallImproveRunError.${code}`, labels[locale === 'en' ? 1 : 0]]);
+  return Object.fromEntries(entries) as Record<`botDefaults.oncallImproveRunError.${CurrentBotCliFailure}`, string>;
+}
+
 export type DashboardLocale = 'zh' | 'en';
 
 type DashboardMessages = Record<string, string>;
@@ -5,6 +13,7 @@ type DashboardMessages = Record<string, string>;
 export const DASHBOARD_LOCALE_STORAGE_KEY = 'botmux.dashboard.locale';
 
 const zh = {
+  ...currentBotCliErrorLabels('zh'),
   'authUsers.platformNotDeployed': '平台尚未部署授权人员接口。请先升级平台，再刷新查看个人授权；当前无法确认授权人数。',
   'authUsers.platformUnbound': '当前 Bot 使用平台凭据，但本机尚未绑定平台。绑定后再查询。',
   'authUsers.platformRejected': '平台未接受本机凭证，请检查机器绑定与归属后重试。',
@@ -4648,8 +4657,7 @@ const zh = {
   'botDefaults.oncallImproveRunSupersededHint': "运行期间配置或权限发生变化，本次结果已跳过。",
   'botDefaults.oncallImproveRunSwitchHttp': "切到 OpenAI-compatible HTTP",
   'botDefaults.oncallImproveRunErrorFallback': "后台运行失败（错误码：{code}）。",
-  'botDefaults.oncallImproveRunError.isolated_cli_unsupported': "当前 Bot 配置（如隔离认证、自定义包装器或非 Linux 平台）不支持「无工具隔离 CLI」分析器，请在高级设置中改用 OpenAI-compatible HTTP。",
-  'botDefaults.oncallImproveRunError.isolated_cli_native_required': "「无工具隔离 CLI」要求原生 ELF 可执行文件，当前 CLI 路径为脚本包装器，请在高级设置中改用 OpenAI-compatible HTTP。",
+  'botDefaults.oncallImproveRunError.isolated_cli_unsupported': "当前 Bot 配置不支持所选的隔离 CLI 分析器。请在高级设置中检查分析器，或选择 OpenAI-compatible HTTP。",
   'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified': "当前 CLI 版本未提供无工具隔离所需的启动参数（如 --no-tools），请在高级设置中改用 OpenAI-compatible HTTP。",
   'botDefaults.oncallImproveRunError.isolated_cli_unavailable': "本机缺少 bwrap 沙盒或无法定位 CLI 可执行文件，请检查环境或在高级设置中改用 OpenAI-compatible HTTP。",
   'botDefaults.oncallImproveRunError.isolated_cli_login_required': "未找到有效的本地 CLI 登录凭据，请先完成 CLI 登录或在高级设置中改用 OpenAI-compatible HTTP。",
@@ -7049,6 +7057,7 @@ const zh = {
 } satisfies DashboardMessages;
 
 const en: Record<keyof typeof zh, string> = {
+  ...currentBotCliErrorLabels('en'),
   'authUsers.platformNotDeployed': 'The platform authorization roster API is not deployed. Upgrade the platform, then refresh. Authorization counts cannot be confirmed yet.',
   'authUsers.platformUnbound': 'This Bot uses platform credentials, but the machine is not bound. Bind it before checking.',
   'authUsers.platformRejected': 'The platform rejected this machine’s credentials. Check its binding and owner, then retry.',
@@ -11687,8 +11696,7 @@ const en: Record<keyof typeof zh, string> = {
   'botDefaults.oncallImproveRunSupersededHint': "Configuration or authorization changed during the run, so its output was skipped.",
   'botDefaults.oncallImproveRunSwitchHttp': "Switch to OpenAI-compatible HTTP",
   'botDefaults.oncallImproveRunErrorFallback': "Background run failed (error code: {code}).",
-  'botDefaults.oncallImproveRunError.isolated_cli_unsupported': "This bot’s configuration (such as isolated auth sync, a wrapper CLI, or a non-Linux platform) does not support the isolated CLI analyzer. Switch to OpenAI-compatible HTTP in Advanced settings.",
-  'botDefaults.oncallImproveRunError.isolated_cli_native_required': "Isolated CLI requires a native ELF binary, but the configured CLI path is a wrapper script. Switch to OpenAI-compatible HTTP in Advanced settings.",
+  'botDefaults.oncallImproveRunError.isolated_cli_unsupported': "This Bot’s configuration does not support the selected isolated CLI analyzer. Check the analyzer or choose OpenAI-compatible HTTP in Advanced settings.",
   'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified': "This CLI binary does not advertise the required no-tool isolation flags (such as --no-tools). Switch to OpenAI-compatible HTTP in Advanced settings.",
   'botDefaults.oncallImproveRunError.isolated_cli_unavailable': "Local bwrap sandbox or CLI executable is unavailable. Check the host environment or switch to OpenAI-compatible HTTP in Advanced settings.",
   'botDefaults.oncallImproveRunError.isolated_cli_login_required': "Valid local CLI login credentials were not found. Sign in to the CLI or switch to OpenAI-compatible HTTP in Advanced settings.",

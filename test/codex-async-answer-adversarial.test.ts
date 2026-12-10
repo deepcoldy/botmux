@@ -70,6 +70,9 @@ function daemonScope(): Record<string, any> {
     buildFollowUpCliInput: (_text: string, _session: string, opts: any) => ({ content: _text, codexAppInput: { text: opts.codexAppText } }),
     documentDelivery: undefined, asyncDocumentTarget: undefined,
     noteTurnReceived: vi.fn(async () => undefined),
+    // The extracted real noteTurnReceived calls the daemon-local hosted binder;
+    // this adversarial suite covers async-answer identity, not hosted sources.
+    bindHostedTurnSource: () => undefined,
     trustedCallerForInboundTurn: vi.fn(async () => ({ senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_owner' })),
     asyncInput: { threadId: 'thread', itemId: 'call', nativeTurnId: 'native-original' },
     codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, larkTransportEnabled: () => true,

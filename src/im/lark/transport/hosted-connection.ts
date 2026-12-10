@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { hostedTurnProvenance } from '../../../core/hosted-turn-provenance.js';
 import type { EventDispatcher, WSConnectionStatus } from '@larksuiteoapi/node-sdk';
 import type { LarkConnection } from './connection.js';
 import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
@@ -32,6 +33,7 @@ export type HostedLarkDeliveryResult =
 interface HostedIngressObservation {
   duplicate: boolean;
   cardAckBudgetMs?: number;
+  turnSourceRef?: string;
 }
 
 const ingressObservation = new AsyncLocalStorage<HostedIngressObservation>();
@@ -43,6 +45,10 @@ export function markHostedIngressDuplicate(): void {
 
 export function hostedIngressCardAckBudgetMs(): number | undefined {
   return ingressObservation.getStore()?.cardAckBudgetMs;
+}
+
+export function hostedIngressTurnSourceRef(): string | undefined {
+  return ingressObservation.getStore()?.turnSourceRef;
 }
 
 export interface HostedConnectionOptions {
@@ -224,7 +230,26 @@ export class HostedConnection implements LarkConnection {
     if (bindingError) return immediate(bindingError);
     if (this.closed) return immediate(retry('hosted_connection_closed'));
     if (card && (isExpired() || envelope.deadlineAt <= this.now())) return immediate(pendingCardResult());
-    const observation: HostedIngressObservation = { duplicate: false };
+    let turnSourceRef: string | undefined;
+    if (envelope.turnProof && envelope.turnGrantId && envelope.eventId) {
+      try {
+        turnSourceRef = hostedTurnProvenance.capture({
+          appId: envelope.appId,
+          eventId: envelope.eventId,
+          eventType: envelope.eventType,
+          ...(envelope.messageId ? { messageId: envelope.messageId } : {}),
+          bodySha256: envelope.bodySha256,
+          generation: envelope.generation,
+          incarnation: envelope.incarnation,
+          turnProof: envelope.turnProof,
+          turnGrantId: envelope.turnGrantId,
+        });
+      } catch {
+        // Invalid/incomplete source identity removes credential authority only;
+        // the authenticated ordinary event keeps its existing UI behavior.
+      }
+    }
+    const observation: HostedIngressObservation = { duplicate: false, ...(turnSourceRef ? { turnSourceRef } : {}) };
     if (card) {
       observation.cardAckBudgetMs = Math.max(0, Math.min(
         HOSTED_CARD_MACHINE_BUDGET_MS,

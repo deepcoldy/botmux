@@ -833,6 +833,8 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Being on this list also means tmuxEnv()/scrubTmuxServerGlobalEnv() strip them
   // when unset — so a stale value cannot leak into a NON-sandboxed pane.
   'BOTMUX_READ_ISOLATION',
+  // Current hosted/direct transport verdict; tmux/zellij must not drop it.
+  'BOTMUX_LARK_HOSTED',
   'BOTMUX_API_ONLY',
   // Per-bot display preference for Context / Token usage
   // ('streaming' | 'footer' | 'off') and 5h/7d quota visibility ('true' | 'false').
@@ -1022,6 +1024,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Per-session read-isolation / apiOnly / sandbox verdicts (worker-owned).
   'BOTMUX_READ_ISOLATION',
   'BOTMUX_READ_ISOLATED',
+  'BOTMUX_LARK_HOSTED',
   'BOTMUX_API_ONLY',
   'IS_SANDBOX',
   // Per-session display footer resolved from bots.json (never env-configured).

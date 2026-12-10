@@ -206,6 +206,11 @@ export function claudeStopFailureHookCommand(): string {
  *   - Bun 运行时（非 Windows）在命令前加 JSC 线程限制（STATUSLINE_BUN_THREAD_ENV）：
  *     Bun 默认按核数开 GC marker 与并发 JIT 线程，64 核机器上一个短命进程就是几十个线程。
  *     Node 不认这两个变量，所以只在 Bun 下加；Windows 的 shell 不支持 `A=b cmd` 前缀。
+ *   - 非 Windows 下加 POSIX `exec`（放在 env 赋值之后、可执行文件之前）：`/bin/sh`（尤其
+ *     Debian/Ubuntu 的 `dash`）在 `sh -c` 下不做尾部 exec 优化，会保活外层 `sh` 并 fork
+ *     子进程；当宿主 CLI（如 Antigravity `agy` 或超时取消仅杀直接子进程 PID 的 CLI）杀掉
+ *     外层 `sh` 时，内层 `botmux statusline` 会沦为 `PPid=1` 孤儿进程。加 `exec` 让其原地
+ *     `execve` 替换 `sh`，取消信号直达 `botmux statusline` 自身且省去一次 `fork()`。
  */
 export function statuslineHookCommand(
   standalone: boolean = isStandaloneBinary(),
@@ -224,10 +229,11 @@ export function statuslineHookCommand(
       : [process.execPath, entry];
     parts = runtime.map(shellQuote);
   }
-  const envPrefix = bunRuntime && platform !== 'win32'
+  if (platform === 'win32') return parts.join(' ');
+  const envPrefix = bunRuntime
     ? Object.entries(STATUSLINE_BUN_THREAD_ENV).map(([k, v]) => `${k}=${v}`)
     : [];
-  return [...envPrefix, ...parts].join(' ');
+  return [...envPrefix, 'exec', ...parts].join(' ');
 }
 
 /**
