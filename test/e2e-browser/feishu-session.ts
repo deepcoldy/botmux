@@ -122,7 +122,16 @@ export async function openFeishuSession(
         void closeFeishuLane(laneKey);
       });
       s.agent = createAgent(page);
-      await navigateToMessenger(page);
+      try {
+        await navigateToMessenger(page);
+      } catch (error) {
+        // navigateToMessenger already bounded-close()d this context; if that close
+        // hung past its bound the 'close' event may never fire and the lane would
+        // stay closed=false, so the next case would reuse a poisoned context.
+        // Drop the lane synchronously; the late close event is identity-guarded.
+        markLaneClosed(laneKey, lane);
+        throw error;
+      }
       if (enter) await enter(page, s.agent);
     },
     (s) => releaseFeishuSession(s, { closeBotSession: false, publishVideo: true }),

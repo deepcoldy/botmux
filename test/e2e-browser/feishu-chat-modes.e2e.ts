@@ -52,7 +52,7 @@ import {
   restoreGroupModeViaDaemon,
   testBotLarkAppIds,
 } from './feishu-test-daemon.js';
-import { cleanupE2ESessionGroups, exactE2ESessionGroupCleanupError } from './e2e-group-cleanup.js';
+import { cleanupE2ESessionGroups, resolveDismissSessionError } from './e2e-group-cleanup.js';
 import {
   CHAT_MODE_BOTS,
   CHAT_MODE_SCENARIOS,
@@ -357,13 +357,8 @@ async function dismissSessionGroup(session: BrowserSession, bot: ChatModeBot, gr
     olderThanMs: 0,
     maxDurationMs: 60_000,
   });
-  const cleanupError = exactE2ESessionGroupCleanupError(report);
-  if (cleanupError) {
-    throw new Error(
-      `Session group ${groupName} cleanup incomplete: ${cleanupError}; ` +
-      `failed=${report.failed} remaining=${report.remaining}; ${report.errors.join(' | ')}`,
-    );
-  }
+  const dismissalError = resolveDismissSessionError(uiError, report);
+  if (dismissalError) throw dismissalError;
   if (report.errors.length > 0) {
     console.warn(`[chat-modes] ${groupName} cleanup notes: ${report.errors.join(' | ')}`);
   }

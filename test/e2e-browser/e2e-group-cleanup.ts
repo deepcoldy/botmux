@@ -110,12 +110,18 @@ async function bounded<T>(run: Promise<T>, timeoutMs: number, label: string): Pr
   }
 }
 
+/** Match a Lark business code as a standalone number, never as a substring of
+ *  a larger code (the bare /232009/ would also hit 2320090 or 1232009). */
+function hasLarkCode(error: string, code: number): boolean {
+  return new RegExp(`(?:^|[^0-9])${code}(?![0-9])`).test(error);
+}
+
 function disbandAlreadyGone(error: string): boolean {
-  return /232009|dissolved|disbanded|群已解散/i.test(error);
+  return hasLarkCode(error, 232009) || /dissolved|disbanded|群已解散/i.test(error);
 }
 
 function leaveAlreadyGone(error: string): boolean {
-  return disbandAlreadyGone(error) || /230002|not in (?:the )?chat|不在群/i.test(error);
+  return disbandAlreadyGone(error) || hasLarkCode(error, 230002) || /not in (?:the )?chat|不在群/i.test(error);
 }
 
 /**
@@ -227,6 +233,30 @@ export function exactE2ESessionGroupCleanupError(
   if (report.remaining > 0) return `${report.remaining} matching group(s) remained past the cleanup deadline`;
   if (report.disbanded !== report.matched) {
     return `matched=${report.matched} disbanded=${report.disbanded} left=${report.left}; leaving does not dissolve the user's group`;
+  }
+  return null;
+}
+
+/**
+ * Final teardown decision for one case-owned session group. The OpenAPI report
+ * alone is not enough when the UI /dismiss already failed: a successful but
+ * zero-match listing cannot prove the user's group was dissolved (the Bot may
+ * simply not see a renamed/removed group). In that case preserve the UI error
+ * instead of reporting a false success.
+ */
+export function resolveDismissSessionError(
+  uiError: unknown,
+  report: E2EGroupCleanupReport,
+): Error | null {
+  const cleanupError = exactE2ESessionGroupCleanupError(report);
+  if (cleanupError) {
+    return new Error(
+      `Session group cleanup incomplete: ${cleanupError}; ` +
+      `failed=${report.failed} remaining=${report.remaining}; ${report.errors.join(' | ')}`,
+    );
+  }
+  if (uiError && report.disbanded === 0) {
+    return uiError instanceof Error ? uiError : new Error(`UI /dismiss failed: ${String(uiError)}`);
   }
   return null;
 }

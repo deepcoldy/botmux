@@ -9,6 +9,7 @@ import {
   e2eSessionGroupCreatedAt,
   exactE2ESessionGroupCleanupError,
   registerCleanupBots,
+  resolveDismissSessionError,
   shouldCleanupE2ESessionGroup,
   type E2EGroupCleanupDeps,
 } from './e2e-browser/e2e-group-cleanup.js';
@@ -162,5 +163,57 @@ describe('E2E session-group cleanup', () => {
       else process.env.BOTS_CONFIG = prevBotsConfig;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('surfaces the UI dismiss error when OpenAPI only has a zero-match listing', () => {
+    const uiError = new Error('no /dismiss confirmation card within 60s');
+    const empty = { matched: 0, disbanded: 0, left: 0, remaining: 0, listFailures: 0, errors: [] };
+    // The raw report verdict is null (no failure signal) ...
+    expect(exactE2ESessionGroupCleanupError(empty)).toBeNull();
+    // ... but the combined dismissal decision must preserve the UI error.
+    const decision = resolveDismissSessionError(uiError, { ...empty, failed: 0 });
+    expect(decision).toBe(uiError);
+  });
+
+  it('accepts a zero-match listing when the UI dismiss itself succeeded', () => {
+    const empty = { matched: 0, disbanded: 0, left: 0, remaining: 0, listFailures: 0, errors: [] };
+    expect(resolveDismissSessionError(undefined, { ...empty, failed: 0 })).toBeNull();
+  });
+
+  it('accepts a failed UI dismiss when OpenAPI positively disbanded the group', () => {
+    const report = { matched: 1, disbanded: 1, left: 0, remaining: 0, listFailures: 0, failed: 0, errors: [] };
+    expect(resolveDismissSessionError(new Error('ui click timeout'), report)).toBeNull();
+  });
+
+  it('still rejects leave-only and listing failures even without a UI error', () => {
+    const leaveOnly = { matched: 1, disbanded: 0, left: 1, remaining: 0, listFailures: 0, failed: 0, errors: [] };
+    expect(resolveDismissSessionError(undefined, leaveOnly)).not.toBeNull();
+    const listFailed = { matched: 0, disbanded: 0, left: 0, remaining: 0, listFailures: 1, failed: 0, errors: ['x'] };
+    expect(resolveDismissSessionError(undefined, listFailed)).not.toBeNull();
+  });
+
+  it('does not match gone codes as substrings of larger numbers', async () => {
+    for (const bogus of ['(code: 2320090)', '(code: 1232009)', '2320099']) {
+      const fake = deps({
+        listChats: vi.fn(async () => [{ chatId: 'oc_old', name: OLD }]),
+        disbandChat: vi.fn(async () => ({ ok: false as const, error: `unexpected ${bogus}` })),
+        leaveChat: vi.fn(async () => ({ ok: false as const, error: 'still here' })),
+      });
+      const report = await cleanupE2ESessionGroups(['app-a'], {}, fake);
+      expect(report.disbanded, bogus).toBe(0);
+      expect(report.failed, bogus).toBe(1);
+    }
+  });
+
+  it('recognizes a code preserved from an HTTP-thrown already-gone error', async () => {
+    const fake = deps({
+      listChats: vi.fn(async () => [{ chatId: 'oc_old', name: OLD }]),
+      disbandChat: vi.fn(async () => ({
+        ok: false as const,
+        error: 'Request failed with status code 400 (code: 232009)',
+      })),
+    });
+    const report = await cleanupE2ESessionGroups(['app-a'], {}, fake);
+    expect(report).toMatchObject({ matched: 1, disbanded: 1, failed: 0 });
   });
 });

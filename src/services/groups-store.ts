@@ -10,6 +10,7 @@
  * proxy selection happens at the route layer.
  */
 import { getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
+import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import { larkGet, listChatBotMembers, getLarkErrorCode } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
@@ -611,7 +612,13 @@ export async function disbandChat(
     }
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    // Axios/SDK HTTP non-2xx throws before the business body is returned; the
+    // code lives on response.data.code (232009/230002 can arrive as HTTP 400)
+    // while e.message is generic. Preserve it so callers can tell "already
+    // gone" from a real failure.
+    const code = extractLarkBusinessCode(e);
+    const message = e?.message ?? String(e);
+    return { ok: false, error: code !== undefined ? `${message} (code: ${code})` : message };
   }
 }
 
@@ -635,7 +642,9 @@ export async function leaveChat(
     }
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    const code = extractLarkBusinessCode(e);
+    const message = e?.message ?? String(e);
+    return { ok: false, error: code !== undefined ? `${message} (code: ${code})` : message };
   }
 }
 
