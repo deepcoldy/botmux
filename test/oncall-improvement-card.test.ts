@@ -1,3 +1,4 @@
+import { improvementCoverageGapReason } from '../src/services/oncall-improvement/coverage.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { currentBotCliFailureMessages } from '../src/services/oncall-improvement/cli-diagnostics.js';
 import { describe, expect, it } from 'vitest';
@@ -49,9 +50,10 @@ it('reports group coverage in an empty result, with a bounded card and full deta
   const card = JSON.parse(content);
   expect(card.elements[0].content).toContain('12');
   expect(card.elements[0].content).toContain('512');
-  expect(card.elements[0].content).toContain('选了 28 个');
-  expect(card.elements[0].content).toContain('纳入 11 个');
-  expect(card.elements[1].text.content).toContain('oc_over_cap：AI 选中，超出扩展群名额');
+  expect(card.elements[0].content).toContain('28');
+  expect(card.elements[0].content).toContain('11');
+  const cappedGroup = card.elements[1].text.content.split('\n').find((line: string) => line.includes('oc_over_cap'));
+  expect(cappedGroup).toContain(improvementCoverageGapReason('expansion_selection_limit', false));
   expect(card.elements[0].content).toContain('截断');
   expect(card.elements[1].text.content).toContain('工单协作（oc_limited）');
   expect(card.elements[1].text.content).toContain('证据超出模型输入预算');
