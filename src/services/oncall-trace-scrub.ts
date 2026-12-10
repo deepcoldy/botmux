@@ -341,6 +341,9 @@ interface PemMarker {
    *  `BEGINNING`). Idle text treats it as a prose word; inside an active block
    *  the state machine still converges closed on such a private declaration. */
   wordGlued: boolean;
+  /** The bound PRIVATE KEY label is followed by a non-empty closing dash run
+   *  (marker form), even if the run is only 1-2 dashes or has trailing text. */
+  markerClosed: boolean;
 }
 
 /** A compact PRIVATEKEY phrase on one line with its original offsets.
@@ -451,6 +454,7 @@ function parsePemMarker(
       else hiK = mid;
     }
     if (loK >= keys.length) return null;
+    const priv = keys[loK]!;
     return {
       kind,
       start: kwStart,
@@ -460,6 +464,7 @@ function parsePemMarker(
       canonical: false,
       adjacentKeyword: false,
       wordGlued,
+      markerClosed: priv.markerClosed,
     };
   }
   // Strict PEM has the keyword directly after the dash run, and the dash run
@@ -540,6 +545,7 @@ function parsePemMarker(
     canonical,
     adjacentKeyword,
     wordGlued: false,
+    markerClosed: closeDashes >= 1,
   };
 }
 
@@ -594,12 +600,15 @@ function scrubPemBlocks(text: string): string {
     while (at >= 0) {
       const keyAt = compactOffset[at]!;
       const keyEnd = compactOffset[at + 9]! + 1;
-      // Marker form: optional horizontal whitespace then a >=3 dash run.
+      // Marker form: optional horizontal whitespace then a NON-EMPTY dash run.
+      // Even 1-2 dashes is malformed close evidence the bare path must fail on
+      // (the strict 5-dash canonical shape is decided separately in the label
+      // parser); requiring >=3 let `KEY-- trailing` leak.
       let q = keyEnd;
       while (q < e && (text[q] === ' ' || text[q] === '\t')) q++;
       let dashes = 0;
       while (q + dashes < e && text[q + dashes] === '-') dashes++;
-      occurrences.push({ keyAt, keyEnd, terminal: false, markerClosed: dashes >= 3 });
+      occurrences.push({ keyAt, keyEnd, terminal: false, markerClosed: dashes >= 1 });
       at = compact.indexOf('PRIVATEKEY', at + 1);
     }
     if (occurrences.length > 0) {
@@ -639,9 +648,12 @@ function scrubPemBlocks(text: string): string {
 
     if (activeLabel === null) {
       // A letter-glued keyword (`XBEGIN`, `BEGINX`, `BEGINNING`) is ordinary
-      // prose while idle; do not open/fail a block on it. Inside an active
-      // block the nested-BEGIN / non-canonical checks below still converge.
-      if (marker.wordGlued) continue;
+      // prose while idle when there is no marker-form evidence: skip it. A
+      // closing dash run (`XBEGIN PRIVATE KEY-----`, possibly with a body and a
+      // matching END) is a complete malformed block and must fail closed rather
+      // than be exempted by the glue. Inside an active block the nested-BEGIN /
+      // non-canonical checks below converge regardless.
+      if (marker.wordGlued && !marker.markerClosed) continue;
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
       if (!marker.canonical) return failClosed(marker.start); // malformed private header
       activeLabel = marker.label;

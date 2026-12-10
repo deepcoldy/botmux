@@ -2534,14 +2534,12 @@ it('#4810 R13: bare marker with closing dashes plus trailing comment fails close
 
 it('#4810 R14: letter-glued BEGIN is prose while idle but a nested declaration inside an active block closes', () => {
   // review 6276762045: the word-boundary guard must be state-aware. Outside a
-  // block `XBEGIN PRIVATE KEY` / `BEGINX PRIVATE KEY` / `BEGINNING …` are prose
-  // and stay intact; inside an active private block the same glued keyword that
-  // carries a terminal or marker-closed private label is a nested declaration and
-  // must converge closed so material after the first END cannot survive.
+  // block the NO-dash glued phrase `XBEGIN PRIVATE KEY` and `BEGINNING …` are
+  // prose and stay intact. A glued marker WITH a closing dash run is marker
+  // evidence (see R16) and is not exempted here.
   const idleProse = [
     'XBEGIN PRIVATE KEY',
     'BEGINX PRIVATE KEY',
-    'XBEGIN PRIVATE KEY-----',
     'BEGINNING notes about a private key',
     'ABEGIN PRIVATE KEY at end',
   ];
@@ -2608,6 +2606,45 @@ it('#4810 R15: a non-eligible first KEY must not preempt a later marker-closed K
   const out = scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\n' + many + '\n-----END PRIVATE KEY-----');
   expect(Date.now() - t0).toBeLessThan(2000);
   expect(out).not.toContain('words');
+});
+
+it('#4810 R16: marker-form evidence overrides the idle glued exemption; 1-2 dash closes are malformed markers', () => {
+  // review 6277087507 P2-1: a letter-glued BEGIN with a closing dash run plus a
+  // body and matching END is a complete block, not prose; the idle wordGlued
+  // exemption must yield to markerForm evidence.
+  const gluedBlocks: Array<[string, string]> = [
+    ['XBEGIN PRIVATE KEY-----', 'SECRET-MATERIAL-X'],
+    ['BEGINX PRIVATE KEY-----', 'SECRET-MATERIAL-Y'],
+  ];
+  for (const [head, secret] of gluedBlocks) {
+    const input = `${head}\n\n${secret}\n\n-----END PRIVATE KEY-----\n`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('PRIVATE KEY-----');
+  }
+  // The no-dash glued phrase and word-internal prose remain preserved idle.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+
+  // P2-2: any non-empty closing dash run (1/2/3) followed by trailing text is a
+  // malformed marker and must converge closed in an active nested template.
+  for (const dashes of [1, 2, 3, 5]) {
+    const bare = `BEGIN PRIVATE KEY${'-'.repeat(dashes)} trailing`;
+    const secret = `SHORT-D${dashes}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bare,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      secret,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+  }
+  // Dash-less trailing prose stays preserved (the precision bound).
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY trailing words')).toBe('BEGIN PRIVATE KEY trailing words');
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
