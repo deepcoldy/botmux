@@ -147,6 +147,34 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (prompt === 'foreign-update') {
       send({ method: 'session/update', params: { sessionId: 'foreign', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'foreign' } } } }); continue;
     }
+    if (prompt === 'ask-both') {
+      send({ id: 'form-1', method: 'elicitation/create', params: {
+        sessionId, mode: 'form', message: 'Choose fixture settings', requestedSchema: {
+          type: 'object', required: ['approach'], properties: {
+            approach: { type: 'string', title: 'Approach', oneOf: [{ const: 'safe-id', title: 'Safe' }, { const: 'fast-id', title: 'Fast' }] },
+          },
+        },
+      } });
+      send({ id: 'perm-1', method: 'session/request_permission', params: {
+        sessionId, toolCall: { title: 'Write fixture' }, options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      } });
+      continue;
+    }
+    if (prompt === 'ask-close-stdin') {
+      send({ id: 'form-closed', method: 'elicitation/create', params: {
+        sessionId, mode: 'form', message: 'Choose fixture settings', requestedSchema: {
+          type: 'object', required: ['approach'], properties: {
+            approach: { type: 'string', title: 'Approach', oneOf: [{ const: 'safe-id', title: 'Safe' }, { const: 'fast-id', title: 'Fast' }] },
+          },
+        },
+      } });
+      setTimeout(() => {}, 15_000);
+      process.stdin.destroy();
+      log({ event: 'stdin_closed', pid: process.pid });
+      continue;
+    }
     if (['ask', 'foreign-ask', 'early-complete', 'permission', 'permission-hang'].includes(prompt)) {
       if (scenario === 'native-questionnaire') update({ sessionUpdate: 'tool_call', toolCallId: 'questionnaire', title: 'ask_user' });
       send({ id: 'native-question', method: prompt.startsWith('permission') ? 'session/request_permission' : 'elicitation/create', params: {
