@@ -64,8 +64,8 @@ export type WecomMentionRejection =
   | 'expired'
   | 'cancelled';
 
-/** The reasons a peer may answer with (the rest are decided by the source). */
-export const WECOM_MENTION_PEER_REASONS: readonly WecomMentionRejection[] = ['chain_limit', 'busy', 'not_in_group', 'denied', 'repository'];
+/** The reasons a peer may answer with (the rest are decided by the source). `cancelled` is silent (the initiator stopped the admission). */
+export const WECOM_MENTION_PEER_REASONS: readonly WecomMentionRejection[] = ['chain_limit', 'busy', 'not_in_group', 'denied', 'repository', 'cancelled'];
 
 /** What may follow a mentioned name: nothing, a space, or punctuation. */
 const AFTER_NAME = /^(?:$|[\s,，.。:：;；!！?？、)）\]】>」』])/;

@@ -282,6 +282,12 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
     && item.userId === message.userId
     && item.chatType === message.chatType
     && item.conversationId === message.conversationId);
+  const route = this.routeForMessage(message);
+  if (this.capability(message, false) !== 'denied') {
+    // Covers an off-lane peer hand-over parked in repository selection before
+    // its task exists: acceptMention re-checks this generation after its wait.
+    this.noteRouteStop(route, message.userId);
+  }
   if (candidates.length && this.capability(message, false) !== 'denied') {
     // Cancel every admission already received for this requester in this
     // conversation, whether still queued or currently downloading. Messages
@@ -295,7 +301,6 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
   if (!this.allowed(message.userId)) {
     return;
   }
-  const route = this.routeForMessage(message);
   const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
   if (task && task.message.userId === message.userId) {
     task.stopRequested = true;

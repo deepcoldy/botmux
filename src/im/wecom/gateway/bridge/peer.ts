@@ -470,9 +470,18 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
   bridge.mentionAdmissions.add(input.requestId);
   try {
     const policy = bridge.policy();
+    // A `/stop` for this route+user may arrive while the repository lookup is
+    // awaited and the task does not exist yet; remember the generation so the
+    // post-wait section can cancel instead of writing the task.
+    const stopGenBefore = bridge.routeStopGen(route, message.userId);
     const repository = await turnRepository.call(bridge, { route, message, key, policy, sessionId });
     if (bridge.halted || bridge.poisoned) {
       throw new Error('wecom_gateway_unavailable');
+    }
+    if (bridge.routeStopGen(route, message.userId) !== stopGenBefore) {
+      // The initiator stopped this conversation while we waited: take nothing,
+      // persist no receipt, and tell the source a definite silent cancellation.
+      return refuseMention('cancelled');
     }
     if (!sourceAccepted(bridge, input.sourceId, input.sourceBotId, 'mention')) {
       throw new Error('wecom_peer_untrusted');

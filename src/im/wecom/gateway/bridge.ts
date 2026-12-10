@@ -69,6 +69,15 @@ export class WecomBridge {
   readonly repoListings = new Map<string, WecomRepository[]>();
   /** Request ids of group hand-overs a peer asked for that are being taken now (bridge/peer.ts acceptMention). */
   readonly mentionAdmissions = new Set<string>();
+  /**
+   * Monotonic `/stop` generations per route+user, bumped by the off-lane stop
+   * fast path. A peer hand-over is accepted off the lane and may be parked in
+   * repository selection before its task exists; a `/stop` in that window has
+   * no task to set `stopRequested` on, so acceptMention compares the generation
+   * captured before its wait and cancels itself when it changed. Memory only:
+   * the wait is short, like the media-admission stop latch.
+   */
+  readonly routeStopGens = new Map<string, number>();
   poisoned = false;
   halted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
@@ -331,6 +340,21 @@ export class WecomBridge {
 
   mentionTargets(): Array<{ id: string; name: string }> {
     return peer.mentionTargets.call(this);
+  }
+
+  private routeStopKey(route: string, userId: string): string {
+    return `${route}\u0000${userId}`;
+  }
+
+  /** Record that an authorized `/stop` for this route+user was received. */
+  noteRouteStop(route: string, userId: string): void {
+    const key = this.routeStopKey(route, userId);
+    this.routeStopGens.set(key, (this.routeStopGens.get(key) ?? 0) + 1);
+  }
+
+  /** The `/stop` generation an off-lane admission compares against. */
+  routeStopGen(route: string, userId: string): number {
+    return this.routeStopGens.get(this.routeStopKey(route, userId)) ?? 0;
   }
 
   sendPeer(peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {

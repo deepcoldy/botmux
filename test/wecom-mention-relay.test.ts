@@ -769,6 +769,39 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     expect(n.tasks(1).some(t => t.message.messageId === 'h1')).toBe(false);
   });
 
+  // K3 高危回归绊线：选仓等待期间真人 /stop 必须取消尚在 lane 外受理的转交，
+  // 否则停止后仍写任务、派发，且来源会重试。变异：删掉 acceptMention 的停止代际检查即变红。
+  it('cancels a hand-over whose /stop arrived while acceptance waited on repository selection', async () => {
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    // Drive the source into the parked peer acceptance; do not await it (it is blocked on the gate).
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    // The initiator stops the target while the admission is parked before its task exists.
+    await n.bot(1).receive(groupMessage('stop-during-wait', '/stop', 'alice', 'room'));
+    lookup.open();
+    await relay;
+    await n.tickAll(2);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    expect(Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention')).toEqual([]);
+    expect(n.core(1).requests).toHaveLength(0);
+    // The source got a definite cancellation and does not retry the request.
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    const intent = n.tasks(0).flatMap(t => t.mentions ?? [])[0];
+    expect(intent).toMatchObject({ status: 'rejected', reason: 'cancelled' });
+  });
+
   // Mutation: handing over only to the peers running when the reply is read (mentionablePeers) turns this red.
   it('hands over to a peer that was restarting when the reply named it, once it is back', async () => {
     const n = network();
