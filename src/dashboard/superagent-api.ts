@@ -244,13 +244,18 @@ export async function handleSuperAgentApi(
         if (action === 'reopen') {
           return store.updateTicket(appId, ticketId, { status: 'running', now: Date.now() });
         }
+        const ts = Date.now();
         const nextStatus = body.status === 'done' ? 'done' : 'closed';
         const summary = typeof body.summary === 'string' && body.summary.trim() ? body.summary.trim() : undefined;
-        return store.updateTicket(appId, ticketId, {
+        const result = store.updateTicket(appId, ticketId, {
           status: nextStatus,
           ...(summary ? { summary } : {}),
-          now: Date.now(),
+          now: ts,
         });
+        if (result && nextStatus === 'closed') {
+          store.failPendingExternalTurnsForTicket(appId, ticketId, 'ticket_closed', ts);
+        }
+        return result;
       });
       if (!updated) {
         json(res, 404, { ok: false, error: 'ticket_not_found' });
