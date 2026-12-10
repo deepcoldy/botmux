@@ -375,6 +375,7 @@
   "test/session-sandbox-hints.test.ts",
   "test/session-store.test.ts",
   "test/session-tag-config-store.test.ts",
+  "test/session-temp-readonly.test.ts",
   "test/setup-pickers.test.ts",
   "test/setup-wecom-handoff.test.ts",
   "test/setup-wecom-source-menu.test.ts",

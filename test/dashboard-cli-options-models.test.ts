@@ -63,11 +63,37 @@ describe('GET /api/cli-options/models — 200 响应 shape', () => {
     expect(typeof body.detectedAt).toBe('number');
   });
 
-  it('ttadk 网关项：models=TTADK 建议列表，source=static', async () => {
-    const body = await buildModelChoicesResponse('ttadk-x-claude');
+  it('TTADK Codex falls back to static suggestions when discovery fails', async () => {
+    const ttadkModelsDetector = vi.fn(async () => null);
+    const body = await buildModelChoicesResponse('ttadk-x-codex', {
+      runtimeContext: 'ttadk-offline', ttadkModelsDetector,
+    });
+    expect(ttadkModelsDetector).toHaveBeenCalledExactlyOnceWith('codex', undefined);
     expect(body.models).toEqual([...TTADK_MODEL_SUGGESTIONS]);
     expect(body.source).toBe('static');
     expect(typeof body.detectedAt).toBe('number');
+  });
+
+  it.each([
+    ['ttadk-x-codex', { 'gateway/new-model': ['low', 'high'] }],
+    ['ttadk-x-claude', undefined],
+    ['ttadk-x-opencode', undefined],
+    ['ttadk-x-cursor', undefined],
+  ])('%s exposes live gateway models and supported capability fields', async (key, reasoningEffortsByModel) => {
+    const slug = 'gateway/new-model';
+    const body = await buildModelChoicesResponse(key, {
+      runtimeContext: 'ttadk-live',
+      ttadkModelsDetector: async () => ({
+        models: [slug],
+        defaultModel: slug,
+        modelCapabilities: [{ slug, displayName: 'New Gateway Model', serviceTiers: [], reasoningEfforts: ['high', 'low'] }],
+      }),
+    });
+    expect(body.source).toBe('live');
+    expect(body.models).toEqual([slug]);
+    expect(body.defaultModel).toBe(slug);
+    expect(body.modelCapabilities).toEqual([{ slug, displayName: 'New Gateway Model', serviceTiers: [] }]);
+    expect(body.reasoningEffortsByModel).toEqual(reasoningEffortsByModel);
   });
 
   it('aiden-x-codex 返回 AIPROXY live 目录，不混入原生 Codex 静态模型', async () => {
@@ -108,6 +134,58 @@ describe('GET /api/cli-options/models — 200 响应 shape', () => {
 });
 
 describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
+  it('passes the Bot environment to TTADK Codex without using a custom launcher', async () => {
+    const key = 'ttadk-x-codex';
+    const bot = {
+      larkAppId: 'ttadk_catalog_bot',
+      cliId: 'codex',
+      wrapperCli: 'ttadk codex',
+      env: { TTADK_CATALOG_TEST: 'bot-env' },
+    } as BotConfig;
+    const probe = modelCatalogProbeContext(key, bot, { PATH: '/system/bin' });
+    expect(probe.canProbe).toBe(true);
+    expect(probe.probeEnv).toMatchObject({ TTADK_CATALOG_TEST: 'bot-env' });
+    expect(probe.wrapperCli).toBeUndefined();
+    expect(probe.runtimeExecutable).toBeUndefined();
+    const ttadkModelsDetector = vi.fn(async () => ({ models: ['gateway/bot-model'] }));
+    const body = await buildModelChoicesResponse(key, {
+      runtimeContext: probe.runtimeContext,
+      probeEnv: probe.probeEnv,
+      supportsModelDiscovery: () => false,
+      ttadkModelsDetector,
+    });
+    expect(ttadkModelsDetector).toHaveBeenCalledExactlyOnceWith('codex', probe.probeEnv);
+    expect(body).toMatchObject({ source: 'live', models: ['gateway/bot-model'] });
+  });
+
+  it('fails closed before a TTADK probe when the Bot launch shape does not match', async () => {
+    const bot = {
+      larkAppId: 'ttadk_catalog_shape_mismatch',
+      cliId: 'codex',
+      wrapperCli: 'ttadk codex',
+      env: { TTADK_CATALOG_TEST: 'saved-bot-env' },
+    } as BotConfig;
+    const probe = modelCatalogProbeContext('ttadk-x-claude', bot, {
+      PATH: '/host/bin', TTADK_CATALOG_TEST: 'ambient-host-env',
+    });
+    expect(probe.canProbe).toBe(false);
+    expect(probe.probeEnv).toBeUndefined();
+
+    const ttadkModelsDetector = vi.fn(async () => ({ models: ['ambient-host-model'] }));
+    const supportsModelDiscovery = vi.fn(() => false);
+    const body = await buildModelChoicesResponse('ttadk-x-claude', {
+      canProbe: probe.canProbe,
+      runtimeContext: probe.runtimeContext,
+      probeEnv: probe.probeEnv,
+      supportsModelDiscovery,
+      ttadkModelsDetector,
+    });
+
+    expect(ttadkModelsDetector).not.toHaveBeenCalled();
+    expect(supportsModelDiscovery).not.toHaveBeenCalled();
+    expect(body).toMatchObject({ source: 'static', models: [...TTADK_MODEL_SUGGESTIONS] });
+  });
+
   it('每个 alias 与正式键使用相同的 Bot runtime executable、context 和 env', () => {
     for (const [alias, canonicalKey] of Object.entries(CLI_SELECTION_ALIASES)) {
       const selection = resolveCliSelection(canonicalKey);

@@ -100,7 +100,7 @@ export interface DurableLarkSessionControlRuntimeOptions {
   handlePresentationControl?(data: DurableJson): Promise<unknown>;
   /** Process-level proof that the admitted provider worker is still usable. */
   isResumeReady?(session: DaemonSession): boolean;
-  buildClosedCard(session: DaemonSession | Session): string;
+  buildClosedCard(session: DaemonSession | Session): string | Promise<string>;
   buildActiveCard(session: DaemonSession): string;
   buildPendingCard?(action: 'close' | 'resume', session: Session): string;
   closeResidualText(residual: { reason?: string; taskId?: string }): string;
@@ -572,20 +572,17 @@ export function createDurableLarkSessionControlRuntime(
     const effectiveCardMessageId = (source === 'lark-card' && control.action !== 'toggle_display')
       ? control.cardMessageId
       : canonicalSession.streamCardId;
-    const closeCard = control.action === 'close'
+    const shouldBuildCloseCard = control.action === 'close'
       && !options.privateCard
       && typeof effectiveCardMessageId === 'string'
-      && effectiveCardMessageId.startsWith('om_')
-      ? options.buildClosedCard(live ?? session)
-      : undefined;
+      && effectiveCardMessageId.startsWith('om_');
+    let closeCard: string | undefined;
     // A Remote Runner resume may briefly reactivate its local Session while the
     // replacement provider generation is still starting. If startup later
     // rolls back, worker readiness may already have repainted the clicked card
     // as active. Keep an exact closed projection ready so reconciliation can
     // restore the Resume button together with the canonical closed commit.
-    const resumeRollbackCard = control.action === 'resume'
-      ? options.buildClosedCard(session)
-      : undefined;
+    let resumeRollbackCard: string | undefined;
 
     const result = (
       status: 'closed' | 'active',
@@ -606,6 +603,15 @@ export function createDurableLarkSessionControlRuntime(
         : {}),
       ...extra,
     }) as unknown as DurableJson;
+
+    const ensureLifecycleCards = async (): Promise<void> => {
+      if (shouldBuildCloseCard && closeCard === undefined) {
+        closeCard = await options.buildClosedCard(live ?? session);
+      }
+      if (control.action === 'resume' && resumeRollbackCard === undefined) {
+        resumeRollbackCard = await options.buildClosedCard(session);
+      }
+    };
 
     const observed = (
       reconcileResume = false,
@@ -720,6 +726,11 @@ export function createDurableLarkSessionControlRuntime(
           if (signal.aborted) {
             return { kind: 'not_applied', error: 'control claim aborted before effect' };
           }
+          await ensureLifecycleCards();
+          if (signal.aborted) return { kind: 'not_applied', error: 'control claim aborted before effect' };
+          // Card discovery/building runs only after dispatch acquired the
+          // Session lease. Re-read after its await as local, non-lease writers
+          // may still have advanced the canonical lifecycle in the meantime.
           const already = observed();
           if (already) return { kind: 'completed', result: already.result };
           if (control.action === 'toggle_display') {
@@ -763,6 +774,18 @@ export function createDurableLarkSessionControlRuntime(
               kind: 'completed',
               result: result('active', cardJson, { displayMode: target }),
             };
+          }
+          if (control.action === 'resume' && !canReplayCompletedResume) {
+            const currentRecord = await options.store.readSession(canonicalKey);
+            if (signal.aborted) return { kind: 'not_applied', error: 'control claim aborted before effect' };
+            const current = canonicalPrimarySession(currentRecord)
+              ?? options.getPersistedSession(control.sessionId);
+            const revisionChanged = current?.sessionContractRevision !== undefined
+              && canonicalSession.sessionContractRevision !== undefined
+              && current.sessionContractRevision !== canonicalSession.sessionContractRevision;
+            if (current?.status !== 'closed' || revisionChanged) {
+              return { kind: 'not_applied', error: 'resume target changed before effect' };
+            }
           }
           if (control.action === 'close') {
             const closed = await options.closeSession(control.sessionId);
@@ -847,6 +870,8 @@ export function createDurableLarkSessionControlRuntime(
           };
         },
         reconcile: async (signal): Promise<DurableSessionControlReconcileResult> => {
+          await ensureLifecycleCards();
+          if (signal.aborted) throw signal.reason;
           if (control.action === 'toggle_display') {
             const reconciled = observed();
             return reconciled

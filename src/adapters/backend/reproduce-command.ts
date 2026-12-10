@@ -45,6 +45,7 @@ export function selectReproduceLaunch(input: {
   wrapperInsideSandbox?: boolean;
   binResolver?: (bin: string) => string;
   ttadkModel?: string;
+  ttadkUseDefaultModelFlag?: boolean;
 }): { bin: string; args: string[] } {
   const { baseBin, baseArgs, wrapperCli, cliLaunchMode, sandboxOn } = input;
   if (cliLaunchMode === 'forge-traex' && !sandboxOn) {
@@ -56,7 +57,7 @@ export function selectReproduceLaunch(input: {
       wrapperCli,
       baseArgs,
       input.binResolver ?? ((b) => b),
-      { ttadkModel: input.ttadkModel },
+      { ttadkModel: input.ttadkModel, ttadkUseDefaultModelFlag: input.ttadkUseDefaultModelFlag },
     );
     if (launch.bin) return { bin: launch.bin, args: launch.args };
   }
