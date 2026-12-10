@@ -25,6 +25,9 @@ const crashIncident = (overrides: Partial<BugfixIncident> = {}): BugfixIncident 
   ...overrides,
 });
 
+/** Real git and child processes: generous bound for slow disks and loaded hosts. */
+const SLOW_MS = 60_000;
+
 const codeFixConfig = { enabled: true, repoDir: '/repo', agentCommand: ['agent'] };
 
 describe('remediation policy: automate the deterministic, escalate the uncertain', () => {
@@ -135,8 +138,8 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     git('config', 'user.email', 'fixture@example.com');
     git('add', '-A');
     git('commit', '-q', '-m', 'base');
-  });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  }, SLOW_MS);
+  afterEach(() => rmSync(root, { recursive: true, force: true }), SLOW_MS);
 
   /** Agent that writes `script` (sh) in the worktree. */
   const agent = (script: string) => ['sh', '-c', script];
@@ -159,7 +162,7 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     // The main checkout is untouched and the disposable worktree is gone.
     expect(readFileSync(join(repo, 'src/a.ts'), 'utf8')).toContain('broken');
     expect(existsSync(join(root, 'work', crashIncident().id))).toBe(false);
-  });
+  }, SLOW_MS);
 
   it('recovers a non-empty leftover worktree from a hard-killed attempt', async () => {
     const stalePath = join(root, 'work', crashIncident().id);
@@ -168,32 +171,32 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     writeFileSync(join(stalePath, 'leftover.txt'), 'half-written');
     const result = await run();
     expect(result.outcome).toBe('pr_opened');
-  });
+  }, SLOW_MS);
 
   it('refuses a test that passes without the fix (red gate)', async () => {
     const result = await run({ testCommand: ['sh', '-c', 'true', 'gate', '{files}'] });
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: false });
-  });
+  }, SLOW_MS);
 
   it('refuses a fix that touches build surfaces, keeping the attempt on its branch', async () => {
     const result = await run({ agentCommand: agent(`${FIX}; printf '{"name":"changed"}\\n' > package.json`) });
     expect(result.outcome).toBe('gate_failed');
     expect(result.detail).toContain('forbidden_path:package.json');
     expect(git('branch', '--list', result.branch!).trim()).not.toBe('');
-  });
+  }, SLOW_MS);
 
   it('cannot hide a forbidden file by renaming it into src/', async () => {
     const result = await run({ agentCommand: agent(`${FIX}; git mv package.json src/pkg.ts`) });
     expect(result.outcome).toBe('gate_failed');
     expect(result.detail).toContain('forbidden_path:package.json');
-  });
+  }, SLOW_MS);
 
   it('does not accept a red run that failed only because an import broke', async () => {
     const result = await run({ testCommand: ['sh', '-c', 'grep -q fixed src/a.ts || { echo "error: Cannot find module ../src/a.js" >&2; exit 1; }', 'gate', '{files}'] });
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: false, detail: expect.stringContaining('load/syntax') });
-  });
+  }, SLOW_MS);
 
   it('runs agent-written tests without the supervisor environment', async () => {
     process.env.BUGFIX_TEST_SECRET = 'do-not-leak';
@@ -203,7 +206,7 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     } finally {
       delete process.env.BUGFIX_TEST_SECRET;
     }
-  });
+  }, SLOW_MS);
 
   it('stops before submitting when auto-fix is turned off during the run', async () => {
     let enabled = true;
@@ -213,7 +216,7 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     );
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates.some(gate => gate.name === 'submit')).toBe(false);
-  });
+  }, SLOW_MS);
 
   it('stops right before submitting when auto-fix is turned off after the gates passed', async () => {
     let enabled = true;
@@ -233,20 +236,20 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     );
     expect(result).toMatchObject({ outcome: 'ready_for_review', detail: expect.stringContaining('运行期间自动修复被关闭') });
     expect(result.gates.some(gate => gate.name === 'submit')).toBe(false);
-  });
+  }, SLOW_MS);
 
   it('refuses a title carrying shell metacharacters and falls back to a safe one', async () => {
     const result = await run({ agentCommand: agent(`${FIX}; printf 'fix(a): $(touch /tmp/pwned) x\\n' > .bugfix-bot-title`) });
     expect(result.outcome).toBe('pr_opened');
     expect(git('log', '-1', '--format=%s', result.branch!).trim()).toMatch(/^fix\(bugfix-bot\): /);
-  });
+  }, SLOW_MS);
 
   it('never submits the work of an agent that crashed or timed out', async () => {
     const result = await run({ agentCommand: agent(`${FIX}; exit 3`) });
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates[0]).toMatchObject({ name: 'agent', ok: false });
     expect(result.gates.some(gate => gate.name === 'submit')).toBe(false);
-  });
+  }, SLOW_MS);
 
   it('does not accept a red run that died by signal with no assertion as a real failure', async () => {
     // Green passes once the source is fixed; with the fix reverted the test
@@ -256,25 +259,25 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     const result = await run({ testCommand: signalTest });
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: false });
-  });
+  }, SLOW_MS);
 
   it('reports an abstaining agent without producing a branch commit', async () => {
     const result = await run({ agentCommand: agent(`printf 'cannot reproduce' > .bugfix-bot-abstain`) });
     expect(result).toMatchObject({ outcome: 'abstained' });
     expect(result.detail).toContain('cannot reproduce');
-  });
+  }, SLOW_MS);
 
   it('stops at ready_for_review when no submit command is configured', async () => {
     const result = await run({ submitCommand: undefined });
     expect(result.outcome).toBe('ready_for_review');
     expect(result.url).toBeUndefined();
-  });
+  }, SLOW_MS);
 
   it('does not report a PR when the submit command prints no URL', async () => {
     const result = await run({ submitCommand: ['sh', '-c', 'echo pushed only'] });
     expect(result.outcome).toBe('ready_for_review');
     expect(result.gates.at(-1)).toMatchObject({ name: 'submit', ok: false });
-  });
+  }, SLOW_MS);
 });
 
 describe('remediator: actions, verification and circuit breakers', () => {
@@ -379,8 +382,8 @@ describe('remediator: actions, verification and circuit breakers', () => {
 
 describe('reference submit script (local mode, fake gh)', () => {
   let root: string;
-  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'bugfix-submit-')); });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'bugfix-submit-')); }, SLOW_MS);
+  afterEach(() => rmSync(root, { recursive: true, force: true }), SLOW_MS);
 
   it('pushes the fix branch, opens one PR, and is idempotent on re-run', () => {
     const remote = join(root, 'remote.git');
@@ -407,7 +410,7 @@ describe('reference submit script (local mode, fake gh)', () => {
     const second = execFileSync('bash', [script, '--repo', 'owner/botmux', '--head-owner', 'me'], { env, encoding: 'utf8' }).trim();
     expect(second).toBe('https://example.test/pr/9');
     expect(existsSync(join(root, 'create-args'))).toBe(false);
-  });
+  }, SLOW_MS);
   it('ssh mode: a hostile title is data on the jump host, never executed', () => {
     // Fake ssh/scp with real remote-shell semantics: ssh joins its arguments
     // and hands them to `sh -c`, exactly like sshd does.
@@ -434,5 +437,5 @@ describe('reference submit script (local mode, fake gh)', () => {
     expect(existsSync(join(root, 'pwned')) || existsSync(join(root, 'pwned2')) || existsSync(join(root, 'pwned3'))).toBe(false);
     expect(readFileSync(join(root, 'seen-title'), 'utf8')).toBe(hostile);
     expect(execFileSync('git', ['--git-dir', remote, 'rev-parse', '--verify', 'bugfix-bot/y'], { encoding: 'utf8' }).trim()).toBe(git('rev-parse', 'HEAD').trim());
-  });
+  }, SLOW_MS);
 });
