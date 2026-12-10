@@ -201,6 +201,24 @@ describe('checkUserTokenScopes (pure read-only local store check)', () => {
     });
     expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_refresh_legacy', ['im:chat:read']))
       .toMatchObject({ state: 'ready' });
+
+    // Empty access material but the access expiry is already past: the real
+    // resolver skips its future-expiry short-circuit and refreshes successfully,
+    // so this stays ready (both refresh metadata forms).
+    for (const [openId, refreshExpiry] of [
+      ['ou_empty_access_expired_future_refresh', new Date(Date.now() + 86400_000).toISOString()],
+      ['ou_empty_access_expired_legacy_refresh', undefined],
+    ] as const) {
+      writeTokenFile(openId, {
+        access_token: '',
+        refresh_token: 'usable-refresh',
+        expires_at: new Date(Date.now() - 3600_000).toISOString(),
+        ...(refreshExpiry ? { refresh_expires_at: refreshExpiry } : {}),
+        scope: 'im:chat:read',
+      });
+      expect(tokens.checkUserTokenScopes(testApp, 'feishu', openId, ['im:chat:read']))
+        .toMatchObject({ state: 'ready', grantedScopes: ['im:chat:read'], missingScopes: [] });
+    }
   });
 
   it('accepts legacy broad im:chat as satisfying im:chat:read, but never the reverse or a prefix overreach', () => {

@@ -496,15 +496,18 @@ export function checkUserTokenScopes(
     // would make the CLI exit 0 for a token that cannot be used.
     const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
     const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
-    const accessValid = hasAccessToken && isValid(token.expires_at);
+    // Mirror resolveTokenStoreFrom(): it short-circuits on a valid expires_at
+    // regardless of access material, and otherwise enters the refresh branch.
+    const accessExpiryValid = isValid(token.expires_at);
+    const accessValid = hasAccessToken && accessExpiryValid;
     const refreshMetadataValid = hasRefreshToken
       && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
-    // A refresh rescues the normal refresh-only shape: the stored access token
-    // is present but past its expiry. It must NOT rescue a record whose access
-    // material is empty while expires_at claims to be valid — that is the
-    // inconsistent corruption shape where the resolver short-circuits on the
-    // future expiry and hands back an empty access token.
-    const refreshOnly = hasAccessToken && !accessValid && refreshMetadataValid;
+    // Refresh rescues any record whose access expiry is not valid (present but
+    // expired access, or empty access with a past expiry) when refresh material
+    // is usable. It must NOT rescue the inconsistent shape where expires_at is
+    // still valid but access_token is empty: the resolver short-circuits there
+    // and hands back an empty access token instead of refreshing.
+    const refreshOnly = !accessExpiryValid && refreshMetadataValid;
     if (!accessValid && !refreshOnly) {
       return { state: 'needs_login', grantedScopes: [], missingScopes: required };
     }
