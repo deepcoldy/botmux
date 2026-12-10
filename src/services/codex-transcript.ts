@@ -398,6 +398,10 @@ export interface CodexBridgeEvent {
   /** Unique per-fire identifier for a scheduled_turn_start event so repeated
    *  iterations mint distinct synthetic `scheduled-<fireId>` turn ids. */
   scheduledFireId?: string;
+  /** Logical transcript step_index of the originating record, used to restore
+   *  correct event ownership when Antigravity writes records out of physical
+   *  order (e.g. a schedule planner lands before its USER_INPUT). */
+  logicalStep?: number;
   /** Concatenated text from the message's content blocks (input_text for
    *  user, output_text for assistant). Empty for 'cot' events. */
   text: string;

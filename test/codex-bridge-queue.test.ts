@@ -2504,4 +2504,51 @@ describe('CodexBridgeQueue native scheduled turns', () => {
     });
     expect(drained[0]?.isLocal).toBeUndefined();
   });
+
+  it('P2-1: never borrows the previous Lark topic when a creation arrives with no owning collector', () => {
+    const queue = new CodexBridgeQueue(() => 70_000);
+    // Turn A ran and closed; the queue must not remember its turn as a fallback
+    // anchor for a later creation whose OWN user record has not been ingested yet
+    // (physically reordered Antigravity records).
+    queue.mark('om_topic_a', 'A', 70_000);
+    queue.ingest([
+      { uuid: 'ua', timestampMs: 70_001, kind: 'user', text: 'A' },
+      { uuid: 'fa', timestampMs: 70_002, kind: 'assistant_final', text: 'A done' },
+    ]);
+    expect(queue.drainEmittable().map(t => t.turnId)).toEqual(['om_topic_a']);
+
+    queue.ingest([
+      { uuid: 'c-b', timestampMs: 70_010, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-b' },
+    ]);
+    // Anchorless (undefined), never the stale om_topic_a.
+    expect(queue.scheduledTaskAnchor('cid/task-b')).toBeUndefined();
+
+    // A restored real anchor must still win and not be overwritten by an
+    // anchorless re-creation.
+    const restored = new CodexBridgeQueue(() => 70_000);
+    restored.restoreScheduledTaskAnchors(new Map([['cid/task-r', 'om_real']]));
+    restored.ingest([
+      { uuid: 'c-r', timestampMs: 70_011, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-r' },
+    ]);
+    expect(restored.scheduledTaskAnchor('cid/task-r')).toBe('om_real');
+  });
+
+  it('P2-3/P2-5: absorb() of a historical retirement fires the retire observer for durable reconciliation', () => {
+    const queue = new CodexBridgeQueue(() => 80_000);
+    const retired: string[] = [];
+    queue.setScheduledTaskAnchorObserver(() => {}, taskId => retired.push(taskId));
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-dead', 'om_topic']]));
+    queue.absorb([
+      { uuid: 'h-created', timestampMs: 1, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-dead' },
+      { uuid: 'h-retired', timestampMs: 2, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-dead' },
+    ]);
+    expect(queue.scheduledTaskIds().has('cid/task-dead')).toBe(false);
+    expect(retired).toEqual(['cid/task-dead']);
+
+    // A retirement for an unknown id must not notify (no durable delete needed).
+    queue.absorb([
+      { uuid: 'h-retired2', timestampMs: 3, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/unknown' },
+    ]);
+    expect(retired).toEqual(['cid/task-dead']);
+  });
 });

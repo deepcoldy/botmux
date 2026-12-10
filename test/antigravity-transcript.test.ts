@@ -3658,4 +3658,48 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(afterExit.events.map(e => e.kind)).toEqual(['scheduled_task_retired']);
     expect(afterExit.events[0]).toMatchObject({ scheduledTaskId: cronId });
   });
+
+  it('P2-4: a confirmed kill folded earlier in the same drain tombstones the task so a later wake cannot reopen a turn', () => {
+    const path = join(dir, 'scheduled-kill-tombstone-same-drain.jsonl');
+    const localConv = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const cronId = `${localConv}/task-9001`;
+    const records = [
+      userRec(1, '取消巡检', 0),
+      plannerRec(2, { toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cronId } }] }, 1),
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(2), content: `Killed background task ${cronId}` },
+      plannerRec(4, { content: '已取消。' }, 3),
+      sysMsgRec(5, cronId, '【巡检】kill 后迟到的唤醒', { offsetSec: 4 }),
+      plannerRec(6, { content: '迟到的巡检报告' }, 5),
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: new Set([cronId]),
+    });
+    expect(drained.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === cronId)).toBe(true);
+    expect(drained.events.filter(e => e.kind === 'scheduled_turn_start')).toHaveLength(0);
+  });
+
+  it('P2-1: physically reordered schedule creation is stable-moved after its owning USER_INPUT by logical step', () => {
+    const path = join(dir, 'scheduled-create-physical-reorder.jsonl');
+    const localConv = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const cronId = `${localConv}/task-8486`;
+    // Physical append order deliberately places B's planner/RUNNING (steps 3/4)
+    // before B's USER_INPUT (step 2), as Antigravity can flush out of order.
+    const records = [
+      userRec(0, 'A 的需求', 0),
+      plannerRec(1, { content: 'A 完成' }, 1),
+      plannerRec(3, { toolCalls: [scheduleCall({ CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'B 巡检' })] }, 10),
+      bgRunningRec(4, cronId, 'Cron: */30 * * * *', 11),
+      userRec(2, 'B 的需求', 9),
+      plannerRec(5, { content: 'B 已配置' }, 12),
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    const userB = drained.events.findIndex(e => e.kind === 'user' && e.text.includes('B 的需求'));
+    const created = drained.events.findIndex(e => e.kind === 'scheduled_task_created' && e.scheduledTaskId === cronId);
+    expect(userB).toBeGreaterThanOrEqual(0);
+    expect(created).toBeGreaterThan(userB);
+    expect(drained.events[created]).toMatchObject({ logicalStep: 4 });
+  });
 });

@@ -418,7 +418,6 @@ export class CodexBridgeQueue {
   /** CLI-native scheduled taskId → originating Lark turnId captured at task
    *  creation (`undefined` means created from a local turn with no Lark topic). */
   private scheduledTaskAnchors = new Map<string, string | undefined>();
-  private lastStartedTurnAnchor: string | undefined;
   private lastLocalTurnId: string | undefined;
   private scheduledTaskAnchorObserver?: (taskId: string, anchor: string | undefined) => void;
   private scheduledTaskRetiredObserver?: (taskId: string) => void;
@@ -808,7 +807,12 @@ export class CodexBridgeQueue {
           this.scheduledTaskAnchors.set(ev.scheduledTaskId, undefined);
         }
       } else if (ev.kind === 'scheduled_task_retired' && ev.scheduledTaskId) {
-        this.scheduledTaskAnchors.delete(ev.scheduledTaskId);
+        // Historical retirement still reconciles the durable store and daemon
+        // pins: a kill folded into absorbed history must not leave a zombie
+        // anchor that a later restore treats as a live cron.
+        if (this.scheduledTaskAnchors.delete(ev.scheduledTaskId)) {
+          try { this.scheduledTaskRetiredObserver?.(ev.scheduledTaskId); } catch { /* observer only */ }
+        }
       }
     }
   }
@@ -1610,11 +1614,19 @@ export class CodexBridgeQueue {
     if (ev.kind === 'scheduled_task_created') {
       const taskId = ev.scheduledTaskId;
       if (!taskId) return;
+      // Bind ONLY to a turn that positively owns this creation in stream
+      // order. Antigravity records can be physically reordered (a planner that
+      // launches the cron may be read before its USER_INPUT), in which case the
+      // current collector is either the previous turn or null. Borrowing the
+      // last started Lark turn here would pin the new task's future reports to
+      // the wrong topic. Leave the anchor undefined (durable null): the
+      // scheduled final still routes to this session's topic by default, and a
+      // restored anchor from disk is never overwritten.
       const anchor = this.collecting
         ? (!this.collecting.isLocal
           ? this.collecting.turnId
           : (this.collecting.isScheduled ? this.collecting.replyAnchorTurnId : undefined))
-        : this.lastStartedTurnAnchor;
+        : undefined;
       if (anchor === undefined && this.scheduledTaskAnchors.has(taskId)) {
         return;
       }
@@ -1674,7 +1686,6 @@ export class CodexBridgeQueue {
       else this.queue.splice(insertAt, 0, scheduledTurn);
       this.collecting = scheduledTurn;
       this.lastLocalTurnId = scheduledTurn.turnId;
-      this.lastStartedTurnAnchor = anchor;
       try { this.onLocalTurnStarted?.(scheduledTurn); } catch { /* observer only */ }
       return;
     }
@@ -1825,7 +1836,6 @@ export class CodexBridgeQueue {
           provisional.exactUserInputMatch = exactUserInputMatch;
           provisional.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs };
           provisional.userUuid = ev.uuid;
-          if (!provisional.isLocal) this.lastStartedTurnAnchor = provisional.turnId;
           if (!provisional.sourceSessionId && ev.sourceSessionId) {
             provisional.sourceSessionId = ev.sourceSessionId;
           }
@@ -1986,7 +1996,6 @@ export class CodexBridgeQueue {
           next!.markTimeMs = Math.max(next!.markTimeMs, ev.timestampMs);
         }
         this.collecting = next!;
-        this.lastStartedTurnAnchor = next!.turnId;
         try { this.turnStartObserver?.(next!, { exactUserInputMatch }); } catch { /* observer only */ }
       } else if (willSynthLocal) {
         // Adopt mode local input: user typed in iTerm, no Lark
@@ -2009,7 +2018,6 @@ export class CodexBridgeQueue {
         else this.queue.splice(insertAt, 0, localTurn);
         this.collecting = localTurn;
         this.lastLocalTurnId = localTurn.turnId;
-        this.lastStartedTurnAnchor = undefined;
         this.rememberNativeUserMessage(ev);
         this.onLocalTurnStarted?.(localTurn);
       } else if (bufferUnmatched && !this.localTurnsEnabled) {

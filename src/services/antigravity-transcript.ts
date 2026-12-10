@@ -2230,6 +2230,11 @@ function foldRecord(
   adoptMode: boolean,
   eventGeneration?: number,
   knownScheduledTaskIds?: ReadonlySet<string>,
+  /** Drain-local tombstones for scheduled tasks whose confirmed retirement was
+   *  folded earlier in THIS drain. `knownScheduledTaskIds` is a fixed snapshot
+   *  taken before the drain, so without this a kill confirmed mid-drain would
+   *  still be recognized as alive by a later wake in the same batch. */
+  retiredScheduledIds?: Set<string>,
 ): AntigravityTranscriptState {
   const type = obj?.type;
   const step = recordStepIndex(obj);
@@ -2289,6 +2294,7 @@ function foldRecord(
         hasOpenTurn: true,
       };
       events.push({ ...location, uuid, timestampMs, kind: 'user', text, ...nextEventTurn,
+        ...(step !== undefined ? { logicalStep: step } : {}),
         ...(adoptMode ? { inputTextAliases: [] } : {}),
       });
       return { ...nextState, ...carriedDaemonIds };
@@ -2333,6 +2339,7 @@ function foldRecord(
       const retiredScheduledTaskIds: string[] = [];
       state = abandonBackgroundWaits(state, obj.tool_calls, step, knownScheduledTaskIds, retiredScheduledTaskIds);
       for (const retiredId of retiredScheduledTaskIds) {
+        retiredScheduledIds?.add(retiredId);
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-retired:${retiredId}`,
@@ -2480,6 +2487,7 @@ function foldRecord(
           kind: 'scheduled_task_created',
           text: '',
           scheduledTaskId: daemonTaskId,
+          ...(step !== undefined ? { logicalStep: step } : {}),
           ...eventTurn,
         });
       }
@@ -2638,6 +2646,7 @@ function foldRecord(
             || knownScheduledTaskIds?.has(matchedKill.taskId) === true;
           withCommandResult = removeActiveDaemonTaskId(withCommandResult, matchedKill.taskId);
           if (wasSchedule) {
+            retiredScheduledIds?.add(matchedKill.taskId);
             events.push({
               ...location,
               uuid: `${location.uuid}:scheduled-retired:${matchedKill.taskId}`,
@@ -2742,7 +2751,9 @@ function foldRecord(
       return state;
     }
     const isKnownScheduledDaemon = (id: string | undefined): boolean =>
-      !!id && (state.scheduleDaemonTaskIds?.includes(id) === true || knownScheduledTaskIds?.has(id) === true);
+      !!id
+      && retiredScheduledIds?.has(id) !== true
+      && (state.scheduleDaemonTaskIds?.includes(id) === true || knownScheduledTaskIds?.has(id) === true);
     const ids = state.pendingSubagentIds?.filter(id => id !== sender);
     const ignoredDaemonCompletion = (taskSender && sender !== undefined
       && (state.ignoredDaemonTaskIds?.includes(sender) === true || isKnownScheduledDaemon(sender)))
@@ -2777,6 +2788,7 @@ function foldRecord(
         || (taskSender && !taskStillRunning && !isScheduleDaemon && payloadResultMatch?.[1] === daemonId)
       );
       if (provenTerminalExit && isScheduleDaemon && daemonId) {
+        retiredScheduledIds?.add(daemonId);
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
@@ -2908,6 +2920,46 @@ function foldRecord(
  * unconsumed content or a mapped sibling view. Exact consumed step/type ranges
  * and legacy raw-record occurrence counts suppress history in that window.
  */
+/**
+ * Stable-reorder `scheduled_task_created` events so each follows the USER_INPUT
+ * that logically owns it. Antigravity can flush a planner record (containing
+ * the `schedule` call) before its USER_INPUT even though the input has the
+ * smaller step_index; in physical order the creation then reaches the bridge
+ * queue while the previous turn is still the collector and gets pinned to the
+ * wrong topic. We correlate by step_index (greatest user step below the
+ * creation's step) and move the event directly after that user event. Events
+ * without a matching user in this batch are untouched; the queue then applies
+ * its positive-owner / anchorless rule.
+ */
+function reorderScheduledCreationsAfterOwners(events: CodexBridgeEvent[]): void {
+  const userByStep = new Map<number, CodexBridgeEvent>();
+  for (const ev of events) {
+    if (ev.kind === 'user' && typeof ev.logicalStep === 'number') {
+      // Keep the first user at a given step; steps are unique per record.
+      if (!userByStep.has(ev.logicalStep)) userByStep.set(ev.logicalStep, ev);
+    }
+  }
+  if (userByStep.size === 0) return;
+  const userSteps = [...userByStep.keys()].sort((a, b) => a - b);
+  // Process from the end so earlier moves do not shift indices of later ones.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]!;
+    if (ev.kind !== 'scheduled_task_created' || typeof ev.logicalStep !== 'number') continue;
+    let ownerStep: number | undefined;
+    for (let s = userSteps.length - 1; s >= 0; s--) {
+      if (userSteps[s]! < ev.logicalStep) { ownerStep = userSteps[s]!; break; }
+    }
+    if (ownerStep === undefined) continue;
+    const owner = userByStep.get(ownerStep)!;
+    const ownerIndex = events.indexOf(owner);
+    if (ownerIndex === -1) continue;
+    if (i === ownerIndex + 1) continue; // already immediately after its owner
+    events.splice(i, 1);
+    const newOwnerIndex = events.indexOf(owner);
+    events.splice(newOwnerIndex + 1, 0, ev);
+  }
+}
+
 export function drainAntigravityTranscript(
   path: string,
   fromOffset: number,
@@ -2951,6 +3003,9 @@ export function drainAntigravityTranscript(
   const events: CodexBridgeEvent[] = [];
   let state = preamble.state;
   const replayed = createAntigravityReplayFilter(incomingState);
+  // Tasks retired by a confirmed kill/exit earlier in THIS drain stay retired
+  // for the rest of the batch even though `knownScheduledTaskIds` is fixed.
+  const retiredScheduledIds = new Set<string>();
   const fold = (obj: any, lineStart: number, rawLine: string) => {
     if (preamble.reanchored && replayed(rawLine, obj)) return;
     const wasPending = hasAntigravityPendingTasks(state);
@@ -2961,6 +3016,7 @@ export function drainAntigravityTranscript(
     const folded = foldRecord(
       path, lineStart, obj, recordTimestampMs(obj), events, state,
       options.adoptMode === true, preamble.eventGeneration, options.knownScheduledTaskIds,
+      retiredScheduledIds,
     );
     const next = { ...folded, ...cursor };
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
@@ -2994,6 +3050,14 @@ export function drainAntigravityTranscript(
       // Still being written.
     }
   }
+
+  // Antigravity may append a planner record (which launches the cron) before
+  // its USER_INPUT record is physically flushed. Stable-reorder each creation
+  // to immediately follow its owning user event (greatest user step below the
+  // creation's step) so the queue anchors it to the correct turn. A creation
+  // with no matching user in this batch is left in place; the queue then binds
+  // it only to a positive owner or records it anchorless.
+  reorderScheduledCreationsAfterOwners(events);
 
   // Release the candidate only when the flush is requested AND no background
   // command or subagent is outstanding. The candidate rides another tick
