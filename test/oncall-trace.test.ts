@@ -3998,6 +3998,47 @@ it('#4810 R44: escaped backslash/quote content after END is not the string close
   expect(scrubTraceArtifactText(okNl)).toContain('PUB-NL-R44');
 });
 
+it('#4810 R45: long JSON gap, cookie literal break run, double newline cookie, quoted-literal division', () => {
+  // review 6289133555.
+  // 1: a long run of JSON whitespace before the next key must not exceed the
+  // comma lookahead and release the sibling secret.
+  const longGap = '{"sessionIds":123,' + ' '.repeat(170) + '"password":"SECRET-LONG-R45"}';
+  const outLong = scrubTraceArtifactText(longGap);
+  expect(outLong).not.toContain('SECRET-LONG-R45');
+  expect(() => JSON.parse(outLong)).not.toThrow();
+  expect(scrubTraceArtifactText('{"sessionIds":123, "password":"SECRET-SHORT-R45"}'))
+    .not.toContain('SECRET-SHORT-R45');
+
+  // 2: a literal backslash-n inside a cookie value (doubled run after JSON
+  // encoding) is content, not a serialized line end; single + double layer.
+  const litSingle = JSON.stringify({ headers: '\nCookie: a=SECRET\\nSTILL-R45', after: 'PUB-LIT-R45' });
+  expect(scrubTraceArtifactText(litSingle)).not.toContain('STILL-R45');
+  const litDouble = JSON.stringify(JSON.stringify({ headers: '\nCookie: a=SECRET\\nSTILL-DBL-R45', after: 'P2' }));
+  expect(scrubTraceArtifactText(litDouble)).not.toContain('STILL-DBL-R45');
+
+  // 3: double-serialized leading-newline Cookie pairs the correct layer quote
+  // and preserves the after sibling + outer/inner JSON.
+  const dblNl = JSON.stringify(JSON.stringify({ headers: '\nCookie: a=SECRET-DNL-R45', after: 'PUBLIC-DNL-R45' }));
+  const outDblNl = scrubTraceArtifactText(dblNl);
+  expect(outDblNl).not.toContain('SECRET-DNL-R45');
+  expect(outDblNl).toContain('PUBLIC-DNL-R45');
+  expect(() => { const o = JSON.parse(outDblNl) as string; JSON.parse(o); }).not.toThrow();
+  const singleNl = JSON.stringify({ headers: '\nCookie: a=SECRET-SNL-R45', after: 'PUBLIC-SNL-R45' });
+  expect(scrubTraceArtifactText(singleNl)).toContain('PUBLIC-SNL-R45');
+
+  // 4: division after a completed quoted/template literal is not a regex.
+  const quotedDiv = 'password={v:"x" / 2,z:"SECRET-QD-R45"}\nPUBLIC-QD-R45';
+  const outQd = scrubTraceArtifactText(quotedDiv);
+  expect(outQd).not.toContain('SECRET-QD-R45');
+  expect(outQd).toContain('PUBLIC-QD-R45');
+  const templDiv = 'password={v:`x` / 2,z:"SECRET-TD-R45"}\nPUBLIC-TD-R45';
+  const outTd = scrubTraceArtifactText(templDiv);
+  expect(outTd).not.toContain('SECRET-TD-R45');
+  expect(outTd).toContain('PUBLIC-TD-R45');
+  expect(scrubTraceArtifactText('password={v:2 / 2,z:"SEC-NUM-R45"}\nPUBLIC-NUM-R45'))
+    .toContain('PUBLIC-NUM-R45');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

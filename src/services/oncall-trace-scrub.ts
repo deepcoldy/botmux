@@ -347,7 +347,7 @@ function structuredValueEnd(text: string, start: number): number {
     const c = text[i]!;
     if (mode === 'sq' || mode === 'dq') {
       if (c === '\\') { i++; continue; }
-      if (c === (mode === 'sq' ? "'" : '"')) mode = 'code';
+      if (c === (mode === 'sq' ? "'" : '"')) { mode = 'code'; prevSig = c; }
       continue;
     }
     if (mode === 'line') {
@@ -436,7 +436,10 @@ const REGEX_INTRODUCING_KEYWORDS = new Set([
  *  previous word, which stays correct across comments and inside strings. */
 function regexCanStart(prevSig: string): boolean {
   if (prevSig === '') return true;
-  return !/[A-Za-z0-9_$\])]/.test(prevSig);
+  // A completed identifier/digit, closing bracket/paren, or a finished string
+  // /template literal is an operand, so a following `/` is division
+  // (`"x" / 2`, `'y' / 2`, `` `z` / 2 ``) rather than a regex (review 6289133555).
+  return !/[A-Za-z0-9_$\])"'`]/.test(prevSig);
 }
 
 /** Whether a comma at `commaIndex` separates a sibling rather than a list item.
@@ -451,36 +454,38 @@ function regexCanStart(prevSig: string): boolean {
 const RAW_ASSIGN_SHAPE_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=/;
 const RAW_QUOTED_ASSIGN_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/;
 
-/** Whether `head` (text just after a comma) starts with a JSON object key
- *  followed by `:`. Quoted keys are scanned to the closing quote; the first
- *  quote whose next non-space char is `:` is the key terminator, which is
- *  correct across serialization layers (`"api\"key":`, `\"api\\\"key\":`)
- *  because inner/escaped quotes are followed by key content rather than `:`.
- *  Keys may contain spaces/punctuation and the other quote type. A bare
- *  identifier is also accepted. */
-function jsonKeyIntroducesColon(head: string): boolean {
-  let i = 0;
-  while (i < head.length && /\s/.test(head[i]!)) i++;
+/** Whether a JSON object key starts at `pos` and is followed by `:`. Quoted
+ *  keys are scanned to the closing quote; the first quote whose next non-space
+ *  char is `:` is the key terminator, correct across serialization layers
+ *  (`"api\"key":`, `\"api\\\"key\":`) because inner/escaped quotes are followed
+ *  by key content rather than `:`. Keys may contain spaces/punctuation and the
+ *  other quote type. A bare identifier is also accepted. Scans the real text
+ *  (not a capped window) so a long run of JSON whitespace before the key does
+ *  not make the sibling undetectable (review 6289133555). */
+function jsonKeyIntroducesColonAt(text: string, pos: number): boolean {
+  const n = text.length;
+  let i = pos;
+  while (i < n && /\s/.test(text[i]!)) i++;
   // One optional serialization backslash before the opening quote.
-  if (head[i] === '\\') i++;
-  const q = head[i];
+  if (text[i] === '\\') i++;
+  const q = text[i];
   if (q === '"' || q === "'") {
     i++;
-    while (i < head.length) {
-      if (head[i] === q) {
+    while (i < n) {
+      if (text[i] === q) {
         let j = i + 1;
-        while (j < head.length && /\s/.test(head[j]!)) j++;
-        if (head[j] === ':') return true;
+        while (j < n && /\s/.test(text[j]!)) j++;
+        if (text[j] === ':') return true;
       }
       i++;
     }
     return false;
   }
-  const ident = /^[A-Za-z_][\w.\-]*/.exec(head.slice(i));
+  const ident = /^[A-Za-z_][\w.\-]*/.exec(text.slice(i, i + 128));
   if (!ident) return false;
   i += ident[0].length;
-  while (i < head.length && /\s/.test(head[i]!)) i++;
-  return head[i] === ':';
+  while (i < n && /\s/.test(text[i]!)) i++;
+  return text[i] === ':';
 }
 
 function commaIntroducesSibling(
@@ -490,7 +495,9 @@ function commaIntroducesSibling(
   assignmentList: boolean,
 ): boolean {
   const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
-  if (jsonStructural) return jsonKeyIntroducesColon(head);
+  // Scan the real text (no 160 cap) so a long whitespace run before the next
+  // JSON key does not hide the sibling (review 6289133555).
+  if (jsonStructural) return jsonKeyIntroducesColonAt(text, commaIndex + 1);
   // A non-assignment comma item (`two`, `opaque`) is always a list member.
   if (!RAW_ASSIGN_SHAPE_RE.test(head)) return false;
   // List-valued current key: assignment-shaped items are members, quoted or not.
@@ -762,36 +769,34 @@ function findUnescapedQuote(text: string, from: number, quote: string): number {
   return -1;
 }
 
-/** Nearest quote at/before `pos` that opens the enclosing string, skipping
- *  backslash-escaped quotes. Used when a serialized `\n` sits between the opening
- *  quote and a Cookie keyword (review 6288448435 P5). */
-function findEnclosingQuoteBefore(text: string, pos: number): string | null {
-  for (let i = pos - 1; i >= 0; i--) {
-    const ch = text[i]!;
-    if (ch === '"' || ch === "'") {
-      let bs = 0;
-      let j = i - 1;
-      while (j >= 0 && text[j] === '\\') { bs++; j--; }
-      if (bs % 2 === 1) continue; // escaped quote
-      return ch;
-    }
-  }
-  return null;
-}
-
 /** Index of the backslash starting the first serialized line-break escape
- *  (`\n`/`\r`) at/after `from` that terminates the current header line. A
- *  space/tab directly after the escape is an obs-fold continuation, so it is
- *  skipped. Returns -1 when none. */
-function firstSerializedLineEnd(text: string, from: number): number {
-  for (let i = from; i < text.length - 1; i++) {
-    if (text[i] === '\\' && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
-      const after = i + 2;
-      if (text[after] === ' ' || text[after] === '\t') { i += 1; continue; }
-      return i;
+ *  (`\n`/`\r`) at/after `from` whose backslash run has EXACTLY `expectedRun`
+ *  backslashes (the layer of the Cookie-leading break). A literal backslash+n
+ *  content is encoded with a doubled run and is therefore skipped. A space/tab
+ *  directly after the n/r is an obs-fold continuation. Returns -1. */
+function firstSerializedLineEnd(text: string, from: number, expectedRun: number): number {
+  const n = text.length;
+  for (let i = from; i < n; ) {
+    if (text[i] !== '\\') { i++; continue; }
+    let j = i;
+    let run = 0;
+    while (j < n && text[j] === '\\') { run++; j++; }
+    if ((text[j] === 'n' || text[j] === 'r') && run === expectedRun) {
+      const after = j + 1;
+      if (text[after] === ' ' || text[after] === '\t') { i = j + 1; continue; }
+      return i; // start of the matching run
     }
+    i = j + 1; // skip run + letter
   }
   return -1;
+}
+
+/** Full backslash-run length immediately before the `n`/`r` at `nrIdx`. */
+function backslashRunBefore(text: string, nrIdx: number): number {
+  let k = nrIdx - 1;
+  let run = 0;
+  while (k >= 0 && text[k] === '\\') { run++; k--; }
+  return run;
 }
 
 function scrubCookieHeaders(text: string): string {
@@ -840,23 +845,42 @@ function scrubCookieHeaders(text: string): string {
     // prefix is the two-char escape; recover the enclosing quote by scanning
     // back (review 6288448435 P5).
     const directQuote = (prefix === '"' || prefix === "'") ? prefix : null;
-    const escapePrefix = !directQuote && prefix.length === 2 && prefix[0] === '\\'
-      && (prefix[1] === 'n' || prefix[1] === 'r');
-    const enclosingQuote = escapePrefix ? findEnclosingQuoteBefore(text, m.index) : null;
+    // A serialized line-break prefix: the char before Cookie is n/r; count its
+    // full backslash run (1 = single layer `\n`, 2 = double `\\n`).
+    let prefixRun = 0;
+    const nrIdx = nameStart - 1;
+    if (!directQuote && (text[nrIdx] === 'n' || text[nrIdx] === 'r')) {
+      prefixRun = backslashRunBefore(text, nrIdx);
+    }
+    const escapePrefix = prefixRun > 0;
+    // For an escape prefix the enclosing value opener quote sits immediately
+    // before the newline run and carries run `prefixRun - 1`.
+    let enclosingQuote: string | null = null;
+    let enclosingOpenRun = 0;
+    let enclosingOpenIdx = -1;
+    if (escapePrefix) {
+      const runStart = nrIdx - prefixRun; // first backslash of the run
+      const qIdx = runStart - 1;
+      if (qIdx >= 0 && (text[qIdx] === '"' || text[qIdx] === "'")) {
+        enclosingQuote = text[qIdx]!;
+        enclosingOpenIdx = qIdx;
+        enclosingOpenRun = backslashRunBefore(text, qIdx);
+      }
+    }
     const stringQuote = directQuote ?? enclosingQuote;
     const insideString = !!stringQuote && !plainQuotedKey && !escapedQuotedKey;
 
     let valueEnd: number;
     if (insideString) {
-      // Serialized multiline header block: bound at the first non-folded
-      // `\n`/`\r` escape so a following header (`X: …`) survives, rather than
-      // redacting to the enclosing JSON quote (review 6288448435 P5).
       if (escapePrefix) {
-        const lineEnd = firstSerializedLineEnd(text, valueStart);
+        // Bound at a same-layer line break so a following header survives;
+        // literal backslash-n content has a doubled run and is not matched.
+        const lineEnd = firstSerializedLineEnd(text, valueStart, prefixRun);
         if (lineEnd !== -1) { valueEnd = lineEnd; }
         else {
-          const close = findUnescapedQuote(text, valueStart, stringQuote!);
-          valueEnd = close === -1 ? text.length : close;
+          // Pair the matching-layer string close.
+          const runStart = escapedQuotedValueEnd(text, enclosingOpenIdx + 1, stringQuote!, enclosingOpenRun);
+          valueEnd = runStart >= text.length ? text.length : runStart;
         }
       } else {
       // Pair the enclosing string's close at the SAME escaping layer as its
