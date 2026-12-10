@@ -43737,7 +43737,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const rows = Array.isArray(body.sessions) ? body.sessions : [];
           return rows
             .filter(r => typeof r.sessionId === 'string' && typeof r.chatId === 'string')
-            .filter(r => opts?.includeClosed || r.status === 'active')
+            // /api/sessions 行 status 是运行时态（working/idle/starting/dormant/closed），
+            // 没有字面 'active'；默认只排除终态 closed，--all 才包含已关闭会话。
+            .filter(r => opts?.includeClosed || r.status !== 'closed')
             .map(r => {
               const rawRoot = typeof r.rootMessageId === 'string' && /^om_[A-Za-z0-9_-]+$/.test(r.rootMessageId)
                 ? r.rootMessageId

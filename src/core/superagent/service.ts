@@ -1483,7 +1483,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             if (s.sessionId === caller.sessionId) return false;
             if (s.larkAppId === deps.larkAppId && homeChatId && s.chatId === homeChatId && !s.rootMessageId) return false;
             if (req.workerAppId && s.larkAppId !== req.workerAppId.trim()) return false;
-            if (!req.all && s.status && s.status !== 'active') return false;
+            // /api/sessions 行的 status 是运行时态（working/idle/starting/dormant…），
+            // 不会是字面 'active'；终态只有 'closed'。默认列出所有可恢复的非关闭会话，
+            // --all 才额外包含 closed。
+            if (!req.all && s.status === 'closed') return false;
             return true;
           })
           .map(s => {

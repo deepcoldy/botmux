@@ -119,7 +119,9 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       return { ok: true, sessionId: payload.workerSessionId ?? `sess_peer_${peerDeliveries.length}` };
     },
     listPeerSessions: async (opts) => peerSessions.filter(
-      s => (!opts?.botAppId || s.larkAppId === opts.botAppId) && (opts?.includeClosed || s.status === 'active'),
+      // 与 daemon.listPeerSessions 的真实口径一致：/api/sessions 行无字面 'active'，
+      // 默认只排除终态 closed，--all(includeClosed) 才含 closed。
+      s => (!opts?.botAppId || s.larkAppId === opts.botAppId) && (opts?.includeClosed || s.status !== 'closed'),
     ),
     now: () => currentNow,
   });
@@ -1495,6 +1497,35 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       });
       expect(followChatScope.path).toBe('passthrough_external');
       expect(followChatScope.ticketId).toBe('T-2');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('sessions 默认发现真实运行时态会话（idle/working/dormant），仅排除 closed；--all 才含 closed', async () => {
+    const h = setupHarness();
+    try {
+      h.setPeerSessions([
+        { sessionId: 's_idle', larkAppId: 'cli_dev', chatId: 'oc_g1', chatType: 'group', scope: 'thread', rootMessageId: 'om_r1', title: '空闲老会话', status: 'idle' },
+        { sessionId: 's_working', larkAppId: 'cli_dev', chatId: 'oc_g2', chatType: 'group', scope: 'thread', rootMessageId: 'om_r2', title: '正在跑的会话', status: 'working' },
+        { sessionId: 's_dormant', larkAppId: 'cli_dev', chatId: 'oc_g3', chatType: 'group', scope: 'chat', title: '挂起但逻辑活跃', status: 'dormant' },
+        { sessionId: 's_closed', larkAppId: 'cli_dev', chatId: 'oc_g4', chatType: 'group', scope: 'chat', title: '已关闭', status: 'closed' },
+      ]);
+      const ownerCaller = {
+        sessionId: 's_router', larkAppId: 'cli_router', chatId: 'oc_dm', chatType: 'p2p' as const,
+        callerOpenId: 'ou_owner', ownerOpenId: 'ou_owner',
+      };
+
+      // 默认（无 --all）：真实行状态是 idle/working/dormant，都应能发现；closed 排除。
+      const found = await h.service.handleCli({ action: 'sessions' }, ownerCaller);
+      const ids = (found.sessions as SuperAgentDiscoverableSession[]).map(s => s.sessionId).sort();
+      expect(ids).toEqual(['s_dormant', 's_idle', 's_working']);
+
+      // --all：包含 closed。
+      const all = await h.service.handleCli({ action: 'sessions', all: true }, ownerCaller);
+      const allIds = (all.sessions as SuperAgentDiscoverableSession[]).map(s => s.sessionId).sort();
+      expect(allIds).toContain('s_closed');
+      expect(allIds).toHaveLength(4);
     } finally {
       h.service.close();
     }
