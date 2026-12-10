@@ -665,6 +665,9 @@ export interface DashboardGlobalConfig {
   /** Automatically send the native `/compact` command after an idle session
    *  reaches this context percentage. Disabled unless autoCompactEnabled=true. */
   autoCompactThreshold?: number;
+  /** Absolute used-token cap that fires the same idle compaction, ORed with
+   *  autoCompactThreshold. Absent = no cap; the percent threshold still applies. */
+  autoCompactMaxTokens?: number;
   /** Machine-wide opt-in for idle, debounced native context compaction. */
   autoCompactEnabled?: boolean;
   /** 机器级总开关：是否在回复卡片页脚渲染品牌签名（默认 botmux 链接 / 各 bot 自定义
@@ -893,6 +896,11 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
     && Number.isFinite(d.autoCompactThreshold)
     && d.autoCompactThreshold >= 1 && d.autoCompactThreshold <= 100) {
     out.autoCompactThreshold = Math.round(d.autoCompactThreshold);
+  }
+  if (typeof d.autoCompactMaxTokens === 'number'
+    && Number.isSafeInteger(d.autoCompactMaxTokens)
+    && d.autoCompactMaxTokens > 0) {
+    out.autoCompactMaxTokens = d.autoCompactMaxTokens;
   }
   // Round-trip an explicit boolean either way. Absent stays absent — the live
   // reader (bot-registry.ts `isCardBrandLabelEnabled`) treats absent as ON, so a stored

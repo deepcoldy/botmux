@@ -14,6 +14,12 @@ const groupId = /^oc_[\w-]+$/;
 const messageId = /^om_[\w-]+$/;
 const threadId = /^omt_[\w-]+$/;
 
+const historyPermissionErrors = new Set([99991672, 99991677, 99991679, 230027]);
+
+function historyGap(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message === 'history_permission_denied' ? error.message : fallback;
+}
+
 // Keep the existing page safety bound while allowing every eligible group on those pages.
 export const IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT = 100;
 
@@ -114,10 +120,10 @@ interface HistoryState {
 function newHistoryState(): HistoryState { return { cursors: new Set<string>(), pages: 0, done: false }; }
 
 async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: number,
-  onTruncation: () => void, takeRead: () => boolean, state: HistoryState, thread?: string): AsyncGenerator<HistoryItem[]> {
+  takeRead: () => boolean, state: HistoryState, thread?: string): AsyncGenerator<HistoryItem[]> {
   while (!state.done && state.pages < maxPages) {
     input.signal.throwIfAborted();
-    if (!takeRead()) { onTruncation(); state.done = true; return; }
+    if (!takeRead()) { state.done = true; return; }
     const params = new URLSearchParams({ container_id_type: thread ? 'thread' : 'chat',
       container_id: thread ?? chatId, sort_type: 'ByCreateTimeDesc', page_size: '50' });
     if (!thread) {
@@ -127,6 +133,7 @@ async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: 
     if (state.cursor) params.set('page_token', state.cursor);
     const response = await input.read('messages', params);
     input.signal.throwIfAborted();
+    if (historyPermissionErrors.has(response.code)) throw new Error('history_permission_denied');
     if (response.code !== 0 || !Array.isArray(response.data?.items)) throw new Error('history_unavailable');
     const items: HistoryItem[] = [];
     let passedWindow = false;
@@ -153,7 +160,7 @@ async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: 
 async function* historyMessages(input: ChatHistoryInput, chatId: string, maxPages: number,
   onTruncation: () => void, takeRead: () => boolean, thread?: string) {
   const state = newHistoryState();
-  for await (const items of historyPages(input, chatId, maxPages, onTruncation, takeRead, state, thread)) {
+  for await (const items of historyPages(input, chatId, maxPages, takeRead, state, thread)) {
     for (const item of items) yield item;
   }
   if (state.pages >= maxPages && !state.done) onTruncation();
@@ -195,7 +202,7 @@ async function includeOlderThreads(input: ChatReadInput, chatId: string, roots: 
   takeRead: () => boolean, onRoot?: (item: any) => void) {
   for (const root of roots) {
     if (threads.size >= threadScanLimit) { onTruncation(); break; }
-    if (!takeRead()) { onTruncation(); break; }
+    if (!takeRead()) break;
     try {
       const detail = await input.read('message', new URLSearchParams({ message_id: root }));
       const item = detail?.code === 0 && Array.isArray(detail.data?.items)
@@ -267,9 +274,9 @@ async function summarizeChat(input: ChatReadInput & { appId: string; botOpenId?:
       for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation, takeRead, thread)) {
         sample(item);
       }
-    } catch {
+    } catch (error) {
       input.signal.throwIfAborted();
-      gap('thread_unavailable');
+      gap(historyGap(error, 'thread_unavailable'));
     }
   }
   if (!seen.size) return undefined;
@@ -292,6 +299,20 @@ export async function collectImprovementEvidence(input: {
   const otherEvidence: SizedEvidence[] = [];
   const groupsWithEvidence = new Set<string>();
   const seen = new Set<string>();
+  const names = new Map<string, string>();
+  const gaps = new Map<string, Set<string>>();
+  function gap(chatId: string, reason: string) {
+    const reasons = gaps.get(chatId) ?? new Set<string>();
+    if (reasons.has(reason)) return;
+    reasons.add(reason);
+    gaps.set(chatId, reasons);
+    const name = names.get(chatId);
+    coverage.chatsSkipped.push({ chatId, reason, ...(name && name !== chatId ? { name } : {}) });
+  }
+  function truncateChat(chatId: string, reason: string) {
+    coverage.truncated = true;
+    if (chatId || reason === 'directory_scan_limit') gap(chatId, reason);
+  }
   // Each item is charged for its JSON plus a comma, except the first item.
   const budget = IMPROVEMENT_ANALYZER_INPUT_LIMIT - REVIEW_ENVELOPE_BYTES + 1;
   let anchorBytes = 0;
@@ -305,12 +326,12 @@ export async function collectImprovementEvidence(input: {
     const bytes = Buffer.byteLength(improvementEvidenceJson(entry)) + 1;
     const chatId = ref.chatId;
     if (chatId && !groupsWithEvidence.has(chatId)) {
-      if (anchorBytes + bytes > budget) { coverage.truncated = true; return; }
+      if (anchorBytes + bytes > budget) { truncateChat(chatId, 'evidence_budget'); return; }
       anchorBytes += bytes;
       groupAnchors.push({ entry, bytes, order: order++ });
       groupsWithEvidence.add(chatId);
     } else {
-      if (otherBytes + bytes > budget) { coverage.truncated = true; return; }
+      if (otherBytes + bytes > budget) { truncateChat(chatId ?? '', 'evidence_budget'); return; }
       otherBytes += bytes;
       otherEvidence.push({ entry, bytes, order: order++ });
     }
@@ -318,11 +339,13 @@ export async function collectImprovementEvidence(input: {
   }
   const chats = new Map<string, ChatSource>();
   const candidates: Array<{ chatId: string; name?: string }> = [];
-  const markTruncated = () => { coverage.truncated = true; };
   for await (const [chatId, source, name] of improvementChatCandidates(input.groups, input.expansion, input.read, input.signal,
-    () => coverage.chatsSkipped.push({ chatId: '', reason: 'expansion_list_unavailable' }), markTruncated)) {
+    () => gap('', 'expansion_list_unavailable'), () => truncateChat('', 'directory_scan_limit'))) {
     if (source === 'oncall') chats.set(chatId, source);
-    else candidates.push({ chatId, name });
+    else {
+      candidates.push({ chatId, name });
+      if (name) names.set(chatId, evidenceText(name).slice(0, 200));
+    }
   }
 
   const available = new Set([...chats.keys(), ...candidates.map(candidate => candidate.chatId)]);
@@ -335,33 +358,23 @@ export async function collectImprovementEvidence(input: {
       || !messageId.test(session.rootMessageId ?? '') || Date.parse(session.createdAt) >= input.from) continue;
     const roots = oldRoots.get(session.chatId) ?? [];
     if (roots.includes(session.rootMessageId)) continue;
-    if (roots.length >= threadScanLimit) markTruncated();
+    if (roots.length >= threadScanLimit) truncateChat(session.chatId, 'history_scan_limit');
     else {
       roots.push(session.rootMessageId);
       oldRoots.set(session.chatId, roots);
     }
   }
-  function gap(chatId: string, reason: string) {
-    if (!coverage.chatsSkipped.some(entry => entry.chatId === chatId && entry.reason === reason)) {
-      coverage.chatsSkipped.push({ chatId, reason });
-    }
-  }
-  // Bound total Lark history work, not just model-input bytes or in-flight calls.
-  // Bound groups keep priority for anchor pages. Expansion may use up to 24 of
-  // the remaining slots, so bound + selected anchors always fit the shared cap.
+  // Keep the shared Lark request budget and reserve enough first pages for
+  // explicit bindings and every eligible expansion group selected for review.
   const readBudget = 512;
   const selectionLimit = Math.max(0, Math.min(24, readBudget - chats.size));
-  let readsLeft = readBudget;
   const reservedAnchorReads = Math.min(chats.size, readBudget) + (candidates.length ? selectionLimit : 0);
-  const takeRead = () => {
-    if (readsLeft <= 0) { markTruncated(); return false; }
+  let readsLeft = readBudget;
+  function takeRead() {
+    if (!readsLeft) return false;
     readsLeft--;
     return true;
-  };
-  const takeDirectoryRead = () => {
-    if (readsLeft <= reservedAnchorReads) { markTruncated(); return false; }
-    return takeRead();
-  };
+  }
   if (candidates.length) {
     // Limit in-flight Lark requests, not the number of groups in the directory.
     const directory = new Array<DirectoryEntry | undefined>(candidates.length);
@@ -372,30 +385,126 @@ export async function collectImprovementEvidence(input: {
         const { chatId, name } = candidates[index]!;
         try {
           directory[index] = await summarizeChat(input, chatId, name, oldRoots.get(chatId) ?? [],
-            reason => gap(chatId, reason), markTruncated, takeDirectoryRead);
-        } catch {
+            reason => gap(chatId, reason), () => truncateChat(chatId, 'directory_sample_limit'), () => {
+              if (readsLeft > reservedAnchorReads && takeRead()) return true;
+              truncateChat(chatId, 'directory_read_budget');
+              return false;
+            });
+        } catch (error) {
           input.signal.throwIfAborted();
-          gap(chatId, 'history_unavailable');
+          gap(chatId, historyGap(error, 'history_unavailable'));
         }
       }
     }));
     const active = directory.filter(entry => entry !== undefined);
     const { payload, shown } = directoryPayload(active);
-    const selection = coverage.expansionDirectory = { active: active.length, shown: shown.size, selected: 0 };
-    if (shown.size < active.length) markTruncated();
+    const selection: NonNullable<ImprovementCoverage['expansionDirectory']> = coverage.expansionDirectory = { active: active.length, shown: shown.size, selected: 0 };
+    for (const entry of active) {
+      if (!shown.has(entry.chatId)) truncateChat(entry.chatId, 'directory_budget');
+    }
     if (shown.size && input.selectExpansionChats) {
       const picked = await input.selectExpansionChats(payload);
       input.signal.throwIfAborted();
       if (!picked) gap('', 'expansion_selection_unavailable');
+      const pickedIds = new Set<string>();
       for (const chatId of picked ?? []) {
-        if (typeof chatId !== 'string' || !shown.has(chatId) || chats.has(chatId)) continue;
-        if (selection.selected >= selectionLimit) { markTruncated(); continue; }
+        if (typeof chatId !== 'string' || !shown.has(chatId) || pickedIds.has(chatId)) continue;
+        pickedIds.add(chatId);
+        if (selection.selected >= selectionLimit) {
+          truncateChat(chatId, 'expansion_selection_limit');
+          continue;
+        }
         chats.set(chatId, 'expansion');
         selection.selected++;
+      }
+      if (pickedIds.size > selection.selected) selection.picked = pickedIds.size;
+      for (const chatId of shown) {
+        if (!pickedIds.has(chatId)) gap(chatId, picked ? 'not_selected' : 'selection_unavailable');
       }
     }
   }
 
+  function groupBudgetSpent(chatId: string, source: ChatSource): boolean {
+    const minBytes = Buffer.byteLength(improvementEvidenceJson({ id: '0'.repeat(24), text: 'x', at: 0, source })) + 1;
+    return groupsWithEvidence.has(chatId) && anchorBytes + otherBytes + minBytes > budget;
+  }
+
+  interface ChatScan { history: HistoryState; threads: Set<string> }
+  const takeChatRead = (chatId: string) => {
+    if (takeRead()) return true;
+    truncateChat(chatId, 'history_read_budget');
+    return false;
+  };
+
+  async function scan(chatId: string, source: ChatSource, thread?: string,
+    scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() }, maxPages = IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT) {
+    const { history, threads } = scanState;
+    for await (const items of historyPages(input, chatId, maxPages, () => takeChatRead(chatId), history, thread)) {
+      for (const { item: raw, at } of items) {
+        const item = input.protection.redactMessage(raw, chatId);
+        if (!item) continue;
+        if (!thread && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
+        add({ source, at, chatId, messageId: item.message_id, ...(threadId.test(item.thread_id ?? thread ?? '') ? { threadId: item.thread_id ?? thread } : {}) },
+          `message:${chatId}:${item.message_id}`, messageText(item));
+      }
+      if (!history.done && groupBudgetSpent(chatId, source)) {
+        truncateChat(chatId, 'evidence_budget');
+        history.done = true;
+      }
+    }
+    if (maxPages === IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT && history.pages >= maxPages && !history.done) {
+      truncateChat(chatId, 'history_scan_limit');
+      history.done = true;
+    }
+  }
+
+  // Give groups their first page in priority order before spending the
+  // remaining API budget on more pages and threads.
+  const mainScans = new Map<string, { scan: ChatScan; source: ChatSource }>();
+  for (const [chatId, source] of chats) {
+    input.signal.throwIfAborted();
+    const scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() };
+    try {
+      await scan(chatId, source, undefined, scanState, 1);
+      if (scanState.history.pages) {
+        mainScans.set(chatId, { scan: scanState, source });
+        coverage.chatsRead++;
+      }
+    } catch (error) {
+      input.signal.throwIfAborted();
+      gap(chatId, historyGap(error, 'history_unavailable'));
+    }
+  }
+  for (const [chatId, { scan: scanState, source }] of mainScans) {
+    input.signal.throwIfAborted();
+    const roots = oldRoots.get(chatId) ?? [];
+    try {
+      if (!scanState.history.done) {
+        if (groupBudgetSpent(chatId, source)) truncateChat(chatId, 'evidence_budget');
+        else await scan(chatId, source, undefined, scanState);
+      }
+      if (groupBudgetSpent(chatId, source)) {
+        if (roots.length || scanState.threads.size) truncateChat(chatId, 'evidence_budget');
+        continue;
+      }
+      const threadIds = await includeOlderThreads(input, chatId, roots, scanState.threads,
+        reason => gap(chatId, reason), () => truncateChat(chatId, 'history_scan_limit'), () => takeChatRead(chatId));
+      for (const thread of threadIds) {
+        if (groupBudgetSpent(chatId, source)) {
+          truncateChat(chatId, 'evidence_budget');
+          break;
+        }
+        try { await scan(chatId, source, thread); }
+        catch (error) {
+          input.signal.throwIfAborted();
+          gap(chatId, historyGap(error, 'thread_unavailable'));
+        }
+      }
+    } catch (error) {
+      input.signal.throwIfAborted();
+      gap(chatId, historyGap(error, 'history_unavailable'));
+    }
+  }
   const sessions = scopedSessions.filter(s => !input.expansion || s.chatType !== 'group'
     || (s.headless && !s.headless.boundChatId) || chats.has(s.headless?.boundChatId ?? s.chatId));
   if (sessions.length > 150) coverage.truncated = true;
@@ -419,80 +528,11 @@ export async function collectImprovementEvidence(input: {
     }
   }
 
-  function groupBudgetSpent(chatId: string, source: ChatSource): boolean {
-    // If even the smallest possible observation would not fit, further
-    // detail pages cannot help. Still read other groups to find their anchors.
-    const minBytes = Buffer.byteLength(improvementEvidenceJson({ id: '0'.repeat(24), text: 'x', at: 0, source })) + 1;
-    return groupsWithEvidence.has(chatId) && anchorBytes + otherBytes + minBytes > budget;
-  }
-
-  interface ChatScan { history: HistoryState; threads: Set<string> }
-  async function scan(chatId: string, source: ChatSource, thread?: string,
-    scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() }, maxPages = IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT) {
-    const { history, threads } = scanState;
-    let read = false;
-    const takeScanRead = () => {
-      if (!takeRead()) return false;
-      read = true;
-      return true;
-    };
-    for await (const items of historyPages(input, chatId, maxPages, markTruncated, takeScanRead, history, thread)) {
-      for (const { item: raw, at } of items) {
-        const item = input.protection.redactMessage(raw, chatId);
-        if (!item) continue;
-        if (!thread && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
-        add({ source, at, chatId, messageId: item.message_id, ...(threadId.test(item.thread_id ?? thread ?? '') ? { threadId: item.thread_id ?? thread } : {}) },
-          `message:${chatId}:${item.message_id}`, messageText(item));
-        if (groupBudgetSpent(chatId, source)) { markTruncated(); history.done = true; break; }
-      }
-    }
-    if (maxPages === IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT
-      && history.pages >= maxPages && !history.done) { markTruncated(); history.done = true; }
-    return { read };
-  }
-
-  // Anchor every bound/selected group before any one group consumes detail pages.
-  const mainScans = new Map<string, { scan: ChatScan; source: ChatSource; read: boolean }>();
-  for (const [chatId, source] of chats) {
-    input.signal.throwIfAborted();
-    const scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() };
-    try {
-      const scanned = await scan(chatId, source, undefined, scanState, 1);
-      mainScans.set(chatId, { scan: scanState, source, read: scanned.read });
-      if (scanned.read) coverage.chatsRead++;
-    } catch {
-      input.signal.throwIfAborted();
-      mainScans.set(chatId, { scan: scanState, source, read: false });
-      gap(chatId, 'history_unavailable');
-    }
-  }
-  for (const [chatId, current] of mainScans) {
-    if (!current.read) continue;
-    input.signal.throwIfAborted();
-    const { scan: scanState, source } = current;
-    try {
-      if (!groupBudgetSpent(chatId, source)) await scan(chatId, source, undefined, scanState);
-      if (groupBudgetSpent(chatId, source)) continue;
-      const threadIds = await includeOlderThreads(input, chatId, oldRoots.get(chatId) ?? [], scanState.threads,
-        reason => gap(chatId, reason), markTruncated, takeRead);
-      for (const thread of threadIds) {
-        if (groupBudgetSpent(chatId, source)) break;
-        try { await scan(chatId, source, thread); }
-        catch {
-          input.signal.throwIfAborted();
-          gap(chatId, 'thread_unavailable');
-        }
-      }
-    } catch {
-      input.signal.throwIfAborted();
-      gap(chatId, 'history_unavailable');
-    }
-  }
   // Leave one observation per readable group in the budget before filling
   // what remains. A large private transcript must not crowd out the selected groups.
   let bytes = anchorBytes;
   for (const item of otherEvidence) {
-    if (bytes + item.bytes > budget) { markTruncated(); continue; }
+    if (bytes + item.bytes > budget) { truncateChat(item.entry.chatId ?? '', 'evidence_budget'); continue; }
     bytes += item.bytes;
     groupAnchors.push(item);
   }

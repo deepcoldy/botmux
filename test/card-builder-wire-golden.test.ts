@@ -71,6 +71,7 @@ const configData = (over: Record<string, unknown> = {}): any => ({
     { key: 'privateCard', on: true },
     { key: 'autoStartOnGroupJoin', on: false },
     { key: 'autoStartOnNewTopic', on: false },
+    { key: 'defaultWorkingDirAutoWorktreeNotify', on: true },
     { key: 'disableCliBypass', on: false },
     { key: 'restrictGrantCommands', on: false },
     { key: 'p2pOpen', on: true },

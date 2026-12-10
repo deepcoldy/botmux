@@ -140,10 +140,10 @@ function lstatExists(path: string): boolean {
 }
 
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
-  // The CLI's file-fallback OAuth identity and user settings remain shared;
+  // The CLI's file-fallback OAuth identity, MCP OAuth tokens and user settings remain shared;
   // never link conversations, summaries, presence locks, history or the brain tree.
   // Relative targets keep links valid across symlinked homes and sandbox overlays.
-  for (const file of ['antigravity-oauth-token', 'settings.json', 'installation_id']) {
+  for (const file of ['antigravity-oauth-token', 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
     const source = join(shared, file);
     const target = join(root, file);
     if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
