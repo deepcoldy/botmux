@@ -75,7 +75,7 @@ export function closedCardWorktreeSection(
 export interface SessionWorktreeCleanupActionDeps {
   canOperate: (larkAppId: string, chatId: string | undefined, openId: string | undefined) => boolean;
   getSession: (sessionId: string) => Session | undefined;
-  buildCard: (session: Session, state: ClosedCardCleanupState) => string;
+  buildCard: (session: Session, state: ClosedCardCleanupState) => string | Promise<string>;
   cleanup: (sessionId: string, larkAppId: string) => Promise<SessionWorktreeCleanupOutcome>;
   updateCard: (messageId: string, card: string) => Promise<unknown>;
   sendToOperator: (openId: string, card: string) => Promise<unknown>;
@@ -106,10 +106,10 @@ export async function handleSessionWorktreeCleanupAction(
     return { toast: { type: 'warning', content: t('card.worktree_cleanup.session_active', undefined, loc) } };
   }
   return {
-    card: { type: 'raw', data: JSON.parse(deps.buildCard(session, { phase: 'running' })) },
+    card: { type: 'raw', data: JSON.parse(await deps.buildCard(session, { phase: 'running' })) },
     afterAck: async () => {
       const outcome = await deps.cleanup(sessionId, larkAppId);
-      const card = deps.buildCard(deps.getSession(sessionId) ?? session, { phase: 'result', outcome });
+      const card = await deps.buildCard(deps.getSession(sessionId) ?? session, { phase: 'result', outcome });
       if (cardMessageId) {
         try {
           await deps.updateCard(cardMessageId, card);

@@ -230,6 +230,9 @@ export interface LocalInviteDeps {
     chatId: string,
     appIds: string[],
   ): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }>>;
+  /** Re-check session authority immediately before EACH actual add, including
+   *  individual retries after a failed batch. Host-terminal callers omit it. */
+  beforeWrite?(proxyAppId: string, chatId: string, appIds: string[]): Promise<void>;
   warn?(message: string): void;
   /** Reliable bot count of the chat (`chat.get` bot_count), used for count-based
    *  post-add shortfall detection — the same signal create-group uses. Undefined
@@ -473,10 +476,12 @@ export async function runLocalInvite(
   }
   for (let i = 0; i < toAdd.length; i += LOCAL_INVITE_BATCH_SIZE) {
     const batch = toAdd.slice(i, i + LOCAL_INVITE_BATCH_SIZE).map(t => t.larkAppId);
+    await deps.beforeWrite?.(proxyAppId, chatId, batch);
     const r = await deps.addBots(proxyAppId, chatId, batch);
     if (batch.length > 1 && r.length > 0 && r.every(x => !x.ok)) {
       // One bad id can fail the whole batch; retry individually so good ids land.
       for (const id of batch) {
+        await deps.beforeWrite?.(proxyAppId, chatId, [id]);
         const one = await deps.addBots(proxyAppId, chatId, [id]);
         const hit = one.find(x => x.id === id);
         results.set(id, hit

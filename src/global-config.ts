@@ -132,6 +132,50 @@ export interface BugfixBotGlobalConfig {
   diagnosisBotAppId?: string;
   /** 受限调用使用的模型 ID。 */
   diagnosisModel?: string;
+  /** 自动修复策略。自动重启卡死 daemon 属自主进程动作，缺省关闭，需显式
+   *  `bugfix-bot auto on`（enabled=true）；代码级自动修复另须显式配置
+   *  仓库与 Agent 命令（codeFix.enabled）后才会运行。 */
+  autoRemediation?: BugfixAutoRemediationConfig;
+}
+
+export interface BugfixAutoRemediationConfig {
+  /** 自动重启的总开关，也是 `auto off` 紧急停止开关。缺省（未设置）按关闭
+   *  处理：重启需显式 `auto on`；显式 false 同时阻止已配置的代码修复。 */
+  enabled?: boolean;
+  /** 卡死 daemon（进程在、事件循环不转）自动重启的细粒度开关。仅在
+   *  enabled=true 时生效，缺省 true。 */
+  restartStalledDaemon?: boolean;
+  codeFix?: BugfixCodeFixConfig;
+}
+
+/** 代码级自动修复：在 repoDir 的隔离 worktree 里运行 Agent 出补丁，经门禁验证
+ *  （先红后绿、类型检查、改动范围、密钥扫描）后调用 submitCommand 提 PR。 */
+export interface BugfixCodeFixConfig {
+  enabled?: boolean;
+  /** BotMux 源码仓库（git 仓库根目录，须已安装依赖）。 */
+  repoDir?: string;
+  /** 修复分支的基线，缺省 origin/master。 */
+  baseRef?: string;
+  /** Agent 命令（argv），由 confinedRunnerCommand 包装执行；提示词经 stdin 传入，
+   *  并以 BUGFIX_PROMPT_FILE 提供文件路径。裸 CLI 不受支持。 */
+  agentCommand?: string[];
+  /** `external` 表示 Agent 与所有门禁都由可信的 OS 级文件/网络隔离 runner 执行。
+   *  未显式标记的旧配置不得启动；BotMux 不把该声明当作沙箱有效性的证明。 */
+  agentIsolation?: 'external';
+  /** 外部隔离 runner 的命令前缀，原 Agent/门禁 argv 追加其后。
+   *  BUGFIX_CONFINED_ROLE=agent|gate 区分模型鉴权/受控网络与断网门禁。 */
+  confinedRunnerCommand?: string[];
+  /** 运行测试的命令（argv），`{files}` 展开为改动的测试文件。缺省 bun test {files}。 */
+  testCommand?: string[];
+  /** 类型检查命令（argv）。缺省 bun scripts/tsc.mjs -p tsconfig.json --noEmit。 */
+  typecheckCommand?: string[];
+  /** 额外必须通过的门禁命令。 */
+  extraGateCommands?: string[][];
+  /** 提交 PR 的命令（argv），以环境变量接收分支与 PR 文案，stdout 最后一行为 PR 链接。
+   *  缺省不提交：门禁通过后停在本地分支并交人处理。 */
+  submitCommand?: string[];
+  /** 每天最多发起的修复任务数，缺省 2。 */
+  maxPerDay?: number;
 }
 
 /** 单个可重启浏览器目标的配置项（全部可选，仅 bundleId 必填才生效）。 */
@@ -1062,6 +1106,42 @@ export function readBugfixBot(raw: unknown): BugfixBotGlobalConfig | undefined {
     && value.diagnosisModel.trim().length <= BUGFIX_BOT_MODEL_MAX
   ) {
     out.diagnosisModel = value.diagnosisModel.trim();
+  }
+  const autoRemediation = readBugfixAutoRemediation(value.autoRemediation);
+  if (autoRemediation) out.autoRemediation = autoRemediation;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function readArgv(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 64) return undefined;
+  if (!value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 4096)) return undefined;
+  return [...value] as string[];
+}
+
+function readBugfixAutoRemediation(raw: unknown): BugfixAutoRemediationConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const out: BugfixAutoRemediationConfig = {};
+  if (typeof value.enabled === 'boolean') out.enabled = value.enabled;
+  if (typeof value.restartStalledDaemon === 'boolean') out.restartStalledDaemon = value.restartStalledDaemon;
+  const codeFixRaw = value.codeFix;
+  if (codeFixRaw && typeof codeFixRaw === 'object' && !Array.isArray(codeFixRaw)) {
+    const c = codeFixRaw as Record<string, unknown>;
+    const codeFix: BugfixCodeFixConfig = {};
+    if (typeof c.enabled === 'boolean') codeFix.enabled = c.enabled;
+    if (typeof c.repoDir === 'string' && isAbsolute(c.repoDir.trim())) codeFix.repoDir = c.repoDir.trim();
+    if (typeof c.baseRef === 'string' && /^[\w./-]{1,200}$/.test(c.baseRef.trim())) codeFix.baseRef = c.baseRef.trim();
+    for (const key of ['agentCommand', 'confinedRunnerCommand', 'testCommand', 'typecheckCommand', 'submitCommand'] as const) {
+      const argv = readArgv(c[key]);
+      if (argv) codeFix[key] = argv;
+    }
+    if (c.agentIsolation === 'external') codeFix.agentIsolation = 'external';
+    if (Array.isArray(c.extraGateCommands)) {
+      const commands = c.extraGateCommands.map(readArgv).filter((argv): argv is string[] => !!argv).slice(0, 10);
+      if (commands.length > 0) codeFix.extraGateCommands = commands;
+    }
+    if (typeof c.maxPerDay === 'number' && Number.isInteger(c.maxPerDay) && c.maxPerDay >= 0 && c.maxPerDay <= 20) codeFix.maxPerDay = c.maxPerDay;
+    if (Object.keys(codeFix).length > 0) out.codeFix = codeFix;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -2000,11 +2080,13 @@ export function writeBugfixBotConfig(config: BugfixBotGlobalConfig): BugfixBotGl
   delete existing.targetBotAppId;
   delete existing.diagnosisBotAppId;
   delete existing.diagnosisModel;
+  delete existing.autoRemediation;
   const next: Record<string, unknown> = { ...existing };
   if (config.enabled !== undefined) next.enabled = config.enabled;
   if (config.targetBotAppId !== undefined) next.targetBotAppId = config.targetBotAppId;
   if (config.diagnosisBotAppId !== undefined) next.diagnosisBotAppId = config.diagnosisBotAppId;
   if (config.diagnosisModel !== undefined) next.diagnosisModel = config.diagnosisModel;
+  if (config.autoRemediation !== undefined) next.autoRemediation = config.autoRemediation;
   mergeGlobalConfig({ bugfixBot: next as BugfixBotGlobalConfig });
   return readGlobalConfig().bugfixBot ?? {};
 }

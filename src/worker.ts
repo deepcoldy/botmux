@@ -758,7 +758,8 @@ import {
   upgradeRequired, waitForCodexExit,
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
-import { buildWrappedLaunch, isTtadkWrapper, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { buildWrappedLaunch, isTtadkWrapper, parseWrapperCli, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { detectTtadkCodexCapabilities, detectTtadkSupportsDefaultModel } from './services/ttadk-model-catalog.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2133,16 +2134,21 @@ async function codexLaunchReasoningEffort(
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
+  const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
+    && isTtadkWrapper(cfg.wrapperCli);
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
     requireCatalog: Boolean(customWrapper),
-    // Profiles, remote backends and registered gateway integrations keep
-    // their existing policies. A custom launcher supplies its own catalogue.
-    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
-      ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
+    // TTADK advertises reasoning levels through its gateway catalogue, so the
+    // launch gate must consume the same capabilities as Dashboard save/pickers.
+    // Profiles, other registered gateways and remote backends keep their policies.
+    loadCatalog: ttadkCodex
+      ? () => detectTtadkCodexCapabilities(cfg.wrapperCli, env)
+      : (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+        ? null
+        : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
@@ -27080,32 +27086,47 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       && !queuedTypeAheadTurns.some(queued => queued.turnId === turn.turnId
         && queued.dispatchAttempt !== turn.dispatchAttempt)) markTurnRetired(turn.turnId);
   }
+  const previousTypeAheadTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(turn => !retired(turn.turnId, turn.dispatchAttempt));
-  if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
-    pendingStructuredCaptureRetirement = {
-      turnId: currentBotmuxTurnId!, dispatchAttempt: currentBotmuxDispatchAttempt,
-    };
+  try {
+    if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+      pendingStructuredCaptureRetirement = {
+        turnId: currentBotmuxTurnId!, dispatchAttempt: currentBotmuxDispatchAttempt,
+      };
+    }
+    const captureRetired = pendingStructuredCaptureRetirement
+      && pendingStructuredCaptureRetirement.turnId === currentBotmuxTurnId
+      && pendingStructuredCaptureRetirement.dispatchAttempt === currentBotmuxDispatchAttempt;
+    if (!captureRetired) pendingStructuredCaptureRetirement = undefined;
+    // A transcript drain can close predecessors while an already-started native
+    // successor is still running. Keep its type-ahead/model-admission context
+    // until that successor ends; clearing it now misclassifies a correction as
+    // a fresh model turn and can strand the next input behind a readiness gate.
+    const successorRunning = codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
+    if (captureRetired && !successorRunning) {
+      setCaptureIdentity(undefined, undefined, undefined);
+      currentBotmuxLinkRefMode = undefined;
+      currentVcMeetingImTurnOrigin = undefined;
+      currentTurnSteerPromoted = false;
+      pendingStructuredCaptureRetirement = undefined;
+    }
+    traexNativeContinuation.noteBotmuxTurnRetired();
+    // Tombstones precede the read/merge/write so stale disk entries cannot
+    // resurrect retired inputs during this write.
+    writeCliPidMarker();
+  } finally {
+    const survivorTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
+    const survivorsChanged = survivorTurnIds.length !== previousTypeAheadTurnIds.length
+      || survivorTurnIds.some((turnId, index) => turnId !== previousTypeAheadTurnIds[index]);
+    if (survivorsChanged && typeof send === 'function') {
+      // Success publishes the final survivor list after marker read/merge/write,
+      // including disk-restored turns. Failure still compensates with the latest
+      // in-memory list so the first prune cannot permanently strand the daemon.
+      // Reconcile/drop only retire candidates and never unlink sidecars, making
+      // a later restored marker or retry safe to publish with its envelope intact.
+      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds });
+    }
   }
-  const captureRetired = pendingStructuredCaptureRetirement
-    && pendingStructuredCaptureRetirement.turnId === currentBotmuxTurnId
-    && pendingStructuredCaptureRetirement.dispatchAttempt === currentBotmuxDispatchAttempt;
-  if (!captureRetired) pendingStructuredCaptureRetirement = undefined;
-  // A transcript drain can close predecessors while an already-started native
-  // successor is still running. Keep its type-ahead/model-admission context
-  // until that successor ends; clearing it now misclassifies a correction as
-  // a fresh model turn and can strand the next input behind a readiness gate.
-  const successorRunning = codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
-  if (captureRetired && !successorRunning) {
-    setCaptureIdentity(undefined, undefined, undefined);
-    currentBotmuxLinkRefMode = undefined;
-    currentVcMeetingImTurnOrigin = undefined;
-    currentTurnSteerPromoted = false;
-    pendingStructuredCaptureRetirement = undefined;
-  }
-  traexNativeContinuation.noteBotmuxTurnRetired();
-  // Tombstones precede the read/merge/write so stale disk entries cannot
-  // resurrect retired inputs during this write.
-  writeCliPidMarker();
 }
 
 /**
@@ -39713,17 +39734,33 @@ async function flushPending(): Promise<void> {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
           send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
-          if (!queuedTypeAheadTurns.some(t => t.turnId === item.turnId)) {
-            queuedTypeAheadTurns.push({
-              turnId: item.turnId,
-              dispatchAttempt: item.dispatchAttempt,
-              linkRefMode: item.linkRefMode,
-              trustedCaller: item.trustedCaller,
-              trustedController: item.trustedController,
-              vcMeetingImTurnOrigin: item.vcMeetingImTurnOrigin,
-              turnCallerOpenId: item.turnCallerOpenId ?? item.trustedCaller?.requestUserOpenId,
-              ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
-            });
+          const queuedTurn = {
+            turnId: item.turnId,
+            dispatchAttempt: item.dispatchAttempt,
+            linkRefMode: item.linkRefMode,
+            trustedCaller: item.trustedCaller,
+            trustedController: item.trustedController,
+            vcMeetingImTurnOrigin: item.vcMeetingImTurnOrigin,
+            turnCallerOpenId: item.turnCallerOpenId ?? item.trustedCaller?.requestUserOpenId,
+            ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
+          };
+          const existing = queuedTypeAheadTurns.find(t => t.turnId === item.turnId);
+          if (existing) {
+            if (existing.dispatchAttempt !== item.dispatchAttempt) {
+              // Absorption belongs to one physical attempt, not to the turnId.
+              // A retry must earn its own native-consumption proof instead of
+              // inheriting the old attempt's settled/folded state.
+              delete existing.inputConsumed;
+              delete existing.absorbedIntoTurnId;
+              delete existing.absorbedIntoDispatchAttempt;
+            }
+            // A same-turn retry reuses one queue record, but its new physical
+            // write carries a new attempt. Refresh that authority metadata in
+            // place so an old attempt's retirement cannot emit an empty
+            // survivor snapshot while the retry is live.
+            Object.assign(existing, queuedTurn);
+          } else {
+            queuedTypeAheadTurns.push(queuedTurn);
           }
         } else {
           renderer?.markNewTurn();
@@ -49340,6 +49377,23 @@ async function spawnCliBody(
   // canonical paths only, so every handoff path the wrapper launch carries
   // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
   // be canonical. Unsandboxed launches keep their exact lexical form.
+  // Probe once per ttadk binary whether `--default-model` is supported when
+  // bot.model is unset, so newer ttadk uses its live catalog default instead of
+  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
+  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
+    ? await (() => {
+        const effectiveEnv = buildEffectiveChildEnv({
+          base: childEnv,
+          botEnv: perBotInjectEnv,
+          mojoEnv: effectiveBackendType === 'mojo'
+            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+            : undefined,
+        });
+        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
+        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
+        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
+      })()
+    : false;
   function applyWrapperCliLaunch(opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } {
     if (!cfg.wrapperCli) return { applied: false };
     // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
@@ -49393,6 +49447,7 @@ async function spawnCliBody(
     }
     const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
       ttadkModel: cfg.model,
+      ttadkUseDefaultModelFlag,
       childPath: effectiveChildEnv.PATH,
       aidenCodexRealBin: wiring.aidenCodexRealBin,
       aidenCodexShimDir,
@@ -49424,7 +49479,12 @@ async function spawnCliBody(
       // (CoCo excluded — it takes no -m). The model is sourced from the bot's
       // `model` config (editable in the dashboard), NOT baked into wrapperCli.
       if (ttadkGateway) {
-        log(`ttadk launcher: model=${(cfg.model ?? '').trim() || 'glm-5.1 (default)'} injected as -m, suppressed on underlying ${cfg.cliId}`);
+        const explicitModel = (cfg.model ?? '').trim();
+        log(explicitModel
+          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
+          : ttadkUseDefaultModelFlag
+            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
+            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
       }
       // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
       // a model/session selector at startup plus terminal quirks that fight
@@ -49986,6 +50046,7 @@ async function spawnCliBody(
         wrapperInsideSandbox: !!sandboxWrapperLaunch,
         binResolver: (b) => locateOnPath(b) ?? b,
         ttadkModel: cfg.model,
+        ttadkUseDefaultModelFlag,
       });
       capturedSpawnCommand = cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
         backendType: effectiveBackendType,

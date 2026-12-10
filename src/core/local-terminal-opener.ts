@@ -14,6 +14,8 @@ import type { CliId } from '../adapters/cli/types.js';
 import { buildWrappedLaunch, decorateResumeForWrapper, parseWrapperCli } from '../setup/cli-selection.js';
 import { buildForgeTraexLaunch, decorateResumeForCliLaunchMode, type CliLaunchMode } from './cli-launch-mode.js';
 import { stripPm2GracefulExitMarker } from '../pm2-graceful-exit.js';
+import { probeTtadkDefaultModelFlag } from '../services/ttadk-model-catalog.js';
+import { botInjectedEnv, buildSessionChildEnv, type EnvPolicy } from './env-policy.js';
 
 type LocalTerminalBackend = 'cli' | 'app';
 
@@ -45,6 +47,7 @@ interface EffectiveCliConfig {
   botReadIsolation?: boolean;
   env?: Record<string, string>;
   envUnset?: readonly string[];
+  envPolicy?: EnvPolicy;
 }
 
 function shellQuote(value: string): string {
@@ -65,7 +68,7 @@ function onPath(bin: string): boolean {
 }
 
 function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
-  let botCfg: { cliId?: CliId; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; readIsolation?: boolean; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
+  let botCfg: { cliId?: CliId; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; readIsolation?: boolean; env?: Record<string, string>; envUnset?: readonly string[]; envPolicy?: EnvPolicy } | undefined;
   try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
   const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
   const cliId = (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId;
@@ -97,6 +100,7 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
     botReadIsolation: botCfg?.readIsolation,
     env: ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env),
     envUnset: ds.initConfig?.envUnset ?? botCfg?.envUnset,
+    envPolicy: ds.initConfig?.envPolicy ?? botCfg?.envPolicy,
   };
 }
 
@@ -128,9 +132,14 @@ function commandForForgeLaunch(args: ReadonlyArray<string>): { command: string; 
   return { command: shellJoin([launch.bin, ...launch.args]), executable: launch.bin };
 }
 
-function commandForWrapperLaunch(wrapperCli: string, args: ReadonlyArray<string>, model?: string): { command: string; executable: string } {
+function commandForWrapperLaunch(
+  wrapperCli: string,
+  args: ReadonlyArray<string>,
+  model?: string,
+  ttadkUseDefaultModelFlag = false,
+): { command: string; executable: string } {
   const tokens = parseWrapperCli(wrapperCli);
-  const launch = buildWrappedLaunch(wrapperCli, args, (bin) => bin, { ttadkModel: model });
+  const launch = buildWrappedLaunch(wrapperCli, args, (bin) => bin, { ttadkModel: model, ttadkUseDefaultModelFlag });
   return {
     command: shellJoin([launch.bin, ...launch.args]),
     executable: tokens[0] ?? launch.bin,
@@ -141,7 +150,10 @@ function appleScriptString(value: string): string {
   return JSON.stringify(value);
 }
 
-export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandResult {
+export function localCliCommandForSession(
+  ds: DaemonSession,
+  runtimeDecision: { ttadkUseDefaultModelFlag?: boolean } = {},
+): LocalCliCommandResult {
   const cfg = effectiveCliConfig(ds);
   const cwd = ds.workingDir || ds.session.workingDir || ds.adoptedFrom?.cwd || homedir();
   const cd = `cd ${shellQuote(cwd)}`;
@@ -229,7 +241,10 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   if (rawResume) {
     const decorated = cfg.cliLaunchMode
       ? decorateResumeForCliLaunchMode(rawResume, cfg.cliLaunchMode)
-      : decorateResumeForWrapper(rawResume, cfg.wrapperCli, { ttadkModel: cfg.model });
+      : decorateResumeForWrapper(rawResume, cfg.wrapperCli, {
+          ttadkModel: cfg.model,
+          ttadkUseDefaultModelFlag: runtimeDecision.ttadkUseDefaultModelFlag,
+        });
     if (cfg.cliLaunchMode === 'forge-traex') {
       if (!onPath('forge')) {
         return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable: 'forge' };
@@ -259,7 +274,9 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   }
 
   if (cfg.wrapperCli?.trim()) {
-    const { command, executable } = commandForWrapperLaunch(cfg.wrapperCli, [], cfg.model);
+    const { command, executable } = commandForWrapperLaunch(
+      cfg.wrapperCli, [], cfg.model, runtimeDecision.ttadkUseDefaultModelFlag,
+    );
     if (!executable || !onPath(executable)) {
       return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable };
     }
@@ -369,9 +386,27 @@ export function localTerminalCapable(): boolean {
   return false;
 }
 
-export function openLocalTerminalForSession(ds: DaemonSession): LocalTerminalOpenResult {
-  const cfg = effectiveCliConfig(ds);
-  const resolved = localCliCommandForSession(ds);
+export async function openLocalTerminalForSession(
+  ds: DaemonSession,
+  probe: typeof probeTtadkDefaultModelFlag = probeTtadkDefaultModelFlag,
+): Promise<LocalTerminalOpenResult> {
+  const readProbeInput = () => {
+    const cfg = effectiveCliConfig(ds);
+    const env = {
+      ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset),
+      ...botInjectedEnv(cfg.env, cfg.envPolicy),
+    };
+    return { cfg, env };
+  };
+  const before = readProbeInput();
+  const probed = await probe(before.cfg.wrapperCli, before.cfg.model, before.env);
+  const after = readProbeInput();
+  const ttadkUseDefaultModelFlag = probed
+    && before.cfg.wrapperCli === after.cfg.wrapperCli
+    && before.cfg.model === after.cfg.model
+    && before.env.PATH === after.env.PATH;
+  const cfg = after.cfg;
+  const resolved = localCliCommandForSession(ds, { ttadkUseDefaultModelFlag });
   if (!resolved.ok && resolved.error === 'cli_unavailable' && isCodexFamily(cfg.cliId) && !cfg.wrapperCli?.trim()) {
     const app = openCodexApp();
     if (app.ok) return app;
