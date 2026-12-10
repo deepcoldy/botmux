@@ -2122,10 +2122,9 @@ export function BotDefaultsCard(props: {
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
           <BdTabGrid filter={filterForTab('sessions')}>
-            <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} bots={props.bots} patchBot={patchBot} putCardPref={putCardPref} active={activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('super-agent')}><SuperAgentSection bot={bot} bots={props.bots} patchBot={patchBot} active={activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
               {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
@@ -11539,8 +11538,10 @@ function summaryRange(bot: BotDefaultsRow): { limit: number; sinceHours: number 
 
 function SessionModeSection(props: {
   bot: BotDefaultsRow;
+  bots?: BotDefaultsRow[];
   patchBot: PatchBot;
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
+  active?: boolean;
 }) {
   const tr = useT();
   const [nativeRegular,setNativeRegular]=useState<'user'|'chat'>(props.bot.providerSessionMode?.regularGroupReplyMode??'user');
@@ -11550,6 +11551,34 @@ function SessionModeSection(props: {
   const [mention, setMention] = useState(mentionMode(props.bot));
   const [docMode, setDocMode] = useState(props.bot.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
   const [busy, setBusy] = useState<string | null>(null);
+  const [superAgentModeStatus, setSuperAgentModeStatus] = useState<StatusMessage>(null);
+  const superAgentEnabled = props.bot.superAgent?.enabled === true;
+  const superAgentEligible = props.bot.apiOnly !== true;
+  useEffect(() => { setSuperAgentModeStatus(null); }, [props.bot.larkAppId]);
+
+  async function switchConversationArchitecture(next: 'standard' | 'superagent'): Promise<void> {
+    if ((next === 'superagent') === superAgentEnabled) return;
+    const payload = next === 'superagent'
+      ? {
+          ...(props.bot.superAgent ?? {}),
+          enabled: true,
+          routerSessionMode: props.bot.superAgent?.routerSessionMode ?? 'unified',
+          globalScope: props.bot.superAgent?.globalScope ?? 'all_chats',
+          includeDm: props.bot.superAgent?.includeDm !== false,
+        }
+      : null;
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/super-agent`, {
+        superAgent: payload,
+      }),
+      setStatus: setSuperAgentModeStatus,
+      setBusy: on => setBusy(on ? 'superagent' : null),
+      saved: tr('botDefaults.superAgentSaved'),
+      onSaved: body => {
+        props.patchBot(props.bot.larkAppId, { superAgent: body.superAgent ?? null });
+      },
+    });
+  }
   const [p2pStatus, setP2pStatus] = useState<StatusMessage>(null);
   const [regularStatus, setRegularStatus] = useState<StatusMessage>(null);
   const [mentionStatus, setMentionStatus] = useState<StatusMessage>(null);
@@ -11726,6 +11755,77 @@ function SessionModeSection(props: {
       <h3 className="bd-section-title">{tr('botDefaults.sectionSessionMode')}</h3>
       <p className="bd-session-mode-intro">{tr('botDefaults.sessionModeIntro')}</p>
 
+      {superAgentEligible ? (
+        <div className="bd-mode-group" id={botDefaultsSectionDomId('super-agent')}>
+          <div className="bd-mode-group-head">
+            <div className="bd-mode-group-heading">
+              <h4 className="bd-mode-group-title">{tr('botDefaults.conversationArchTitle')}</h4>
+              <span className="bd-mode-group-sub">{tr('botDefaults.conversationArchSub')}</span>
+            </div>
+          </div>
+          <div className="bd-mode-opts-wrap">
+            <div
+              className="bd-mode-opt-grid"
+              role="radiogroup"
+              aria-label={tr('botDefaults.conversationArchTitle')}
+              data-input="conversationArchitecture"
+              style={{ '--bd-wide-cols': '2', '--bd-narrow-cols': '1' } as React.CSSProperties}
+            >
+              {([
+                {
+                  value: 'standard' as const,
+                  name: tr('botDefaults.conversationArchStandard'),
+                  short: tr('botDefaults.conversationArchStandardDesc'),
+                  isDefault: true,
+                },
+                {
+                  value: 'superagent' as const,
+                  name: tr('botDefaults.conversationArchSuperAgent'),
+                  short: tr('botDefaults.conversationArchSuperAgentDesc'),
+                  isDefault: false,
+                },
+              ]).map(option => {
+                const selected = option.value === (superAgentEnabled ? 'superagent' : 'standard');
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={busy === 'superagent'}
+                    className={`bd-mode-opt${selected ? ' is-selected' : ''}`}
+                    data-value={option.value}
+                    onClick={() => { void switchConversationArchitecture(option.value); }}
+                  >
+                    <span className={`bd-mode-opt-radio${selected ? ' is-on' : ''}`} aria-hidden="true" />
+                    <span className="bd-mode-opt-text">
+                      <span className="bd-mode-opt-name">
+                        {option.name}
+                      </span>
+                      <span className="bd-mode-opt-short">{option.short}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="bd-mode-group-side">
+            <StatusSpan status={superAgentModeStatus} attr={{ 'data-super-agent-mode-status': '' }} />
+          </div>
+          {superAgentEnabled ? (
+            <SuperAgentSection
+              bot={props.bot}
+              bots={props.bots}
+              patchBot={props.patchBot}
+              active={props.active}
+              embedded
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {!superAgentEnabled ? (
+        <>
       <ModeOptionGroup<'thread' | 'chat' | 'group'>
         dataInput="p2pMode"
         groupName={tr('botDefaults.groupP2p')}
@@ -11765,6 +11865,8 @@ function SessionModeSection(props: {
       >
         <div className="bd-mode-group-side"><StatusSpan status={regularStatus} attr={{ 'data-regular-group-status': '' }} /></div>
       </ModeOptionGroup>
+        </>
+      ) : null}
 
       <ModeOptionGroup
         dataInput="regularGroupMentionMode"
@@ -11994,7 +12096,7 @@ export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: Patch
 }
 
 /** Per-bot Super-Agent global router configuration section. */
-export function SuperAgentSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow[]; patchBot: PatchBot; active?: boolean }) {
+export function SuperAgentSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow[]; patchBot: PatchBot; active?: boolean; embedded?: boolean }) {
   const tr = useT();
   const appId = props.bot.larkAppId;
   const current = props.bot.superAgent ?? null;
@@ -12130,17 +12232,21 @@ export function SuperAgentSection(props: { bot: BotDefaultsRow; bots?: BotDefaul
   }
 
   return (
-    <section className="bd-section bd-tr-section" aria-busy={busy} data-super-agent-section>
-      <h3 className="bd-section-title">{tr('botDefaults.sectionSuperAgent')}</h3>
-      <ToggleRow
-        checked={current?.enabled === true}
-        disabled={busy || ineligible}
-        dataAction="toggle-super-agent"
-        title={tr('botDefaults.superAgentEnabled')}
-        help={tr('botDefaults.superAgentEnabledHelp')}
-        onChange={checked => { void saveEnabled(checked); }}
-      />
-      <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-super-agent-status': '' }} /></div>
+    <section className={props.embedded ? 'bd-tr-section' : 'bd-section bd-tr-section'} aria-busy={busy} data-super-agent-section>
+      {!props.embedded ? (
+        <>
+          <h3 className="bd-section-title">{tr('botDefaults.sectionSuperAgent')}</h3>
+          <ToggleRow
+            checked={current?.enabled === true}
+            disabled={busy || ineligible}
+            dataAction="toggle-super-agent"
+            title={tr('botDefaults.superAgentEnabled')}
+            help={tr('botDefaults.superAgentEnabledHelp')}
+            onChange={checked => { void saveEnabled(checked); }}
+          />
+          <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-super-agent-status': '' }} /></div>
+        </>
+      ) : null}
 
       {!ineligible ? (
         <div className="bd-tr-profile-fields">
