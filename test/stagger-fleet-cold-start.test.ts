@@ -1,8 +1,9 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { FleetSupervisor, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
+import { FleetSupervisor, pidAlive, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
 import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
 import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import {
@@ -504,6 +505,67 @@ describe('fleet cold-start staggering', () => {
       process.removeListener('SIGHUP', onHup);
     }
   });
+
+  it.each(['stopped', 'errored'] as const)(
+    'keeps a live pid on a legacy %s row so orphan reclaim replaces it instead of double-spawning (#4996 R1)',
+    async (legacyStatus) => {
+      const configDir = dirname(fleetStatePath());
+      mkdirSync(configDir, { recursive: true });
+      const appId = `cli_claim_livepid_${legacyStatus}`;
+      const holdScript = join(configDir, `hold-${legacyStatus}.cjs`);
+      writeFileSync(holdScript, 'setInterval(() => {}, 1000);\n');
+      writeFileSync(join(configDir, 'bots.json'), JSON.stringify([
+        { name: `livepid-${legacyStatus}`, larkAppId: appId },
+      ]));
+      writeFileSync(fleetCommandPath(), JSON.stringify({ commands: [] }));
+      const resolved = resolveFleetBotByAppId(appId)!;
+      const targetName = resolved.name;
+
+      // A legacy/partial row whose recorded pid is STILL a live process.
+      const original = spawn(process.execPath, [holdScript], { stdio: 'ignore' });
+      const originalPid = original.pid!;
+      try {
+        await waitFor(() => pidAlive(originalPid), 3000);
+        const nowIso = new Date().toISOString();
+        writeFleetState(fleetStatePath(), {
+          supervisorPid: 0,
+          supervisorStartedAt: nowIso,
+          procs: [{
+            name: targetName, appId, pid: originalPid, generation: 1,
+            status: legacyStatus, restarts: 0, startedAt: nowIso,
+          }],
+        });
+        const spec: FleetBotSpec = {
+          name: targetName, appId, botIndex: resolved.botIndex,
+          external: { command: process.execPath, args: [holdScript] },
+        };
+        const sup = new FleetSupervisor({
+          statePath: fleetStatePath(),
+          distDir: join(configDir, 'dist'),
+          daemonEnv: {},
+          cwd: configDir,
+          log: () => {},
+        });
+        supervisors.push(sup);
+
+        sup.start([spec]);
+
+        // The recorded live process must be reclaimed (SIGTERM), not left
+        // running next to a freshly spawned replacement.
+        const reclaimed = await waitFor(() => !pidAlive(originalPid), 6000);
+        expect(reclaimed).toBe(true);
+        const replaced = await waitFor(() => {
+          const p = readFleetState(fleetStatePath())?.procs.find((x) => x.name === targetName);
+          return p?.status === 'online' && (p.pid ?? 0) > 1 && p.pid !== originalPid;
+        }, 6000);
+        expect(replaced).toBe(true);
+      } finally {
+        try { if (pidAlive(originalPid)) process.kill(originalPid, 'SIGKILL'); } catch { /* already gone */ }
+        original.kill('SIGKILL');
+      }
+    },
+    20000,
+  );
 });
 
 function readMarkerLines(path: string): number {

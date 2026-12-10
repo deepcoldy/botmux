@@ -514,10 +514,10 @@ export class FleetSupervisor {
       || this.knownSpecs.get(proc.name);
   }
 
-  private stopUnowned(proc: FleetProcState, spec: FleetBotSpec, retireOnly = false): Promise<void> {
+  private stopUnowned(proc: FleetProcState, spec: FleetBotSpec, retireOnly = false, explicitStop = false): Promise<void> {
     const pending = this.orphanStops.get(proc.name);
     if (pending) return pending;
-    const stop = this.retireUnowned(proc, spec, retireOnly).catch(error => {
+    const stop = this.retireUnowned(proc, spec, retireOnly, explicitStop).catch(error => {
       this.log(`${error.message}; leaving this member untouched`);
       throw error;
     }).finally(() => this.orphanStops.delete(proc.name));
@@ -525,7 +525,12 @@ export class FleetSupervisor {
     return stop;
   }
 
-  private async retireUnowned(proc: FleetProcState, spec: FleetBotSpec, retireOnly: boolean): Promise<void> {
+  private async retireUnowned(
+    proc: FleetProcState,
+    spec: FleetBotSpec,
+    retireOnly: boolean,
+    explicitStop = false,
+  ): Promise<void> {
     const runtime = this.opts.processIdentityRuntime ?? fleetProcessIdentityRuntime;
     // This PID is still addressable, but it is not an owned, healthy daemon.
     // Keep that distinction durable across a second supervisor crash.
@@ -565,15 +570,23 @@ export class FleetSupervisor {
     mutateFleetState(this.opts.statePath, cur => {
       const row = cur.procs.find(p => p.name === proc.name && p.pid === proc.pid && p.generation === proc.generation);
       if (row) {
-        // A configured member is respawned by this same start() pass, so keep it
-        // 'launching' rather than flashing 'stopped' before the spawn; a
-        // concurrent stop-bot must enqueue instead of short-circuiting (#4865).
-        // Explicit stopOneBot callers authoritatively write 'stopped' right
-        // after this await. Unconfigured rows are retired and dropped.
         const namedSpec = this.knownSpecs.has(row.name);
-        row.status = statusForDeadProcAtStart(namedSpec);
+        if (explicitStop) {
+          // An operator stop is the authoritative terminal intent: persist
+          // 'stopped' in this same completion write. Relying on a second write
+          // from stopOneBot would leave a false 'launching' if that write fails
+          // after the process is gone and its timer was cancelled (#4996 R2).
+          row.status = 'stopped';
+        } else {
+          // A start() reconciliation is about to respawn a configured member, so
+          // keep it 'launching' rather than flashing 'stopped' before spawn; a
+          // concurrent stop-bot must enqueue instead of short-circuiting (#4865).
+          row.status = statusForDeadProcAtStart(namedSpec);
+        }
         row.pid = 0;
-        if (!namedSpec) cur.procs = cur.procs.filter(p => p !== row);
+        // Unconfigured rows are retired and dropped only on the start path; an
+        // explicit stop keeps the row as a durable stopped record.
+        if (!namedSpec && !explicitStop) cur.procs = cur.procs.filter(p => p !== row);
       }
       return cur;
     });
@@ -648,8 +661,14 @@ export class FleetSupervisor {
           cur.procs.push({ ...freshProc(name, spec.appId, 0, nowIso), status: 'launching' });
         } else if (existing.status === 'stopped' || existing.status === 'errored') {
           existing.appId = spec.appId;
-          existing.pid = 0;
           existing.status = 'launching';
+          // A legacy/partial stopped|errored row can still carry a LIVE pid.
+          // Keep it until the identity/liveness pass proves death or completes
+          // retirement: zeroing it here would hide the process from the orphan
+          // scan and from spawnBot's unowned-live guard, so a replacement would
+          // run alongside the original (#4996 review P2-1). Only normalize an
+          // already-absent/non-positive pid to 0.
+          if (!(Number.isSafeInteger(existing.pid) && existing.pid > 1)) existing.pid = 0;
         }
       }
       return cur;
@@ -746,7 +765,7 @@ export class FleetSupervisor {
       if (proc && proc.pid > 1) {
         const spec = this.specForProc(proc);
         if (!spec) throw new Error(`fleet: unknown unowned member ${name}`);
-        await this.stopUnowned(proc, spec);
+        await this.stopUnowned(proc, spec, false, true);
       }
       // Nothing live to signal (already down, or mid-backoff we just cancelled).
       // Reflect stopped in state so status is truthful and no restart is pending.
