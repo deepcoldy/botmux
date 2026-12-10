@@ -13,7 +13,7 @@ import {
 } from './state.js';
 import { checkDaemonLiveness, isPidAlive, readDaemonDescriptors } from './liveness.js';
 import { BUGFIX_INCIDENT_PATH, BUGFIX_LOG_TAG, BUGFIX_PING_PATH, type BugfixIncident } from './protocol.js';
-import { restartAutoAllowed } from './remediation-policy.js';
+import { restartAutoAllowed, RestartNotAllowedError } from './remediation-policy.js';
 import type { BugfixBotGlobalConfig } from '../../global-config.js';
 
 const DAEMON_ERR_LOG = /^daemon-(\d+)-err\.log$/;
@@ -30,8 +30,10 @@ export interface SupervisorBugfixOptions {
   logDir: string;
   dataDir: string;
   log: (message: string) => void;
-  /** Restart one bot daemon through the supervisor's own serialized fleet ops. */
-  restartBot?: (botAppId: string) => Promise<void>;
+  /** Restart one bot daemon through the supervisor's serialized fleet ops.
+   *  The implementation must call `assertAutoAllowed` again inside its
+   *  exclusive callback, immediately before issuing the stop/start commands. */
+  restartBot?: (botAppId: string, assertAutoAllowed: () => void) => Promise<void>;
 }
 
 export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions): Promise<BugfixWatcher> {
@@ -136,13 +138,16 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
     ...(opts.restartBot ? {
       remediation: {
         restartBot: async botAppId => {
-          // Fast-path re-check before queueing; index-supervisor re-checks again
-          // inside the serialized callback so a toggle during the queue wait
-          // is still honored.
-          if (!restartAutoAllowed(readConfig()?.autoRemediation)) {
-            throw new Error('自动重启未开启或已被关闭，未执行重启');
-          }
-          await opts.restartBot!(botAppId);
+          const assertAutoAllowed = () => {
+            if (!restartAutoAllowed(readConfig()?.autoRemediation)) {
+              throw new RestartNotAllowedError('自动重启未开启或已被关闭，未执行重启');
+            }
+          };
+          // Fast-path check before queueing. index-supervisor invokes the same
+          // assertion again inside the serialized callback so a toggle during
+          // the queue wait is still honored.
+          assertAutoAllowed();
+          await opts.restartBot!(botAppId, assertAutoAllowed);
         },
         runCodeFix: async (incident, signal) => {
           const config = readConfig()?.autoRemediation?.codeFix;

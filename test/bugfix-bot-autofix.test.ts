@@ -348,6 +348,15 @@ describe('remediator: actions, verification and circuit breakers', () => {
     expect(h.remediator.poll(h.state, [], h.now())[0]!.result).toMatchObject({ outcome: 'escalated' });
   });
 
+  it('retains the breaker record for a non-authorization restart failure', async () => {
+    const h = setup(async () => { throw new Error('drain failed after dispatch'); });
+    h.remediator.start(h.state, { action: 'restart_bot', reason: '' }, stalled(), 'sig', h.now());
+    await h.remediator.settle();
+    // Unlike a pre-execution authorization veto, this failure may follow real
+    // stop/start side effects and must still consume circuit-breaker budget.
+    expect(h.state.restarts).toHaveLength(1);
+  });
+
   it('trips the per-bot breaker: a bot that keeps stalling goes to a human', () => {
     const h = setup();
     for (let i = 0; i < DEFAULT_REMEDIATOR_LIMITS.maxRestartsPerBotWindow; i += 1) {

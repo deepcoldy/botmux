@@ -3,7 +3,7 @@
 // per incident. All bookkeeping lives in the watcher's persisted state so a
 // supervisor restart neither repeats an action nor loses its report.
 import type { BugfixCategory, BugfixIncident, BugfixRemediation } from './protocol.js';
-import type { RemediationPlan } from './remediation-policy.js';
+import { RestartNotAllowedError, type RemediationPlan } from './remediation-policy.js';
 import type { CodeFixResult } from './code-fix/pipeline.js';
 import type { DaemonDescriptorSnapshot } from './liveness.js';
 
@@ -115,7 +115,8 @@ export class Remediator {
       if (perBot >= this.limits.maxRestartsPerBotWindow || perHour >= this.limits.maxRestartsPerHour) {
         return { started: false, remediation: human('restart_bot', `自动重启已触发熔断（该 Bot ${perBot} 次 / 本小时 ${perHour} 次），重复卡死说明重启不能解决问题。`, '保留现场，查看该 daemon 的日志与 CPU 占用后处理。') };
       }
-      state.restarts.push({ botAppId: bot, at: now });
+      const restartRecord = { botAppId: bot, at: now };
+      state.restarts.push(restartRecord);
       const task: RemediationTask = { id, signature, category: incident.category, action: 'restart_bot', status: 'running', startedAt: now, botAppId: bot, incident };
       state.tasks[id] = task;
       this.track(id, this.deps.restartBot(bot).then(() => {
@@ -123,6 +124,14 @@ export class Remediator {
         task.restartedAt = this.deps.now();
         task.verifyUntil = task.restartedAt + this.limits.restartVerifyMs;
       }, error => {
+        if (error instanceof RestartNotAllowedError) {
+          // This structured rejection comes only from the pre-execution guard:
+          // no stop/start was issued, so the pre-allocated breaker record must
+          // not consume the bot's budget. Timeouts and other failures may have
+          // reached the daemon and deliberately retain their record.
+          const index = state.restarts.indexOf(restartRecord);
+          if (index >= 0) state.restarts.splice(index, 1);
+        }
         task.status = 'done';
         task.result = human('restart_bot', `自动重启失败：${error instanceof Error ? error.message : String(error)}`, '手动执行 stop-bot / start-bot。', 'escalated');
       }));

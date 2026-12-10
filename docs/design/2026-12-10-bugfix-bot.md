@@ -110,7 +110,8 @@ botmux bugfix-bot disable
 
 ### 重启的保护
 
-- 经 supervisor 自身的 fleet 操作队列执行 stop-bot 再 start-bot，与 SIGHUP 命令队列串行，不会和人工的 start/stop 交错。
+- 经 supervisor 自身的 fleet 操作队列执行 stop-bot 再 start-bot，与 SIGHUP 命令队列串行，不会和人工的 start/stop 交错。排队等待期间也会响应 `auto off`：授权复查位于串行回调内部，真正下发 stop/start 前再读一次配置。执行前被否决的任务不消耗重启熔断次数；已下发后的失败或超时仍计入。
+- 真实 drain 开始后 120 秒仍未完成时，只结束 watcher 的调用方等待并转人工；fleet 队列仍等待底层 drain 真正结束，后续操作不得与这个尚未结束的 stop/start 序列交叠。
 - 熔断：同一 Bot 6 小时内最多自动重启 2 次，全机每小时最多 3 次。超过即转人工，因为反复卡死说明重启解决不了问题。
 - 重启进行中的 Bot 不再被存活探测重复判定。supervisor 在任务进行中重启时，任务标记为中断并转人工，不静默丢弃。
 

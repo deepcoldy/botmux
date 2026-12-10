@@ -210,27 +210,40 @@ async function main(): Promise<void> {
   if (process.env.BOTMUX_BUGFIX_BOT !== '0') {
     try {
       const { startSupervisorBugfixWatcher } = await import('./services/bugfix-bot/supervisor.js');
-      const restartBot = (appId: string) => exclusive(async () => {
-        const bot = resolveFleetBots().find(candidate => candidate.appId === appId);
-        if (!bot) throw new Error(`bot ${appId} is not in the fleet`);
-        const at = new Date().toISOString();
-        const base = { name: bot.name, appId: bot.appId, botIndex: bot.botIndex, at };
-        logger.info(`[supervisor] [bugfix-bot] restarting stalled ${bot.name}`);
-        // Bounded: a hung stop must not hold the fleet queue (and every
-        // operator start-bot / stop-bot behind it) forever.
+      const restartBot = async (appId: string, assertAutoAllowed: () => void): Promise<void> => {
         let timer: NodeJS.Timeout | undefined;
+        let armTimeout!: () => void;
+        const timeout = new Promise<never>((_, reject) => {
+          armTimeout = () => {
+            timer = setTimeout(() => reject(new Error('restart timed out after 120s')), 120_000);
+          };
+        });
+        const run = exclusive(async () => {
+          // This is deliberately inside the exclusive callback: an `auto off`
+          // while waiting behind another fleet operation must veto the restart.
+          assertAutoAllowed();
+          const bot = resolveFleetBots().find(candidate => candidate.appId === appId);
+          if (!bot) throw new Error(`bot ${appId} is not in the fleet`);
+          const at = new Date().toISOString();
+          const base = { name: bot.name, appId: bot.appId, botIndex: bot.botIndex, at };
+          logger.info(`[supervisor] [bugfix-bot] restarting stalled ${bot.name}`);
+          const commands = [
+            { ...base, id: `bugfix-stop-${Date.now()}`, op: 'stop-bot' },
+            { ...base, id: `bugfix-start-${Date.now()}`, op: 'start-bot' },
+          ] as const;
+          const draining = supervisor.drainCommands(commands);
+          armTimeout();
+          await draining;
+        });
         try {
-          await Promise.race([
-            supervisor.drainCommands([
-              { ...base, id: `bugfix-stop-${Date.now()}`, op: 'stop-bot' },
-              { ...base, id: `bugfix-start-${Date.now()}`, op: 'start-bot' },
-            ]),
-            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('restart timed out after 120s')), 120_000); }),
-          ]);
+          // Bound only the caller's wait after the real drain starts. `run`
+          // remains in fleetOps until drainCommands actually settles, so a
+          // timeout cannot let the next fleet mutation interleave with it.
+          await Promise.race([run, timeout]);
         } finally {
           if (timer) clearTimeout(timer);
         }
-      });
+      };
       const watcher = await startSupervisorBugfixWatcher({ logDir: fleetLogDir(), dataDir: resolveBotmuxDataDir(), log, restartBot });
       if (shuttingDown) await watcher.stop();
       else bugfixWatcher = watcher;

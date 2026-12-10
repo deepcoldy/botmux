@@ -63,6 +63,16 @@ export function restartAutoAllowed(config: BugfixAutoRemediationConfig | undefin
   return config?.enabled === true && config.restartStalledDaemon !== false;
 }
 
+/** The serialized execution point rejected a restart before any stop/start
+ *  command was issued. Remediator uses this type (not error text) to roll back
+ *  the pre-allocated circuit-breaker ledger entry. */
+export class RestartNotAllowedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RestartNotAllowedError';
+  }
+}
+
 export function planRemediation(input: {
   category: BugfixCategory;
   samples: readonly string[];
