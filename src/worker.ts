@@ -4446,9 +4446,10 @@ let traexFirstInputAdmissionPending = false;
 let traexStartupRendererWebInputGeneration = -1;
 let traexStartupRendererScreenRevision = -1;
 let traexStartupRendererDrain: object | undefined;
-/** Some write of this generation was positively submitted (sync or deferred
- * recheck): thread initialization is proven, so the first-write lease ends at
- * its next passing admission instead of outliving the first input. */
+/** Some input of this generation was positively submitted (sync or deferred
+ * recheck), or a completed native turn proved its manual submission. Thread
+ * initialization is proven, so the first-write lease ends at its next passing
+ * admission instead of outliving the first input. */
 let traexFirstSubmitConfirmed = false;
 let traexStartupWebRecheck: ReturnType<typeof setTimeout> | undefined;
 let traexControlWriteRevision = 0;
@@ -25701,6 +25702,22 @@ function codexBridgeIngest(opts: {
     && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
     idleDetector?.noteTranscriptTerminal();
   }
+  // A completed native turn (including one typed manually into the Web
+  // terminal) proves this generation's thread is initialized. Retire only the
+  // TraeX startup-input admission here; the external-idle path still has to
+  // verify the post-terminal composer and every ordinary input owner before it
+  // publishes prompt-ready or flushes the queue. A source=external label alone
+  // carries no such proof and never reaches this branch.
+  if (traexLifecycle?.completed && !traexNativeContinuationOpen
+    && (traexNativeStartupInputPending || traexFirstInputAdmissionPending)) {
+    traexNativeStartupInputPending = false;
+    traexFirstInputAdmissionPending = false;
+    // The native terminal also proves that turn's input was really submitted,
+    // including when a human rather than this worker wrote it.
+    traexFirstSubmitConfirmed = true;
+    traexNativeViewportRefresh.stop();
+    log('TraeX native turn completed; releasing startup input admission');
+  }
   // TRAE's terminal and Pi's completed answer can precede an idle viewport.
   // A Pi run may continue with queued work; deliver its ready FIFO prefix
   // without releasing input or settling a held provider failure.
@@ -28639,7 +28656,16 @@ async function probeAndPublishTraexNativeViewport(opts: {
     }
 
     const fenceArmed = Boolean(traexNativeStartupInputPending || traexFirstInputAdmissionPending);
-    if (!adapter?.startupReadyFromHistory?.(rawNative)) {
+    // A custom statusline is deliberately unknown to the adapter's broad
+    // screen-only predicate. While the startup fence is armed, the dedicated
+    // predicate below is the authority: it admits that unknown footer only
+    // alongside a current native idle/done report and an empty ruled composer.
+    // Do not let the broad predicate veto the native capture before that check.
+    const nativeIdleAllowsUnknownFooter = (): boolean => {
+      const state = idleDetector?.lastProgramStatusReport?.();
+      return fenceArmed && (state === 'idle' || state === 'done');
+    };
+    if (!nativeIdleAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(rawNative)) {
       clearOwnedEvidence();
       return null;
     }
@@ -28671,7 +28697,7 @@ async function probeAndPublishTraexNativeViewport(opts: {
       }
     }
 
-    if (!adapter?.startupReadyFromHistory?.(staged.formattedScreen)) {
+    if (!nativeIdleAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(staged.formattedScreen)) {
       clearOwnedEvidence();
       return null;
     }
@@ -28845,18 +28871,23 @@ function scheduleTraexFirstPromptReadiness(observedBackend: SessionBackend): voi
 }
 
 /**
- * Phase-2 on-demand native viewport refresh: if first-prompt readiness already
- * cleared (`awaitingFirstPrompt === false`) while `traexFirstInputAdmissionPending`
- * is still armed (e.g. empty-queue recovery followed by a harmless redraw, a
- * human Web-terminal turn, or a confirmed first write whose Web-epoch lease
- * still needs a passing admission to retire), re-capture and re-stage the
- * native viewport instead of stranding pending inputs or prompt readiness.
+ * Phase-2 on-demand native viewport refresh: after the first-prompt deadline,
+ * or after first-prompt readiness has cleared while
+ * `traexFirstInputAdmissionPending` is still armed (e.g. empty-queue recovery
+ * followed by a harmless redraw, a human Web-terminal turn, or a confirmed first
+ * write whose Web-epoch lease still needs a passing admission to retire),
+ * re-capture and re-stage the native viewport instead of stranding pending inputs
+ * or prompt readiness. In particular, after the deadline this path must not wait
+ * for `awaitingFirstPrompt === false`: that transition may itself depend on this
+ * refresh supplying the first valid native evidence.
  */
 function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boolean } = {}): void {
   const needsWork = hasPendingInputForFlush() || (opts.forPromptReady === true && !isPromptReady);
   if (lastInitConfig?.cliId !== 'traex'
     || !backendScreenEvidenceIsAuthoritativeForMutation()
-    || awaitingFirstPrompt !== false
+    // Before the deadline the Phase-1 startup poller already owns sampling.
+    // Afterwards this refresh must be independent of the awaiting flag.
+    || (awaitingFirstPrompt !== false && Date.now() < traexFirstPromptDeadlineAt)
     || !traexFirstInputAdmissionPending
     || closeRequested === true
     || cliRestartInProgress
@@ -28872,7 +28903,7 @@ function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boo
   const detector = idleDetector;
   const generation = cliSpawnGeneration;
   const lifetime = currentTraexCliLifetimeNonce();
-  const stillNeeded = (): boolean => awaitingFirstPrompt === false
+  const stillNeeded = (): boolean => (awaitingFirstPrompt === false || Date.now() >= traexFirstPromptDeadlineAt)
     && traexFirstInputAdmissionPending
     && closeRequested !== true
     && backend === observedBackend
@@ -28931,6 +28962,11 @@ function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boo
 function traexFirstPromptViewportRejects(): boolean {
   if (lastInitConfig?.cliId !== 'traex' || !awaitingFirstPrompt
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return false;
+  // Once a positively submitted first input (or a completed manual native turn)
+  // has retired both startup fences, do not reapply the screen-only custom
+  // footer veto to the ready edge that evidence just unlocked. Lifecycle,
+  // post-terminal composer and blocking-owner gates still run below the caller.
+  if (traexFirstSubmitConfirmed && !traexNativeStartupInputPending && !traexFirstInputAdmissionPending) return false;
   if (!idleDetector?.isReadyEvidenceWeak()) return false;
   // TraeX itself last reported idle over OSC 7501 (0.214.1+, parsed only on
   // a version-gated launch). The predicate below only knows the footer shapes
