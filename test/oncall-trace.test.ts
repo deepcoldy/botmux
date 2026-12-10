@@ -2262,6 +2262,36 @@ it('#4810 R7: forged glued END cannot close, arbitrary lead glue recognized, com
   expect(encoded).not.toContain('secret');
 });
 
+it('#4810 R8: prefix-glued END, one/two-dash declarations and request* compact SID keys', () => {
+  // A non-space char directly before the lead dash run makes the END malformed;
+  // it must not close the real block and leak material after it.
+  for (const prefix of ['X', '_', '2', '!', ' ']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nBEFORE\n${prefix}-----END PRIVATE KEY-----\nAFTER-${prefix}\n-----END PRIVATE KEY-----`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('BEFORE');
+    expect(out).not.toContain(`AFTER-${prefix}`);
+  }
+  // One/two-dash explicit PRIVATE KEY declarations still enter fail-closed.
+  expect(scrubTraceArtifactText('--BEGIN PRIVATE KEY--\nSECRET-TWO\n--END PRIVATE KEY--')).not.toContain('SECRET-TWO');
+  expect(scrubTraceArtifactText('-BEGIN PRIVATE KEY-\nSECRET-ONE\n-END PRIVATE KEY-')).not.toContain('SECRET-ONE');
+
+  // Compact request-prefixed session/SID compounds classify (raw + structured),
+  // while the embedded-morpheme negatives stay non-secret.
+  for (const key of ['requestsessionid', 'REQUESTSESSIONID', 'requestsessionids', 'requestsid', 'REQUESTSID']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  for (const key of ['obsessionid', 'nonsessionids', 'resid']) {
+    expect(isTraceSecretKey(key)).toBe(false);
+  }
+  expect(scrubTraceArtifactText('requestsessionid=OPAQUE-SECRET')).toBe('requestsessionid=<redacted>');
+  const enc = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r8' },
+    { input: { requestsessionid: 'OPAQUE-SECRET', requestsid: 'OPAQUE-SID' } },
+  );
+  expect(enc).not.toContain('OPAQUE-SECRET');
+  expect(enc).not.toContain('OPAQUE-SID');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

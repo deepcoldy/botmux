@@ -93,10 +93,16 @@ function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boo
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
   }
-  // Whole-token compact session form (`sessionid`, `sessionids`) that the
-  // segment tokenizer keeps as one part; anchored so `obsessionid` does not
-  // match. Bare `sid`/`sids` are handled by the exact segment check above.
-  return /^sessionids?$/.test(key.toLowerCase().replace(/[-_\s]+/g, ''));
+  // Compact all-lowercase compounds (`requestsessionid`, `requestsid`,
+  // `sessionids`): the credential morpheme is a suffix. This is boundary-aware
+  // by anchoring at the end and exempting the known words where the morpheme is
+  // bound inside an unrelated word (`obsession`/`non`/`resid`).
+  const c = key.toLowerCase().replace(/[-_\s]+/g, '');
+  let m = c.match(/^(.*?)sessionids?$/);
+  if (m) return m[1] !== 'ob' && m[1] !== 'non';
+  m = c.match(/^(.*?)sids?$/);
+  if (m) return m[1] !== 're'; // `resid` is not a session/SID key
+  return false;
 }
 
 /** Whether an unquoted value may itself contain separator-delimited items
@@ -346,16 +352,40 @@ function parsePemMarker(
     else hi = mid;
   }
   const lead = lo > 0 ? dashRuns[lo - 1] : undefined;
-  if (!lead) return null;
-  const [leadStart, leadEnd] = lead;
-  if (kwStart - leadEnd > 0 && /[\r\n]/.test(text.slice(leadEnd, kwStart))) return null; // different line
-  const leadGlue = text.slice(leadEnd, kwStart);
-  const leadDashes = leadEnd - leadStart;
-  if (leadDashes < 3) return null; // prose keyword, not a marker
-  // Strict PEM has the keyword directly after the dash run. Any lead glue
-  // (`X`/`_`/`2`/`!`/letters, even a space) makes the header malformed, so a
-  // forged `-----XEND` or `----- END` cannot close a real block as canonical.
-  const leadCanonical = leadGlue.length === 0;
+  let leadStart: number;
+  let leadEnd: number;
+  let leadDashes: number;
+  let leadGlue: string;
+  if (lead) {
+    [leadStart, leadEnd] = lead;
+    if (kwStart - leadEnd > 0 && /[\r\n]/.test(text.slice(leadEnd, kwStart))) return null; // different line
+    leadGlue = text.slice(leadEnd, kwStart);
+    leadDashes = leadEnd - leadStart;
+  } else {
+    // No >=3 run: tolerate one/two-dash malformed declarations (`--BEGIN`,
+    // `-BEGIN`) by counting the dash run immediately preceding the keyword.
+    let s = kwStart;
+    while (s > 0 && text[s - 1] === '-') s--;
+    leadDashes = kwStart - s;
+    if (leadDashes < 1) return null; // prose keyword, not a marker
+    leadStart = s;
+    leadEnd = kwStart;
+    leadGlue = '';
+  }
+  if (leadDashes < 3) {
+    // Short dash runs are never canonical but an explicit PRIVATE KEY
+    // declaration still enters the fail-closed path via canonical=false.
+  }
+  // Strict PEM has the keyword directly after the dash run, and the dash run
+  // directly after line-start/whitespace. Any glue on either side (`X-----END`,
+  // `-----XEND`, `----- END`) makes the header malformed.
+  const leadGlueNonEmpty = leadGlue.length > 0;
+  // Strict PEM headers start at column 0. Any character directly before the
+  // lead dash run that is not a line start (a glued `X`/`_`/digit/`!` or even
+  // an indentation space) makes the marker malformed so it cannot forge a close.
+  const prefixGlue = leadStart > 0
+    && text[leadStart - 1] !== '\n' && text[leadStart - 1] !== '\r';
+  const leadCanonical = leadDashes === 5 && !leadGlueNonEmpty && !prefixGlue;
 
   // Label runs from after the keyword to the closing dash run. A dash run
   // directly followed by a label character is an intra-label hyphen (e.g.
