@@ -19,6 +19,11 @@ describe('cliIdFromCommArgv', () => {
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
     expect(cliIdFromCommArgv('node', ['node', '--max-old-space-size=4096', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'], 'codex')).toBeUndefined();
+    // Node 24 reports the main thread as MainThread while argv[0] is node.
+    expect(cliIdFromCommArgv('MainThread', ['node', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['/usr/local/bin/node', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['node', '--max-old-space-size=4096', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['node', '/srv/unrelated.js', 'agy-real'])).toBeUndefined();
     // agy-real 仅允许出现在受限可执行槽位，绝不能因无关脚本的普通参数误入 /adopt
     expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', 'agy-real'], 'antigravity')).toBeUndefined();
     expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', '/tmp/agy-real'], 'antigravity')).toBeUndefined();

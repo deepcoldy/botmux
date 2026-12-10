@@ -340,9 +340,18 @@ function isAntigravityRealExecutable(arg: string): boolean {
 }
 
 function hasAntigravityRealExecutableArgv(comm: string, argv: string[]): boolean {
-  // MainThread 是 Linux 上 Cursor 原生进程的线程名，不是脚本解释器，不在此处按脚本槽位抢判 agy-real。
-  if (comm === 'MainThread') return false;
+  // Node 24 names its main thread MainThread even when argv[0] is node.
+  // Native Cursor processes can use the same comm with a non-interpreter
+  // argv[0]; keep those out of the script-slot path.
+  if (comm === 'MainThread' && !isInterpreterExecutableArgv0(argv[0])) return false;
   return processExecutableArgvSlots(comm, argv).some(isAntigravityRealExecutable);
+}
+
+function isInterpreterExecutableArgv0(argv0: string | undefined): boolean {
+  if (!argv0) return false;
+  const executable = executableBasename(argv0);
+  if (!executable || executable === 'MainThread') return false;
+  return wrapperGenericLauncherComm(executable) !== undefined;
 }
 
 export function cliIdForComm(
