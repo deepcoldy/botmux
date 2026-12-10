@@ -20,6 +20,7 @@ import {
   traexModelProgressVisible,
   traexQueuedTypeAheadVisible,
 } from '../src/adapters/cli/traex.js';
+import type { WriteInputContext } from '../src/adapters/cli/types.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
@@ -627,7 +628,19 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     detector.adoptPromptReady();
     scope.isPromptReady = true;
 
-    scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    scope.cliAdapter.writeInput = vi.fn(async (
+      _be: unknown,
+      _content: string,
+      context?: WriteInputContext,
+    ) => {
+      context?.submitGuard?.beforeWrite?.();
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'beforeSubmit veto',
+      };
+      return { submitted: true };
+    });
 
     return {
       ...h,
@@ -924,6 +937,7 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
       traexNativeStartupInputPending: true,
       traexFirstInputAdmissionPending: true,
       traexFirstSubmitConfirmed: false,
+      traexNativeStartupTurnCompleted: false,
       traexNativeStartupHoldLogged: false,
       traexFirstPromptDeadlineAt: Date.now() - 1,
       traexStartupRendererWebInputGeneration: -1,

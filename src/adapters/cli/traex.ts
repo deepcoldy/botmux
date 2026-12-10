@@ -481,9 +481,12 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
+    writeInputDefersPreparation: true,
+
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       if (traexTerminalInputBlocked(pty)) return {
         submitted: false,
+        submissionDisposition: 'untouched',
         failureReason: 'TRAE native status query did not finish. Close the status page or clear its remaining command in the terminal before sending another task; no task was pasted.',
       };
       // /model is a native menu, not a model turn. Pasting a question into it
@@ -492,8 +495,20 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       // Cancel only these known settings pages, then prove an empty composer
       // before writing any user text. Never select a model with submit retries.
       const pickerFailure = await dismissTraexModelPicker(pty);
-      if (pickerFailure) return { submitted: false, failureReason: pickerFailure };
+      if (pickerFailure) return {
+        submitted: false,
+        submissionDisposition: 'untouched',
+        failureReason: pickerFailure,
+      };
       context?.submitGuard?.beforeWrite?.();
+      // The picker capture above may await while a human takes the composer.
+      // Commit worker turn/queue ownership only at this final pre-paste edge;
+      // a veto must leave the exact pending item untouched and retryable.
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched',
+        failureReason: 'TRAE input ownership changed before submission; the message remains queued.',
+      };
       // Same bracketed-paste strategy as the Codex adapter: multi-line user
       // messages must not be split into separate turns by embedded \n.
       // A boolean false from sendSpecialKeys (e.g. tmux send-keys timing out

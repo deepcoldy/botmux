@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import type { WriteInputContext } from '../src/adapters/cli/types.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { HcBackend } from '../src/adapters/backend/hc-backend.js';
@@ -406,7 +407,13 @@ function createFullTraexColdResumeHarness(opts: {
     ...realAdapter,
     startupReadyFromHistory: (screen: string) => traexRestoredComposerReady(screen, { resumedSession: true }),
     settleInputBox: undefined,
-    writeInput: vi.fn(async (_be: unknown, content: string) => {
+    writeInput: vi.fn(async (_be: unknown, content: string, context?: WriteInputContext) => {
+      context?.submitGuard?.beforeWrite?.();
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'beforeSubmit veto',
+      };
       const idx = submittedWrites.length;
       submittedWrites.push(content);
       if (opts.submitResult) return opts.submitResult(content, idx);
@@ -486,6 +493,7 @@ function createFullTraexColdResumeHarness(opts: {
     traexNativeStartupInputPending: true,
     traexFirstInputAdmissionPending: true,
     traexFirstSubmitConfirmed: false,
+    traexNativeStartupTurnCompleted: false,
     traexNativeStartupHoldLogged: false,
     traexFirstPromptDeadlineAt: Date.now() + 90_000,
     traexStartupRendererWebInputGeneration: -1,
@@ -712,6 +720,7 @@ function createFullTraexColdResumeHarness(opts: {
     scope.traexNativeStartupInputPending = false;
     scope.traexFirstInputAdmissionPending = false;
     scope.traexFirstSubmitConfirmed = false;
+    scope.traexNativeStartupTurnCompleted = false;
     if (scope.traexStartupWebRecheck) {
       clearTimeout(scope.traexStartupWebRecheck);
       scope.traexStartupWebRecheck = undefined;

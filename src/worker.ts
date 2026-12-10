@@ -4446,11 +4446,17 @@ let traexFirstInputAdmissionPending = false;
 let traexStartupRendererWebInputGeneration = -1;
 let traexStartupRendererScreenRevision = -1;
 let traexStartupRendererDrain: object | undefined;
-/** Some input of this generation was positively submitted (sync or deferred
- * recheck), or a completed native turn proved its manual submission. Thread
- * initialization is proven, so the first-write lease ends at its next passing
- * admission instead of outliving the first input. */
+/** Some Botmux write of this generation was positively submitted (sync or
+ * deferred recheck): the first-write lease ends at its next passing admission
+ * instead of outliving the first input. A human native turn does NOT confirm
+ * this ownership boundary; it only supplies the separate completion proof below. */
 let traexFirstSubmitConfirmed = false;
+/** A native turn completed while startup/first-input admission was armed. This
+ * proves thread initialization and may stand in for a missing OSC idle/done when
+ * judging an EMPTY custom-footer composer. It never releases either fence by
+ * itself and never confirms a queued Botmux write: the ordinary strict screen,
+ * Web-input generation and post-terminal gates still own the actual delivery. */
+let traexNativeStartupTurnCompleted = false;
 let traexStartupWebRecheck: ReturnType<typeof setTimeout> | undefined;
 let traexControlWriteRevision = 0;
 const traexFirstPromptReadinessPoller = new TraexFirstPromptReadinessPoller();
@@ -25702,21 +25708,22 @@ function codexBridgeIngest(opts: {
     && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
     idleDetector?.noteTranscriptTerminal();
   }
+  // A newer native turn supersedes the previous terminal as initialization
+  // evidence. Its own terminal must complete before an unknown custom footer
+  // can borrow that terminal in place of a missing OSC idle/done report.
+  if (traexLifecycle?.started) traexNativeStartupTurnCompleted = false;
   // A completed native turn (including one typed manually into the Web
-  // terminal) proves this generation's thread is initialized. Retire only the
-  // TraeX startup-input admission here; the external-idle path still has to
-  // verify the post-terminal composer and every ordinary input owner before it
-  // publishes prompt-ready or flushes the queue. A source=external label alone
-  // carries no such proof and never reaches this branch.
+  // terminal) proves this generation's thread is initialized. Keep that proof
+  // separate from BOTH input fences and from Botmux's first-write receipt:
+  // the composer may still contain an unsubmitted human draft. The ordinary
+  // startup predicate must re-verify a strictly empty composer, and the flush
+  // must retain its Web-input-generation lease through the first queued write.
+  // The external-idle path still verifies the post-terminal composer and every
+  // ordinary input owner before it publishes prompt-ready or flushes the queue.
   if (traexLifecycle?.completed && !traexNativeContinuationOpen
     && (traexNativeStartupInputPending || traexFirstInputAdmissionPending)) {
-    traexNativeStartupInputPending = false;
-    traexFirstInputAdmissionPending = false;
-    // The native terminal also proves that turn's input was really submitted,
-    // including when a human rather than this worker wrote it.
-    traexFirstSubmitConfirmed = true;
-    traexNativeViewportRefresh.stop();
-    log('TraeX native turn completed; releasing startup input admission');
+    traexNativeStartupTurnCompleted = true;
+    log('TraeX native turn completed; startup thread initialized, waiting for an empty composer');
   }
   // TRAE's terminal and Pi's completed answer can precede an idle viewport.
   // A Pi run may continue with queued work; deliver its ready FIFO prefix
@@ -28239,6 +28246,7 @@ function applyTraexStartupLaunchMode(
     persistentReattach: launch.persistentReattach,
   });
   traexFirstInputAdmissionPending = traexNativeStartupInputPending;
+  traexNativeStartupTurnCompleted = false;
   traexFirstPromptDeadlineAt = Date.now() + FIRST_PROMPT_HARD_TIMEOUT_MS;
   if (cfg.cliId === 'traex' && launch.resume && launch.nativeSessionId && !cfg.adoptMode && cliAdapter) {
     cliAdapter = {
@@ -28369,7 +28377,8 @@ function traexNativeStartupScreenAdmitsPure(
   return traexStartupInputReady({
     screen,
     readyPattern: cliAdapter?.readyPattern,
-    nativeState: idleDetector?.lastProgramStatusReport?.(),
+    nativeState: idleDetector?.lastProgramStatusReport?.()
+      ?? (traexNativeStartupTurnCompleted ? 'done' : undefined),
     webInputUnchanged: webInputSettled,
     blockingOwner,
   });
@@ -28386,10 +28395,13 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
   if (!traexFirstPromptDeadlineAt) {
     traexFirstPromptDeadlineAt = Date.now() + FIRST_PROMPT_HARD_TIMEOUT_MS;
   }
-  // The 90s bound belongs to the UNCONFIRMED first submission. Once that write
-  // is confirmed, the same generation still needs its Web-epoch drain to retire
-  // the lease; freezing that settlement forever would block every follow-up.
-  const recheckDeadline = traexFirstSubmitConfirmed ? Number.POSITIVE_INFINITY : traexFirstPromptDeadlineAt;
+  // The 90s bound belongs to the UNCONFIRMED first submission. Once a Botmux
+  // write is confirmed OR a native turn has initialized the thread, the same
+  // generation still needs its Web-epoch/empty-composer drain to retire admission;
+  // freezing that settlement at the old deadline would strand every follow-up.
+  const recheckDeadline = (traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+    ? Number.POSITIVE_INFINITY
+    : traexFirstPromptDeadlineAt;
   if (!backend || (cliRestartInProgress && !replacementSpawnInProgress)) return true;
   if (pendingWebTerminalInput()) return true;
   const webInputUnchanged = webTerminalInputGeneration === webTerminalInputGenerationAtSpawn;
@@ -28415,9 +28427,12 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
             || (typeof closeRequested === 'boolean' && closeRequested)
             || (!traexNativeStartupInputPending && !traexFirstInputAdmissionPending)
             || (typeof isFlushing === 'boolean' && isFlushing)
-            // Re-read the confirmation at fire time: an owned receipt may have
-            // landed after this callback captured the finite 90s deadline.
-            || Date.now() >= (traexFirstSubmitConfirmed ? Number.POSITIVE_INFINITY : traexFirstPromptDeadlineAt)
+            // Re-read submit/completion proof at fire time: an owned receipt
+            // or native terminal may have landed after this callback captured
+            // the finite 90s deadline.
+            || Date.now() >= ((traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+              ? Number.POSITIVE_INFINITY
+              : traexFirstPromptDeadlineAt)
             || (cliRestartInProgress && !replacementSpawnInProgress)) return;
           markPromptReady();
           void flushPending();
@@ -28467,7 +28482,9 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
         const generation = cliSpawnGeneration;
         const revision = backendScreenRevision;
         const inputGeneration = webTerminalInputGeneration;
-        const retryDeadline = () => traexFirstSubmitConfirmed ? Number.POSITIVE_INFINITY : traexFirstPromptDeadlineAt;
+        const retryDeadline = () => (traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+          ? Number.POSITIVE_INFINITY
+          : traexFirstPromptDeadlineAt;
         let accepted = false;
         traexStartupRendererDrain = token;
         void observedRenderer.writeAndFlush('').then(() => {
@@ -28514,7 +28531,8 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
   if (!traexStartupInputReady({
     screen,
     readyPattern: cliAdapter?.readyPattern,
-    nativeState: idleDetector?.lastProgramStatusReport(),
+    nativeState: idleDetector?.lastProgramStatusReport()
+      ?? (traexNativeStartupTurnCompleted ? 'done' : undefined),
     webInputUnchanged: webInputUnchanged
       || (traexStartupRendererWebInputGeneration === webTerminalInputGeneration
         && traexStartupRendererScreenRevision === backendScreenRevision),
@@ -28659,13 +28677,14 @@ async function probeAndPublishTraexNativeViewport(opts: {
     // A custom statusline is deliberately unknown to the adapter's broad
     // screen-only predicate. While the startup fence is armed, the dedicated
     // predicate below is the authority: it admits that unknown footer only
-    // alongside a current native idle/done report and an empty ruled composer.
-    // Do not let the broad predicate veto the native capture before that check.
-    const nativeIdleAllowsUnknownFooter = (): boolean => {
+    // alongside current native idle/done OR a completed native turn, plus an
+    // empty ruled composer. Completion alone never bypasses that empty-screen
+    // check, so an unsubmitted draft stays queued behind the 5s native refresh.
+    const nativeSettledEvidenceAllowsUnknownFooter = (): boolean => {
       const state = idleDetector?.lastProgramStatusReport?.();
-      return fenceArmed && (state === 'idle' || state === 'done');
+      return fenceArmed && (traexNativeStartupTurnCompleted || state === 'idle' || state === 'done');
     };
-    if (!nativeIdleAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(rawNative)) {
+    if (!nativeSettledEvidenceAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(rawNative)) {
       clearOwnedEvidence();
       return null;
     }
@@ -28697,7 +28716,7 @@ async function probeAndPublishTraexNativeViewport(opts: {
       }
     }
 
-    if (!nativeIdleAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(staged.formattedScreen)) {
+    if (!nativeSettledEvidenceAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(staged.formattedScreen)) {
       clearOwnedEvidence();
       return null;
     }
@@ -28962,11 +28981,14 @@ function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boo
 function traexFirstPromptViewportRejects(): boolean {
   if (lastInitConfig?.cliId !== 'traex' || !awaitingFirstPrompt
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return false;
-  // Once a positively submitted first input (or a completed manual native turn)
-  // has retired both startup fences, do not reapply the screen-only custom
-  // footer veto to the ready edge that evidence just unlocked. Lifecycle,
+  // Once a positively submitted first input OR a completed native turn has
+  // proved thread initialization, and the strict startup predicate above has
+  // admitted the current empty composer, do not reapply the broad screen-only
+  // custom-footer veto to that same ready edge. The first-input lease remains
+  // armed until the queued Botmux write itself is confirmed; lifecycle,
   // post-terminal composer and blocking-owner gates still run below the caller.
-  if (traexFirstSubmitConfirmed && !traexNativeStartupInputPending && !traexFirstInputAdmissionPending) return false;
+  if ((traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+    && !traexNativeStartupInputPending) return false;
   if (!idleDetector?.isReadyEvidenceWeak()) return false;
   // TraeX itself last reported idle over OSC 7501 (0.214.1+, parsed only on
   // a version-gated launch). The predicate below only knows the footer shapes
@@ -40180,7 +40202,12 @@ async function flushPending(): Promise<void> {
             ...nativeGuard,
             // TraeX's adapter awaits picker setup before beforeWrite. Keep
             // authority/commit preparation at that last pre-paste boundary.
-            beforeWrite: () => { prepareNormalWrite(); nativeGuard.beforeWrite?.(); },
+            // Deferred adapters prepare in beforeSubmit instead, while their
+            // exact item remains queue-owned; preparing here would commit twice.
+            beforeWrite: () => {
+              if (writeAdapter.writeInputDefersPreparation !== true) prepareNormalWrite();
+              nativeGuard.beforeWrite?.();
+            },
             current: () => nativeGuard.current()
               && backend === writeSteerFence.backend && cliAdapter === writeSteerFence.adapter
               && cliSpawnGeneration === writeSteerFence.generation
@@ -40201,6 +40228,9 @@ async function flushPending(): Promise<void> {
             && !durableWrite && !isScheduledWrite && codexBridgeActive
             && writeBackend instanceof TmuxPipeBackend;
           let acknowledgePreStartPaste: (() => void) | undefined;
+          if (lastInitConfig?.cliId === 'traex' && guardTraexFirstAdmission) {
+            log('TraeX first-input adapter precheck started');
+          }
           const transaction = await runAmbiguousSubmissionTransaction(
             writeBackend,
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
@@ -40237,6 +40267,14 @@ async function flushPending(): Promise<void> {
                   const pendingIndex = pendingMessages.indexOf(item);
                   if (pendingIndex < 0) {
                     retiredBeforeSubmit = true;
+                    return false;
+                  }
+                  // TraeX's picker capture can outlive every flush-level Web
+                  // generation check. Revalidate the first-admission lease while
+                  // this exact item is still queue-owned and before ANY turn,
+                  // bridge, activation or composer state is committed.
+                  if (guardTraexFirstAdmission
+                    && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
                     return false;
                   }
                   // The precheck continues the scheduled write its edge
@@ -40373,7 +40411,9 @@ async function flushPending(): Promise<void> {
           break;
         }
         if (reattachSteerWriteRefused && !normalWritePrepared && writeContinuationIsCurrent()) {
-          pendingMessages.unshift(item);
+          if (writeAdapter.writeInputDefersPreparation !== true && !pendingMessages.includes(item)) {
+            pendingMessages.unshift(item);
+          }
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           log('Retained definitely-unwritten correction after persistent TRAE steering lease changed');
@@ -40402,7 +40442,9 @@ async function flushPending(): Promise<void> {
           // prepareNormalWrite threw before invoking the adapter. This is a
           // proven pre-write refusal, never an ambiguous submission: restore
           // the exact head and rotate after the flush mutex has been released.
-          pendingMessages.unshift(item);
+          if (writeAdapter.writeInputDefersPreparation !== true && !pendingMessages.includes(item)) {
+            pendingMessages.unshift(item);
+          }
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           if (item.turnId) queueMicrotask(() => {
@@ -40824,6 +40866,41 @@ async function flushPending(): Promise<void> {
           item.structuredSourceTurnIds, result?.cliSessionId);
       }
       if (!steerHandedBack && result && result.submitted === false) {
+        const traexDeferredUntouchedRefusal = lastInitConfig?.cliId === 'traex'
+          && deferredQueueOwned
+          && !normalWritePrepared
+          && result.submissionDisposition === 'untouched';
+        if (traexDeferredUntouchedRefusal) {
+          if (!pendingMessages.includes(item)) {
+            // Picker/status can return before beforeSubmit, so the usual
+            // retiredBeforeSubmit marker never gets set. STOP/coalesce already
+            // retired and settled this exact queue-owned item during the await.
+            // Do not revive it or add a second failure event; continue with the
+            // coalesced replacement head, or finish naturally after STOP.
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            log('Discarded untouched TraeX precheck result for an item retired during the adapter await');
+            continue;
+          }
+          // No byte or worker-side turn state was committed, and the exact item
+          // is still queue-owned. A durable attempt must stay pending too: do
+          // not emit failed/ambiguous, ACK an activation, or warn that the user
+          // should manually retry an input the worker will retry itself.
+          if (guardTraexFirstAdmission
+            && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
+            // Human input during the adapter await is a transient first-write
+            // lease revocation. The strict startup/empty-composer gate owns the
+            // retry; this path deliberately has no failure notification.
+            holdFirstAdmissionAfterWebInput();
+          } else {
+            openingInputBoxSettled = false;
+            keepPromptReadyAfterHold();
+            // Picker/status refusals are native hard blocks, not failed turns.
+            holdNativeInputForHardBlock(result.failureReason ?? `${cliName()} input is not ready`);
+          }
+          log(`Retained queue-owned untouched ${cliName()} input without failure settlement`);
+          break;
+        }
         codexAppPromptReplay.cancelSubmission(
           codexAppTurnLiveness,
           codexAppReadyAuthority,
@@ -40846,8 +40923,8 @@ async function flushPending(): Promise<void> {
           }
           openingInputBoxSettled = false;
           keepPromptReadyAfterHold();
-          holdNativeInputForHardBlock(result.failureReason ?? 'Codex input is not ready');
-          log(`Retained untouched Codex input and its queued tail: ${result.failureReason ?? 'composer not ready'}`);
+          holdNativeInputForHardBlock(result.failureReason ?? `${cliName()} input is not ready`);
+          log(`Retained untouched ${cliName()} input and its queued tail: ${result.failureReason ?? 'composer not ready'}`);
           break;
         }
         if (tracksCodexAppLiveness && !codexAppSafeNonSubmission) {
@@ -43637,6 +43714,7 @@ async function spawnCliBody(
   traexStartupRendererScreenRevision = -1;
   traexStartupRendererDrain = undefined;
   traexFirstSubmitConfirmed = false;
+  traexNativeStartupTurnCompleted = false;
   if (traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
   if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
@@ -43970,6 +44048,7 @@ async function spawnCliBody(
     remoteViewer: !!remoteWsUrl,
   });
   traexFirstInputAdmissionPending = traexNativeStartupInputPending;
+  traexNativeStartupTurnCompleted = false;
   const cardActionCapabilities = pluginCardActionCapabilitiesEnv(cfg);
   // backendType trust-but-verify + HARD GATE (PTY 退役): an explicit per-bot
   // config (or BACKEND_TYPE env override) bypasses config.ts's default, so the
@@ -50178,6 +50257,7 @@ async function spawnCliBody(
   if (actuallyReattachedPersistent) lastSpawnArgvDurableInitialPrompt = false;
   if (actuallyReattachedPersistent) traexNativeStartupInputPending = false;
   if (actuallyReattachedPersistent) traexFirstInputAdmissionPending = false;
+  if (actuallyReattachedPersistent) traexNativeStartupTurnCompleted = false;
   // ── Generational-race commit/teardown for the read-isolation provenance proof ──
   // We wrote a PENDING proof before spawn (pendingProvenanceCommit). Now that spawn
   // has returned we know whether a FRESH generation was actually established.
@@ -52903,6 +52983,7 @@ function killCli(opts: {
   traexStartupRendererScreenRevision = -1;
   traexStartupRendererDrain = undefined;
   traexFirstSubmitConfirmed = false;
+  traexNativeStartupTurnCompleted = false;
   if (traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
   if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();

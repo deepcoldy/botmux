@@ -201,11 +201,254 @@ process.stdin.on('data', chunk => {
   SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000,
 );
 
+it.skipIf(!tmuxAvailable)(
+  'TraeX tmux hard timeout: native completion keeps queued IM behind an unsubmitted custom-footer draft',
+  async () => {
+    const emptyFrame = redraw(customStatusFrame(160));
+    const draftFrame = redraw(customStatusFrame(160).map((row, index) =>
+      index === 5 ? '❯ hold-the-human-draft' : row));
+    const fake = ({ history, doneFile, nativeId, rolloutFd }: FakePaths) => `
+const emptyFrame = ${JSON.stringify(emptyFrame)};
+const draftFrame = ${JSON.stringify(draftFrame)};
+const draw = () => process.stdout.write(draft ? draftFrame : emptyFrame);
+let buffered = '', draft = '';
+process.stdout.write('\\x1b[?2004h');
+draw();
+process.stdin.on('data', chunk => {
+  buffered += chunk.toString();
+  // A real Web-terminal keystroke updates the composer without submitting it.
+  if (buffered === 'hold-the-human-draft') {
+    draft = buffered;
+    buffered = '';
+    draw();
+    return;
+  }
+  // Backspace is the human clearing their own unfinished draft. PTY chunking
+  // may split the key run, so consume however many arrived in this chunk.
+  if (draft && /^\\x7f+$/.test(buffered)) {
+    draft = draft.slice(buffered.length);
+    buffered = '';
+    draw();
+    return;
+  }
+  while (true) {
+    const match = buffered.match(/\\x1b\\[200~([\\s\\S]*?)\\x1b\\[201~[^\\x1b]*\\r/);
+    if (!match) break;
+    buffered = buffered.slice(match.index + match[0].length);
+    // Bracketed paste appends to an existing native composer; it never replaces it.
+    const text = draft + match[1];
+    draft = '';
+    fs.appendFileSync(${JSON.stringify(history)}, JSON.stringify({session_id:${JSON.stringify(nativeId)}, text, ts:Date.now()/1000})+'\\n');
+    if (text === 'manual-web-turn') {
+      fs.appendFileSync(${JSON.stringify(doneFile)}, 's');
+      process.stdout.write('\\x1b[2J\\x1b[H◆ Working… (1s • esc to interrupt)');
+      setTimeout(() => {
+        fs.writeSync(${rolloutFd}, JSON.stringify({type:'event_msg', payload:{type:'user_message', message:text, turn_id:'native-manual', images:[], local_images:[]}})+'\\n');
+        fs.writeSync(${rolloutFd}, JSON.stringify({type:'response_item', payload:{type:'message', role:'assistant', phase:'final_answer', content:[{type:'output_text', text:'manual answer'}]}})+'\\n');
+        fs.writeSync(${rolloutFd}, JSON.stringify({type:'event_msg', payload:{type:'task_complete', turn_id:'native-manual', last_agent_message:'manual answer'}})+'\\n');
+        // No OSC idle/done. The transcript terminal is the only completion evidence,
+        // and the human draft typed during the turn remains on the custom footer.
+        draw();
+      }, 800);
+    }
+  }
+});
+`;
+    await withTraexWorker('tmux', '0.216.0', fake, async ({ messages, logs, pasted, doneFile, submittedTexts, waitFor }) => {
+      await waitFor(
+        () => messages.some(message => message.type === 'user_notify'
+          && message.message.includes('首次输入超过')),
+        'TraeX startup hard-timeout notice',
+        10_000,
+      );
+      expect(pasted(), logs.join('')).not.toContain('first-traex-input');
+      const ready = messages.find(message => message.type === 'ready') as Extract<WorkerToDaemon, { type: 'ready' }>;
+      const web = new WebSocket(`ws://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`);
+      try {
+        await new Promise<void>((resolveOpen, rejectOpen) => {
+          web.once('open', resolveOpen);
+          web.once('error', rejectOpen);
+        });
+        web.send(JSON.stringify({ type: 'input', data: '\x1b[200~manual-web-turn\x1b[201~\r' }));
+        await waitFor(() => existsSync(doneFile), 'manual native turn started');
+        web.send(JSON.stringify({ type: 'input', data: 'hold-the-human-draft' }));
+        await waitFor(
+          () => logs.join('').includes('Prompt detected (idle) source=external'),
+          'structured manual-turn completion produced external idle',
+        );
+        // Completion alone is not permission to paste into the draft. Cross the
+        // 5s native-viewport recheck as well as the immediate Web-settle paths:
+        // none may time the human's unsubmitted draft out into a merged delivery.
+        await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
+        expect(pasted(), logs.join('')).not.toContain('first-traex-input');
+
+        // Once the human clears the draft, the same queued IM must recover without
+        // another native turn, timeout, duplicate paste, or manual daemon action.
+        web.send(JSON.stringify({ type: 'input', data: '\x7f'.repeat('hold-the-human-draft'.length) }));
+        await waitFor(
+          () => submittedTexts().length === 2 && /^first-traex-input(?:\r|\n|$)/.test(submittedTexts()[1] ?? ''),
+          'queued IM admitted after the custom-footer draft was cleared',
+          12_000,
+        );
+        expect(submittedTexts()).toHaveLength(2);
+        expect(submittedTexts()[0]).toBe('manual-web-turn');
+        expect(submittedTexts()[1]).toMatch(/^first-traex-input(?:\r|\n|$)/);
+      } finally {
+        web.terminate();
+      }
+    }, {
+      resume: true,
+      env: {
+        BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '300',
+        BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '1200',
+        BOTMUX_TEST_IDLE_QUIESCENCE_MS: '300',
+        BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '400',
+        BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '100',
+        BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '100',
+      },
+    });
+  },
+  SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000,
+);
+
+it.skipIf(!tmuxAvailable)(
+  'TraeX tmux hard timeout: a Web draft inside the adapter picker capture revokes first-write admission',
+  async () => {
+    const wrapperRoot = mkdtempSync('/tmp/bmx-traex-capture-gate-');
+    const gate = join(wrapperRoot, 'enabled');
+    const captureLog = join(wrapperRoot, 'captures');
+    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    writeFileSync(join(wrapperRoot, 'tmux'), `#!/bin/sh
+if [ -f ${quote(gate)} ]; then
+  case " $* " in
+    *" capture-pane "*)
+      printf 'capture\\n' >> ${quote(captureLog)}
+      sleep 0.75
+      ;;
+  esac
+fi
+PATH=${quote(process.env.PATH ?? '')}
+export PATH
+exec tmux "$@"
+`);
+    chmodSync(join(wrapperRoot, 'tmux'), 0o755);
+    const emptyFrame = redraw(customStatusFrame(160));
+    const draftFrame = redraw(customStatusFrame(160).map((row, index) =>
+      index === 5 ? '❯ late-human-draft' : row));
+    const fake = ({ history, nativeId, rolloutFd }: FakePaths) => `
+const emptyFrame = ${JSON.stringify(emptyFrame)};
+const draftFrame = ${JSON.stringify(draftFrame)};
+const draw = () => process.stdout.write(draft ? draftFrame : emptyFrame);
+let buffered = '', draft = '';
+process.stdout.write('\\x1b[?2004h');
+draw();
+process.stdin.on('data', chunk => {
+  buffered += chunk.toString();
+  if (buffered === 'late-human-draft') {
+    draft = buffered;
+    buffered = '';
+    draw();
+    return;
+  }
+  if (draft && /^\\x7f+$/.test(buffered)) {
+    draft = draft.slice(buffered.length);
+    buffered = '';
+    draw();
+    return;
+  }
+  while (true) {
+    const match = buffered.match(/\\x1b\\[200~([\\s\\S]*?)\\x1b\\[201~[^\\x1b]*\\r/);
+    if (!match) break;
+    buffered = buffered.slice(match.index + match[0].length);
+    const text = draft + match[1];
+    draft = '';
+    fs.appendFileSync(${JSON.stringify(history)}, JSON.stringify({session_id:${JSON.stringify(nativeId)}, text, ts:Date.now()/1000})+'\\n');
+    if (text === 'manual-web-turn') {
+      process.stdout.write('\\x1b[2J\\x1b[H◆ Working… (1s • esc to interrupt)');
+      setTimeout(() => {
+        fs.writeSync(${rolloutFd}, JSON.stringify({type:'event_msg', payload:{type:'user_message', message:text, turn_id:'native-manual', images:[], local_images:[]}})+'\\n');
+        fs.writeSync(${rolloutFd}, JSON.stringify({type:'response_item', payload:{type:'message', role:'assistant', phase:'final_answer', content:[{type:'output_text', text:'manual answer'}]}})+'\\n');
+        fs.writeSync(${rolloutFd}, JSON.stringify({type:'event_msg', payload:{type:'task_complete', turn_id:'native-manual', last_agent_message:'manual answer'}})+'\\n');
+        draw();
+      }, 200);
+    }
+  }
+});
+`;
+    try {
+      await withTraexWorker('tmux', '0.216.0', fake, async ({ messages, logs, pasted, submittedTexts, waitFor }) => {
+        await waitFor(
+          () => messages.some(message => message.type === 'user_notify'
+            && message.message.includes('首次输入超过')),
+          'TraeX startup hard-timeout notice',
+          10_000,
+        );
+        writeFileSync(gate, '');
+        const ready = messages.find(message => message.type === 'ready') as Extract<WorkerToDaemon, { type: 'ready' }>;
+        const web = new WebSocket(`ws://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`);
+        try {
+          await new Promise<void>((resolveOpen, rejectOpen) => {
+            web.once('open', resolveOpen);
+            web.once('error', rejectOpen);
+          });
+          const messageBaseline = messages.length;
+          const unexpectedFailureEvents = () => messages.slice(messageBaseline).filter(message =>
+            ['user_notify', 'turn_input_rejected', 'turn_terminal'].includes(message.type));
+          web.send(JSON.stringify({ type: 'input', data: '\x1b[200~manual-web-turn\x1b[201~\r' }));
+          await waitFor(
+            () => logs.join('').includes('Prompt detected (idle) source=external'),
+            'structured manual-turn completion produced external idle',
+          );
+          await waitFor(
+            () => logs.join('').includes('TraeX first-input adapter precheck started'),
+            'queued IM reached the adapter pre-write capture',
+            12_000,
+          );
+          web.send(JSON.stringify({ type: 'input', data: 'late-human-draft' }));
+          await waitFor(() => pasted().includes('late-human-draft'), 'late human draft reached the real pane');
+          await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
+          expect(existsSync(captureLog) ? readFileSync(captureLog, 'utf8') : '', logs.join('')).toContain('capture');
+          expect(submittedTexts(), logs.join('')).toEqual(['manual-web-turn']);
+          expect(pasted(), logs.join('')).not.toContain('first-traex-input');
+          expect(unexpectedFailureEvents(), logs.join('')).toEqual([]);
+
+          web.send(JSON.stringify({ type: 'input', data: '\x7f'.repeat('late-human-draft'.length) }));
+          await waitFor(
+            () => submittedTexts().length === 2 && /^first-traex-input(?:\r|\n|$)/.test(submittedTexts()[1] ?? ''),
+            'queued IM recovered after the late draft was cleared',
+            15_000,
+          );
+          expect(submittedTexts()).toHaveLength(2);
+          expect(unexpectedFailureEvents(), logs.join('')).toEqual([]);
+        } finally {
+          web.terminate();
+        }
+      }, {
+        resume: true,
+        env: {
+          PATH: `${wrapperRoot}:${process.env.PATH ?? ''}`,
+          BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '300',
+          BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '1200',
+          BOTMUX_TEST_IDLE_QUIESCENCE_MS: '300',
+          BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '400',
+          BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '100',
+          BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '100',
+        },
+      });
+    } finally {
+      rmSync(wrapperRoot, { recursive: true, force: true });
+    }
+  },
+  SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000,
+);
+
 interface FakePaths { inputFile: string; history: string; doneFile: string; nativeId: string; rolloutFd: string }
+
 interface Harness {
   messages: WorkerToDaemon[];
   logs: string[];
   pasted: () => string;
+  submittedTexts: () => string[];
   doneFile: string;
   send: (message: DaemonToWorker) => void;
   waitFor: (predicate: () => boolean, description: string, timeoutMs?: number) => Promise<void>;
@@ -259,6 +502,8 @@ async function withTraexWorker(
   const logs: string[] = [];
   let child: ChildProcess | undefined;
   const pasted = () => (existsSync(inputFile) ? readFileSync(inputFile, 'utf8') : '');
+  const submittedTexts = () => readFileSync(history, 'utf8').split('\n').filter(Boolean)
+    .map(line => (JSON.parse(line) as { text: string }).text);
   const waitFor = async (predicate: () => boolean, description: string, timeoutMs = 15_000) => {
     const until = Date.now() + timeoutMs;
     while (!predicate()) {
@@ -291,7 +536,7 @@ async function withTraexWorker(
       prompt: 'first-traex-input', turnId: 'om_first',
       larkAppId: 'app_test', larkAppSecret: 'test',
     });
-    await run({ messages, logs, pasted, doneFile, send, waitFor });
+    await run({ messages, logs, pasted, submittedTexts, doneFile, send, waitFor });
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>(r => child!.once('exit', () => r()));
