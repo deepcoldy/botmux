@@ -340,9 +340,38 @@ function isAntigravityRealExecutable(arg: string): boolean {
 }
 
 function hasAntigravityRealExecutableArgv(comm: string, argv: string[]): boolean {
-  // MainThread 是 Linux 上 Cursor 原生进程的线程名，不是脚本解释器，不在此处按脚本槽位抢判 agy-real。
-  if (comm === 'MainThread') return false;
-  return processExecutableArgvSlots(comm, argv).some(isAntigravityRealExecutable);
+  // Node 24 names its main thread MainThread even when argv[0] is the
+  // interpreter. Resolve the launcher from argv[0] in that case so the
+  // interpreter's flag arity (e.g. node's --no-warnings) is honored instead
+  // of parsing with the thread-name comm. Native Cursor processes can use the
+  // same comm with a non-interpreter argv[0]; those stay out of the
+  // script-slot path.
+  const slotComm = antigravitySlotComm(comm, argv[0]);
+  if (slotComm === undefined) return false;
+  return processExecutableArgvSlots(slotComm, argv).some(isAntigravityRealExecutable);
+}
+
+/**
+ * Comm to feed the constrained argv-slot parser for the agy-real check.
+ * Ordinary interpreter comms are returned unchanged. A `MainThread` comm is a
+ * thread name rather than an executable, so derive the launcher from argv[0]:
+ * a known interpreter (node/nodejs/bun/…, including versioned names) yields
+ * its canonical name, while a Cursor-native argv0 or an argv0 that resolves
+ * back to `MainThread` (covering `MainThread` and dot-prefixed `.MainThread`)
+ * fails closed with undefined.
+ */
+function antigravitySlotComm(comm: string, argv0: string | undefined): string | undefined {
+  const normalizedComm = comm.startsWith('.') ? comm.slice(1) : comm;
+  if (normalizedComm !== 'MainThread') return comm;
+  if (!argv0) return undefined;
+  const executable = executableBasename(argv0);
+  if (!executable) return undefined;
+  const launcher = wrapperGenericLauncherComm(executable);
+  // wrapperGenericLauncherComm accepts MainThread (it is in the launcher set)
+  // and strips a leading dot, so MainThread/.MainThread resolves to the thread
+  // name rather than an interpreter and must stay excluded.
+  if (!launcher || launcher === 'MainThread') return undefined;
+  return launcher;
 }
 
 export function cliIdForComm(
