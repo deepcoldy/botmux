@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, codexBridgeEventRolloutOffset } from '../src/services/codex-bridge-queue.js';
 import { BridgeTurnQueue } from '../src/services/bridge-turn-queue.js';
 import {
   drainAntigravityTranscript,
+  reconcileAntigravityDaemonHistory,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
 import {
@@ -350,6 +351,13 @@ describe('Antigravity native scheduled turn forwarding', () => {
     maybeFlush();
     expect(flushedCount).toBe(0);
 
+    // A durable anchor for a task retired while detached is not liveness proof.
+    // Restoring it must not let that zombie ID hide the same ordinary footer task.
+    h.queue.restoreScheduledTaskAnchors(new Map([[`${convId}/task-stale`, 'om_stale']]));
+    maybeFlush();
+    maybeFlush();
+    expect(flushedCount).toBe(0);
+
     // When only the 1 known standing cron remains in the footer, two quiet ticks flush and forward it.
     currentScreen = '❯ \n? for shortcuts   1 background task';
     maybeFlush();
@@ -365,5 +373,190 @@ describe('Antigravity native scheduled turn forwarding', () => {
       content: '【巡检】重启 reattach 后静默期刷新成功。',
     });
     expect(finals[0].terminalLocal).toBeUndefined();
+  });
+
+  it('keeps a cron-created cron anchored to the scheduled owner instead of an unrelated user in the same drain', () => {
+    const h = createEmitHarness({ zeroPrompt: true });
+    const oldCron = 'aaaaaaaa-1111-2222-3333-444444444444/task-old';
+    const newCron = 'aaaaaaaa-1111-2222-3333-444444444444/task-new';
+    h.queue.restoreScheduledTaskAnchors(new Map([[oldCron, 'om_origin']]));
+    h.queue.mark('om_unrelated', 'unrelated', 1_000);
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-nested-cron-'));
+    dirs.push(dir);
+    const path = join(dir, 'transcript.jsonl');
+    const at = (s: number) => new Date(1_000 + s * 1000).toISOString();
+    writeFileSync(path, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(0), content: '<USER_REQUEST>\nunrelated\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(1), content: 'unrelated done' },
+      { step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: at(2), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at(2)} sender=${oldCron} priority=MESSAGE_PRIORITY_HIGH content=fire\n</SYSTEM_MESSAGE>` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(3), tool_calls: [{ name: 'schedule', args: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'nested' } }] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: at(4), content: `Tool is running as a background task with task id: ${newCron}\nTask Description: Cron: */5 * * * *, Prompt: nested\n` },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(5), content: 'scheduled done' },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: h.queue.scheduledTaskIds(),
+    });
+    h.queue.ingest(drained.events);
+
+    expect(drained.events.map(e => e.kind)).toEqual([
+      'user', 'assistant_final', 'scheduled_turn_start', 'scheduled_task_created', 'assistant_final',
+    ]);
+    expect(h.queue.scheduledTaskAnchor(newCron)).toBe('om_origin');
+    expect(h.queue.scheduledTaskAnchor(newCron)).not.toBe('om_unrelated');
+  });
+
+  it('reconciles every live cron on a no-frontier migration before crediting the footer', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-daemon-reconcile-'));
+    dirs.push(dir);
+    const path = join(dir, 'transcript.jsonl');
+    const cronA = 'aaaaaaaa-1111-2222-3333-444444444444/task-a';
+    const cronB = 'aaaaaaaa-1111-2222-3333-444444444444/task-b';
+    const at = (s: number) => new Date(10_000 + s * 1000).toISOString();
+    const creation = (userStep: number, cronId: string, text: string) => [
+      { step_index: userStep, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(userStep), content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` },
+      { step_index: userStep + 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(userStep + 1), tool_calls: [{ name: 'schedule', args: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: text } }] },
+      { step_index: userStep + 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: at(userStep + 2), content: `Tool is running as a background task with task id: ${cronId}\nTask Description: Cron: */5 * * * *, Prompt: ${text}\n` },
+      { step_index: userStep + 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(userStep + 3), content: `${text} done` },
+    ];
+    writeFileSync(path, [...creation(0, cronA, 'A'), ...creation(4, cronB, 'B')].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const frontierOffset = statSync(path).size;
+
+    const queue = new CodexBridgeQueue(Date.now);
+    queue.restoreScheduledTaskAnchors(new Map([[cronA, 'om_A'], [cronB, 'om_B']]));
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      codexBridgeQueue: queue,
+      structuredBridgeDriverState: undefined,
+      drainAntigravityTranscript,
+      reconcileAntigravityDaemonHistory,
+      codexBridgeEventRolloutOffset,
+      statSync,
+      send: vi.fn(),
+      log: vi.fn(),
+    };
+    const reconcile = loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', scope);
+    reconcile(path);
+    expect(scope.structuredBridgeDriverState.activeDaemonTaskIds).toEqual([cronA, cronB]);
+
+    writeFileSync(path, [
+      ...creation(0, cronA, 'A'), ...creation(4, cronB, 'B'),
+      { step_index: 8, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: at(8), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at(8)} sender=${cronA} priority=MESSAGE_PRIORITY_HIGH content=fire A\n</SYSTEM_MESSAGE>` },
+      { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(9), content: 'report A' },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, frontierOffset, scope.structuredBridgeDriverState, {
+      knownScheduledTaskIds: queue.scheduledTaskIds(),
+    });
+    scope.structuredBridgeDriverState = drained.state;
+    queue.ingest(drained.events);
+    Object.assign(scope, {
+      backend: { isReattach: true },
+      activeTurnAuthority: { snapshot: () => ({ started: false }) },
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      antigravityFooterTurnBaseline: undefined,
+      cliSpawnGeneration: 1,
+      codexBridgeFallbackActive: () => true,
+    });
+    const accounted = loadWorkerFunction('accountedAntigravityFooterDaemons', scope);
+    expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(2);
+  });
+
+  it('leaves a wake appended during migration reconciliation eligible for live delivery', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-reconcile-append-'));
+    dirs.push(dir);
+    const path = join(dir, 'transcript.jsonl');
+    const cronId = 'aaaaaaaa-1111-2222-3333-444444444444/task-live';
+    const at = (s: number) => new Date(20_000 + s * 1000).toISOString();
+    const created = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(0), content: '<USER_REQUEST>\ncreate\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(1), tool_calls: [{ name: 'schedule', args: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'report' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: at(2), content: `Tool is running as a background task with task id: ${cronId}\nTask Description: Cron: */5 * * * *, Prompt: report\n` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(3), content: 'created' },
+    ];
+    writeFileSync(path, created.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const baseline = statSync(path).size;
+    const queue = new CodexBridgeQueue(Date.now);
+    queue.restoreScheduledTaskAnchors(new Map([[cronId, 'om_origin']]));
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      codexBridgeQueue: queue,
+      structuredBridgeDriverState: undefined,
+      codexBridgeOffset: baseline,
+      codexBridgeEventRolloutOffset,
+      send: vi.fn(),
+      log: vi.fn(),
+    };
+    scope.reconcileAntigravityDaemonHistory = (target: string, known: ReadonlySet<string>) => {
+      reconcileAntigravityDaemonHistory(target, known);
+      // Return a second scan that includes records appended after the baseline,
+      // simulating a CLI write observed by the migration scan itself.
+      writeFileSync(path, [...created,
+        { step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: at(4), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at(4)} sender=${cronId} priority=MESSAGE_PRIORITY_HIGH content=fire\n</SYSTEM_MESSAGE>` },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(5), content: 'live report' },
+      ].map(r => JSON.stringify(r)).join('\n') + '\n');
+      return reconcileAntigravityDaemonHistory(target, known);
+    };
+    const reconcile = loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', scope);
+    reconcile(path);
+    expect(queue.peek().filter(turn => turn.isScheduled)).toEqual([]);
+
+    const live = drainAntigravityTranscript(path, baseline, scope.structuredBridgeDriverState, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: queue.scheduledTaskIds(),
+    });
+    queue.ingest(live.events);
+    expect(queue.drainEmittable()).toMatchObject([{
+      isScheduled: true, scheduledTaskId: cronId,
+      replyAnchorTurnId: 'om_origin', finalText: 'live report',
+    }]);
+  });
+
+  it('durably retires a pre-baseline cron before refusing its post-baseline zombie wake', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-reconcile-retire-'));
+    dirs.push(dir);
+    const path = join(dir, 'transcript.jsonl');
+    const cronId = 'aaaaaaaa-1111-2222-3333-444444444444/task-zombie';
+    const at = (s: number) => new Date(30_000 + s * 1000).toISOString();
+    const records = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(0), content: '<USER_REQUEST>\ncreate\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(1), tool_calls: [{ name: 'schedule', args: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'report' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: at(2), content: `Tool is running as a background task with task id: ${cronId}\nTask Description: Cron: */5 * * * *, Prompt: report\n` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(3), content: 'created' },
+      { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(4), content: '<USER_REQUEST>\nkill\n</USER_REQUEST>' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(5), tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cronId } }] },
+      { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at(6), content: `Killed background task ${cronId}` },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(7), content: 'killed' },
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const baseline = statSync(path).size;
+    const h = createEmitHarness({ zeroPrompt: true, sessionDataDir: dir });
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    upsertScheduledTaskAnchor(anchorsPath, cronId, 'om_z');
+    h.scope.restoreScheduledTaskAnchorsOnce();
+    Object.assign(h.scope, {
+      structuredBridgeDriverState: undefined,
+      codexBridgeOffset: baseline,
+      reconcileAntigravityDaemonHistory,
+      codexBridgeEventRolloutOffset,
+    });
+    const reconcile = loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', h.scope);
+    reconcile(path);
+    expect(h.queue.scheduledTaskIds().has(cronId)).toBe(false);
+    expect(readScheduledTaskAnchors(anchorsPath).has(cronId)).toBe(false);
+
+    writeFileSync(path, [...records,
+      { step_index: 8, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: at(8), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at(8)} sender=${cronId} priority=MESSAGE_PRIORITY_HIGH content=zombie\n</SYSTEM_MESSAGE>` },
+      { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(9), content: 'zombie report' },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const live = drainAntigravityTranscript(path, baseline, h.scope.structuredBridgeDriverState, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: h.queue.scheduledTaskIds(),
+    });
+    h.queue.ingest(live.events);
+    h.scope.emitReadyCodexTurns();
+    expect(h.queue.drainEmittable()).toEqual([]);
+    expect(h.sent.filter(m => m.type === 'final_output' && m.content === 'zombie report')).toEqual([]);
   });
 });

@@ -2533,17 +2533,23 @@ describe('CodexBridgeQueue native scheduled turns', () => {
     expect(restored.scheduledTaskAnchor('cid/task-r')).toBe('om_real');
   });
 
-  it('P2-3/P2-5: absorb() of a historical retirement fires the retire observer for durable reconciliation', () => {
+  it('P2-3/P2-5: absorb() reconciles both newly observed null anchors and historical retirements', () => {
     const queue = new CodexBridgeQueue(() => 80_000);
     const retired: string[] = [];
-    queue.setScheduledTaskAnchorObserver(() => {}, taskId => retired.push(taskId));
+    const anchored: Array<{ taskId: string; anchor: string | undefined }> = [];
+    queue.setScheduledTaskAnchorObserver(
+      (taskId, anchor) => anchored.push({ taskId, anchor }),
+      taskId => retired.push(taskId),
+    );
     queue.restoreScheduledTaskAnchors(new Map([['cid/task-dead', 'om_topic']]));
     queue.absorb([
       { uuid: 'h-created', timestampMs: 1, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-dead' },
-      { uuid: 'h-retired', timestampMs: 2, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-dead' },
+      { uuid: 'h-created-offline', timestampMs: 2, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-offline' },
+      { uuid: 'h-retired', timestampMs: 3, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-dead' },
     ]);
     expect(queue.scheduledTaskIds().has('cid/task-dead')).toBe(false);
     expect(retired).toEqual(['cid/task-dead']);
+    expect(anchored).toEqual([{ taskId: 'cid/task-offline', anchor: undefined }]);
 
     // A retirement for an unknown id must not notify (no durable delete needed).
     queue.absorb([

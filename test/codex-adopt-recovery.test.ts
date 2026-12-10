@@ -503,3 +503,29 @@ describe('adopted Codex recovery around a passed mark', () => {
       .toEqual([{ turnId: 'om_ask', local: false, finalText: 'downloaded' }]);
   });
 });
+
+describe('Antigravity scheduled frontier replay', () => {
+  it('recovers a pre-attach scheduled chain without releasing older ordinary output', () => {
+    const queue = new CodexBridgeQueue(() => 5_000);
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-1', 'om_origin']]));
+    const oldUser = { ...event('user', 100, 'ordinary old'), rolloutOffset: 10 };
+    const oldFinal = { ...event('assistant_final', 200, 'ordinary old answer'), rolloutOffset: 20 };
+    const wake: CodexBridgeEvent = {
+      kind: 'scheduled_turn_start', timestampMs: 1_000, text: '', uuid: 'scheduled-wake-old',
+      scheduledTaskId: 'cid/task-1', scheduledFireId: 'cid/task-1@step-4', rolloutOffset: 100,
+    };
+    const scheduledFinal = { ...event('assistant_final', 1_100, 'missed cron report'), rolloutOffset: 110 };
+    const result = restoreCodexAdoptTurns(path, rollout, queue,
+      [oldUser, oldFinal, wake, scheduledFinal], 5_000, 5_000,
+      { scheduledRecoveryFromOffset: 100 });
+
+    expect(result.history).toEqual([oldUser, oldFinal]);
+    expect(result.live).toEqual([wake, scheduledFinal]);
+    queue.absorb(result.history);
+    queue.ingest(result.live);
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'scheduled-cid/task-1@step-4', isScheduled: true,
+      replyAnchorTurnId: 'om_origin', finalText: 'missed cron report',
+    }]);
+  });
+});

@@ -1073,9 +1073,12 @@ function antigravityRecordLocation(
   lineStart: number,
   generation: number | undefined,
 ): Pick<CodexBridgeEvent, 'uuid' | 'rolloutPath' | 'rolloutOffset'> {
-  if (generation === undefined) return { uuid: `${path}:${lineStart}` };
   return {
-    uuid: `${path}#antigravity-generation-${generation}:${lineStart}`,
+    uuid: generation === undefined
+      ? `${path}:${lineStart}`
+      : `${path}#antigravity-generation-${generation}:${lineStart}`,
+    // Keep physical coordinates on synthetic scheduled lifecycle events too.
+    // Their UUID suffixes deliberately prevent offset recovery from the id.
     rolloutPath: path,
     rolloutOffset: lineStart,
   };
@@ -2826,13 +2829,21 @@ function foldRecord(
             text: '',
             scheduledTaskId: daemonId,
             scheduledFireId: fireId,
+            ...(step !== undefined ? { logicalStep: step } : {}),
             ...nextEventTurn,
           });
+          // A wake from a restored anchor is current liveness evidence. Rebuild
+          // the daemon identity even when the post-restart driver state began
+          // empty; the durable routing anchor alone never supplies this proof.
           return {
             ...nextEventTurn,
             ...(step !== undefined ? { currentUserInputStep: step } : {}),
             hasOpenTurn: true,
             ...ignoredDaemonTaskState(state),
+            ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonId])],
+            activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonId])],
+            scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonId])],
+            ...daemonHintState(state),
           };
         }
       }
@@ -2921,36 +2932,33 @@ function foldRecord(
  * and legacy raw-record occurrence counts suppress history in that window.
  */
 /**
- * Stable-reorder `scheduled_task_created` events so each follows the USER_INPUT
- * that logically owns it. Antigravity can flush a planner record (containing
- * the `schedule` call) before its USER_INPUT even though the input has the
- * smaller step_index; in physical order the creation then reaches the bridge
- * queue while the previous turn is still the collector and gets pinned to the
- * wrong topic. We correlate by step_index (greatest user step below the
- * creation's step) and move the event directly after that user event. Events
- * without a matching user in this batch are untouched; the queue then applies
- * its positive-owner / anchorless rule.
+ * Stable-reorder `scheduled_task_created` events so each follows the logical
+ * turn owner: the greatest USER_INPUT or scheduled_turn_start step below the
+ * creation's step. The latter matters when a running cron creates another cron
+ * in the same drain as an unrelated explicit turn. Events without a matching
+ * owner in this batch are untouched; the queue then applies its positive-owner
+ * / anchorless rule.
  */
 function reorderScheduledCreationsAfterOwners(events: CodexBridgeEvent[]): void {
-  const userByStep = new Map<number, CodexBridgeEvent>();
+  const ownerByStep = new Map<number, CodexBridgeEvent>();
   for (const ev of events) {
-    if (ev.kind === 'user' && typeof ev.logicalStep === 'number') {
-      // Keep the first user at a given step; steps are unique per record.
-      if (!userByStep.has(ev.logicalStep)) userByStep.set(ev.logicalStep, ev);
+    if ((ev.kind === 'user' || ev.kind === 'scheduled_turn_start') && typeof ev.logicalStep === 'number') {
+      // Keep the first owner at a given step; steps are unique per record.
+      if (!ownerByStep.has(ev.logicalStep)) ownerByStep.set(ev.logicalStep, ev);
     }
   }
-  if (userByStep.size === 0) return;
-  const userSteps = [...userByStep.keys()].sort((a, b) => a - b);
+  if (ownerByStep.size === 0) return;
+  const ownerSteps = [...ownerByStep.keys()].sort((a, b) => a - b);
   // Process from the end so earlier moves do not shift indices of later ones.
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i]!;
     if (ev.kind !== 'scheduled_task_created' || typeof ev.logicalStep !== 'number') continue;
     let ownerStep: number | undefined;
-    for (let s = userSteps.length - 1; s >= 0; s--) {
-      if (userSteps[s]! < ev.logicalStep) { ownerStep = userSteps[s]!; break; }
+    for (let s = ownerSteps.length - 1; s >= 0; s--) {
+      if (ownerSteps[s]! < ev.logicalStep) { ownerStep = ownerSteps[s]!; break; }
     }
     if (ownerStep === undefined) continue;
-    const owner = userByStep.get(ownerStep)!;
+    const owner = ownerByStep.get(ownerStep)!;
     const ownerIndex = events.indexOf(owner);
     if (ownerIndex === -1) continue;
     if (i === ownerIndex + 1) continue; // already immediately after its owner
@@ -2958,6 +2966,43 @@ function reorderScheduledCreationsAfterOwners(events: CodexBridgeEvent[]): void 
     const newOwnerIndex = events.indexOf(owner);
     events.splice(newOwnerIndex + 1, 0, ev);
   }
+}
+
+/** Streaming, read-only daemon reconciliation for a pre-frontier migration.
+ *  Uses the same fold/tombstone rules as live drains but bounded 64 KiB reads,
+ *  so a large historical transcript never becomes one giant JS string. The
+ *  caller partitions emitted events against its pre-scan baseline. */
+export function reconcileAntigravityDaemonHistory(
+  path: string,
+  knownScheduledTaskIds?: ReadonlySet<string>,
+): { events: CodexBridgeEvent[]; state: AntigravityTranscriptState } {
+  const before = statSync(path);
+  const events: CodexBridgeEvent[] = [];
+  const retiredScheduledIds = new Set<string>();
+  let state: AntigravityTranscriptState = {};
+  let scanError: unknown;
+  const scanned = scanJsonlFromOffset(path, 0, {
+    onLine: (line, lineStart) => {
+      if (!line) return;
+      let obj: any;
+      try { obj = JSON.parse(line); } catch { return; }
+      state = foldRecord(
+        path, lineStart, obj, recordTimestampMs(obj), events, state,
+        false, undefined, knownScheduledTaskIds, retiredScheduledIds,
+      );
+    },
+    onError: error => { scanError = error; },
+  });
+  if (scanError) throw scanError;
+  if (!scanned) throw new Error('antigravity_daemon_reconcile_read_failed');
+  const after = statSync(path);
+  // Ordinary appends are handled by the caller's baseline partition. Replacing
+  // the inode mid-scan has no single coherent history, so fail this attempt.
+  if (before.dev !== after.dev || before.ino !== after.ino) {
+    throw new Error('antigravity_daemon_reconcile_identity_changed');
+  }
+  reorderScheduledCreationsAfterOwners(events);
+  return { events, state };
 }
 
 export function drainAntigravityTranscript(
@@ -3053,9 +3098,9 @@ export function drainAntigravityTranscript(
 
   // Antigravity may append a planner record (which launches the cron) before
   // its USER_INPUT record is physically flushed. Stable-reorder each creation
-  // to immediately follow its owning user event (greatest user step below the
-  // creation's step) so the queue anchors it to the correct turn. A creation
-  // with no matching user in this batch is left in place; the queue then binds
+  // to immediately follow its owning explicit/scheduled turn start (the greatest
+  // owner step below the creation step) so the queue anchors it to the correct
+  // turn. A creation with no matching owner in this batch is left in place; the
   // it only to a positive owner or records it anchorless.
   reorderScheduledCreationsAfterOwners(events);
 

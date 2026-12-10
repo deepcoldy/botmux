@@ -9,6 +9,7 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { readScheduledTaskAnchors } from '../src/services/bridge-scheduled-anchors.js';
+import { readAntigravityScheduledRecovery } from '../src/services/antigravity-scheduled-recovery.js';
 import type { DaemonToWorker, PersistentBackendTarget, WorkerToDaemon } from '../src/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
@@ -46,7 +47,18 @@ function spawnWorkerProcess(
   const child = process.env.BOTMUX_TEST_WORKER_BINARY
     ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
     : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
-  child.on('message', m => messages.push(m as WorkerToDaemon));
+  child.on('message', m => {
+    const message = m as WorkerToDaemon;
+    messages.push(message);
+    // Model the daemon's durable V2 receipt so already-acknowledged outputs do
+    // not remain pending and obscure whether transcript recovery duplicated one.
+    if (message.type === 'final_output' && message.handoff?.version === 2) {
+      child.send({
+        type: 'final_output_settled', id: message.handoff.id,
+        fingerprint: message.handoff.fingerprint, token: message.handoff.token,
+      });
+    }
+  });
   child.stdout?.on('data', b => logs.push(b.toString()));
   child.stderr?.on('data', b => logs.push(b.toString()));
   child.send(initMsg);
@@ -89,10 +101,8 @@ function spawnWorkerProcess(
 }
 
 describe('Antigravity native scheduled turn end-to-end worker integration', () => {
-  it.skipIf(!tmuxAvailable)(
-    'forwards IsDaemon scheduled turns in live process, survives tmux worker restart/reattach with 1 background task in footer, resists exit-phrase spoofing, and retires only on confirmed kill',
-    async () => {
-      const sessionId = `agy-sched-e2e-${randomUUID()}`;
+  const runCase = async (mode: 'entirely-detached' | 'started-before-detach') => {
+      const sessionId = `agy-sched-${mode}-${randomUUID()}`;
       const root = mkdtempSync('/tmp/bmx-agy-sched-e2e-');
       const dataDir = join(root, 'data');
       const botmuxDir = join(root, '.botmux');
@@ -106,6 +116,8 @@ describe('Antigravity native scheduled turn end-to-end worker integration', () =
       const cliPidFile = join(root, 'cli.pid');
       const fire1Signal = join(root, 'fire-1.signal');
       const fire2Signal = join(root, 'fire-2.signal');
+      const fire2DoneSignal = join(root, 'fire-2.done');
+      const fire2ReleaseSignal = join(root, 'fire-2.release');
 
       const oscConfig = {
         idle: osc('state=idle:app=antigravity'),
@@ -135,6 +147,9 @@ const cid = ${JSON.stringify(CONVERSATION_ID)};
 const cronId = ${JSON.stringify(CRON_TASK_ID)};
 const fire1Signal = ${JSON.stringify(fire1Signal)};
 const fire2Signal = ${JSON.stringify(fire2Signal)};
+const fire2DoneSignal = ${JSON.stringify(fire2DoneSignal)};
+const fire2ReleaseSignal = ${JSON.stringify(fire2ReleaseSignal)};
+const holdFire2UntilRelease = ${JSON.stringify(mode === 'started-before-detach')};
 
 let input = '';
 let handled = 0;
@@ -256,8 +271,19 @@ setInterval(() => {
         status: 'DONE',
         content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=' + nowIso + ' sender=' + cronId + ' priority=MESSAGE_PRIORITY_HIGH content=Task id "' + cronId + '" finished with result: 巡检第2次\\n</SYSTEM_MESSAGE>',
       });
-      appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '【巡检 2】重启 reattach 后依然正常。' });
-      draw((emitOsc ? OSC.done : '') + screen('【巡检 2】重启 reattach 后依然正常。', '1 background task'));
+      const finishFire2 = () => {
+        appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '【巡检 2】重启 reattach 后依然正常。' });
+        fs.writeFileSync(fire2DoneSignal, 'done');
+        draw((emitOsc ? OSC.done : '') + screen('【巡检 2】重启 reattach 后依然正常。', '1 background task'));
+      };
+      if (!holdFire2UntilRelease) finishFire2();
+      else {
+        const releasePoll = setInterval(() => {
+          if (!fs.existsSync(fire2ReleaseSignal)) return;
+          clearInterval(releasePoll);
+          finishFire2();
+        }, 50);
+      }
     }, 150);
   }
 }, 50);
@@ -277,6 +303,7 @@ setInterval(() => {
       let worker1: WorkerProcessHandle | undefined;
       let worker2: WorkerProcessHandle | undefined;
       const anchorsPath = join(dataDir, 'turn-marks', `${sessionId}.cron-anchors.json`);
+      const recoveryPath = join(dataDir, 'turn-marks', `${sessionId}.cron-recovery.json`);
 
       try {
         // 1) Worker 1 spawns fake-agy in tmux, creates standing IsDaemon cron in Turn 1,
@@ -296,6 +323,7 @@ setInterval(() => {
           promptInjection: 'none',
           larkAppId: 'app_test',
           larkAppSecret: 'secret',
+          finalOutputHandoff: { version: 2, token: 'scheduled-recovery-test', frozenImOnly: true },
         });
 
         await worker1.waitFor(
@@ -335,11 +363,34 @@ setInterval(() => {
           content: '【巡检 1】全区正常。',
         });
         expect(sched1.terminalLocal).toBeUndefined();
+        expect(sched1.handoff?.version).toBe(2);
 
-        // 2) Detach Worker 1 (simulating botmux daemon restart while tmux agy keeps running)
-        //    and start Worker 2 with resume + persistentBackendTarget (true tmux reattach).
+        // The last live scheduled final advanced a durable, pre-detach frontier.
+        await worker1.waitFor(() => {
+          const recovery = readAntigravityScheduledRecovery(recoveryPath);
+          return !!recovery.frontier && recovery.frontier.offsetAtMark > 0 && recovery.openFires.length === 0;
+        }, 'Worker 1 durable scheduled frontier');
+
+        if (mode === 'started-before-detach') {
+          // The worker observes and persists the wake, but the model final is held
+          // until after the worker disappears.
+          writeFileSync(fire2Signal, 'fire-2');
+          await worker1.waitFor(() => readAntigravityScheduledRecovery(recoveryPath).openFires
+            .some(fire => fire.scheduledFire.fireId.includes('@step-')
+              && fire.scheduledFire.replyAnchorTurnId === 'om_origin_topic'),
+          'Worker 1 persisted open scheduled fire before detach');
+        }
+
+        // Detach Worker 1 while tmux and the native CLI keep running.
         await worker1.detach();
         worker1 = undefined;
+        if (mode === 'entirely-detached') writeFileSync(fire2Signal, 'fire-2');
+        else writeFileSync(fire2ReleaseSignal, 'release-fire-2');
+        const detachedDeadline = Date.now() + EVENT_TIMEOUT_MS;
+        while (!existsSync(fire2DoneSignal)) {
+          if (Date.now() >= detachedDeadline) throw new Error('Detached scheduled fire did not complete');
+          await new Promise(r => setTimeout(r, 40));
+        }
 
         worker2 = spawnWorkerProcess(workerEnv, {
           type: 'init',
@@ -358,6 +409,7 @@ setInterval(() => {
           promptInjection: 'none',
           larkAppId: 'app_test',
           larkAppSecret: 'secret',
+          finalOutputHandoff: { version: 2, token: 'scheduled-recovery-test', frozenImOnly: true },
         });
 
         await worker2.waitFor(
@@ -366,14 +418,7 @@ setInterval(() => {
           'Worker 2 restored cron_task_anchors_sync after reattach',
           WORKER_BOOT_TIMEOUT_MS,
         );
-        await worker2.waitFor(
-          () => worker2!.logs().includes('Codex bridge baselined:'),
-          'Worker 2 baselined transcript on reattach',
-          EVENT_TIMEOUT_MS,
-        );
-
-        // Trigger autonomous cron iteration 2 on reattached Worker 2 (footer still shows "1 background task").
-        writeFileSync(fire2Signal, 'fire-2');
+        // The detached fire must be recovered rather than skipped by EOF.
         await worker2.waitFor(
           () => worker2!.messages.some(m => m.type === 'final_output' && m.turnId.startsWith('scheduled-')),
           'Worker 2 post-reattach autonomous scheduled iteration 2 final_output',
@@ -387,8 +432,13 @@ setInterval(() => {
           content: '【巡检 2】重启 reattach 后依然正常。',
         });
         expect(sched2.terminalLocal).toBeUndefined();
-
-        // 3) User cancels the cron on Worker 2: first kill returns GENERIC ERROR, second returns GENERIC DONE.
+        expect(sched2.handoff?.version).toBe(2);
+        expect(worker2.messages.filter(m => m.type === 'final_output'
+          && 'content' in m && m.content.includes('【巡检 1】'))).toHaveLength(0);
+        await worker2.waitFor(() => {
+          const recovery = readAntigravityScheduledRecovery(recoveryPath);
+          return !!recovery.frontier && recovery.openFires.length === 0;
+        }, 'Worker 2 advanced frontier after recovered final was staged');
         await worker2.waitFor(
           () => worker2!.messages.some(m => m.type === 'prompt_ready'),
           'Worker 2 prompt_ready before cancel message',
@@ -413,6 +463,10 @@ setInterval(() => {
           'Worker 2 cleared cron_task_anchors_sync after confirmed kill',
         );
         expect(readScheduledTaskAnchors(anchorsPath).size).toBe(0);
+        await worker2.waitFor(() => {
+          const recovery = readAntigravityScheduledRecovery(recoveryPath);
+          return !recovery.frontier && recovery.openFires.length === 0;
+        }, 'Worker 2 cleared scheduled recovery after confirmed kill');
       } finally {
         if (worker1) await killProcessTree(worker1.child);
         if (worker2) await killProcessTree(worker2.child);
@@ -424,7 +478,17 @@ setInterval(() => {
         }
         rmSync(root, { recursive: true, force: true });
       }
-    },
+  };
+
+  it.skipIf(!tmuxAvailable)(
+    'recovers a scheduled fire and final produced entirely while the worker is detached',
+    async () => runCase('entirely-detached'),
+    CASE_TIMEOUT_MS,
+  );
+
+  it.skipIf(!tmuxAvailable)(
+    'recovers a scheduled wake persisted before detach whose final arrives after detach',
+    async () => runCase('started-before-detach'),
     CASE_TIMEOUT_MS,
   );
 });

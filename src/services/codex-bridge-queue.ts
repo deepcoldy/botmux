@@ -805,6 +805,10 @@ export class CodexBridgeQueue {
       if (ev.kind === 'scheduled_task_created' && ev.scheduledTaskId) {
         if (!this.scheduledTaskAnchors.has(ev.scheduledTaskId)) {
           this.scheduledTaskAnchors.set(ev.scheduledTaskId, undefined);
+          // A cron first observed in absorbed/offline history still needs a
+          // durable null anchor; otherwise the next EOF-baselined worker would
+          // forget the surviving task even though this worker recognized it.
+          try { this.scheduledTaskAnchorObserver?.(ev.scheduledTaskId, undefined); } catch { /* observer only */ }
         }
       } else if (ev.kind === 'scheduled_task_retired' && ev.scheduledTaskId) {
         // Historical retirement still reconciles the durable store and daemon
@@ -1664,6 +1668,8 @@ export class CodexBridgeQueue {
       }
       const fireId = ev.scheduledFireId || ev.uuid;
       const taskId = ev.scheduledTaskId;
+      const recoveryPath = ev.rolloutPath ?? rolloutLinePath(ev.uuid);
+      const recoveryOffset = codexBridgeEventRolloutOffset(ev);
       const anchor = taskId && this.scheduledTaskAnchors.has(taskId)
         ? this.scheduledTaskAnchors.get(taskId)
         : undefined;
@@ -1680,6 +1686,8 @@ export class CodexBridgeQueue {
         ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}),
         markTimeMs: ev.timestampMs,
         transcriptStartTimeMs: ev.timestampMs,
+        ...(recoveryPath ? { recoveryJsonlPathAtMark: recoveryPath } : {}),
+        ...(recoveryOffset !== undefined ? { recoveryOffsetAtMark: recoveryOffset } : {}),
       };
       const insertAt = this.queue.findIndex(t => !t.started);
       if (insertAt === -1) this.queue.push(scheduledTurn);
