@@ -398,6 +398,9 @@ import {
   getChatReplyModeState,
   isChatReplyModeInheritArg,
   normalizeChatReplyMode,
+  normalizeGroupMentionMode,
+  resolveGroupMentionMode,
+  setChatMentionMode,
   setChatReplyMode,
   type ChatReplyMode,
 } from '../services/chat-reply-mode-store.js';
@@ -12654,6 +12657,25 @@ ipcRoute('PUT', '/api/group-reply-mode/:chatId', async (req, res, p) => {
   return jsonRes(res, 200, { ...result, chatId: p.chatId });
 });
 
+// Per-chat @ policy companion to /api/group-reply-mode. Host clients and local
+// E2E teardown can restore a baseline without another fragile round of browser
+// commands. Same HMAC, topology and hot-write path as /mention-mode.
+ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
+  if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
+  if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
+  let body: unknown;
+  try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const mode = normalizeGroupMentionMode(typeof (body as any)?.mode === 'string' ? (body as any).mode : undefined);
+  if (!mode) return jsonRes(res, 400, { ok: false, error: 'invalid_mode' });
+  const chatMode = await getChatModeStrict(cachedLarkAppId, p.chatId);
+  if (chatMode === 'unknown') return jsonRes(res, 503, { ok: false, error: 'chat_mode_unconfirmed' });
+  if (chatMode !== 'group') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
+  if (isSessionGroup(p.chatId)) return jsonRes(res, 409, { ok: false, error: 'session_group_not_configurable' });
+  const result = await setChatMentionMode(cachedLarkAppId, p.chatId, mode);
+  if (!result.ok) return jsonRes(res, 500, { ok: false, error: result.reason });
+  return jsonRes(res, 200, { ...result, chatId: p.chatId });
+});
+
 ipcRoute('PUT', '/api/group-idle-close/:chatId', requireBoundBot(async (req, res, p) => {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   let settings: GroupIdleCloseSettings;
@@ -12807,6 +12829,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
         serialInput: groupSerialInput[c.chatId] === true,
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeState(cachedLarkAppId, c.chatId),
+        mentionMode: resolveGroupMentionMode(cachedLarkAppId, c.chatId),
         ...(groupDefaultModels[c.chatId] ? { defaultModels: groupDefaultModels[c.chatId] } : {}),
         firstSeenAt: seenMap.get(c.chatId) ?? null,
         hasRole,
