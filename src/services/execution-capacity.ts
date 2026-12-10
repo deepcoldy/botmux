@@ -48,6 +48,11 @@ export interface CapacityRequest {
   terminalAt?: number;
   /** The async result authority has durably accepted this terminal outcome. */
   terminalAcknowledged?: boolean;
+  /** True only when the terminal was decided before any IPC dispatch (still in
+   * pending, or a `prepared` inFlight). Post-dispatch `attempted/submitted`
+   * teardown keeps the native completion/dispatch-unknown recovery semantics and
+   * must not be promoted to a non-overridable `turn_terminal`. */
+  terminalPreDispatch?: boolean;
 }
 export function executionCapacityTrustedCaller(request: CapacityRequest): TrustedCaller | undefined {
   // Legacy queued forks/adopts already carry their authenticated caller in
@@ -118,6 +123,7 @@ export function executionCapacityTerminalForTurn(botId: string, sessionId: strin
   const record = readExecutionCapacityState(botId)?.records[sessionId];
   if (!record || record.subject?.kind === 'v3_attempt') return;
   const request = [...record.history].reverse().find(input => input.turnId === turnId && input.state === 'terminal'
+    && input.terminalPreDispatch === true
     && (input.outcome === 'rejected' || input.outcome === 'cancelled'));
   if (!request) return;
   return { triggerId: turnId, reason: request.terminalReason ?? `capacity_request_${request.outcome}`,
@@ -186,6 +192,7 @@ function trimExecutionCapacityHistory(record: ExecutionCapacityRecord): void {
 }
 export function executionCapacityTerminalPending(record: ExecutionCapacityRecord, input: CapacityRequest): boolean {
   return record.subject?.kind !== 'v3_attempt' && input.state === 'terminal'
+    && input.terminalPreDispatch === true
     && (input.outcome === 'rejected' || input.outcome === 'cancelled') && !input.terminalAcknowledged;
 }
 /** Transfer committed rejections to the existing per-turn result authority. */
@@ -384,7 +391,7 @@ export function dequeueExecutionCapacity(args: {
       if (reason) {
         appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const,
           outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const,
-          terminalReason: reason, terminalAt: args.now })));
+          terminalReason: reason, terminalAt: args.now, terminalPreDispatch: true })));
         record.pending = [];
         record.phase = reason === 'session_closed' ? 'cancelled' : 'rejected';
         record.reason = reason;
@@ -407,7 +414,7 @@ export function dequeueExecutionCapacity(args: {
       followup.reason = 'permission_revoked';
       // Preserve rejected exact inputs, not a synthetic replay.
       appendExecutionCapacityHistory(followup, followup.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'rejected' as const,
-        terminalReason: 'permission_revoked', terminalAt: args.now })));
+        terminalReason: 'permission_revoked', terminalAt: args.now, terminalPreDispatch: true })));
       followup.pending = [];
       publish(rows, followup);
     }
@@ -567,7 +574,7 @@ export function cancelWaitingExecutionCapacity(botId: string, sessionId: string)
     const record = state.records[sessionId];
     if (!record || held(record) || record.phase === 'reconciliation_required' || record.inFlight.length) return false;
     appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
-      terminalReason: 'capacity_wait_cancelled', terminalAt: Date.now() })));
+      terminalReason: 'capacity_wait_cancelled', terminalAt: Date.now(), terminalPreDispatch: true })));
     record.pending = [];
     record.phase = 'cancelled';
     record.reason = 'capacity_wait_cancelled';
@@ -705,8 +712,16 @@ export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: 
     }
     if (record.workerGeneration !== generation) return false;
     const wasHeld = record.token !== undefined;
-    appendExecutionCapacityHistory(record, [...record.inFlight, ...record.pending].map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
-      terminalReason: 'execution_teardown_confirmed', terminalAt: Date.now() })));
+    const teardownAt = Date.now();
+    // Only `prepared` (never reached IPC dispatch) is a provable pre-dispatch
+    // cancel eligible for the strict async terminal outbox. `attempted/submitted`
+    // already reached a worker: preserve native completion / dispatch-unknown
+    // recovery instead of sealing it as a non-overridable turn_terminal.
+    appendExecutionCapacityHistory(record, [...record.inFlight, ...record.pending].map(input => ({
+      ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
+      terminalReason: 'execution_teardown_confirmed', terminalAt: teardownAt,
+      terminalPreDispatch: input.state === 'prepared',
+    })));
     record.inFlight = [];
     record.pending = [];
     record.token = undefined;

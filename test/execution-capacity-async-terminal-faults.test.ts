@@ -337,4 +337,59 @@ describe('independent exact async terminal adversarial controls', () => {
       evidence('ADV-ASYNC-READ-FAULT', { before, during, after, pendingDuring, pendingAfter });
     });
   });
+
+  it('ADV-ASYNC-TEARDOWN-SUBMITTED: post-dispatch teardown never seals a late real completion', () => {
+    const ds = make(40);
+    const sid = ds.session.sessionId;
+    const turnId = 'turn-teardown-submitted';
+    const req: capacity.CapacityRequest = { id: 'req-teardown-submitted', kind: 'input', turnId, admittedAt: 1000, state: 'prepared', payload: { content: 'late output turn' } };
+    const grant = capacity.admitExecutionCapacity({ botId: APP, sessionId: sid, request: req, policy: policy(), bootId: 'boot-old' });
+    if (grant.kind !== 'dispatch') throw new Error('fixture admission failed');
+    capacity.markExecutionCapacityDispatch(APP, sid, grant.token, req.id, 7, grant.ownerEpoch ? { ownerEpoch: grant.ownerEpoch } : undefined);
+    capacity.observeExecutionCapacityInput(APP, sid, turnId, 7);
+    const record = store.readExecutionCapacityState(APP)!.records[sid];
+    expect(record.inFlight[0].state).toBe('submitted');
+    asyncTriggers.recordPending(sid, turnId, 1000, APP);
+
+    const row = store.getOwnedSession(sid)!;
+    const original = capacity.executionCapacityRecoveryReceipt(record, row);
+    const refreshed = capacity.refreshExecutionCapacityCloseReceipt(record, row, original)!;
+    expect(capacity.releaseExecutionCapacityAfterTeardown(APP, sid, original.workerGeneration, original.token, refreshed)).toBe(true);
+    capacity.flushExecutionCapacityTerminals(APP);
+
+    // A submitted turn already reached a worker: the strict result stays pending
+    // (no non-overridable turn_terminal) and the read-side fallback does not upgrade it.
+    expect(asyncTriggers.lookup(sid, turnId)?.result.status).toBe('pending');
+    expect(capacity.executionCapacityTerminalForTurn(APP, sid, turnId)).toBeUndefined();
+    // The actual final output captured after teardown still becomes the authority.
+    const outcome = asyncTriggers.recordCompletedStrict(sid, turnId, 'ACTUAL FINAL OUTPUT', Date.now(), APP);
+    expect(outcome).toBe('completed');
+    expect(asyncTriggers.lookup(sid, turnId)?.result).toMatchObject({ status: 'completed', content: 'ACTUAL FINAL OUTPUT' });
+  });
+
+  it('ADV-ASYNC-TEARDOWN-PREPARED: a prepared in-flight teardown is provably pre-dispatch and hands off', () => {
+    const ds = make(41);
+    const sid = ds.session.sessionId;
+    const turnId = 'turn-teardown-prepared';
+    const req: capacity.CapacityRequest = { id: 'req-teardown-prepared', kind: 'input', turnId, admittedAt: 1000, state: 'prepared', payload: { content: 'never dispatched' } };
+    const grant = capacity.admitExecutionCapacity({ botId: APP, sessionId: sid, request: req, policy: policy(), bootId: 'boot-old' });
+    if (grant.kind !== 'dispatch') throw new Error('fixture admission failed');
+    // Deliberately do NOT markDispatch/observeInput: the reservation is still `prepared`.
+    const record = store.readExecutionCapacityState(APP)!.records[sid];
+    expect(record.inFlight[0].state).toBe('prepared');
+    asyncTriggers.recordPending(sid, turnId, 1000, APP);
+
+    const row = store.getOwnedSession(sid)!;
+    const original = capacity.executionCapacityRecoveryReceipt(record, row);
+    const refreshed = capacity.refreshExecutionCapacityCloseReceipt(record, row, original)!;
+    expect(capacity.releaseExecutionCapacityAfterTeardown(APP, sid, original.workerGeneration, original.token, refreshed)).toBe(true);
+    capacity.flushExecutionCapacityTerminals(APP);
+
+    expect(asyncTriggers.lookup(sid, turnId)?.result).toMatchObject({
+      status: 'failed', reason: 'turn_terminal', terminalErrorCode: 'execution_teardown_confirmed',
+    });
+    expect(capacity.executionCapacityTerminalForTurn(APP, sid, turnId)?.reason).toBe('execution_teardown_confirmed');
+    // A genuine pre-dispatch cancel is a strong terminal that completion cannot override.
+    expect(asyncTriggers.recordCompletedStrict(sid, turnId, 'late?', Date.now(), APP)).toBe('terminal');
+  });
 });
