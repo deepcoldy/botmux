@@ -25,9 +25,16 @@ const anySchemePrefix = /[a-z][a-z0-9+.-]*:\/\//gi;
 // bounded so a long marker cannot backtrack.
 const pemBeginPattern = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY(?: [A-Z0-9 ]{0,64})?-----/yi;
 const pemEndPattern = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY(?: [A-Z0-9 ]{0,64})?-----/yi;
-const pemBeginMarker = /-----BEGIN /gi;
-const pemEndMarker = /-----END /gi;
-const cookieHeaderPattern = /(^|[^\w-])(cookie|set-cookie)(["']?)(\s*:\s*)([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gim;
+// Broad, linear marker walker used to order BEGIN/END markers. It tolerates
+// malformed dash counts so a malformed private header is classified and fails
+// closed instead of being ignored. The strict patterns decide canonical shape.
+const pemMarkerPattern = /-{3,}[ \t]*(BEGIN|END)\b/gi;
+// Cookie/Set-Cookie whole-value header. Accept ':' (HTTP header) or '='
+// (assignment/query form) and an optional backslash before the closing quote
+// so double-serialized JSON (`\"Cookie\":\"...\"`) is still caught. The value
+// runs to end of line plus folded continuation lines, including ';'-separated
+// cookie pairs/attributes.
+const cookieHeaderPattern = /(^|[^\w-])(cookie|set-cookie)(\\?["']?)(\s*[:=]\s*)([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gim;
 
 // Trace-owned credential families that the shared isSecretIdentifier does not
 // cover (it knows token/secret/key/password/passwd/pwd). Match them on
@@ -36,6 +43,12 @@ const cookieHeaderPattern = /(^|[^\w-])(cookie|set-cookie)(["']?)(\s*:\s*)([^\r\
 // matching keeps ordinary words such as "authorizationish" non-secret.
 const traceSecretSegments = new Set([
   'auth', 'authorization', 'credential', 'credentials', 'sig', 'signature', 'signatures',
+  // Cookie/session families: bare `cookie`/`sid` are also in sensitiveKey, but
+  // compounds such as requestCookie / cookieHeader / requestSid normalize to
+  // these segments and must classify too. `session` alone is deliberately NOT
+  // here (sessionName/sessionCount are not credentials); the session-id family
+  // is matched as an adjacent session+id pair below.
+  'cookie', 'cookies', 'sid',
 ]);
 
 function hasTraceSecretSegment(key: string): boolean {
@@ -45,7 +58,13 @@ function hasTraceSecretSegment(key: string): boolean {
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
     .replace(/([A-Za-z])([0-9])/g, '$1_$2')
     .replace(/([0-9])([A-Za-z])/g, '$1_$2');
-  return normalized.split(/[-_]+/).filter(Boolean).some(part => traceSecretSegments.has(part.toLowerCase()));
+  const parts = normalized.split(/[-_]+/).filter(Boolean).map(part => part.toLowerCase());
+  if (parts.some(part => traceSecretSegments.has(part))) return true;
+  // requestSessionId / session_id / xSessionID: the adjacent session+id pair.
+  for (let i = 0; i + 1 < parts.length; i++) {
+    if (parts[i] === 'session' && parts[i + 1] === 'id') return true;
+  }
+  return false;
 }
 
 export function isTraceSecretKey(key: string): boolean {
@@ -171,53 +190,75 @@ function scrubCookieHeaders(text: string): string {
   );
 }
 
+function pemNormalizeLabel(header: string): string {
+  return header
+    .replace(/^-{2,}[ \t]*(?:BEGIN|END)[ \t]+/i, '')
+    .replace(/[ \t]*-{2,}[ \t]*$/i, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+}
+
 function scrubPemBlocks(text: string): string {
+  // output holds finalized prefixes; last is the offset just after the last
+  // cleanly closed block. Any structural ambiguity inside a private-key block
+  // (nested BEGIN, label mismatch, malformed header/END, truncation) converges
+  // to one redaction spanning the active block through EOF, so no key material
+  // can survive on a trailing segment.
   let output = '';
   let last = 0;
-  let cursor = 0;
+  let activeBegin = -1;
+  let activeLabel: string | null = null;
+  pemMarkerPattern.lastIndex = 0;
 
-  while (cursor < text.length) {
-    pemBeginMarker.lastIndex = cursor;
-    const beginMarker = pemBeginMarker.exec(text);
-    if (!beginMarker) break;
-    const begin = beginMarker.index;
+  const failClosed = (badMarker: number): string => {
+    const start = activeLabel !== null ? activeBegin : badMarker;
+    output += text.slice(last, start) + redacted;
+    return output;
+  };
 
-    pemBeginPattern.lastIndex = begin;
-    const beginMatch = pemBeginPattern.exec(text);
-    if (!beginMatch || beginMatch.index !== begin) {
-      cursor = begin + 1;
+  let marker: RegExpExecArray | null;
+  while ((marker = pemMarkerPattern.exec(text))) {
+    const at = marker.index;
+    const kind = marker[1]!.toUpperCase();
+    const newline = text.indexOf('\n', at);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const header = text.slice(at, lineEnd);
+    const isPrivateKey = /PRIVATE[ \t]+KEY/i.test(header);
+    pemMarkerPattern.lastIndex = lineEnd;
+
+    if (activeLabel === null) {
+      if (kind !== 'BEGIN' || !isPrivateKey) continue;
+      pemBeginPattern.lastIndex = at;
+      const beginMatch = pemBeginPattern.exec(text);
+      if (!beginMatch || beginMatch.index !== at) {
+        // A recognizable private-key declaration with a malformed or oversized
+        // header has an untrustworthy extent; redact through EOF.
+        return failClosed(at);
+      }
+      activeLabel = pemNormalizeLabel(beginMatch[0]);
+      activeBegin = at;
       continue;
     }
 
-    const contentStart = begin + beginMatch[0].length;
-    let end = -1;
-    let endMatch: RegExpExecArray | null = null;
-    pemEndMarker.lastIndex = contentStart;
-    let endMarker: RegExpExecArray | null;
-    while ((endMarker = pemEndMarker.exec(text))) {
-      const candidate = endMarker.index;
-      pemEndPattern.lastIndex = candidate;
-      const candidateMatch = pemEndPattern.exec(text);
-      if (candidateMatch && candidateMatch.index === candidate) {
-        end = candidate;
-        endMatch = candidateMatch;
-        break;
-      }
-    }
+    // Inside an active block, a nested BEGIN precedes any valid close.
+    if (kind === 'BEGIN') return failClosed(at);
+    // A non-private END (PUBLIC/CERTIFICATE/decoy) does not close a private block.
+    if (!isPrivateKey) continue;
 
-    if (end === -1 || !endMatch) {
-      // A truncated BEGIN block may still contain key material; fail closed.
-      output += text.slice(last, begin) + redacted;
-      last = text.length;
-      break;
-    }
+    pemEndPattern.lastIndex = at;
+    const endMatch = pemEndPattern.exec(text);
+    if (!endMatch || endMatch.index !== at) return failClosed(at); // malformed private END
+    if (pemNormalizeLabel(endMatch[0]) !== activeLabel) return failClosed(at); // label mismatch
 
-    const blockEnd = end + endMatch[0].length;
-    output += text.slice(last, begin) + redacted;
+    const blockEnd = at + endMatch[0].length;
+    output += text.slice(last, activeBegin) + redacted;
     last = blockEnd;
-    cursor = blockEnd;
+    activeLabel = null;
+    activeBegin = -1;
   }
 
+  if (activeLabel !== null) return failClosed(activeBegin); // truncated, no matching END
   return last === 0 ? text : output + text.slice(last);
 }
 

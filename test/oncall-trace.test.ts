@@ -2001,6 +2001,62 @@ it('#4810: arbitrary-scheme userinfo scan stays linear on many @-less URLs', () 
   expect(ms).toBeLessThan(1500);
 });
 
+it('#4810 R1: PEM nesting/mismatch/malformed headers fail closed, Cookie= and escaped JSON are fully scrubbed', () => {
+  // Nested BEGIN: the first END belongs to the inner block; the trailing outer
+  // segment must not survive. The whole ambiguous region converges to redacted.
+  const nested = [
+    '-----BEGIN PRIVATE KEY-----',
+    'outer1',
+    '-----BEGIN PRIVATE KEY-----',
+    'inner',
+    '-----END PRIVATE KEY-----',
+    'outer2',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(nested)).toBe('<redacted>');
+
+  // A different private-key label on END does not close the active BEGIN.
+  const mismatched = [
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'secret1',
+    '-----END EC PRIVATE KEY-----',
+    'secret2',
+    '-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(mismatched)).toBe('<redacted>');
+
+  // A recognizable private declaration with a malformed/oversized header is
+  // untrustworthy and must redact through EOF rather than be ignored.
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY----\nsecret')).toBe('<redacted>');
+  expect(scrubTraceArtifactText(`-----BEGIN ${'A'.repeat(80)} PRIVATE KEY-----\nsecret`)).toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN RSA PRIVATE KEY-----\nsecret\n-----END EC PRIVATE KEY')).toBe('<redacted>');
+
+  // Equals-form cookie assignments must consume every ';'-separated pair.
+  expect(scrubTraceArtifactText('Cookie=foo=secret; bar=hidden')).toBe('Cookie=<redacted>');
+  expect(scrubTraceArtifactText('Set-Cookie=foo=secret; Path=/; HttpOnly')).toBe('Set-Cookie=<redacted>');
+
+  // Double-serialized JSON keeps backslashes around the quotes; the value still
+  // has to be erased (behavior assertion; escaping of the key is not pinned).
+  const escapedJson = String.raw`{\"Cookie\":\"foo=secret; bar=hidden\"}`;
+  const escapedOut = scrubTraceArtifactText(escapedJson);
+  expect(escapedOut).toContain('Cookie');
+  expect(escapedOut).not.toContain('foo=secret');
+  expect(escapedOut).not.toContain('bar=hidden');
+
+  // Cookie/session-id/sid compounds normalize into the secret family.
+  for (const key of ['requestCookie', 'cookieHeader', 'requestSetCookie', 'requestSessionId', 'requestSid']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(scrubTraceArtifactText('requestCookie=session=secret')).toBe('requestCookie=<redacted>');
+  expect(scrubTraceArtifactText('requestSessionId=secretval123')).toBe('requestSessionId=<redacted>');
+  expect(scrubTraceArtifactText('requestSid=siddsecret')).toBe('requestSid=<redacted>');
+
+  // Precision: ordinary session/id compounds must not be classified as secrets.
+  for (const key of ['sessionName', 'sessionCount', 'sessionDuration', 'sessionTitle', 'userId', 'chatId', 'messageId', 'requestId', 'outside', 'resid']) {
+    expect(isTraceSecretKey(key)).toBe(false);
+  }
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
