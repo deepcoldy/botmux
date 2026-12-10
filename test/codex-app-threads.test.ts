@@ -35,7 +35,7 @@ function fakeCodexEnv(
 }
 
 describe('generateCodexAppThreadTitle', () => {
-  it('generates an isolated semantic title through a launcher prefix', async () => {
+  it('generates an isolated semantic title even when UTF-8 spans stdout chunks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-title-generate-'));
     tempDirs.push(dir);
     const logPath = join(dir, 'requests.jsonl');
@@ -47,6 +47,7 @@ describe('generateCodexAppThreadTitle', () => {
       codexArgs: [FAKE_CODEX],
       env: fakeCodexEnv(dir, {
         FAKE_CODEX_LOG: logPath,
+        FAKE_CODEX_SPLIT_UTF8: '1',
         FAKE_CODEX_ENV_LOG: envLogPath,
       }),
       model: 'fake-low-cost-model',

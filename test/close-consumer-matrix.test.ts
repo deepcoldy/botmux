@@ -160,7 +160,7 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Returns close_failed / closed_with_residual to the sweep; a refusal is '
       + 'never reported as closed.',
   },
-  'core/session-manager.ts::restoreActiveSessions::closeSession': {
+  'core/session-manager.ts::restoreActiveSessionsBeforeCapacityReady::closeSession': {
     category: 'background',
     why: 'Restore CLI-mismatch and durable prepared-Mojo recovery: a refusal '
       + 'quarantines the row instead of leaving it active-but-unregistered.',

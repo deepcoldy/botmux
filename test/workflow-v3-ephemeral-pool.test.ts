@@ -894,6 +894,26 @@ describe('v3 ephemeral pool', () => {
     await promise;
   });
 
+  it('passes the frozen claudeCodeIsolation to worker init', async () => {
+    const worker = new ScriptedWorker();
+    const factory = factoryFor(worker);
+    const req = request();
+    req.botSnapshot.cliId = 'claude-code';
+    req.botSnapshot.claudeCodeIsolation = { strictMcpConfig: true, allowedMcpServers: ['srv'] };
+    const pool = createEphemeralPool({
+      factory,
+      workerPath: '/tmp/worker.js',
+      quiesceMs: 1,
+      resolveLarkAppSecret: () => 'secret',
+    });
+
+    const promise = pool.runNode(req);
+    await worker.waitForInit();
+    expect(worker.init?.claudeCodeIsolation).toEqual({ strictMcpConfig: true, allowedMcpServers: ['srv'] });
+    worker.emitExit(0);
+    await promise;
+  });
+
   it('passes a goal-scoped Codex runtime to worker init and attests the observed runtime', async () => {
     const worker = new ScriptedWorker();
     const factory = factoryFor(worker);

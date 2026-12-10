@@ -1565,6 +1565,52 @@ export class BridgeTurnQueue {
     turn.writeSettledAtMs = now;
   }
 
+  /**
+   * Read-only preview used before settling an expired fingerprint-less FIFO
+   * head. Finds the first not-yet-seen event that would reach handleTurnStart,
+   * then checks whether the immediate next unstarted mark has fingerprint or
+   * truncation proof without a residue conflict. No queue, seen-set, conflict,
+   * or cursor state is mutated: the worker's authoritative drain remains the
+   * only attribution.
+   *
+   * - `successor`: a later fingerprint/truncation match exists; the zombie can
+   *   be settled and the bytes must be left for the authoritative drain.
+   * - `head`: no successor matches; legacy attribution would consume this
+   *   event, so expiry must yield to the authoritative drain.
+   * - `none`: no unread turn-start is present (queue operations and assistant
+   *   records included), so there is no turn-start evidence to preserve.
+   */
+  previewFingerprintlessHeadTurnStart(
+    head: BridgePendingTurn,
+    events: readonly TranscriptEvent[],
+  ): 'successor' | 'head' | 'none' {
+    const headIndex = this.queue.indexOf(head);
+    if (headIndex < 0 || head.started || head.contentFingerprint) return 'none';
+    const nextSuccessor = this.queue.slice(headIndex + 1).find(turn => !turn.started);
+    for (const ev of events) {
+      const uuid = ev.uuid;
+      if (!uuid || this.seen.has(uuid) || ev.isSidechain === true) continue;
+      if (hasTranscriptRole(ev, 'user')) {
+        if (isScheduledTurnStartEvent(ev) || isClaudeUserInterruptEvent(ev) || !isMeaningfulUserEvent(ev)) continue;
+      } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
+        if (isMidTurnAbsorbedQueuedCommand(ev) || !isMeaningfulQueuedCommand(ev)) continue;
+      } else {
+        continue;
+      }
+      if (!nextSuccessor?.contentFingerprint) return 'head';
+      const candidateSet = normaliseTranscriptFingerprintCandidateSet(extractTurnStartText(ev));
+      const evaluations = evaluateMarksAgainstTranscript(
+        this.attributionMatchTurns(this.queue.filter(turn => !turn.started)), candidateSet,
+      );
+      const evaluation = evaluations.find(item => item.turn === nextSuccessor)!;
+      const conflict = residueAttributionConflictTurns(evaluations, evaluation);
+      return conflict.length === 0 && (evaluation.match.fingerprintMatch || evaluation.match.truncationMatch)
+        ? 'successor'
+        : 'head';
+    }
+    return 'none';
+  }
+
   /** Sweep pending (unstarted) turns whose mark is older than `maxAgeMs`.
    *  Returns the dropped turns for logging. Belt-and-braces backstop for
    *  any future code path that leaves an unstarted mark stranded — without
@@ -1582,8 +1628,18 @@ export class BridgeTurnQueue {
    *  FIFO mark. A conflict member still expires its whole group atomically.
    *  `skipFingerprintBearing` is used only for the final sweep after FIFO
    *  rescue: unprocessed fingerprint turns must survive for a later rescue,
-   *  while marks without a recovery anchor still expire normally. */
-  pruneExpired(maxAgeMs: number, now: number = Date.now(), onlyTurn?: BridgePendingTurn, skipFingerprintBearing = false): BridgePendingTurn[] {
+   *  while marks without a recovery anchor still expire normally.
+   *  `ignoreBusyForTurn` is scoped to an exact head already proven expired
+   *  before the authoritative primary drain: a successor started by that drain
+   *  must not resurrect the zombie through the generic busy hold. Write, CLI,
+   *  residue-conflict, and TTL re-checks still apply after the drain. */
+  pruneExpired(
+    maxAgeMs: number,
+    now: number = Date.now(),
+    onlyTurn?: BridgePendingTurn,
+    skipFingerprintBearing = false,
+    ignoreBusyForTurn?: BridgePendingTurn,
+  ): BridgePendingTurn[] {
     const dropped: BridgePendingTurn[] = [];
     // An earlier turn is still running: type-ahead input waits behind it.
     const busy = !!this.collecting && !this.collecting.terminalObserved;
@@ -1605,7 +1661,7 @@ export class BridgeTurnQueue {
       if (onlyTurn && t !== onlyTurn) return true;
       if (t.writeInFlight) return true;
       if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) return true;
-      if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
+      if (busy && t !== ignoreBusyForTurn && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
       const ttlStartMs = Math.max(
         t.markTimeMs,
         t.cliQueueReleasedAtMs ?? 0,
@@ -1758,7 +1814,14 @@ export class BridgeTurnQueue {
      *  text-less Monitor wakes closed by `system/turn_duration`). */
     pendingWakeObserver?: PendingWakeCotObserver,
     managedHttpRead?: ManagedHttpClaudeTranscriptRead,
-    internal?: { skipRawObserver?: boolean; directSubmitLive?: boolean },
+    internal?: {
+      skipRawObserver?: boolean;
+      directSubmitLive?: boolean;
+      /** Expiry preview proved the immediate successor owns the next record.
+       *  Keep the expired legacy mark in the queue until the authoritative
+       *  drain succeeds, but do not let it consume that record first. */
+      skipFingerprintlessHead?: BridgePendingTurn;
+    },
   ): TranscriptEvent[] {
     if (!internal?.skipRawObserver && sourceJsonlPath && events.length > 0) {
       this.onEventsRead?.(events, sourceJsonlPath);
@@ -2095,7 +2158,7 @@ export class BridgeTurnQueue {
         this.clearPendingBackgroundWake(pendingWakeObserver);
         const excludedMark = fallback && !isCurrentManagedHttpUser(ev, fallback) ? fallback.mark : undefined;
         if (excludedMark) authorityExcluded?.add(ev);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
         this.settleBackgroundTasksFromEvent(ev, false);
@@ -2143,7 +2206,7 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath, undefined, internal?.directSubmitLive === true);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, undefined, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead);
       } else if (isIntraTurnAttachmentEvent(ev)) {
         if (isClaudeStopHookStoppedContinuationEvent(ev)) {
           if (this.collecting && !this.collecting.closedByDurationMarker) {
@@ -3163,6 +3226,7 @@ export class BridgeTurnQueue {
     sourceJsonlPath?: string,
     excludedMark?: BridgePendingTurn,
     directSubmitLive = false,
+    skipFingerprintlessHead?: BridgePendingTurn,
   ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
@@ -3201,7 +3265,7 @@ export class BridgeTurnQueue {
     }
     const tsParsed = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
     const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
-    const next = this.queue.find(t => !t.started);
+    const next = this.queue.find(t => !t.started && t !== skipFingerprintlessHead);
     let consumedNext = false;
     let fullContentMatch = false;
     let exactContentMatch = false;
