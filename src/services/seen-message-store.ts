@@ -112,6 +112,26 @@ export function hasClaimedMessage(larkAppId: string, messageId: string, now = Da
 }
 
 /**
+ * 投递认领记录覆盖的时间：`retainedSince` 起收到的消息一定还有记录（没过 TTL，也没被
+ * 条数上限挤掉），更早收到的查不到也不能断定没处理过；`latestAt` 是最近一次新认领的时间。
+ */
+export function claimTimes(larkAppId: string, now = Date.now()): { retainedSince: number; latestAt?: number } {
+  let retained = 0;
+  let oldestExpiry = Infinity;
+  let newestExpiry = -Infinity;
+  for (const [key, expiry] of load(larkAppId).map) {
+    if (expiry <= now || key.startsWith(LISTENER_PREFLIGHT_PREFIX)) continue;
+    retained += 1;
+    oldestExpiry = Math.min(oldestExpiry, expiry);
+    newestExpiry = Math.max(newestExpiry, expiry);
+  }
+  return {
+    retainedSince: retained >= MAX_ENTRIES ? oldestExpiry - TTL_MS : now - TTL_MS,
+    ...(retained > 0 ? { latestAt: newestExpiry - TTL_MS } : {}),
+  };
+}
+
+/**
  * 首次见到此 `messageId` → 记录 + 落盘，返回 `true`（调用方应处理这条消息）。
  * 8h 内重复命中（飞书重推 / at-least-once 重复）→ 返回 `false`（重投，应丢弃）。
  * 空 `messageId` 无法去重 → 永远 `true`（绝不因缺 id 而误吞真实消息）。
