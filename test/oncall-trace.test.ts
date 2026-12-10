@@ -3184,6 +3184,56 @@ it('#4810 R27: glue-prefixed real phrases, punctuated base64 sole tokens, all se
   expect(scrubTraceArtifactText(cookieObj)).not.toContain('SECRET-COOKIE-OBJ');
 });
 
+it('#4810 R28: later private event behind PUBLIC trunc, precise list grammar, dotted flags and index infix', () => {
+  // review 6284680791 P2-1: a bounded PUBLIC/CERT truncation with a deep
+  // PRIVATE KEY event later must fail closed; the ordinary PUBLIC trunc without
+  // a private event is preserved.
+  for (const head of ['PUBLIC', 'PUBLIC KEY', 'CERTIFICATE']) {
+    const input = `-----BEGIN ${head}\n${'GLUELINE\n'.repeat(12)}PRIVATE KEY-----\nSECRET-DEEP-${head.replace(/ /g, '')}`;
+    expect(scrubTraceArtifactText(input)).not.toContain(`SECRET-DEEP-${head.replace(/ /g, '')}`);
+  }
+  const publicOrdinary = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL-R28';
+  expect(scrubTraceArtifactText(publicOrdinary)).toBe(publicOrdinary);
+
+  // P2-2A: quoted list items all erased.
+  expect(scrubTraceArtifactText('sessionIds="opaque-a", "opaque-b"')).not.toContain('opaque-b');
+  expect(scrubTraceArtifactText('requestCookie="foo=secret"; bar=HIDDEN')).not.toContain('HIDDEN');
+  // P2-2B: trailing comma/semicolon continues onto a non-indented next line.
+  expect(scrubTraceArtifactText('sessionIds=opaque-a,\nopaque-b')).not.toContain('opaque-b');
+  expect(scrubTraceArtifactText('requestCookie=foo=secret;\nbar=HIDDEN')).not.toContain('HIDDEN');
+  // P2-2C: a scalar with no list delimiter stops at whitespace; public fields survive.
+  expect(scrubTraceArtifactText('sessionId=abc user=alice status=ok'))
+    .toBe('sessionId=<redacted> user=alice status=ok');
+  expect(scrubTraceArtifactText('sessionIds=one,two next=public'))
+    .toBe('sessionIds=<redacted> next=public');
+  // P2-2D: lone CR is a line boundary, not EOF.
+  expect(scrubTraceArtifactText('Cookie: a=b\rstatus=ok')).toBe('Cookie: <redacted>\rstatus=ok');
+  expect(scrubTraceArtifactText('sessionId=abc\rstatus=ok')).toBe('sessionId=<redacted>\rstatus=ok');
+
+  // P2-3: dotted CLI flags classify the full path; ordinary dotted flags stay.
+  expect(scrubTraceArtifactText('--session.id=OPAQUE-FLAG')).toBe('--session.id=<redacted>');
+  expect(scrubTraceArtifactText('--session.id OPAQUE-FLAG2')).not.toContain('OPAQUE-FLAG2');
+  expect(scrubTraceArtifactText('--request.sid OPAQUE-SID-FLAG')).not.toContain('OPAQUE-SID-FLAG');
+  expect(scrubTraceArtifactText('--status.id=KEEP-FLAG')).toContain('KEEP-FLAG');
+
+  // P2-4: bounded numeric index infix inside session keys.
+  expect(isTraceSecretKey('session2Id')).toBe(true);
+  expect(scrubTraceArtifactText('session2Id=SECRET-NUM-INFIX')).toBe('session2Id=<redacted>');
+  expect(isTraceSecretKey('status2Id')).toBe(false);
+  expect(isTraceSecretKey('possession2Id')).toBe(false);
+
+  // P2-5: cross-line bridge must not accept base64 `KEY=` padding.
+  const b64Bridge = '-----BEGIN PRIVATE KEY-----\nAAABEGINCCCAA\nPRIVATE\nKEY=\n-----END PRIVATE KEY-----\nAFTER-KEY-BRIDGE';
+  expect(scrubTraceArtifactText(b64Bridge)).toContain('AFTER-KEY-BRIDGE');
+  // A real KEY----- cross-line close still converges.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nKEY-----\nSECRET-KEYDASH')).not.toContain('SECRET-KEYDASH');
+
+  // P2-6: strong complete phrase wins over strict partial at the same start.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY/\nSECRET-IDLE-SLASH')).not.toContain('SECRET-IDLE-SLASH');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY+\nSECRET-IDLE-PLUS')).not.toContain('SECRET-IDLE-PLUS');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY-\nSECRET-IDLE-DASH')).not.toContain('SECRET-IDLE-DASH');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

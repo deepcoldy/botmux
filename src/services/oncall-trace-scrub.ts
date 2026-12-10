@@ -14,7 +14,7 @@ const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|s
 const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
 // The trailing `\\?["']?` also consumes the escaped quote in double-serialized
 // JSON (`\"key\":\"value\"`) so the separator lookahead still lines up.
-const assignment = /(?<![\w-])(?:--?([\w-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
+const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
@@ -106,6 +106,14 @@ function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boo
     const next = parts[i + 1];
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
+    // Bounded numeric version/index infix: `session2Id` -> session/2/id. Only
+    // an exact `session` segment triggers this, so `status2Id`/`possession2Id`
+    // (whose segment is `status`/`possession`) stay ordinary IDs.
+    if (next !== undefined && /^\d{1,4}$/.test(next)) {
+      const after = parts[i + 2];
+      if (after === 'id' || after === 'ids') return true;
+      if (after === 'id' && parts[i + 3] === 's') return true;
+    }
   }
   // Compact one-token suffixes (`requestsid`, `requestsessionid`,
   // `sessionids`) are evaluated per normalized segment so a prefix separated by
@@ -248,24 +256,84 @@ function structuredValueEnd(text: string, start: number): number {
   return text.length; // unbalanced -> consume to EOF
 }
 
-/** Unquoted list value (cookie ';'-pairs or comma-separated IDs): the run may
- *  contain separators and spaces, so it extends to end of line plus folded
- *  continuation lines. Linear. */
-function listValueEnd(text: string, start: number): number {
-  let nl = text.indexOf('\n', start);
-  if (nl === -1) return text.length;
-  // Include obs-fold continuation lines: the line after an LF (or CRLF) that
-  // begins with a space/tab. nl always points at the '\n'.
-  for (;;) {
-    const after = nl + 1;
-    if (after < text.length && (text[after] === ' ' || text[after] === '\t')) {
-      const nextNl = text.indexOf('\n', after);
-      if (nextNl === -1) return text.length;
-      nl = nextNl;
-    } else {
-      return nl;
-    }
+/** Whether a line break at `br` is a list continuation: the next line is
+ *  obs-fold indented, or the last token before the break ends with a comma/
+ *  semicolon (a trailing list delimiter). */
+function listBreakContinues(text: string, br: number): boolean {
+  let j = br - 1;
+  while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j--;
+  if (j >= 0 && (text[j] === ',' || text[j] === ';')) return true;
+  const after = br + (text[br] === '\r' && text[br + 1] === '\n' ? 2 : 1);
+  return after < text.length && (text[after] === ' ' || text[after] === '\t');
+}
+
+/** Return the index of the closing quote for a quoted item starting at `i`
+ *  (quote at `i`), or -1 when the quote is unclosed. Escape-aware. */
+function skipQuotedItem(text: string, i: number): number {
+  const n = text.length;
+  const q = text[i]!;
+  i++;
+  while (i < n) {
+    const c = text[i]!;
+    if (c === '\\') { i += 2; continue; }
+    if (c === q) return i;
+    i++;
   }
+  return -1;
+}
+
+/** End of a separator-delimited list value (cookie ';'-pairs, comma ID lists),
+ *  starting at the first item (which may be quoted). Linear and newline-aware
+ *  (LF/CRLF/CR). Continues across a line break only when the prior item ended
+ *  with a trailing `,`/`;` or the next line is indented (obs-fold). A scalar
+ *  with no list delimiter ends at its first whitespace, so adjacent public
+ *  fields (`sessionId=abc user=alice`) are preserved. Returns the exclusive end
+ *  offset. */
+function listValueEnd(text: string, start: number): number {
+  const n = text.length;
+  let i = start;
+  while (i < n) {
+    while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
+    if (i >= n) return n;
+    if (text[i] === '\n' || text[i] === '\r') {
+      if (!listBreakContinues(text, i)) return i;
+      i += text[i] === '\r' && text[i + 1] === '\n' ? 2 : 1;
+      continue;
+    }
+    if (text[i] === '"' || text[i] === "'") {
+      const closeQuote = skipQuotedItem(text, i);
+      if (closeQuote === -1) return n; // unclosed quote -> fail closed to EOF
+      i = closeQuote + 1;
+      while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
+      if (text[i] === ',' || text[i] === ';') { i++; continue; }
+      if (text[i] === '\n' || text[i] === '\r') {
+        if (listBreakContinues(text, i)) { i += text[i] === '\r' && text[i + 1] === '\n' ? 2 : 1; continue; }
+      }
+      // Lone quoted scalar: end before its closing quote so the delimiter is kept.
+      return closeQuote;
+    }
+    // Unquoted item: run until a delimiter / horizontal ws / line break.
+    while (i < n) {
+      const c = text[i]!;
+      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
+      i++;
+    }
+    if (i >= n) return n;
+    const c = text[i]!;
+    if (c === ',' || c === ';') { i++; continue; }
+    if (c === ' ' || c === '\t') {
+      // A bare whitespace-separated token (no list delimiter) ends the value;
+      // return at the whitespace so the following public field is preserved.
+      return i;
+    }
+    // Line break without a trailing delimiter / indentation ends the list.
+    if (listBreakContinues(text, i)) {
+      i += c === '\r' && text[i + 1] === '\n' ? 2 : 1;
+      continue;
+    }
+    return i;
+  }
+  return i;
 }
 
 function scrub(text: string, includeUrls: boolean): string {
@@ -308,14 +376,17 @@ function scrub(text: string, includeUrls: boolean): string {
       if (escapedQuote) {
         end = escapedQuotedValueEnd(text, start, escapedQuote, openRun);
       } else if (!quoted) {
-        // Any classified secret key may carry a multi-line structured object or
-        // array (`password={...}`, `apiKey=[...]`): consume to its matching
-        // close so nested secret lines cannot survive. A non-bracket value is
-        // resolved by list spanning (cookie/id lists) or the normal run.
+        // A multi-line structured object/array (`password={...}`,
+        // `sessionIds=[...]`) balances to its matching close first, for every
+        // classified secret key. Otherwise cookie/id lists use the precise list
+        // scanner; a plain scalar uses the normal run.
         const structured = structuredValueEnd(text, start);
         if (structured >= 0) end = structured;
         else if (valueSpansList(keyName)) end = listValueEnd(text, start);
         else end = assignmentEnd(text, start);
+      } else if (valueSpansList(keyName)) {
+        // Plain-quoted cookie/id list (`"a", "b"` / `"x"; y=z`): scan all items.
+        end = listValueEnd(text, start);
       } else {
         end = assignmentEnd(text, start);
       }
@@ -401,14 +472,20 @@ function scrubCookieHeaders(text: string): string {
     let q = valueStart;
     while (q < text.length && text[q] === '\\') { bs++; q++; }
     if (text[q] === '"' || text[q] === "'") {
-      // Quoted / escaped-quoted value: pair to the matching delimiter, crossing
-      // newlines. `escapedQuotedValueEnd` returns the closing backslash run start.
-      const runStart = escapedQuotedValueEnd(text, q + 1, text[q]!, bs);
-      if (runStart >= text.length) valueEnd = text.length;
-      else {
-        let qi = runStart;
-        while (qi < text.length && text[qi] === '\\') qi++;
-        valueEnd = qi + 1; // consume the closing quote too
+      if (bs === 0) {
+        // Plain quoted cookie/list value: use the list scanner so a following
+        // `;`/`,` item or trailing-delimiter continuation is also covered.
+        valueEnd = listValueEnd(text, valueStart);
+      } else {
+        // Escaped-quoted (serialized JSON) value: pair the layer delimiter across
+        // newlines. `escapedQuotedValueEnd` returns the closing backslash run.
+        const runStart = escapedQuotedValueEnd(text, q + 1, text[q]!, bs);
+        if (runStart >= text.length) valueEnd = text.length;
+        else {
+          let qi = runStart;
+          while (qi < text.length && text[qi] === '\\') qi++;
+          valueEnd = qi + 1; // consume the closing quote too
+        }
       }
     } else {
       // Unquoted value: a structured `{...}`/`[...]` body balances across
@@ -648,6 +725,8 @@ function buildPemIndex(
     // Any non-empty dash run is malformed-marker evidence (`XBEGIN UNKNOWN-`).
     if (raw.includes('-')) lineStructural.add(li);
 
+    let foundLabel = false;
+    let m: RegExpExecArray | null;
     const handledStarts = new Set<number>();
     const addLabel = (labelRaw: string, start: number, end: number, completeKey: boolean): void => {
       if (handledStarts.has(start)) return;
@@ -674,22 +753,21 @@ function buildPemIndex(
       }
     };
 
-    PEM_LABEL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let foundLabel = false;
-    while ((m = PEM_LABEL_RE.exec(raw))) {
-      const label = m[1]!.toUpperCase();
-      const start = s + m.index + (m.index > 0 ? 1 : 0);
-      const end = s + m.index + m[0].length;
-      addLabel(label, start, end, /KEY/.test(label));
-    }
-    // Permissive pass for separated phrases whose leading glue is a base64-ish
-    // punctuation char the strict boundary excludes (`/PRIVATE KEY`).
+    // Strong separated-phrase pass FIRST: at a shared start the complete
+    // `PRIVATE KEY` must win over the strict regex's backtracked bare PRIVATE
+    // partial (e.g. `PRIVATE KEY/` where `/` blocks the strict trailing edge).
     STRONG_PHRASE_RE.lastIndex = 0;
     while ((m = STRONG_PHRASE_RE.exec(raw))) {
       const start = s + m.index;
       const end = s + m.index + m[0].length;
       addLabel(m[1]!.toUpperCase(), start, end, true);
+    }
+    PEM_LABEL_RE.lastIndex = 0;
+    while ((m = PEM_LABEL_RE.exec(raw))) {
+      const label = m[1]!.toUpperCase();
+      const start = s + m.index + (m.index > 0 ? 1 : 0);
+      const end = s + m.index + m[0].length;
+      addLabel(label, start, end, /KEY/.test(label));
     }
     if (foundLabel) lineStructural.add(li);
   }
@@ -704,7 +782,11 @@ function buildPemIndex(
     const capLineIdx = p.line + CROSS_MAX_LINES + 1;
     const lineEndCap = capLineIdx < lineStarts.length ? lineStarts[capLineIdx]! : text.length;
     const scanEnd = Math.min(charEnd, lineEndCap);
-    const bridge = /^[\s_.\-]*KEY(?![A-Za-z0-9])/i.exec(text.slice(p.end, scanEnd));
+    const window = text.slice(p.end, scanEnd);
+    // Boundary must match PEM_LABEL_RE: `KEY=`/`KEY/`/`KEY+` are base64 padding
+    // or alphabet chars, not a label end (three-line concatenation can form a
+    // strict base64 token such as …PRIVATEKEY=).
+    const bridge = /^[\s_.\-]*KEY(?![A-Za-z0-9+/=])/i.exec(window);
     if (bridge) {
       const keyEnd = p.end + bridge[0].length;
       const bi = lowerBoundNumber(keywordOffsets, p.end);
@@ -718,6 +800,10 @@ function buildPemIndex(
         continue;
       }
     }
+    // A near-KEY token with a base64 padding/alphabet suffix (`KEY=`, `KEY/`,
+    // `KEY+`) means the PRIVATE/KEY fragments are likely one base64 token split
+    // across lines, not a declaration: do not fail closed on the body.
+    if (/^[\s_.\-]*KEY[+/=]/i.test(window)) continue;
     const capped = scanEnd < text.length && (scanEnd >= charEnd || scanEnd >= lineEndCap);
     if (capped) {
       trunc.push({ start: p.start, line: p.line, cap: true });
@@ -1095,10 +1181,31 @@ function parsePemMarker(
   const hasBoundedPrivate = /(?:^|[^A-Za-z0-9])PRIVATE(?:[\s_.\-]*KEY)?(?![A-Za-z0-9])/i.test(labelRaw);
   const hasBoundedNonPrivate = /(?:^|[^A-Za-z0-9])(?:PUBLIC(?:[\s_.\-]*KEY)?|CERTIFICATE|CERT)(?![A-Za-z0-9])/i.test(labelRaw);
   const definiteNonPrivate = !privateKey && hasBoundedNonPrivate && !hasBoundedPrivate;
+  // A definite PUBLIC/CERT label inside the first budget lines cannot prove the
+  // cap hides no private declaration: consult the whole-text label index for a
+  // complete PRIVATE KEY event after this BEGIN. If one exists (e.g. 12 glue
+  // lines then `PRIVATE KEY-----`), fail closed; a PUBLIC ordinary truncation
+  // with no later private event is still preserved.
+  let hasLaterPrivateEvent = false;
+  if (splitTruncated && definiteNonPrivate) {
+    let lo = 0;
+    let hi = index.events.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (index.events[mid]!.start <= kwStart) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < index.events.length; i++) {
+      const ev = index.events[i]!;
+      if (ev.kind === 'private' && ev.complete) { hasLaterPrivateEvent = true; break; }
+    }
+  }
   // Budget exhaustion is only fail-closed when the unresolved label is private-
   // shaped or completely unknown (an empty `-----BEGIN` could hide a deep
-  // PRIVATE KEY). A label that already declares PUBLIC/CERTIFICATE is preserved.
-  const truncationPrivate = splitTruncated && (!definiteNonPrivate || /PRIVATE|PGP/.test(compactLabel));
+  // PRIVATE KEY). A label that already declares PUBLIC/CERTIFICATE is preserved
+  // unless a later private event proves the cap hid one.
+  const truncationPrivate = splitTruncated
+    && (!definiteNonPrivate || /PRIVATE|PGP/.test(compactLabel) || hasLaterPrivateEvent);
   // Structural whitespace is significant: canonical PEM has exactly one space
   // after the keyword, single spaces between label words, no leading/trailing
   // space, and the close run directly after the last label word. Folding these
