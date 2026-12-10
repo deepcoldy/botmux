@@ -339,23 +339,34 @@ interface PemMarker {
   adjacentKeyword: boolean;
 }
 
+/** Position of the last compact PRIVATEKEY phrase on one line. `keyAt` is the
+ *  original offset of the `P` and `keyEnd` is just after the final `Y`. */
+interface PrivateKeyOccurrence {
+  keyAt: number;
+  keyEnd: number;
+}
+
+function isAsciiLetter(c: string | undefined): boolean {
+  return c !== undefined && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+}
+
 /** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
  *  precomputed list of `[start,end)` runs of >=3 dashes; the nearest run on the
  *  same line before the keyword supplies the lead dashes and any glue.
  *  `lineStarts` (offset of every line's first char) makes the same-line test
  *  O(log n) instead of slicing/scanning the whole preceding prefix.
- *  `linePrivateKey[i]` says whether line i contains a compact PRIVATEKEY
- *  declaration anywhere (each line compacted once by the caller), so a
- *  dash-less keyword whose private label sits behind arbitrarily long glue is
- *  still recognized without a fixed window or per-keyword rescans. The forward
- *  label scan is cursor-consumed by the caller, so total work is linear even for
+ *  `lineLastPrivate[i]` is the last compact PRIVATEKEY occurrence on line i
+ *  (each line compacted once by the caller), so a dash-less keyword whose
+ *  terminal private label sits behind arbitrarily long glue is recognized only
+ *  when it is a standalone word and the label follows it. The forward label
+ *  scan is cursor-consumed by the caller, so total work is linear even for
  *  overlapping dash-keyword runs. */
 function parsePemMarker(
   text: string,
   kw: RegExpExecArray,
   dashRuns: ReadonlyArray<readonly [number, number]>,
   lineStarts: ReadonlyArray<number>,
-  linePrivateKey: ReadonlyArray<boolean>,
+  lineLastPrivate: ReadonlyArray<PrivateKeyOccurrence | null>,
 ): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
@@ -371,6 +382,7 @@ function parsePemMarker(
   }
   const lineIndex = li - 1;
   const lineStart = lineStarts[lineIndex]!;
+  const lineEnd = lineStarts[lineIndex + 1] ?? text.length;
 
   // Resolve the lead dash run. First prefer the dash run IMMEDIATELY adjacent
   // to the keyword (counted backward): this is orthogonal to any older long run
@@ -410,12 +422,15 @@ function parsePemMarker(
     }
   }
   if (leadDashes < 1) {
-    // No dash lead on this line. A dash-less private declaration is still a
-    // recognizable malformed marker (bare nested BEGIN inside a block must not
-    // be ignored), however far the label sits behind glue. The caller cached the
-    // full-line private-label test, so this is O(1) and never rescans the line.
-    // Anything else is prose and not a marker.
-    if (!linePrivateKey[lineIndex]) return null;
+    // A dash-less keyword is only a malformed private declaration when it is
+    // a standalone token (the `BEGIN` inside `BEGINNING`/`beginner` is prose),
+    // and the line's terminal PRIVATE KEY label follows it. The label is
+    // terminal when no alphanumeric follows KEY on the line (a sentence like
+    // `… private key was rotated` is prose).
+    if (isAsciiLetter(text[kwStart - 1]) || isAsciiLetter(text[kwEnd])) return null;
+    const priv = lineLastPrivate[lineIndex];
+    if (!priv || priv.keyAt < kwEnd) return null;
+    if (/[A-Za-z0-9]/.test(text.slice(priv.keyEnd, lineEnd))) return null;
     return {
       kind,
       start: kwStart,
@@ -530,15 +545,30 @@ function scrubPemBlocks(text: string): string {
       q++;
     }
   }
-  // Full-line private-declaration cache: compact each line once (total O(n))
-  // and record whether PRIVATEKEY appears. This backs the dash-less keyword
-  // path without any length cap or per-keyword line rescan.
-  const linePrivateKey: boolean[] = new Array(lineStarts.length).fill(false);
+  // Position-aware bare-declaration cache. A dash-less keyword is only a
+  // private declaration when it is a standalone word (not the `BEGIN` inside
+  // `BEGINNING`/`beginner`) and a terminal PRIVATE KEY label follows it on the
+  // same line. We cache the LAST PRIVATEKEY occurrence per line: only the last
+  // one can be terminal (any earlier one has later letters after its KEY).
+  // Compacting each line once is O(n) total; the parser checks the occurrence in
+  // O(1), so dense bare keywords never rescan a line.
+  const lineLastPrivate: Array<PrivateKeyOccurrence | null> = lineStarts.map(() => null);
   for (let li = 0; li < lineStarts.length; li++) {
     const s = lineStarts[li]!;
     const e = lineStarts[li + 1] ?? text.length;
-    const compact = text.slice(s, e).toUpperCase().replace(/[^A-Z0-9]/g, '');
-    linePrivateKey[li] = compact.includes('PRIVATEKEY');
+    let compact = '';
+    const compactOffset: number[] = [];
+    for (let p = s; p < e; p++) {
+      const c = text[p]!;
+      if (/[A-Za-z0-9]/.test(c)) {
+        compact += c.toUpperCase();
+        compactOffset.push(p);
+      }
+    }
+    const at = compact.lastIndexOf('PRIVATEKEY');
+    if (at >= 0) {
+      lineLastPrivate[li] = { keyAt: compactOffset[at]!, keyEnd: compactOffset[at + 9]! + 1 };
+    }
   }
   pemKeywordPattern.lastIndex = 0;
 
@@ -550,7 +580,7 @@ function scrubPemBlocks(text: string): string {
 
   let markerMatch: RegExpExecArray | null;
   while ((markerMatch = pemKeywordPattern.exec(text))) {
-    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, linePrivateKey);
+    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineLastPrivate);
     if (!marker) continue;
     // Consume this whole header so overlapping keywords inside its label are
     // not re-parsed (that overlap made the label scan O(n^2)). A later marker

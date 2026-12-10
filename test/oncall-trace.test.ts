@@ -2428,6 +2428,59 @@ it('#4810 R11: a private label behind an arbitrarily long bare-BEGIN glue prefix
   expect(out).toBe(dense);
 });
 
+it('#4810 R12: bare-path keyword boundaries and declaration position avoid prose over-redaction', () => {
+  // review 6276375021: the line-level PRIVATEKEY cache plus an unanchored
+  // BEGIN match swallowed ordinary sentences whose BEGIN is inside a word
+  // (BEGINNING/beginner) or whose PRIVATE KEY mention is prose, not the label.
+  const proseNegatives = [
+    'BEGINNING notes about a private key\n\nstatus=ok\n',
+    'A BEGINNING note about a private key',
+    'beginner guide to a private key',
+    'the BEGINNING of a private key story',
+    'BEGIN NOTE: the private key was rotated',
+    'BEGIN the private key migration notes',
+    'BEGINNING a private-key review is scheduled',
+    'mention BEGINNER and a public key in the same line',
+  ];
+  for (const text of proseNegatives) {
+    expect(scrubTraceArtifactText(text)).toBe(text);
+  }
+  // Public-key material is never a private declaration for the bare path.
+  const pubProse = 'BEGIN PUBLIC KEY notes for the rotation run';
+  expect(scrubTraceArtifactText(pubProse)).toBe(pubProse);
+  const pubBlock = '-----BEGIN PUBLIC KEY-----\nMFkwEwYH\n-----END PUBLIC KEY-----\n';
+  expect(scrubTraceArtifactText(pubBlock)).toBe(pubBlock);
+
+  // True bare private declarations still fail closed, including long label glue
+  // and digit/underscore adjacency (only *letter* adjacency is in-word).
+  const barePositives = [
+    'BEGIN PRIVATE KEY',
+    `BEGIN ${'A'.repeat(1000)} PRIVATE KEY`,
+    'BEGIN PRIVATEKEY',
+    'BEGIN PRIVATE- KEY',
+    'BEGIN PRIVATE_KEY',
+    'BEGIN2 PRIVATE KEY',
+    'BEGIN_PRIVATE KEY',
+  ];
+  for (const bare of barePositives) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      `${bare}-----`,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      'LEAK-AFTER',
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('LEAK-AFTER');
+    expect(out).not.toContain('inner');
+  }
+  // A terminal KEY is required: trailing label words mean prose even when BEGIN
+  // is standalone and the label charset matches.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
