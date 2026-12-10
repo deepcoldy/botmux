@@ -3556,6 +3556,91 @@ it('#4810 R36: base64 fake PEM barriers, serialized-string Cookie/PEM layers, no
   expect(jsonScalar).toBe('{"password":"<redacted>"}');
 });
 
+it('#4810 R37: escaped-PEM close must validate label/nesting and be case-insensitive', () => {
+  // review 6287322055 P2: the escaped-PEM pre-pass must not settle on the first
+  // case-sensitive `-----END`. A mismatched PUBLIC/CERT END or an inner END in a
+  // nested block leaves the outer private region unresolved -> fail closed so
+  // the tail cannot be released; a lowercase matching END is a proven close
+  // and keeps the JSON sibling.
+
+  // A: PRIVATE BEGIN closed by a non-private END — everything after it is part
+  // of the unresolved private region and must be sealed.
+  const mismatchPublic = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-INNER-SECRET\n-----END PUBLIC KEY-----\nR37-LEAK-AFTER-PUBLIC',
+    after: 'R37-PUBLIC',
+  });
+  const outPub = scrubTraceArtifactText(mismatchPublic);
+  expect(outPub).not.toContain('R37-INNER-SECRET');
+  expect(outPub).not.toContain('R37-LEAK-AFTER-PUBLIC');
+
+  const mismatchCert = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-CERT-INNER\n-----END CERTIFICATE-----\nR37-LEAK-AFTER-CERT',
+  });
+  const outCert = scrubTraceArtifactText(mismatchCert);
+  expect(outCert).not.toContain('R37-CERT-INNER');
+  expect(outCert).not.toContain('R37-LEAK-AFTER-CERT');
+
+  // B: nested BEGIN/END — the first END closes only the inner block; the
+  // truncated outer tail is still inside the unresolved outer block.
+  const nested = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-OUTER\n-----BEGIN PRIVATE KEY-----\nR37-INNER\n-----END PRIVATE KEY-----\nR37-LEAK-OUTER',
+    after: 'R37-NESTED-PUBLIC',
+  });
+  const outNested = scrubTraceArtifactText(nested);
+  expect(outNested).not.toContain('R37-OUTER');
+  expect(outNested).not.toContain('R37-INNER');
+  expect(outNested).not.toContain('R37-LEAK-OUTER');
+
+  // A fully nested block that DOES get an outer matching END is provably closed
+  // and the sibling survives + parses.
+  const nestedClosed = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-NO-OUTER\n-----BEGIN PRIVATE KEY-----\nR37-NO-INNER\n-----END PRIVATE KEY-----\nR37-NO-OUTER2\n-----END PRIVATE KEY-----',
+    after: 'R37-NESTED-CLOSED-PUBLIC',
+  });
+  const outNestedClosed = scrubTraceArtifactText(nestedClosed);
+  expect(outNestedClosed).not.toContain('R37-NO-');
+  expect(outNestedClosed).toContain('R37-NESTED-CLOSED-PUBLIC');
+  expect(() => JSON.parse(outNestedClosed)).not.toThrow();
+
+  // C: lowercase matching END (and BEGIN) is accepted as a proven close and the
+  // public sibling + JSON structure survive, single and double serialization.
+  const lower = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-LOWER-SECRET\n-----end private key-----',
+    after: 'R37-LOWER-PUBLIC',
+  });
+  const outLower = scrubTraceArtifactText(lower);
+  expect(outLower).not.toContain('R37-LOWER-SECRET');
+  expect(outLower).toContain('R37-LOWER-PUBLIC');
+  expect(() => JSON.parse(outLower)).not.toThrow();
+
+  const lowerBoth = JSON.stringify({
+    pem: '-----begin private key-----\nR37-LOWBOTH-SECRET\n-----end private key-----',
+    after: 'R37-LOWBOTH-PUBLIC',
+  });
+  const outLowerBoth = scrubTraceArtifactText(lowerBoth);
+  expect(outLowerBoth).not.toContain('R37-LOWBOTH-SECRET');
+  expect(outLowerBoth).toContain('R37-LOWBOTH-PUBLIC');
+
+  const lowerDbl = JSON.stringify(JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-LOWER-DBL-SECRET\n-----end private key-----',
+    after: 'R37-LOWER-DBL-PUBLIC',
+  }));
+  const outLowerDbl = scrubTraceArtifactText(lowerDbl);
+  expect(outLowerDbl).not.toContain('R37-LOWER-DBL-SECRET');
+  expect(outLowerDbl).toContain('R37-LOWER-DBL-PUBLIC');
+  const parsedOuter = JSON.parse(outLowerDbl) as string;
+  expect(() => JSON.parse(parsedOuter)).not.toThrow();
+
+  // Regression control: the canonical uppercase matching block still settles.
+  const upper = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-UPPER-SECRET\n-----END PRIVATE KEY-----',
+    after: 'R37-UPPER-PUBLIC',
+  });
+  const outUpper = scrubTraceArtifactText(upper);
+  expect(outUpper).not.toContain('R37-UPPER-SECRET');
+  expect(outUpper).toContain('R37-UPPER-PUBLIC');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

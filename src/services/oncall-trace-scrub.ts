@@ -1558,38 +1558,76 @@ function parsePemMarker(
   };
 }
 
+/** A PEM header marker `-----BEGIN|END <label>-----`, case-insensitive (the
+ *  serialized form may lowercase the END keyword, review 6287322055 C). The
+ *  label is bounded and lazy; markers never contain base64 chars (`-` absent
+ *  from the base64 alphabet). */
+const ESCAPED_PEM_MARKER_RE = /-{5}(BEGIN|END)[ \t]+([A-Z0-9][A-Z0-9 ]{0,120}?)-{5}/gi;
+
+function isPrivatePemLabel(labelUpper: string): boolean {
+  return /PRIVATE|PGP/.test(labelUpper);
+}
+
 /** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
  *  escape sequence `\n` (one backslash) or `\\n` (two, double stringify) rather
  *  than real newlines. The line-oriented PEM state machine then rejects the END
  *  tail and fail-closes to EOF, swallowing later JSON sibling fields and the
- *  closing structure (review 6286911314 P2-4). Neutralize every CLOSED escaped
- *  private block up front by replacing the whole BEGIN…END span with the
- *  redaction token; the enclosing JSON quotes/delimiters and sibling fields are
- *  preserved, and `<redacted>` contains no quote/backslash so it is valid at
- *  every serialization layer. Only a header immediately followed by an escaped
- *  line break is handled; ordinary real-newline PEM is left to scrubPemBlocks.
- *  An unclosed escaped block is left to the main scanner's fail-closed path. */
+ *  closing structure (review 6286911314 P2-4).
+ *
+ *  This pre-pass only settles a span when it can PROVE a safe close using the
+ *  same nesting / label-compatibility rules as the main state machine
+ *  (review 6287322055): case-insensitive markers, a depth counter for nested
+ *  BEGINs, and a private-label match on the depth-0 END. A mismatched
+ *  PUBLIC/CERT END, an inner END that leaves an outer block open, a lowercase
+ *  unknown label, or an unclosed block is NOT released here: it is left
+ *  untouched for `scrubPemBlocks`, whose mismatch/nesting/truncation path
+ *  fail-closes. Ordinary real-newline PEM (no escaped break after the header)
+ *  is likewise left to the main scanner. `<redacted>` has no quote/backslash
+ *  so a precise replacement stays valid at every serialization layer. */
 function scrubEscapedPemBlocks(text: string): string {
   const beginRe = /-{5}BEGIN[ \t]+[A-Z0-9 ]{0,120}?(?:PRIVATE|PGP)[A-Z0-9 ]{0,64}?-{5}/gi;
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = beginRe.exec(text)) !== null) {
+    const bStart = m.index;
     const bEnd = beginRe.lastIndex;
     let p = bEnd;
     let bs = 0;
     while (p < text.length && text[p] === '\\') { bs++; p++; }
     // Must be an escaped line break (one-or-more backslashes + n/r).
     if (bs === 0 || (text[p] !== 'n' && text[p] !== 'r')) continue;
-    const endKw = text.indexOf('-----END', p);
-    if (endKw === -1) continue; // truncated: main scanner fail-closed
-    const closeDash = text.indexOf('-----', endKw + 5);
-    // Bound the END label so a far/later marker cannot swallow a huge span.
-    if (closeDash === -1 || closeDash - endKw > 120) continue;
-    const blockEnd = closeDash + 5;
-    out += text.slice(last, m.index) + redacted;
-    last = blockEnd;
-    beginRe.lastIndex = blockEnd;
+    // Resolve the block with nesting + label awareness.
+    let depth = 1;
+    let closeEnd = -1;
+    let proven = false;
+    ESCAPED_PEM_MARKER_RE.lastIndex = bEnd;
+    let mm: RegExpExecArray | null;
+    while ((mm = ESCAPED_PEM_MARKER_RE.exec(text)) !== null) {
+      const kind = mm[1]!.toUpperCase();
+      const label = mm[2]!.toUpperCase();
+      const markerEnd = ESCAPED_PEM_MARKER_RE.lastIndex;
+      if (kind === 'BEGIN') { depth++; continue; }
+      // END
+      depth--;
+      if (depth > 0) continue; // closes only a nested block; outer stays open
+      if (depth === 0 && isPrivatePemLabel(label)) {
+        closeEnd = markerEnd;
+        proven = true;
+      }
+      break; // depth-0 END: either a matching close or a label mismatch
+    }
+    if (!proven) {
+      // Ambiguous/mismatched/unclosed: leave this candidate and the whole tail
+      // verbatim for scrubPemBlocks' mismatch/nesting/truncation fail-closed
+      // path. Stop the pre-pass here so nested-unclosed inputs cannot rescan to
+      // EOF per BEGIN (keeps this pass linear); earlier proven spans are already
+      // sealed in `out` and the tail is copied through unchanged.
+      break;
+    }
+    out += text.slice(last, bStart) + redacted;
+    last = closeEnd;
+    beginRe.lastIndex = closeEnd;
   }
   return last === 0 ? text : out + text.slice(last);
 }
