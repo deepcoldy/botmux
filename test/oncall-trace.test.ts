@@ -2532,6 +2532,47 @@ it('#4810 R13: bare marker with closing dashes plus trailing comment fails close
   expect(markerOut).not.toContain('C'.repeat(64));
 });
 
+it('#4810 R14: letter-glued BEGIN is prose while idle but a nested declaration inside an active block closes', () => {
+  // review 6276762045: the word-boundary guard must be state-aware. Outside a
+  // block `XBEGIN PRIVATE KEY` / `BEGINX PRIVATE KEY` / `BEGINNING …` are prose
+  // and stay intact; inside an active private block the same glued keyword that
+  // carries a terminal or marker-closed private label is a nested declaration and
+  // must converge closed so material after the first END cannot survive.
+  const idleProse = [
+    'XBEGIN PRIVATE KEY',
+    'BEGINX PRIVATE KEY',
+    'XBEGIN PRIVATE KEY-----',
+    'BEGINNING notes about a private key',
+    'ABEGIN PRIVATE KEY at end',
+  ];
+  for (const text of idleProse) {
+    expect(scrubTraceArtifactText(text)).toBe(text);
+  }
+  const activeGlued: Array<[string, string]> = [
+    ['XBEGIN PRIVATE KEY', 'LEAK-A'],
+    ['BEGINX PRIVATE KEY', 'LEAK-B'],
+    ['XBEGIN PRIVATE KEY-----', 'LEAK-C'],
+    ['BEGINX PRIVATE KEY----- trailing', 'LEAK-D'],
+  ];
+  for (const [bare, secret] of activeGlued) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bare,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      secret,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  }
+  // Digit/underscore adjacency is not a letter word: still malformed markers in
+  // both states (already covered in R12, pinned here against the state split).
+  expect(scrubTraceArtifactText('BEGIN2 PRIVATE KEY')).not.toContain('PRIVATE KEY');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

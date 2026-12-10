@@ -337,6 +337,10 @@ interface PemMarker {
    *  BEGIN/END keyword (two markers crammed together, e.g.
    *  `-----END CERT----------BEGIN PRIVATE KEY-----`). */
   adjacentKeyword: boolean;
+  /** The keyword is glued to an adjacent ASCII letter (`XBEGIN`, `BEGINX`,
+   *  `BEGINNING`). Idle text treats it as a prose word; inside an active block
+   *  the state machine still converges closed on such a private declaration. */
+  wordGlued: boolean;
 }
 
 /** A compact PRIVATEKEY phrase on one line with its original offsets.
@@ -429,10 +433,11 @@ function parsePemMarker(
     }
   }
   if (leadDashes < 1) {
-    // A dash-less keyword is only a malformed private declaration when it is
-    // a standalone token (the `BEGIN` inside `BEGINNING`/`beginner` is prose)
-    // and the line's PRIVATE KEY label follows it.
-    if (isAsciiLetter(text[kwStart - 1]) || isAsciiLetter(text[kwEnd])) return null;
+    // A dash-less keyword may be glued into a longer alphabetic word
+    // (`XBEGIN`, `BEGINX`, `BEGINNING`). That is prose while idle, but inside an
+    // active private block such a recognizable private declaration must still
+    // converge closed; the state machine decides via `wordGlued`.
+    const wordGlued = isAsciiLetter(text[kwStart - 1]) || isAsciiLetter(text[kwEnd]);
     // Bind the first PRIVATEKEY occurrence at or after this keyword.
     const keys = linePrivateKeys[lineIndex]!;
     let loK = 0;
@@ -457,6 +462,7 @@ function parsePemMarker(
       privateKey: true,
       canonical: false,
       adjacentKeyword: false,
+      wordGlued,
     };
   }
   // Strict PEM has the keyword directly after the dash run, and the dash run
@@ -536,6 +542,7 @@ function parsePemMarker(
     privateKey,
     canonical,
     adjacentKeyword,
+    wordGlued: false,
   };
 }
 
@@ -631,6 +638,10 @@ function scrubPemBlocks(text: string): string {
     if (marker.adjacentKeyword && marker.privateKey) return failClosed(marker.start);
 
     if (activeLabel === null) {
+      // A letter-glued keyword (`XBEGIN`, `BEGINX`, `BEGINNING`) is ordinary
+      // prose while idle; do not open/fail a block on it. Inside an active
+      // block the nested-BEGIN / non-canonical checks below still converge.
+      if (marker.wordGlued) continue;
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
       if (!marker.canonical) return failClosed(marker.start); // malformed private header
       activeLabel = marker.label;
