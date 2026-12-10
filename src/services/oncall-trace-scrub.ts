@@ -1564,8 +1564,12 @@ function parsePemMarker(
  *  from the base64 alphabet). */
 const ESCAPED_PEM_MARKER_RE = /-{5}(BEGIN|END)[ \t]+([A-Z0-9][A-Z0-9 ]{0,120}?)-{5}/gi;
 
-function isPrivatePemLabel(labelUpper: string): boolean {
-  return /PRIVATE|PGP/.test(labelUpper);
+/** Canonical form of a PEM label for exact BEGIN/END pairing: uppercase, every
+ *  non-alphanumeric run folded to one space and trimmed. `PRIVATE KEY` and
+ *  `RSA PRIVATE KEY` are distinct labels; a substring such as
+ *  `NOTPRIVATE KEY` must NOT match `PRIVATE KEY` (review 6287557178). */
+function normalizePemLabel(label: string): string {
+  return label.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 }
 
 /** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
@@ -1585,7 +1589,8 @@ function isPrivatePemLabel(labelUpper: string): boolean {
  *  is likewise left to the main scanner. `<redacted>` has no quote/backslash
  *  so a precise replacement stays valid at every serialization layer. */
 function scrubEscapedPemBlocks(text: string): string {
-  const beginRe = /-{5}BEGIN[ \t]+[A-Z0-9 ]{0,120}?(?:PRIVATE|PGP)[A-Z0-9 ]{0,64}?-{5}/gi;
+  // Capture the outer label so it can seed the exact-match stack.
+  const beginRe = /-{5}BEGIN[ \t]+([A-Z0-9 ]{0,120}?(?:PRIVATE|PGP)[A-Z0-9 ]{0,64}?)-{5}/gi;
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;
@@ -1597,28 +1602,27 @@ function scrubEscapedPemBlocks(text: string): string {
     while (p < text.length && text[p] === '\\') { bs++; p++; }
     // Must be an escaped line break (one-or-more backslashes + n/r).
     if (bs === 0 || (text[p] !== 'n' && text[p] !== 'r')) continue;
-    // Resolve the block with nesting + label awareness.
-    let depth = 1;
+    // Exact case-insensitive normalized label stack (review 6287557178): an END
+    // must match the stack top, not merely contain PRIVATE/PGP, so
+    // PRIVATE→RSA / RSA→EC / PGP-BLOCK→PRIVATE / NOTPRIVATE mismatches cannot
+    // settle early and release their tail.
+    const stack: string[] = [normalizePemLabel(m[1] ?? '')];
     let closeEnd = -1;
     let proven = false;
     ESCAPED_PEM_MARKER_RE.lastIndex = bEnd;
     let mm: RegExpExecArray | null;
     while ((mm = ESCAPED_PEM_MARKER_RE.exec(text)) !== null) {
       const kind = mm[1]!.toUpperCase();
-      const label = mm[2]!.toUpperCase();
+      const label = normalizePemLabel(mm[2] ?? '');
       const markerEnd = ESCAPED_PEM_MARKER_RE.lastIndex;
-      if (kind === 'BEGIN') { depth++; continue; }
-      // END
-      depth--;
-      if (depth > 0) continue; // closes only a nested block; outer stays open
-      if (depth === 0 && isPrivatePemLabel(label)) {
-        closeEnd = markerEnd;
-        proven = true;
-      }
-      break; // depth-0 END: either a matching close or a label mismatch
+      if (kind === 'BEGIN') { stack.push(label); continue; }
+      const top = stack.pop();
+      if (top === undefined || label !== top) break; // underflow / label mismatch
+      if (stack.length === 0) { closeEnd = markerEnd; proven = true; break; }
+      // Matched a nested block; the outer label is still on the stack.
     }
     if (!proven) {
-      // Ambiguous/mismatched/unclosed: leave this candidate and the whole tail
+      // Mismatch/underflow/unclosed: leave this candidate and the whole tail
       // verbatim for scrubPemBlocks' mismatch/nesting/truncation fail-closed
       // path. Stop the pre-pass here so nested-unclosed inputs cannot rescan to
       // EOF per BEGIN (keeps this pass linear); earlier proven spans are already

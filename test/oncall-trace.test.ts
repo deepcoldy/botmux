@@ -3641,6 +3641,59 @@ it('#4810 R37: escaped-PEM close must validate label/nesting and be case-insensi
   expect(outUpper).toContain('R37-UPPER-PUBLIC');
 });
 
+it('#4810 R38: escaped-PEM END must exactly match the normalized BEGIN label stack', () => {
+  // review 6287557178 P2: a depth-0 END that merely contains PRIVATE/PGP is not
+  // a safe close. Cross-family mismatches and the NOTPRIVATE substring must
+  // fail closed so the tail secret is never released; exact family matches
+  // settle and preserve the public sibling.
+  const mismatches: Array<[string, string, string]> = [
+    ['PRIVATE KEY', 'RSA PRIVATE KEY', 'R38-RSA'],
+    ['RSA PRIVATE KEY', 'EC PRIVATE KEY', 'R38-EC'],
+    ['EC PRIVATE KEY', 'PRIVATE KEY', 'R38-GENERIC'],
+    ['PGP PRIVATE KEY BLOCK', 'PRIVATE KEY', 'R38-PGP'],
+    ['PRIVATE KEY', 'NOTPRIVATE KEY', 'R38-NOTPRIVATE'],
+  ];
+  for (const [beginLabel, endLabel, tag] of mismatches) {
+    const input = JSON.stringify({
+      pem: `-----BEGIN ${beginLabel}-----\n${tag}-SECRET\n-----END ${endLabel}-----\n${tag}-LEAK`,
+      after: `${tag}-PUBLIC`,
+    });
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(`${tag}-SECRET`);
+    expect(out).not.toContain(`${tag}-LEAK`);
+  }
+
+  // Exact normalized-label matches settle precisely and keep the sibling.
+  const exact: Array<[string, string]> = [
+    ['RSA PRIVATE KEY', 'R38-RSA-MATCH'],
+    ['EC PRIVATE KEY', 'R38-EC-MATCH'],
+    ['PGP PRIVATE KEY BLOCK', 'R38-PGP-MATCH'],
+    ['PRIVATE KEY', 'R38-GENERIC-MATCH'],
+  ];
+  for (const [label, tag] of exact) {
+    const input = JSON.stringify({
+      pem: `-----BEGIN ${label}-----\n${tag}-SECRET\n-----END ${label}-----`,
+      after: `${tag}-PUBLIC`,
+    });
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(`${tag}-SECRET`);
+    expect(out).toContain(`${tag}-PUBLIC`);
+    expect(() => JSON.parse(out)).not.toThrow();
+  }
+
+  // A nested block whose END matches its own BEGIN while the outer label differs
+  // still resolves only when the outer END matches the outer label.
+  const nestedCross = JSON.stringify({
+    pem: '-----BEGIN RSA PRIVATE KEY-----\nR38-OUT\n-----BEGIN EC PRIVATE KEY-----\nR38-IN\n-----END EC PRIVATE KEY-----\nR38-OUT2\n-----END RSA PRIVATE KEY-----',
+    after: 'R38-NESTED-CROSS-PUBLIC',
+  });
+  const outNestedCross = scrubTraceArtifactText(nestedCross);
+  expect(outNestedCross).not.toContain('R38-OUT');
+  expect(outNestedCross).not.toContain('R38-IN');
+  expect(outNestedCross).toContain('R38-NESTED-CROSS-PUBLIC');
+  expect(() => JSON.parse(outNestedCross)).not.toThrow();
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
