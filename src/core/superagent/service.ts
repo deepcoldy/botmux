@@ -721,7 +721,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const ticket = db.createTicket({
         routerAppId: deps.larkAppId,
         title,
-        summary: truncateField(brief, 160),
+        summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
         status: 'running',
         originChatId: effectiveOriginChatId,
         ownerOpenId: caller.ownerOpenId,

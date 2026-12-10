@@ -2,16 +2,20 @@
  * Super-Agent 总览与管理页（`#/superagent`）：
  * - 顶部 Bot 切换器 + Super-Agent 配置状态概览 + 一键跳转 Bot 配置；
  * - KPI 统计条（活跃工单 / 总工单 / 活跃订阅 / Fast-Path 零成本直通 / Handback）；
- * - 主从两栏：左侧工单列表（筛选、搜索、飞书子话题直达、会话跳转、完成/关闭/重开），
- *   右侧工单详情 + N:M 订阅表管理（新增/退订）；
+ * - 主从两栏：左侧工单列表（筛选、搜索、状态切换），
+ *   右侧工单详情：以实时子话题原始飞书对话流（`FeishuHistoryView`）为主视图，
+ *   本工单路由轨迹与 N:M 订阅锚点收敛在默认折叠的高级调试抽屉内；
  * - 底部最近路由审计流（Fast Path / Slow Path / Handback / Failed）。
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoadingState } from './dashboard-components.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
 import { botDefaultsHref } from './bot-defaults.js';
 import { sessionDetailHref } from './command-palette-sources.js';
+import { loadGroups } from './roles.js';
+import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
+import type { HistoryMessageItem, HistoryReaction } from './session-history/types.js';
 import {
   SUPERAGENT_SUBSCRIPTION_KINDS,
   isTicketActiveStatus,
@@ -30,6 +34,255 @@ import {
 } from './superagent-api.js';
 
 type StatusFilter = 'active' | 'all' | 'closed';
+
+interface TicketHistoryState {
+  sessionId: string;
+  loading: boolean;
+  loadingMore: boolean;
+  messages: HistoryMessageItem[];
+  ownerOpenId?: string;
+  scope: 'chat' | 'thread';
+  hasMore: boolean;
+  pageToken?: string;
+  error?: string;
+}
+
+function TicketConversationPane(props: {
+  sessionId?: string;
+  ticketId: string;
+}): React.JSX.Element {
+  const tr = useT();
+  const { sessionId } = props;
+  const [state, setState] = useState<TicketHistoryState | null>(null);
+  const requestGenRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const shouldScrollBottomRef = useRef(false);
+
+  const hydrateReactions = useCallback((sid: string, msgs: readonly HistoryMessageItem[], seq: number) => {
+    const ids = msgs
+      .map(m => m.messageId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      .slice(-40);
+    if (ids.length === 0) return;
+    void (async () => {
+      try {
+        const r = await fetch(
+          `/api/sessions/${encodeURIComponent(sid)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
+          { cache: 'no-store' },
+        );
+        if (requestGenRef.current !== seq || !r.ok) return;
+        const body = await r.json().catch(() => null) as {
+          ok?: boolean;
+          reactions?: Record<string, HistoryReaction[]>;
+        } | null;
+        if (requestGenRef.current !== seq || !body?.reactions) return;
+        const map = body.reactions;
+        setState(prev => {
+          if (!prev || prev.sessionId !== sid || requestGenRef.current !== seq) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m => (
+              m.messageId && Array.isArray(map[m.messageId])
+                ? { ...m, reactions: map[m.messageId] }
+                : m
+            )),
+          };
+        });
+      } catch {
+        // Reactions are best-effort; never fail the main message list.
+      }
+    })();
+  }, []);
+
+  const fetchLatest = useCallback(async (sid: string, opts?: { scrollToBottom?: boolean }) => {
+    const seq = ++requestGenRef.current;
+    shouldScrollBottomRef.current = opts?.scrollToBottom === true;
+    setState(prev => (
+      prev && prev.sessionId === sid
+        ? { ...prev, loading: prev.messages.length === 0, loadingMore: false, error: undefined }
+        : {
+          sessionId: sid,
+          loading: true,
+          loadingMore: false,
+          messages: [],
+          scope: 'thread',
+          hasMore: false,
+        }
+    ));
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/history?limit=80`, { cache: 'no-store' });
+      if (requestGenRef.current !== seq) return;
+      const body = await r.json().catch(() => ({})) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        messages?: HistoryMessageItem[];
+        ownerOpenId?: string;
+        scope?: string;
+        hasMore?: boolean;
+        pageToken?: string;
+      };
+      if (requestGenRef.current !== seq) return;
+      if (!r.ok || body.ok === false || !Array.isArray(body.messages)) {
+        const errText = body.message || body.error || `HTTP ${r.status}`;
+        setState(prev => (
+          prev && prev.sessionId === sid
+            ? { ...prev, loading: false, error: errText }
+            : prev
+        ));
+        return;
+      }
+      const messages = body.messages;
+      setState({
+        sessionId: sid,
+        loading: false,
+        loadingMore: false,
+        messages,
+        ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : undefined,
+        scope: body.scope === 'chat' ? 'chat' : 'thread',
+        hasMore: Boolean(body.hasMore && body.pageToken),
+        pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+      });
+      hydrateReactions(sid, messages, seq);
+    } catch (err) {
+      if (requestGenRef.current !== seq) return;
+      setState(prev => (
+        prev && prev.sessionId === sid
+          ? { ...prev, loading: false, error: err instanceof Error ? err.message : String(err) }
+          : prev
+      ));
+    }
+  }, [hydrateReactions]);
+
+  useEffect(() => {
+    if (!sessionId) {
+      requestGenRef.current += 1;
+      setState(null);
+      return;
+    }
+    void fetchLatest(sessionId, { scrollToBottom: true });
+  }, [sessionId, fetchLatest]);
+
+  useEffect(() => {
+    if (!shouldScrollBottomRef.current || !state || state.loading || state.messages.length === 0) return;
+    shouldScrollBottomRef.current = false;
+    const frame = window.requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [state]);
+
+  const handleLoadMore = useCallback(() => {
+    if (!state || state.loading || state.loadingMore || !state.hasMore || !state.pageToken) return;
+    const { sessionId: sid, pageToken } = state;
+    const seq = requestGenRef.current;
+    setState(prev => (prev && prev.sessionId === sid ? { ...prev, loadingMore: true } : prev));
+    void (async () => {
+      try {
+        const r = await fetch(
+          `/api/sessions/${encodeURIComponent(sid)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
+          { cache: 'no-store' },
+        );
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({})) as {
+          ok?: boolean;
+          messages?: HistoryMessageItem[];
+          hasMore?: boolean;
+          pageToken?: string;
+        };
+        if (requestGenRef.current !== seq || !r.ok || body.ok === false || !Array.isArray(body.messages)) {
+          setState(prev => (prev && prev.sessionId === sid ? { ...prev, loadingMore: false } : prev));
+          return;
+        }
+        const older = body.messages;
+        setState(prev => {
+          if (!prev || prev.sessionId !== sid || requestGenRef.current !== seq) return prev;
+          const seen = new Set(prev.messages.map(m => m.messageId).filter(Boolean));
+          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
+          return {
+            ...prev,
+            loadingMore: false,
+            messages: [...uniqueOlder, ...prev.messages],
+            hasMore: Boolean(body.hasMore && body.pageToken),
+            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+          };
+        });
+        hydrateReactions(sid, older, seq);
+      } catch {
+        if (requestGenRef.current !== seq) return;
+        setState(prev => (prev && prev.sessionId === sid ? { ...prev, loadingMore: false } : prev));
+      }
+    })();
+  }, [state, hydrateReactions]);
+
+  const handleReactionsChange = useCallback((messageId: string, reactions: HistoryReaction[]) => {
+    setState(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        messages: prev.messages.map(m => (m.messageId === messageId ? { ...m, reactions } : m)),
+      };
+    });
+  }, []);
+
+  return (
+    <div className="sa-history-section">
+      <div className="sa-history-head">
+        <div className="sa-history-head-left">
+          <h3>{tr('superAgent.conversationTitle')}</h3>
+          {state && !state.loading && state.messages.length > 0 ? (
+            <span className="sa-chip">{state.messages.length}</span>
+          ) : null}
+        </div>
+        {sessionId ? (
+          <button
+            type="button"
+            className="sa-mini-btn"
+            disabled={state?.loading}
+            onClick={() => { void fetchLatest(sessionId); }}
+          >
+            {tr('superAgent.conversationRefresh')}
+          </button>
+        ) : null}
+      </div>
+
+      <div className="sa-history-body" ref={scrollRef}>
+        {!sessionId ? (
+          <div className="sa-history-state">{tr('superAgent.conversationNoSession')}</div>
+        ) : !state || state.loading ? (
+          <div className="sa-history-state">{tr('superAgent.conversationLoading')}</div>
+        ) : state.error ? (
+          <div className="sa-history-state is-error">
+            <span>{tr('superAgent.conversationLoadFailed')}：{state.error}</span>
+            <button
+              type="button"
+              className="sa-mini-btn"
+              onClick={() => { void fetchLatest(sessionId, { scrollToBottom: true }); }}
+            >
+              {tr('superAgent.conversationRetry')}
+            </button>
+          </div>
+        ) : state.messages.length === 0 ? (
+          <div className="sa-history-state">{tr('superAgent.conversationEmpty')}</div>
+        ) : (
+          <FeishuHistoryView
+            sessionId={state.sessionId}
+            messages={state.messages}
+            ownerOpenId={state.ownerOpenId}
+            scope={state.scope}
+            hasMore={state.hasMore}
+            loadingMore={state.loadingMore}
+            onLoadMore={state.hasMore ? handleLoadMore : undefined}
+            scrollContainerRef={scrollRef}
+            onReactionsChange={handleReactionsChange}
+            onRefreshHistory={() => fetchLatest(sessionId)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
 
 function formatTime(ms: number | undefined): string {
   if (!ms || !Number.isFinite(ms)) return '-';
@@ -82,11 +335,30 @@ function SuperAgentPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [chatNames, setChatNames] = useState<Map<string, string>>(() => new Map());
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
 
-  // 新增订阅表单状态
+  // 新增订阅表单状态（高级调试抽屉内）
   const [subKind, setSubKind] = useState<SuperAgentSubscriptionKind>('thread');
   const [subChatId, setSubChatId] = useState('');
   const [subRefId, setSubRefId] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadGroups()
+      .then(({ groups }) => {
+        if (cancelled) return;
+        const map = new Map<string, string>();
+        for (const g of groups) {
+          if (g.chatId && g.name) map.set(g.chatId, g.name);
+        }
+        setChatNames(map);
+      })
+      .catch(() => {
+        // Group name enrichment is best-effort; raw chat IDs remain fallback.
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   const load = useCallback(async (appIdOverride?: string) => {
     setError(null);
@@ -142,6 +414,33 @@ function SuperAgentPage() {
       ?? filteredTickets[0],
     [data, filteredTickets, selectedTicketId],
   );
+
+  useEffect(() => {
+    setSummaryExpanded(false);
+  }, [activeTicket?.ticketId]);
+
+  const botNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of data?.bots ?? []) {
+      map.set(b.larkAppId, b.botName);
+    }
+    return map;
+  }, [data?.bots]);
+
+  const displayChat = useCallback((chatId?: string | null): string => {
+    if (!chatId) return '-';
+    return chatNames.get(chatId) ?? chatId;
+  }, [chatNames]);
+
+  const displayBot = useCallback((appId?: string | null): string => {
+    if (!appId) return '-';
+    return botNameMap.get(appId) ?? appId;
+  }, [botNameMap]);
+
+  const activeTicketEvents = useMemo(() => {
+    if (!activeTicket || !data?.events) return [];
+    return data.events.filter(ev => ev.ticketId === activeTicket.ticketId);
+  }, [activeTicket, data?.events]);
 
   const runMutation = async (fn: () => Promise<void>, okMsg: string) => {
     setBusy(true);
@@ -237,13 +536,13 @@ function SuperAgentPage() {
             DM：{currentBot.superAgent.includeDm !== false ? tr('superAgent.on') : tr('superAgent.off')}
           </span>
           {currentBot.superAgent.defaultWorkerChatId ? (
-            <span className="sa-chip">
-              {tr('superAgent.workerChat')}：{currentBot.superAgent.defaultWorkerChatId}
+            <span className="sa-chip" title={currentBot.superAgent.defaultWorkerChatId}>
+              {tr('superAgent.workerChat')}：{displayChat(currentBot.superAgent.defaultWorkerChatId)}
             </span>
           ) : null}
           {currentBot.superAgent.defaultWorkerAppId ? (
-            <span className="sa-chip">
-              {tr('superAgent.workerApp')}：{currentBot.superAgent.defaultWorkerAppId}
+            <span className="sa-chip" title={currentBot.superAgent.defaultWorkerAppId}>
+              {tr('superAgent.workerApp')}：{displayBot(currentBot.superAgent.defaultWorkerAppId)}
             </span>
           ) : null}
           <span className="sa-chip">
@@ -351,10 +650,18 @@ function SuperAgentPage() {
                     <h2>{activeTicket.title}</h2>
                   </div>
                   <p className="sa-detail-meta">
-                    {tr('superAgent.originChat')}：{activeTicket.originChatId}
+                    <span title={activeTicket.originChatId}>
+                      {tr('superAgent.originChat')}：{displayChat(activeTicket.originChatId)}
+                    </span>
                     {' · '}
-                    Worker：{activeTicket.workerAppId ?? effectiveAppId}
-                    {activeTicket.workerChatId ? ` / ${activeTicket.workerChatId}` : ''}
+                    <span title={activeTicket.workerAppId ?? effectiveAppId}>
+                      Worker：{displayBot(activeTicket.workerAppId ?? effectiveAppId)}
+                    </span>
+                    {activeTicket.workerChatId ? (
+                      <span title={activeTicket.workerChatId}>
+                        {' / '}{displayChat(activeTicket.workerChatId)}
+                      </span>
+                    ) : null}
                   </p>
                 </div>
                 <div className="sa-detail-actions">
@@ -411,108 +718,162 @@ function SuperAgentPage() {
 
               {activeTicket.summary ? (
                 <div className="sa-summary-box">
-                  <strong>{tr('superAgent.latestSummary')}</strong>
-                  <p>{activeTicket.summary}</p>
+                  <div className="sa-summary-head">
+                    <strong>{tr('superAgent.latestSummary')}</strong>
+                    {activeTicket.summary.length > 160 ? (
+                      <button
+                        type="button"
+                        className="sa-summary-toggle"
+                        onClick={() => setSummaryExpanded(v => !v)}
+                      >
+                        {summaryExpanded ? tr('superAgent.collapseSummary') : tr('superAgent.expandSummary')}
+                      </button>
+                    ) : null}
+                  </div>
+                  <p className={activeTicket.summary.length > 160 && !summaryExpanded ? 'is-clamped' : undefined}>
+                    {activeTicket.summary}
+                  </p>
                 </div>
               ) : null}
 
-              <div className="sa-sub-section">
-                <h3>{tr('superAgent.subscriptionsTitle')}（{activeTicket.subscriptions.length}）</h3>
-                {activeTicket.subscriptions.length === 0 ? (
-                  <p className="sa-muted">{tr('superAgent.emptySubs')}</p>
-                ) : (
+              <TicketConversationPane
+                sessionId={activeTicket.workerSessionId}
+                ticketId={activeTicket.ticketId}
+              />
+
+              {activeTicketEvents.length > 0 ? (
+                <details className="sa-debug-details" key={`events-${activeTicket.ticketId}`}>
+                  <summary>
+                    {tr('superAgent.ticketEventsTitle')}（{activeTicketEvents.length}）
+                  </summary>
                   <table className="sa-table">
                     <thead>
                       <tr>
-                        <th>{tr('superAgent.subKind')}</th>
-                        <th>Chat ID</th>
-                        <th>Ref ID</th>
+                        <th>{tr('superAgent.eventTime')}</th>
+                        <th>{tr('superAgent.eventPath')}</th>
                         <th>{tr('superAgent.statusLabel')}</th>
-                        <th>{tr('superAgent.actionLabel')}</th>
+                        <th>{tr('superAgent.eventDetail')}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {activeTicket.subscriptions.map(sub => (
-                        <tr key={sub.subId}>
-                          <td><span className="sa-chip">{sub.kind}</span></td>
-                          <td className="sa-mono">{sub.chatId}</td>
-                          <td className="sa-mono">{sub.refId}</td>
+                      {activeTicketEvents.map(ev => (
+                        <tr key={ev.eventId}>
+                          <td className="sa-mono">{formatTime(ev.updatedAt)}</td>
+                          <td><span className="sa-chip">{routingPathLabel(ev.path, tr)}</span></td>
                           <td>
-                            <span className={`sa-badge is-${sub.active ? 'ok' : 'muted'}`}>
-                              {sub.active ? tr('superAgent.active') : tr('superAgent.inactive')}
+                            <span className={`sa-badge is-${ev.status === 'delivered' ? 'ok' : ev.status === 'failed' ? 'danger' : 'warn'}`}>
+                              {ev.status}{ev.handbackCount > 0 ? ` (hb:${ev.handbackCount})` : ''}
                             </span>
                           </td>
-                          <td>
-                            {sub.active ? (
-                              <button
-                                type="button"
-                                className="sa-mini-btn"
-                                disabled={busy}
-                                onClick={() => void runMutation(
-                                  () => removeSuperAgentSubscription(effectiveAppId, activeTicket.ticketId, {
-                                    kind: sub.kind,
-                                    chatId: sub.chatId,
-                                    refId: sub.refId,
-                                  }).then(() => {}),
-                                  `已退订 ${sub.kind}:${sub.refId}`,
-                                )}
-                              >
-                                {tr('superAgent.unsubscribe')}
-                              </button>
-                            ) : '-'}
-                          </td>
+                          <td>{ev.detail ?? '-'}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                )}
+                </details>
+              ) : null}
 
-                <form
-                  className="sa-sub-form"
-                  onSubmit={e => {
-                    e.preventDefault();
-                    const chatId = subChatId.trim() || activeTicket.originChatId;
-                    const refId = subRefId.trim();
-                    if (!chatId || !refId) return;
-                    void runMutation(
-                      async () => {
-                        await addSuperAgentSubscription(effectiveAppId, activeTicket.ticketId, {
-                          kind: subKind,
-                          chatId,
-                          refId,
-                        });
-                        setSubRefId('');
-                      },
-                      `已为 ${activeTicket.ticketId} 添加订阅`,
-                    );
-                  }}
-                >
-                  <select
-                    value={subKind}
-                    onChange={e => setSubKind(e.currentTarget.value as SuperAgentSubscriptionKind)}
+              <details className="sa-debug-details" key={`subs-${activeTicket.ticketId}`}>
+                <summary>
+                  {tr('superAgent.subscriptionsDebugTitle')}（{activeTicket.subscriptions.length}）
+                </summary>
+                <div className="sa-sub-section">
+                  {activeTicket.subscriptions.length === 0 ? (
+                    <p className="sa-muted">{tr('superAgent.emptySubs')}</p>
+                  ) : (
+                    <table className="sa-table">
+                      <thead>
+                        <tr>
+                          <th>{tr('superAgent.subKind')}</th>
+                          <th>Chat</th>
+                          <th>Ref ID</th>
+                          <th>{tr('superAgent.statusLabel')}</th>
+                          <th>{tr('superAgent.actionLabel')}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeTicket.subscriptions.map(sub => (
+                          <tr key={sub.subId}>
+                            <td><span className="sa-chip">{sub.kind}</span></td>
+                            <td className="sa-mono" title={sub.chatId}>{displayChat(sub.chatId)}</td>
+                            <td className="sa-mono">{sub.refId}</td>
+                            <td>
+                              <span className={`sa-badge is-${sub.active ? 'ok' : 'muted'}`}>
+                                {sub.active ? tr('superAgent.active') : tr('superAgent.inactive')}
+                              </span>
+                            </td>
+                            <td>
+                              {sub.active ? (
+                                <button
+                                  type="button"
+                                  className="sa-mini-btn"
+                                  disabled={busy}
+                                  onClick={() => void runMutation(
+                                    () => removeSuperAgentSubscription(effectiveAppId, activeTicket.ticketId, {
+                                      kind: sub.kind,
+                                      chatId: sub.chatId,
+                                      refId: sub.refId,
+                                    }).then(() => {}),
+                                    `已退订 ${sub.kind}:${sub.refId}`,
+                                  )}
+                                >
+                                  {tr('superAgent.unsubscribe')}
+                                </button>
+                              ) : '-'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+
+                  <form
+                    className="sa-sub-form"
+                    onSubmit={e => {
+                      e.preventDefault();
+                      const chatId = subChatId.trim() || activeTicket.originChatId;
+                      const refId = subRefId.trim();
+                      if (!chatId || !refId) return;
+                      void runMutation(
+                        async () => {
+                          await addSuperAgentSubscription(effectiveAppId, activeTicket.ticketId, {
+                            kind: subKind,
+                            chatId,
+                            refId,
+                          });
+                          setSubRefId('');
+                        },
+                        `已为 ${activeTicket.ticketId} 添加订阅`,
+                      );
+                    }}
                   >
-                    {SUPERAGENT_SUBSCRIPTION_KINDS.map(k => (
-                      <option key={k} value={k}>{k}</option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    placeholder={`Chat ID（默认 ${activeTicket.originChatId}）`}
-                    value={subChatId}
-                    onChange={e => setSubChatId(e.currentTarget.value)}
-                  />
-                  <input
-                    type="text"
-                    placeholder="Ref ID（om_... 或外部键）"
-                    value={subRefId}
-                    onChange={e => setSubRefId(e.currentTarget.value)}
-                    required
-                  />
-                  <button type="submit" className="primary" disabled={busy || !subRefId.trim()}>
-                    {tr('superAgent.addSub')}
-                  </button>
-                </form>
-              </div>
+                    <select
+                      value={subKind}
+                      onChange={e => setSubKind(e.currentTarget.value as SuperAgentSubscriptionKind)}
+                    >
+                      {SUPERAGENT_SUBSCRIPTION_KINDS.map(k => (
+                        <option key={k} value={k}>{k}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      placeholder={`Chat ID（默认 ${activeTicket.originChatId}）`}
+                      value={subChatId}
+                      onChange={e => setSubChatId(e.currentTarget.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Ref ID（om_... 或外部键）"
+                      value={subRefId}
+                      onChange={e => setSubRefId(e.currentTarget.value)}
+                      required
+                    />
+                    <button type="submit" className="primary" disabled={busy || !subRefId.trim()}>
+                      {tr('superAgent.addSub')}
+                    </button>
+                  </form>
+                </div>
+              </details>
             </>
           )}
         </section>
@@ -541,7 +902,17 @@ function SuperAgentPage() {
                 <tr key={ev.eventId}>
                   <td className="sa-mono">{formatTime(ev.updatedAt)}</td>
                   <td><span className="sa-chip">{routingPathLabel(ev.path, tr)}</span></td>
-                  <td className="sa-mono">{ev.ticketId ?? '-'}</td>
+                  <td>
+                    {ev.ticketId ? (
+                      <button
+                        type="button"
+                        className="sa-ticket-link-btn"
+                        onClick={() => setSelectedTicketId(ev.ticketId!)}
+                      >
+                        {ev.ticketId}
+                      </button>
+                    ) : '-'}
+                  </td>
                   <td className="sa-mono">{ev.sourceMessageId}</td>
                   <td>
                     <span className={`sa-badge is-${ev.status === 'delivered' ? 'ok' : ev.status === 'failed' ? 'danger' : 'warn'}`}>
