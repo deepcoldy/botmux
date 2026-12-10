@@ -118,6 +118,8 @@ export interface AsyncStateInputs {
   closedAt?: string;
   /** triggerId from the request query, if the caller pinned one. */
   requestedTriggerId?: string;
+  /** Exact durable capacity rejection, supplied only after owner validation. */
+  capacityTerminal?: { triggerId: string; reason: string; finishedAt?: number };
 }
 
 export const HOST_MEMORY_ADMISSION_REJECTED = 'host_memory_admission_rejected';
@@ -250,6 +252,21 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
         : '会话未捕获最终产出',
       finishedAt: failedAt ? new Date(failedAt).toISOString() : undefined,
       message: 'async trigger failed (durable outcome)',
+    };
+  }
+
+  // A waiting input can expire without ever spawning a worker or closing its
+  // session. Its durable capacity outcome must terminate polling too. Real
+  // completion/interruption/worker-terminal evidence above remains stronger.
+  if (inp.capacityTerminal) {
+    return {
+      ok: true, state: 'failed', triggerId: inp.capacityTerminal.triggerId,
+      target: { kind: 'turn', sessionId, chatId }, errorCode: 'trigger_failed',
+      terminalErrorCode: inp.capacityTerminal.reason,
+      finishedAt: inp.capacityTerminal.finishedAt === undefined ? undefined
+        : new Date(inp.capacityTerminal.finishedAt).toISOString(),
+      error: `execution capacity request terminated before dispatch: ${inp.capacityTerminal.reason}`,
+      message: 'async trigger terminated while waiting for execution capacity',
     };
   }
 

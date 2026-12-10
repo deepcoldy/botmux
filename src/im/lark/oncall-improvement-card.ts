@@ -1,6 +1,8 @@
+import { currentBotCliFailureMessages, isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import { basename, dirname } from 'node:path';
 import { chatAppLink, threadAppLink } from './lark-hosts.js';
-import type { EvidenceRef, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
+import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
 
 export const ONCALL_IMPROVEMENT_PAIR_ACTION = 'oncall_improvement_pair';
 export const ONCALL_IMPROVEMENT_ACTION = 'oncall_improvement_decision';
@@ -90,13 +92,34 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
   });
 }
 
-const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
+const failureReasons: Record<string, [zh: string, en: string]> = {
+  run_timeout: ['复盘超过本轮运行时限。', 'The review exceeded its run deadline.'],
+  run_interrupted: ['复盘中断，恢复时已进入新的运行窗口。', 'The review was interrupted and its run window had closed by the time it resumed.'],
+  authority_changed: ['复盘期间配置或读取权限发生变化，本次结果已取消。', 'The review was canceled after its configuration or read permissions changed.'],
+  model_request_failed: ['模型请求失败，请检查分析器端点、模型和密钥配置。', 'The model request failed. Check the analyzer endpoint, model, and API key.'],
+  model_key_unavailable: ['找不到分析器配置的模型密钥。', 'The configured model API key is unavailable.'],
+  invalid_model_response: ['模型返回了无法读取的响应。', 'The model returned an unreadable response.'],
+  invalid_analyzer_output: ['分析器返回的复盘结果格式无效。', 'The analyzer returned an invalid review result.'],
+  sensitive_target_content: ['复盘目标含疑似密钥或凭据参数，未送交分析器。', 'A review target contained a possible secret or credential and was withheld from the analyzer.'],
+  user_authorization_required: ['Owner 的飞书授权缺少读取群历史所需的权限。', 'The owner’s Feishu authorization lacks the permissions required to read group history.'],
+  app_permissions_required: ['飞书应用缺少读取权限，或权限尚未随版本发布。', 'The Feishu app lacks read permissions or those permissions have yet to be published.'],
+  history_permission_denied: ['飞书拒绝读取群历史，本次没有取得可用于复盘的证据。', 'Feishu denied group history access and no review evidence was available.'],
+  group_history_unavailable: ['没有找到能用当前授权读取历史的群。', 'No group history was readable with the current authorization.'],
+  temporarily_unavailable: ['暂时无法检查飞书读取权限，请稍后重试。', 'The Feishu read permission check is temporarily unavailable.'],
+  lark_temporarily_unavailable: ['飞书群历史接口暂时不可用或返回了限流。', 'Feishu group history is temporarily unavailable or rate limited.'],
+  expansion_include_required: ['扩展群范围缺少包含规则。', 'The additional group scope is missing its include rules.'],
+  skill_not_allowed: ['本次配置的 Skill 已不在可复盘范围内。', 'A Skill configured for this review is no longer in scope.'],
+  analyzer_unsupported: ['当前复盘分析器配置不受支持。', 'The configured review analyzer is unsupported.'],
+  analyzer_input_too_large: ['复盘目标文件超过模型输入预算。', 'The review target exceeds the model input budget.'],
+  analyzer_timeout: [
+    '分析器在 10 分钟内未完成本批复盘（analyzer_timeout）。',
+    'The analyzer did not finish this batch within 10 minutes (analyzer_timeout).',
+  ],
   isolated_cli_unsupported: [
-    '这个 Bot 的配置不在隔离模式的支持范围内（比如用了独立 Codex 登录、包装脚本、实例池，或者不是 Linux 上的 Codex / Claude Code）。',
-    'This bot\'s setup is outside what isolated mode supports (for example a private Codex login, a wrapper, an instance pool, or not Codex / Claude Code on Linux).'],
-  isolated_cli_native_required: [
-    '当前 CLI 是包装脚本，隔离模式需要原生二进制。',
-    'The configured CLI is a wrapper script. Isolated mode requires a native binary.'],
+    '当前 Bot 的配置不支持所选的隔离 CLI 分析器。',
+    'This Bot’s configuration does not support the selected isolated CLI analyzer.'],
+  analyzer_network_policy_unsupported: [
+    '当前 Bot 的网络策略不支持此分析器。', 'This analyzer cannot run under the Bot’s network policy.'],
   isolated_cli_no_tool_mode_unverified: [
     '本机这个 CLI 版本没有隔离模式需要的「无工具」参数。',
     'This CLI version lacks the no-tools flags isolated mode needs.'],
@@ -110,29 +133,78 @@ const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
   isolated_cli_file_unsupported: ['CLI 凭据文件格式不受支持或超出大小限制。', 'The CLI credential file is unsupported or too large.'],
 };
 
-/** Explain a manual run's outcome or help recover a scheduled isolated failure. */
-export function buildOncallImprovementFailureCard(
-  error: string, english: boolean, dashboardUrl?: string, mode: 'scheduled' | 'manual' = 'scheduled',
-): string {
-  const reason = isolatedFailureReasons[error]?.[english ? 1 : 0];
-  const manual = mode === 'manual';
-  const body = manual
-    ? reason ?? (english ? `The review could not finish (error code: ${error}).` : `本次复盘未能完成（错误码：${error}）。`)
-    : english
-      ? `${reason ?? `Error: ${error}`}\n\nOpen Advanced settings in the Dashboard to check the isolated analyzer or choose OpenAI-compatible HTTP.`
-      : `${reason ?? `错误：${error}`}\n\n可在 Dashboard 的高级设置中检查隔离分析器，或选择 OpenAI-compatible HTTP。`;
-  const title = manual ? (english ? 'Oncall review failed' : 'Oncall 复盘失败')
-    : (english ? 'Oncall self-improvement did not run' : 'Oncall 自我改进没跑成');
-  const linkText = manual ? (english ? 'View progress' : '看进展') : (english ? 'Open settings' : '去设置');
+function progressButton(english: boolean, dashboardUrl: string, type: 'primary' | 'default') {
+  return { tag: 'action', actions: [{
+    tag: 'button', type, url: dashboardUrl,
+    text: { tag: 'plain_text', content: english ? 'View progress' : '看进展' },
+  }] };
+}
+
+export function buildOncallImprovementEmptyCard(coverage: ImprovementCoverage, english: boolean, dashboardUrl?: string): string {
+  const directory = coverage.expansionDirectory ?? { active: 0, shown: 0, selected: 0 };
+  const picked = directory.picked ?? directory.selected;
+  const summary = english ? [
+    `Chats read: ${coverage.chatsRead} · Active in directory: ${directory.active} · Shown to AI: ${directory.shown} · Selected by AI: ${picked}`,
+    ...(picked > directory.selected ? [`Expansion groups included within the limit: ${directory.selected}`] : []),
+    `Sessions read: ${coverage.sessionsRead} · Unavailable: ${coverage.sessionsSkipped}`,
+    `Coverage truncated: ${coverage.truncated ? 'Yes' : 'No'}`,
+  ] : [
+    `已读群 ${coverage.chatsRead} 个 · 目录活跃群 ${directory.active} 个 · AI 看了 ${directory.shown} 个、选了 ${picked} 个`,
+    ...(picked > directory.selected ? [`按扩展群上限纳入 ${directory.selected} 个`] : []),
+    `已读会话 ${coverage.sessionsRead} 个 · 不可读会话 ${coverage.sessionsSkipped} 个`,
+    `覆盖是否截断：${coverage.truncated ? '是' : '否'}`,
+  ];
+  const selectedGaps = coverage.chatsSkipped.filter(gap => gap.reason !== 'not_selected');
+  const unselected = coverage.chatsSkipped.filter(gap => gap.reason === 'not_selected');
+  const gaps = [...selectedGaps, ...unselected].map(({ chatId, name, reason }) => {
+    const label = name && name !== chatId ? `${name}（${chatId}）` : chatId;
+    return [label, improvementCoverageGapReason(reason, english)].filter(Boolean).join(english ? ': ' : '：');
+  });
+  const card = {
+    config: { wide_screen_mode: true },
+    header: { template: 'green', title: { tag: 'plain_text', content: english
+      ? 'This review found no changes to suggest' : '本次复盘没有找到需要改进的地方' } },
+    elements: [
+      { tag: 'markdown', content: summary.join('\n') },
+      ...(gaps.length ? [{ tag: 'div', text: { tag: 'plain_text', content: '' } }] : []),
+      ...(dashboardUrl ? [progressButton(english, dashboardUrl, 'default')] : []),
+    ],
+  };
+  if (gaps.length) {
+    // Leave room for the outer IM JSON body and link rewriting. Full coverage
+    // is retained on the run, including entries that cannot fit in one DM.
+    const block = card.elements[1] as { text: { content: string } };
+    const body = (lines: string[], remaining: number) => [
+      english ? 'Skipped or partly covered' : '跳过或未读全的群',
+      ...lines,
+      ...(remaining ? [english ? `${remaining} more coverage entries` : `另有 ${remaining} 条覆盖缺口`] : []),
+    ].join('\n');
+    const shown: string[] = [];
+    block.text.content = body(shown, gaps.length);
+    let remainingBytes = 27_000 - Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) }));
+    for (const gap of gaps) {
+      // The line is escaped both inside the card and inside the IM body.
+      const size = Buffer.byteLength(JSON.stringify(JSON.stringify(gap + '\n'))) - 6;
+      if (size > remainingBytes) break;
+      shown.push(gap);
+      remainingBytes -= size;
+    }
+    block.text.content = body(shown, gaps.length - shown.length);
+  }
+  return JSON.stringify(card);
+}
+
+export function buildOncallImprovementFailureCard(error: string, english: boolean, dashboardUrl?: string): string {
+  const messages = isCurrentBotCliFailure(error) ? currentBotCliFailureMessages[error] : failureReasons[error] ?? droppedReasons[error];
+  const reason = messages?.[english ? 1 : 0];
+  const body = reason ?? (english ? `The review could not finish (error code: ${markdown(error)}).`
+    : `本次复盘未能完成（错误码：${markdown(error)}）。`);
   return JSON.stringify({
     config: { wide_screen_mode: true },
-    header: { template: 'orange', title: { tag: 'plain_text', content: title } },
+    header: { template: 'orange', title: { tag: 'plain_text', content: english ? 'Oncall review failed' : 'Oncall 复盘失败' } },
     elements: [
       { tag: 'markdown', content: body },
-      ...(dashboardUrl ? [{ tag: 'action', actions: [{
-        tag: 'button', type: 'primary', url: dashboardUrl,
-        text: { tag: 'plain_text', content: linkText },
-      }] }] : []),
+      ...(dashboardUrl ? [progressButton(english, dashboardUrl, 'primary')] : []),
     ],
   });
 }
@@ -144,8 +216,8 @@ export function buildOncallImprovementStartedCard(english: boolean, dashboardUrl
     header: { template: 'blue', title: { tag: 'plain_text', content: english ? 'Oncall review started' : 'Oncall 复盘开始了' } },
     elements: [
       { tag: 'markdown', content: english
-        ? 'It usually takes a few minutes. You’ll get an approval card here if the review proposes changes, or a failure card if the review fails. The Dashboard shows the result.'
-        : '一般要几分钟。有建议时会在这里发审批卡，失败时会告知原因。可在 Dashboard 查看结果。' },
+        ? 'It usually takes a few minutes. The bot will send the result here when the review finishes.'
+        : '一般要几分钟。复盘结束后，Bot 会在这里发结果。' },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{ tag: 'button', type: 'default', url: dashboardUrl,
         text: { tag: 'plain_text', content: english ? 'View progress' : '看进展' } }] }] : []),
     ],

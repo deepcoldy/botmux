@@ -38529,6 +38529,11 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
   width: 100%;
 }
 
+.oncall-cli-unavailable-reason {
+  display: block;
+  margin-top: 4px;
+}
+
 .oncall-improve-actions,
 .oncall-improve-check {
   display: flex;

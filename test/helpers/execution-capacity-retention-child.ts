@@ -260,6 +260,8 @@ function historyBurst(route: string) {
       sameAfterNoop(sessionId, () => assert.equal(admit(sessionId, body, p, v3?.subject).kind, 'duplicate'));
     }
   }
+  // Rejections become resolved only after the real async-result handoff.
+  cap.flushExecutionCapacityTerminals(APP);
   store.init(APP); // real connection/cache reopen, not a fabricated journal
   const actual = record(sessionId);
   assert.equal(new Set(idsOf(actual.history)).size, actual.history.length);
@@ -303,6 +305,7 @@ function followupRejectBurst() {
     rejectedIds.push(rejected.id);
     attemptedIds.push(staging.id);
   }
+  cap.flushExecutionCapacityTerminals(APP);
   store.init(APP);
   const actual = record(target.sessionId);
   assert.deepEqual(actual.inFlight.find(value => value.id === original.id), exactOriginal);

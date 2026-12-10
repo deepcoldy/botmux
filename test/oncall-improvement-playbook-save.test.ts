@@ -237,6 +237,38 @@ it.skipIf(process.platform !== 'linux').each(['owner', 'launch'] as const)('chec
     pending = saveOncallImprovementConfig(appId, owner, draft);
     writeFileSync(configPath, JSON.stringify([lockedEntry]));
   });
-  await expect(pending).rejects.toThrow(change === 'owner' ? 'owner_required' : 'isolated_cli_unsupported');
+  await expect(pending).rejects.toThrow(change === 'owner' ? 'owner_required' : 'isolated_cli_native_required');
   expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual([lockedEntry]);
+});
+
+
+it.skipIf(process.platform !== 'linux')('lets only the owner save a sensitive playbook with the current CLI analyzer', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-own-cli-save-')));
+  workingDir = join(root, 'workdir');
+  const skillPath = join(workingDir, '.botmux', 'skills', 'oncall-playbook', 'SKILL.md');
+  mkdirSync(join(skillPath, '..'), { recursive: true });
+  writeFileSync(skillPath, '---\nname: oncall-playbook\n---\nUse --feature-key <KEY>.\nRun --api-key SYNTHETIC_EXISTING_SECRET\n');
+  configPath = join(root, 'bots.json');
+  writeFileSync(configPath, JSON.stringify([{
+    larkAppId: appId, larkAppSecret: 'fixture-secret', brand: 'feishu', cliId: 'codex',
+    allowedUsers: [owner], defaultOncall: { enabled: true, workingDir, since: 0 },
+    env: { no_proxy: 'localhost' },
+  }]));
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('BOTMUX_SANDBOX', undefined);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+  const draft = {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: false,
+    skillPaths: [skillPath], playbookSkillName: 'oncall-playbook',
+    analyzer: { kind: 'bot-cli', scope: 'current-bot' },
+  };
+  await expect(saveOncallImprovementConfig(appId, 'ou_other', draft)).rejects.toThrow('owner_required');
+  await expect(saveOncallImprovementConfig(appId, owner, {
+    ...draft, analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions', model: 'fixture' },
+  })).rejects.toThrow('sensitive_target_content');
+  await saveOncallImprovementConfig(appId, owner, draft);
+  expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].oncallSelfImprovement).toMatchObject({
+    analyzer: draft.analyzer, skillPaths: [skillPath],
+  });
 });

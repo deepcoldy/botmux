@@ -1882,6 +1882,22 @@ it('P2-2/P2-3: newline-spanning auth credentials and common secret keys stay red
   expect(url).not.toContain('opaque-pk');
 });
 
+it('keeps public FG names in trace artifacts and still scrubs credential values', () => {
+  const input = {
+    featureKey: 'lark.suite.demo.foo',
+    feature_key: 'sk-fixture123456',
+    apiKey: 'opaque-api-key',
+    command: '--feature-key lark.suite.demo.foo --feature-key sk-fixture123456 --token abc123secret',
+  };
+  const encoded = encodeTraceArtifact({ schemaVersion: 1, turnId: 'om_fg' }, { input });
+  expect(JSON.parse(encoded).input).toEqual({
+    featureKey: input.featureKey,
+    feature_key: '<redacted>',
+    apiKey: '<redacted>',
+    command: '--feature-key lark.suite.demo.foo --feature-key <redacted> --token <redacted>',
+  });
+});
+
 it('R4 P2: trace credential/signature/authorization families normalize camelCase and separator whitespace crosses newlines', () => {
   // R3 P2-1: the trace-owned families need the same camel/digit normalization as the shared classifier.
   for (const key of ['userCredential', 'requestSignature', 'proxyAuthorization']) {

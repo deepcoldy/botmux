@@ -1,5 +1,8 @@
+import { improvementCoverageGapReason } from '../src/services/oncall-improvement/coverage.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { currentBotCliFailureMessages } from '../src/services/oncall-improvement/cli-diagnostics.js';
 import { describe, expect, it } from 'vitest';
-import { buildOncallImprovementFailureCard } from '../src/im/lark/oncall-improvement-card.js';
+import { buildOncallImprovementEmptyCard, buildOncallImprovementFailureCard } from '../src/im/lark/oncall-improvement-card.js';
 
 it('sends isolated analyzer failures with a settings link and no configuration action', () => {
   const dashboardUrl = 'https://dashboard.example.test/#/bot-defaults?bot=cli_fixture&section=oncall-self-improve';
@@ -11,21 +14,51 @@ it('sends isolated analyzer failures with a settings link and no configuration a
   expect(withoutLink.elements.some((entry: { tag: string }) => entry.tag === 'action')).toBe(false);
 });
 
-it('uses the known reason for a manual failure and links to progress', () => {
+it('shows a concrete model failure reason and links to progress in both locales', () => {
   const url = 'https://dashboard.example.test/#/bot-defaults?bot=cli_fixture&section=oncall-self-improve';
   for (const english of [false, true]) {
-    const error = 'isolated_cli_unavailable';
-    const scheduled = JSON.parse(buildOncallImprovementFailureCard(error, english, url));
-    const manual = JSON.parse(buildOncallImprovementFailureCard(error, english, url, 'manual'));
-    const reason = manual.elements[0].content;
-    expect(scheduled.elements[0].content.split('\n\n')[0]).toBe(reason);
-    expect(reason).not.toContain(error);
-    expect(manual.elements[1].actions).toEqual([expect.objectContaining({
+    const failed = JSON.parse(buildOncallImprovementFailureCard('model_request_failed', english, url));
+    const fallback = JSON.parse(buildOncallImprovementFailureCard('fixture_error', english, url));
+    expect(failed.elements[0].content).not.toEqual(fallback.elements[0].content);
+    expect(failed.elements[1].actions).toEqual([expect.objectContaining({
       url, text: { tag: 'plain_text', content: english ? 'View progress' : '看进展' },
     })]);
-    const unknown = JSON.parse(buildOncallImprovementFailureCard('model_request_failed', english, url, 'manual'));
-    expect(unknown.elements[0].content).toContain('model_request_failed');
   }
+});
+
+it.each(['zh', 'en'] as const)('uses the same localized causes in Dashboard and scheduled failure cards (%s)', locale => {
+  const t = createDashboardTranslator(locale);
+  for (const code of Object.keys(currentBotCliFailureMessages)) {
+    const key = `botDefaults.oncallImproveRunError.${code}`;
+    const reason = t(key);
+    expect(reason).not.toBe(key);
+    const card = JSON.parse(buildOncallImprovementFailureCard(code, locale === 'en'));
+    expect(card.elements[0].content.split('\n\n')[0]).toBe(reason);
+  }
+});
+
+it('reports group coverage in an empty result, with a bounded card and full details link', () => {
+  const url = 'https://dashboard.example.test/progress';
+  const huge = Array.from({ length: 500 }, (_, i) => ({ chatId: `oc_chat_${i}`, name: '🧪"\\'.repeat(80), reason: 'not_selected' }));
+  const content = buildOncallImprovementEmptyCard({
+    chatsRead: 12, expansionDirectory: { active: 512, shown: 511, selected: 11, picked: 28 },
+    chatsSkipped: [{ chatId: 'oc_limited', name: '工单协作', reason: 'evidence_budget' },
+      { chatId: 'oc_over_cap', reason: 'expansion_selection_limit' }, ...huge],
+    sessionsRead: 1, sessionsSkipped: 0, truncated: true,
+  }, false, url);
+  expect(Buffer.byteLength(JSON.stringify({ content }))).toBeLessThan(30_000);
+  const card = JSON.parse(content);
+  expect(card.elements[0].content).toContain('12');
+  expect(card.elements[0].content).toContain('512');
+  expect(card.elements[0].content).toContain('28');
+  expect(card.elements[0].content).toContain('11');
+  const cappedGroup = card.elements[1].text.content.split('\n').find((line: string) => line.includes('oc_over_cap'));
+  expect(cappedGroup).toContain(improvementCoverageGapReason('expansion_selection_limit', false));
+  expect(card.elements[0].content).toContain('截断');
+  expect(card.elements[1].text.content).toContain('工单协作（oc_limited）');
+  expect(card.elements[1].text.content).toContain('证据超出模型输入预算');
+  expect(card.elements[1].text.content).toContain('另有');
+  expect(card.elements[2].actions[0].url).toBe(url);
 });
 
 describe('droppedEditsSummary', () => {

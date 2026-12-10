@@ -226,7 +226,7 @@ import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.j
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
-import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
+import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
@@ -4821,6 +4821,25 @@ function notifyNativeTranscriptConsumedLarkTurn(
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid);
   } else {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
+  }
+}
+
+/** Transcript attribution is the durable source of truth; IPC/authority
+ * observers must not strand the remaining assistant suffix when a synchronous
+ * notification fails. Each observer gets its own boundary so a failed native
+ * receipt does not suppress the independent authority observation either. */
+function notifyClaudeLarkTurnStartedSafely(turn: BridgePendingTurn, evidence: BridgeTurnStartEvidence): void {
+  const observers: Array<[string, () => void]> = [
+    ['managed-turn tracking', () => directSubmitBindingTracker.noteManagedTurn()],
+    ['native consumption receipt', () => notifyNativeTranscriptConsumedLarkTurn(turn, evidence)],
+    ['authoritative turn-start observation', () => observeAuthoritativeClaudeTurnStart(turn, evidence)],
+  ];
+  for (const [name, observe] of observers) {
+    try {
+      observe();
+    } catch (err) {
+      log(`Claude turn-start ${name} failed for turnId=${turn.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 
@@ -14583,11 +14602,7 @@ const bridgeQueue = new BridgeTurnQueue(
     persistScheduledTaskAnchor(taskId, anchor);
     syncCronTaskAnchorsToDaemon();
   },
-  (turn, evidence) => {
-    directSubmitBindingTracker.noteManagedTurn();
-    notifyNativeTranscriptConsumedLarkTurn(turn, evidence);
-    observeAuthoritativeClaudeTurnStart(turn, evidence);
-  },
+  notifyClaudeLarkTurnStartedSafely,
   // Every transcript read that feeds the queue (the polling read, rotation
   // switches, fingerprint follow, journal recovery, retired secondary paths)
   // also feeds the StopFailure evidence.
@@ -18946,7 +18961,10 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
   // rescue may have started or removed this candidate before a later forced
   // scan gets to it; never rotate for a stale preview entry.
   if (forcedCandidate && (forcedCandidate.started || !pending.includes(forcedCandidate))) return false;
-  const candidate = forcedCandidate ?? pending.find(t => !t.started && !!t.contentFingerprint);
+  const fifoHead = pending.find(t => !t.started);
+  // A fingerprint-less legacy head cannot be located by content scanning, but
+  // it still owns attribution order. Do not jump past it to a later mark.
+  const candidate = forcedCandidate ?? (fifoHead?.contentFingerprint ? fifoHead : undefined);
   if (!candidate || !candidate.contentFingerprint) return false;
   const now = Date.now();
   // Per-fingerprint rate limit — see BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS.
@@ -20751,6 +20769,58 @@ function updateProvisionalExitWatch(): void {
 }
 
 function bridgeIngest(): void {
+  /** The single primary-path attribution pipeline. Expiry may invoke this
+   *  early, but never more than once per tick; the normal tail invokes it only
+   *  when expiry did not. */
+  const drainPrimaryAuthoritative = (skipFingerprintlessHead?: BridgePendingTurn): void => {
+    if (!bridgeJsonlPath) return;
+    if (!bridgeBaselineDone) {
+      if (!existsSyncSafe(bridgeJsonlPath)) return;
+      seedModelRequestClockFromTranscript();
+      const backgroundTasksCursor = seedBackgroundTasksFromTranscript(backgroundTranscriptPaths);
+      bridgeAbsorbBaseline(backgroundTasksCursor);
+      seedModelFallbackFromTranscript();
+      return;
+    }
+    const batchOffset = bridgeOffset;
+    const managedHttpNativeId = lastInitConfig?.cliId === 'claude-code'
+      && lastInitConfig.apiOnly === true && !lastInitConfig.adoptMode
+      && isHttpVirtualSession(lastInitConfig.chatId)
+      ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
+      : undefined;
+    const result = drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
+    bridgeOffset = result.newOffset;
+    noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
+    if (result.events.length > 0) {
+      lastStructuredBridgeActivityAtMs = Date.now();
+      cliTranscriptEverExisted = true;
+    }
+    const { appendStream } = result;
+    const attributedEvents = bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot,
+      managedHttpNativeId && appendStream ? {
+        ...appendStream, nativeSessionId: managedHttpNativeId, generation: bridgeTranscriptGeneration, end: bridgeOffset,
+      } : undefined,
+      { directSubmitLive: true, skipFingerprintlessHead },
+    );
+    updateProvisionalExitWatch();
+    observeClaudeBackgroundTasks(result.events, { feedAuthorityHold: attributedEvents });
+    for (const ev of result.events) modelRequestClock.observe(ev);
+    maybeEmitStructuredRateLimit(result.events);
+    maybeFailWorkflowOnGoalAbort(result.events);
+    observeModelFallbackEvents(bridgeJsonlPath, result.events);
+    const cliRecap = observeCurrentCliRecap(result.events);
+    if (cliRecap) send({ type: 'cli_recap', ...cliRecap });
+    claudeTranscriptTurnEnd.observe(attributedEvents);
+    if (claudeTranscriptTurnEnd.endedForMs() !== undefined) scheduleStaleProgramStatusCheck();
+    try {
+      emitReadyTurns({ explicitTerminalOnly: true });
+    } finally {
+      if (typeof reconcileClaudeOpenTurnWatchdogAfterIngest === 'function') {
+        reconcileClaudeOpenTurnWatchdogAfterIngest();
+      }
+    }
+  };
+
   // Defensive TTL: sweep any pending+unstarted mark whose Lark message
   // never matched a user line in the transcript (writeInput failure
   // surface that didn't get caught, future paths that forget to call
@@ -20786,14 +20856,50 @@ function bridgeIngest(): void {
   };
   const expiryNow = Date.now();
   const canPreviewExpiry = typeof bridgeQueue.peekExpired === 'function';
+  let primaryDrainedBeforeExpiry = false;
   if (canPreviewExpiry) {
     const rescued = new Set<BridgePendingTurn>();
     for (;;) {
-      const candidate = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow)
-        .find(t => !t.started && !!t.contentFingerprint);
+      const expired = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow);
+      const fifoHead = bridgeQueue.peek().find(t => !t.started);
+      if (!fifoHead) break;
+      if (!fifoHead.contentFingerprint) {
+        // Legacy/journal marks without a content anchor still own FIFO. They
+        // cannot be selected by fingerprint rescue, so settle an expired head
+        // before scanning a later turn. A protected head blocks the rescue.
+        if (!expired.includes(fifoHead)) break;
+        // Before any expiry mutation, run the complete primary-path pipeline
+        // once. This preserves primary-before-secondary ordering, consumes
+        // queue operations before TTL decisions, and commits bridgeOffset so
+        // no replay can mutate the queue twice. The read-only preview only
+        // decides whether the proven successor needs the zombie skipped during
+        // this authoritative drain; the zombie itself is settled afterwards.
+        let ignoreBusyForExpiredHead: BridgePendingTurn | undefined;
+        if (!primaryDrainedBeforeExpiry && bridgeJsonlPath) {
+          let skipFingerprintlessHead: BridgePendingTurn | undefined;
+          try {
+            const unread = drainTranscript(bridgeJsonlPath, bridgeOffset);
+            const preview = bridgeQueue.previewFingerprintlessHeadTurnStart?.(fifoHead, unread.events);
+            skipFingerprintlessHead = preview === 'successor' ? fifoHead : undefined;
+            drainPrimaryAuthoritative(skipFingerprintlessHead);
+            primaryDrainedBeforeExpiry = true;
+            ignoreBusyForExpiredHead = fifoHead;
+          } catch (err) {
+            // No expiry state has been settled yet. Retry the whole sequence on
+            // the next tick rather than losing the drain-before-expiry guard.
+            log(`Bridge pre-expiry authoritative drain failed for turnId=${fifoHead.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+            return;
+          }
+        }
+        const settledLegacy = bridgeQueue.pruneExpired(
+          BRIDGE_PENDING_TURN_TTL_MS, expiryNow, fifoHead, false, ignoreBusyForExpiredHead,
+        );
+        if (settledLegacy.length === 0) break;
+        settleExpiredTurns(settledLegacy);
+        continue;
+      }
+      const candidate = expired.find(t => t === fifoHead);
       if (!candidate) break;
-      const fifoHead = bridgeQueue.peek().find(t => !t.started && !!t.contentFingerprint);
-      if (fifoHead !== candidate) break;
       if (rescued.has(candidate)) {
         // A queue-only switch may leave the same head unstarted. If it is
         // still expired, settle just this head before advancing; never let a
@@ -20878,82 +20984,7 @@ function bridgeIngest(): void {
   if (shouldRunQuietRotation(pidFollow, switched)) {
     maybeFollowQuietRotation();
   }
-  if (!bridgeJsonlPath) return;
-  if (!bridgeBaselineDone) {
-    // Lazy baseline: file didn't exist at attach, baseline the moment it does.
-    if (!existsSyncSafe(bridgeJsonlPath)) return;
-    // Bind/seed before baseline can trigger any immediate status publication.
-    seedModelRequestClockFromTranscript();
-    const backgroundTasksCursor = seedBackgroundTasksFromTranscript(backgroundTranscriptPaths);
-    bridgeAbsorbBaseline(backgroundTasksCursor);
-    // Seed the fallback tracker for the same reason as the request clock: the
-    // non-adopt branch cursors straight to EOF, so a switch already written to
-    // the file is never drained and only the tail scan can recover it. It also
-    // binds the tracker to this file's Claude session. Idempotent with the
-    // adopt branch's own observe: the same record is deduped by uuid.
-    seedModelFallbackFromTranscript();
-    return;
-  }
-  const batchOffset = bridgeOffset;
-  const managedHttpNativeId = lastInitConfig?.cliId === 'claude-code'
-    && lastInitConfig.apiOnly === true && !lastInitConfig.adoptMode
-    && isHttpVirtualSession(lastInitConfig.chatId)
-    ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
-    : undefined;
-  const result = drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
-  bridgeOffset = result.newOffset;
-  noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
-  if (result.events.length > 0) {
-    lastStructuredBridgeActivityAtMs = Date.now();
-    // First drained event = the CLI session now holds user-visible history.
-    // bridgeAbsorbBaseline() (the flag's original setter) never runs in
-    // fresh-empty mode — that mode declares baseline-done up front so the
-    // first turn stays attributable — so without this, a fresh session that
-    // ran real turns would keep `cliTranscriptEverExisted === false` and a
-    // later resume fallback would silently drop its context without the
-    // user-facing notice. For attach/lazy-baseline modes this is a no-op:
-    // the flag was already set at baseline. Chosen over comment-only
-    // narrowing because the flag's name and consumer both mean "history
-    // exists", which this makes true in every mode.
-    cliTranscriptEverExisted = true;
-  }
-  const { appendStream } = result;
-  const attributedEvents = bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot,
-    managedHttpNativeId && appendStream ? {
-      ...appendStream, nativeSessionId: managedHttpNativeId, generation: bridgeTranscriptGeneration, end: bridgeOffset,
-    } : undefined,
-    { directSubmitLive: true },
-  );
-  // Arm (or keep) the no-idle-edge watchdog for a fresh head now waiting on
-  // its closing records. No-op while an idle settle owns the wait.
-  updateProvisionalExitWatch();
-  // Keep authority changes behind the same turn boundary as attribution.
-  // Raw-only observers below still see every appended record once.
-  observeClaudeBackgroundTasks(result.events, { feedAuthorityHold: attributedEvents });
-  // Only the followed transcript: a retired path's tail is an older
-  // conversation, whose requests do not warm this one's cache.
-  for (const ev of result.events) modelRequestClock.observe(ev);
-  // Structured rate-limit: Claude Code writes an `error:"rate_limit"` record
-  // at the turn's terminal boundary. This is the authoritative "limited"
-  // signal — read it here (event-driven, once per record) instead of scraping
-  // the TUI. The queue already skips it as an assistant reply.
-  maybeEmitStructuredRateLimit(result.events);
-  maybeFailWorkflowOnGoalAbort(result.events);
-  observeModelFallbackEvents(bridgeJsonlPath, result.events);
-  const cliRecap = observeCurrentCliRecap(result.events);
-  if (cliRecap) send({ type: 'cli_recap', ...cliRecap });
-  claudeTranscriptTurnEnd.observe(attributedEvents);
-  if (claudeTranscriptTurnEnd.endedForMs() !== undefined) scheduleStaleProgramStatusCheck();
-  // Transcript terminal markers are authoritative and may settle a durable
-  // turn immediately. Do not wait for the screen prompt: permission/AskUser
-  // surfaces can resemble idle, while an explicit JSONL boundary cannot.
-  try {
-    emitReadyTurns({ explicitTerminalOnly: true });
-  } finally {
-    if (typeof reconcileClaudeOpenTurnWatchdogAfterIngest === 'function') {
-      reconcileClaudeOpenTurnWatchdogAfterIngest();
-    }
-  }
+  if (!primaryDrainedBeforeExpiry) drainPrimaryAuthoritative();
 }
 
 const workflowGoalAbortWatch = new ClaudeGoalAbortWatch();
@@ -46977,6 +47008,7 @@ async function spawnCliBody(
     replyDelivery: cfg.replyDelivery,
     promptInjection: cfg.promptInjection,
     promptCacheTtl: cfg.promptCacheTtl,
+    claudeCodeIsolation: cfg.claudeCodeIsolation,
     solo: cfg.solo,
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
