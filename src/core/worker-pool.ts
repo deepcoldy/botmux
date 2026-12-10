@@ -222,7 +222,7 @@ import { triggerEnvDigest } from '../services/trigger-env.js';
 import { mayRestoreWriteAdmission } from '../adapters/backend/destroy-result.js';
 import { config } from '../config.js';
 import { archiveUndeliveredReply, shellQuoteDisplayDir } from '../services/undelivered-reply-archive.js';
-import { readGlobalConfig, configuredProtectedMcpEnvKeys } from '../global-config.js';
+import { readGlobalConfig, readSessionTempConfig, configuredProtectedMcpEnvKeys } from '../global-config.js';
 import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
 import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
@@ -269,7 +269,7 @@ import {
   recordExternalAuthorizationWaitCard,
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
-import { buildClosedSessionCard } from './closed-session-card.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
@@ -494,7 +494,7 @@ import {
   registerMcpLinkRefsFromWorker,
   resolveMcpHostDeliveryLinkRefsFromWorker,
 } from './link-ref-ipc.js';
-import { cleanupSessionTempDirAfterExit } from './session-temp.js';
+import { cleanupSessionTempDirAfterExit, sessionTempRootForSession } from './session-temp.js';
 import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
@@ -18496,19 +18496,49 @@ async function closeSessionBody(
       const botCfg = getBot(ds.larkAppId).config;
       if (!botCfg.privateCard && !streamingCardDisabled(ds)
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
-        pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
-        ds.pendingCardId = ds.streamCardId;
-        ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
-        // The closed card replaces any waiting screen patch. Settle that
-        // renderer separately so its callback cannot consume the close receipt.
+        const cardId = ds.streamCardId;
+        const closeFence = captureStreamingCardPatchFence(ds, cardId);
+        const locale = localeForBot(ds.larkAppId);
+        const cachedTtadkDefaultModelFlag = cachedClosedCardTtadkDefaultModelFlag(ds);
+        // The closed card replaces any waiting screen patch immediately —
+        // even when a cold TTADK capability probe completes asynchronously —
+        // so closeSessionBody keeps its zero-await synchronous preamble through
+        // identity/reaction cleanup and no stale screen patch can land after close.
+        ds.pendingCardJson = undefined;
+        ds.pendingCardId = undefined;
+        pendingStreamingCardPatchFence.delete(ds);
         pendingStreamingCardPatchSettlement.get(ds)?.(false);
         pendingStreamingCardPatchSettlement.delete(ds);
         pendingStreamingCardPatchVisibleStatus.delete(ds);
+        let settleReceipt: ((delivered: boolean) => void) | undefined;
         if (opts?.onClosedCardQueued) {
-          const receipt = new Promise<boolean>(resolve => pendingStreamingCardPatchSettlement.set(ds, resolve));
+          const receipt = new Promise<boolean>(resolve => { settleReceipt = resolve; });
           opts.onClosedCardQueued(receipt, ds.streamCardReplyTargetKey);
         }
-        if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        const enqueueClosedCard = (cardJson: string) => {
+          if (!closeFence()) {
+            settleReceipt?.(false);
+            return;
+          }
+          pendingStreamingCardPatchFence.set(ds, closeFence);
+          ds.pendingCardId = cardId;
+          ds.pendingCardJson = cardJson;
+          if (settleReceipt) pendingStreamingCardPatchSettlement.set(ds, settleReceipt);
+          if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        };
+        if (cachedTtadkDefaultModelFlag !== undefined) {
+          enqueueClosedCard(buildClosedSessionCard(ds, locale, undefined, {
+            ttadkUseDefaultModelFlag: cachedTtadkDefaultModelFlag,
+          }));
+        } else {
+          void buildClosedSessionCardAsync(ds, locale).then(
+            enqueueClosedCard,
+            error => {
+              settleReceipt?.(false);
+              logger.warn(`[${sessionId.slice(0, 8)}] Could not freeze closed session card: ${error}`);
+            },
+          );
+        }
       }
     } catch (error) {
       logger.warn(`[${sessionId.slice(0, 8)}] Could not freeze closed session card: ${error}`);
@@ -18527,7 +18557,7 @@ async function closeSessionBody(
       if (findActiveBySessionId(sessionId)) return false;
       if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
       return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
-    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir));
+    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir), closedSnapshot?.sessionTmpRoot);
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;
@@ -26643,6 +26673,28 @@ function restoreSharedResumeImportIntent(
   if (ds.initConfig) ds.initConfig.allowSharedResumeImport = previous.allowSharedResumeImport;
 }
 
+/** Pin only once the custom-root feature is in play. A legacy active tree stays
+ * at its existing default location; a session without one adopts the configured
+ * root. This prevents a replacement worker from naming B while its warm pane,
+ * sandbox mounts or identity publications still belong to A. Once the pinned
+ * tree is gone and this is not a warm reattach, the selector rotates the durable
+ * pin to the current root; a warm reattach preserves even a missing path. */
+function pinSessionTempRoot(ds: DaemonSession, preserveMissingPin = false): string | undefined {
+  const existing = ds.session.sessionTmpRoot;
+  const pinned = sessionTempRootForSession(
+    config.session.dataDir,
+    ds.session.sessionId,
+    existing,
+    existing !== undefined && preserveMissingPin ? undefined : readSessionTempConfig().sessionTmpRoot,
+    { preserveMissingPin },
+  );
+  if (pinned !== undefined && pinned !== existing) {
+    ds.session.sessionTmpRoot = pinned;
+    sessionStore.updateSession(ds.session);
+  }
+  return pinned;
+}
+
 function forkWorkerPrepared(
   ds: DaemonSession,
   promptInput: string | CliTurnPayload,
@@ -28051,6 +28103,7 @@ function forkWorkerPrepared(
   const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
   initMsg = {
     type: 'init',
+    sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
     sessionTag: ds.session.sessionTag ? structuredClone(ds.session.sessionTag) : undefined,
@@ -43987,6 +44040,7 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg = {
     type: 'init',
+    sessionTmpRoot: pinSessionTempRoot(ds, true),
     sessionId: ds.session.sessionId,
     chatId: ds.chatId,
     chatType: ds.chatType,

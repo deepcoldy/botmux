@@ -576,6 +576,12 @@ export interface WrappedLaunchOptions {
    * 用 {@link TTADK_DEFAULT_MODEL} 兜底；不接受 -m 的子命令（CoCo）忽略此项。
    */
   readonly ttadkModel?: string;
+  /**
+   * When true and {@link ttadkModel} is unset/blank, emit `--default-model`
+   * instead of pinning `-m TTADK_DEFAULT_MODEL` (`glm-5.1`). Callers probe
+   * host `ttadk code --help` so older `ttadk` binaries keep the `-m` fallback.
+   */
+  readonly ttadkUseDefaultModelFlag?: boolean;
   /** Effective PATH inherited by the wrapper process. */
   readonly childPath?: string;
   /** Resolved underlying Codex executable, used by the Aiden reasoning shim. */
@@ -617,20 +623,31 @@ export interface WrappedLaunch {
  * 单一事实源：spawn（{@link buildTtadkLaunch}）与 session-closed 卡片的手动 resume
  * 命令（{@link decorateResumeForWrapper}）都用它，保证两处的 ttadk 启动形态一致。
  */
-function ttadkPrefixArgs(tokens: ReadonlyArray<string>, ttadkModel: string | undefined): string[] {
+function ttadkPrefixArgs(
+  tokens: ReadonlyArray<string>,
+  ttadkModel: string | undefined,
+  ttadkUseDefaultModelFlag = false,
+): string[] {
   // tokens = ['ttadk', '<子命令>', ...(罕见的额外前缀 token)]
   const sub = tokens[1];
   const out: string[] = [];
   if (sub) out.push(sub);
   if (sub && !TTADK_NO_MODEL_SUBCOMMANDS.has(sub)) {
-    out.push('-m', (ttadkModel ?? '').trim() || TTADK_DEFAULT_MODEL);
+    const explicit = (ttadkModel ?? '').trim();
+    if (explicit) {
+      out.push('-m', explicit);
+    } else if (ttadkUseDefaultModelFlag) {
+      out.push('--default-model');
+    } else {
+      out.push('-m', TTADK_DEFAULT_MODEL);
+    }
   }
   out.push('--skip-check');
   return [...out, ...tokens.slice(2)];
 }
 
 /**
- * ttadk 启动构造：`ttadk <子命令> [-m <model>] --skip-check <CLI 参数…>`。
+ * ttadk 启动构造：`ttadk <子命令> [-m <model>|--default-model] --skip-check <CLI 参数…>`。
  * CLI 参数 bare 透传（ttadk code 命令 allowUnknownOption + enablePositionalOptions），无需 `--`。
  * 模型由调用方从 bot.model 传入（见 worker.ts），故不写死在 wrapperCli 里、可在 dashboard 动态改。
  */
@@ -639,8 +656,12 @@ function buildTtadkLaunch(
   cliArgs: ReadonlyArray<string>,
   binResolver: (bin: string) => string,
   ttadkModel: string | undefined,
+  ttadkUseDefaultModelFlag = false,
 ): { bin: string; args: string[] } {
-  return { bin: binResolver(tokens[0]), args: [...ttadkPrefixArgs(tokens, ttadkModel), ...cliArgs] };
+  return {
+    bin: binResolver(tokens[0]),
+    args: [...ttadkPrefixArgs(tokens, ttadkModel, ttadkUseDefaultModelFlag), ...cliArgs],
+  };
 }
 
 /**
@@ -688,7 +709,9 @@ export function buildWrappedLaunch(
   const tokens = parseWrapperCli(wrapperCli);
   if (tokens.length === 0) return { bin: '', args: [...cliArgs] };
   const identity = wrapperIdentityTokens(wrapperCli);
-  if (identity[0] === 'ttadk') return buildTtadkLaunch(tokens, cliArgs, binResolver, opts.ttadkModel);
+  if (identity[0] === 'ttadk') {
+    return buildTtadkLaunch(tokens, cliArgs, binResolver, opts.ttadkModel, opts.ttadkUseDefaultModelFlag);
+  }
   if (identity[0] === 'aiden' && identity[1] === 'x' && identity[2] === 'codex') {
     const { reasoningEffort, shellConfigs, forwardedArgs } = rewriteAidenCodexArgs(cliArgs);
     // The PATH shim is required whenever something must reach the REAL codex
@@ -757,13 +780,13 @@ export function buildWrappedLaunch(
 export function decorateResumeForWrapper(
   cmd: string,
   wrapperCli: string | undefined,
-  opts: { ttadkModel?: string } = {},
+  opts: { ttadkModel?: string; ttadkUseDefaultModelFlag?: boolean } = {},
 ): string {
   if (!wrapperCli || !wrapperCli.trim()) return cmd;
   const rest = cmd.replace(/^\S+\s*/, ''); // 去掉首个 token（底层 bin 名）
   if (isTtadkWrapper(wrapperCli)) {
     const tokens = parseWrapperCli(wrapperCli);
-    const prefix = [tokens[0], ...ttadkPrefixArgs(tokens, opts.ttadkModel)].join(' ');
+    const prefix = [tokens[0], ...ttadkPrefixArgs(tokens, opts.ttadkModel, opts.ttadkUseDefaultModelFlag)].join(' ');
     return `${prefix} ${rest}`.trimEnd();
   }
   return `${wrapperCli.trim()} ${rest}`.trimEnd();

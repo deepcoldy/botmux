@@ -5101,6 +5101,7 @@ export function BotAgentSection(props: {
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
     setSkillValue(skillInjectionResolved(bot));
+    ttadkAutoDefaultOwnerRef.current = null;
   }, [
     bot.agentSelectionKey,
     bot.cliId,
@@ -5128,7 +5129,7 @@ export function BotAgentSection(props: {
   const availabilityStatus = useCliAvailability(cliKey, option, isWecomSource(bot)?undefined:bot.larkAppId, cliAvailabilityRevision(bot),undefined,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined);
   const suggestions = modelSuggestionsForOption(option, cliState);
   const modelDisabledByCli = option?.gateway === 'ttadk' && option.acceptsModel === false;
-  // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
+  // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<Awaited<ReturnType<typeof fetchDetectedModels>>>(null);
   const [detectingModels, setDetectingModels] = useState(false);
   // True once the probe for the current CLI/bot row has answered (or failed).
@@ -5141,6 +5142,13 @@ export function BotAgentSection(props: {
   // response resolves first); every probe captures its generation and its
   // .then/.finally only apply while it is still current.
   const catalogGenerationRef = useRef(0);
+  // CLI key that owns the current auto-filled TTADK default. Only an actual
+  // automatic fill sets this; saved, cloned and manually edited values are unowned.
+  const ttadkAutoDefaultOwnerRef = useRef<string | null>(null);
+  const updateModel = (next: string) => {
+    ttadkAutoDefaultOwnerRef.current = null;
+    setModel(next);
+  };
   useEffect(() => {
     const current = autoDraftRef.current;
     let settings = current.modelSettings;
@@ -5154,7 +5162,7 @@ export function BotAgentSection(props: {
   }, [detectedModels]);
   useEffect(() => {
     const generation = ++catalogGenerationRef.current;
-    if (option?.gateway === 'ttadk') {
+    if (modelDisabledByCli) {
       setDetectedModels(null);
       setDetectingModels(false);
       setModelCatalogSettled(true);
@@ -5173,6 +5181,11 @@ export function BotAgentSection(props: {
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
+          if (option?.gateway === 'ttadk' && option.acceptsModel !== false
+            && result?.source === 'live' && result.defaultModel && ttadkAutoDefaultOwnerRef.current === cliKey) {
+            const liveDefault = result.defaultModel;
+            setModel(current => ttadkAutoDefaultOwnerRef.current === cliKey ? liveDefault : current);
+          }
           // Resolve only from the response for this exact runtime, not from
           // the previous CLI's catalog while a replacement probe is loading.
           if (selectedAgentCliId(cliKey) === 'doubao' && !customLauncherMode && result?.source === 'live') {
@@ -5189,7 +5202,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot, customLauncherMode]);
+  }, [cliKey, bot, customLauncherMode, modelDisabledByCli]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
@@ -5254,11 +5267,23 @@ export function BotAgentSection(props: {
     const isTtadk = nextOption?.gateway === 'ttadk';
     const acceptsModel = isTtadk && nextOption.acceptsModel !== false;
     if (isTtadk && !acceptsModel) {
+      ttadkAutoDefaultOwnerRef.current = null;
       setModel('');
     } else if (acceptsModel) {
-      setModel(current => current.trim() ? current : cliState.ttadkModelDefault);
+      const hadAutoDefault = ttadkAutoDefaultOwnerRef.current !== null;
+      if (hadAutoDefault && nextKey !== previousKey) {
+        // Transfer ownership to the new tool: its static placeholder is only a
+        // seed until that tool's own live catalogue answers.
+        ttadkAutoDefaultOwnerRef.current = nextKey;
+        setModel(cliState.ttadkModelDefault);
+      } else if (!model.trim()) {
+        ttadkAutoDefaultOwnerRef.current = nextKey;
+        setModel(cliState.ttadkModelDefault);
+      }
     } else {
-      setModel(current => current.trim() === cliState.ttadkModelDefault ? '' : current);
+      const hadAutoDefault = ttadkAutoDefaultOwnerRef.current !== null;
+      ttadkAutoDefaultOwnerRef.current = null;
+      if (hadAutoDefault) setModel('');
     }
     if (!isBackendVariantCliId(selectedAgentCliId(nextKey))) {
       setModelBackendVariant('');
@@ -5921,7 +5946,7 @@ export function BotAgentSection(props: {
   </>);
   if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
     {launcherCliField}{launcherControls}
-    <BotModelField value={model} onChange={setModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
+    <BotModelField value={model} onChange={updateModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
       customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
       strictCatalogue={detectedModels?.claudePickerReplace === true} />
@@ -6052,7 +6077,7 @@ export function BotAgentSection(props: {
             <BotModelField
               key={cliKey}
               value={model}
-              onChange={setModel}
+              onChange={updateModel}
               options={autoModelEnabled && selectedCliId === 'traex' ? ['auto', ...modelCandidates] : modelCandidates}
               modelLabels={modelLabels}
               disabled={agentBusy || modelDisabledByCli || (selectedCliId === 'traex' && autoModelEnabled)}

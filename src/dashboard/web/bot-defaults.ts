@@ -1185,6 +1185,7 @@ export async function fetchDetectedModels(
 ): Promise<{
   models: string[];
   source: 'live' | 'static';
+  defaultModel?: string;
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
   capabilityStatus?: 'confirmed' | 'unconfirmed';
@@ -1230,9 +1231,13 @@ export async function fetchDetectedModels(
         .map(([model, levels]) => [model, (levels as unknown[])
           .filter((level): level is string => typeof level === 'string')]))
       : undefined;
+    const defaultModel = typeof body.defaultModel === 'string' && body.defaultModel.trim()
+      ? body.defaultModel.trim()
+      : undefined;
     return {
       models,
       source,
+      ...(defaultModel ? { defaultModel } : {}),
       ...(body.claudePickerReplace === true ? { claudePickerReplace: true } : {}),
       ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),

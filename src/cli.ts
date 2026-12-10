@@ -44,6 +44,7 @@ import { buildReplyConsoleUrl } from './core/dashboard-url.js';
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
  *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
+ *   botmux session-tmp status|root|idle-max-days — session scratch location and opt-in idle retention
  *   botmux bind|unbind — manage platform binding and platform-provided client defaults
  */
 import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
@@ -9791,6 +9792,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               为本轮发起人生成飞书授权链接，返回 JSON；单聊由 Agent 发给用户，群聊由 botmux 私聊发起人
   auth wait --request-id <id> [--json]
               等待当前授权请求就绪，最多 5 分钟；成功后可重试原操作
+  auth check --scope "<scope1 scope2,...>" [--json]
+              只读检查本轮发起人对本应用的飞书权限是否已就绪；不发起授权，退出码 0=就绪、1=缺失或无法核验
   mojo-containment list|revoke
               查看 / 显式撤销无法自证静止的 mojo containment handle（设备隔离
               blocker 的可审计操作员出口；revoke 需 --yes，存活证据需 --force）
@@ -9845,6 +9848,11 @@ ${INTERACTION_CONTEXT_HELP_BODY}
                        --max-memory-full-avg10 / --session-memory-max-mib
        unset           清除 worker 内存策略覆盖
   lang [zh|en]         切换 UI 语言（无参 = 查看当前设置）
+  session-tmp status   查看会话临时目录配置
+       root <dir>|--unset
+                       设置/清除 sessionTmpRoot（已存在可写目录；不改写运行中进程）
+       idle-max-days <days>|--unset
+                       设置/清除休眠 active 会话整树回收天数（默认 0=关闭）
        --bot N         仅改 bots.json 中第 N 个 bot 的 lang
        --unset         清除（global 或 --bot N 配合）
   voice                配置语音总结（高级功能，独立于 setup）— 交互式填 TTS 引擎+凭证
@@ -19030,7 +19038,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
       const unattendedRequest = parsed.command === 'request' && parsed.unattended === true;
       const authBody = {
         ...(provider ? { provider, ...(tenant ? { tenant } : {}), ...(unattendedRequest ? { unattended: true } : {}) }
-          : parsed.command === 'request'
+          : parsed.command === 'request' || parsed.command === 'check'
             ? { scopes: parsed.scopes, ...(parsed.allowUnknown ? { allowUnknown: true } : {}) }
             : { requestId: parsed.requestId }),
         // The speaker this call acts for (see BOTMUX_AS); the daemon accepts only a speaker of the current turn.
@@ -19038,14 +19046,15 @@ async function cmdAuth(rest: string[]): Promise<void> {
       };
       // A request may start a device login, or ask the platform to send a card, before it answers.
       const requestTimeout = Math.min(parsed.command === 'request' ? PROVIDER_AUTH_REQUEST_CLIENT_TIMEOUT_MS : 10_000, Math.max(1, remaining));
-      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`;
+      const authSuffix = parsed.command === 'wait' ? 'status' : parsed.command === 'check' ? 'check' : 'request';
+      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${authSuffix}`;
       const response = toolBinding
         ? await loopbackFetch(`http://127.0.0.1:${toolBinding.ipcPort}${authPath}`, {
           method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': toolBinding.accessKey },
           body: JSON.stringify(authBody), signal: AbortSignal.timeout(requestTimeout),
         })
         : await postCurrentSessionDaemonRoute({
-          path: `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`,
+          path: authPath,
           sessionId: sid,
           larkAppId,
           ...(claim ? { originClaim: claim } : {}),
@@ -19075,7 +19084,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
         continue;
       }
       console.log(JSON.stringify(body));
-      if (!response.ok || body.ok !== true || parsed.command === 'wait' && body.status !== 'ready') {
+      if (!response.ok || body.ok !== true || ((parsed.command === 'wait' || parsed.command === 'check') && body.status !== 'ready')) {
         process.exitCode = 1;
       }
       return;
@@ -26837,6 +26846,11 @@ switch (command) {
   }
   case 'quoted':   await cmdQuoted(process.argv.slice(3)); break;
   case 'lang':     await cmdLang(process.argv.slice(3)); break;
+  case 'session-tmp': {
+    const { runSessionTempCommand } = await import('./cli/session-temp.js');
+    process.exitCode = runSessionTempCommand(process.argv.slice(3));
+    break;
+  }
   case 'voice':    await cmdVoiceSetup(process.argv.slice(3)); break;
   case 'vc-agent': {
     const { cmdVcAgent } = await import('./cli/vc-agent.js');

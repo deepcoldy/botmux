@@ -106,6 +106,28 @@ it('matching sessions probe their runtime and include configured custom models',
   expect(models).toEqual(['gateway/custom', 'configured-model', 'observed-model', 'live-model']);
 });
 
+it('TTADK Codex sessions and defaults use the gateway catalogue with the Bot environment', async () => {
+  bot.cliId = 'codex';
+  bot.wrapperCli = 'ttadk codex';
+  bot.env = { TTADK_CATALOG_TEST: 'bot-env' };
+  const session = sessionFixture();
+  session.session.cliId = 'codex';
+  session.session.wrapperCli = bot.wrapperCli;
+  detectModelsMock.mockResolvedValue(['gateway/live-model']);
+
+  expect(await sessionModelChoices(session)).toEqual([
+    'gateway/custom', 'configured-model', 'observed-model', 'gateway/live-model',
+  ]);
+  expect(await defaultModelChoices(app)).toEqual([
+    'gateway/custom', 'configured-model', 'gateway/live-model',
+  ]);
+  expect(detectModelsMock).toHaveBeenCalledTimes(2);
+  for (const [key, opts] of detectModelsMock.mock.calls) {
+    expect(key).toBe('ttadk-x-codex');
+    expect(opts.probeEnv).toEqual(bot.env);
+  }
+});
+
 it.each(['claude-code', 'cursor'])('offers only configured model IDs in both menus for %s', async (cliId) => {
   bot.cliId = cliId;
   bot.customModelsOnly = true;

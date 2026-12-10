@@ -27,6 +27,8 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Turn idle auto-compact on for every session by default, with fewer notices | [Config file only](#idle-auto-compact) | `idleAutoCompact` | Off, every notice posted |
 | Hide worktrees in the repo picker | General → Repo Picker | `repoPickerMode` | Repos + worktrees |
 | Put new worktrees on a larger disk | General → Worktrees | `worktreeRoot` | Next to the main repo |
+| Put session build/tool scratch on a larger disk | General → Session temporary directories | `sessionTmpRoot` | `~/.cache/botmux/session-tmp` |
+| Reclaim active-session scratch after a proven idle period | General → Session temporary directories | `sessionTmpIdleMaxDays` | 0 (off) |
 | Let Claude carry on by itself after a transient model-service failure | General → Auto-continue after provider failures | `providerRecovery` | Off |
 | Download new versions through a proxy | System & Maintenance → Auto Maintenance → GitHub download proxy | `httpProxy` | Not set |
 | Skip pasting the callback URL after `/login` | General → Access → OAuth callback base URL | `oauthRedirectBase` | Not set |
@@ -218,6 +220,36 @@ An invalid timezone name is skipped and the next level is used. The auto-update 
 - **Worktree directory** (General → Worktrees, `worktreeRoot`): botmux creates new worktrees under this directory, e.g. `/data00/worktrees`. Useful when the system disk is small and a larger data disk is mounted. Worktrees are laid out under it by the main repo's own path: a worktree of `/root/iserver/botmux` becomes `/data00/worktrees/root/iserver/botmux-wt-…`, so repos with the same name in different places don't collide. Use an absolute path (may start with `~/`) to an existing, writable directory. Only affects worktrees created from then on; existing ones stay where they are and keep working, also if you change the directory again later. If the directory later goes missing or stops being writable (e.g. the data disk isn't mounted, or was remounted read-only), new worktrees are created next to the main repo instead and a warning is logged. Clear it and save to go back to creating them next to the main repo; takes effect within about 2 seconds.
 
 A pending `/tw` or `/repo wt` request and a deleted-worktree recovery retain the recorded path. If it is under the current `worktreeRoot` and that directory is missing or unwritable, restore the volume and retry. Botmux checks whether the directory exists and is writable. A writable, empty mount point left on the system disk after unmounting passes that check. Set `worktreeRoot` to a subdirectory on the data volume, such as `/data00/worktrees`, that disappears when the volume is unmounted.
+
+## Session temporary directories {#session-tmp}
+
+Location: General → Session temporary directories. Each session has its own backing directory for `TMPDIR`, temporary clones, build outputs, tool caches, Unix sockets and FIFOs, while tools continue to see the short `/tmp/bm<uid>/<alias8>/...` spelling.
+
+- **`sessionTmpRoot`**: unset by default, retaining `~/.cache/botmux/session-tmp`. To move scratch to a data disk, use `/data00/session-tmp` or `~/session-tmp`. The directory must be outside BOTMUX_HOME, private to the current user (0700), existing, writable and searchable. It must be empty on first use or carry botmux's dedicated ownership marker. Ordinary non-empty directories, filesystem roots, other users' directories and shared-writable directories are rejected.
+- If a configured directory later disappears or becomes unwritable, new spawn/resume **fails explicitly**. Botmux does not recreate a mountpoint or silently fall back to the system disk, and running processes are not migrated. A session with existing default scratch stays pinned there; after a normal close or explicit idle collection, its next resume uses the new root. A → B → C switches retain every historical root for close-time and periodic cleanup.
+- **`sessionTmpIdleMaxDays`**: default `0`, which fully protects active-session scratch. A positive integer enables collection only when the whole tree exceeds the age threshold, the ordinary grace has elapsed, process/environment/cwd/open-file probing succeeds with zero references, and the final claim-lock/rename checks pass. Mounted trees, unavailable enumeration and unreadable metadata are always retained.
+
+⚠️ Idle collection is deliberately lossy capacity management. It does not close the session or delete Botmux session rows / CLI-native conversation history, but clones, build outputs, downloads and browser/tool state inside scratch are permanently removed. Resume recreates only an empty directory, not those contents. Enable it only when such temporary contents are disposable.
+
+Dashboard and CLI share validation. Saving changes config only and never restarts daemons:
+
+```bash
+botmux session-tmp status
+botmux session-tmp root /data00/session-tmp
+botmux session-tmp idle-max-days 30
+# Restore the default root / disable idle collection
+botmux session-tmp root --unset
+botmux session-tmp idle-max-days --unset
+```
+
+Equivalent config:
+
+```json
+{
+  "sessionTmpRoot": "/data00/session-tmp",
+  "sessionTmpIdleMaxDays": 30
+}
+```
 
 ## Auto-continue after provider failures {#provider-recovery}
 

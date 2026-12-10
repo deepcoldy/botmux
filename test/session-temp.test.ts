@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, readlinkSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -16,8 +16,13 @@ import {
   ensureSessionTempDir,
   scrubSessionTempEnv,
   sessionTempDir,
+  sessionTempCacheRoot,
+  sessionTempRootForSession,
   sweepOrphanSessionTempDirs,
+  withSessionTempClaimLock,
 } from '../src/core/session-temp.js';
+import { defaultSessionTempCacheRoot } from '../src/core/session-temp-config.js';
+import { invalidateGlobalConfigCache, mergeGlobalConfig, readGlobalConfig } from '../src/global-config.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { tmuxEnv } from '../src/setup/ensure-tmux.js';
 
@@ -31,16 +36,25 @@ function dataDir(): string {
 
 beforeEach(() => { vi.stubEnv('HOME', dataDir()); });
 
+function writeSessionTempConfig(config: Record<string, unknown>): void {
+  const path = join(homedir(), '.botmux', 'config.json');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(config));
+  invalidateGlobalConfigCache();
+}
+
 afterEach(() => {
   // Remove only the alias owned by this test HOME; never the shared uid parent.
   if (process.getuid) {
-    const alias = dirname(dirname(sessionTempDir('/unused', 'unused')));
     try {
-      if (readlinkSync(alias) === resolve(homedir(), '.cache', 'botmux', 'session-tmp')) unlinkSync(alias);
-    } catch { /* this test never created an alias */ }
+    const alias = dirname(dirname(sessionTempDir('/unused', 'unused')));
+    const expected = new Set([resolve(sessionTempCacheRoot()), resolve(defaultSessionTempCacheRoot())]);
+    if (expected.has(readlinkSync(alias))) unlinkSync(alias);
+  } catch { /* this test never created a readable alias / valid root */ }
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.unstubAllEnvs();
+  invalidateGlobalConfigCache();
 });
 
 describe('session temp', () => {
@@ -55,6 +69,15 @@ describe('session temp', () => {
     const env: NodeJS.ProcessEnv = {};
     applySessionTempEnv(env, path);
     expect(env).toMatchObject({ TMPDIR: path, TMP: path, TEMP: path });
+  });
+
+  it('keeps explicit use of the current short root equivalent to the default layout', () => {
+    const data = dataDir();
+    const expected = sessionTempDir(data, 'explicit-current-root');
+    const shortRoot = dirname(dirname(expected));
+    const path = ensureSessionTempDir(data, 'explicit-current-root', shortRoot);
+    expect(path).toBe(expected);
+    expect(realpathSync(path).startsWith(realpathSync(defaultSessionTempCacheRoot()))).toBe(true);
   });
 
   it('hashes unsafe session ids instead of permitting traversal', () => {
@@ -183,6 +206,108 @@ describe('session temp', () => {
     writeFileSync(join(legacy, 'artifact'), 'x');
     await cleanupSessionTempDir(data, sessionId);
     expect(existsSync(legacy)).toBe(false);
+  });
+
+  it.skipIf(!process.getuid)('uses a configured backing root with its own alias and scrubs both spellings', () => {
+    const custom = join(dataDir(), 'data-disk', 'session-tmp');
+    mkdirSync(custom, { recursive: true, mode: 0o700 });
+    writeSessionTempConfig({ sessionTmpRoot: custom });
+    const data = dataDir();
+
+    const path = ensureSessionTempDir(data, 'custom-root');
+    const alias = dirname(dirname(path));
+    roots.push(alias);
+    const expectedAlias = join('/tmp', `bm${process.getuid!()}`,
+      createHash('sha256').update(resolve(custom)).digest('hex').slice(0, 8));
+    expect(alias).toBe(expectedAlias);
+    expect(readlinkSync(alias)).toBe(resolve(custom));
+    writeFileSync(join(path, 'artifact'), 'data-disk');
+    expect(readFileSync(join(custom, ...path.slice(alias.length + 1).split('/'), 'artifact'), 'utf8')).toBe('data-disk');
+    expect(sessionTempCacheRoot()).toBe(resolve(custom));
+    // The first use installed the marker; a now-nonempty dedicated root remains valid.
+    expect(ensureSessionTempDir(data, 'custom-root-second')).toBe(sessionTempDir(data, 'custom-root-second'));
+
+    for (const candidate of [path, realpathSync(path)]) {
+      const env = { TMPDIR: candidate, TMP: candidate, TEMP: candidate };
+      scrubSessionTempEnv(env);
+      expect(env).toEqual({});
+    }
+  });
+
+  it('pins an existing tree or warm reattach without trapping a cold resume forever', () => {
+    const data = dataDir();
+    const firstCustom = join(dataDir(), 'root-a');
+    const secondCustom = join(dataDir(), 'root-b');
+    expect(sessionTempRootForSession(data, 'legacy-default', undefined, undefined)).toBeUndefined();
+    ensureSessionTempDir(data, 'existing-default', defaultSessionTempCacheRoot());
+    expect(sessionTempRootForSession(data, 'existing-default', undefined, firstCustom)).toBe(resolve(defaultSessionTempCacheRoot()));
+    expect(sessionTempRootForSession(data, 'new-custom', undefined, firstCustom)).toBe(resolve(firstCustom));
+    ensureSessionTempDir(data, 'new-custom', firstCustom);
+    expect(sessionTempRootForSession(data, 'new-custom', firstCustom, secondCustom)).toBe(resolve(firstCustom));
+    expect(sessionTempRootForSession(data, 'warm-missing', firstCustom, secondCustom, { preserveMissingPin: true })).toBe(resolve(firstCustom));
+    expect(sessionTempRootForSession(data, 'cold-missing', firstCustom, secondCustom)).toBe(resolve(secondCustom));
+    expect(() => sessionTempRootForSession(data, 'bad-pin', 'relative', secondCustom)).toThrow(/Invalid pinned/);
+  });
+
+  it('migrates a released default pin after normal close and after idle collection', async () => {
+    const data = dataDir();
+    const custom = join(dataDir(), 'root-after-release');
+    const fallback = resolve(defaultSessionTempCacheRoot());
+    const closed = ensureSessionTempDir(data, 'closed-default-pin', fallback);
+    await cleanupSessionTempDir(data, 'closed-default-pin', fallback);
+    expect(existsSync(closed)).toBe(false);
+    expect(sessionTempRootForSession(data, 'closed-default-pin', fallback, custom)).toBe(resolve(custom));
+
+    const idle = ensureSessionTempDir(data, 'idle-default-pin', fallback);
+    const old = new Date(Date.now() - 10 * 24 * 60 * 60_000);
+    utimesSync(idle, old, old);
+    await sweepOrphanSessionTempDirs(data, new Set(['idle-default-pin']), {
+      root: fallback, idleMaxDays: 7, liveReferences: async () => new Set<string>(),
+    });
+    expect(existsSync(idle)).toBe(false);
+    expect(sessionTempRootForSession(data, 'idle-default-pin', fallback, custom)).toBe(resolve(custom));
+  });
+
+  it('fails closed when a configured root is missing instead of recreating its mountpoint', () => {
+    const missing = join(dataDir(), 'unmounted', 'session-tmp');
+    writeSessionTempConfig({ sessionTmpRoot: missing });
+    const data = dataDir();
+    expect(() => ensureSessionTempDir(data, 'blocked')).toThrow(/configured sessionTmpRoot.*writable/);
+    expect(existsSync(missing)).toBe(false);
+    expect(existsSync(defaultSessionTempCacheRoot())).toBe(false);
+  });
+
+  it('fails closed for hand-edited relative or filesystem-root settings', () => {
+    const data = dataDir();
+    for (const sessionTmpRoot of ['relative/session-tmp', resolve('/')]) {
+      writeSessionTempConfig({ sessionTmpRoot });
+      expect(() => ensureSessionTempDir(data, 'blocked'), sessionTmpRoot).toThrow(/invalid_sessionTmpRoot|filesystem root/);
+      expect(existsSync(defaultSessionTempCacheRoot())).toBe(false);
+    }
+  });
+
+  it('refuses a hand-edited root inside BOTMUX_HOME', () => {
+    const inside = join(homedir(), '.botmux', 'session-tmp');
+    writeSessionTempConfig({ sessionTmpRoot: inside });
+    expect(() => ensureSessionTempDir(dataDir(), 'blocked')).toThrow(/outside BOTMUX_HOME/);
+    expect(existsSync(inside)).toBe(false);
+  });
+
+  it('cleans the current and historical default roots after a root switch', async () => {
+    const data = dataDir();
+    const oldDefault = ensureSessionTempDir(data, 'switched');
+    const oldAlias = dirname(dirname(oldDefault));
+    roots.push(oldAlias);
+    const custom = join(dataDir(), 'new-data-disk');
+    mkdirSync(custom, { recursive: true, mode: 0o700 });
+    writeSessionTempConfig({ sessionTmpRoot: custom });
+    const current = ensureSessionTempDir(data, 'switched');
+    roots.push(dirname(dirname(current)));
+
+    await cleanupSessionTempDir(data, 'switched');
+
+    expect(existsSync(oldDefault)).toBe(false);
+    expect(existsSync(current)).toBe(false);
   });
 
   it('separates sibling data directories with the same session id', () => {
@@ -492,6 +617,19 @@ describe('orphan scratch sweep (#1748)', () => {
     return path;
   }
 
+  function ageTree(path: string, at: Date): void {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) ageTree(child, at);
+      else if (!entry.isSymbolicLink()) utimesSync(child, at, at);
+    }
+    utimesSync(path, at, at);
+  }
+
+  function oldTree(path: string): void {
+    ageTree(path, new Date(Date.now() - 10 * 24 * 60 * 60_000));
+  }
+
   it('removes scratch of sessions that are not active and keeps every active one', async () => {
     const root = sweepRoot();
     const data = dataDir();
@@ -508,6 +646,248 @@ describe('orphan scratch sweep (#1748)', () => {
     expect(readFileSync(join(active, 'clone'), 'utf8')).toBe('keep');
     expect(existsSync(closed)).toBe(false);
     expect(existsSync(unknown)).toBe(false);
+  });
+
+  it('keeps every active tree by default even when idleMaxDays is explicitly zero', async () => {
+    const root = sweepRoot();
+    const data = dataDir();
+    const active = ensureSessionTempDir(data, 'active-default-off', root);
+    writeFileSync(join(active, 'artifact'), 'keep');
+    oldTree(active);
+    const probe = vi.fn(noLive);
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(['active-default-off']), {
+      root, idleMaxDays: 0, liveReferences: probe,
+    });
+
+    expect(removed).toEqual([]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(join(active, 'artifact'), 'utf8')).toBe('keep');
+  });
+
+  it('reclaims an active tree only after the opted-in whole-tree idle threshold', async () => {
+    const root = sweepRoot();
+    const data = dataDir();
+    const active = ensureSessionTempDir(data, 'active-idle-expired', root);
+    mkdirSync(join(active, 'nested'));
+    writeFileSync(join(active, 'nested', 'artifact'), 'old');
+    oldTree(active);
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(['active-idle-expired']), {
+      root, idleMaxDays: 7, liveReferences: noLive,
+    });
+
+    expect(removed).toEqual([active]);
+    expect(existsSync(active)).toBe(false);
+  });
+
+  it('keeps an active tree with an old root but a recently modified nested file', async () => {
+    const root = sweepRoot();
+    const data = dataDir();
+    const active = ensureSessionTempDir(data, 'active-nested-write', root);
+    mkdirSync(join(active, 'nested'));
+    const artifact = join(active, 'nested', 'artifact');
+    writeFileSync(artifact, 'old');
+    oldTree(active);
+    const now = new Date();
+    utimesSync(artifact, now, now);
+    const probe = vi.fn(noLive);
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(['active-nested-write']), {
+      root, idleMaxDays: 7, liveReferences: probe,
+    });
+
+    expect(removed).toEqual([]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(artifact, 'utf8')).toBe('old');
+  });
+
+  it('keeps an idle-active tree referenced by a live process or when probing is unknown', async () => {
+    const root = sweepRoot();
+    const unknownRoot = sweepRoot();
+    const data = dataDir();
+    const referenced = ensureSessionTempDir(data, 'active-referenced', root);
+    const unknown = ensureSessionTempDir(data, 'active-unknown', unknownRoot);
+    oldTree(referenced);
+    oldTree(unknown);
+
+    const kept = await sweepOrphanSessionTempDirs(data, new Set(['active-referenced']), {
+      root, idleMaxDays: 7, liveReferences: async () => new Set([referenced]),
+    });
+    const skipped = await sweepOrphanSessionTempDirs(data, new Set(['active-unknown']), {
+      root: unknownRoot, idleMaxDays: 7, liveReferences: async () => null,
+    });
+
+    expect(kept).toEqual([]);
+    expect(skipped).toEqual([]);
+    expect(existsSync(referenced)).toBe(true);
+    expect(existsSync(unknown)).toBe(true);
+  });
+
+  it('keeps an idle-active tree claimed by a resume after the process probe', async () => {
+    const root = sweepRoot();
+    const data = dataDir();
+    const active = ensureSessionTempDir(data, 'active-resume-race', root);
+    oldTree(active);
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(['active-resume-race']), {
+      root,
+      idleMaxDays: 7,
+      liveReferences: async () => {
+        ensureSessionTempDir(data, 'active-resume-race', root);
+        return new Set<string>();
+      },
+    });
+
+    expect(removed).toEqual([]);
+    expect(existsSync(active)).toBe(true);
+  });
+
+  it('continues old-default cleanup when the current custom disk is unavailable', async () => {
+    const data = dataDir();
+    const old = ensureSessionTempDir(data, 'old-default-survives-mount-loss');
+    roots.push(dirname(dirname(old)));
+    const physical = realpathSync(old);
+    oldTree(old);
+    const missing = join(dataDir(), 'unmounted-current');
+    writeSessionTempConfig({ sessionTmpRoot: missing });
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(), { liveReferences: noLive });
+
+    expect(removed).toEqual([physical]);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(missing)).toBe(false);
+  });
+
+  it('sweeps a configured root and the old default with each root’s own live spellings', async () => {
+    const data = dataDir();
+    const oldDefault = ensureSessionTempDir(data, 'old-default-orphan');
+    const oldAlias = dirname(dirname(oldDefault));
+    roots.push(oldAlias);
+    const oldPhysical = realpathSync(oldDefault);
+    const custom = join(dataDir(), 'new-root');
+    mkdirSync(custom, { recursive: true, mode: 0o700 });
+    writeSessionTempConfig({ sessionTmpRoot: custom });
+    const current = ensureSessionTempDir(data, 'new-root-orphan');
+    roots.push(dirname(dirname(current)));
+    const currentPhysical = realpathSync(current);
+    oldTree(oldDefault);
+    oldTree(current);
+    const probed: string[] = [];
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(), {
+      liveReferences: async paths => { probed.push(...paths); return new Set<string>(); },
+    });
+
+    expect(removed.sort()).toEqual([oldPhysical, currentPhysical].sort());
+    expect(probed).toContain(oldDefault);
+    expect(probed).toContain(current);
+    expect(existsSync(oldDefault)).toBe(false);
+    expect(existsSync(current)).toBe(false);
+  });
+
+  it('retains and sweeps every historical custom root across A → B → C switches', async () => {
+    const data = dataDir();
+    const paths: string[] = [];
+    const physical: string[] = [];
+    for (const [id, name] of [['old-a', 'root-a'], ['old-b', 'root-b'], ['old-c', 'root-c']] as const) {
+      const custom = join(dataDir(), name);
+      mkdirSync(custom, { recursive: true, mode: 0o700 });
+      mergeGlobalConfig({ sessionTmpRoot: custom });
+      const path = ensureSessionTempDir(data, id);
+      paths.push(path);
+      roots.push(dirname(dirname(path)));
+      physical.push(realpathSync(path));
+      oldTree(path);
+    }
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(), { liveReferences: noLive });
+
+    expect(removed.sort()).toEqual(physical.sort());
+    for (const path of paths) expect(existsSync(path)).toBe(false);
+    expect(readGlobalConfig().sessionTmpRootHistory).toHaveLength(3);
+  });
+
+  it('close cleanup accepts the session’s pinned root even after later switches', async () => {
+    const data = dataDir();
+    const rootA = join(dataDir(), 'root-a');
+    const rootB = join(dataDir(), 'root-b');
+    mkdirSync(rootA, { recursive: true, mode: 0o700 });
+    mergeGlobalConfig({ sessionTmpRoot: rootA });
+    const pinned = ensureSessionTempDir(data, 'pinned-a');
+    roots.push(dirname(dirname(pinned)));
+    mergeGlobalConfig({ sessionTmpRoot: rootB });
+    mkdirSync(rootB, { recursive: true, mode: 0o700 });
+
+    await cleanupSessionTempDir(data, 'pinned-a', rootA);
+
+    expect(existsSync(pinned)).toBe(false);
+  });
+
+  it('re-checks ownership per root so a cross-root resume is not deleted by the fan-out', async () => {
+    // P1 overlap: the close cleanup fans out [pinned A, current B, ...] and
+    // awaits each root's whole removal. A resume after A is claimed rotates the
+    // pin to B and owns a fresh B tree by the time the fan-out reaches B. The
+    // ownership predicate must be re-evaluated inside every path's claim lock.
+    const data = dataDir();
+    const rootA = join(dataDir(), 'root-a');
+    const rootB = join(dataDir(), 'root-b');
+    mkdirSync(rootA, { recursive: true, mode: 0o700 });
+    mkdirSync(rootB, { recursive: true, mode: 0o700 });
+
+    mergeGlobalConfig({ sessionTmpRoot: rootA });
+    const pinnedAAlias = ensureSessionTempDir(data, 'cross-root-resume');
+    roots.push(dirname(dirname(pinnedAAlias)));
+    const aPhys = sessionTempDir(data, 'cross-root-resume', rootA);
+
+    mergeGlobalConfig({ sessionTmpRoot: rootB });
+    const bAlias = ensureSessionTempDir(data, 'cross-root-resume');
+    roots.push(dirname(dirname(bAlias)));
+    const bPhys = sessionTempDir(data, 'cross-root-resume', rootB);
+    writeFileSync(join(bPhys, 'LIVE'), 'resumed generation');
+
+    // Mirror worker-pool's mayCleanup: closed at the gate, then the generation
+    // flips to active once A's current-layout leaf has been claimed/renamed.
+    let resumed = false;
+    const mayCleanup = (): boolean => {
+      if (!resumed && !existsSync(aPhys)) resumed = true;
+      return !resumed;
+    };
+
+    const worker = Object.assign(new EventEmitter(), { exitCode: 0, signalCode: null }) as ChildProcess;
+    cleanupSessionTempDirAfterExit(data, 'cross-root-resume', worker, vi.fn(), mayCleanup, undefined, rootA);
+
+    await vi.waitFor(() => expect(existsSync(join(bPhys, 'LIVE'))).toBe(true));
+    // Let the multi-root fan-out reach and attempt B.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(join(bPhys, 'LIVE'))).toBe(true);
+    expect(existsSync(bPhys)).toBe(true);
+    expect(existsSync(aPhys)).toBe(false);
+  });
+
+  it('does not heartbeat or release a claim lock a stale takeover replaced', () => {
+    // P2-2: without an owner token a stalled holder's unconditional finally
+    // deletes the successor's fresh lock, letting a third claimant through.
+    const dir = dataDir();
+    const target = join(dir, 'leaf');
+    mkdirSync(target, { recursive: true });
+    const lock = `${target}.claim-lock`;
+    const successorToken = 'successor-owner-token';
+
+    const result = withSessionTempClaimLock(target, heartbeat => {
+      // A successor reclaimed the stale lock while this holder was stalled.
+      rmSync(lock, { recursive: true, force: true });
+      mkdirSync(lock, { mode: 0o700 });
+      writeFileSync(join(lock, 'owner'), successorToken, { mode: 0o600 });
+      expect(() => heartbeat()).toThrow(/ownership lost/);
+      return 'held';
+    });
+
+    expect(result).toBe('held');
+    // The displaced holder must not remove the successor's lock.
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf8')).toBe(successorToken);
+    rmSync(lock, { recursive: true, force: true });
   });
 
   it('lets a resumed session recreate the scratch the sweep removed', async () => {
@@ -634,6 +1014,37 @@ describe('orphan scratch sweep (#1748)', () => {
     await sweepOrphanSessionTempDirs(mine, new Set(), { root, now: later(), liveReferences: noLive });
 
     expect(existsSync(leftover)).toBe(false);
+  });
+
+  it('collects stale lock-only and detached-plus-lock crash residue without touching fresh locks', async () => {
+    const root = sweepRoot();
+    const mine = dataDir();
+    const lockOnly = ensureSessionTempDir(mine, 'lock-only', root);
+    rmSync(lockOnly, { recursive: true });
+    const staleLock = `${lockOnly}.claim-lock`;
+    mkdirSync(staleLock);
+    oldTree(dirname(lockOnly));
+
+    await sweepOrphanSessionTempDirs(mine, new Set(), { root, now: later(), liveReferences: noLive });
+    await sweepOrphanSessionTempDirs(mine, new Set(), { root, now: later() + 60_000, liveReferences: noLive });
+    expect(existsSync(staleLock)).toBe(false);
+    expect(existsSync(dirname(lockOnly))).toBe(false);
+
+    const detachedSource = ensureSessionTempDir(mine, 'detached-lock', root);
+    const detached = `${detachedSource}.retired-4242-0011223344556677`;
+    renameSync(detachedSource, detached);
+    const detachedLock = `${detachedSource}.claim-lock`;
+    mkdirSync(detachedLock);
+    oldTree(dirname(detachedSource));
+    await sweepOrphanSessionTempDirs(mine, new Set(), { root, now: later(), liveReferences: noLive });
+    expect(existsSync(detached)).toBe(false);
+    expect(existsSync(detachedLock)).toBe(false);
+
+    const fresh = ensureSessionTempDir(mine, 'fresh-lock', root);
+    const freshLock = `${fresh}.claim-lock`;
+    mkdirSync(freshLock);
+    await sweepOrphanSessionTempDirs(mine, new Set(), { root, liveReferences: noLive });
+    expect(existsSync(freshLock)).toBe(true);
   });
 
   it('runs extra same-lifetime cleanup behind the ownership check', async () => {

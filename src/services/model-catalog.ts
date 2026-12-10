@@ -25,6 +25,7 @@ import { CLI_MODEL_CHOICES } from '../adapters/cli/model-choices.js';
 import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
+import { detectTtadkModels, ttadkToolForWrapper, type TtadkDetectedCatalog } from './ttadk-model-catalog.js';
 import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
@@ -55,11 +56,17 @@ export interface DetectModelsOptions {
   readonly now?: () => number;
   /** 适配器工厂注入，默认 createCliAdapterSync。 */
   readonly adapterFactory?: (cliId: CliId, pathOverride?: string) => CliAdapter | Promise<CliAdapter>;
-  /** Optional shell-free capability preflight. Returning false must prevent both
-   * adapter construction and executable resolution (Dashboard HTTP probes). */
+  /** Optional shell-free native-adapter capability preflight (skipped by gateway
+   * probes such as TTADK / Aiden that do not construct the underlying adapter).
+   * Returning false prevents adapter construction and executable resolution. */
   readonly supportsModelDiscovery?: (cliId: CliId) => boolean;
+  /** Whether the requested selection may run an external probe in this Bot/launch
+   * shape. Unlike supportsModelDiscovery, this is a safety veto that also applies
+   * to gateway detectors which do not construct a native CLI adapter. */
+  readonly canProbe?: boolean;
   /** Aiden AIPROXY 探测器注入，默认调用 `aiden x models --codex --json`。 */
   readonly aidenCodexDetector?: (env?: NodeJS.ProcessEnv) => Promise<readonly string[] | null>;
+  readonly ttadkModelsDetector?: (tool: string, env?: NodeJS.ProcessEnv) => Promise<TtadkDetectedCatalog | null>;
   /** Bot-specific runtime identity; never returned to clients. */
   readonly runtimeContext?: string;
   /** Bot-specific environment for a capability probe. */
@@ -78,7 +85,8 @@ export interface DetectModelsOptions {
   readonly isolatedProbeEnv?: boolean;
   /** Trusted executable selected from the target Bot's persisted native runtime. */
   readonly runtimeExecutable?: string;
-  /** Return static or deployment-provided metadata without invoking a host CLI. */
+  /** Fail-closed launch-shape veto: return static or deployment-provided
+   * metadata without invoking any host CLI or gateway probe. */
   readonly skipRuntimeProbe?: boolean;
   /** Command resolver injection for deterministic cache-identity tests. */
   readonly resolveExecutable?: (command: string) => string | Promise<string>;
@@ -86,6 +94,7 @@ export interface DetectModelsOptions {
 
 export interface DetectedModelCatalog {
   readonly models: readonly string[];
+  readonly defaultModel?: string;
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
   /**
    * Claude settings `modelPicker.replaceBuiltInOptions === true` 的同源标记：
@@ -155,6 +164,7 @@ interface DetectCacheEntry {
   /** 探测完成时刻（epoch millis）。 */
   readonly at: number;
   readonly models: readonly string[];
+  readonly defaultModel?: string;
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
   readonly claudePickerReplace?: boolean;
 }
@@ -193,7 +203,7 @@ async function runtimeCacheIdentity(
 /**
  * On-demand live 目录探测的核心实现，缓存表由调用方持有——模块级单例给生产用，
  * {@link createModelCatalog} 给需要隔离缓存的测试用。
- * 绝不抛异常：未知 key / ttadk 网关项 / 适配器无 detectModels / 任何异常 → null。
+ * 绝不抛异常：未知 key / 无目录探测能力 / 任何异常 → null。
  */
 async function detectModelCatalogWith(
   key: string,
@@ -202,19 +212,25 @@ async function detectModelCatalogWith(
   inFlight: Map<string, Promise<DetectedModelCatalog | null>>,
 ): Promise<DetectedModelCatalog | null> {
   const now = opts?.now ?? (() => Date.now());
+  if (opts?.skipRuntimeProbe) return null;
   const factory = opts?.adapterFactory
     ?? ((cliId: CliId, pathOverride?: string) => createCliAdapterSync(cliId, pathOverride));
   try {
     const opt = lookupCliSelection(key);
-    // Only ttadk owns its model list. Other registered wrappers keep the
-    // underlying adapter's live slug discovery — except the Claude gateways
-    // below; Aiden Codex is handled by its dedicated detector.
-    if (!opt || isTtadkWrapper(opt.wrapperCli)) return null;
+    if (!opt) return null;
+    // A persisted launch-shape mismatch is a safety veto, not an adapter
+    // capability answer. Apply it before any gateway/native probe or config read.
+    if (opts?.canProbe === false) return null;
+    const isTtadk = isTtadkWrapper(opt.wrapperCli);
+    const ttadkTool = isTtadk ? ttadkToolForWrapper(opt.wrapperCli) : null;
+    if (isTtadk && !ttadkTool) return null;
+    const isAidenCodex = opt.key === 'aiden-x-codex';
+    const gatewayIdentity = ttadkTool ? `ttadk:${ttadkTool}` : isAidenCodex ? 'aiden' : undefined;
     // Claude 网关 wrapper（aiden-x-claude、cjadk-x-claude）的模型集合由网关定义。
     // 原生 claude-code 探测器没有 Bot 时会退到宿主机的官方账户目录，给出的列表
     // 与网关无关，因此这类 wrapper 一律回退静态候选（与 ClaudeFamilyVariant 的
     // 注释一致；cli dispatch 侧有同一条守卫）。
-    if (opt.cliId === 'claude-code' && opt.wrapperCli) return null;
+    if (opt.cliId === 'claude-code' && opt.wrapperCli && !ttadkTool) return null;
 
     // Pi reads local configuration in the effective environment, including
     // ambient HOME/agent-dir when no Bot-specific probe env was supplied.
@@ -224,25 +240,25 @@ async function detectModelCatalogWith(
         Object.keys(probeEnv).sort().map(key => [key, probeEnv[key]]),
       )).digest('hex')
       : '';
-    const executable = opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
+    const executable = gatewayIdentity ? undefined : opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
     const isolated = opts?.isolatedProbeEnv === true;
     // Discovery preflight 必须先于任何配置文件读取：调用方判定该选择不可探测
     // （如 read-isolation/oncall/credential-source 重定向的 Claude 数据根、未知
     // wrapper）时 fail-closed 直接返回，不触碰目标账户的 settings/config。
     // 该提前返回不建立探测 operation——没有实际探测需要去重。
-    if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) {
+    if (!gatewayIdentity && opts?.supportsModelDiscovery?.(opt.cliId) === false) {
       return null;
     }
     // Claude：建立 operation 前同源读取一次 settings 快照——缓存身份取快照自带
     // 的 identity，快照经 adapterProbeOptions 传给探测器复用，保证缓存键与
     // adapter 实际使用的配置代际一致（配置回滚时不会把 A 代际结果缓存到 B 键）。
-    const claudeSnapshot = opt.cliId === 'claude-code'
+    const claudeSnapshot = !ttadkTool && opt.cliId === 'claude-code'
       ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
       : null;
     // 配置文件身份：Codex/atomcode/qodercli 在探测前一刻计算（并在写缓存前复核旋转）；
     // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
     const readConfigIdentity = (): string => (
-      isCodexReasoningCliId(opt.cliId)
+      ttadkTool ? '' : isCodexReasoningCliId(opt.cliId)
         ? codexConfigIdentity(probeEnv ?? process.env)
         : opt.cliId === 'atomcode'
           ? atomcodeConfigIdentity(probeEnv ?? process.env)
@@ -262,7 +278,7 @@ async function detectModelCatalogWith(
       && Boolean(claudeSnapshot?.picker?.replaceBuiltInOptions)
       && !Boolean(opts?.probeEnv?.ANTHROPIC_BASE_URL?.trim()
         || opts?.probeSettingsEnv?.ANTHROPIC_BASE_URL?.trim());
-    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0cfg:${configIdentity}${isolated ? '\0isolated' : ''}`;
+    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${gatewayIdentity ?? executable ?? ''}\0cfg:${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
 
@@ -270,19 +286,17 @@ async function detectModelCatalogWith(
     // share a failed probe even when its own executable lookup is slower.
     const operation = Promise.resolve().then(async (): Promise<DetectedModelCatalog | null> => {
       try {
-        if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) return null;
-        const adapter = opt.key === 'aiden-x-codex' || opts?.capabilitiesDetector
+        if (!gatewayIdentity && opts?.supportsModelDiscovery?.(opt.cliId) === false) return null;
+        const adapter = gatewayIdentity || opts?.capabilitiesDetector
           ? undefined
           : await factory(opt.cliId, opts?.runtimeExecutable);
         // Keep the adapter-level check for callers without a static preflight.
-        if (opt.key !== 'aiden-x-codex'
+        if (!gatewayIdentity
           && !opts?.capabilitiesDetector
           && !adapter?.detectModelCapabilities
           && !adapter?.detectModels) return null;
 
-        const runtimeIdentity = opt.key === 'aiden-x-codex'
-          ? 'aiden'
-          : await runtimeCacheIdentity(
+        const runtimeIdentity = gatewayIdentity ?? await runtimeCacheIdentity(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
@@ -291,6 +305,7 @@ async function detectModelCatalogWith(
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
           return {
             models: cached.models,
+            ...(cached.defaultModel ? { defaultModel: cached.defaultModel } : {}),
             ...(cached.modelCapabilities ? { modelCapabilities: cached.modelCapabilities } : {}),
             ...(cached.claudePickerReplace ? { claudePickerReplace: true as const } : {}),
           };
@@ -304,6 +319,18 @@ async function detectModelCatalogWith(
 
         const promise = (async (): Promise<DetectedModelCatalog | null> => {
           try {
+            if (ttadkTool) {
+              const ttadkDetector = opts?.ttadkModelsDetector ?? detectTtadkModels;
+              const catalog = await ttadkDetector(ttadkTool, opts?.probeEnv);
+              if (!catalog?.models.length) return null;
+              const detected = {
+                models: [...catalog.models],
+                ...(catalog.defaultModel ? { defaultModel: catalog.defaultModel } : {}),
+                ...(catalog.modelCapabilities?.length ? { modelCapabilities: catalog.modelCapabilities } : {}),
+              };
+              cache.set(cacheKey, { at: now(), ...detected });
+              return detected;
+            }
             const capabilities = opts?.capabilitiesDetector
               ? await opts.capabilitiesDetector()
               : adapter?.detectModelCapabilities
@@ -318,7 +345,7 @@ async function detectModelCatalogWith(
               ...(isolated ? { isolatedEnv: true } : {}),
               ...(claudeSnapshot ? { claudeSettingsSnapshot: claudeSnapshot } : {}),
             };
-            const models = opt.key === 'aiden-x-codex'
+            const models = isAidenCodex
               ? await (isolated && opts?.probeEnv ? aidenDetector(opts.probeEnv) : aidenDetector())
               : opts?.capabilitiesDetector || adapter?.detectModelCapabilities
                 ? capabilities?.map(model => model.slug) ?? null
@@ -375,7 +402,7 @@ const singletonInFlight = new Map<string, Promise<DetectedModelCatalog | null>>(
 
 /**
  * On-demand live 探测（异步，fail-soft，绝不抛异常）。
- *  - 未知 key / ttadk 网关项 / 适配器无目录探测能力 → null
+ *  - 未知 key / 无目录探测能力 → null
  *  - 调用 adapter 的 richer capabilities 或 slug-only 探测，任何异常 → null
  *  - 同一 runtime/env/executable 身份的并发调用去重（in-flight Promise 复用）
  *  - 成功结果按选择键、Bot runtime/env 与可执行文件指纹缓存 10 分钟；失败不缓存
@@ -450,6 +477,7 @@ export interface ModelChoicesResponse {
   readonly models: string[];
   readonly source: ModelSource;
   readonly detectedAt: number;
+  readonly defaultModel?: string;
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
   readonly reasoningEffortsByModel?: Readonly<Record<string, readonly string[]>>;
   /** Per-model backend variants and supported reasoning efforts from a Remote Runner catalog. */
@@ -563,6 +591,7 @@ export async function buildModelChoicesResponse(
     models,
     source,
     detectedAt: now(),
+    ...(live?.defaultModel ? { defaultModel: live.defaultModel } : {}),
     ...(opts?.requireRuntimeCatalog ? { capabilityStatus: live?.modelCapabilities?.length ? 'confirmed' as const : 'unconfirmed' as const } : {}),
     ...(live?.claudePickerReplace ? { claudePickerReplace: true as const } : {}),
     ...(browserCapabilities && browserCapabilities.length > 0 ? { modelCapabilities: browserCapabilities } : {}),

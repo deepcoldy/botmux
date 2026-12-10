@@ -22,7 +22,7 @@ const row = (sessionId: string, status: 'active' | 'closed') => ({
 
 // The sweeps themselves are stubbed: they default to the real ~/.cache and
 // tmpdir() roots, which a test must never touch.
-function harness(data: string, own: string[] = []) {
+function harness(data: string, own: string[] = [], readSessionTmpIdleMaxDays: () => number | undefined = () => undefined) {
   const sweepScratch = vi.fn(async () => [] as string[]);
   const sweepGateway = vi.fn(async () => [] as string[]);
   const sweepRiffReceipts = vi.fn(async () => [] as string[]);
@@ -31,6 +31,7 @@ function harness(data: string, own: string[] = []) {
     dataDir: data,
     ownActiveSessionIds: () => own,
     liveReferences: async () => new Set(),
+    readSessionTmpIdleMaxDays,
     sweepScratch,
     sweepGateway,
     sweepRiffReceipts,
@@ -55,6 +56,21 @@ describe('session runtime sweep (#1748)', () => {
     expect(sweepScratch.mock.calls[0]?.[0]).toBe(data);
   });
 
+  it('applies idle retention opt-in and shutoff to the next round', async () => {
+    const data = dataDir();
+    let days: number | undefined;
+    const { sweep, sweepScratch } = harness(data, [], () => days);
+
+    await sweep();
+    expect(sweepScratch.mock.calls[0]?.[2]).toEqual({ liveReferences: expect.any(Function) });
+    days = 7;
+    await sweep();
+    expect(sweepScratch.mock.calls[1]?.[2]).toEqual({ liveReferences: expect.any(Function), idleMaxDays: 7 });
+    days = 0;
+    await sweep();
+    expect(sweepScratch.mock.calls[2]?.[2]).toEqual({ liveReferences: expect.any(Function) });
+  });
+
   it('skips the whole round when one bot’s store cannot be read', async () => {
     const data = dataDir();
     seedPersistedSessionRows(data, 'appB', { b1: row('b1', 'active') });
@@ -68,6 +84,21 @@ describe('session runtime sweep (#1748)', () => {
     expect(sweepGateway).not.toHaveBeenCalled();
     expect(sweepRiffReceipts).not.toHaveBeenCalled();
     expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues Gateway and Riff cleanup when scratch reconciliation fails', async () => {
+    const data = dataDir();
+    const { sweep, sweepScratch, sweepGateway, sweepRiffReceipts, log } = harness(data);
+    sweepScratch.mockRejectedValue(new Error('configured disk unavailable'));
+    sweepGateway.mockResolvedValue(['gateway-old']);
+    sweepRiffReceipts.mockResolvedValue(['riff-old']);
+
+    await sweep();
+
+    expect(sweepGateway).toHaveBeenCalledOnce();
+    expect(sweepRiffReceipts).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('configured disk unavailable'));
+    expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/0 scratch.*1 orphan Gateway.*1 orphan Riff/));
   });
 
   it('never overlaps a round still in flight', async () => {
