@@ -92,8 +92,13 @@ export function shouldRenderTaskProgress(
   return stepCount >= threshold || snapshot.children.length > 0;
 }
 
+/** A child has reached a terminal state and can no longer transition on its
+ *  own. `failed` counts as settled because the row is no longer active (a
+ *  rejected spawn must not pin the card to “进行中” forever, #4987); the red
+ *  failure symbol/tag still surfaces the outcome separately. */
 export function isTaskProgressChildSettled(child: TaskProgressChildItem): boolean {
-  return child.state === 'done' || child.state === 'closed' || child.state === 'reported';
+  return child.state === 'done' || child.state === 'closed'
+    || child.state === 'reported' || child.state === 'failed';
 }
 
 export function isTaskProgressSettled(snapshot: SessionTaskProgressSnapshot): boolean {
@@ -136,6 +141,88 @@ function parseArgsObject(raw: unknown): Record<string, unknown> | null {
   return decoded && typeof decoded === 'object' && !Array.isArray(decoded)
     ? decoded as Record<string, unknown>
     : null;
+}
+
+// ── Codex spawn_agent rejection detection (#4987) ─────────────────────────
+//
+// A successful spawn_agent result is a JSON object carrying an agent identity
+// (`agent_id` / `thread_id` / `id`, or the legacy `task_name` path). When the
+// model/config refuses the call (e.g. an unsupported reasoning effort for the
+// model), Codex instead persists a bare tool error string with no identity and
+// never emits a SubAgentActivity. That left the row pinned at `running`.
+//
+// A blanket “non-JSON spawn output ⇒ failed” is wrong: older Codex versions
+// return a benign plain-text acknowledgement for a forked spawn (“You are the
+// newly spawned agent…”). So the unstructured branch only settles on explicit
+// rejection language, and a later authoritative `started`/`completed` event can
+// still revive/advance the row if the heuristic was wrong.
+
+const CODEX_SPAWN_REJECTION_STRONG_RE = /(not[ _-]?supported|unsupported|does\s+not\s+support|doesn'?t\s+support|is\s+not\s+supported|isn'?t\s+supported|not\s+allowed|not\s+permitted|not\s+authorized|unauthori[sz]ed|forbidden|permission\s+denied|access\s+denied|\b(?:rejected|refused|denied)\b|rate[ _-]?limit(?:ed)?|quota\s+exceeded|usage\s+limit|capacity\s+exceeded|too\s+many\s+requests|timed?\s*out|timeout|exceeded)/i;
+const CODEX_SPAWN_REJECTION_WORD_RE = /\b(?:error|failed|failure|fatal|exception|invalid|unrecognized|unrecognised|unknown)\b/i;
+const CODEX_SPAWN_ERROR_PREFIX_RE = /^\s*(?:error|failed|failure|fatal|exception|invalid)\b[:!\s-]/i;
+/** Generic error vocabulary is only decisive for short error-shaped outputs;
+ *  a long narrative that merely mentions the word “error” must not be flagged. */
+const CODEX_SPAWN_SHORT_ERROR_MAX = 300;
+const CODEX_SPAWN_TEXT_SCAN_MAX = 4000;
+
+function codexSpawnOutputPlainText(output: unknown): string {
+  if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    return output
+      .map(block => (block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string'
+        ? (block as { text: string }).text : ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (output && typeof output === 'object') {
+    const value = (output as Record<string, unknown>).message
+      ?? (output as Record<string, unknown>).error;
+    if (typeof value === 'string') return value;
+    if (value && typeof value === 'object') {
+      try { return JSON.stringify(value); } catch { return ''; }
+    }
+  }
+  return '';
+}
+
+/** Whether a spawn_agent function_call_output is a concrete refusal/failure.
+ *  Structured error fields are deterministic; the plain-text branch is a
+ *  conservative phrase match. Callers only invoke this when the result carries
+ *  no agent/thread/task identity. */
+function codexSpawnOutputLooksRejected(
+  payload: Record<string, unknown>,
+  outObj: Record<string, unknown> | null,
+): boolean {
+  if (payload.is_error === true) return true;
+  if (outObj) {
+    if (outObj.is_error === true || outObj.isError === true
+      || outObj.ok === false || outObj.success === false) {
+      return true;
+    }
+    const status = outObj.status;
+    if (typeof status === 'string'
+      && /^(?:failed|failure|error|errored|rejected|denied|refused)$/i.test(status.trim())) {
+      return true;
+    }
+    if (outObj.type === 'error' || outObj.kind === 'error') return true;
+    const error = outObj.error;
+    if (error !== undefined && error !== null
+      && !(typeof error === 'string' && !error.trim())) {
+      return true;
+    }
+  }
+
+  // For a JSON-encoded string output this is the raw JSON text; for an object
+  // output it extracts its message/error text.
+  const text = codexSpawnOutputPlainText(payload.output)
+    .slice(0, CODEX_SPAWN_TEXT_SCAN_MAX);
+  if (!text.trim()) return false;
+  if (CODEX_SPAWN_REJECTION_STRONG_RE.test(text)) return true;
+  if (CODEX_SPAWN_ERROR_PREFIX_RE.test(text)) return true;
+  if (text.length <= CODEX_SPAWN_SHORT_ERROR_MAX && CODEX_SPAWN_REJECTION_WORD_RE.test(text)) {
+    return true;
+  }
+  return false;
 }
 
 function codexSubagentLabel(value: unknown): string {
@@ -336,6 +423,9 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         item.agentId = activity.threadId;
         bindCodexSubagent(state, item, activity.threadId);
         if (activity.agentPath) state.byAgentId.set(activity.agentPath, item);
+        // A rejection-shaped output may have settled the row as failed; a real
+        // start is authoritative and revives it so the agent is tracked (#4987).
+        if (item.state === 'failed') item.state = 'running';
       }
       return;
     }
@@ -377,7 +467,11 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       // Completed is authoritative for a successful finish. It settles a running
       // row and also an interrupt-closed row whose resumed turn finished (the
       // interacted reopen is the common path; this covers a missing interacted).
-      if (item.state === 'running' || item.state === 'closed') item.state = 'done';
+      // It likewise overrides a heuristic/structured `failed` from the spawn
+      // output when a real completion activity proves the agent actually ran.
+      if (item.state === 'running' || item.state === 'closed' || item.state === 'failed') {
+        item.state = 'done';
+      }
       return;
     }
     if (entry?.type !== 'response_item') return;
@@ -415,9 +509,20 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       if (spawned) {
         const resultId = [outObj?.agent_id, outObj?.thread_id, outObj?.id]
           .find((id): id is string => typeof id === 'string' && !!id.trim())?.trim();
+        const taskName = typeof outObj?.task_name === 'string' && outObj.task_name.trim()
+          ? outObj.task_name.trim()
+          : undefined;
+        // A result with an agent/thread id (or the legacy task_name path) is a
+        // successful spawn. Only an identity-less output can be a refusal; settle
+        // it as failed instead of pinning the row at running (#4987).
+        const hasIdentity = !!resultId || !!taskName;
+        if (!hasIdentity && spawned.state === 'running'
+          && codexSpawnOutputLooksRejected(payload, outObj)) {
+          spawned.state = 'failed';
+        }
         if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
-        if (typeof outObj?.task_name === 'string' && !state.byAgentId.has(outObj.task_name)) {
-          state.byAgentId.set(outObj.task_name, spawned);
+        if (taskName && !state.byAgentId.has(taskName)) {
+          state.byAgentId.set(taskName, spawned);
         }
       } else if (outObj?.status && typeof outObj.status === 'object' && !Array.isArray(outObj.status)) {
         for (const [agentId, rawSt] of Object.entries(outObj.status as Record<string, unknown>)) {

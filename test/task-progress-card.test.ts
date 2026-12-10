@@ -387,4 +387,40 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
     expect(panel.header.title.content).toMatch(/4\/4.*1\/1/);
   });
+
+  it('renders a failed spawn row as a red failure and keeps the collapsed header honest (#4987)', () => {
+    const failedProgress: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'call_reject', title: '排查 PIA 构建 panic', state: 'failed' },
+      ],
+    };
+
+    const expanded = buildTaskProgressElements(failedProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const markdown = expanded.find((element) => element.tag === 'markdown') as { content: string };
+    // Red failure tag + symbol + hint, and the title stays legible (not greyed).
+    expect(markdown.content).toContain("子任务异常 · 1/1");
+    expect(markdown.content).toContain("<font color='red'>✕</font>");
+    expect(markdown.content).toContain('失败');
+    expect(markdown.content).toContain('排查 PIA 构建 panic');
+    expect(markdown.content).not.toContain("<font color='grey'>排查 PIA 构建 panic</font>");
+
+    const collapsed = buildTaskProgressElements(failedProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: true,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const panel = collapsed[0] as { tag: string; header: { title: { content: string } } };
+    expect(panel.tag).toBe('collapsible_panel');
+    // A collapsed failure must not masquerade as a green “已完成”.
+    expect(panel.header.title.content).toContain('子任务异常');
+    expect(panel.header.title.content).toContain('1/1');
+    expect(panel.header.title.content).not.toContain('子任务已完成');
+  });
 });
