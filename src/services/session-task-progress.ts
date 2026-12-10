@@ -538,12 +538,19 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         // persist before the tool output: a real start must never be downgraded by
         // a rejection-shaped output that arrives afterwards.
         const hasIdentity = !!resultId || !!taskName;
-        if (!hasIdentity && !spawned.agentId && spawned.state === 'running') {
+        if (!hasIdentity && spawned.state === 'running') {
           const rejectionKind = codexSpawnOutputRejectionKind(payload, outObj);
-          if (rejectionKind !== 'none') {
+          // A deterministic structured error settles in either event order: the
+          // authoritative `started` activity can be persisted before the tool
+          // output, so gating the whole classifier on agentId would drop the
+          // failure and pin the row at running forever. Only the uncertain phrase
+          // heuristic must yield to an already-observed real start.
+          const settleAsFailed = rejectionKind === 'structured'
+            || (rejectionKind === 'phrase' && !spawned.agentId);
+          if (settleAsFailed) {
             spawned.state = 'failed';
-            // Only the uncertain phrase heuristic is revivable by a later start;
-            // deterministic structured errors are authoritative and stay pinned.
+            // Only phrase-sourced failures are revivable by a later started;
+            // deterministic structured errors stay pinned.
             spawned.spawnRejection = rejectionKind === 'phrase';
           }
         }

@@ -1212,6 +1212,33 @@ describe("Codex spawn_agent refusal settlement (#4987)", () => {
     expect(firstState(entries)).toBe("running");
   });
 
+  // Reverse ordering (#5009 R5): Codex can persist `started` before the tool
+  // output. A deterministic structured failure arriving afterwards must still
+  // settle the row (and stay pinned against a duplicate started), whereas the
+  // phrase heuristic yields to the already-observed start.
+  it.each([
+    ["string status failed", JSON.stringify({ status: "failed" }), {}],
+    ["ok false", JSON.stringify({ ok: false }), {}],
+    ["error string", JSON.stringify({ error: "spawn rejected" }), {}],
+    ["is_error flag", "{}", { is_error: true }],
+  ])("settles structured spawn failure after an earlier started (%s)", (_label, output, extra) => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      outputCall("c1", output, extra),
+      activity("started", "c1"),
+    ];
+    const children = codexChildren(entries);
+    expect(children[0]?.state).toBe("failed");
+    expect(isTaskProgressSettled({ todos: null, children })).toBe(true);
+  });
+
+  it("keeps the phrase heuristic non-settling when started was observed first", () => {
+    const entries = [spawnCall("c1"), activity("started", "c1"), outputCall("c1", REAL_REJECTION)];
+    expect(firstState(entries)).toBe("running");
+    expect(settled(entries)).toBe(false);
+  });
+
   it("models the real rollout: rejected first spawn stays failed, retry spawn tracks the agent", () => {
     const cid1 = "call_yRMOfXrjeWrlkysITv9fOpbU";
     const cid2 = "call_4cdAbQb6gr7JSDyqXyYGAanq";
