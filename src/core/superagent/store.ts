@@ -156,6 +156,7 @@ interface RoutingEventRow {
   target_chat_id: string | null;
   target_thread_root: string | null;
   status: string;
+  delivered_ticket_ids: string | null;
   handback_count: number;
   detail: string | null;
   recovery_payload: string | null;
@@ -203,6 +204,16 @@ function rowToSubscription(row: SubscriptionRow): SuperAgentSubscription {
   };
 }
 
+function parseStoredStringArray(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) && parsed.every(v => typeof v === 'string') ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
   return {
     eventId: Number(row.event_id),
@@ -218,6 +229,7 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
     ...(row.target_chat_id ? { targetChatId: row.target_chat_id } : {}),
     ...(row.target_thread_root ? { targetThreadRoot: row.target_thread_root } : {}),
     status: row.status as SuperAgentEventStatus,
+    ...(parseStoredStringArray(row.delivered_ticket_ids) ? { deliveredTicketIds: parseStoredStringArray(row.delivered_ticket_ids)! } : {}),
     handbackCount: Number(row.handback_count),
     ...(row.detail ? { detail: row.detail } : {}),
     createdAt: Number(row.created_at),
@@ -354,6 +366,7 @@ export class SuperAgentStore {
           target_chat_id TEXT,
           target_thread_root TEXT,
           status TEXT NOT NULL,
+          delivered_ticket_ids TEXT,
           handback_count INTEGER NOT NULL DEFAULT 0,
           detail TEXT,
           recovery_payload TEXT,
@@ -446,6 +459,9 @@ export class SuperAgentStore {
         const eventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
         if (!eventCols.some(c => c.name === 'recovery_payload')) {
           this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN recovery_payload TEXT;');
+        }
+        if (!eventCols.some(c => c.name === 'delivered_ticket_ids')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN delivered_ticket_ids TEXT;');
         }
         const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
         if (!externalCols.some(c => c.name === 'delivery_state')) {
@@ -598,30 +614,30 @@ export class SuperAgentStore {
   }
 
   /**
-   * 投递成功后刷新路由时间/会话，并仅在工单仍活跃时把 `open` 推进为 `running`。
-   * 条件更新避免「投递期间人工关单」被投递后的旧快照写回成 running（关单被复活）。
-   * 返回更新后的工单；工单已终态（closed/done）或不存在时返回 undefined。
+   * 投递成功后刷新路由时间/会话，并把 `open` 推进为 `running`。
+   * 条件更新避免「投递期间人工关单」被旧快照写回成 running；外部同话题显式选择
+   * `allowDoneReopen` 时才允许 done→running，closed 在任何路径都不可复活。
    */
   markRoutedIfActive(
     routerAppId: string,
     ticketId: string,
-    patch: { workerSessionId?: string; sourceMessageId?: string; now?: number },
+    patch: { workerSessionId?: string; sourceMessageId?: string; allowDoneReopen?: boolean; now?: number },
   ): SuperAgentTicket | undefined {
     const now = patch.now ?? Date.now();
     return this.runInTx(() => {
       const current = this.getTicket(routerAppId, ticketId);
-      if (!current || !isTicketActiveStatus(current.status)) return undefined;
+      if (!current || (!isTicketActiveStatus(current.status) && !(patch.allowDoneReopen === true && current.status === 'done'))) return undefined;
       const startsNewChain = !!patch.sourceMessageId && patch.sourceMessageId !== current.originMessageId;
       const result = this.db
         .prepare(`
           UPDATE sa_tickets
-          SET status = CASE WHEN status = 'open' THEN 'running' ELSE status END,
+          SET status = CASE WHEN status IN ('open', 'done') THEN 'running' ELSE status END,
               worker_session_id = COALESCE(?, worker_session_id),
               origin_message_id = COALESCE(?, origin_message_id),
               handback_count = ?,
               last_routed_at = ?, updated_at = ?
           WHERE router_app_id = ? AND ticket_id = ?
-            AND status IN ('open', 'running', 'waiting')
+            AND (status IN ('open', 'running', 'waiting') OR (? = 1 AND status = 'done'))
         `)
         .run(
           patch.workerSessionId ?? null,
@@ -631,6 +647,7 @@ export class SuperAgentStore {
           now,
           routerAppId,
           ticketId,
+          patch.allowDoneReopen === true ? 1 : 0,
         );
       if (Number(result.changes ?? 0) === 0) return undefined;
       return this.getTicket(routerAppId, ticketId);
@@ -923,7 +940,7 @@ export class SuperAgentStore {
     routerAppId: string,
     sourceMessageId: string,
     status: SuperAgentEventStatus,
-    opts?: { ticketId?: string; targetAppId?: string; targetChatId?: string; targetThreadRoot?: string; detail?: string; now?: number },
+    opts?: { ticketId?: string; targetAppId?: string; targetChatId?: string; targetThreadRoot?: string; detail?: string; deliveredTicketIds?: string[]; now?: number },
   ): SuperAgentRoutingEvent | undefined {
     const now = opts?.now ?? Date.now();
     return this.runInTx(() => {
@@ -938,6 +955,7 @@ export class SuperAgentStore {
               target_chat_id = COALESCE(?, target_chat_id),
               target_thread_root = COALESCE(?, target_thread_root),
               detail = ?,
+              delivered_ticket_ids = COALESCE(?, delivered_ticket_ids),
               recovery_payload = CASE WHEN ? = 'delivered' THEN NULL ELSE recovery_payload END,
               updated_at = ?
           WHERE router_app_id = ? AND source_message_id = ?
@@ -949,6 +967,7 @@ export class SuperAgentStore {
           opts?.targetChatId ?? null,
           opts?.targetThreadRoot ?? null,
           opts?.detail ?? null,
+          opts?.deliveredTicketIds ? JSON.stringify(opts.deliveredTicketIds) : null,
           status,
           now,
           routerAppId,
@@ -986,14 +1005,42 @@ export class SuperAgentStore {
     detail: string,
     now = Date.now(),
   ): SuperAgentRoutingEvent | undefined {
+    return this.runInTx(() => {
+      const existing = this.getRoutingEvent(routerAppId, sourceMessageId);
+      const result = this.db
+        .prepare(`
+          UPDATE sa_routing_events
+          SET status = 'failed', detail = ?,
+              handback_count = CASE WHEN path = 'handback' THEN MAX(0, handback_count - 1) ELSE handback_count END,
+              updated_at = ?
+          WHERE router_app_id = ? AND source_message_id = ?
+            AND status = 'admitted' AND updated_at = ?
+        `)
+        .run(detail, now, routerAppId, sourceMessageId, expectedUpdatedAt);
+      if (Number(result.changes ?? 0) === 0) return undefined;
+      if (existing?.path === 'handback' && existing.ticketId) {
+        this.db.prepare(`
+          UPDATE sa_tickets SET handback_count = MAX(0, handback_count - 1), updated_at = ?
+          WHERE router_app_id = ? AND ticket_id = ?
+        `).run(now, routerAppId, existing.ticketId);
+      }
+      return this.getRoutingEvent(routerAppId, sourceMessageId);
+    });
+  }
+
+  settleHandbackIfAdmitted(
+    routerAppId: string,
+    sourceMessageId: string,
+    expectedUpdatedAt: number,
+    now = Date.now(),
+  ): SuperAgentRoutingEvent | undefined {
     const result = this.db
       .prepare(`
-        UPDATE sa_routing_events
-        SET status = 'failed', detail = ?, updated_at = ?
+        UPDATE sa_routing_events SET status = 'handback', updated_at = ?
         WHERE router_app_id = ? AND source_message_id = ?
-          AND status = 'admitted' AND updated_at = ?
+          AND path = 'handback' AND status = 'admitted' AND updated_at = ?
       `)
-      .run(detail, now, routerAppId, sourceMessageId, expectedUpdatedAt);
+      .run(now, routerAppId, sourceMessageId, expectedUpdatedAt);
     return Number(result.changes ?? 0) > 0 ? this.getRoutingEvent(routerAppId, sourceMessageId) : undefined;
   }
 
@@ -1051,7 +1098,7 @@ export class SuperAgentStore {
         this.db
           .prepare(`
             UPDATE sa_routing_events
-            SET status = 'handback',
+            SET status = 'admitted', path = 'handback',
                 handback_count = handback_count + 1,
                 detail = ?,
                 updated_at = ?
@@ -1074,7 +1121,7 @@ export class SuperAgentStore {
           INSERT INTO sa_routing_events (
             router_app_id, source_chat_id, source_message_id,
             path, ticket_id, status, handback_count, detail, created_at, updated_at
-          ) VALUES (?, ?, ?, 'handback', ?, 'handback', 1, ?, ?, ?)
+          ) VALUES (?, ?, ?, 'handback', ?, 'admitted', 1, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -1390,7 +1437,7 @@ export class SuperAgentStore {
         SET status = 'completed', reply_text = ?, error = NULL,
             delivery_state = 'accepted', updated_at = ?
         WHERE router_app_id = ? AND ticket_id = ?
-          AND (status = 'pending' OR (status = 'failed' AND delivery_state = 'accepted'))
+          AND (status = 'pending' OR (status = 'failed' AND delivery_state = 'accepted' AND error = 'external_result_timeout'))
       `)
       .run(replyText, now, routerAppId, ticketId);
     return Number(result.changes ?? 0);

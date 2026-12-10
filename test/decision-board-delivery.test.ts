@@ -167,6 +167,26 @@ describe('deliverOwnerBatchTurn', () => {
     expect(map.size).toBe(1);
   });
 
+  it('Super-Agent 稳定 turnId 重投复用已交接会话，不向 Worker 注入第二次', async () => {
+    const map = new Map<string, any>();
+    const ds = liveSession(map);
+    const input = {
+      ...INPUT,
+      turnId: 'sa-pt:om_crash:T-1',
+      prompt: '继续处理崩溃前的原始消息',
+      announcement: { texts: [], images: [] },
+      attachments: [],
+    };
+    const first = await deliverOwnerBatchTurn(input, map, () => false);
+    const second = await deliverOwnerBatchTurn(input, map, () => false);
+    expect(second).toEqual({ sessionId: first.sessionId, created: false });
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(ds.session.superAgentAcceptedTurnIds).toContain(input.turnId);
+
+    await deliverOwnerBatchTurn({ ...input, turnId: 'sa-pt:om_next:T-1' }, map, () => false);
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(2);
+  });
+
   it('没有会话：新建 chat 级会话，首轮就是批次消息', async () => {
     const map = new Map<string, any>();
     const res = await deliverOwnerBatchTurn(INPUT, map, () => false);

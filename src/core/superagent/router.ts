@@ -196,8 +196,12 @@ export function decideSuperAgentInboundRoute(input: {
 
   // F4: 可选单活跃工单粘性窗口（默认 0 关闭）
   const stickyWindowMs = config.stickySingleActiveWindowMs ?? 0;
-  if (stickyWindowMs > 0 && activeTickets.length === 1) {
-    const only = activeTickets[0];
+  // 唯一性判定不能被 Router 注入上限截断：maxInlineTickets=1 时仍要读取第二条。
+  const stickyCandidates = stickyWindowMs > 0
+    ? lookup.listActiveTickets(message.routerAppId, 2)
+    : activeTickets;
+  if (stickyWindowMs > 0 && stickyCandidates.length === 1) {
+    const only = stickyCandidates[0];
     const now = message.now ?? Date.now();
     if (isTicketBoundToWorker(only) && now - only.lastRoutedAt <= stickyWindowMs) {
       return {

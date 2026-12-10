@@ -158,6 +158,8 @@ export interface SuperAgentRoutingEvent {
   targetChatId?: string;
   targetThreadRoot?: string;
   status: SuperAgentEventStatus;
+  /** 多目标直通中已成功交接的工单；partial failed 重投只补剩余目标。 */
+  deliveredTicketIds?: string[];
   handbackCount: number;
   detail?: string;
   createdAt: number;

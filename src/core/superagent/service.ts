@@ -292,6 +292,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   const dmOpenToEveryone = (): boolean => deps.isDmOpenToEveryone?.() ?? false;
   const explicitCallbackAt = new Map<string, number>();
   const autoRelayedTurns = new Set<string>();
+  const autoRelayInFlight = new Set<string>();
   const MAX_CALLBACK_TRACK_ENTRIES = 500;
   const activeInboundMessages = new Map<string, number>();
   const activeExternalRequests = new Map<string, number>();
@@ -517,7 +518,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     return { sessionId: peerRes.sessionId };
   }
 
-  async function tryHandleInboundImpl(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
+  async function tryHandleInboundImpl(
+    message: SuperAgentInboundMessage,
+    handoff: { ticketIds: Set<string>; routerHomeChatId?: string },
+  ): Promise<SuperAgentInboundHandleResult> {
     const cfg = deps.getConfig();
     if (cfg?.enabled !== true) {
       return { handled: false, decision: { kind: 'disabled' } };
@@ -595,6 +599,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           ownerOpenId: message.senderOpenId,
           sessionTitle: 'Super-Agent 全局唯一路由',
         });
+        handoff.routerHomeChatId = resolvedHomeChatId;
         db.settleRoutingEvent(deps.larkAppId, message.messageId, 'delivered', {
           detail: `converged_to:${resolvedHomeChatId}`,
           now: now(),
@@ -640,10 +645,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       return { handled: true, outcome: 'duplicate', event: claim.existing };
     }
 
+    const previouslyDelivered = new Set(claim.event.deliveredTicketIds ?? []);
+    const allDeliveredIds = new Set(previouslyDelivered);
     const deliveredTickets: SuperAgentTicket[] = [];
     const errors: string[] = [];
 
     for (const candidate of decision.tickets) {
+      if (previouslyDelivered.has(candidate.ticketId)) continue;
       // 投递前按最新持久态复核（防人工中途关单/退订）
       const fresh = db.getTicket(deps.larkAppId, candidate.ticketId);
       if (!fresh || !isTicketActiveStatus(fresh.status) || !isTicketBoundToWorker(fresh)) {
@@ -674,6 +682,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           prompt,
           ownerOpenId: workerAppId === deps.larkAppId ? (message.senderOpenId ?? fresh.ownerOpenId) : undefined,
         });
+        handoff.ticketIds.add(fresh.ticketId);
+        allDeliveredIds.add(fresh.ticketId);
         // 条件写回：若投递 await 期间工单被人工关闭/完成，不得用旧快照把终态复活成 running。
         const routed = db.markRoutedIfActive(deps.larkAppId, fresh.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
@@ -693,9 +703,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
     }
 
-    if (deliveredTickets.length === 0) {
+    if (deliveredTickets.length === 0 && (allDeliveredIds.size === 0 || errors.length > 0)) {
       const errorText = errors.join('; ') || 'passthrough_delivery_failed';
-      db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', { detail: errorText, now: now() });
+      db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', {
+        detail: errorText,
+        deliveredTicketIds: [...allDeliveredIds],
+        now: now(),
+      });
       await deps
         .replyText(
           message.messageId,
@@ -712,7 +726,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     const detail = errors.length > 0 ? `partial_ok: ${errors.join('; ')}` : decision.reason;
-    db.settleRoutingEvent(deps.larkAppId, message.messageId, 'delivered', { detail, now: now() });
+    db.settleRoutingEvent(deps.larkAppId, message.messageId, errors.length > 0 ? 'failed' : 'delivered', {
+      detail,
+      deliveredTicketIds: [...allDeliveredIds],
+      now: now(),
+    });
 
     let receiptMessageId: string | undefined;
     // 如果用户在私聊里直接点开子线程回复串发消息（rootId 正是该子线程的 workerThreadRoot），
@@ -740,7 +758,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
     }
 
-    if (isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner, dmOpen }) && !typedDirectlyInsideSubThread) {
+    if (deliveredTickets.length > 0 && isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner, dmOpen }) && !typedDirectlyInsideSubThread) {
       const ticketLabel = deliveredTickets.map(t => `${t.ticketId}（${t.title}）`).join('、');
       const partialNote = errors.length > 0 ? `\n⚠️ 部分投递失败：${errors.join('；')}` : '';
       receiptMessageId = await deps
@@ -760,16 +778,34 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     return {
       handled: true,
       outcome: 'passthrough_delivered',
-      ticketIds: deliveredTickets.map(t => t.ticketId),
+      ticketIds: decision.tickets.map(t => t.ticketId).filter(id => allDeliveredIds.has(id)),
       ...(receiptMessageId ? { receiptMessageId } : {}),
     };
   }
 
   async function tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
     const key = `${message.routerAppId}:${message.messageId}`;
+    const handoff: { ticketIds: Set<string>; routerHomeChatId?: string } = { ticketIds: new Set() };
     trackActive(activeInboundMessages, key, 1);
     try {
-      return await tryHandleInboundImpl(message);
+      return await tryHandleInboundImpl(message, handoff);
+    } catch (error) {
+      if (!handoff.routerHomeChatId && handoff.ticketIds.size === 0) throw error;
+      // 任何下游已接受输入后都不得让 daemon 回落普通管线形成第二个真人回合。
+      // 落 failed 供同 turnId 重试；Worker 入口幂等负责抑制交接成功但结算丢失的窗口。
+      const errorText = error instanceof Error ? error.message : String(error);
+      try { getStore().settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', { detail: `post_handoff_bookkeeping_failed: ${errorText}`, deliveredTicketIds: [...handoff.ticketIds], now: now() }); }
+      catch { /* 原始异常优先，恢复清扫/消息重投仍可接管 */ }
+      await deps.replyText(message.messageId, `⚠️ 消息已交接，但后续记账失败（${errorText}）；重试将按原回合幂等处理。`, false).catch(() => undefined);
+      if (handoff.routerHomeChatId) {
+        return { handled: true, outcome: 'router_converge_failed', homeChatId: handoff.routerHomeChatId, error: errorText };
+      }
+      return {
+        handled: true,
+        outcome: 'passthrough_failed',
+        ticketIds: [...handoff.ticketIds],
+        error: errorText,
+      };
     } finally {
       trackActive(activeInboundMessages, key, -1);
     }
@@ -1129,7 +1165,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       resolvedThreadId = await tryResolveThreadId(ticket.workerThreadRoot);
     }
     const updated = db.updateTicket(deps.larkAppId, ticket.ticketId, {
-      ...(mappedStatus ? { status: mappedStatus } : {}),
+      // 迟到的 Worker 结果可以留痕，但 closed/done 终态绝不被 in_progress 复活。
+      ...(mappedStatus && isTicketActiveStatus(ticket.status) ? { status: mappedStatus } : {}),
       ...(resolvedThreadId && !ticket.workerThreadId ? { workerThreadId: resolvedThreadId } : {}),
       summary: truncateField(content, SUPERAGENT_LIMITS.maxSummaryChars),
       lastRoutedAt: ts,
@@ -1248,6 +1285,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       );
     }
 
+    const activeKey = `${deps.larkAppId}:${sourceMessageId}`;
+    trackActive(activeInboundMessages, activeKey, 1);
+    try {
     if (req.unsubscribe && req.sourceMessageId) {
       db.unsubscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', ticket.originChatId, req.sourceMessageId, ts);
     }
@@ -1268,13 +1308,6 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const handbackTargetChatId = unified
       ? resolveUnifiedHomeChatId(cfg, db.getRouterState(deps.larkAppId), ticket.originChatId)
       : ticket.originChatId;
-    if (unified) {
-      db.upsertRouterState(
-        deps.larkAppId,
-        { homeChatId: handbackTargetChatId, lastOriginChatId: ticket.originChatId, lastOriginMessageId: sourceMessageId },
-        ts,
-      );
-    }
 
     const delivered = await deps.deliverLocalRouterTurn({
       chatId: handbackTargetChatId,
@@ -1283,6 +1316,15 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ownerOpenId: ticket.ownerOpenId,
       sessionTitle: unified ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由',
     });
+    if (unified) {
+      db.upsertRouterState(
+        deps.larkAppId,
+        { homeChatId: handbackTargetChatId, lastOriginChatId: ticket.originChatId, lastOriginMessageId: sourceMessageId },
+        ts,
+      );
+    }
+    const settled = db.settleHandbackIfAdmitted(deps.larkAppId, sourceMessageId, hb.event.updatedAt, now());
+    if (!settled) throw new SuperAgentError(409, 'handback_settle_conflict', `Handback ${sourceMessageId} 状态已变化，请重试`);
     noteExplicitCallback(deps.larkAppId, ticket.ticketId, ts);
 
     return {
@@ -1292,6 +1334,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       handbackCount: hb.event.handbackCount,
       routerSessionId: delivered.sessionId,
     };
+    } catch (error) {
+      const detail = `handback_delivery_failed: ${error instanceof Error ? error.message : String(error)}`;
+      try { db.failRoutingEventIfAdmitted(deps.larkAppId, sourceMessageId, hb.event.updatedAt, detail, now()); }
+      catch (rollbackError) { log('warn', `handback rollback ${sourceMessageId} failed: ${String(rollbackError)}`); }
+      throw error;
+    } finally {
+      trackActive(activeInboundMessages, activeKey, -1);
+    }
   }
 
   function assertExternalGroupOwnerGate(caller: SuperAgentCliCaller, action: SuperAgentCliRequest['action']): void {
@@ -1543,7 +1593,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     const turnKey = `${input.sessionId}:${input.turnId}`;
-    if (autoRelayedTurns.has(turnKey)) {
+    if (autoRelayedTurns.has(turnKey) || autoRelayInFlight.has(turnKey)) {
       return { relayed: false, reason: 'already_auto_relayed', ticketId: ticket.ticketId };
     }
 
@@ -1554,7 +1604,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       return { relayed: false, reason: 'explicit_callback_recorded', ticketId: ticket.ticketId };
     }
 
-    rememberAutoRelayedTurn(turnKey);
+    autoRelayInFlight.add(turnKey);
     const content = truncateField(cleanFinalText, 2400);
     const relayReq: SuperAgentCliRequest = {
       action: 'relay',
@@ -1588,11 +1638,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           return { relayed: false, reason: 'router_callback_failed', ticketId: ticket.ticketId };
         }
       }
+      rememberAutoRelayedTurn(turnKey);
       log('info', `auto-relayed worker turn ${input.turnId.slice(0, 8)} for ${ticket.ticketId} -> ${ticket.originChatId}`);
       return { relayed: true, reason: 'auto_relayed', ticketId: ticket.ticketId };
     } catch (err) {
       log('warn', `auto-relay for ${ticket.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`);
       return { relayed: false, reason: 'relay_error', ticketId: ticket.ticketId };
+    } finally {
+      autoRelayInFlight.delete(turnKey);
     }
   }
 
@@ -1688,6 +1741,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         const routed = db.markRoutedIfActive(deps.larkAppId, matchedTicket.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
           sourceMessageId: `external:${requestId}`,
+          allowDoneReopen: true,
           now: now(),
         });
         if (!routed) {
@@ -1760,6 +1814,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const db = getStore();
       const existing = db.getExternalTurn(requestId);
       if (existing?.status === 'completed') return externalResult(existing);
+      if (existing?.status === 'failed' && existing.error === 'ticket_closed') return externalResult(existing);
       if (existing?.status === 'pending' && existing.deliveryState === 'accepted') {
         // accepted 超期只先把超时结果暴露给本轮轮询；下一次显式重投才接管，避免
         // 调用方把 POST 当轮询时在长任务边界反复重投同一请求。
