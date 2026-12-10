@@ -1,0 +1,457 @@
+/**
+ * Authoritative worker queue signals, not daemon supersession heuristics, own
+ * type-ahead projection retirement. These regressions exercise the real worker
+ * producers and the real daemon worker-message handler:
+ * - structured pre-start removal publishes the complete survivor snapshot;
+ * - a same-turn numeric retry survives even before its commit ACK and after a
+ *   different turn replaces the single daemon high-water;
+ * - reconfirmable bridge-only expiry emits no removal signal and stays live.
+ */
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  initWorkerPool,
+  noteTurnDispatchAttempt,
+  __testOnly_setupWorkerHandlers,
+} from '../src/core/worker-pool.js';
+import { init as initSessionStore } from '../src/services/session-store.js';
+import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import {
+  claimPromptContextAmongTurns,
+  fingerprintPromptText,
+  writePromptContext,
+} from '../src/services/prompt-context-store.js';
+import {
+  liveTypeAheadTurnIds,
+  markTypeAheadPromptClaimed,
+  noteTypeAheadDelivery,
+  noteTypeAheadPromptTurn,
+} from '../src/core/type-ahead-prompt-queue.js';
+import { sessionWaiting } from '../src/core/session-waiting.js';
+import {
+  CodexBridgeQueue,
+  pruneExpiredPreStartHeadsAndEmit,
+  STRUCTURED_SUBMIT_START_GRACE_MS,
+} from '../src/services/codex-bridge-queue.js';
+import { BridgeTurnQueue, makeFingerprint } from '../src/services/bridge-turn-queue.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { settleStaleWriteContinuation } from '../src/services/submit-confirmation.js';
+
+const originalDir = config.session.dataDir;
+const noop = () => {};
+let dataDir: string;
+let harnessSequence = 0;
+
+beforeAll(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'type-ahead-superseded-'));
+  config.session.dataDir = dataDir;
+  __testOnly_resetBotRegistry();
+  registerBot(parseBotConfigsFromText(JSON.stringify([{
+    larkAppId: 'app_test', larkAppSecret: 'fixture', cliId: 'claude-code', workingDir: '/tmp',
+  }]))[0]!);
+  initSessionStore('app_test');
+  initWorkerPool({
+    sessionReply: async () => 'om_noop',
+    getSessionWorkingDir: () => '/tmp',
+    getActiveCount: () => 1,
+    closeSession: async () => ({ ok: true }),
+  } as never);
+});
+
+afterAll(() => {
+  config.session.dataDir = originalDir;
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+function makeHarness(turnId: string) {
+  const worker = new EventEmitter() as any;
+  Object.assign(worker, {
+    killed: false, connected: true, exitCode: null, signalCode: null, pid: 99999,
+    send: () => true, kill: () => true, stdout: new EventEmitter(), stderr: new EventEmitter(),
+  });
+  const sessionId = `sid-superseded-${++harnessSequence}`;
+  const session = {
+    sessionId, rootMessageId: 'om_root', chatId: 'oc_chat', title: 'fixture',
+    status: 'active', createdAt: Date.now(), updatedAt: Date.now(), chatType: 'group',
+    scope: 'thread', cliId: 'claude-code', larkAppId: 'app_test',
+  } as any;
+  const ds: any = {
+    session, worker, larkAppId: 'app_test', chatId: 'oc_chat', chatType: 'group',
+    spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(), hasHistory: true,
+    currentTurnId: turnId, lastScreenStatus: 'working',
+    streamCardDisplayTarget: {
+      messageId: 'om_card', publication: 1, mode: 'waiting-exact-turn', turnId,
+    },
+    managedTurnOrigin: { capability: 'c'.repeat(64), turnId: 'om_running' },
+  };
+  __testOnly_setupWorkerHandlers(ds, worker);
+  ds.captureIdentity = {
+    workerGeneration: ds.workerGeneration, revision: 1, turnId: 'om_running', dispatchAttempt: 1,
+  };
+  return { worker, ds, sessionId };
+}
+
+async function forwardQueueSignals(worker: any, events: readonly any[]): Promise<void> {
+  for (const msg of events) {
+    if (msg.type !== 'turn_input_superseded' && msg.type !== 'type_ahead_queue_snapshot') continue;
+    worker.emit('message', msg);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+}
+
+function structuredScope(queue: CodexBridgeQueue, queuedTypeAheadTurns: any[], sent: any[]) {
+  const scope: Record<string, any> = {
+    holdStructuredStartLeasesWhileCliStarting: noop,
+    holdStructuredStartLeasesWhileCliHoldsInput: noop,
+    holdStructuredStartLeaseWhileDriverAwaitsInput: noop,
+    holdStructuredStartLeasesWhileProgramStatusBusy: noop,
+    holdStructuredStartLeasesWhileTraexNativeContinuation: noop,
+    codexBridgeQueue: queue,
+    emitReadyCodexTurns: noop,
+    pruneExpiredPreStartHeadsAndEmit,
+    rpcTurnOwnerKey: (id: any) => `${id.turnId}|${id.dispatchAttempt ?? '-'}`,
+    rpcLifecycleFailClosedOwners: new Map(),
+    clearRpcLifecycleFailClosedOwner: () => false,
+    clearAwaitingRpcActivation: noop,
+    sameRpcGeneration: () => false,
+    deferredFreshRpcTurn: undefined,
+    codexRpcEngine: undefined,
+    cliSpawnGeneration: 1,
+    cliRestartInProgress: false,
+    emitTurnTerminal: noop,
+    restartCliProcess: noop,
+    uncollectedTurnsNeedingNotice: () => [],
+    structuredTurnsWithSubmitNotice: new Set(),
+    submitFailureChains: { has: () => false },
+    submitActivityEvidenceSince: () => undefined,
+    inputDeliveryEvidence: { writeStartedAtMs: () => undefined },
+    notifyUncollectedStructuredTurns: noop,
+    uncollectedStructuredTurnNotice: () => 'expired',
+    redriveRejectedStructuredReady: noop,
+    structuredTurnHasFinalSendEvidence: () => false,
+    preStartDiagnosticReaders: new WeakMap(),
+    send: (msg: any) => sent.push(msg),
+    log: noop,
+    currentBotmuxTurnId: 'om_running',
+    currentBotmuxDispatchAttempt: undefined,
+    queuedTypeAheadTurns,
+    retiredTurnIds: new Set<string>(),
+    turnExecutionClock: { forget: noop },
+    releaseActiveTurnAuthority: noop,
+    markTurnRetired: (id: string) => scope.retiredTurnIds.add(id),
+    setCaptureIdentity: noop,
+    writeCliPidMarker: noop,
+    traexNativeContinuation: { noteBotmuxTurnRetired: noop },
+    pendingStructuredCaptureRetirement: undefined,
+  };
+  scope.retireStructuredTurnAttribution = loadWorkerFunction('retireStructuredTurnAttribution', scope);
+  return scope;
+}
+
+async function produceLiveNumericRetry(turnId: string) {
+  const h = workerSubmitHarness();
+  Object.assign(h.scope, {
+    currentBotmuxTurnId: 'om_running', isPromptReady: false,
+    lastInitConfig: { cliId: 'claude-code', codexRpcInput: false },
+    settleStaleWriteContinuation, dropFailedBridgeMark: noop,
+  });
+  h.scope.send = noop;
+  h.scope.cliAdapter.writeInput = async () => ({ submitted: true });
+  h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+    turnId, dispatchAttempt: undefined, content: 'ordinary old write',
+  });
+  await h.flush();
+  expect(h.scope.queuedTypeAheadTurns).toHaveLength(1);
+  expect(h.scope.queuedTypeAheadTurns[0].dispatchAttempt).toBeUndefined();
+
+  let releaseRetry!: () => void;
+  let markRetryStarted!: () => void;
+  const retryStarted = new Promise<void>(resolve => { markRetryStarted = resolve; });
+  const retryGate = new Promise<void>(resolve => { releaseRetry = resolve; });
+  h.scope.cliAdapter.writeInput = async () => {
+    markRetryStarted();
+    await retryGate;
+    return { submitted: true };
+  };
+  h.scope.pendingMessages.push({ turnId, dispatchAttempt: 2, content: 'numeric retry write' });
+  const flushing = h.flush();
+  await retryStarted;
+  return {
+    scope: h.scope,
+    finish: async () => { releaseRetry(); await flushing; },
+  };
+}
+
+function expireStructuredTurn(turnId: string, withNumericRetry = false, queueRecords?: any[]) {
+  let now = 1_000;
+  const queue = new CodexBridgeQueue(() => now);
+  queue.mark(turnId, 'ordinary old attempt', 100, undefined);
+  if (withNumericRetry) queue.mark(turnId, 'numeric live retry', 100, 2);
+  if (!queue.confirmPendingTurn(turnId, now, undefined)) throw new Error('failed to arm old lease');
+  const queued = queueRecords ?? (withNumericRetry
+    ? [{ turnId }, { turnId, dispatchAttempt: 2 }]
+    : [{ turnId }]);
+  const sent: any[] = [];
+  const scope = structuredScope(queue, queued, sent);
+  const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
+  now += STRUCTURED_SUBMIT_START_GRACE_MS + 1;
+  if (withNumericRetry && !queue.confirmPendingTurn(turnId, now, 2)) {
+    throw new Error('failed to keep retry lease live');
+  }
+  if (!prune('type-ahead-superseded-retirement-test')) throw new Error('old turn did not expire');
+  return { sent, scope, queue };
+}
+
+function expireReconfirmableBridgeTurn(turnId: string) {
+  const queue = new BridgeTurnQueue();
+  queue.mark(turnId, makeFingerprint('queued follow up'), Date.now() - 300_000, 'queued follow up');
+  const sent: any[] = [];
+  const scope: Record<string, any> = {
+    bridgeQueue: queue,
+    BRIDGE_PENDING_TURN_TTL_MS: 120_000,
+    bridgeFingerprintScanLastMs: new Map(),
+    bridgeFingerprintLastFullScanMs: new Map(),
+    bridgeFingerprintLastAbstain: new Map(),
+    journalBridgeTurnClear: noop,
+    drainSecondaryPaths: noop,
+    bridgeProbeOpenSessionIds: noop,
+    maybeFollowSessionRotationViaPid: () => 'unavailable',
+    maybeSwitchBridgeJsonl: () => false,
+    shouldRunQuietRotation: () => false,
+    bridgeJsonlPath: undefined,
+    send: (msg: any) => sent.push(msg),
+    log: noop,
+    queuedTypeAheadTurns: [{ turnId }],
+  };
+  loadWorkerFunction<() => void>('bridgeIngest', scope)();
+  return { sent, scope };
+}
+
+function claimEnvelope(sessionId: string, turnId: string, prompt: string): string | undefined {
+  return claimPromptContextAmongTurns(sessionId, [turnId], fingerprintPromptText(prompt))?.envelope;
+}
+
+describe('authoritative type-ahead queue retirement', () => {
+  it.each(['claim-before-delivery', 'delivery-before-claim'] as const)(
+    'clears an expired turn only after the real worker removal publishes an empty snapshot (%s)',
+    async (ordering) => {
+      const turnId = `om_expired_${ordering}`;
+      const { worker, ds } = makeHarness(turnId);
+      noteTypeAheadPromptTurn(ds, turnId, 'write-1');
+      if (ordering === 'claim-before-delivery') {
+        markTypeAheadPromptClaimed(ds, turnId);
+        noteTypeAheadDelivery(ds, turnId, 'write-1', { channel: 'adapter-write' });
+      } else {
+        noteTypeAheadDelivery(ds, turnId, 'write-1', { channel: 'adapter-write' });
+        markTypeAheadPromptClaimed(ds, turnId);
+      }
+      expect(sessionWaiting(ds, 1_000)?.dispatch?.state).toBe('steer');
+
+      const { sent, scope } = expireStructuredTurn(turnId);
+      expect(scope.queuedTypeAheadTurns).toEqual([]);
+      expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [] });
+      await forwardQueueSignals(worker, sent);
+
+      expect(liveTypeAheadTurnIds(ds) ?? []).not.toContain(turnId);
+      expect(ds.typeAheadClaimedTurnIds?.has(turnId)).not.toBe(true);
+      expect(ds.typeAheadWriteIdByTurnId?.has(turnId)).not.toBe(true);
+      expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).not.toBe(true);
+      noteTypeAheadDelivery(ds, turnId, 'write-1', { channel: 'adapter-write' });
+      expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).not.toBe(true);
+      expect(sessionWaiting(ds, 1_001)?.dispatch?.state).toBe('pending');
+    },
+  );
+
+  it('preserves a pre-commit numeric retry after another turn replaces the high-water', async () => {
+    const turnId = 'om_retry_before_commit';
+    const prompt = 'numeric retry context';
+    const { worker, ds, sessionId } = makeHarness(turnId);
+    noteTypeAheadPromptTurn(ds, turnId, 'retry-write');
+    writePromptContext(sessionId, turnId, prompt, 'RETRY_ENVELOPE');
+    noteTurnDispatchAttempt(ds, turnId, 2);
+    noteTurnDispatchAttempt(ds, 'om_other_turn', 1);
+    expect(ds.turnDispatchAttemptHighWater).toEqual({ turnId: 'om_other_turn', dispatchAttempt: 1 });
+    expect(ds.acceptedInputTurns).toBeUndefined();
+
+    const producer = await produceLiveNumericRetry(turnId);
+    try {
+      // The real flush has replaced the old attempt metadata in its single
+      // same-turn queue record. Pruning the old bridge mark therefore removes
+      // no worker record and must not invent an empty snapshot.
+      expect(producer.scope.queuedTypeAheadTurns).toEqual([
+        expect.objectContaining({ turnId, dispatchAttempt: 2 }),
+      ]);
+      const { sent, scope, queue } = expireStructuredTurn(turnId, true, producer.scope.queuedTypeAheadTurns);
+      expect(scope.queuedTypeAheadTurns).toEqual([
+        expect.objectContaining({ turnId, dispatchAttempt: 2 }),
+      ]);
+      expect(queue.peek().map(turn => turn.dispatchAttempt)).toEqual([2]);
+      expect(sent.filter(msg => msg.type === 'type_ahead_queue_snapshot')).toEqual([]);
+      await forwardQueueSignals(worker, sent);
+    } finally {
+      await producer.finish();
+    }
+
+    expect(liveTypeAheadTurnIds(ds)).toContain(turnId);
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('retry-write');
+    noteTypeAheadDelivery(ds, turnId, 'retry-write', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
+    expect(sessionWaiting(ds, 1_001)?.dispatch?.state).toBe('steer');
+    expect(claimEnvelope(sessionId, turnId, prompt)).toBe('RETRY_ENVELOPE');
+  });
+
+  it('resets the old attempt absorption when a real retry replaces its queue record', async () => {
+    const turnId = 'om_retry_with_old_absorption';
+    const h = workerSubmitHarness();
+    Object.assign(h.scope, {
+      currentBotmuxTurnId: 'om_active', currentBotmuxDispatchAttempt: 1, isPromptReady: false,
+      lastInitConfig: { cliId: 'claude-code', codexRpcInput: false },
+      settleStaleWriteContinuation, dropFailedBridgeMark: noop,
+      writeCliPidMarker: noop, scheduleConsumedQueuedTurnAdvance: noop,
+      markActiveTurnStarted: noop, publishSandboxRelayCapability: noop,
+      cancelAntigravityFoldedReconcilePending: noop,
+      rememberQueuedTurnAdvanceForPendingReady: noop,
+      currentTurnHasFinalEvidence: () => false,
+      syncQueuedTurnsFromMarkerDisk: () => false,
+      turnTerminalEmitted: () => false,
+      markTurnRetired: noop,
+      setCaptureIdentity: (id?: string, attempt?: number) => {
+        h.scope.currentBotmuxTurnId = id;
+        h.scope.currentBotmuxDispatchAttempt = attempt;
+      },
+    });
+    h.scope.send = noop;
+    h.scope.cliAdapter.writeInput = async () => ({ submitted: true });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId, dispatchAttempt: 1, content: 'attempt one',
+    });
+    await h.flush();
+    loadWorkerFunction('markReplyInputConsumed', h.scope)(turnId, 1, {
+      hostTurnId: 'om_active', hostDispatchAttempt: 1,
+    });
+    expect(h.scope.queuedTypeAheadTurns[0]).toMatchObject({
+      turnId, dispatchAttempt: 1, inputConsumed: true,
+      absorbedIntoTurnId: 'om_active', absorbedIntoDispatchAttempt: 1,
+    });
+
+    h.scope.pendingMessages.push({ turnId, dispatchAttempt: 2, content: 'numeric retry' });
+    await h.flush();
+    expect(h.scope.queuedTypeAheadTurns[0]).toMatchObject({ turnId, dispatchAttempt: 2 });
+    expect(h.scope.queuedTypeAheadTurns[0].inputConsumed).not.toBe(true);
+    expect(h.scope.queuedTypeAheadTurns[0].absorbedIntoTurnId).toBeUndefined();
+    expect(h.scope.queuedTypeAheadTurns[0].absorbedIntoDispatchAttempt).toBeUndefined();
+
+    h.scope.turnTerminalEmitted = (id: string, attempt?: number) => id === 'om_active' && attempt === 1;
+    const advanced = loadWorkerFunction<(reason: string) => boolean>('advanceQueuedTypeAheadTurn', h.scope)('test-retry-advance');
+    expect(advanced).toBe(true);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnId);
+    expect(h.scope.currentBotmuxDispatchAttempt).toBe(2);
+    expect(h.scope.queuedTypeAheadTurns).toEqual([]);
+  });
+
+  it('keeps a claimed sibling and its replacement sidecar when the survivor snapshot names the turn', async () => {
+    const turnId = 'om_claimed_retry_sibling';
+    const prompt = 'replacement retry context';
+    const { worker, ds, sessionId } = makeHarness(turnId);
+    noteTypeAheadPromptTurn(ds, turnId, 'write-old');
+    markTypeAheadPromptClaimed(ds, turnId);
+    noteTypeAheadDelivery(ds, turnId, 'write-old', { channel: 'adapter-write' });
+    writePromptContext(sessionId, turnId, prompt, 'REPLACEMENT_ENVELOPE');
+    noteTurnDispatchAttempt(ds, turnId, 2);
+    noteTurnDispatchAttempt(ds, 'om_other_turn', 1);
+
+    const { sent, scope } = expireStructuredTurn(turnId, true);
+    expect(scope.queuedTypeAheadTurns).toEqual([{ turnId, dispatchAttempt: 2 }]);
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [turnId] });
+    await forwardQueueSignals(worker, sent);
+
+    expect(ds.typeAheadClaimedTurnIds?.has(turnId)).toBe(true);
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
+    expect(liveTypeAheadTurnIds(ds)).toContain(turnId);
+    expect(sessionWaiting(ds, 1_001)?.dispatch?.state).toBe('steer');
+    expect(claimEnvelope(sessionId, turnId, prompt)).toBe('REPLACEMENT_ENVELOPE');
+  });
+
+  it('preserves a reconfirmable bridge-only expiry without inventing a removal snapshot', async () => {
+    const turnId = 'om_reconfirmable_bridge_expiry';
+    const prompt = 'queued follow up';
+    const { worker, ds, sessionId } = makeHarness(turnId);
+    noteTypeAheadPromptTurn(ds, turnId, 'live-write');
+    noteTypeAheadDelivery(ds, turnId, 'live-write', { channel: 'adapter-write' });
+    writePromptContext(sessionId, turnId, prompt, 'LIVE_ENVELOPE');
+
+    const { sent, scope } = expireReconfirmableBridgeTurn(turnId);
+    const superseded = sent.find(msg => msg.type === 'turn_input_superseded');
+    expect(superseded).toMatchObject({ reason: 'bridge_mark_expired', rememberTerminal: false });
+    expect(scope.queuedTypeAheadTurns).toEqual([{ turnId }]);
+    expect(sent.some(msg => msg.type === 'type_ahead_queue_snapshot'
+      || msg.type === 'type_ahead_turn_dropped')).toBe(false);
+    await forwardQueueSignals(worker, sent);
+
+    expect(scope.queuedTypeAheadTurns).toEqual([{ turnId }]);
+    expect(liveTypeAheadTurnIds(ds)).toContain(turnId);
+    noteTypeAheadDelivery(ds, turnId, 'live-write', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
+    expect(sessionWaiting(ds, 1_001)?.dispatch?.state).toBe('steer');
+    expect(claimEnvelope(sessionId, turnId, prompt)).toBe('LIVE_ENVELOPE');
+  });
+
+  it('emits no snapshot when structured retirement removes no type-ahead record', () => {
+    const turnId = 'om_unrelated_live_turn';
+    const queue = new CodexBridgeQueue();
+    const sent: any[] = [];
+    const scope = structuredScope(queue, [{ turnId }], sent);
+    scope.retireStructuredTurnAttribution([{ turnId: 'om_different_retired_turn' }]);
+    expect(scope.queuedTypeAheadTurns).toEqual([{ turnId }]);
+    expect(sent.filter(msg => msg.type === 'type_ahead_queue_snapshot')).toEqual([]);
+  });
+
+  it('publishes disk-merged survivors after the marker write, not the pre-merge queue', () => {
+    const retiredTurnId = 'om_retired_in_memory';
+    const restoredTurnId = 'om_restored_from_marker';
+    const queue = new CodexBridgeQueue();
+    const sent: any[] = [];
+    const scope = structuredScope(queue, [{ turnId: retiredTurnId }], sent);
+    scope.writeCliPidMarker = () => {
+      scope.queuedTypeAheadTurns.push({ turnId: restoredTurnId });
+    };
+    scope.retireStructuredTurnAttribution([{ turnId: retiredTurnId }]);
+    expect(scope.queuedTypeAheadTurns).toEqual([{ turnId: restoredTurnId }]);
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [restoredTurnId] });
+    expect(sent).not.toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [] });
+  });
+
+  it.each([false, true])('publishes marker-only survivor changes without a filter removal (markerFails=%s)', (markerFails) => {
+    const existingTurnId = 'om_existing_survivor';
+    const restoredTurnId = 'om_restored_only_by_marker';
+    const queue = new CodexBridgeQueue();
+    const sent: any[] = [];
+    const scope = structuredScope(queue, [{ turnId: existingTurnId }], sent);
+    scope.writeCliPidMarker = () => {
+      scope.queuedTypeAheadTurns.push({ turnId: restoredTurnId });
+      if (markerFails) throw new Error('injected marker failure after merge');
+    };
+    const retire = () => scope.retireStructuredTurnAttribution([{ turnId: 'om_not_in_type_ahead_queue' }]);
+    if (markerFails) expect(retire).toThrow('injected marker failure after merge');
+    else retire();
+    expect(scope.queuedTypeAheadTurns).toEqual([{ turnId: existingTurnId }, { turnId: restoredTurnId }]);
+    expect(sent).toContainEqual({
+      type: 'type_ahead_queue_snapshot', turnIds: [existingTurnId, restoredTurnId],
+    });
+  });
+
+  it('publishes the in-memory retirement even when the later marker write fails', () => {
+    const turnId = 'om_marker_write_failure';
+    const queue = new CodexBridgeQueue();
+    const sent: any[] = [];
+    const scope = structuredScope(queue, [{ turnId }], sent);
+    scope.writeCliPidMarker = () => { throw new Error('injected marker write failure'); };
+    expect(() => scope.retireStructuredTurnAttribution([{ turnId }])).toThrow('injected marker write failure');
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [] });
+  });
+});
