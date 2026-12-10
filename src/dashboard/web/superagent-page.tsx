@@ -65,6 +65,7 @@ function routingPathLabel(path: SuperAgentRoutingPath, tr: (k: string) => string
     case 'passthrough_thread': return tr('superAgent.path.thread');
     case 'passthrough_sticky': return tr('superAgent.path.sticky');
     case 'router_eval': return tr('superAgent.path.router');
+    case 'router_converge': return tr('superAgent.path.converge');
     case 'handback': return tr('superAgent.path.handback');
     case 'worker_relay': return tr('superAgent.path.relay');
   }
@@ -222,6 +223,11 @@ function SuperAgentPage() {
 
       {currentBot?.superAgent?.enabled ? (
         <div className="sa-config-strip">
+          <span className="sa-chip is-ok">
+            {currentBot.superAgent.routerSessionMode === 'per_chat'
+              ? tr('superAgent.routerPerChat')
+              : tr('superAgent.routerUnified')}
+          </span>
           <span className="sa-chip is-ok">
             {currentBot.superAgent.globalScope === 'all_chats'
               ? tr('superAgent.scopeAllChats')

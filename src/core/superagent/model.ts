@@ -24,6 +24,7 @@ export const SUPERAGENT_ROUTING_PATHS = [
   'passthrough_thread',
   'passthrough_sticky',
   'router_eval',
+  'router_converge',
   'handback',
   'worker_relay',
 ] as const;
@@ -55,9 +56,21 @@ const TICKET_ID_RE = /^T-([1-9][0-9]*)$/;
 export const SUPERAGENT_GLOBAL_SCOPES = ['allowlist', 'all_chats'] as const;
 export type SuperAgentGlobalScope = typeof SUPERAGENT_GLOBAL_SCOPES[number];
 
+export const SUPERAGENT_ROUTER_SESSION_MODES = ['unified', 'per_chat'] as const;
+export type SuperAgentRouterSessionMode = typeof SUPERAGENT_ROUTER_SESSION_MODES[number];
+
 export interface SuperAgentConfig {
   /** 总开关，缺省或非 true 彻底关闭（对现有 bot 零行为变化）。 */
   enabled: boolean;
+  /**
+   * 全局 Router 会话形态：
+   *   - `'unified'`（默认）：所有入口（私聊 + 白名单群 + `all_chats` 外部群 Owner 消息）全部汇聚到唯一 1 个常驻
+   *     全局 Router 会话，保持 100% 跨群连贯记忆，回复与回执自动按来源群原路回发；
+   *   - `'per_chat'`：每个入口群维持各自的独立 Router 会话，仅共享全局工单/订阅表。
+   */
+  routerSessionMode?: SuperAgentRouterSessionMode;
+  /** 统一全局 Router 会话的锚定聊天（oc_...）；留空时自动锚定 Owner 私聊或首个全局入口群。 */
+  routerHomeChatId?: string;
   /**
    * 全局 Router 入口范围：
    *   - `'allowlist'`（默认）：仅私聊（受 `includeDm` 控制）+ `globalChatIds` 白名单群；
@@ -169,6 +182,8 @@ export interface SuperAgentCliRequest {
   message?: string;
   workerAppId?: string;
   workerChatId?: string;
+  /** 显式指定本次路由的来源入口群（统一全局 Router 模式下原路回发回执卡与 relay）。 */
+  originChatId?: string;
   workingDir?: string;
   /** relay / close */
   status?: SuperAgentTicketStatus | 'in_progress' | 'blocked' | 'completed' | 'failed';
@@ -309,6 +324,22 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
   if (obj.enabled !== true) return { ok: true, value: null };
 
+  let routerSessionMode: SuperAgentRouterSessionMode = 'unified';
+  if (obj.routerSessionMode !== undefined) {
+    if (obj.routerSessionMode !== 'unified' && obj.routerSessionMode !== 'per_chat') {
+      return { ok: false, reason: 'routerSessionMode 必须是 unified 或 per_chat' };
+    }
+    routerSessionMode = obj.routerSessionMode;
+  }
+
+  let routerHomeChatId: string | undefined;
+  if (obj.routerHomeChatId !== undefined && obj.routerHomeChatId !== null && obj.routerHomeChatId !== '') {
+    if (!isValidChatId(obj.routerHomeChatId)) {
+      return { ok: false, reason: 'routerHomeChatId 必须是合法群/会话 ID（oc_...）' };
+    }
+    routerHomeChatId = obj.routerHomeChatId.trim();
+  }
+
   let globalScope: SuperAgentGlobalScope = 'allowlist';
   if (obj.globalScope !== undefined) {
     if (obj.globalScope !== 'allowlist' && obj.globalScope !== 'all_chats') {
@@ -445,6 +476,8 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
     ok: true,
     value: {
       enabled: true,
+      routerSessionMode,
+      ...(routerHomeChatId ? { routerHomeChatId } : {}),
       globalScope,
       ...(globalChatIds ? { globalChatIds } : {}),
       ...(excludedChatIds ? { excludedChatIds } : {}),

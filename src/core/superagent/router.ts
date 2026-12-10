@@ -213,11 +213,20 @@ export function renderSuperAgentRouterContextBlock(input: {
   activeTickets: readonly SuperAgentTicket[];
   config: SuperAgentConfig;
   currentChatId: string;
+  homeChatId?: string;
 }): string {
-  const { activeTickets, config, currentChatId } = input;
+  const { activeTickets, config, currentChatId, homeChatId } = input;
+  const unified = config.routerSessionMode !== 'per_chat';
   const lines: string[] = [
     '<botmux_superagent_router>',
     '你是当前用户的全局 Super-Agent 路由中枢（Control Plane）。职责是理解意图、维护全局任务脉络、将具体执行路由到隔离的子订阅 Agent Thread，而不是在当前全局会话里亲自执行长耗时代码修改或阻塞任务。',
+    ...(unified
+      ? [
+          `当前运行在**全局唯一 Router 会话**模式（主会话：${homeChatId ?? currentChatId}）：来自私聊、白名单群及任意外部群（Owner 发起）的消息都会汇聚到本会话统一保持连贯记忆。收到标注了「来源会话：oc_xxx」的跨群汇聚消息时：`,
+          '- 路由或新建子工单请附带 `--origin-chat <来源会话>`（如省略则默认按最近一条来源会话原路回发），让回执卡和后续子 Worker `relay` 都精准回到用户说话的原群；',
+          '- 仅做轻量简短问答而无需建单时，请通过 `botmux send --chat-id <来源会话> --response-kind final --no-mention ...` 原路回复到来源群，避免发错会话。',
+        ]
+      : []),
     '',
     '路由原则：',
     '1. 属于已有活跃工单的追问/补充 → 执行 `botmux superagent route --ticket <T-N> --message "<补全上下文后的清晰指令>"` 直投到对应子 Thread。',
@@ -309,6 +318,32 @@ export function formatPassthroughWorkerPrompt(input: {
   ].join('\n');
 }
 
+/** 构造跨群汇聚进「全局唯一 Router 会话」的入站消息包装。 */
+export function formatConvergedRouterPrompt(input: {
+  sourceChatId: string;
+  sourceChatType: 'group' | 'p2p';
+  sourceMessageId: string;
+  senderName?: string;
+  senderOpenId?: string;
+  text: string;
+  homeChatId: string;
+}): string {
+  const who = input.senderName
+    ? `${input.senderName}${input.senderOpenId ? ` (${input.senderOpenId})` : ''}`
+    : (input.senderOpenId ?? 'Owner');
+  const surfaceLabel = input.sourceChatType === 'p2p' ? '私聊' : '群聊';
+  return [
+    `[Super-Agent 跨群汇聚消息 | 统一全局 Router]`,
+    `来源会话：${input.sourceChatId}（${surfaceLabel}） | 来源消息 ID：${input.sourceMessageId} | 发送人：${who}`,
+    '',
+    input.text,
+    '',
+    `原路回发指引（当前主会话为 ${input.homeChatId}，本条消息来自 ${input.sourceChatId}）：`,
+    `- 路由或新建子任务：运行 \`botmux superagent route --new --origin-chat ${input.sourceChatId} --title "<短标题>" --brief "<结合全局记忆补全后的清晰简报>"\`（或 \`--ticket <T-N> --origin-chat ${input.sourceChatId} --message ...\`），回执卡与后续子 Worker 结论都会自动发回 ${input.sourceChatId}。`,
+    `- 若只需直接回复（无需建单）：请运行 \`botmux send --chat-id ${input.sourceChatId} --response-kind final --no-mention ...\` 把回答发回 ${input.sourceChatId}。`,
+  ].join('\n');
+}
+
 /** 构造 Worker Handback 退回给全局 Router 的提示正文。 */
 export function formatHandbackRouterPrompt(input: {
   ticket: SuperAgentTicket;
@@ -319,13 +354,13 @@ export function formatHandbackRouterPrompt(input: {
 }): string {
   const lines = [
     `[Super-Agent Handback 退回重路由 | 原工单 ${input.ticket.ticketId}（${escapeInline(input.ticket.title)}）]`,
-    `来源消息 ID：${input.sourceMessageId}`,
+    `来源会话：${input.ticket.originChatId} | 来源消息 ID：${input.sourceMessageId}`,
     `Worker 退回原因：${input.reason}`,
     '',
     '用户原始消息：',
     input.originalMessage,
     '',
-    '请根据当前活跃工单重新决策：调用 `botmux superagent route --ticket <其他T-N> --message ...` 改派，或 `botmux superagent route --new --title ... --brief ...` 新建子工单，或直接答复用户。',
+    `请根据当前活跃工单重新决策：调用 \`botmux superagent route --ticket <其他T-N> --origin-chat ${input.ticket.originChatId} --message ...\` 改派，或 \`botmux superagent route --new --origin-chat ${input.ticket.originChatId} --title ... --brief ...\` 新建子工单，或直接答复用户。`,
   ];
   if (input.activeTickets.length > 0) {
     lines.push('', '当前活跃工单：');
@@ -434,9 +469,9 @@ Super-Agent 实现「单全局入口 Router + 隔离的子订阅 Agent Thread + 
 
 ## 常用命令（全局 Router 或子 Worker 会话内均可调用）
 - 新建子工单并拉起子 Agent Thread（默认落入兜底话题群；按需加 --new-group 新建专属跟进群）：
-  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
 - 将追问路由到已有子工单：
-  botmux superagent route --ticket T-1 --message "<追问正文>"
+  botmux superagent route --ticket T-1 --message "<追问正文>" [--origin-chat <oc_...>]
 - 子 Worker 向全局入口回传进展/结果（自动登记引用直通锚点）：
   botmux superagent relay --ticket T-1 --status completed|blocked|in_progress "<结论或进展>"
 - 子 Worker 将越界直通消息退回全局 Router 重路由：

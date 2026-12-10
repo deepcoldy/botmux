@@ -32,6 +32,7 @@ import {
   buildSuperAgentReceiptCard,
   buildSuperAgentRelayCard,
   decideSuperAgentInboundRoute,
+  formatConvergedRouterPrompt,
   formatHandbackRouterPrompt,
   formatPassthroughWorkerPrompt,
   renderSuperAgentRouterContextBlock,
@@ -161,6 +162,17 @@ export type SuperAgentInboundHandleResult =
       handled: true;
       outcome: 'passthrough_failed';
       ticketIds: string[];
+      error: string;
+    }
+  | {
+      handled: true;
+      outcome: 'router_converged';
+      homeChatId: string;
+    }
+  | {
+      handled: true;
+      outcome: 'router_converge_failed';
+      homeChatId: string;
       error: string;
     };
 
@@ -306,6 +318,78 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     if (decision.kind === 'duplicate') {
       return { handled: true, outcome: 'duplicate', event: decision.event };
+    }
+    if (decision.kind === 'router_eval' && cfg.routerSessionMode !== 'per_chat') {
+      const existingState = db.getRouterState(deps.larkAppId);
+      const resolvedHomeChatId = cfg.routerHomeChatId
+        ?? existingState?.homeChatId
+        ?? (message.chatType === 'p2p' ? message.chatId : undefined)
+        ?? cfg.globalChatIds?.[0]
+        ?? message.chatId;
+      db.upsertRouterState(
+        deps.larkAppId,
+        {
+          homeChatId: resolvedHomeChatId,
+          lastOriginChatId: message.chatId,
+          lastOriginMessageId: message.messageId,
+        },
+        ts,
+      );
+      // 已经在主 Router 会话里说话 → 走原生会话管线（保留附件/引用/流式卡全能力）
+      if (message.chatId === resolvedHomeChatId) {
+        return { handled: false, decision };
+      }
+      // 来自其他群/私聊的 Slow Path 消息 → 汇聚进唯一 1 个全局 Router 会话
+      const convergeClaim = db.claimRoutingEvent({
+        routerAppId: deps.larkAppId,
+        sourceChatId: message.chatId,
+        sourceMessageId: message.messageId,
+        parentMessageId: message.parentId,
+        rootMessageId: message.rootId,
+        path: 'router_converge',
+        targetAppId: deps.larkAppId,
+        targetChatId: resolvedHomeChatId,
+        detail: `converge:${message.chatId}->${resolvedHomeChatId}`,
+        now: ts,
+      });
+      if (!convergeClaim.claimed) {
+        return { handled: true, outcome: 'duplicate', event: convergeClaim.existing };
+      }
+      const convergedPrompt = formatConvergedRouterPrompt({
+        sourceChatId: message.chatId,
+        sourceChatType: message.chatType,
+        sourceMessageId: message.messageId,
+        senderName: message.senderName,
+        senderOpenId: message.senderOpenId,
+        text: message.text,
+        homeChatId: resolvedHomeChatId,
+      });
+      try {
+        await deps.deliverLocalRouterTurn({
+          chatId: resolvedHomeChatId,
+          turnId: `sa-converge:${message.messageId}`,
+          prompt: convergedPrompt,
+          ownerOpenId: message.senderOpenId,
+          sessionTitle: 'Super-Agent 全局唯一路由',
+        });
+        db.settleRoutingEvent(deps.larkAppId, message.messageId, 'delivered', {
+          detail: `converged_to:${resolvedHomeChatId}`,
+          now: now(),
+        });
+        return { handled: true, outcome: 'router_converged', homeChatId: resolvedHomeChatId };
+      } catch (err) {
+        const errorText = err instanceof Error ? err.message : String(err);
+        db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', { detail: errorText, now: now() });
+        log('warn', `converge ${message.chatId}/${message.messageId} -> ${resolvedHomeChatId} failed: ${errorText}`);
+        await deps
+          .replyText(
+            message.messageId,
+            `⚠️ 汇聚到全局 Router 会话失败（${errorText}），请稍后重试。`,
+            false,
+          )
+          .catch(() => undefined);
+        return { handled: true, outcome: 'router_converge_failed', homeChatId: resolvedHomeChatId, error: errorText };
+      }
     }
     if (decision.kind !== 'passthrough') {
       return { handled: false, decision };
@@ -473,11 +557,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     try {
       const limit = cfg!.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets;
-      const activeTickets = getStore().listTickets(deps.larkAppId, { activeOnly: true, limit });
+      const db = getStore();
+      const activeTickets = db.listTickets(deps.larkAppId, { activeOnly: true, limit });
+      const homeChatId = cfg!.routerHomeChatId ?? db.getRouterState(deps.larkAppId)?.homeChatId ?? input.chatId;
       return renderSuperAgentRouterContextBlock({
         activeTickets,
         config: cfg!,
         currentChatId: input.chatId,
+        homeChatId,
       });
     } catch (err) {
       log('warn', `renderContextBlock failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -489,6 +576,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const cfg = getEnabledConfigOrThrow();
     const db = getStore();
     const ts = now();
+
+    const routerState = db.getRouterState(deps.larkAppId);
+    const homeChatId = cfg.routerHomeChatId ?? routerState?.homeChatId;
+    const effectiveOriginChatId = req.originChatId
+      ? (isValidChatId(req.originChatId) ? req.originChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_origin_chat', 'originChatId 非法'); })())
+      : (cfg.routerSessionMode !== 'per_chat' && homeChatId && caller.chatId === homeChatId && routerState?.lastOriginChatId
+          ? routerState.lastOriginChatId
+          : caller.chatId);
 
     if (req.isNew) {
       const title = truncateField(req.title, SUPERAGENT_LIMITS.maxTitleChars);
@@ -504,7 +599,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
       const fallbackChatId = req.workerChatId
         ? (isValidChatId(req.workerChatId) ? req.workerChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_worker_chat', 'workerChatId 非法'); })())
-        : (cfg.defaultWorkerChatId ?? caller.chatId);
+        : (cfg.defaultWorkerChatId ?? effectiveOriginChatId);
 
       let workerChatId = fallbackChatId;
       let createdGroup = false;
@@ -540,14 +635,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
 
       // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
-      const seedText = `🧵 [Super-Agent 子任务] ${title}\n来源入口：${caller.chatId}`;
+      const seedText = `🧵 [Super-Agent 子任务] ${title}\n来源入口：${effectiveOriginChatId}`;
       const threadRoot = await deps.sendText(workerChatId, seedText);
       const workerThreadId = await tryResolveThreadId(threadRoot);
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg'; chatId: string; refId: string }> = [
         { kind: 'thread', chatId: workerChatId, refId: threadRoot },
       ];
-      if (workerChatId === caller.chatId) {
-        initialSubs.push({ kind: 'anchor_msg', chatId: caller.chatId, refId: threadRoot });
+      if (workerChatId === effectiveOriginChatId) {
+        initialSubs.push({ kind: 'anchor_msg', chatId: effectiveOriginChatId, refId: threadRoot });
       }
 
       // 2. 原子建单 + 写初始订阅
@@ -556,7 +651,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         title,
         summary: truncateField(brief, 160),
         status: 'running',
-        originChatId: caller.chatId,
+        originChatId: effectiveOriginChatId,
         ownerOpenId: caller.ownerOpenId,
         workerAppId,
         workerChatId,
@@ -616,8 +711,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           }) ?? latestTicket;
         }
       }
-      let receiptMessageId: string | undefined = workerChatId === caller.chatId ? threadRoot : undefined;
-      if (workerChatId !== caller.chatId) {
+      let receiptMessageId: string | undefined = workerChatId === effectiveOriginChatId ? threadRoot : undefined;
+      if (workerChatId !== effectiveOriginChatId) {
         try {
           const fallbackText = createdGroup
             ? `🆕 已新建跟进群「${createdGroupName ?? latestTicket.title}」并路由工单 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`
@@ -630,8 +725,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             createdGroup,
             groupName: createdGroupName,
           });
-          receiptMessageId = await sendCardWithTextFallback(caller.chatId, cardJson, fallbackText);
-          db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
+          receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+          db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
         } catch (err) {
           const receiptWarn = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
           warnings.push(receiptWarn);
@@ -702,8 +797,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         brief: message,
         brand: brand(),
       });
-      receiptMessageId = await sendCardWithTextFallback(caller.chatId, cardJson, fallbackText);
-      db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
+      receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+      db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
     } catch { /* best-effort receipt */ }
 
     return {
@@ -848,12 +943,23 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       activeTickets,
     });
 
+    const handbackTargetChatId = cfg.routerSessionMode !== 'per_chat'
+      ? (cfg.routerHomeChatId ?? db.getRouterState(deps.larkAppId)?.homeChatId ?? ticket.originChatId)
+      : ticket.originChatId;
+    if (cfg.routerSessionMode !== 'per_chat') {
+      db.upsertRouterState(
+        deps.larkAppId,
+        { homeChatId: handbackTargetChatId, lastOriginChatId: ticket.originChatId, lastOriginMessageId: sourceMessageId },
+        ts,
+      );
+    }
+
     const delivered = await deps.deliverLocalRouterTurn({
-      chatId: ticket.originChatId,
+      chatId: handbackTargetChatId,
       turnId: `sa-hb:${sourceMessageId}:${hb.event.handbackCount}`,
       prompt: routerPrompt,
       ownerOpenId: ticket.ownerOpenId,
-      sessionTitle: 'Super-Agent 全局路由',
+      sessionTitle: cfg.routerSessionMode !== 'per_chat' ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由',
     });
 
     return {

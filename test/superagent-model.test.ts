@@ -26,6 +26,7 @@ describe('superagent model & config normalization', () => {
     if (!res.ok) return;
     expect(res.value).toEqual({
       enabled: true,
+      routerSessionMode: 'unified',
       globalScope: 'allowlist',
       globalChatIds: ['oc_hub_1', 'oc_hub_2'],
       includeDm: true,
@@ -36,6 +37,12 @@ describe('superagent model & config normalization', () => {
       maxHandbacksPerMessage: 2,
       stickySingleActiveWindowMs: 0,
     });
+    expect(normalizeSuperAgentConfig({ enabled: true, routerSessionMode: 'per_chat', routerHomeChatId: 'oc_home_1' })).toMatchObject({
+      ok: true,
+      value: { routerSessionMode: 'per_chat', routerHomeChatId: 'oc_home_1' },
+    });
+    expect(normalizeSuperAgentConfig({ enabled: true, routerSessionMode: 'invalid' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, routerHomeChatId: 'bad_chat' }).ok).toBe(false);
   });
 
   it('支持 globalScope=all_chats 与 excludedChatIds，并拒绝非法 globalScope', () => {
@@ -124,12 +131,13 @@ describe('superagent model & config normalization', () => {
     });
 
     const rNewGrp = parseSuperAgentArgs([
-      'route', '--new', '--new-group', '--group-name', '支付超时专项群', '--group-mode', 'topic',
+      'route', '--new', '--origin-chat', 'oc_origin_1', '--new-group', '--group-name', '支付超时专项群', '--group-mode', 'topic',
       '--title', '排查支付超时', '--brief', '先看近 1h Argos 日志',
     ]);
     expect(rNewGrp.ok && !rNewGrp.help && rNewGrp.parsed.request).toMatchObject({
       action: 'route',
       isNew: true,
+      originChatId: 'oc_origin_1',
       createGroup: true,
       groupName: '支付超时专项群',
       groupMode: 'topic',

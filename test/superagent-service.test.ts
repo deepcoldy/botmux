@@ -695,4 +695,130 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       h.service.close();
     }
   });
+
+  it('全局唯一 Router 会话（routerSessionMode=unified）：全入口汇聚至唯一主会话、自动原路回发回执与 Relay、Handback 也回主会话', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'unified',
+      globalScope: 'all_chats',
+      includeDm: true,
+      globalChatIds: ['oc_global_hub'],
+      defaultWorkerChatId: 'oc_worker_pool',
+    });
+    try {
+      // 1. Owner 在私聊发首条消息 → 自动锚定 homeChatId = oc_dm_user，原生走私聊会话不二次转发
+      const dmInbound = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_dm_seed',
+        text: '先记一下背景：下午要发版支付服务',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(dmInbound.handled).toBe(false);
+      expect(h.localRouterTurns).toHaveLength(0);
+
+      // 2. Owner 转身去外部业务群发消息 → 自动汇聚进唯一主会话 oc_dm_user，不新开群会话
+      const extConverge = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_ext_biz',
+        chatType: 'group',
+        messageId: 'om_ext_1',
+        text: '把刚才私聊说的支付发版开个子任务查下灰度指标',
+        senderOpenId: 'ou_owner',
+        senderName: 'Owner',
+        isSlashCommand: false,
+      });
+      expect(extConverge).toEqual({
+        handled: true,
+        outcome: 'router_converged',
+        homeChatId: 'oc_dm_user',
+      });
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0].chatId).toBe('oc_dm_user');
+      expect(h.localRouterTurns[0].prompt).toContain('来源会话：oc_ext_biz');
+      expect(h.localRouterTurns[0].prompt).toContain('--origin-chat oc_ext_biz');
+
+      // 2b. 同一条跨群消息重推 → 严格幂等不重复汇聚
+      const dupConverge = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_ext_biz',
+        chatType: 'group',
+        messageId: 'om_ext_1',
+        text: '把刚才私聊说的支付发版开个子任务查下灰度指标',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(dupConverge.handled && dupConverge.outcome === 'duplicate').toBe(true);
+      expect(h.localRouterTurns).toHaveLength(1);
+
+      // 3. 在主会话（oc_dm_user）里调 route --new，哪怕漏传 --origin-chat，也自动原路回发回执卡到 oc_ext_biz
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '查支付灰度指标', brief: '结合私聊背景查支付服务灰度指标' },
+        { sessionId: 'sess_home', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      expect((routed.ticket as { originChatId: string }).originChatId).toBe('oc_ext_biz');
+      expect(h.sentCards[h.sentCards.length - 1].chatId).toBe('oc_ext_biz');
+
+      // 4. 在外部群 oc_ext_biz 直接引用该回执卡 → Fast Path 0 成本直通到 T-1
+      const receiptId = String(routed.receiptMessageId);
+      const extQuotePt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_ext_biz',
+        chatType: 'group',
+        messageId: 'om_ext_quote',
+        parentId: receiptId,
+        text: '顺便看下延迟 P99',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(extQuotePt.handled && extQuotePt.outcome === 'passthrough_delivered').toBe(true);
+
+      // 5. Worker Handback → 唤醒的依然是统一主会话 oc_dm_user（而不是在 oc_ext_biz 新起会话）
+      await h.service.handleCli(
+        { action: 'handback', ticketId: 'T-1', reason: '用户问的是前端按钮', message: '改下首页颜色', sourceMessageId: 'om_ext_quote' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: String(routed.threadRoot) },
+      );
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1].chatId).toBe('oc_dm_user');
+      expect(h.localRouterTurns[1].prompt).toContain('来源会话：oc_ext_biz');
+
+      // 6. 非 Owner 同事在同一个外部群发消息 → 绝不进入 Owner 的统一全局 Router
+      const colleague = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_ext_biz',
+        chatType: 'group',
+        messageId: 'om_ext_colleague',
+        text: '你好帮我看看文档',
+        senderOpenId: 'ou_colleague',
+        isSlashCommand: false,
+      });
+      expect(colleague).toEqual({ handled: false, decision: { kind: 'not_surface' } });
+      expect(h.localRouterTurns).toHaveLength(2);
+
+      // 7. 切回 per_chat 模式 → 外部群 Owner 消息不再汇聚到 oc_dm_user，而是各自群独立会话
+      h.setConfig({
+        enabled: true,
+        routerSessionMode: 'per_chat',
+        globalScope: 'all_chats',
+        includeDm: true,
+        defaultWorkerChatId: 'oc_worker_pool',
+      });
+      const perChatExt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_ext_biz',
+        chatType: 'group',
+        messageId: 'om_ext_per_chat',
+        text: '新聊一个话题',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(perChatExt.handled).toBe(false);
+      if (!perChatExt.handled) expect(perChatExt.decision.kind).toBe('router_eval');
+      expect(h.localRouterTurns).toHaveLength(2);
+    } finally {
+      h.service.close();
+    }
+  });
 });

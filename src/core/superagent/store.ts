@@ -27,7 +27,15 @@ import {
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+
+export interface SuperAgentRouterState {
+  routerAppId: string;
+  homeChatId?: string;
+  lastOriginChatId?: string;
+  lastOriginMessageId?: string;
+  updatedAt: number;
+}
 
 export interface CreateTicketInput {
   routerAppId: string;
@@ -295,12 +303,33 @@ export class SuperAgentStore {
         CREATE INDEX IF NOT EXISTS idx_sa_events_ticket
           ON sa_routing_events (router_app_id, ticket_id, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS sa_router_state (
+          router_app_id TEXT PRIMARY KEY,
+          home_chat_id TEXT,
+          last_origin_chat_id TEXT,
+          last_origin_message_id TEXT,
+          updated_at INTEGER NOT NULL
+        );
+
         PRAGMA user_version = ${SCHEMA_VERSION};
       `);
-    } else if (version < 2) {
-      const cols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
-      if (!cols.some(c => c.name === 'worker_thread_id')) {
-        this.db.exec('ALTER TABLE sa_tickets ADD COLUMN worker_thread_id TEXT;');
+    } else if (version < SCHEMA_VERSION) {
+      if (version < 2) {
+        const cols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+        if (!cols.some(c => c.name === 'worker_thread_id')) {
+          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN worker_thread_id TEXT;');
+        }
+      }
+      if (version < 3) {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS sa_router_state (
+            router_app_id TEXT PRIMARY KEY,
+            home_chat_id TEXT,
+            last_origin_chat_id TEXT,
+            last_origin_message_id TEXT,
+            updated_at INTEGER NOT NULL
+          );
+        `);
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     }
@@ -784,6 +813,52 @@ export class SuperAgentStore {
           now,
         );
       return { ok: true, event: this.getRoutingEvent(input.routerAppId, input.sourceMessageId)! };
+    });
+  }
+
+  getRouterState(routerAppId: string): SuperAgentRouterState | undefined {
+    const row = this.db
+      .prepare('SELECT router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, updated_at FROM sa_router_state WHERE router_app_id = ?')
+      .get(routerAppId) as {
+        router_app_id: string;
+        home_chat_id: string | null;
+        last_origin_chat_id: string | null;
+        last_origin_message_id: string | null;
+        updated_at: number;
+      } | undefined;
+    if (!row) return undefined;
+    return {
+      routerAppId: row.router_app_id,
+      ...(row.home_chat_id ? { homeChatId: row.home_chat_id } : {}),
+      ...(row.last_origin_chat_id ? { lastOriginChatId: row.last_origin_chat_id } : {}),
+      ...(row.last_origin_message_id ? { lastOriginMessageId: row.last_origin_message_id } : {}),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  upsertRouterState(
+    routerAppId: string,
+    patch: { homeChatId?: string; lastOriginChatId?: string; lastOriginMessageId?: string },
+    now = Date.now(),
+  ): SuperAgentRouterState {
+    return this.runInTx(() => {
+      const existing = this.getRouterState(routerAppId);
+      const homeChatId = patch.homeChatId ?? existing?.homeChatId ?? null;
+      const lastOriginChatId = patch.lastOriginChatId ?? existing?.lastOriginChatId ?? null;
+      const lastOriginMessageId = patch.lastOriginMessageId ?? existing?.lastOriginMessageId ?? null;
+      this.db
+        .prepare(`
+          INSERT INTO sa_router_state (
+            router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, updated_at
+          ) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(router_app_id) DO UPDATE SET
+            home_chat_id = excluded.home_chat_id,
+            last_origin_chat_id = excluded.last_origin_chat_id,
+            last_origin_message_id = excluded.last_origin_message_id,
+            updated_at = excluded.updated_at
+        `)
+        .run(routerAppId, homeChatId, lastOriginChatId, lastOriginMessageId, now);
+      return this.getRouterState(routerAppId)!;
     });
   }
 }

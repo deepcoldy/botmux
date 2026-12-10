@@ -11,8 +11,8 @@ import {
 } from '../core/superagent/model.js';
 
 export const SUPERAGENT_CLI_USAGE = `用法:
-  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
-  botmux superagent route --ticket <T-N> --message "<追问内容>"
+  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+  botmux superagent route --ticket <T-N> --message "<追问内容>" [--origin-chat <oc_...>]
   botmux superagent relay [--ticket <T-N>] [--status in_progress|blocked|completed|failed] "<回传正文>"
   botmux superagent handback [--ticket <T-N>] --reason "<退回原因>" --message "<原用户消息>" [--source-message-id <om_...>] [--unsubscribe]
   botmux superagent subscribe --ticket <T-N> --kind thread|anchor_msg|external --ref <id> [--chat <oc_...>]
@@ -163,6 +163,13 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
       if (!r.ok) return r;
       if (rawAction === 'route') req.workerChatId = r.val;
       else req.chatId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--origin-chat') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.originChatId = r.val;
       i = r.next;
       continue;
     }

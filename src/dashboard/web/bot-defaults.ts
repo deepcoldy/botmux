@@ -192,6 +192,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionSuperAgent',
     fieldKeys: [
       'botDefaults.superAgentEnabled',
+      'botDefaults.superAgentRouterSessionMode',
+      'botDefaults.superAgentRouterHomeChat',
       'botDefaults.superAgentGlobalScope',
       'botDefaults.superAgentIncludeDm',
       'botDefaults.superAgentDefaultWorkerChat',
