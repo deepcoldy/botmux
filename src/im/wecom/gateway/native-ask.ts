@@ -33,6 +33,8 @@ export interface NativeAskState {
 
 /** Option buttons on one page of an ask card; the page's other buttons are next-page and submit. */
 const WECOM_ASK_OPTIONS_PER_PAGE = 4;
+/** Suffix of a page key on the empty-answer confirmation: `ask:page:<n>:confirm`. */
+const WECOM_ASK_PAGE_CONFIRM = 'confirm';
 
 /** The most options one vote card lists (the platform's limit). */
 const WECOM_VOTE_MAX_OPTIONS = 20;
@@ -147,8 +149,10 @@ function voteEmptyConfirmCard(taskId: string, prompt: string): WecomTemplateCard
 }
 
 /**
- * The card of an ask. `hint` replaces the card's subtitle line: what was
- * wrong with the last answer.
+ * The card of an ask. `confirmEmpty`: the card asks to confirm an empty
+ * answer — every page shows nothing ticked, whatever the copy of the draft
+ * holds, and paging stays on the confirmation. `hint` replaces the card's
+ * subtitle line: what was wrong with the last answer.
  */
 export function buildWecomAskCard(
   snapshot: NativeGatewayAskSnapshot,
@@ -168,7 +172,7 @@ export function buildWecomAskCard(
   const perPage = WECOM_ASK_OPTIONS_PER_PAGE;
   const pages = Math.max(1, Math.ceil(choices.length / perPage));
   page = Math.min(Math.max(page, 0), pages - 1);
-  const selected = ask.selections ?? [];
+  const selected = confirmEmpty ? [] : ask.selections ?? [];
   const buttons: NonNullable<WecomTemplateCard['button_list']> = choices
     .slice(page * perPage, (page + 1) * perPage)
     .map(({ qi, oi, option }) => ({
@@ -176,7 +180,7 @@ export function buildWecomAskCard(
       key: `ask:toggle:${qi}:${oi}`,
     }));
   if (pages > 1) {
-    buttons.push({ text: '下一页', key: `ask:page:${(page + 1) % pages}` });
+    buttons.push({ text: '下一页', key: `ask:page:${(page + 1) % pages}${confirmEmpty ? `:${WECOM_ASK_PAGE_CONFIRM}` : ''}` });
   }
   if (choices.length) {
     buttons.push({
@@ -332,7 +336,7 @@ export async function wecomAskCardEvent(ctx: {
     return true;
   }
   if (parts[1] === 'page') {
-    await ctx.update(buildWecomAskCard(snapshot, Number(parts[2]) || 0));
+    await ctx.update(buildWecomAskCard(snapshot, Number(parts[2]) || 0, parts[3] === WECOM_ASK_PAGE_CONFIRM));
     return true;
   }
   const answer = (body: Pick<NativeGatewayAskCallback, 'action' | 'questionIndex' | 'key' | 'selections' | 'confirmEmpty'>) =>
@@ -449,7 +453,7 @@ async function settleAskClick(
   if (outcome === 'needs_empty_confirm') {
     await ctx.update(votePrompt !== undefined
       ? voteEmptyConfirmCard(event.taskId, votePrompt)
-      : buildWecomAskCard({ ...row.snapshot, ask: { ...ask, selections: ask.questions.map(() => []) } }, 0, true));
+      : buildWecomAskCard(row.snapshot, 0, true));
     return true;
   }
   // A toggle, or an answer not taken: show the ask as the core holds it now.
