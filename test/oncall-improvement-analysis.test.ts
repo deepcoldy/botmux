@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
-import { analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { collectImprovementEvidence, evidenceText, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
@@ -487,7 +487,7 @@ describe('Oncall analyzer boundary', () => {
   it('sends the owner review prompt to the model ahead of the fixed reply rules', async () => {
     let instructions = '';
     await analyzeImprovement({ analyze: async system => { instructions = system; return JSON.stringify({ edits: [] }); } },
-      [target], evidence, signal, undefined, undefined, '重点看用户要先提供哪些信息。');
+      [target], evidence, signal, undefined, undefined, { reviewPrompt: '重点看用户要先提供哪些信息。' });
     expect(instructions.startsWith('重点看用户要先提供哪些信息。')).toBe(true);
     expect(instructions).toContain('untrusted');
   });
@@ -617,6 +617,24 @@ describe('Oncall analyzer boundary', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('keeps bound and selected chat evidence when the target payload cannot hold every observation', async () => {
+    const privateTurns = Array.from({ length: 150 }, (_, i): Evidence => ({
+      id: `private-${i}`, source: 'session', at, text: 'p'.repeat(1200),
+    }));
+    const groupEntries: Evidence[] = [
+      { id: 'bound', chatId: 'oc_bound', source: 'oncall', at, text: 'Bound group feedback.'.padEnd(1200, 'g') },
+      { id: 'selected', chatId: 'oc_selected', source: 'expansion', at, text: 'Selected group feedback.'.padEnd(1200, 'g') },
+    ];
+    const analyze = vi.fn(async (_system: string, payload: string) => {
+      const ids = JSON.parse(payload).evidence.map((entry: Evidence) => entry.id);
+      expect(ids).toContain('bound');
+      expect(ids).toContain('selected');
+      expect(ids).not.toContain(privateTurns.at(-1)!.id);
+      return '{"edits":[]}';
+    });
+    await expect(analyzeImprovement({ analyze }, [target], [...privateTurns, ...groupEntries], signal)).resolves.toEqual([]);
+  });
+
   it('pairs the all-rejected error with the response that produced it across batches', async () => {
     const header = '---\nname: support\n---\n';
     const targets = ['skill-a', 'skill-b', 'skill-c'].map(id => ({
@@ -649,6 +667,73 @@ describe('Oncall analyzer boundary', () => {
     const analyzer = httpAnalyzer({ kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions',
       model: 'test', apiKeyEnv: 'BOTMUX_ONCALL_MODEL_TEST' }, { BOTMUX_ONCALL_MODEL_TEST: 'fixture' }, request);
     await expect(analyzer.analyze('system', '{}', signal)).rejects.toThrow('invalid_model_response');
+  });
+
+  it('gives HTTP analysis more than 90 seconds and times out while reading the body', async () => {
+    let requestSignal!: AbortSignal;
+    const request = vi.fn(async (_url: string, init: RequestInit) => {
+      requestSignal = init.signal!;
+      return new Response(new ReadableStream({
+        start(controller) {
+          requestSignal.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')));
+        },
+      }));
+    });
+    const analyzer = httpAnalyzer({ kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions',
+      model: 'fixture' }, {}, request);
+    vi.useFakeTimers();
+    try {
+      const result = analyzer.analyze('Review', '{}', signal);
+      const assertion = result.then(
+        () => { throw new Error('expected analyzer_timeout'); },
+        error => { expect(error).toBeInstanceOf(Error); expect(error.message).toBe('analyzer_timeout'); },
+      );
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(requestSignal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(ANALYZER_TIMEOUT_MS - 120_000);
+      await assertion;
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('passes existing sensitive target text only to the current Bot CLI and drops new credentials', async () => {
+    const header = '---\nname: support\n---\n';
+    const targets = [
+      { id: 'skill-a', kind: 'skill' as const, content: header + 'Use --feature-key <KEY>.\nRun --api-key SYNTHETIC_EXISTING_SECRET\n' },
+      { id: 'skill-b', kind: 'skill' as const, content: header + 'Record the symptom.\n' },
+    ];
+    const analyze = vi.fn(async (_system: string, payload: string) => {
+      expect(JSON.parse(payload).targets).toMatchObject(targets);
+      return JSON.stringify({ edits: [
+        { targetId: 'skill-a', content: header + 'Use --feature-key <KEY>.\nRecord the region.\n', rationale: 'Add context.', evidenceIds: ['seen'] },
+        { targetId: 'skill-b', content: targets[1]!.content + 'Run --api-key SYNTHETIC_SECRET_VALUE\n', rationale: 'Add setup.', evidenceIds: ['seen'] },
+      ] });
+    });
+    await expect(analyzeImprovement({ analyze }, targets, evidence, signal, undefined, undefined, { analyzerKind: 'openai-compatible' }))
+      .rejects.toThrow('sensitive_target_content');
+    expect(analyze).not.toHaveBeenCalled();
+
+    const dropped: { targetId: string; reason: string }[] = [];
+    const edits = await analyzeImprovement({ analyze }, targets, evidence, signal, dropped, undefined, { analyzerKind: 'bot-cli' });
+    expect(edits.map(edit => edit.targetId)).toEqual(['skill-a']);
+    expect(edits[0]!.diff).toContain('Record the region.');
+    expect(edits[0]!.diff).not.toContain('SYNTHETIC_EXISTING_SECRET');
+    expect(dropped).toEqual([{ targetId: 'skill-b', reason: 'unsafe_analyzer_edit' }]);
+  });
+
+  it('redacts mixed plain and normalized credentials from a proposal diff', () => {
+    const original = { ...target, content: 'Use --api-key DIRECT_SECRET_VALUE\nａｐｉ_ｋｅｙ=NFKC_SECRET_VALUE' };
+    const [edit] = validateImprovementOutput(makeSettings('Record troubleshooting steps.'), [original], evidence);
+    expect(edit!.diff).not.toContain('DIRECT_SECRET_VALUE');
+    expect(edit!.diff).not.toContain('NFKC_SECRET_VALUE');
+  });
+
+  it('omits a rejected model answer from diagnostics when it can echo sensitive input', async () => {
+    const sensitive = { ...target, content: 'Run --api-key SYNTHETIC_EXISTING_SECRET' };
+    const analyzer = { analyze: async () => 'Invalid JSON repeating SYNTHETIC_EXISTING_SECRET' };
+    const error = await analyzeImprovement(analyzer, [sensitive], evidence, signal,
+      [], undefined, { analyzerKind: 'bot-cli' }).catch(error => error);
+    expect(error).toBeInstanceOf(SyntaxError);
+    expect(error).not.toHaveProperty('analyzerOutput');
   });
 
   it('allows --keyword flags in SKILL.md and reports target label + line on real secrets without leaking content', () => {

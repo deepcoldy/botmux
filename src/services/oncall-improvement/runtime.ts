@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { getBot, getBotOpenId, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
@@ -21,7 +21,7 @@ import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
-import { analyzeImprovement, analyzerFor, prepareImprovementTargets, currentBotCliConfigReason, currentBotCliUnavailableReason, type DroppedEdit } from './analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
@@ -120,7 +120,12 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
       return checked('temporarily_unavailable');
     }
   }
+  let historyProbes = 0;
   for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, () => { transient = true; })) {
+    // Directory construction may see more than the historical 24-chat budget;
+    // readiness keeps its own bounded admission work instead.
+    if (historyProbes >= 24) break;
+    historyProbes++;
     try {
       const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
       if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
@@ -133,7 +138,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
 }
 
 type RuntimeDeps = {
-  bot: () => BotConfig; owner: () => string | undefined; groups: () => string[];
+  bot: () => BotConfig; botOpenId?: () => string | undefined; owner: () => string | undefined; groups: () => string[];
   sessions: typeof listSessionsStrict; now: () => number; credential: typeof checkOncallImprovementCredential;
   diagnostics?: typeof oncallAuthorizationDiagnostics;
   exchangeCallback?: typeof handleCallbackUrlDetailed;
@@ -404,7 +409,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
           respond({ status: 'not_due' }); return;
         }
-        const budget = 150_000 + 90_000 * settings.skillPaths.length;
+        const expansion = expansionFor(settings, initial.bot);
+        const batches = settings.skillPaths.length + Number(settings.teamRole) + Number(!!expansion);
+        const budget = 150_000 + ANALYZER_TIMEOUT_MS * batches;
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const check = await permission(initial, signal);
         if (!check.read) { respond({ status: check.readiness.state }); return; }
@@ -457,24 +464,33 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
           // The next automatic window owns the scheduled boundary itself.
           const end = !manual && dueAt !== undefined ? dueAt - 1 : deps.now();
-          const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
-            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
-            read: check.read, protection, signal });
-          if (!valid(epoch, owner)) throw new Error('authority_changed');
-          const dropped: DroppedEdit[] = [];
-          const edits = await analyzeImprovement({
-            analyze: (system, payload, analysisSignal) => {
+          const provider: AnalyzerProvider = {
+            analyze: async (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
-              // This mode follows the Bot's live launch configuration. Eligibility
-              // can change while evidence is collected or during a multi-part review.
-              const provider = settings.analyzer.kind === 'bot-cli'
+              // Follow the Bot's live launch for each model call, including directory selection.
+              const active = settings.analyzer.kind === 'bot-cli'
                 ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
                   if (!valid(epoch, owner)) throw new Error('authority_changed');
                   return deps.bot();
                 }) : analyzer;
-              return provider.analyze(system, payload, analysisSignal);
+              const result = await active.analyze(system, payload, analysisSignal);
+              if (!valid(epoch, owner)) throw new Error('authority_changed');
+              return result;
             },
-          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), settings.reviewPrompt);
+          };
+          if (expansion) prepareImprovementTargets(targets, settings.analyzer.kind);
+          const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
+            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
+            read: check.read, protection, signal,
+            selectExpansionChats: expansion
+              ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
+              : undefined });
+          if (!valid(epoch, owner)) throw new Error('authority_changed');
+          const dropped: DroppedEdit[] = [];
+          const edits = await analyzeImprovement(provider, targets, evidence, signal, dropped,
+            (done, total) => progress({ stage: 'analyzing', done, total }), {
+              reviewPrompt: settings.reviewPrompt, analyzerKind: settings.analyzer.kind,
+            });
           signal.throwIfAborted();
           store.transaction(state => {
             if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
@@ -511,8 +527,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
             if (state.run.state !== 'failed' || manual) return { value: undefined };
-            // bot-cli runs the same native isolated analyzer and emits the same
-            // isolated_cli_* recovery causes (e.g. an expired native login).
+            // Both CLI modes can emit isolated_cli_* recovery causes.
             const nativeIsolatedAnalyzer = settings.analyzer.kind === 'isolated-cli'
               || settings.analyzer.kind === 'bot-cli';
             if (!nativeIsolatedAnalyzer || !failure.startsWith('isolated_cli_')) {
@@ -788,7 +803,7 @@ export function startOncallImprovement(appId: string, dataDir: string) {
   const card = (proposal: ImprovementProposal) =>
     buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', improvementDashboardUrl(appId));
   const runtime = createOncallImprovementRuntime(appId, dataDir, {
-    bot: () => getBot(appId).config, owner: () => getStrictOwnerOpenId(appId),
+    bot: () => getBot(appId).config, botOpenId: () => getBotOpenId(appId), owner: () => getStrictOwnerOpenId(appId),
     groups: () => listOncallChats(appId).map(chat => chat.chatId),
     sessions: listSessionsStrict, now: Date.now, credential: checkOncallImprovementCredential,
     collect: collectImprovementEvidence, analyzer: analyzerFor,
@@ -849,7 +864,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
     projectSkillSelected = allowedCandidates.some(candidate => candidate.scope === 'project' && draft.skillPaths.includes(candidate.path));
   }
   if (draft?.enabled) {
-    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths));
+    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths), draft.analyzer.kind);
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
@@ -880,7 +895,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
       if (skillPaths.length > 12) throw new Error('invalid_skill_path');
       value = { ...draft, skillPaths };
     }
-    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths));
+    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths), value.analyzer.kind);
     if (value) entry.oncallSelfImprovement = value;
     else delete entry.oncallSelfImprovement;
     return { write: true, result: value };
