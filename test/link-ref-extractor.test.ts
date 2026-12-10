@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractHttpUrlSpans, hasExcessiveUnmatchedBrackets } from '../src/services/link-ref-extractor.js';
+import { extractHttpUrlSpans, hasExcessiveLinkLabelWork } from '../src/services/link-ref-extractor.js';
 
 describe('extractHttpUrlSpans', () => {
   it.each([
@@ -55,17 +55,18 @@ describe('extractHttpUrlSpans', () => {
 
   describe('pathological unmatched-bracket guard (#3249)', () => {
     it('uses the unmatched-open boundary', () => {
-      expect(hasExcessiveUnmatchedBrackets('['.repeat(4_000))).toBe(false);
-      expect(hasExcessiveUnmatchedBrackets('['.repeat(4_001))).toBe(true);
+      expect(hasExcessiveLinkLabelWork('['.repeat(4_000))).toBe(false);
+      expect(hasExcessiveLinkLabelWork('['.repeat(4_001))).toBe(true);
     });
 
-    it('does not trip on balanced brackets, however many', () => {
-      expect(hasExcessiveUnmatchedBrackets('['.repeat(4_001) + ']'.repeat(4_001))).toBe(false);
+    it('distinguishes high-work balanced plain brackets from real links', () => {
+      // Balanced but non-link brackets can still make every opener scan far.
+      expect(hasExcessiveLinkLabelWork('['.repeat(4_001) + ']'.repeat(4_001))).toBe(true);
       const longLabels = Array.from({ length: 4_000 }, () => '[x]').join('x'.repeat(240));
-      expect(hasExcessiveUnmatchedBrackets(longLabels)).toBe(false);
+      expect(hasExcessiveLinkLabelWork(longLabels)).toBe(false);
       // Adjacent well-formed links stay balanced even past the raw-open cap.
       const adjacent = Array.from({ length: 4_001 }, (_, i) => `[l${i}](https://example.test/p${i})`).join('');
-      expect(hasExcessiveUnmatchedBrackets(adjacent)).toBe(false);
+      expect(hasExcessiveLinkLabelWork(adjacent)).toBe(false);
     });
 
     it('trips when escaped or code-region ] cancel the close count', () => {
@@ -73,11 +74,11 @@ describe('extractHttpUrlSpans', () => {
       // escaped char, not a close) and by ']' inside code spans/fences.
       const escaped = '['.repeat(349_000) + '\\]'.repeat(349_000) + '](https://example.test/path)';
       expect(escaped.length).toBeLessThan(1024 * 1024);
-      expect(hasExcessiveUnmatchedBrackets(escaped)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(escaped)).toBe(true);
       const codeSpan = '['.repeat(349_000) + '`' + ']'.repeat(349_000) + '`' + '](https://example.test/path)';
-      expect(hasExcessiveUnmatchedBrackets(codeSpan)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(codeSpan)).toBe(true);
       const codeFence = '['.repeat(349_000) + '```\n' + ']'.repeat(349_000) + '\n```\n](https://example.test/path)';
-      expect(hasExcessiveUnmatchedBrackets(codeFence)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(codeFence)).toBe(true);
     });
 
     it('detects unclosed brackets spread below the old density ratio', () => {
@@ -85,20 +86,20 @@ describe('extractHttpUrlSpans', () => {
       // tens of thousands of parseLinkLabel attempts.
       const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
       expect(source.length).toBeGreaterThan(1_000_000);
-      expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
     });
 
     it('keeps precise parsing for large realistic Markdown link lists', () => {
       const prefix = Array.from({ length: 700 }, (_, index) => `[item ${index}](https://example.test/p${index})`).join(' ');
       expect(prefix.length).toBeGreaterThan(16_000);
-      expect(hasExcessiveUnmatchedBrackets(prefix)).toBe(false);
+      expect(hasExcessiveLinkLabelWork(prefix)).toBe(false);
       const source = `${prefix} and **[docs](https://example.test/zzz)**`;
       expect(extractHttpUrlSpans(source).at(-1)?.originalUrl).toBe('https://example.test/zzz');
     });
 
     it('extracts every URL from a very large balanced link list via precise parsing', () => {
       const source = Array.from({ length: 6_000 }, (_, index) => `[l${index}](https://example.test/p${index})`).join(' ');
-      expect(hasExcessiveUnmatchedBrackets(source)).toBe(false);
+      expect(hasExcessiveLinkLabelWork(source)).toBe(false);
       const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
       expect(urls).toHaveLength(6_000);
       expect(urls[0]).toBe('https://example.test/p0');
@@ -122,7 +123,7 @@ describe('extractHttpUrlSpans', () => {
       // but adjacent inline links after them must stay exact and separate.
       const links = Array.from({ length: 5 }, (_, i) => `[l${i}](https://example.test/q${i})`).join('');
       const source = '['.repeat(4_001) + 'x ' + links;
-      expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
       const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
       expect(urls).toEqual(['https://example.test/q0', 'https://example.test/q1', 'https://example.test/q2', 'https://example.test/q3', 'https://example.test/q4']);
     });
@@ -131,19 +132,47 @@ describe('extractHttpUrlSpans', () => {
       // Markdown parses blocks independently; a later block of ']' must not
       // close the earlier block's run of '['.
       const source = '['.repeat(4_001) + '\n\n' + ']'.repeat(4_001) + '](https://example.test/path)';
-      expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
       expect(extractHttpUrlSpans(source).map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
     });
 
     it('treats brackets in indented code and container fences as literal', () => {
       const intro = '](https://example.test/path)';
       const indented = '['.repeat(4_001) + '\n\n    ' + ']'.repeat(4_001) + intro;
-      expect(hasExcessiveUnmatchedBrackets(indented)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(indented)).toBe(true);
       const blockquoteFence = '['.repeat(4_001) + '\n\n> ~~~\n' + ']'.repeat(4_001) + '\n> ~~~\n' + intro;
-      expect(hasExcessiveUnmatchedBrackets(blockquoteFence)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(blockquoteFence)).toBe(true);
       // A normal fenced code block is likewise masked.
       const fence = '['.repeat(4_001) + '\n\n```\n' + ']'.repeat(4_001) + '\n```\n' + intro;
-      expect(hasExcessiveUnmatchedBrackets(fence)).toBe(true);
+      expect(hasExcessiveLinkLabelWork(fence)).toBe(true);
+    });
+
+    it.each([
+      ['heading without a blank line', '['.repeat(4_001) + '\n# ' + ']'.repeat(4_001) + '\n'],
+      ['list without a blank line', '['.repeat(4_001) + '\n- ' + ']'.repeat(4_001) + '\n'],
+      ['blockquote without a blank line', '['.repeat(4_001) + '\n> ' + ']'.repeat(4_001) + '\n'],
+      ['unmatched inline backtick', '`' + '['.repeat(4_001)],
+      ['indented paragraph continuation', 'paragraph\n    ' + '['.repeat(4_001)],
+      ['backtick in a backtick-fence info string', '``` `\n' + '['.repeat(4_001)],
+      ['CR-only block boundaries', '['.repeat(4_001) + '\r\r' + ']'.repeat(4_001) + '\r\r'],
+      ['brackets in an inline HTML attribute', '['.repeat(4_001) + '<span data-x="' + ']'.repeat(4_001) + '">'],
+      ['a fence whose blockquote has ended', '> ```\n\n' + '['.repeat(4_001)],
+      ['a container-prefixed line inside a root fence', '```\n> ```\n```\n' + '['.repeat(4_001)],
+    ])('uses real parser boundaries for %s', (_name, prefix) => {
+      const source = prefix + '[good](https://example.test/path)';
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
+      const spans = extractHttpUrlSpans(source);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
+      for (const span of spans) expect(source.slice(span.start, span.end)).toBe(span.originalUrl);
+    });
+
+    it('bounds cumulative scan work across individually sub-threshold blocks', () => {
+      const source = Array.from({ length: 130 }, () => '['.repeat(4_000)).join('\n\n')
+        + '\n\n[good](https://example.test/path)';
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
+      const spans = extractHttpUrlSpans(source);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
+      for (const span of spans) expect(source.slice(span.start, span.end)).toBe(span.originalUrl);
     });
 
     it('does not truncate a literal ")[" URL at the threshold', () => {

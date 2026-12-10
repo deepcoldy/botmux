@@ -121,9 +121,17 @@ MARKDOWN.inline.ruler.at('image', trackInlineDestinations(markdownImage, 1));
 function lineStarts(text: string): number[] {
   const starts = [0];
   for (let index = 0; index < text.length; index += 1) {
-    if (text[index] === '\n') starts.push(index + 1);
+    if (text[index] !== '\n' && text[index] !== '\r') continue;
+    if (text[index] === '\r' && text[index + 1] === '\n') index += 1;
+    starts.push(index + 1);
   }
   return starts;
+}
+
+// markdown-it 的 normalize 把 CR/CRLF 变为 LF、NUL 变为 U+FFFD。原始行内的
+// 其它 UTF-16 偏移保持不变；行号映射因此可同时覆盖三种换行。
+function normalizeRawLine(raw: string): string {
+  return raw.replace(/\r\n|[\r\n]$/, '').replace(/\0/g, '�');
 }
 
 function lineAt(starts: readonly number[], offset: number): number {
@@ -137,144 +145,126 @@ function lineAt(starts: readonly number[], offset: number): number {
   return low - 1;
 }
 
-// markdown-it 的链接规则会对每个 "[" 调 parseLinkLabel 向前扫描标签；二次方
-// 只来自大量「没有真实闭合 ]」的 "["（每个都扫到文末）。这里在线性扫描中按
-// Markdown block 范围维护未闭合 "[" 栈，并跳过反斜杠转义与行内/围栏代码区；
-// 某个 block 内未闭合 opener 超过阈值时，把这些 "[" 做 1:1 中性化（替换为等长
-// 全角字符，偏移不变），随后仍走原精确解析器。这样：
-// - 跨空行的净额抵消不会漏判（block 独立结算）；
-// - 转义 "\]"、缩进/围栏/容器内代码的 "]" 不闭合标签、也不会抵消；
-// - 平衡的 4001 个相邻链接未闭合数为 0，完全不改动、继续精确解析；
-// - 不再使用有损通用回退或猜测的 " )[" 边界，因此不会合并相邻 URL，也不会
-//   误切合法的字面量 " )[literal]"。
-// 在 1MiB 输入下，4000 个尽量散开的未闭合 "[" 实测最坏约 150ms。
-const INLINE_PARSE_MAX_UNMATCHED_BRACKETS = 4_000;
+// parseLinkLabel 的高代价与每个 opener 到闭合位置（或 inline block 末尾）的
+// 扫描距离成正比。只数最终未闭合数并不足够：大量平衡的普通括号同样会远距离
+// 扫描。这里复用 markdown-it 的真实 block 边界，并用禁用 link/image 的独立
+// inline lexer 跳过转义、代码、HTML 等原子 token；只有匹配闭合后紧跟 '(' 的
+// 真实内联链接候选受到保护。其余 opener 按扫描距离计入整文档累计预算，超预算
+// 时做等长中性化，随后仍走原精确解析与原文 offset 映射。
+const INLINE_LABEL_SCAN_WORK_BUDGET = 8_002_000; // 4000 个连续未闭合 opener 的总扫描距离
 const NEUTRAL_OPEN_BRACKET = '［'; // U+FF3B，单个 UTF-16 码元，非 ASCII 链接括号
 
-function fenceInfo(line: string): { char: string; run: number } | null {
-  let s = line.replace(/^ {0,3}/, '');
-  // Strip up to a few container prefixes (blockquote markers / list markers).
-  for (let depth = 0; depth < 4; depth += 1) {
-    const prefix = /^(?:>[ ]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(s);
-    if (!prefix) break;
-    s = s.slice(prefix[0]!.length).replace(/^ {0,3}/, '');
-  }
-  const fence = /^(`{3,}|~{3,})/.exec(s);
-  return fence ? { char: fence[1]![0]!, run: fence[1]!.length } : null;
+const BLOCK_ONLY = new MarkdownIt();
+BLOCK_ONLY.core.ruler.enableOnly(['normalize', 'block']);
+const INLINE_LEXER = new MarkdownIt();
+// skipToken 在 link/image 中也会调用 parseLinkLabel。分析阶段禁用二者，
+// 让 '[' 只推进一个字符；其余 token 仍由 markdown-it 自己的规则识别。
+INLINE_LEXER.inline.ruler.disable(['link', 'image']);
+
+interface MatchedBracketWork {
+  offset: number;
+  work: number;
+}
+interface InlineLabelWork {
+  content: string;
+  totalWork: number;
+  matched: MatchedBracketWork[];
+  unmatched: number[];
 }
 
-function isClosingFence(line: string, char: string, run: number): boolean {
-  let s = line.replace(/^ {0,3}/, '');
-  for (let depth = 0; depth < 4; depth += 1) {
-    const prefix = /^(?:>[ ]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(s);
-    if (!prefix) break;
-    s = s.slice(prefix[0]!.length).replace(/^ {0,3}/, '');
-  }
-  const fence = /^(`{3,}|~{3,})[ \t]*$/.exec(s);
-  return Boolean(fence && fence[1]![0] === char && fence[1]!.length >= run);
-}
-
-// Returns a same-length copy with pathological unclosed '[' neutralized, or null
-// when the input is within the safe workload (caller then parses the original).
-function neutralizePathologicalOpeners(text: string): string | null {
-  let rawOpens = 0;
-  for (let i = 0; i < text.length; i += 1) if (text[i] === '[') rawOpens += 1;
-  if (rawOpens <= INLINE_PARSE_MAX_UNMATCHED_BRACKETS) return null;
-
-  const lines = text.split('\n');
-  const lineStart: number[] = [0];
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === '\n') lineStart.push(i + 1);
-  }
-
-  const neutralizeOffsets = new Set<number>();
-  let blockStack: number[] = [];
-  let fence: { char: string; run: number } | null = null;
-  // Open backtick-run length of an inline code span that may cross soft lines.
-  let codeTick = 0;
-
-  const flushBlock = () => {
-    if (blockStack.length > INLINE_PARSE_MAX_UNMATCHED_BRACKETS) {
-      for (const offset of blockStack) neutralizeOffsets.add(offset);
-    }
-    blockStack = [];
-    codeTick = 0; // a blank line ends the block and any unclosed code span
-  };
-
-  for (let li = 0; li < lines.length; li += 1) {
-    const rawLine = lines[li]!;
-    const start = lineStart[li]!;
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-
-    if (fence) {
-      if (isClosingFence(line, fence.char, fence.run)) fence = null;
-      continue; // fence content is literal code
-    }
-    if (line.trim().length === 0) {
-      flushBlock();
-      continue;
-    }
-    // A line-start fence only opens a block fence when we are not inside a
-    // cross-line inline code span (whose closing run may sit at line start).
-    if (codeTick === 0) {
-      const opening = fenceInfo(line);
-      if (opening) {
-        fence = opening;
-        flushBlock();
-        continue;
+function analyzeInlineLabelWork(content: string): InlineLabelWork {
+  const state = new INLINE_LEXER.inline.State(content, INLINE_LEXER, {}, []);
+  const matched: MatchedBracketWork[] = [];
+  const stack: number[] = [];
+  let totalWork = 0;
+  while (state.pos < content.length) {
+    const position = state.pos;
+    const char = content[position]!;
+    if (char === '[') stack.push(position);
+    else if (char === ']' && stack.length > 0) {
+      const offset = stack.pop()!;
+      // 真实内联链接/图片候选保留精确解析；普通闭合括号和未闭合 opener
+      // 才计入可中性化的高代价工作。
+      if (content[position + 1] !== '(') {
+        const work = position - offset;
+        matched.push({ offset, work });
+        totalWork += work;
       }
-      // Indented code line (4 spaces / tab). Brackets here are literal; skip the
-      // line without popping the block stack (safe direction: keeps real openers
-      // unmatched rather than letting code ']' cancel them).
-      if (/^(?: {4}|\t)/.test(line)) continue;
     }
-
-    for (let c = 0; c < line.length; c += 1) {
-      const ch = line[c]!;
-      if (ch === '`') {
-        let run = 1;
-        while (c + run < line.length && line[c + run] === '`') run += 1;
-        if (codeTick === 0) codeTick = run;
-        else if (run === codeTick) codeTick = 0;
-        c += run - 1;
-        continue;
-      }
-      if (codeTick > 0) continue;
-      if (ch === '\\' && c + 1 < line.length) { c += 1; continue; }
-      const offset = start + c;
-      if (ch === '[') blockStack.push(offset);
-      else if (ch === ']' && blockStack.length > 0) blockStack.pop();
-    }
+    INLINE_LEXER.inline.skipToken(state);
   }
-  flushBlock();
-
-  if (neutralizeOffsets.size === 0) return null;
-  const chars = text.split('');
-  for (const offset of neutralizeOffsets) chars[offset] = NEUTRAL_OPEN_BRACKET;
-  return chars.join('');
+  for (const offset of stack) totalWork += content.length - offset;
+  return { content, totalWork, matched, unmatched: stack };
 }
 
-export function hasExcessiveUnmatchedBrackets(text: string): boolean {
-  return neutralizePathologicalOpeners(text) !== null;
+function analyzeBlockTokens(tokens: readonly { type: string; content: string }[]): {
+  analyses: (InlineLabelWork | null)[];
+  totalWork: number;
+} {
+  let totalWork = 0;
+  const analyses = tokens.map((token) => {
+    if (token.type !== 'inline') return null;
+    const analysis = analyzeInlineLabelWork(token.content);
+    totalWork += analysis.totalWork;
+    return analysis;
+  });
+  return { analyses, totalWork };
+}
+
+// 超预算时优先去掉未闭合 opener（其位置递增，等价于扫描距离递减），再处理
+// 已闭合但非链接的长距离括号。真实链接候选不进入这两个集合。
+function neutralizeInlineContents(tokens: readonly { type: string; content: string }[]): (string | null)[] {
+  const { analyses, totalWork } = analyzeBlockTokens(tokens);
+  const neutralized: (string | null)[] = analyses.map(() => null);
+  if (totalWork <= INLINE_LABEL_SCAN_WORK_BUDGET) return neutralized;
+
+  let remaining = totalWork;
+  for (let index = 0; index < analyses.length && remaining > INLINE_LABEL_SCAN_WORK_BUDGET; index += 1) {
+    const analysis = analyses[index];
+    if (!analysis || analysis.totalWork === 0) continue;
+    let chars: string[] | undefined;
+    const neutralize = (offset: number, work: number) => {
+      chars ??= analysis.content.split('');
+      chars[offset] = NEUTRAL_OPEN_BRACKET;
+      remaining -= work;
+    };
+    for (const offset of analysis.unmatched) {
+      if (remaining <= INLINE_LABEL_SCAN_WORK_BUDGET) break;
+      neutralize(offset, analysis.content.length - offset);
+    }
+    if (remaining > INLINE_LABEL_SCAN_WORK_BUDGET) {
+      analysis.matched.sort((left, right) => right.work - left.work);
+      for (const { offset, work } of analysis.matched) {
+        if (remaining <= INLINE_LABEL_SCAN_WORK_BUDGET) break;
+        neutralize(offset, work);
+      }
+    }
+    if (chars) neutralized[index] = chars.join('');
+  }
+  return neutralized;
+}
+
+export function hasExcessiveLinkLabelWork(text: string): boolean {
+  const tokens = BLOCK_ONLY.parse(text, {});
+  return analyzeBlockTokens(tokens).totalWork > INLINE_LABEL_SCAN_WORK_BUDGET;
 }
 
 function inlineLinkDestinations(text: string): { ends: Map<number, number>; boundaries: number[] } {
   const ends = new Map<number, number>();
   const boundaries = new Set<number>();
   if (!text.includes('](')) return { ends, boundaries: [] };
-  // Neutralize pathological unclosed openers (same length/offsets) so the
-  // precise parser below stays linear; balanced links are untouched.
-  const neutralized = neutralizePathologicalOpeners(text);
-  if (neutralized !== null) text = neutralized;
   const rawStarts = lineStarts(text);
   const env = {};
+  const tokens = BLOCK_ONLY.parse(text, env);
+  const neutralized = neutralizeInlineContents(tokens);
   let row: { text: string; offsets: number[]; cursor: number } | undefined;
-  // Use actual block-inline regions: links cannot cross paragraphs or execute
-  // inside code blocks. Map normalized inline offsets back to untouched bytes.
-  for (const token of MARKDOWN.parse(text, env)) {
+  // Block-only parse 已做与正常 parse 相同的 normalize 和真实 block 分割；
+  // 这里只执行原 core inline 阶段，不再让 block parser 重跑全文。
+  for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex += 1) {
+    const token = tokens[tokenIndex]!;
     if (token.type === 'tr_open' && token.map) {
       const start = rawStarts[token.map[0]]!;
-      const raw = text.slice(start, rawStarts[token.map[0] + 1] ?? text.length).replace(/\r?\n$/, '');
+      const raw = normalizeRawLine(text.slice(start, rawStarts[token.map[0] + 1] ?? text.length));
       row = { text: '', offsets: [], cursor: 0 };
       for (let index = 0; index < raw.length; index += 1) {
         // The table block rule removes the backslash from escaped pipes in cells.
@@ -293,7 +283,8 @@ function inlineLinkDestinations(text: string): { ends: Map<number, number>; boun
       row.cursor = match + token.content.length;
     }
     const destinations: MarkdownDestination[] = [];
-    MARKDOWN.inline.parse(token.content, MARKDOWN, { ...env, sourceText: token.content, destinations }, []);
+    const parsedContent = neutralized[tokenIndex] ?? token.content;
+    MARKDOWN.inline.parse(parsedContent, MARKDOWN, { ...env, sourceText: parsedContent, destinations }, []);
     if (destinations.length === 0) continue;
     const inlineStarts = lineStarts(token.content);
     const lineBases = new Map<number, number | undefined>();
@@ -306,7 +297,7 @@ function inlineLinkDestinations(text: string): { ends: Map<number, number>; boun
       }
       const rawStart = rawStarts[token.map![0] + line];
       if (rawStart === undefined) return undefined;
-      const rawLine = text.slice(rawStart, rawStarts[token.map![0] + line + 1] ?? text.length).replace(/\r?\n$/, '');
+      const rawLine = normalizeRawLine(text.slice(rawStart, rawStarts[token.map![0] + line + 1] ?? text.length));
       const inlineStart = inlineStarts[line]!;
       const inlineLine = token.content.slice(inlineStart, inlineStarts[line + 1] ?? token.content.length).replace(/\n$/, '');
       const trimmed = inlineLine.trimStart();
