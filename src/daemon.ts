@@ -43394,6 +43394,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     larkAppId: cfg.larkAppId,
     dataDir: config.session.dataDir,
     getConfig: () => getBot(cfg.larkAppId).config.superAgent,
+    isOwnerOpenId: openId => !!openId && getDashboardAdminOpenIds(cfg.larkAppId).includes(openId),
     sendText: (chatId, text, uuid) => sendMessage(cfg.larkAppId, chatId, text, 'text', uuid),
     sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
     getBrand: () => getBotBrand(cfg.larkAppId),

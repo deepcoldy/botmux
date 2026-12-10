@@ -10,6 +10,7 @@
  */
 import {
   SUPERAGENT_LIMITS,
+  isExternalAllChatsGroup,
   isGlobalRouterSurface,
   isSuperAgentSubscriptionKind,
   isTicketActiveStatus,
@@ -74,6 +75,8 @@ export interface SuperAgentCliCaller {
   scope?: 'thread' | 'chat';
   rootMessageId?: string;
   ownerOpenId?: string;
+  /** 本轮实际触发者（用于 all_chats 外部群防非 Owner 调用管理 CLI）。 */
+  callerOpenId?: string;
   workingDir?: string;
 }
 
@@ -81,6 +84,8 @@ export interface SuperAgentServiceDeps {
   larkAppId: string;
   dataDir: string;
   getConfig: () => SuperAgentConfig | undefined;
+  /** 判定某个 open_id 是否为当前 Bot 的权威 Owner/Admin（`all_chats` 外部群隔离闸）。 */
+  isOwnerOpenId?: (openId: string | undefined) => boolean;
   /** 在指定群/私聊发一条文本消息，返回飞书 messageId（om_...）。 */
   sendText: (chatId: string, text: string, uuid?: string) => Promise<string>;
   /** 在指定群/私聊发一条飞书 JSON 2.0 卡片消息（可选，失败时回退 sendText）。 */
@@ -159,6 +164,8 @@ export interface SuperAgentService {
     chatType?: 'group' | 'p2p';
     scope?: 'thread' | 'chat';
     rootMessageId?: string;
+    senderOpenId?: string;
+    isOwner?: boolean;
   }): string;
   /** 处理 `botmux superagent ...` 会话内 CLI 请求。 */
   handleCli(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>>;
@@ -275,9 +282,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
     const db = getStore();
     const ts = message.now ?? now();
+    const senderIsOwner = message.senderIsOwner ?? (deps.isOwnerOpenId ? deps.isOwnerOpenId(message.senderOpenId) : false);
     const decision = decideSuperAgentInboundRoute({
       config: cfg,
-      message: { ...message, now: ts },
+      message: { ...message, senderIsOwner, now: ts },
       lookup: {
         getRoutingEvent: (appId, msgId) => db.getRoutingEvent(appId, msgId),
         getTicket: (appId, ticketId) => db.getTicket(appId, ticketId),
@@ -353,7 +361,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           now: now(),
         });
         // 将用户自己的这条全局消息也登记为 anchor_msg，方便用户后续直接引用自己的消息继续链式直通
-        if (isGlobalRouterSurface(cfg, message.chatId, message.chatType)) {
+        if (isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner })) {
           db.subscribe(deps.larkAppId, fresh.ticketId, 'anchor_msg', message.chatId, message.messageId, now());
         }
         deliveredTickets.push(fresh);
@@ -394,7 +402,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       && deliveredTickets[0].workerChatId === message.chatId
       && deliveredTickets[0].workerThreadRoot === message.rootId,
     );
-    if (isGlobalRouterSurface(cfg, message.chatId, message.chatType) && !typedDirectlyInsideSubThread) {
+    if (isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner }) && !typedDirectlyInsideSubThread) {
       const ticketLabel = deliveredTickets.map(t => `${t.ticketId}（${t.title}）`).join('、');
       const partialNote = errors.length > 0 ? `\n⚠️ 部分投递失败：${errors.join('；')}` : '';
       receiptMessageId = await deps
@@ -424,6 +432,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     chatType?: 'group' | 'p2p';
     scope?: 'thread' | 'chat';
     rootMessageId?: string;
+    senderOpenId?: string;
+    isOwner?: boolean;
   }): string {
     const cfg = deps.getConfig();
     // 1. 先检查当前会话是否是某个已绑定的 Worker 子 Thread（即便本 bot 未开启 Router 模式，也可能是跨 Bot 的 Worker）
@@ -439,8 +449,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
     }
 
-    // 2. 再检查是否是本 Bot 的 Global Router 入口面
-    if (!isGlobalRouterSurface(cfg, input.chatId, input.chatType)) return '';
+    // 2. 再检查是否是本 Bot 的 Global Router 入口面（all_chats 外部群严格校验 isOwner 防私有工单泄露）
+    const isOwner = input.isOwner ?? (deps.isOwnerOpenId ? deps.isOwnerOpenId(input.senderOpenId) : false);
+    if (!isGlobalRouterSurface(cfg, input.chatId, input.chatType, { isOwner })) return '';
     // 若当前在全局群里的独立子 Thread（即已派出的子话题），不应同时当成全局 Router
     if (input.scope === 'thread' && input.rootMessageId) {
       try {
@@ -802,7 +813,28 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     };
   }
 
+  function assertExternalGroupOwnerGate(caller: SuperAgentCliCaller, action: SuperAgentCliRequest['action']): void {
+    const cfg = deps.getConfig();
+    if (!isExternalAllChatsGroup(cfg, caller.chatId, caller.chatType)) return;
+    // 子 Worker 自身在外部群里跑 relay / handback 时按 Worker 归属鉴权，不拦在这里
+    if ((action === 'relay' || action === 'handback') && caller.scope === 'thread' && caller.rootMessageId) {
+      return;
+    }
+    const actorOpenId = caller.callerOpenId ?? caller.ownerOpenId;
+    const ok = deps.isOwnerOpenId ? deps.isOwnerOpenId(actorOpenId) : false;
+    if (!ok) {
+      throw new SuperAgentError(
+        403,
+        'superagent_owner_required',
+        '在非白名单外部群使用 Super-Agent 全局路由能力仅限 Bot Owner 本人。',
+      );
+    }
+  }
+
   async function handleCli(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>> {
+    if (req.action !== 'guide') {
+      assertExternalGroupOwnerGate(caller, req.action);
+    }
     switch (req.action) {
       case 'guide':
         return { action: 'guide', guide: SUPERAGENT_GUIDE_TEXT };

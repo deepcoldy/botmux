@@ -52,11 +52,23 @@ const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
 const MSG_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const TICKET_ID_RE = /^T-([1-9][0-9]*)$/;
 
+export const SUPERAGENT_GLOBAL_SCOPES = ['allowlist', 'all_chats'] as const;
+export type SuperAgentGlobalScope = typeof SUPERAGENT_GLOBAL_SCOPES[number];
+
 export interface SuperAgentConfig {
   /** 总开关，缺省或非 true 彻底关闭（对现有 bot 零行为变化）。 */
   enabled: boolean;
+  /**
+   * 全局 Router 入口范围：
+   *   - `'allowlist'`（默认）：仅私聊（受 `includeDm` 控制）+ `globalChatIds` 白名单群；
+   *   - `'all_chats'`：任意群都可作为全局 Router 入口，但在非白名单外部群里**严格仅对 Bot Owner 生效**
+   *     （非 Owner 发言既不触发直通、也不注入私有工单表、也不允许调用管理 CLI，防跨群信息串漏）。
+   */
+  globalScope?: SuperAgentGlobalScope;
   /** 作为全局 Router 入口的飞书群列表（oc_...）。 */
   globalChatIds?: string[];
+  /** 显式排除的群列表（oc_...），即使在 `all_chats` 模式下也绝不进入全局 Router。 */
+  excludedChatIds?: string[];
   /** 私聊（p2p）是否作为全局 Router 入口；开启 superAgent 时默认 true。 */
   includeDm?: boolean;
   /** 新建子 Agent Thread 的默认承载群（oc_...）；未配时落在当前群或全局群子话题。 */
@@ -231,16 +243,45 @@ export function parseExplicitTicketTag(text: string): { ticketId: string; stripp
   return { ticketId: `T-${seq}`, strippedText: rest };
 }
 
-/** 判定当前聊天是否为该 Bot 的全局 Router 入口面。 */
+/**
+ * 判定当前聊天是否为该 Bot 的全局 Router 入口面。
+ *
+ * 安全不变量：
+ * - `excludedChatIds` 优先级最高，命中即永不进入全局 Router；
+ * - `globalScope === 'all_chats'` 时，非 `globalChatIds` 白名单的外部群**必须满足 `opts.isOwner === true`**
+ *   （fail-closed），防止非 Owner 在外部业务群触发直通或窥探 Owner 私有工单表。
+ */
 export function isGlobalRouterSurface(
   config: SuperAgentConfig | undefined,
   chatId: string | undefined,
   chatType: 'group' | 'p2p' | undefined,
+  opts?: { isOwner?: boolean },
 ): boolean {
   if (config?.enabled !== true) return false;
+  if (chatId && Array.isArray(config.excludedChatIds) && config.excludedChatIds.includes(chatId)) {
+    return false;
+  }
   if (chatType === 'p2p') return config.includeDm !== false;
   if (!chatId) return false;
-  return Array.isArray(config.globalChatIds) && config.globalChatIds.includes(chatId);
+  if (Array.isArray(config.globalChatIds) && config.globalChatIds.includes(chatId)) {
+    return true;
+  }
+  if (config.globalScope === 'all_chats') {
+    return opts?.isOwner === true;
+  }
+  return false;
+}
+
+/** 当前群是否属于 `all_chats` 泛化覆盖到的外部群（不在显式 `globalChatIds` 中且非私聊）。 */
+export function isExternalAllChatsGroup(
+  config: SuperAgentConfig | undefined,
+  chatId: string | undefined,
+  chatType: 'group' | 'p2p' | undefined,
+): boolean {
+  if (config?.enabled !== true || config.globalScope !== 'all_chats') return false;
+  if (chatType === 'p2p' || !chatId) return false;
+  if (Array.isArray(config.excludedChatIds) && config.excludedChatIds.includes(chatId)) return false;
+  return !(Array.isArray(config.globalChatIds) && config.globalChatIds.includes(chatId));
 }
 
 export type NormalizeSuperAgentConfigResult =
@@ -262,6 +303,14 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
   if (obj.enabled !== true) return { ok: true, value: null };
 
+  let globalScope: SuperAgentGlobalScope = 'allowlist';
+  if (obj.globalScope !== undefined) {
+    if (obj.globalScope !== 'allowlist' && obj.globalScope !== 'all_chats') {
+      return { ok: false, reason: 'globalScope 必须是 allowlist 或 all_chats' };
+    }
+    globalScope = obj.globalScope;
+  }
+
   let globalChatIds: string[] | undefined;
   if (obj.globalChatIds !== undefined) {
     if (!Array.isArray(obj.globalChatIds)) {
@@ -280,6 +329,24 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
     if (dedup.size > 0) globalChatIds = [...dedup];
   }
 
+  let excludedChatIds: string[] | undefined;
+  if (obj.excludedChatIds !== undefined) {
+    if (!Array.isArray(obj.excludedChatIds)) {
+      return { ok: false, reason: 'excludedChatIds 必须是群 ID 数组' };
+    }
+    const dedup = new Set<string>();
+    for (const item of obj.excludedChatIds) {
+      if (!isValidChatId(item)) {
+        return { ok: false, reason: `excludedChatIds 包含非法群 ID：${String(item)}` };
+      }
+      dedup.add(item.trim());
+    }
+    if (dedup.size > SUPERAGENT_LIMITS.maxGlobalChats) {
+      return { ok: false, reason: `excludedChatIds 最多配置 ${SUPERAGENT_LIMITS.maxGlobalChats} 个群` };
+    }
+    if (dedup.size > 0) excludedChatIds = [...dedup];
+  }
+
   let includeDm = true;
   if (obj.includeDm !== undefined) {
     if (typeof obj.includeDm !== 'boolean') {
@@ -288,8 +355,8 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
     includeDm = obj.includeDm;
   }
 
-  if (!includeDm && (!globalChatIds || globalChatIds.length === 0)) {
-    return { ok: false, reason: 'includeDm 为 false 时必须至少配置一个 globalChatIds' };
+  if (globalScope === 'allowlist' && !includeDm && (!globalChatIds || globalChatIds.length === 0)) {
+    return { ok: false, reason: 'includeDm 为 false 且 globalScope=allowlist 时必须至少配置一个 globalChatIds' };
   }
 
   let defaultWorkerChatId: string | undefined;
@@ -372,7 +439,9 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
     ok: true,
     value: {
       enabled: true,
+      globalScope,
       ...(globalChatIds ? { globalChatIds } : {}),
+      ...(excludedChatIds ? { excludedChatIds } : {}),
       includeDm,
       ...(defaultWorkerChatId ? { defaultWorkerChatId } : {}),
       ...(defaultWorkerAppId ? { defaultWorkerAppId } : {}),

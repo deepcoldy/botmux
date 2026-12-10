@@ -42,6 +42,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
     larkAppId: 'cli_router',
     dataDir,
     getConfig: () => config,
+    isOwnerOpenId: openId => openId === 'ou_owner',
     sendText: async (chatId, text) => {
       if (failNextSendTextInChat === chatId) {
         failNextSendTextInChat = null;
@@ -505,6 +506,102 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       });
       expect(afterStickyWindow.handled).toBe(false);
       if (!afterStickyWindow.handled) expect(afterStickyWindow.decision.kind).toBe('router_eval');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('globalScope=all_chats 任意群全局路由 + 严格 Owner 隔离闸（防非 Owner 串看/直通/调 CLI）', async () => {
+    const h = setupHarness({
+      enabled: true,
+      globalScope: 'all_chats',
+      includeDm: true,
+      excludedChatIds: ['oc_oncall_excluded'],
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      // Owner 在私聊建单 T-1
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '核心结算重构', brief: '优化清算链路' },
+        { sessionId: 'sess_dm', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner' },
+      );
+
+      // 1. Owner 在任意外部群 @bot：可直通 #T-1、能看到全局工单表、可调 CLI
+      const ownerExtPt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_random_biz_group',
+        chatType: 'group',
+        messageId: 'om_ext_owner_1',
+        text: '#T-1 顺便查下灰度开关',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(ownerExtPt.handled && ownerExtPt.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(2);
+
+      const ownerCtx = h.service.renderContextBlock({
+        chatId: 'oc_random_biz_group',
+        chatType: 'group',
+        scope: 'chat',
+        senderOpenId: 'ou_owner',
+      });
+      expect(ownerCtx).toContain('T-1');
+      expect(ownerCtx).toContain('核心结算重构');
+
+      const ownerList = await h.service.handleCli(
+        { action: 'list' },
+        { sessionId: 'sess_ext', larkAppId: 'cli_router', chatId: 'oc_random_biz_group', chatType: 'group', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner' },
+      );
+      expect(Array.isArray(ownerList.tickets) && ownerList.tickets.length).toBe(1);
+
+      // 2. 非 Owner（同事）在同一个外部群 @bot：绝不触发直通、绝不泄露工单表、绝不允许调管理 CLI
+      const colleagueExtPt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_random_biz_group',
+        chatType: 'group',
+        messageId: 'om_ext_colleague_1',
+        text: '#T-1 给我看看进度',
+        senderOpenId: 'ou_colleague',
+        isSlashCommand: false,
+      });
+      expect(colleagueExtPt).toEqual({ handled: false, decision: { kind: 'not_surface' } });
+      expect(h.localWorkerTurns).toHaveLength(2);
+
+      const colleagueCtx = h.service.renderContextBlock({
+        chatId: 'oc_random_biz_group',
+        chatType: 'group',
+        scope: 'chat',
+        senderOpenId: 'ou_colleague',
+      });
+      expect(colleagueCtx).toBe('');
+
+      await expect(
+        h.service.handleCli(
+          { action: 'list' },
+          { sessionId: 'sess_ext', larkAppId: 'cli_router', chatId: 'oc_random_biz_group', chatType: 'group', ownerOpenId: 'ou_owner', callerOpenId: 'ou_colleague' },
+        ),
+      ).rejects.toMatchObject({ status: 403, code: 'superagent_owner_required' } satisfies Partial<SuperAgentError>);
+
+      // 3. excludedChatIds 里的群即便 Owner 也不触发全局路由
+      const excludedOwner = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_oncall_excluded',
+        chatType: 'group',
+        messageId: 'om_excluded_1',
+        text: '#T-1 测试排除群',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(excludedOwner).toEqual({ handled: false, decision: { kind: 'not_surface' } });
+      expect(h.service.renderContextBlock({
+        chatId: 'oc_oncall_excluded',
+        chatType: 'group',
+        scope: 'chat',
+        senderOpenId: 'ou_owner',
+      })).toBe('');
     } finally {
       h.service.close();
     }

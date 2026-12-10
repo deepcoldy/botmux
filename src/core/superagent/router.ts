@@ -35,6 +35,8 @@ export interface SuperAgentInboundMessage {
   text: string;
   senderOpenId?: string;
   senderName?: string;
+  /** 发送者是否为本 Bot 的权威 Owner/Admin（`globalScope === 'all_chats'` 外部群安全闸）。 */
+  senderIsOwner?: boolean;
   isSlashCommand: boolean;
   /** 已经由 Super-Agent 转发/合成的内部回合标记，防止重入死循环。 */
   isSuperAgentSynthetic?: boolean;
@@ -113,7 +115,9 @@ export function decideSuperAgentInboundRoute(input: {
     return { kind: 'duplicate', event: existing };
   }
 
-  const onGlobalSurface = isGlobalRouterSurface(config, message.chatId, message.chatType);
+  const onGlobalSurface = isGlobalRouterSurface(config, message.chatId, message.chatType, {
+    isOwner: message.senderIsOwner === true,
+  });
 
   // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效，避免干扰普通子群讨论）
   if (onGlobalSurface) {

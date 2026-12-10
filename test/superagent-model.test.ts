@@ -26,6 +26,7 @@ describe('superagent model & config normalization', () => {
     if (!res.ok) return;
     expect(res.value).toEqual({
       enabled: true,
+      globalScope: 'allowlist',
       globalChatIds: ['oc_hub_1', 'oc_hub_2'],
       includeDm: true,
       defaultWorkerChatId: 'oc_workers',
@@ -35,6 +36,22 @@ describe('superagent model & config normalization', () => {
       maxHandbacksPerMessage: 2,
       stickySingleActiveWindowMs: 0,
     });
+  });
+
+  it('支持 globalScope=all_chats 与 excludedChatIds，并拒绝非法 globalScope', () => {
+    const res = normalizeSuperAgentConfig({
+      enabled: true,
+      globalScope: 'all_chats',
+      includeDm: false,
+      excludedChatIds: ['oc_oncall_1', 'oc_oncall_1'],
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value?.globalScope).toBe('all_chats');
+    expect(res.value?.includeDm).toBe(false);
+    expect(res.value?.excludedChatIds).toEqual(['oc_oncall_1']);
+    expect(normalizeSuperAgentConfig({ enabled: true, globalScope: 'everyone' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, excludedChatIds: ['bad'] }).ok).toBe(false);
   });
 
   it('非法配置 fail-closed 拒绝（includeDm=false 且无群 / 非法 ID / 越界数值）', () => {
@@ -47,13 +64,26 @@ describe('superagent model & config normalization', () => {
     expect(normalizeSuperAgentConfig({ enabled: true, stickySingleActiveWindowMs: -1 }).ok).toBe(false);
   });
 
-  it('isGlobalRouterSurface 准确区分 DM 与配置的全局群', () => {
-    const cfg = { enabled: true, includeDm: true, globalChatIds: ['oc_global'] };
+  it('isGlobalRouterSurface 准确区分 DM、白名单群、all_chats 外部群 Owner 闸与 excludedChatIds', () => {
+    const cfg = { enabled: true, globalScope: 'allowlist' as const, includeDm: true, globalChatIds: ['oc_global'] };
     expect(isGlobalRouterSurface(cfg, 'oc_dm_1', 'p2p')).toBe(true);
     expect(isGlobalRouterSurface(cfg, 'oc_global', 'group')).toBe(true);
-    expect(isGlobalRouterSurface(cfg, 'oc_other_group', 'group')).toBe(false);
+    expect(isGlobalRouterSurface(cfg, 'oc_other_group', 'group', { isOwner: true })).toBe(false);
     expect(isGlobalRouterSurface({ enabled: true, includeDm: false, globalChatIds: ['oc_global'] }, 'oc_dm_1', 'p2p')).toBe(false);
     expect(isGlobalRouterSurface(undefined, 'oc_dm_1', 'p2p')).toBe(false);
+
+    const allChatsCfg = {
+      enabled: true,
+      globalScope: 'all_chats' as const,
+      includeDm: true,
+      excludedChatIds: ['oc_excluded'],
+    };
+    // all_chats 外部群：仅 Owner 生效，非 Owner 与缺省均为 false（fail-closed）
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_any_group', 'group', { isOwner: true })).toBe(true);
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_any_group', 'group', { isOwner: false })).toBe(false);
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_any_group', 'group')).toBe(false);
+    // excludedChatIds 即便 Owner 也不生效
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_excluded', 'group', { isOwner: true })).toBe(false);
   });
 
   it('parseExplicitTicketTag 支持 #T-N / #TN / [T-N] / T-N: 并拒绝空正文与代码块', () => {

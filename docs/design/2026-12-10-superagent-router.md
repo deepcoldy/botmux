@@ -24,8 +24,10 @@
 
 常用字段：
 - `enabled`：总开关（默认关）
+- `globalScope`：`allowlist`（默认，仅私聊 + `globalChatIds`）或 `all_chats`（任意群均支持接入全局 Router；非白名单外部群**严格仅对 Bot Owner 生效**，非 Owner 发言不直通、不注入私有工单表、不允许调用管理 CLI）
 - `includeDm`：私聊是否作为全局 Router 入口（开启时默认 `true`）
-- `globalChatIds`：额外的全局 Router 群列表（`oc_...`）
+- `globalChatIds`：显式配置的全局 Router 群列表（`oc_...`）
+- `excludedChatIds`：显式排除的群列表（`oc_...`），即使 `all_chats` 模式下也不进入全局 Router
 - `defaultWorkerChatId`：子 Agent Thread 的默认承载群（未配时落在当前群/入口）
 - `defaultWorkerAppId`：默认执行 Worker Bot（未配时用本 Bot 隔离 thread 会话；配为其他 Bot 时走本机 host HMAC IPC，绝不跨应用复制 `ou_`）
 - `maxInlineTickets`：注入 Router 上下文的活跃工单上限（1–50，默认 12）

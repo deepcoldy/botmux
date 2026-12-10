@@ -8402,6 +8402,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/superagent', async (req, res, params)
       ...(ds.scope ?? ds.session.scope ? { scope: ds.scope ?? ds.session.scope } : {}),
       ...(ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}),
       ...(ds.session.ownerOpenId ? { ownerOpenId: ds.session.ownerOpenId } : {}),
+      ...(ds.session.lastCallerOpenId || ds.session.ownerOpenId
+        ? { callerOpenId: ds.session.lastCallerOpenId ?? ds.session.ownerOpenId }
+        : {}),
       ...(ds.workingDir || ds.session.workingDir ? { workingDir: ds.workingDir || ds.session.workingDir } : {}),
     });
     return jsonRes(res, 200, { ok: true, ...result });
