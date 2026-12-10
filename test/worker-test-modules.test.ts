@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { workerTestModules, useWorkerTestModulesCleanup, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
+import { resolveNodeExecutable, spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 useWorkerTestModulesCleanup();
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0))
@@ -40,14 +41,38 @@ describe('isolated compiled worker source snapshots', () => {
   it('does not repeat a failed compilation for unchanged inputs in one test file', () => {
     const root = fixture();
     let attempts = 0;
-    const options = { root, afterSourceCopy: () => { attempts++; throw new Error('compiler unavailable'); } };
+    let failedTarget = '';
+    const options = { root, afterSourceCopy: (target: string) => { attempts++; failedTarget = target; throw new Error('compiler unavailable'); } };
     expect(() => workerTestModules(options)).toThrow('compiler unavailable');
+    expect(existsSync(failedTarget)).toBe(false);
     expect(() => workerTestModules(options)).toThrow('compiler unavailable');
     expect(attempts).toBe(1);
     writeFileSync(join(root, 'src', 'worker.ts'), source('modified'));
     expect(() => workerTestModules(options)).toThrow('compiler unavailable');
     expect(attempts).toBe(2);
   });
+  it('removes direct snapshots through cleanup and the process-exit fallback', () => {
+    const root = fixture();
+    const node = resolveNodeExecutable();
+    expect(node).toBeTruthy();
+    const modulePath = resolve('test/helpers/worker-module-snapshot.mjs');
+    const probe = spawnSyncTsEvalWithRepoImports(`
+      import { createWorkerSnapshot } from ${JSON.stringify(modulePath)};
+      const cleaned = createWorkerSnapshot(${JSON.stringify(root)}, ${JSON.stringify(node)});
+      const atExit = createWorkerSnapshot(${JSON.stringify(root)}, ${JSON.stringify(node)});
+      cleaned.cleanup();
+      cleaned.cleanup();
+      process.stdout.write('SNAPSHOTS ' + JSON.stringify({ cleaned: cleaned.root, atExit: atExit.root }) + '\\n', () => process.exit(0));
+    `, { encoding: 'utf8', timeout: 60_000, env: process.env });
+    expect(probe.status, `snapshot probe failed: ${probe.stderr}`).toBe(0);
+    const line = String(probe.stdout ?? '').split('\n').find(value => value.startsWith('SNAPSHOTS '));
+    expect(line, `missing probe output: ${probe.stdout}`).toBeTruthy();
+    const result = JSON.parse(line!.slice('SNAPSHOTS '.length)) as { cleaned: string; atExit: string };
+    expect(result.cleaned).not.toBe(result.atExit);
+    expect(existsSync(result.cleaned)).toBe(false);
+    expect(existsSync(result.atExit)).toBe(false);
+  });
+
   it('emits current source and runs Node even with absent or stale checkout dist', async () => {
     const root = fixture();
     rmSync(join(root, 'dist'), { recursive: true });

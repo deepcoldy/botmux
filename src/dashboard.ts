@@ -1673,6 +1673,10 @@ interface ResolvedDashboardSettings {
   botToBotSerialInput: boolean;
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
+  /** Machine-wide backing root for session scratch; '' = ~/.cache default. */
+  sessionTmpRoot: string;
+  /** Default 0/OFF: opt-in whole-tree idle retention for active sessions. */
+  sessionTmpIdleMaxDays: number;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
@@ -2453,6 +2457,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     // core/bot-to-bot-serial-input.ts and the settings-write storage convention).
     botToBotSerialInput: global.botToBotSerialInput !== false,
     worktreeRoot: global.worktreeRoot ?? '',
+    sessionTmpRoot: global.sessionTmpRoot ?? '',
+    sessionTmpIdleMaxDays: global.sessionTmpIdleMaxDays ?? 0,
     larkOpenApiBaseUrls: {
       feishu: global.larkOpenApiBaseUrls?.feishu ?? '',
       lark: global.larkOpenApiBaseUrls?.lark ?? '',
