@@ -348,6 +348,8 @@ interface PemMarker {
    *  glued, or trailing prose after KEY). Idle state defers it until a later
    *  matching canonical END confirms the block; active state fails closed. */
   deferred: boolean;
+  /** Physical line index of the matched keyword (index into lineStarts). */
+  lineIndex: number;
 }
 
 /** A compact PRIVATEKEY phrase on one line with its original offsets.
@@ -369,6 +371,8 @@ function isAsciiLetter(c: string | undefined): boolean {
   return c !== undefined && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
 }
 
+const EMPTY_KEYS: ReadonlyArray<PrivateKeyOccurrence> = [];
+
 /** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
  *  precomputed list of `[start,end)` runs of >=3 dashes; the nearest run on the
  *  same line before the keyword supplies the lead dashes and any glue.
@@ -385,8 +389,8 @@ function parsePemMarker(
   kw: RegExpExecArray,
   dashRuns: ReadonlyArray<readonly [number, number]>,
   lineStarts: ReadonlyArray<number>,
-  lineEligibleKeys: ReadonlyArray<ReadonlyArray<PrivateKeyOccurrence>>,
-  linePrivateKeys: ReadonlyArray<ReadonlyArray<PrivateKeyOccurrence>>,
+  lineEligibleKeys: ReadonlyMap<number, ReadonlyArray<PrivateKeyOccurrence>>,
+  linePrivateKeys: ReadonlyMap<number, ReadonlyArray<PrivateKeyOccurrence>>,
 ): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
@@ -459,7 +463,7 @@ function parsePemMarker(
     };
     // Prefer the first ELIGIBLE key (terminal or marker-closed): a non-eligible
     // first KEY must not preempt a later closed one (R15).
-    const eligible = firstAtOrAfter(lineEligibleKeys[lineIndex]!);
+    const eligible = firstAtOrAfter(lineEligibleKeys.get(lineIndex) ?? EMPTY_KEYS);
     if (eligible) {
       return {
         kind,
@@ -472,12 +476,13 @@ function parsePemMarker(
         wordGlued,
         markerClosed: eligible.markerClosed,
         deferred: false,
+        lineIndex,
       };
     }
     // No eligible label, but a PRIVATE KEY follows in prose/trailing form or the
     // keyword is glued: surface it as deferred so idle can wait for a matching
     // END and active blocks fail closed.
-    const anyKey = firstAtOrAfter(linePrivateKeys[lineIndex]!);
+    const anyKey = firstAtOrAfter(linePrivateKeys.get(lineIndex) ?? EMPTY_KEYS);
     if (anyKey) {
       return {
         kind,
@@ -490,6 +495,7 @@ function parsePemMarker(
         wordGlued,
         markerClosed: false,
         deferred: true,
+        lineIndex,
       };
     }
     return null;
@@ -514,36 +520,63 @@ function parsePemMarker(
   // Exact whitespace between keyword and label matters for canonical form:
   // strict PEM uses exactly one space, so `END  PRIVATE KEY` / a tab is malformed.
   const sep = text.slice(sepStart, f);
-  const labelStart = f;
-  let closeStart = -1;
-  while (f < text.length && text[f] !== '\n' && text[f] !== '\r') {
-    if (text[f] === '-') {
-      const runStart = f;
-      let runEnd = f;
-      while (runEnd < text.length && text[runEnd] === '-') runEnd++;
-      const runLen = runEnd - runStart;
-      const after = text[runEnd];
-      if (runLen < 3) {
-        // A 1-2 dash run is never a PEM delimiter: treat it as intra-label
-        // punctuation so `PRIVATE- KEY` is not truncated to `PRIVATE`.
-        f = runEnd;
-        continue;
+  // Scan one physical label line from `from` to its CR/LF. A dash run directly
+  // followed by a label character is an intra-label hyphen (e.g. `BEGIN-PRIVATE`);
+  // the closing run is followed by whitespace/newline/end.
+  const scanLabelLine = (from: number): { closeStart: number; closeEnd: number } => {
+    let g = from;
+    let cs = -1;
+    while (g < text.length && text[g] !== '\n' && text[g] !== '\r') {
+      if (text[g] === '-') {
+        const runStart = g;
+        let runEnd = g;
+        while (runEnd < text.length && text[runEnd] === '-') runEnd++;
+        const runLen = runEnd - runStart;
+        const after = text[runEnd];
+        if (runLen < 3) {
+          // A 1-2 dash run is never a PEM delimiter: treat it as intra-label
+          // punctuation so `PRIVATE- KEY` is not truncated to `PRIVATE`.
+          g = runEnd;
+          continue;
+        }
+        if (after !== undefined && /[A-Za-z0-9_]/.test(after)) {
+          // A >=3 dash run glued to a label character is an intra-label hyphen
+          // (e.g. `BEGIN-PRIVATE`, or a run separating an adjacent marker).
+          g = runEnd;
+          continue;
+        }
+        cs = runStart;
+        g = runEnd;
+        break;
       }
-      if (after !== undefined && /[A-Za-z0-9_]/.test(after)) {
-        // A >=3 dash run glued to a label character is an intra-label hyphen
-        // (e.g. `BEGIN-PRIVATE`, or a run separating an adjacent marker).
-        f = runEnd;
-        continue;
-      }
-      closeStart = runStart;
-      f = runEnd;
-      break;
+      g++;
     }
-    f++;
+    if (cs === -1) cs = g; // no closing dash run on the line
+    return { closeStart: cs, closeEnd: g };
+  };
+
+  let labelStart = f;
+  let scanned = scanLabelLine(labelStart);
+  let closeStart = scanned.closeStart;
+  let closeEnd = scanned.closeEnd;
+  let labelRaw = text.slice(labelStart, closeStart);
+  // Split header `-----BEGIN\nPRIVATE KEY-----`: the keyword line carries no
+  // label and stops at a line break. Continue on the next line so the malformed
+  // split marker is recognized (and fails closed) instead of leaking its body.
+  let splitLabel = false;
+  if (labelRaw.trim() === '' && (text[closeEnd] === '\n' || text[closeEnd] === '\r')) {
+    let nl = closeEnd;
+    if (text[nl] === '\r' && text[nl + 1] === '\n') nl += 2;
+    else nl += 1;
+    let nextStart = nl;
+    while (nextStart < text.length && (text[nextStart] === ' ' || text[nextStart] === '\t')) nextStart++;
+    const next = scanLabelLine(nextStart);
+    labelStart = nextStart;
+    closeStart = next.closeStart;
+    closeEnd = next.closeEnd;
+    labelRaw = text.slice(labelStart, closeStart);
+    splitLabel = true;
   }
-  if (closeStart === -1) closeStart = f; // no closing dash run on the line
-  const labelRaw = text.slice(labelStart, closeStart);
-  const closeEnd = f;
   const closeDashes = closeEnd - closeStart;
   // The label swallowed another marker keyword (possibly with `2`/`_` glue,
   // e.g. `CERT-----2BEGIN PRIVATE KEY`); that signals adjacent crammed markers.
@@ -572,6 +605,7 @@ function parsePemMarker(
   const canonical = leadDashes === 5 && closeDashes === 5
     && leadCanonical
     && sep === ' '
+    && !splitLabel
     && strictLabel
     && tailClean;
 
@@ -586,6 +620,7 @@ function parsePemMarker(
     wordGlued: false,
     markerClosed: closeDashes >= 1,
     deferred: false,
+    lineIndex,
   };
 }
 
@@ -604,20 +639,36 @@ function scrubPemBlocks(text: string): string {
   // several loose candidates followed by one END redact the whole span, and a
   // later canonical block cannot discard an earlier unconfirmed candidate.
   let idlePendingStart: number | null = null;
-  const noteIdlePending = (start: number): void => {
-    if (idlePendingStart === null || start < idlePendingStart) idlePendingStart = start;
+  let idlePendingLine = -1;
+  const noteIdlePending = (start: number, line: number): void => {
+    if (idlePendingStart === null || start < idlePendingStart) {
+      idlePendingStart = start;
+      idlePendingLine = line;
+    }
   };
   // One linear pass to index every >=3-dash run for O(log D) lead lookup.
   const dashRuns: Array<[number, number]> = [];
-  // One linear pass to index line starts for O(log L) same-line checks.
+  // One linear pass to index line starts for O(log L) same-line checks. Both LF
+  // and lone CR (classic Mac line endings) are separators; CRLF is one boundary.
   const lineStarts: number[] = [0];
   for (let q = 0; q < text.length;) {
-    if (text[q] === '-') {
+    const c = text[q]!;
+    if (c === '-') {
       const s = q;
       while (q < text.length && text[q] === '-') q++;
       if (q - s >= 3) dashRuns.push([s, q]);
+    } else if (c === '\n') {
+      lineStarts.push(q + 1);
+      q++;
+    } else if (c === '\r') {
+      if (text[q + 1] === '\n') {
+        lineStarts.push(q + 2);
+        q += 2;
+      } else {
+        lineStarts.push(q + 1);
+        q++;
+      }
     } else {
-      if (text[q] === '\n') lineStarts.push(q + 1);
       q++;
     }
   }
@@ -630,50 +681,68 @@ function scrubPemBlocks(text: string): string {
   // occurrence). Each line is compacted once in O(n); the parser binary-searches
   // the first eligible key at/after the keyword in O(log E), never skipping
   // occurrences one by one (which would be quadratic).
-  const lineEligibleKeys: PrivateKeyOccurrence[][] = lineStarts.map(() => []);
+  // Sparse per-line caches: only lines that actually contain PRIVATE KEY allocate
+  // occurrence arrays. Pre-allocating one array per line for 500k newline-only
+  // input retained ~1M empty arrays (tens of MB); a Map keeps the dense case flat.
+  const lineEligibleKeys = new Map<number, PrivateKeyOccurrence[]>();
   // All PRIVATEKEY occurrences (including non-eligible trailing prose), used to
   // surface a deferred idle candidate that a later matching END may confirm.
-  const linePrivateKeys: PrivateKeyOccurrence[][] = lineStarts.map(() => []);
+  const linePrivateKeys = new Map<number, PrivateKeyOccurrence[]>();
   for (let li = 0; li < lineStarts.length; li++) {
     const s = lineStarts[li]!;
     const e = lineStarts[li + 1] ?? text.length;
     let compact = '';
-    const compactOffset: number[] = [];
+    let compactOffset: number[] | null = null;
     for (let p = s; p < e; p++) {
       const c = text[p]!;
       if (/[A-Za-z0-9]/.test(c)) {
         compact += c.toUpperCase();
+        if (compactOffset === null) compactOffset = [];
         compactOffset.push(p);
       }
     }
+    const firstAt = compact.indexOf('PRIVATEKEY');
+    if (firstAt < 0 || compactOffset === null) continue;
     const occurrences: PrivateKeyOccurrence[] = [];
-    let at = compact.indexOf('PRIVATEKEY');
+    let at = firstAt;
     while (at >= 0) {
       const keyAt = compactOffset[at]!;
       const keyEnd = compactOffset[at + 9]! + 1;
-      // Marker form: optional horizontal whitespace then a NON-EMPTY dash run.
-      // Even 1-2 dashes is malformed close evidence the bare path must fail on
-      // (the strict 5-dash canonical shape is decided separately in the label
-      // parser); requiring >=3 let `KEY-- trailing` leak.
+      // Marker form A: optional horizontal whitespace then a NON-EMPTY dash run
+      // immediately after KEY. Even 1-2 dashes is malformed close evidence.
       let q = keyEnd;
       while (q < e && (text[q] === ' ' || text[q] === '\t')) q++;
       let dashes = 0;
       while (q + dashes < e && text[q + dashes] === '-') dashes++;
-      occurrences.push({ keyAt, keyEnd, terminal: false, markerClosed: dashes >= 1 });
+      let markerClosed = dashes >= 1;
+      // Marker form B: a >=3 dash run later on the same line after KEY, covering
+      // multi-word labels (`BEGIN PGP PRIVATE KEY BLOCK-----`). Binary-search the
+      // global run index so this stays O(log D) per occurrence.
+      if (!markerClosed) {
+        let lo = 0;
+        let hi = dashRuns.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (dashRuns[mid]![1] <= keyEnd) lo = mid + 1;
+          else hi = mid;
+        }
+        const later = lo < dashRuns.length ? dashRuns[lo] : undefined;
+        if (later && later[0] < e) markerClosed = true;
+      }
+      occurrences.push({ keyAt, keyEnd, terminal: false, markerClosed });
       at = compact.indexOf('PRIVATEKEY', at + 1);
     }
-    if (occurrences.length > 0) {
-      // Only the last occurrence can be terminal: every earlier KEY has the
-      // later KEY's letters after it. Scan that suffix once.
-      const lastOcc = occurrences[occurrences.length - 1]!;
-      let terminal = true;
-      for (let p = lastOcc.keyEnd; p < e; p++) {
-        if (/[A-Za-z0-9]/.test(text[p]!)) { terminal = false; break; }
-      }
-      lastOcc.terminal = terminal;
-      linePrivateKeys[li] = occurrences;
-      lineEligibleKeys[li] = occurrences.filter(o => o.markerClosed || o.terminal);
+    // Only the last occurrence can be terminal: every earlier KEY has the later
+    // KEY's letters after it. Scan that suffix once.
+    const lastOcc = occurrences[occurrences.length - 1]!;
+    let terminal = true;
+    for (let p = lastOcc.keyEnd; p < e; p++) {
+      if (/[A-Za-z0-9]/.test(text[p]!)) { terminal = false; break; }
     }
+    lastOcc.terminal = terminal;
+    linePrivateKeys.set(li, occurrences);
+    const eligible = occurrences.filter(o => o.markerClosed || o.terminal);
+    if (eligible.length > 0) lineEligibleKeys.set(li, eligible);
   }
   pemKeywordPattern.lastIndex = 0;
 
@@ -706,25 +775,33 @@ function scrubPemBlocks(text: string): string {
     // A header that glued another marker keyword into its label can hide a real
     // nested BEGIN (e.g. `-----END CERTIFICATE-----BEGIN PUBLIC KEY-----`). In
     // idle a private swallowed region converges (existing conservative rule);
-    // inside an active block ANY swallowed nested keyword closes.
+    // inside an active block ANY swallowed nested keyword closes. When an
+    // earliest idle pending anchor exists, redact from it so an earlier secret is
+    // not left in the prefix.
     if (marker.adjacentKeyword && (marker.privateKey || activeLabel !== null)) {
-      return failClosed(marker.start);
+      const guardStart = activeLabel === null && idlePendingStart !== null
+        ? idlePendingStart
+        : marker.start;
+      return failClosed(guardStart);
     }
 
     if (activeLabel === null) {
-      // A later private END confirms the earliest loose BEGIN (word-glued
-      // `XBEGIN PRIVATE KEY`, or trailing `BEGIN PRIVATE KEY …`), whether the
-      // END is canonical or itself whitespace-malformed. Redact from the
-      // earliest anchor so several loose candidates cannot leave an earlier
-      // secret behind. Without a pending candidate it is an orphan END.
-      if (marker.kind === 'END' && marker.privateKey) {
-        if (idlePendingStart !== null) return failClosed(idlePendingStart);
-        continue;
+      // Once an earliest loose BEGIN is pending, a later private END confirms it
+      // on any line; a new private BEGIN only counts as overlapping block
+      // evidence when it is on a LATER physical line. Repeated BEGIN keywords on
+      // the same dense prose line (e.g. `BEGIN BEGIN … PRIVATE KEY …`) are the
+      // same candidate and must not trigger an early convergence.
+      if (marker.privateKey && idlePendingStart !== null) {
+        const isEnd = marker.kind === 'END';
+        const laterLine = marker.lineIndex > idlePendingLine;
+        if (isEnd || laterLine) return failClosed(idlePendingStart);
       }
+      // A private END with no pending candidate is an orphan END.
+      if (marker.kind === 'END' && marker.privateKey) continue;
       // A deferred loose private BEGIN is recorded, not acted on until a
       // confirming END or a later block; prose with no END stays untouched.
       if (marker.deferred) {
-        noteIdlePending(marker.start);
+        noteIdlePending(marker.start, marker.lineIndex);
         continue;
       }
       // A letter-glued keyword (`XBEGIN`, `BEGINX`, `BEGINNING`) is ordinary
@@ -734,14 +811,11 @@ function scrubPemBlocks(text: string): string {
       // must fail closed immediately. Inside an active block the nested-BEGIN /
       // non-canonical checks below converge regardless.
       if (marker.wordGlued && !marker.markerClosed) {
-        noteIdlePending(marker.start);
+        noteIdlePending(marker.start, marker.lineIndex);
         continue;
       }
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
       if (!marker.canonical) return failClosed(marker.start); // malformed private header
-      // A new canonical block must not discard an earlier unconfirmed candidate:
-      // the span between that anchor and this BEGIN may hold sensitive prose.
-      if (idlePendingStart !== null) return failClosed(idlePendingStart);
       activeLabel = marker.label;
       activeBegin = marker.start;
       continue;

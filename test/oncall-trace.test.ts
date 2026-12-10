@@ -2731,6 +2731,55 @@ it('#4810 R18: active glued non-private nesting and earliest idle pending anchor
   expect(scrubTraceArtifactText(pendingThenBlock)).not.toContain('OLD-PENDING-SECRET');
 });
 
+it('#4810 R19: pending ordering, split/CR/PGP markers, and newline-dense memory', () => {
+  // review 6278163720 P2-1: an abnormal private marker after a pending anchor
+  // must still redact from the earliest anchor (ordering must not depend on the
+  // canonical branch).
+  const pendingThenNonCanon = [
+    'XBEGIN PRIVATE KEY',
+    'OLD-PENDING-SECRET',
+    'BEGIN PRIVATE KEY-----',
+    'X',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pendingThenNonCanon)).not.toContain('OLD-PENDING-SECRET');
+  const pendingThenAdjacent = [
+    'XBEGIN PRIVATE KEY',
+    'OLD-PENDING-SECRET2',
+    '-----END CERTIFICATE-----BEGIN PRIVATE KEY-----',
+    'X',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pendingThenAdjacent)).not.toContain('OLD-PENDING-SECRET2');
+
+  // P2-2a: split header with the label on the next line.
+  const split = '-----BEGIN\nPRIVATE KEY-----\nSPLIT-BODY-SECRET\n-----END PRIVATE KEY-----\n';
+  expect(scrubTraceArtifactText(split)).not.toContain('SPLIT-BODY-SECRET');
+
+  // P2-2b: CR-only line endings delimit the declaration from its body.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY\rSECRET-CR-ONLY\r')).not.toContain('SECRET-CR-ONLY');
+  // CRLF still works.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY\r\nSECRET-CRLF\r\n')).not.toContain('SECRET-CRLF');
+
+  // P2-2c: multi-word PGP label whose close run follows BLOCK.
+  const pgp = 'BEGIN PGP PRIVATE KEY BLOCK-----\nPGP-BODY-SECRET\n';
+  expect(scrubTraceArtifactText(pgp)).not.toContain('PGP-BODY-SECRET');
+
+  // Controls remain prose.
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+
+  // P2-3: newline-dense input must stay linear and unchanged (sparse per-line
+  // caches must not retain an array per line). Generous budget only trips a
+  // quadratic/allocation regression.
+  const dense = '\n'.repeat(500_000);
+  const t0 = Date.now();
+  const denseOut = scrubTraceArtifactText(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(denseOut).toBe(dense);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
