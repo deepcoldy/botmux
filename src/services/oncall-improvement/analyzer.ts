@@ -12,7 +12,7 @@ import { expandHomePath } from '../../utils/working-dir.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
 import { scrubSecrets } from '../insight/scrub.js';
-import { buildOneShotEnv, oneShotProfileEnv, oneShotTitleAllowed } from '../session-group-title.js';
+import { buildOneShotEnv, hostRequiresCredentialIsolation, oneShotProfileEnv, oneShotTitleAllowed } from '../session-group-title.js';
 import { CLAUDE_MANAGED_SETTINGS_PATHS, claudeAuthOverrideKeys } from '../cli-credential-source.js';
 import { botHomeForSessionDataDir } from '../codex-isolated-config.js';
 import { effectiveDefaultWorkingDir, type BotConfig } from '../../bot-registry.js';
@@ -534,8 +534,8 @@ function readRegular(path: string, limit: number, requirePrivateFile = false): B
   } finally { closeSync(fd); }
 }
 
-function readCliLogin(path: string, requirePrivateFile = false): any {
-  try { return JSON.parse(readRegular(path, 128 * 1024, requirePrivateFile).toString('utf8')); }
+function readCliLogin(path: string): any {
+  try { return JSON.parse(readRegular(path, 128 * 1024).toString('utf8')); }
   catch { throw new Error('isolated_cli_login_required'); }
 }
 
@@ -637,28 +637,17 @@ interface CurrentBotCliLaunch {
 
 const unreproducibleLaunchOverride = /^(?:https?_proxy|all_proxy|no_proxy|node_extra_ca_certs|node_options|ssl_cert_file|ssl_cert_dir|curl_ca_bundle|requests_ca_bundle|cli_extra_args)$/i;
 const localNativeBackends = new Set(['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']);
-// The analyzer ignores user config. Never guess that an unrecognized provider,
-// credential or network key is inert; model_provider is separately allowed only
-// for the built-in OpenAI route.
-const codexUnreproducedConfigKey = /(?:^|_)(?:auth\w*|oauth|issuer|providers?|network|proxy|remote|credentials?|base_url|client_id)(?:$|_)/i;
-
 function currentBotCliLaunch(bot: BotConfig, dataDir: string): CurrentBotCliLaunch | undefined {
   const codex = bot.cliId === 'codex';
   const isolatedCodexAuth = codex && bot.codexAuthSync === 'isolated';
   if (!supportsIsolatedCli(bot) || bot.codexProfile || bot.existingAppServer || bot.remoteRunner || bot.codexRpcInput
     || (bot.backendType !== undefined && !localNativeBackends.has(bot.backendType)) || analyzerHasNetworkPolicy(bot)
-    // The generic title runner cannot reproduce per-Bot auth. Only this
-    // analyzer uses that login; keep the rest of the shared gate.
-    || !oneShotTitleAllowed(isolatedCodexAuth ? { ...bot, codexAuthSync: undefined } : bot)) return undefined;
+    || (codex ? bot.readIsolation || hostRequiresCredentialIsolation(bot.plugins) : !oneShotTitleAllowed(bot))) return undefined;
   try {
-    // Interpret the same inherited, global and per-Bot overrides as native one-shot callers.
-    // The sandbox receives only the reviewed login subset, never the effective env wholesale.
     const env = buildOneShotEnv(bot);
-    const useConfiguredCodex = codex && !isolatedCodexAuth;
-    const customLogin = codex ? env.OPENAI_BASE_URL || env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
-      : env.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN');
-    if (useConfiguredCodex ? env.CLI_EXTRA_ARGS?.trim()
-      : customLogin || Object.keys(env).some(key => !!env[key] && unreproducibleLaunchOverride.test(key))) return undefined;
+    if (codex ? env.CLI_EXTRA_ARGS?.trim()
+      : env.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN')
+        || Object.keys(env).some(key => !!env[key] && unreproducibleLaunchOverride.test(key))) return undefined;
     const home = env.HOME || userInfo().homedir;
     const selectedProfile = codex ? env.CODEX_HOME : oneShotProfileEnv(bot).CLAUDE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR;
     const source = isolatedCodexAuth ? join(botHomeForSessionDataDir(dataDir, bot.larkAppId), 'codex')
@@ -667,10 +656,10 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string): CurrentBotCliLaun
     if (!isAbsolute(home) || !isAbsolute(source)) return undefined;
     const workingDir = effectiveDefaultWorkingDir(bot) ?? bot.workingDir;
     return { appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType, codexRpcInput: bot.codexRpcInput,
-      command: bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude'), searchPath: env.PATH, home, source, isolatedCodexAuth,
+      command: expandHomePath(bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude')), searchPath: env.PATH, home, source, isolatedCodexAuth,
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined, model: bot.model?.trim(),
       claudeAccess: codex ? undefined : env.CLAUDE_CODE_OAUTH_TOKEN,
-      ownCodexEnv: useConfiguredCodex ? { ...env, ...(selectedProfile ? { CODEX_HOME: source } : {}) } : undefined };
+      ownCodexEnv: codex ? { ...env, ...(isolatedCodexAuth || selectedProfile ? { CODEX_HOME: source } : {}) } : undefined };
   } catch { return undefined; }
 }
 
@@ -686,39 +675,31 @@ function optionalLoginSettings(path: string): string | undefined {
   }
 }
 
-function ensureNativeLoginProfile(launch: CurrentBotCliLaunch, source = launch.source): void {
+function ensureNativeClaudeLoginProfile(launch: CurrentBotCliLaunch): void {
   try {
-    if (launch.cliId === 'codex') {
-      const raw = optionalLoginSettings(join(source, 'config.toml'));
-      if (raw === undefined) return;
-      const settings = parseToml(raw);
-      const hasUnreproducedRoute = Object.keys(settings).some(key => key !== 'model_provider' && codexUnreproducedConfigKey.test(key));
-      if (!hasUnreproducedRoute && (settings.model_provider === undefined || settings.model_provider === 'openai')) return;
-    } else {
-      const project = launch.workingDir && join(launch.workingDir, '.claude');
-      const settingsPaths = [join(launch.source, 'settings.json'),
-        ...(project ? [join(project, 'settings.json'), join(project, 'settings.local.json')] : []),
-        ...CLAUDE_MANAGED_SETTINGS_PATHS];
-      const native = settingsPaths.every(path => {
-        const raw = optionalLoginSettings(path);
-        if (raw === undefined) return true;
-        const settings = JSON.parse(raw);
-        return settings && typeof settings === 'object' && !Array.isArray(settings)
-          && !settings.apiKeyHelper && !settings.env?.ANTHROPIC_BASE_URL && !claudeAuthOverrideKeys(settings.env).length;
-      });
-      if (native) return;
-    }
+    const project = launch.workingDir && join(launch.workingDir, '.claude');
+    const settingsPaths = [join(launch.source, 'settings.json'),
+      ...(project ? [join(project, 'settings.json'), join(project, 'settings.local.json')] : []),
+      ...CLAUDE_MANAGED_SETTINGS_PATHS];
+    const native = settingsPaths.every(path => {
+      const raw = optionalLoginSettings(path);
+      if (raw === undefined) return true;
+      const settings = JSON.parse(raw);
+      return settings && typeof settings === 'object' && !Array.isArray(settings)
+        && !settings.apiKeyHelper && !settings.env?.ANTHROPIC_BASE_URL && !claudeAuthOverrideKeys(settings.env).length;
+    });
+    if (native) return;
   } catch { /* The profile's login could not be verified. */ }
   throw new Error('isolated_cli_unsupported');
 }
 
-function readIsolatedCodexLogin(launch: CurrentBotCliLaunch, dataDir: string) {
+function checkIsolatedCodexHome(launch: CurrentBotCliLaunch, dataDir: string): void {
   const root = dirname(dataDir);
   const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
   let directory: number | undefined;
   try {
     // Pin the configured root and walk bots/<appId>/codex without following
-    // aliases. Both files must come from that same open directory.
+    // aliases. Never run the isolated analyzer against a sibling profile.
     directory = openSync(realpathSync(root), flags);
     for (const segment of relative(root, launch.source).split('/')) {
       const next = openSync(join('/proc/self/fd', String(directory), segment), flags);
@@ -726,8 +707,18 @@ function readIsolatedCodexLogin(launch: CurrentBotCliLaunch, dataDir: string) {
       directory = next;
     }
     const source = `/proc/self/fd/${directory}`;
-    ensureNativeLoginProfile(launch, source);
-    return readCliLogin(join(source, 'auth.json'), true);
+    // Custom providers can authenticate without auth.json. If it exists,
+    // retain the isolated-profile rule against borrowed login files.
+    let hasAuth = false;
+    try {
+      readRegular(join(source, 'auth.json'), 128 * 1024, true);
+      hasAuth = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('isolated_cli_login_required');
+    }
+    if (optionalLoginSettings(join(source, 'config.toml')) === undefined && !hasAuth) {
+      throw new Error('isolated_cli_login_required');
+    }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new Error('isolated_cli_login_required');
@@ -763,6 +754,7 @@ function currentCodexAnalyzer(launch: CurrentBotCliLaunch, env: NodeJS.ProcessEn
       try {
         signal.throwIfAborted();
         checkCurrent();
+        if (launch.isolatedCodexAuth) checkIsolatedCodexHome(launch, dataDir);
         const catalog = JSON.parse(await runNative(executable, [...codexReviewOverrides, 'debug', 'models'], '', signal,
           undefined, { cwd: scratch, env }));
         // Model metadata can advertise tools independently of the feature flags.
@@ -854,12 +846,11 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
         if (currentBotCli) {
           signal.throwIfAborted();
           currentBotCli.checkCurrent();
-          if (!currentBotCli.launch.isolatedCodexAuth) ensureNativeLoginProfile(currentBotCli.launch);
+          ensureNativeClaudeLoginProfile(currentBotCli.launch);
         }
         let credentials: { claudeAccess?: string; codexFile?: string };
         if (codex) {
-          const credential = launch?.isolatedCodexAuth
-            ? readIsolatedCodexLogin(launch, dataDir) : readCliLogin(join(source, 'auth.json'));
+          const credential = readCliLogin(join(source, 'auth.json'));
           const auth = credential?.tokens;
           const hasApiKey = typeof credential?.OPENAI_API_KEY === 'string' && !!credential.OPENAI_API_KEY;
           const hasChat = typeof auth?.access_token === 'string' && typeof auth.id_token === 'string';
