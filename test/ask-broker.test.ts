@@ -15,6 +15,7 @@ import {
   _resetForTest,
   findPendingAskByAnchor,
   findPendingLegacyAskByCard,
+  findPendingAskByCardForRootlessTopic,
   listPendingHostChoicesByAnchor,
   listPendingAsksByAnchor,
   invalidateAll,
@@ -921,6 +922,44 @@ describe('自定义回复 findPendingAskByAnchor + submitCustomReply', () => {
       anchor: 'oc_chat', messageRootId: 'om_frozen_choice' })?.askId).toBe(askId);
     expect(findPendingAskByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat',
       anchor: 'oc_chat', messageRootId: 'om_other_choice' })).toBeUndefined();
+  });
+
+  it('瘦话题精确卡片定位保留 app/chat 与回答人隔离，不放宽普通 ask 的结算权限', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const waiting = registerAsk(makeInput({ answererOpenId: 'ou_owner', requestId: 'rootless-card-owner' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const askId = d.sendCalls[0]!.askId;
+    const cardMessageId = `om_card_${askId}`;
+
+    expect(findPendingAskByCardForRootlessTopic({
+      larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId,
+    })?.askId).toBe(askId);
+    for (const args of [
+      { larkAppId: 'cli_other', chatId: 'oc_chat', cardMessageId },
+      { larkAppId: 'cli_app', chatId: 'oc_other', cardMessageId },
+      { larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: 'om_unrelated' },
+    ]) {
+      expect(findPendingAskByCardForRootlessTopic(args)).toBeUndefined();
+    }
+    expect(submitCustomReply({ askId, by: 'ou_a', text: 'not the locked answerer' })).toBe('unauthorized');
+    expect(submitCustomReply({ askId, by: 'ou_owner', text: 'thin answer' })).toBe('accepted');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', comment: 'thin answer' });
+  });
+
+  it('瘦话题卡片定位遇到重复卡片状态时 fail closed，不任意选择一张', async () => {
+    const d = mockDispatcher({ send: async () => ({ messageId: 'om_duplicate_card' }) });
+    setCardDispatcher(d);
+    void registerAsk(makeInput({ sessionId: 'sess-duplicate-a', requestId: 'duplicate-a' }));
+    void registerAsk(makeInput({ sessionId: 'sess-duplicate-b', requestId: 'duplicate-b' }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(d.sendCalls).toHaveLength(2);
+    expect(findPendingAskByCardForRootlessTopic({
+      larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: 'om_duplicate_card',
+    })).toBeUndefined();
   });
 
   it('在群外层 ask 卡片上直接开话题回复（messageRootId === cardMessageId）可精确命中对应外层 ask，且不波及无关话题', async () => {

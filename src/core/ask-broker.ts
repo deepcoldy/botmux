@@ -1316,6 +1316,27 @@ export function listPendingAsksByAnchor(args: AskMessageAnchor): PendingAsk[] {
   return exact.length > 0 ? exact : fallback;
 }
 
+/** Locate a live ask explicitly quoted by its delivered card ID for a thin
+ * native-topic event whose root_id was omitted. This is only a locator: normal
+ * answerer locking, canTalk, revision and settlement checks still run in
+ * submitCustomReply. Keep the same strict app/chat isolation as anchor lookup,
+ * and fail closed if corrupted state ever exposes duplicate card IDs. */
+export function findPendingAskByCardForRootlessTopic(args: {
+  larkAppId: string;
+  chatId: string;
+  cardMessageId: string;
+}): PendingAsk | undefined {
+  let match: PendingAsk | undefined;
+  for (const ask of pending.values()) {
+    if (isUnclaimedHookAsk(ask)) continue;
+    if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
+      || ask.cardMessageId !== args.cardMessageId) continue;
+    if (match) return undefined;
+    match = snapshot(ask);
+  }
+  return match;
+}
+
 /** Locate a restored legacy or rootless host-choice ask explicitly quoted by
  *  its delivered card message ID. The globally unique card ID is the precise
  *  locator here: unlike an unquoted legacy fallback, an explicit card quote is
