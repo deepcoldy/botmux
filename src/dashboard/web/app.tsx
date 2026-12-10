@@ -8,6 +8,7 @@ import type { ReactNode } from 'react';
 import { bootstrap, store } from './store.js';
 import { afterNextPaint } from './deferred-task.js';
 import { runDashboardStartup } from './app-startup.js';
+import { dashboardVersionStatus } from './version-status.js';
 import {
   attentionReason,
   attentionWaitSince,
@@ -38,7 +39,6 @@ import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
 import {
   updateAndRestartBotmux,
-  hasDashboardVersionData,
   type BotmuxUpdatePhase,
   type BinaryUpdateStatus,
   type UpdateStatusSnapshot,
@@ -185,12 +185,6 @@ let updateBehind = false;
 let latestVersion: string | null = null;
 let updateBadgeKind: 'botmux' | 'runtime' | null = null;
 let botmuxUpdateStatus: BotmuxUpdateStatus | null = null;
-// 周期检查与手动刷新可能交叠，只认最后发出的那次读取（#4221）。
-let updateBadgeRequestSeq = 0;
-// 交叠读取的等待者注册表：每个 checkUpdateBadge 调用持有一个结果 deferred，
-// 由「最新发出的代际」结算时统一扇出 resolve。中间代请求挂起（不返回）不会
-// 阻塞更早的等待者——最新代一结算，所有未决调用都拿到它的成败（R3 review 6209498549）。
-const updateBadgeWaiters = new Set<{ resolve: (ok: boolean) => void }>();
 let routeRoot: HTMLElement | null = null;
 let appRoot: ReturnType<typeof createRoot> | null = null;
 
@@ -775,6 +769,12 @@ function TopbarVersionControl(props: {
   };
 
   useEffect(() => {
+    // 共享版本状态被设置页或后台读取刷新时 current/latest 可能变化；若此刻本
+    // 弹层的更新/回滚仍在进行（POST 未结算或正在 observe/reconnect），这不是
+    // 动作结束信号，不能清空 in-flight、停轮询、回到 idle——否则进度环消失、
+    // 主按钮提前恢复而更新 POST 仍在跑。动作自身的收尾与 reconnect 负责状态
+    // 切换；只有没有进行中动作时才响应版本变化做整体重置。
+    if (actionInFlightRef.current) return;
     actionInFlightRef.current = false;
     observingRef.current = false;
     stopPollingRef.current?.();
@@ -1044,8 +1044,9 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        const statusOk = await props.onRefresh();
-        setRefreshFailed(!statusOk);
+        // 失败提示以共享快照为准（readFailed / versionLookupOk）；不能用本次
+        // promise 的成败直接置位——它可能已是被更新请求取代的旧代结果。
+        await props.onRefresh();
         return;
       }
       if (!result.restarted) {
@@ -1143,10 +1144,10 @@ function TopbarVersionControl(props: {
     setRefreshing(true);
     setRefreshFailed(false);
     try {
-      const statusOk = await props.onRefresh();
-      // 失败标志先于回滚列表读取落地：回滚列表有自己的加载/失败状态，不应让
-      // 它的慢响应推迟版本刷新的失败提示（R3 review 非阻断观察；该顺序 base 既有）。
-      setRefreshFailed(!statusOk);
+      // 只等本次读取结束以停止转圈；失败提示由共享快照（readFailed /
+      // versionLookupOk）派生。不能用本次 promise 的成败直接置位——本次可能
+      // 已是被更新请求取代的旧代，旧失败会短暂盖掉更新代的成功（P2-1 同源）。
+      await props.onRefresh();
       if (rollbackOpen) await loadRollbackVersions(true);
     } finally {
       setRefreshing(false);
@@ -1990,76 +1991,31 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-/**
- * 最新代读取结算后，把它的成败扇给所有仍在等待的 checkUpdateBadge 调用方。
- * 只有「最后发出的代际」的结果是权威的；更早的代际自行结算时不 resolve 自己的
- * 等待者，因此挂起的中间代不会挡住更早的手动/更新后刷新（三代交叠 HoL 修复）。
- */
-function settleLatestBadgeGeneration(seq: number, ok: boolean): void {
-  if (seq !== updateBadgeRequestSeq) return;
-  for (const waiter of updateBadgeWaiters) waiter.resolve(ok);
-  updateBadgeWaiters.clear();
-}
-
 function checkUpdateBadge(force = false): Promise<boolean> {
   if (!isAuthed) return Promise.resolve(false);
-  const seq = ++updateBadgeRequestSeq;
-  // 调用方（手动刷新/更新后刷新）等待这个 deferred；它由最新代结算统一 resolve，
-  // 而不是由本次请求自身的返回决定——本次若已被更新的读取取代，结果以最新代为准。
-  let resolveWaiter!: (ok: boolean) => void;
-  const result = new Promise<boolean>(resolve => { resolveWaiter = resolve; });
-  updateBadgeWaiters.add({ resolve: resolveWaiter });
-  void runBadgeCheck(seq, force);
-  return result;
+  return dashboardVersionStatus.refresh(force);
 }
 
-async function runBadgeCheck(seq: number, force: boolean): Promise<void> {
-  let ok = false;
-  try {
-    const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) {
-      ok = false;
-    } else {
-      const j = await r.json().catch(() => null);
-      // 代际守卫：被更晚发出的读取取代后，本次不写任何模块状态。
-      if (seq !== updateBadgeRequestSeq) return;
-      if (!hasDashboardVersionData(j)) {
-        if (botmuxUpdateStatus) {
-          botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
-          updateBehind = false;
-          updateBadgeKind = null;
-          latestVersion = null;
-          renderShell();
-        }
-        ok = false;
-      } else {
-        botmuxUpdateStatus = { ...j, readFailed: false } as BotmuxUpdateStatus;
-        const runtime = Array.isArray(j.cliUpdates)
-          ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
-          : null;
-        if (j.behind === true && j.latest) {
-          updateBehind = true;
-          updateBadgeKind = 'botmux';
-          latestVersion = String(j.latest);
-        } else if (runtime) {
-          updateBehind = true;
-          updateBadgeKind = 'runtime';
-          latestVersion = String(runtime.latest);
-        } else {
-          updateBehind = false;
-          updateBadgeKind = null;
-          latestVersion = null;
-        }
-        renderShell();
-        ok = j.versionLookupOk !== false;
-      }
-    }
-  } catch {
-    ok = false;
+function renderVersionStatus(): void {
+  const { status } = dashboardVersionStatus.getSnapshot();
+  botmuxUpdateStatus = status as BotmuxUpdateStatus | null;
+  const runtime = Array.isArray(status?.cliUpdates)
+    ? status.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
+    : null;
+  if (!status?.readFailed && status?.behind === true && status.latest) {
+    updateBehind = true;
+    updateBadgeKind = 'botmux';
+    latestVersion = status.latest;
+  } else if (!status?.readFailed && runtime) {
+    updateBehind = true;
+    updateBadgeKind = 'runtime';
+    latestVersion = String(runtime.latest);
+  } else {
+    updateBehind = false;
+    updateBadgeKind = null;
+    latestVersion = null;
   }
-  // 仅当本次仍是最新代时结果才权威并扇出；stale 代际自行结束时不触发，
-  // 其等待者由更新的代际结算转接。
-  settleLatestBadgeGeneration(seq, ok);
+  renderShell();
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
@@ -2191,6 +2147,7 @@ void (async () => {
   store.on(() => {
     renderShell();
   });
+  dashboardVersionStatus.subscribe(renderVersionStatus);
 
   await loadAuthState();
   renderShell();

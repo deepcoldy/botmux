@@ -62,6 +62,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   },
   { id: 'settings-repo-picker', module: 'settings.moduleGeneral', section: 'settings.sectionRepoPicker', fields: ['settings.repoPickerMode'] },
   { id: 'settings-worktree', module: 'settings.moduleGeneral', section: 'settings.sectionWorktree', fields: ['settings.worktreeRoot'] },
+  { id: 'settings-session-temp', module: 'settings.moduleGeneral', section: 'settings.sectionSessionTemp', fields: ['settings.sessionTmpRoot', 'settings.sessionTmpIdleMaxDays'] },
   { id: 'settings-schedule', module: 'settings.moduleGeneral', section: 'settings.sectionSchedule', fields: ['settings.scheduleTimeZone', 'settings.sessionCleanupEnable', 'settings.sessionCleanupArchiveCodex'] },
   { id: 'settings-prompt-cache', module: 'settings.moduleGeneral', section: 'settings.sectionPromptCache', fields: ['promptCache.ttl', 'promptCache.keepalive'] },
   { id: 'settings-provider-recovery', module: 'settings.moduleGeneral', section: 'settings.sectionProviderRecovery', fields: ['providerRecovery.enabled', 'providerRecovery.maxWaitMinutes'] },

@@ -4,7 +4,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
+import { parseWrapperCli, selectionKeyForBot } from '../setup/cli-selection.js';
 import type { CodexServiceTier } from './codex-service-tier.js';
+import { loadTtadkCodexReasoningCatalog, ttadkToolForWrapper } from './ttadk-model-catalog.js';
 import { locateExecutable } from '../utils/executable.js';
 
 export type CodexServiceTierCheck =
@@ -113,9 +115,13 @@ export async function loadCodexServiceTierCatalog(
         resolved = result.inconclusive ? null : locateExecutable(result.resolved, env);
       }
       if (!resolved) return null;
+      const { detectTtadkSupportsDefaultModel } = await import('./ttadk-model-catalog.js');
+      const ttadkUseDefaultModelFlag = isTtadkWrapper(input.wrapperCli) && !(input.model ?? '').trim()
+        ? await detectTtadkSupportsDefaultModel(resolved!, env)
+        : false;
       const launch = buildWrappedLaunch(input.wrapperCli,
         [...(input.model && !isTtadkWrapper(input.wrapperCli) ? ['--model', input.model] : []), 'debug', 'models'],
-        () => resolved!, { ttadkModel: input.model });
+        () => resolved!, { ttadkModel: input.model, ttadkUseDefaultModelFlag });
       bin = launch.bin; args = launch.args;
       Object.assign(env, wrapperLaunchEnv(input.wrapperCli));
     }
@@ -167,4 +173,36 @@ export async function validateCodexServiceTier(input: {
   if (!input.serviceTier || input.serviceTier === 'default') return { ok: true };
   const catalog = await loadCodexServiceTierCatalog(input);
   return checkCodexServiceTierSupport(catalog, input.model, input.serviceTier);
+}
+
+/**
+ * Select the live catalogue loader for the worker's Codex launch-time reasoning
+ * effort gate. TTADK Codex loads the same `ttadk models -t codex -f json`
+ * catalogue that Dashboard advertises and save preflight validates against;
+ * profiles, remote backends and other registered gateways retain null.
+ */
+export function createCodexLaunchReasoningCatalogLoader(input: {
+  cliId: string;
+  cliBin: string;
+  env: NodeJS.ProcessEnv;
+  wrapperCli?: string;
+  model?: string;
+  codexProfile?: string;
+  remoteBackend?: boolean;
+  resolveWrapperBin?: (bin: string, env: NodeJS.ProcessEnv) => string | null | undefined;
+}): (() => Promise<readonly DebugModelCapabilities[] | null>) | null {
+  if (input.codexProfile || input.remoteBackend) return null;
+  const ttadkTool = ttadkToolForWrapper(input.wrapperCli);
+  if (ttadkTool && input.wrapperCli) {
+    const token = parseWrapperCli(input.wrapperCli)[0] ?? 'ttadk';
+    const bin = input.resolveWrapperBin?.(token, input.env) ?? locateExecutable(token, input.env) ?? token;
+    return () => loadTtadkCodexReasoningCatalog({ wrapperCli: input.wrapperCli, env: input.env, bin });
+  }
+  const customWrapper = Boolean(input.wrapperCli && selectionKeyForBot(input.cliId, input.wrapperCli) === input.cliId);
+  if (input.wrapperCli && !customWrapper) return null;
+  return () => loadCodexServiceTierCatalog({
+    cliBin: input.cliBin,
+    env: input.env,
+    ...(customWrapper ? { wrapperCli: input.wrapperCli, model: input.model } : {}),
+  });
 }

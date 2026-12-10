@@ -14,7 +14,7 @@ import {
   type CliOptionsState,
 } from '../src/dashboard/web/bot-defaults.js';
 import { BotAgentSection } from '../src/dashboard/web/bot-defaults-page.js';
-import { BotOnboardingDialog } from '../src/dashboard/web/bot-onboarding.js';
+import { BotOnboardingDialog, openBotOnboarding } from '../src/dashboard/web/bot-onboarding.js';
 import { ModelPickerField } from '../src/dashboard/web/field-controls.js';
 import { CodexProfilePicker } from '../src/dashboard/web/codex-profile-picker.js';
 
@@ -744,6 +744,319 @@ describe('BotOnboardingDialog 模型选择器', () => {
       expect(startBodies[0]).not.toHaveProperty('model');
     } finally {
       if (renderer) act(() => renderer.unmount());
+    }
+  });
+});
+
+describe('TTADK Dashboard model pickers', () => {
+  const codex = { id: 'ttadk-x-codex', label: 'TTADK × Codex', gateway: 'ttadk', acceptsModel: true } as const;
+  const coco = { id: 'ttadk-x-coco', label: 'TTADK × CoCo', gateway: 'ttadk', acceptsModel: false } as const;
+  const nativeClaude = { id: 'claude-code', label: 'Claude', modelChoices: ['sonnet'] } as const;
+  const ttadkClaude = { id: 'ttadk-x-claude', label: 'TTADK × Claude', gateway: 'ttadk', acceptsModel: true } as const;
+  const catalog = { ...cliState, options: [codex, coco] };
+  const switchCatalog = { ...cliState, options: [nativeClaude, codex, ttadkClaude] };
+  const liveModels = ['gateway/live-model'];
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  let modelRequests: string[];
+
+  afterEach(() => {
+    if (renderer) act(() => renderer!.unmount());
+    renderer = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  function stubCatalog() {
+    modelRequests = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        modelRequests.push(url);
+        return Response.json({ models: liveModels, source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+  }
+
+  function stubSwitchDefaults() {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(switchCatalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        const key = new URL(url, 'https://probe.invalid').searchParams.get('key');
+        const defaultModel = key === codex.id ? 'codex/default' : key === ttadkClaude.id ? 'claude/default' : undefined;
+        return Response.json({
+          models: [defaultModel ?? 'sonnet'], source: 'live', ...(defaultModel ? { defaultModel } : {}),
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+  }
+
+  function modelMenuValues(id: string) {
+    return (renderer!.root.findByProps({ id }).props.options as MenuOption[]).map(option => option.value);
+  }
+
+  it('BotAgentSection offers live Codex models and skips discovery for CoCo', async () => {
+    stubCatalog();
+    const appId = 'ttadk_dashboard_models';
+    const section = React.createElement(BotAgentSection, {
+      bot: { larkAppId: appId, cliId: 'codex', wrapperCli: 'ttadk codex', agentSelectionKey: codex.id, model: '' },
+      sessionFallback: 'codex',
+      cliState: catalog,
+      patchBot: () => undefined,
+    });
+    await act(async () => {
+      renderer = TestRenderer.create(section);
+    });
+    expect(modelRequests).toEqual([`/api/cli-options/models?key=ttadk-x-codex&bot=${appId}`]);
+    expect(modelMenuValues('bd-menu-agentModel')).toContain(liveModels[0]);
+    expect(modelMenuValues('bd-menu-agentModel')).not.toContain(cliState.ttadkModelSuggestions[0]);
+
+    await act(async () => renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(coco.id));
+    expect(modelRequests).toHaveLength(1);
+    expect(renderer!.root.findByType(ModelPickerField).props.disabled).toBe(true);
+  });
+
+  it('BotAgentSection upgrades auto-filled static TTADK default to live defaultModel without altering saved choices', async () => {
+    const claude = { id: 'claude-code', label: 'Claude', modelChoices: ['sonnet'] } as const;
+    const withClaude = { ...cliState, options: [claude, codex, coco] };
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return Response.json({ models: ['gateway-default', 'gateway-alt'], defaultModel: 'gateway-default', source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_auto_default', cliId: 'claude-code', agentSelectionKey: claude.id, model: '' },
+        sessionFallback: 'claude-code',
+        cliState: withClaude,
+        patchBot: () => undefined,
+      }));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(codex.id);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('gateway-default');
+
+    // Switching away clears the auto-filled live default back to empty.
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(claude.id);
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('');
+  });
+
+  it('BotAgentSection transfers an auto live default to the next TTADK tool', async () => {
+    stubSwitchDefaults();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_switch_default', cliId: 'claude-code', agentSelectionKey: nativeClaude.id, model: '' },
+        sessionFallback: nativeClaude.id,
+        cliState: switchCatalog,
+        patchBot: () => undefined,
+      }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('codex/default');
+
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(ttadkClaude.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('claude/default');
+  });
+
+  it('BotAgentSection keeps a saved TTADK model when the live default arrives', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_saved_model', cliId: 'codex', agentSelectionKey: codex.id, model: 'saved-model' },
+        sessionFallback: 'codex',
+        cliState: catalog,
+        patchBot: () => undefined,
+      }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('saved-model');
+  });
+
+  it('BotAgentSection never overwrites a manually chosen placeholder-shaped value with the live default', async () => {
+    const claude = { id: 'claude-code', label: 'Claude', modelChoices: ['sonnet'] } as const;
+    const withClaude = { ...cliState, options: [claude, codex] };
+    let resolveModels!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return new Promise<Response>(resolve => { resolveModels = resolve; });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_manual_model', cliId: 'claude-code', agentSelectionKey: claude.id, model: '' },
+        sessionFallback: 'claude-code',
+        cliState: withClaude,
+        patchBot: () => undefined,
+      }));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+    // User explicitly picks/types the very same static placeholder string after
+    // the auto-fill; the late live response must not replace an explicit edit.
+    await act(async () => {
+      renderer!.root.findByType(ModelPickerField).props.onChange(cliState.ttadkModelDefault);
+    });
+    await act(async () => {
+      resolveModels(Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+  });
+
+  it('BotOnboardingDialog keeps a manually reselected placeholder-shaped model when the live default arrives', async () => {
+    let resolveModels!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return new Promise<Response>(resolve => { resolveModels = resolve; });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByType(ModelPickerField).props.onChange(cliState.ttadkModelDefault);
+    });
+    await act(async () => {
+      resolveModels(Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+  });
+
+  it('BotOnboardingDialog clears an auto live default when switching to a native CLI', async () => {
+    stubSwitchDefaults();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('codex/default');
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(nativeClaude.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('');
+  });
+
+  it('BotOnboardingDialog transfers an auto live default between TTADK tools', async () => {
+    stubSwitchDefaults();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('codex/default');
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(ttadkClaude.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('claude/default');
+  });
+
+  it('BotOnboardingDialog offers live Codex models and hides the picker for CoCo', async () => {
+    stubCatalog();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+    });
+    const chooseCli = (key: string) => renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(key);
+    await act(async () => chooseCli(codex.id));
+    expect(modelRequests.filter(url => url.includes('ttadk-x-'))).toEqual([
+      '/api/cli-options/models?key=ttadk-x-codex',
+    ]);
+    expect(modelMenuValues('bd-menu-ob-model')).toContain(liveModels[0]);
+    expect(modelMenuValues('bd-menu-ob-model')).not.toContain(cliState.ttadkModelSuggestions[0]);
+
+    await act(async () => chooseCli(coco.id));
+    expect(modelRequests.some(url => url.includes('ttadk-x-coco'))).toBe(false);
+    expect(renderer!.root.findAllByType(ModelPickerField)).toHaveLength(0);
+  });
+  it('BotOnboardingDialog upgrades auto-filled static TTADK default to live defaultModel', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return Response.json({ models: ['gateway-default', 'gateway-alt'], defaultModel: 'gateway-default', source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('gateway-default');
+  });
+
+  it('BotOnboardingDialog does not treat a cloned saved placeholder as an auto default', async () => {
+    vi.stubGlobal('window', { dispatchEvent: vi.fn() });
+    let resolveModels!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return new Promise<Response>(resolve => { resolveModels = resolve; });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    try {
+      await act(async () => {
+        await openBotOnboarding('cli_source', { cliId: codex.id, model: cliState.ttadkModelDefault });
+        renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+        await new Promise(resolve => setTimeout(resolve, 10));
+      });
+      expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+      await act(async () => {
+        resolveModels(Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' }));
+        await new Promise(resolve => setTimeout(resolve, 10));
+      });
+      expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+      renderer = undefined;
+      await openBotOnboarding();
     }
   });
 });

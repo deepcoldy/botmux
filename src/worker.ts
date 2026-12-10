@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
+import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
@@ -221,7 +222,7 @@ import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, veri
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
 import { assertWorkingDirStaysInRoleLibrary, roleLibraryRoot, roleLibrarySubtree } from './core/role-library.js';
 import { assistantAttachmentsBucket, assistantUserHome, assistantWorkDir, isValidAssistantOpenId, removeTopLevelSymlinks, stripRefreshToken, syncAssistantTemplate } from './core/assistant-mode.js';
-import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.js';
+import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } from './core/session-temp.js';
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
@@ -758,7 +759,8 @@ import {
   upgradeRequired, waitForCodexExit,
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
-import { buildWrappedLaunch, isTtadkWrapper, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { buildWrappedLaunch, isTtadkWrapper, parseWrapperCli, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { detectTtadkCodexCapabilities, detectTtadkSupportsDefaultModel } from './services/ttadk-model-catalog.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2133,16 +2135,21 @@ async function codexLaunchReasoningEffort(
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
+  const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
+    && isTtadkWrapper(cfg.wrapperCli);
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
     requireCatalog: Boolean(customWrapper),
-    // Profiles, remote backends and registered gateway integrations keep
-    // their existing policies. A custom launcher supplies its own catalogue.
-    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
-      ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
+    // TTADK advertises reasoning levels through its gateway catalogue, so the
+    // launch gate must consume the same capabilities as Dashboard save/pickers.
+    // Profiles, other registered gateways and remote backends keep their policies.
+    loadCatalog: ttadkCodex
+      ? () => detectTtadkCodexCapabilities(cfg.wrapperCli, env)
+      : (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+        ? null
+        : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
@@ -25965,7 +25972,10 @@ function observeAntigravityWorkingData(data: string): void {
   noteAntigravityWorkingOwner();
 }
 
-const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview();
+const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
+  () => antigravityBackgroundDeliveryPath(process.env.SESSION_DATA_DIR, sessionId),
+);
+let antigravityQuietHeldCandidateKey: string | undefined;
 const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
 
 /**
@@ -26188,15 +26198,21 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   const programStatusBlocked = !!idleDetector?.programStatusBlock();
   const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
+  const backgroundWorkHolds = transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
+    || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
+  const awaitingPreviewReceipt = !!owner && antigravityBackgroundReplyPreview.hasUnacknowledgedText(
+    owner, candidate.text, lastInitConfig?.adoptMode === true,
+    { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
+  );
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
     && shouldDeferAntigravityQuietFinalForProgramStatus({
       blocked: programStatusBlocked,
-      // While the transcript itself proves background work is still running,
+      // While the transcript or authoritative footer proves background work,
       // Antigravity intentionally keeps OSC 7501 `working` until those tasks
       // settle — and the branch below NEVER flushes `assistant_final` (it only
       // publishes a non-terminal background reply preview). Do not let the
       // expected `working` hold block background-reply preview delivery.
-      heldWorking: transcriptWorkPending ? false : programStatusHeldWorking,
+      heldWorking: backgroundWorkHolds || awaitingPreviewReceipt ? false : programStatusHeldWorking,
       programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
       candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
         ? now - antigravityQuietCandidateFirstSeenAtMs
@@ -26217,24 +26233,22 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
   // 旧轮次留下的 footer task 数量不能阻塞没有新增后台工作的下一轮。
-  if (transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
-    || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
-    // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
-    // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
-    // 真终态 flush。纯屏幕 footer 证据清除时，同一候选会走下面的原有 flush 交付
-    // 一次；若此时也发预览，用户会收到正文相同的两张卡片。
-    if (transcriptWorkPending && owner && quietCandidateStable) {
+  if (backgroundWorkHolds || awaitingPreviewReceipt) {
+    // 长驻任务可以跨 USER_INPUT 存活，而 transcript 的轮内等待会被清空。
+    // footer 仍能阻止真终态，但不能同时吞掉已经生成的用户正文。
+    // 先交付非终态预览；footer 清零后等待其送达回执，终态发送路径再按已确认
+    // 正文去重，避免 preview 与 final_output 在网络延迟期间并发重复投递。
+    if (owner && quietCandidateStable) {
       publishAntigravityBackgroundReply(owner, candidate);
     }
-    if (!transcriptWorkPending) {
-      // footer 阻塞期间的静止不代表回调已经结束；清零后重新等待完整 quiet tick，
-      // 让随后到达的工具记录/真正终稿有机会替换等待文案。
-      antigravityQuietCandidateKey = undefined;
-      antigravityQuietCandidateCompleteOffset = undefined;
-      antigravityQuietCandidateAgeKey = undefined;
-      antigravityQuietCandidateAgeOffset = undefined;
-      antigravityQuietCandidateFirstSeenAtMs = undefined;
-    }
+    // 保留候选的稳定性，下一次 quiet tick 才能交付预览。每次 footer
+    // 阻塞都清空它会使 quietCandidateStable 永远为 false。
+    if (backgroundWorkHolds) antigravityQuietHeldCandidateKey = key;
+    return;
+  }
+  if (antigravityQuietHeldCandidateKey === key) {
+    antigravityQuietHeldCandidateKey = undefined;
+    // 后台证据刚清零；再等一个完整 quiet tick，留给迟到的真正终稿。
     return;
   }
   if (!quietCandidateStable) return;
@@ -27643,12 +27657,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // typeof/optional guards keep AST-extracted harness fixtures without the
     // preview singleton on scope working.
     if (lastInitConfig?.cliId === 'antigravity'
-      && !adoptMode
       && !turn.isLocal
       && typeof antigravityBackgroundReplyPreview !== 'undefined'
       && antigravityBackgroundReplyPreview?.hasAcknowledgedText?.(
         { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
         postContent,
+        Date.now(),
+        { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
       )) {
       log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
       usageLimitTracker.noteTurnCompleted(turnOutcome);
@@ -27683,6 +27698,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
       content: postContent,
+      ...(lastInitConfig?.cliId === 'antigravity' && !turn.isLocal
+        && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        ? { antigravityBackgroundReplyUuid: antigravityBackgroundReplyPreview?.recoveryUuid?.(
+          { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt }, postContent,
+          { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
+        ) } : {}),
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,
@@ -49373,6 +49394,23 @@ async function spawnCliBody(
   // canonical paths only, so every handoff path the wrapper launch carries
   // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
   // be canonical. Unsandboxed launches keep their exact lexical form.
+  // Probe once per ttadk binary whether `--default-model` is supported when
+  // bot.model is unset, so newer ttadk uses its live catalog default instead of
+  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
+  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
+    ? await (() => {
+        const effectiveEnv = buildEffectiveChildEnv({
+          base: childEnv,
+          botEnv: perBotInjectEnv,
+          mojoEnv: effectiveBackendType === 'mojo'
+            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+            : undefined,
+        });
+        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
+        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
+        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
+      })()
+    : false;
   function applyWrapperCliLaunch(opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } {
     if (!cfg.wrapperCli) return { applied: false };
     // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
@@ -49426,6 +49464,7 @@ async function spawnCliBody(
     }
     const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
       ttadkModel: cfg.model,
+      ttadkUseDefaultModelFlag,
       childPath: effectiveChildEnv.PATH,
       aidenCodexRealBin: wiring.aidenCodexRealBin,
       aidenCodexShimDir,
@@ -49457,7 +49496,12 @@ async function spawnCliBody(
       // (CoCo excluded — it takes no -m). The model is sourced from the bot's
       // `model` config (editable in the dashboard), NOT baked into wrapperCli.
       if (ttadkGateway) {
-        log(`ttadk launcher: model=${(cfg.model ?? '').trim() || 'glm-5.1 (default)'} injected as -m, suppressed on underlying ${cfg.cliId}`);
+        const explicitModel = (cfg.model ?? '').trim();
+        log(explicitModel
+          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
+          : ttadkUseDefaultModelFlag
+            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
+            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
       }
       // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
       // a model/session selector at startup plus terminal quirks that fight
@@ -50019,6 +50063,7 @@ async function spawnCliBody(
         wrapperInsideSandbox: !!sandboxWrapperLaunch,
         binResolver: (b) => locateOnPath(b) ?? b,
         ttadkModel: cfg.model,
+        ttadkUseDefaultModelFlag,
       });
       capturedSpawnCommand = cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
         backendType: effectiveBackendType,
@@ -58990,6 +59035,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           break;
         }
       }
+      setWorkerSessionTempRoot(msg.sessionTmpRoot);
       lastInitConfig = msg;
       resetFollowUpReplyStateForInit();
       resetFoldBackgroundUpdatesStateForInit();
@@ -61511,6 +61557,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'absorbed_reply_delivered': {
       antigravityBackgroundReplyPreview.acknowledge(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
       noteAbsorbedReplyDelivered(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
+      break;
+    }
+
+    case 'absorbed_reply_skipped': {
+      // Hidden auxiliary UI is not a delivered answer. Release the preview
+      // barrier without suppressing the API/headless turn's eventual result.
+      antigravityBackgroundReplyPreview.skip(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
       break;
     }
 

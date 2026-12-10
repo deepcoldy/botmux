@@ -845,6 +845,132 @@ describe('durable Lark session control runtime', () => {
     await store.close();
   });
 
+  it('does not resume a target that became active while its card was building', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-resume-stale-card-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    await admitDurableLarkSession({ facade, message: message(), session: session({
+      status: 'closed', closedAt: '2026-10-09T00:01:00.000Z',
+    }) });
+    let persisted: Session | undefined;
+    let releaseCard!: () => void;
+    let markCardStarted!: () => void;
+    const cardStarted = new Promise<void>(resolve => { markCardStarted = resolve; });
+    const card = new Promise<string>(resolve => { releaseCard = () => resolve('closed'); });
+    const buildClosedCard = vi.fn(() => {
+      markCardStarted();
+      return card;
+    });
+    const resumeSession = vi.fn(async () => ({ ok: false as const, error: 'must_not_run' }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => [], findActiveSession: () => undefined,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: value => { persisted = structuredClone(value); return persisted; },
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession, buildClosedCard, buildActiveCard: () => 'active', resumeRefusedText: error => error,
+    });
+    const input = control('resume');
+    const resolved = await runtime.resolve(input.control, { claim: input.claim, signal: new AbortController().signal });
+    expect(buildClosedCard).not.toHaveBeenCalled();
+    if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+
+    const executing = resolved.target.execute(new AbortController().signal);
+    await cardStarted;
+    persisted = { ...persisted!, status: 'active' };
+    await admitDurableLarkSession({ facade, message: message(), session: session({ status: 'active' }) });
+    releaseCard();
+    await expect(executing).resolves.toEqual({ kind: 'not_applied', error: 'resume target changed before effect' });
+    expect(resumeSession).not.toHaveBeenCalled();
+    await facade.stop();
+    await store.close();
+  });
+
+  it.each(['close', 'resume'] as const)('aborts %s without side effects when the claim dies during card building', async action => {
+    const dir = mkdtempSync(join(tmpdir(), `botmux-control-${action}-abort-card-`));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const canonical = session({
+      status: action === 'close' ? 'active' : 'closed',
+      ...(action === 'resume' ? { closedAt: '2026-10-09T00:01:00.000Z' } : {}),
+    });
+    await admitDurableLarkSession({ facade, message: message(), session: canonical });
+    const live = action === 'close' ? { session: canonical, streamCardId: 'om_card' } as DaemonSession : undefined;
+    let persisted: Session | undefined = action === 'close' ? structuredClone(canonical) : undefined;
+    let releaseCard!: () => void;
+    let markCardStarted!: () => void;
+    const cardStarted = new Promise<void>(resolve => { markCardStarted = resolve; });
+    const card = new Promise<string>(resolve => { releaseCard = () => resolve('closed'); });
+    const buildClosedCard = vi.fn(() => { markCardStarted(); return card; });
+    const closeSession = vi.fn(async () => ({ ok: true as const }));
+    const resumeSession = vi.fn(async () => ({ ok: false as const, error: 'must_not_run' }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => live ? [live] : [], findActiveSession: () => live,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: value => { persisted = structuredClone(value); return persisted; },
+      canOperate: () => true, closeSession, resumeSession,
+      buildClosedCard, buildActiveCard: () => 'active', resumeRefusedText: error => error,
+    });
+    const input = control(action);
+    const resolved = await runtime.resolve(input.control, { claim: input.claim, signal: new AbortController().signal });
+    if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+    const controller = new AbortController();
+    const executing = resolved.target.execute(controller.signal);
+    await cardStarted;
+    controller.abort(new Error('lease lost'));
+    releaseCard();
+
+    await expect(executing).resolves.toEqual({ kind: 'not_applied', error: 'control claim aborted before effect' });
+    expect(action === 'close' ? closeSession : resumeSession).not.toHaveBeenCalled();
+    await expect(resolved.target.reconcile(controller.signal)).rejects.toThrow('lease lost');
+    await facade.stop();
+    await store.close();
+  });
+
+  it('aborts resume during the post-card canonical read without calling resumeSession', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-resume-abort-read-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    await admitDurableLarkSession({ facade, message: message(), session: session({
+      status: 'closed', closedAt: '2026-10-09T00:01:00.000Z',
+    }) });
+    let persisted: Session | undefined;
+    const resumeSession = vi.fn(async () => ({ ok: false as const, error: 'must_not_run' }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => [], findActiveSession: () => undefined,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: value => { persisted = structuredClone(value); return persisted; },
+      canOperate: () => true, closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession, buildClosedCard: () => 'closed', buildActiveCard: () => 'active', resumeRefusedText: error => error,
+    });
+    const input = control('resume');
+    const resolved = await runtime.resolve(input.control, { claim: input.claim, signal: new AbortController().signal });
+    if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+    let releaseRead!: (record: Awaited<ReturnType<typeof store.readSession>>) => void;
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>(resolve => { markReadStarted = resolve; });
+    const read = new Promise<Awaited<ReturnType<typeof store.readSession>>>(resolve => { releaseRead = resolve; });
+    const readSpy = vi.spyOn(store, 'readSession').mockImplementationOnce(() => { markReadStarted(); return read; });
+    const controller = new AbortController();
+    const executing = resolved.target.execute(controller.signal);
+    await readStarted;
+    controller.abort(new Error('lease lost during canonical read'));
+    const canonicalRecord = await store.readSession('om_root::cli_test');
+    readSpy.mockRestore();
+    releaseRead(canonicalRecord);
+
+    await expect(executing).resolves.toEqual({ kind: 'not_applied', error: 'control claim aborted before effect' });
+    expect(resumeSession).not.toHaveBeenCalled();
+    await facade.stop();
+    await store.close();
+  });
+
   it('settles a safe resume refusal once and delivers a durable notice', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-refusal-'));
     tempDirs.push(dir);

@@ -26,9 +26,10 @@ import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
-import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
+import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../services/antigravity-background-reply.js';
+import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
@@ -222,7 +223,7 @@ import { triggerEnvDigest } from '../services/trigger-env.js';
 import { mayRestoreWriteAdmission } from '../adapters/backend/destroy-result.js';
 import { config } from '../config.js';
 import { archiveUndeliveredReply, shellQuoteDisplayDir } from '../services/undelivered-reply-archive.js';
-import { readGlobalConfig, configuredProtectedMcpEnvKeys } from '../global-config.js';
+import { readGlobalConfig, readSessionTempConfig, configuredProtectedMcpEnvKeys } from '../global-config.js';
 import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
 import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
@@ -269,7 +270,7 @@ import {
   recordExternalAuthorizationWaitCard,
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
-import { buildClosedSessionCard } from './closed-session-card.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
@@ -494,7 +495,7 @@ import {
   registerMcpLinkRefsFromWorker,
   resolveMcpHostDeliveryLinkRefsFromWorker,
 } from './link-ref-ipc.js';
-import { cleanupSessionTempDirAfterExit } from './session-temp.js';
+import { cleanupSessionTempDirAfterExit, sessionTempRootForSession } from './session-temp.js';
 import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
@@ -18508,19 +18509,49 @@ async function closeSessionBody(
       const botCfg = getBot(ds.larkAppId).config;
       if (!botCfg.privateCard && !streamingCardDisabled(ds)
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
-        pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
-        ds.pendingCardId = ds.streamCardId;
-        ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
-        // The closed card replaces any waiting screen patch. Settle that
-        // renderer separately so its callback cannot consume the close receipt.
+        const cardId = ds.streamCardId;
+        const closeFence = captureStreamingCardPatchFence(ds, cardId);
+        const locale = localeForBot(ds.larkAppId);
+        const cachedTtadkDefaultModelFlag = cachedClosedCardTtadkDefaultModelFlag(ds);
+        // The closed card replaces any waiting screen patch immediately —
+        // even when a cold TTADK capability probe completes asynchronously —
+        // so closeSessionBody keeps its zero-await synchronous preamble through
+        // identity/reaction cleanup and no stale screen patch can land after close.
+        ds.pendingCardJson = undefined;
+        ds.pendingCardId = undefined;
+        pendingStreamingCardPatchFence.delete(ds);
         pendingStreamingCardPatchSettlement.get(ds)?.(false);
         pendingStreamingCardPatchSettlement.delete(ds);
         pendingStreamingCardPatchVisibleStatus.delete(ds);
+        let settleReceipt: ((delivered: boolean) => void) | undefined;
         if (opts?.onClosedCardQueued) {
-          const receipt = new Promise<boolean>(resolve => pendingStreamingCardPatchSettlement.set(ds, resolve));
+          const receipt = new Promise<boolean>(resolve => { settleReceipt = resolve; });
           opts.onClosedCardQueued(receipt, ds.streamCardReplyTargetKey);
         }
-        if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        const enqueueClosedCard = (cardJson: string) => {
+          if (!closeFence()) {
+            settleReceipt?.(false);
+            return;
+          }
+          pendingStreamingCardPatchFence.set(ds, closeFence);
+          ds.pendingCardId = cardId;
+          ds.pendingCardJson = cardJson;
+          if (settleReceipt) pendingStreamingCardPatchSettlement.set(ds, settleReceipt);
+          if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        };
+        if (cachedTtadkDefaultModelFlag !== undefined) {
+          enqueueClosedCard(buildClosedSessionCard(ds, locale, undefined, {
+            ttadkUseDefaultModelFlag: cachedTtadkDefaultModelFlag,
+          }));
+        } else {
+          void buildClosedSessionCardAsync(ds, locale).then(
+            enqueueClosedCard,
+            error => {
+              settleReceipt?.(false);
+              logger.warn(`[${sessionId.slice(0, 8)}] Could not freeze closed session card: ${error}`);
+            },
+          );
+        }
       }
     } catch (error) {
       logger.warn(`[${sessionId.slice(0, 8)}] Could not freeze closed session card: ${error}`);
@@ -18539,7 +18570,7 @@ async function closeSessionBody(
       if (findActiveBySessionId(sessionId)) return false;
       if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
       return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
-    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir));
+    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir), closedSnapshot?.sessionTmpRoot);
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;
@@ -26655,6 +26686,28 @@ function restoreSharedResumeImportIntent(
   if (ds.initConfig) ds.initConfig.allowSharedResumeImport = previous.allowSharedResumeImport;
 }
 
+/** Pin only once the custom-root feature is in play. A legacy active tree stays
+ * at its existing default location; a session without one adopts the configured
+ * root. This prevents a replacement worker from naming B while its warm pane,
+ * sandbox mounts or identity publications still belong to A. Once the pinned
+ * tree is gone and this is not a warm reattach, the selector rotates the durable
+ * pin to the current root; a warm reattach preserves even a missing path. */
+function pinSessionTempRoot(ds: DaemonSession, preserveMissingPin = false): string | undefined {
+  const existing = ds.session.sessionTmpRoot;
+  const pinned = sessionTempRootForSession(
+    config.session.dataDir,
+    ds.session.sessionId,
+    existing,
+    existing !== undefined && preserveMissingPin ? undefined : readSessionTempConfig().sessionTmpRoot,
+    { preserveMissingPin },
+  );
+  if (pinned !== undefined && pinned !== existing) {
+    ds.session.sessionTmpRoot = pinned;
+    sessionStore.updateSession(ds.session);
+  }
+  return pinned;
+}
+
 function forkWorkerPrepared(
   ds: DaemonSession,
   promptInput: string | CliTurnPayload,
@@ -28064,6 +28117,7 @@ function forkWorkerPrepared(
   const effectiveInstanceBinding = effectiveCodexInstanceBinding(ds.session.cliInstanceBinding, ds.session);
   initMsg = {
     type: 'init',
+    sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
     sessionTag: ds.session.sessionTag ? structuredClone(ds.session.sessionTag) : undefined,
@@ -39768,6 +39822,8 @@ function setupWorkerHandlers(
         // unchanged.
         const backgroundProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
         const antigravityProgress = isAntigravityOrdinaryProgress(effectiveCliId, msg);
+        // A queued skip after session deletion must not recreate its journal.
+        if (backgroundProgress && (!ownsLifecycleMutation() || ds.session.status === 'closed')) break;
         if (!backgroundProgress && !antigravityProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
           logger.warn(`[${t}] Ignored absorbed_reply from a session that cannot fold input`);
           break;
@@ -39782,7 +39838,26 @@ function setupWorkerHandlers(
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+        const backgroundPath = backgroundProgress
+          ? antigravityBackgroundDeliveryPath(config.session.dataDir, ds.session.sessionId) : undefined;
+        const backgroundIdentity = {
+          turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+          // Must mirror the anchor the worker received in init (sessionAnchorId):
+          // chat-scope sessions store the banner/chat seed in session.rootMessageId
+          // for audit only, while the worker keys scope on ds.chatId. Using the raw
+          // field here would make the durable receipt unreadable across the boundary.
+          chatId: ds.chatId, rootMessageId: sessionAnchorId(ds),
+          text: bridgePostText(msg.answer, ds.adoptedFrom != null),
+        };
+        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          if (backgroundProgress) skipAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid);
+          if (backgroundProgress && !worker.killed) worker.send({
+            type: 'absorbed_reply_skipped', turnId: msg.turnId,
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            replyUuid: msg.replyUuid,
+          });
+          break;
+        }
         if (!msg.answer.trim()) break;
         // Said only in a thinking summary, the answer is thinking content: a
         // bot or chat with the thinking display off does not get it.
@@ -39824,7 +39899,9 @@ function setupWorkerHandlers(
         const replyTarget = isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
-        const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, msg.replyUuid);
+        const backgroundReceipt = backgroundProgress
+          ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid) : undefined;
+        const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, backgroundReceipt?.replyUuid ?? msg.replyUuid);
         if (msg.progress && !backgroundProgress) {
           // Progress is best effort: the turn's final does not wait for it,
           // nor does a graceful shutdown. A newer progress or the exact turn
@@ -39860,23 +39937,15 @@ function setupWorkerHandlers(
         // provider key keep an attempt whose response was lost from posting a
         // second copy.
         const finishDelivery = beginFinalOutputDelivery(ds, msg.turnId);
-        let backgroundReplyFile: PreparedReplyFile | undefined;
+        const backgroundReplyFileState: { file?: PreparedReplyFile } = {};
         try {
           const result = await deliverWithRetry(
             async () => {
+              if (backgroundProgress) return deliverAntigravityBackgroundCarriers(ds, backgroundIdentity,
+                backgroundReceipt?.replyUuid ?? msg.replyUuid,
+                (body, kind, turnId, options) => scopedReply(body, kind, turnId, { ...options, ...(replyTarget ? { replyTarget } : {}) }),
+                ownsLifecycleMutation, false, backgroundReplyFileState);
               const messageId = await scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
-              // 后台等待正文可能是用户最终需要的完整报告。新输入会结束旧轮次，
-              // 因此卡片截断时必须同时交付全文，且两者均送达后才确认。
-              if (backgroundProgress && msg.answer.length > ABSORBED_REPLY_MAX_CHARS) {
-                backgroundReplyFile = await prepareReplyFile(msg.answer,
-                  localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir), backgroundReplyFile);
-                backgroundReplyFile.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: backgroundReplyFile.bytes });
-                if (!ownsLifecycleMutation()) throw new Error('Background reply owner changed');
-                await scopedReply(JSON.stringify({ file_key: backgroundReplyFile.key }), 'file', msg.turnId, {
-                  uuid: absorbedReplyUuid(ds.session.sessionId, msg.turnId, `${msg.replyUuid}:file`),
-                  ...(replyTarget ? { replyTarget } : {}),
-                });
-              }
               return messageId;
             },
             ownsLifecycleMutation,
@@ -41104,6 +41173,65 @@ const FINAL_OUTPUT_RETRY_BACKOFF_MS = [0, 5000, 15000];  // immediate, +5s, +15s
  *  returns the message already posted instead of posting another. */
 export function absorbedReplyUuid(sessionId: string, turnId: string, replyUuid: string): string {
   return `ar_${createHash('sha256').update(`${sessionId}:${turnId}:${replyUuid}`, 'utf8').digest('hex').slice(0, 46)}`;
+}
+
+/** Preview and authoritative recovery share the exact card/file carrier keys.
+ * Called behind each caller's existing output-authority and ownership gates. */
+async function deliverAntigravityBackgroundCarriers(
+  ds: DaemonSession,
+  identity: AntigravityBackgroundDeliveryIdentity,
+  replyUuid: string,
+  post: (body: string, kind: string, turnId: string, options: { uuid: string }) => Promise<string>,
+  owns: () => boolean,
+  final = false,
+  state: { file?: PreparedReplyFile } = {},
+): Promise<string> {
+  const path = antigravityBackgroundDeliveryPath(config.session.dataDir, ds.session.sessionId);
+  const record = final
+    ? handoffAntigravityBackgroundDelivery(path, identity, replyUuid)
+    : beginAntigravityBackgroundDelivery(path, identity, replyUuid);
+  const check = (beforeEffect = true) => {
+    if (!owns()) throw new Error('Background reply owner changed');
+    const current = readAntigravityBackgroundDelivery(path, identity);
+    if (current?.status === 'skipped' || (!final && current?.status === 'final')) {
+      throw new Error('Background reply retry ownership changed');
+    }
+    if (path && !current) throw new Error('Background reply journal removed');
+    if (beforeEffect && current && current.status !== 'delivered' && Date.now() - current.at >= ANTIGRAVITY_PROVIDER_DEDUP_MS) {
+      throw new Error('Background reply delivery unconfirmed beyond provider dedup window');
+    }
+    return current;
+  };
+  const current = check();
+  if (current?.status === 'delivered') return current.messageId!;
+  // Outside the provider's dedup window an unknown POST cannot safely replay.
+  // Fail the normal output attempt explicitly instead of hanging execution or
+  // falsely acknowledging delivery. Its durable output result remains retryable.
+  const canonicalUuid = record?.replyUuid ?? replyUuid;
+  const text = identity.text;
+  const loc = localeForBot(ds.larkAppId);
+  const answer = text.length > ABSORBED_REPLY_MAX_CHARS
+    ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
+  const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
+    workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
+  const messageId = await post(card, 'interactive', identity.turnId,
+    { uuid: absorbedReplyUuid(ds.session.sessionId, identity.turnId, canonicalUuid) });
+  const afterCard = check(false);
+  if (afterCard?.status === 'delivered') return afterCard.messageId!;
+  if (text.length > ABSORBED_REPLY_MAX_CHARS) {
+    state.file = await prepareReplyFile(text,
+      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir), state.file);
+    const afterPrepare = check();
+    if (afterPrepare?.status === 'delivered') return afterPrepare.messageId!;
+    state.file.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: state.file.bytes });
+    const afterUpload = check();
+    if (afterUpload?.status === 'delivered') return afterUpload.messageId!;
+    await post(JSON.stringify({ file_key: state.file.key }), 'file', identity.turnId,
+      { uuid: absorbedReplyUuid(ds.session.sessionId, identity.turnId, `${canonicalUuid}:file`) });
+    check(false);
+  }
+  completeAntigravityBackgroundDelivery(path, identity, messageId);
+  return messageId;
 }
 
 interface ProgressDeliveryToken { key: string; epoch: number }
@@ -43215,6 +43343,10 @@ function deliverFinalOutput(
             messageId: durableReplyTarget.rootMessageId,
             replyInThread: durableReplyTarget.mode === 'thread',
           };
+      const backgroundRecovery = effectiveCliId === 'antigravity' && (!msg.kind || msg.kind === 'bridge')
+        && !managedReceiver && !preparedListenerReply && msg.antigravityBackgroundReplyUuid
+        ? { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, chatId: ds.chatId,
+            rootMessageId: sessionAnchorId(ds), text: msg.content } : undefined;
       let providerOutput = canonicalOutput;
       if (sendReplyFile) {
         if (!ownsOpenSession()) { onComplete?.(false); return; }
@@ -43233,6 +43365,7 @@ function deliverFinalOutput(
       const durableDelivery = durableBridgeFinalOutputHandler
         && !managedReceiver
         && !preparedListenerReply
+        && !backgroundRecovery
         ? await durableBridgeFinalOutputHandler({
             daemonSession: ds,
             turnId: msg.turnId,
@@ -43252,7 +43385,12 @@ function deliverFinalOutput(
         onComplete?.(false);
         return;
       }
-      const unifiedReply = sendReplyFile || durableDelivery || handoff
+      const recoveredBackgroundMessageId = backgroundRecovery
+        ? await deliverAntigravityBackgroundCarriers(ds, backgroundRecovery, msg.antigravityBackgroundReplyUuid!,
+            (body, kind, turnId, options) => scopedReply(body, kind, turnId,
+              { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
+            ownsOpenSession, true, { file: imageFallback.replyFile }) : undefined;
+      const unifiedReply = recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff
         ? undefined
         : !managedReceiver && (!msg.kind || msg.kind === 'bridge')
           ? await updateTurnReplyCard(ds, msg.turnId, {
@@ -43273,7 +43411,7 @@ function deliverFinalOutput(
       );
       // Unified cards persist their own image downgrade. Managed VC replies
       // retain their audited payload; only legacy replies use this fallback.
-      const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
+      const messageId = recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
       if (messageId && failureDispatcherOpenId) {
@@ -44002,6 +44140,7 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg = {
     type: 'init',
+    sessionTmpRoot: pinSessionTempRoot(ds, true),
     sessionId: ds.session.sessionId,
     chatId: ds.chatId,
     chatType: ds.chatType,
