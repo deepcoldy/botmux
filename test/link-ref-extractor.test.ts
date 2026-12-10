@@ -73,11 +73,20 @@ describe('extractHttpUrlSpans', () => {
     });
 
     it('falls back to generic scanning for a bracket run plus a markdown link', () => {
-      const source = '['.repeat(64 * 1024) + '](https://example.test/path?x=1)';
+      // 1MB is the upstream per-input cap; without the guard this shape takes
+      // seconds of synchronous markdown-it parsing (measured >4s), so a 1s bound
+      // actually fails when the guard is removed.
+      const source = '['.repeat(1024 * 1024) + '](https://example.test/path?x=1)';
       const started = Date.now();
       const spans = extractHttpUrlSpans(source);
-      expect(Date.now() - started).toBeLessThan(2000);
+      expect(Date.now() - started).toBeLessThan(1000);
       expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path?x=1']);
+    });
+
+    it('keeps bold-link boundaries exact even when the density guard engages', () => {
+      const source = '['.repeat(20_000) + ' and **[docs](https://example.test/zzz)**';
+      const spans = extractHttpUrlSpans(source);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/zzz']);
     });
 
     it('still extracts bare URLs around a bracket run in generic mode', () => {

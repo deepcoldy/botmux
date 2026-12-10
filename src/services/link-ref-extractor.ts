@@ -39,6 +39,19 @@ function trimExternalUrlSuffix(candidate: string): string {
   let value = candidate;
   while (value) {
     const last = value.at(-1)!;
+    // 强调标记（** / __）贴在右括号或尾随标点之外时属于 Markdown 语法，
+    // 先剥掉这层标记再走括号配对；标记前是普通字符（如 ?wild=**）时保留。
+    if (last === '*' || last === '_') {
+      let runStart = value.length - 1;
+      while (runStart > 0 && (value[runStart - 1] === '*' || value[runStart - 1] === '_')) runStart -= 1;
+      const beforeRun = value[runStart - 1];
+      if (beforeRun !== undefined
+        && (CLOSING_TO_OPENING.has(beforeRun) || TRAILING_EXTERNAL_PUNCTUATION_RE.test(beforeRun))) {
+        value = value.slice(0, runStart);
+        continue;
+      }
+      break;
+    }
     const opening = CLOSING_TO_OPENING.get(last);
     if (opening && occurrences(value, last) > occurrences(value, opening)) {
       value = value.slice(0, -1);
