@@ -2,6 +2,7 @@ import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-di
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
+import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
@@ -7412,8 +7413,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
         {latestRun.coverage?.expansionDirectory && latestRun.coverage.expansionDirectory.shown < latestRun.coverage.expansionDirectory.active
           && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', latestRun.coverage.expansionDirectory)}</p>}
-        {latestRun.coverage?.chatsSkipped.some(chat => chat.reason === 'expansion_selection_unavailable')
-          && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectorySelectionFailed')}</p>}
+        {latestRun.coverage?.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+        {latestRun.coverage?.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+          {[chat.name || chat.chatId, improvementCoverageGapReason(chat.reason, ui.locale === 'en')].filter(Boolean).join(' · ')}
+        </p>)}
       </section>
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}

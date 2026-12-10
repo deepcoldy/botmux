@@ -8,7 +8,8 @@ import { analyzerFor } from '../src/services/oncall-improvement/analyzer.js';
 import { collectImprovementEvidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
 import { createOncallImprovementRuntime, improvementDashboardUrl } from '../src/services/oncall-improvement/runtime.js';
-import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
+import { LarkApiError, LARK_CODE_USER_OUT_OF_AVAILABILITY } from '../src/im/lark/lark-errors.js';
+import { ImprovementStore, type ImprovementProposal, type ImprovementResultNotice } from '../src/services/oncall-improvement/store.js';
 
 const appId = 'cli_fixture';
 const owner = 'ou_owner';
@@ -45,7 +46,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
   let deferredAnalysis: ReturnType<typeof heldOperation> | undefined;
   let deferredCollection: ReturnType<typeof heldOperation> | undefined;
   let deferredNotification: ReturnType<typeof heldOperation> | undefined;
-  let deferredFailureNotice: ReturnType<typeof heldOperation> | undefined;
+  let beforeProposalNotice: ReturnType<typeof heldOperation> | undefined;
   let deferredStartReceipt: ReturnType<typeof heldOperation> | undefined;
   let beforeStartNotice: ReturnType<typeof heldOperation> | undefined;
   let beforeFailureNotice: ReturnType<typeof heldOperation> | undefined;
@@ -54,13 +55,13 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
   let analysisError: Error | undefined;
   let analysisOutput: string | undefined;
   let lastInstructions = '';
-  const failureNotices: string[] = [];
-  const failureAttempts: string[] = [];
-  const manualFailureAttempts: string[] = [];
-  const manualFailureNotices: Array<{ recipient: string; error: string; runId: string }> = [];
+  const proposalNotices: ImprovementProposal[] = [];
+  const resultNotices: ImprovementResultNotice[] = [];
+  const resultAttempts: string[] = [];
   const failureWriteChecks: boolean[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
-  let failFailureNotice = false;
+  let resultSendError: Error | undefined;
+  let loseResultReceipt = false;
   const startNotices: string[] = [];
   const startAttempts: string[] = [];
   const startWriteChecks: boolean[] = [];
@@ -93,8 +94,12 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
       return JSON.stringify({ edits: [{ targetId: 'team-role', evidenceIds: ['observed'], rationale: 'Avoid repeat questions.',
         content: 'Record the reproduction steps.' }] });
     } })),
-    notify: async (_proposal, current) => {
+    notify: async (proposal, current) => {
+      const before = beforeProposalNotice;
+      beforeProposalNotice = undefined;
+      await before?.wait();
       if (!current()) throw new Error('stale');
+      proposalNotices.push(proposal);
       const id = 'om_fixture_' + ++notifications;
       await deferredNotification?.wait();
       return id;
@@ -108,25 +113,19 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
     refreshCard: async (proposal, current) => {
       if (current()) refreshed.push(proposal);
     },
-    notifyFailure: async (recipient, error, runId, current) => {
-      if (beforeFailureNotice) await beforeFailureNotice.wait();
-      const allowed = current();
-      failureWriteChecks.push(allowed);
-      if (!allowed) throw new Error('stale');
-      failureAttempts.push(runId);
-      if (failFailureNotice) throw new Error('send_failed');
-      failureNotices.push(`${recipient}:${error}`);
-      await deferredFailureNotice?.wait();
-    },
-    notifyManualFailure: async (recipient, error, runId, current) => {
-      if (beforeFailureNotice) await beforeFailureNotice.wait();
-      const allowed = current();
-      failureWriteChecks.push(allowed);
-      if (!allowed) throw new Error('stale');
-      manualFailureAttempts.push(runId);
-      if (failFailureNotice) throw new Error('send_failed');
-      manualFailureNotices.push({ recipient, error, runId });
-      await deferredFailureNotice?.wait();
+    notifyResult: async (notice, beforeWrite) => {
+      const before = beforeFailureNotice;
+      beforeFailureNotice = undefined;
+      await before?.wait();
+      try { beforeWrite(); }
+      catch (error) { failureWriteChecks.push(false); throw error; }
+      failureWriteChecks.push(true);
+      const uuid = notice.legacyUuid ?? notice.runId;
+      resultAttempts.push(uuid);
+      if (resultSendError) throw resultSendError;
+      if (!resultNotices.some(item => item.runId === notice.runId)) resultNotices.push(notice);
+      if (loseResultReceipt) throw new Error('ECONNRESET');
+      return `om_${uuid}`;
     },
     notifyStarted: async (recipient, runId, current, signal) => {
       if (beforeStartNotice) await beforeStartNotice.wait();
@@ -144,11 +143,13 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
-  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, failureNotices, failureAttempts, startNotices, collectionWindows,
-    failureWriteChecks, startWriteChecks, startAttempts, manualFailureAttempts, manualFailureNotices,
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, proposalNotices, resultNotices, resultAttempts, startNotices, collectionWindows,
+    failureWriteChecks, startWriteChecks, startAttempts,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
-    failFailureNotice: (value: boolean) => { failFailureNotice = value; },
-    blockFailureNotice: () => deferredFailureNotice = heldOperation(),
+    failResultNotice: (error: Error | undefined) => { resultSendError = error; },
+    loseResultReceipt: (value: boolean) => { loseResultReceipt = value; },
+    advanceTime: (ms: number) => { now += ms; },
+    blockBeforeProposalNotice: () => beforeProposalNotice = heldOperation(),
     blockStartReceipt: () => deferredStartReceipt = heldOperation(),
     blockBeforeFailureNotice: () => beforeFailureNotice = heldOperation(),
     blockBeforeStartNotice: () => beforeStartNotice = heldOperation(),
@@ -163,7 +164,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
       deferredAnalysis?.complete();
       deferredCollection?.complete();
       deferredNotification?.complete();
-      deferredFailureNotice?.complete();
+      beforeProposalNotice?.complete();
       deferredStartReceipt?.complete();
       beforeFailureNotice?.complete();
       beforeStartNotice?.complete();
@@ -173,27 +174,27 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
   };
 }
 
-it('defers scheduling until permission is ready and claims only one run on the same day across restart', async () => {
+it.each(['scheduled', 'manual'] as const)('records and sends the %s permission failure once', async mode => {
   const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
   try {
     f.setReady(false);
     expect((await f.runtime.check()).state).toBe('user_authorization_required');
-    f.setTime(day + 60 * 60_000);
-    await f.runtime.tick();
     expect(f.store.read().run).toBeUndefined();
-    f.setReady(true);
-    f.setTime(day + 65 * 60_000);
-    await f.runtime.tick();
-    await vi.waitFor(() => expect(f.store.read().run?.state).toBe('done'));
-    const runId = f.store.read().run?.id;
-    await vi.waitFor(() => expect(f.store.read().proposals[0]?.notification.state).toBe('sent'));
+    if (mode === 'scheduled') await scheduledRun(f, 0);
+    else await claimRun(f.runtime, 'permission-denied');
+    await vi.waitFor(() => expect(f.resultNotices).toEqual([expect.objectContaining({
+      runId: f.store.read().run!.id, owner, error: 'user_authorization_required',
+    })]));
+    await waitForRunToSettle(f.runtime);
     f.runtime.stop();
-    const resumed = f.create();
+    f.setReady(true);
+    resumed = f.create();
     await resumed.tick();
-    await vi.waitFor(() => expect(f.store.read().run?.id).toBe(runId));
-    expect(f.store.read().proposals).toHaveLength(1);
-    resumed.stop();
-  } finally { f.dispose(); }
+    if (mode === 'manual') expect((await resumed.run('permission-denied', owner)).status).toBe('duplicate');
+    expect(f.store.read().run?.state).toBe('failed');
+    expect(f.resultNotices).toHaveLength(1);
+  } finally { resumed?.stop(); f.dispose(); }
 });
 
 it('fences a manual scan on disable/re-enable and protects a replayed manual key', async () => {
@@ -443,6 +444,7 @@ async function claimRun(runtime: ReturnType<typeof createOncallImprovementRuntim
 
 async function scheduledRun(f: ReturnType<typeof fixture>, days: number, runtime = f.runtime) {
   const now = day + days * 24 * 60 * 60_000 + 65 * 60_000;
+  await runtime.check();
   f.setTime(now);
   await vi.waitFor(async () => {
     await runtime.tick();
@@ -451,47 +453,148 @@ async function scheduledRun(f: ReturnType<typeof fixture>, days: number, runtime
   await waitForRunToSettle(runtime);
 }
 
-it('sends the owner a terminal card for a failed manual HTTP analysis', async () => {
+it.each(['scheduled', 'manual'] as const)('sends coverage when a %s review has no suggestions', async mode => {
+  const f = fixture();
+  try {
+    f.answerWith('{"edits":[]}');
+    if (mode === 'scheduled') await scheduledRun(f, 0);
+    else await claimRun(f.runtime, 'no-suggestions');
+    await vi.waitFor(() => expect(f.store.read().run?.state).toBe('done'));
+    const run = f.store.read().run!;
+    await vi.waitFor(() => expect(f.resultNotices).toEqual([expect.objectContaining({
+      runId: run.id, owner, coverage: run.coverage,
+    })]));
+    expect(f.store.read().proposals).toHaveLength(0);
+    expect(f.resultAttempts).toEqual([run.id]);
+  } finally { f.dispose(); }
+});
+
+it.each([
+  ['manual', 'analyzer_timeout'],
+  ['scheduled', 'model_request_failed'],
+  ['scheduled', 'sensitive_target_content'],
+] as const)('sends %s failure %s as a terminal card', async (mode, error) => {
   const f = fixture();
   try {
     f.bot.oncallSelfImprovement = { ...f.config,
       analyzer: { kind: 'openai-compatible', endpoint: 'https://model.example.test/v1/chat/completions', model: 'fixture' } };
-    f.failAnalysis(new Error('model_request_failed'));
-    await claimRun(f.runtime, 'manual-http-failure');
-    await waitForRunToSettle(f.runtime);
-    const runId = f.store.read().run!.id;
-    expect(f.startNotices).toEqual([`${owner}:${runId}`]);
-    await vi.waitFor(() => expect(f.manualFailureNotices).toEqual([
-      { recipient: owner, error: 'model_request_failed', runId },
-    ]));
-    expect(f.failureNotices).toEqual([]);
-    expect(f.store.read().failureNotice).toBeUndefined();
+    f.failAnalysis(new Error(error));
+    if (mode === 'scheduled') await scheduledRun(f, 0);
+    else await claimRun(f.runtime, 'generic-failure');
+    await vi.waitFor(() => expect(f.resultNotices).toEqual([expect.objectContaining({
+      runId: f.store.read().run!.id, owner, error,
+    })]));
   } finally { f.dispose(); }
 });
 
-it('sends one terminal card for each started manual run with the same failure', async () => {
+it.each(['scheduled', 'manual'] as const)('notifies once for each %s run with the same cause', async mode => {
   const f = fixture();
   try {
-    const error = 'isolated_cli_unsupported';
-    f.failAnalysis(new Error(error));
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
     const ids: string[] = [];
-    for (const key of ['manual-1', 'manual-2']) {
-      await claimRun(f.runtime, key);
+    for (const index of [0, 1]) {
+      if (mode === 'scheduled') await scheduledRun(f, index);
+      else await claimRun(f.runtime, `manual-${index}`);
+      await vi.waitFor(() => expect(f.resultNotices).toHaveLength(index + 1));
       await waitForRunToSettle(f.runtime);
       const id = f.store.read().run!.id;
-      await vi.waitFor(() => expect(f.store.read().run?.manualFailureNotice?.sent).toBe(true));
-      expect(await f.runtime.run(key, owner)).toEqual({ status: 'duplicate', id });
+      await vi.waitFor(() => expect(f.store.read().resultNotices).toEqual([]));
+      if (mode === 'manual') expect(await f.runtime.run(`manual-${index}`, owner)).toEqual({ status: 'duplicate', id });
       ids.push(id);
     }
     await f.runtime.tick();
-    expect(f.startNotices).toEqual(ids.map(id => `${owner}:${id}`));
-    expect(f.manualFailureNotices).toEqual(ids.map(runId => ({ recipient: owner, error, runId })));
-    expect(f.manualFailureAttempts).toEqual(ids);
-    expect(f.failureNotices).toEqual([]);
+    expect(f.resultAttempts).toEqual(ids);
+    expect(f.resultNotices.map(notice => notice.runId)).toEqual(ids);
   } finally { f.dispose(); }
 });
 
-it('waits for a pending start receipt before sending the failed result', async () => {
+it('keeps the terminal card after a lost delivery receipt and replays the same ID after restart', async () => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.loseResultReceipt(true);
+    f.answerWith('{"edits":[]}');
+    await claimRun(f.runtime, 'lost-result-receipt');
+    await vi.waitFor(() => expect(f.resultNotices).toHaveLength(1));
+    const id = f.store.read().run!.id;
+    expect(f.store.read().resultNotices).toEqual([expect.objectContaining({ runId: id, attemptedAt: expect.any(Number) })]);
+    f.runtime.stop();
+    f.loseResultReceipt(false);
+    f.advanceTime(5_000);
+    resumed = f.create();
+    await vi.waitFor(async () => {
+      await resumed!.tick();
+      expect(f.store.read().resultNotices).toEqual([]);
+    });
+    await resumed.tick();
+    expect(f.resultAttempts).toEqual([id, id]);
+    expect(f.resultNotices).toHaveLength(1);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it('keeps an ambiguous receipt without sending a duplicate after the remote UUID window', async () => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.loseResultReceipt(true);
+    f.answerWith('{"edits":[]}');
+    await claimRun(f.runtime, 'expired-uuid');
+    await vi.waitFor(() => expect(f.resultNotices).toHaveLength(1));
+    await waitForRunToSettle(f.runtime);
+    f.runtime.stop();
+    f.loseResultReceipt(false);
+    f.advanceTime(61 * 60_000);
+    resumed = f.create();
+    await resumed.tick();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.resultAttempts).toHaveLength(1);
+    expect(f.store.read().resultNotices).toHaveLength(1);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it.each([
+  new Error('ENOTFOUND'),
+  new LarkApiError('send user message', LARK_CODE_USER_OUT_OF_AVAILABILITY),
+])('keeps a definitely unsent result across a later run and an outage longer than the UUID window (%s)', async sendError => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.failResultNotice(sendError);
+    f.failAnalysis(new Error('model_request_failed'));
+    await scheduledRun(f, 0);
+    await vi.waitFor(() => expect(f.resultAttempts).toHaveLength(1));
+    const id = f.store.read().run!.id;
+    expect(f.store.read().resultNotices?.[0]?.attemptedAt).toBeUndefined();
+    f.runtime.stop();
+
+    f.failResultNotice(undefined);
+    f.answerWith('{"edits":[]}');
+    f.failAnalysis(undefined);
+    resumed = f.create();
+    await scheduledRun(f, 1, resumed);
+    await vi.waitFor(async () => {
+      await resumed!.tick();
+      expect(f.resultNotices.map(notice => notice.runId)).toEqual([id, f.store.read().run!.id]);
+    });
+    expect(f.resultAttempts).toEqual([id, id, f.store.read().run!.id]);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it('sends the terminal card even when the start card was still waiting to write', async () => {
+  const f = fixture();
+  try {
+    const delivery = f.blockBeforeStartNotice();
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    await claimRun(f.runtime, 'start-not-delivered');
+    await delivery.entered;
+    await vi.waitFor(() => expect(f.resultNotices).toHaveLength(1));
+    delivery.complete();
+    await vi.waitFor(() => expect(f.startWriteChecks).toEqual([false]));
+    expect(f.startNotices).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+it('does not send the terminal card before an in-flight start card settles', async () => {
   const f = fixture();
   try {
     const receipt = f.blockStartReceipt();
@@ -499,127 +602,10 @@ it('waits for a pending start receipt before sending the failed result', async (
     await claimRun(f.runtime, 'waiting-for-start-receipt');
     await receipt.entered;
     expect(f.store.read().run?.state).toBe('running');
-    expect(f.manualFailureNotices).toEqual([]);
+    expect(f.resultNotices).toEqual([]);
     receipt.complete();
-    await vi.waitFor(() => expect(f.store.read().run?.manualFailureNotice?.sent).toBe(true));
-    expect(f.manualFailureNotices).toHaveLength(1);
+    await vi.waitFor(() => expect(f.resultNotices).toHaveLength(1));
   } finally { f.dispose(); }
-});
-
-it('reuses the start delivery after restart if the first receipt was lost', async () => {
-  const f = fixture();
-  let resumed: ReturnType<typeof f.create> | undefined;
-  const receipt = f.blockStartReceipt();
-  try {
-    f.failAnalysis(new Error('model_request_failed'));
-    await claimRun(f.runtime, 'recover-start-receipt');
-    await receipt.entered;
-    const id = f.store.read().run!.id;
-    expect(f.startNotices).toEqual([`${owner}:${id}`]);
-    f.runtime.stop();
-    receipt.complete();
-    resumed = f.create();
-    await vi.waitFor(async () => {
-      await resumed!.tick();
-      expect(f.store.read().run?.manualFailureNotice?.sent).toBe(true);
-    });
-    expect(f.startAttempts).toEqual([id, id]);
-    expect(f.startNotices).toEqual([`${owner}:${id}`]);
-    expect(f.manualFailureNotices).toEqual([{ recipient: owner, error: 'model_request_failed', runId: id }]);
-  } finally { receipt.complete(); resumed?.stop(); f.dispose(); }
-});
-
-it('omits the manual failure card when the start card is no longer current before delivery', async () => {
-  const f = fixture();
-  try {
-    const delivery = f.blockBeforeStartNotice();
-    f.failAnalysis(new Error('isolated_cli_unsupported'));
-    await claimRun(f.runtime, 'start-not-delivered');
-    await delivery.entered;
-    await waitForRunToSettle(f.runtime);
-    delivery.complete();
-    await vi.waitFor(() => expect(f.startWriteChecks).toEqual([false]));
-    await f.runtime.tick();
-    expect(f.startNotices).toEqual([]);
-    expect(f.manualFailureNotices).toEqual([]);
-    expect(f.failureNotices).toEqual([]);
-  } finally { f.dispose(); }
-});
-
-it('retries a failed manual delivery after restart without issuing a new delivery ID', async () => {
-  const f = fixture();
-  let resumed: ReturnType<typeof f.create> | undefined;
-  try {
-    f.failAnalysis(new Error('model_request_failed'));
-    f.failFailureNotice(true);
-    await claimRun(f.runtime, 'manual-retry-after-restart');
-    await waitForRunToSettle(f.runtime);
-    const id = f.store.read().run!.id;
-    expect(f.manualFailureAttempts).toEqual([id]);
-    expect(f.manualFailureNotices).toEqual([]);
-    f.runtime.stop();
-    f.failFailureNotice(false);
-    resumed = f.create();
-    await resumed.tick();
-    await vi.waitFor(() => expect(f.store.read().run?.manualFailureNotice?.sent).toBe(true));
-    await resumed.tick();
-    expect(f.startNotices).toEqual([`${owner}:${id}`]);
-    expect(f.manualFailureAttempts).toEqual([id, id]);
-    expect(f.manualFailureNotices).toHaveLength(1);
-  } finally { resumed?.stop(); f.dispose(); }
-});
-
-it('notifies the owner once for consecutive scheduled isolated failures with the same cause', async () => {
-  const f = fixture();
-  try {
-    await f.runtime.check();
-    f.failAnalysis(new Error('isolated_cli_native_required'));
-    await scheduledRun(f, 0);
-    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'isolated_cli_native_required' });
-    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:isolated_cli_native_required`]));
-
-    // Same cause again (a nightly rerun): no second card.
-    await scheduledRun(f, 1);
-    expect(f.store.read().run?.error).toBe('isolated_cli_native_required');
-
-    // An execution failure is a different cause.
-    f.failAnalysis(new Error('isolated_cli_failed'));
-    await scheduledRun(f, 2);
-    expect(f.store.read().run?.error).toBe('isolated_cli_failed');
-
-    // A different refusal after that is news again.
-    f.failAnalysis(new Error('isolated_cli_unsupported'));
-    await scheduledRun(f, 3);
-    await vi.waitFor(() => expect(f.failureNotices).toHaveLength(3));
-    expect(f.failureNotices[2]).toBe(`${owner}:isolated_cli_unsupported`);
-    expect(f.startNotices).toEqual([]);
-    expect(f.manualFailureNotices).toEqual([]);
-  } finally { f.dispose(); }
-});
-
-it('notifies for the same scheduled isolated failure again after a successful run and restart', async () => {
-  const f = fixture();
-  let resumed: ReturnType<typeof f.create> | undefined;
-  try {
-    await f.runtime.check();
-    const error = 'isolated_cli_unsupported';
-    f.failAnalysis(new Error(error));
-    await scheduledRun(f, 0);
-    await vi.waitFor(() => expect(f.store.read().failureNotice?.sent).toBe(true));
-    const firstNotice = f.failureAttempts[0];
-
-    f.failAnalysis(undefined);
-    await scheduledRun(f, 1);
-    expect(f.runtime.status(owner)).toMatchObject({ run: { state: 'done' }, runHasProposal: true });
-    f.runtime.stop();
-
-    f.failAnalysis(new Error(error));
-    resumed = f.create();
-    await scheduledRun(f, 2, resumed);
-    expect(f.failureNotices).toEqual([`${owner}:${error}`, `${owner}:${error}`]);
-    expect(f.failureAttempts).toEqual([firstNotice, f.store.read().run?.id]);
-    expect(f.failureAttempts[0]).not.toBe(f.failureAttempts[1]);
-  } finally { resumed?.stop(); f.dispose(); }
 });
 
 it('skips a manual start notice when the run finishes before the card is written', async () => {
@@ -633,6 +619,8 @@ it('skips a manual start notice when the run finishes before the card is written
     delivery.complete();
     await vi.waitFor(() => expect(f.startWriteChecks).toEqual([false]));
     expect(f.startNotices).toEqual([]);
+    expect(f.resultNotices).toEqual([]);
+    await vi.waitFor(() => expect(f.store.read().proposals[0]?.notification.state).toBe('sent'));
   } finally { f.dispose(); }
 });
 
@@ -652,90 +640,87 @@ it('reports proposal presence as unknown for a legacy run without an ID', async 
   } finally { f.dispose(); }
 });
 
-it('skips a delayed failure notice when a newer run has finished', async () => {
+it('does not overwrite a queued result when a later run finishes during delivery', async () => {
   const f = fixture();
   try {
     const delivery = f.blockBeforeFailureNotice();
     f.failAnalysis(new Error('isolated_cli_unsupported'));
     await claimRun(f.runtime, 'slow-failure-notice');
     await delivery.entered;
+    const first = f.store.read().run!.id;
     f.failAnalysis(undefined);
+    f.answerWith('{"edits":[]}');
     await claimRun(f.runtime, 'new-run');
     await waitForRunToSettle(f.runtime);
-    expect(f.store.read().run).toMatchObject({ key: 'new-run', state: 'done' });
+    const second = f.store.read().run!.id;
+    expect(f.store.read().resultNotices?.map(notice => notice.runId)).toEqual([first, second]);
+    delivery.complete();
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.resultNotices.map(notice => notice.runId)).toEqual([first, second]);
+    });
+  } finally { f.dispose(); }
+});
+
+it('still delivers the result after the same owner supersedes an unsent proposal', async () => {
+  const f = fixture();
+  const delivery = f.blockBeforeProposalNotice();
+  try {
+    await claimRun(f.runtime, 'proposal-before-disable');
+    await delivery.entered;
+    const id = f.store.read().run!.id;
+    f.config.enabled = false;
+    f.runtime.configChanged();
+    delivery.complete();
+    await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.lastAttemptAt).toBeDefined());
+    f.advanceTime(5_000);
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.store.read().proposals[0]?.notification.state).toBe('sent');
+    });
+    expect(f.proposalNotices).toEqual([expect.objectContaining({ id, owner, state: 'superseded' })]);
+  } finally { delivery.complete(); f.dispose(); }
+});
+
+it('fences a delayed send on owner change and leaves it queued for the original owner', async () => {
+  const f = fixture();
+  try {
+    const delivery = f.blockBeforeFailureNotice();
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    await claimRun(f.runtime, 'old-owner');
+    await delivery.entered;
+    f.setOwner('ou_new');
+    f.runtime.configChanged();
     delivery.complete();
     await vi.waitFor(() => expect(f.failureWriteChecks).toEqual([false]));
-    expect(f.failureNotices).toEqual([]);
-    expect(f.manualFailureNotices).toEqual([]);
+    await f.runtime.tick();
+    expect(f.resultNotices).toEqual([]);
+    expect(f.runtime.status('ou_new').run).toBeNull();
+    f.setOwner(owner);
+    f.advanceTime(5_000);
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.resultNotices).toEqual([expect.objectContaining({ owner, error: 'isolated_cli_unsupported' })]);
+    });
   } finally { f.dispose(); }
 });
 
-it('does not notify about a scheduled failure from a different analyzer', async () => {
-  const f = fixture();
-  try {
-    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'openai-compatible', endpoint: 'https://model.example.test/v1/chat/completions', model: 'fixture' } };
-    await f.runtime.check();
-    f.failAnalysis(new Error('model_request_failed'));
-    await scheduledRun(f, 0);
-    expect(f.store.read().run?.state).toBe('failed');
-    expect(f.failureNotices).toEqual([]);
-    expect(f.manualFailureNotices).toEqual([]);
-  } finally { f.dispose(); }
-});
-
-it('retries a failed scheduled notification after restart and reuses its delivery ID', async () => {
-  const f = fixture();
-  let resumed: ReturnType<typeof f.create> | undefined;
-  try {
-    await f.runtime.check();
-    f.failAnalysis(new Error('isolated_cli_unsupported'));
-    f.failFailureNotice(true);
-    await scheduledRun(f, 0);
-    expect(f.failureNotices).toEqual([]);
-    const noticeId = f.failureAttempts[0];
-    expect(noticeId).toBeTruthy();
-    f.runtime.stop();
-
-    f.failFailureNotice(false);
-    resumed = f.create();
-    await scheduledRun(f, 1, resumed);
-    await scheduledRun(f, 2, resumed);
-    expect(f.failureAttempts).toEqual([noticeId, noticeId]);
-    expect(f.failureNotices).toEqual([`${owner}:isolated_cli_unsupported`]);
-  } finally { resumed?.stop(); f.dispose(); }
-});
-
-it('allows a manual rerun while the failure card delivery awaits its receipt', async () => {
-  const f = fixture();
-  try {
-    const delivery = f.blockFailureNotice();
-    f.failAnalysis(new Error('isolated_cli_unsupported'));
-    await claimRun(f.runtime, 'before-switch');
-    await delivery.entered;
-    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'openai-compatible', endpoint: 'https://model.example.test/v1/chat/completions', model: 'fixture' } };
-    f.runtime.configChanged();
-    f.failAnalysis(undefined);
-    await vi.waitFor(async () => expect((await f.runtime.run('after-switch')).status).toBe('claimed'));
-    await waitForRunToSettle(f.runtime);
-    expect(f.store.read().run).toMatchObject({ key: 'after-switch', state: 'done' });
-    delivery.complete();
-    expect(f.store.read().failureNotice).toBeUndefined();
-  } finally { f.dispose(); }
-});
-
-it('sends a settings notice even when an older switch card already has a delivery receipt', async () => {
+it('reuses a pending legacy manual failure UUID and does not replay it after acknowledgment', async () => {
   const f = fixture();
   try {
     await f.runtime.check();
-    const error = 'isolated_cli_unsupported';
     f.store.transaction(state => {
-      Object.assign(state, { switchNotice: { epoch: state.configEpoch, error, runId: 'old-card', sent: true } });
+      state.run = { id: 'legacy-id', key: 'legacy-key', date: '2026-07-14', epoch: state.configEpoch,
+        state: 'failed', startedAt: day, startedNoticeSent: true, error: 'model_request_failed',
+        manualFailureNotice: { attemptedAt: day + 35 * 60_000 } };
       return { value: undefined };
     });
-    f.failAnalysis(new Error(error));
-    await scheduledRun(f, 0);
-    expect(f.failureNotices).toEqual([`${owner}:${error}`]);
-    expect(f.store.read().failureNotice).toMatchObject({ runId: f.store.read().run?.id, sent: true });
+    await vi.waitFor(async () => {
+      await f.runtime.tick();
+      expect(f.store.read().resultNotices).toEqual([]);
+    });
+    await f.runtime.tick();
+    expect(f.resultAttempts).toEqual(['failed-legacy-id']);
   } finally { f.dispose(); }
 });
 
@@ -819,33 +804,28 @@ it('uses two analyzer calls and persists only evidence from bound and selected g
   } finally { f.dispose(); }
 });
 
-it('records and delivers the analyzer timeout code on manual reviews', async () => {
-  const f = fixture();
+it('reports a permission failure when actual history reads are denied after a successful permission probe', async () => {
+  const f = fixture(undefined, async () => ({ code: 230027 }));
   try {
-    f.failAnalysis(new Error('analyzer_timeout'));
-    await claimRun(f.runtime, 'analyzer-timeout');
-    await waitForRunToSettle(f.runtime);
-    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'analyzer_timeout' });
-    await vi.waitFor(() => expect(f.manualFailureNotices).toEqual([
-      { recipient: owner, error: 'analyzer_timeout', runId: f.store.read().run!.id },
-    ]));
+    expect((await f.runtime.check()).state).toBe('ready');
+    await claimRun(f.runtime, 'history-auth-changed');
+    await vi.waitFor(() => expect(f.resultNotices).toEqual([expect.objectContaining({ owner, error: 'history_permission_denied' })]));
+    expect(f.store.read().run).toMatchObject({
+      state: 'failed', coverage: { chatsRead: 0, chatsSkipped: [{ chatId: 'oc_fixture', reason: 'history_permission_denied' }] },
+    });
   } finally { f.dispose(); }
 });
 
 it.each(['isolated_cli_login_required', 'isolated_cli_model_provider'])(
-  'notifies the owner with the reason for a scheduled current-Bot CLI failure (%s)', async error => {
+  'notifies for a scheduled current-Bot CLI failure (%s)', async error => {
   const f = fixture();
   try {
     f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
-    await f.runtime.check();
     f.failAnalysis(new Error(error));
     await scheduledRun(f, 0);
     expect(f.store.read().run).toMatchObject({ state: 'failed', error });
-    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:${error}`]));
-    expect(f.manualFailureNotices).toEqual([]);
-  } finally {
-    f.dispose();
-  }
+    await vi.waitFor(() => expect(f.resultNotices).toEqual([expect.objectContaining({ owner, error })]));
+  } finally { f.dispose(); }
 });
 
 it('uses consecutive scheduled cutoffs even when a weekly run starts late', async () => {

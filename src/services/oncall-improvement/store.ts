@@ -22,11 +22,11 @@ export interface EvidenceRef {
 
 export interface ImprovementCoverage {
   chatsRead: number;
-  chatsSkipped: Array<{ chatId: string; reason: string }>;
+  chatsSkipped: Array<{ chatId: string; reason: string; name?: string }>;
   sessionsRead: number;
   sessionsSkipped: number;
   truncated: boolean;
-  expansionDirectory?: { active: number; shown: number; selected: number };
+  expansionDirectory?: { active: number; shown: number; selected: number; picked?: number };
 }
 
 export interface ImprovementEdit {
@@ -70,15 +70,29 @@ export interface ImprovementRun {
   key: string;
   date: string;
   epoch: number;
+  owner?: string;
   state: 'running' | 'done' | 'failed' | 'superseded';
   startedAt: number;
   coverage?: ImprovementCoverage;
   error?: string;
   startedNoticeSent?: true;
+  resultQueued?: true;
   manualFailureNotice?: { attemptedAt: number; sent?: true };
   /** Where a running run is: reading chats, or files analyzed so far. */
   progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number };
 }
+
+export type ImprovementResultNotice = {
+  runId: string;
+  owner: string;
+  attemptedAt?: number;
+  lastAttemptAt?: number;
+  legacyUuid?: string;
+} & ({ error: string; coverage?: never; proposal?: never }
+  | { coverage: ImprovementCoverage; error?: never; proposal?: never }
+  | { proposal: true; coverage?: never; error?: never });
+
+type ImprovementRunOutcome = { error: string } | { coverage: ImprovementCoverage } | { proposal: true };
 
 type ProposalDetails = Pick<ImprovementProposal, 'edits' | 'evidence' | 'coverage' | 'snapshots'>;
 type ProposalIndex = Omit<ImprovementProposal, keyof ProposalDetails> & { targetIds: string[]; hasSnapshot: boolean; terminalSeq?: number };
@@ -95,7 +109,9 @@ export interface ImprovementState {
   readySource?: 'local' | 'platform';
   daily: Record<string, string>;
   run?: ImprovementRun;
-  // The settings-link card has its own delivery receipt, independent of older switch cards.
+  /** Undelivered terminal cards, committed in the same transaction as the result. */
+  resultNotices?: ImprovementResultNotice[];
+  /** Legacy scheduled failure receipt, migrated only if delivery was pending. */
   failureNotice?: { epoch: number; error: string; runId: string; sent?: true };
   manual: ManualClaim[];
   proposals: ProposalIndex[];
@@ -230,9 +246,10 @@ export class ImprovementStore {
       item.state = 'superseded';
       item.terminalSeq = this.nextTerminalSeq(state);
     }
+    const undelivered = new Set(state.resultNotices?.filter(notice => notice.proposal).map(notice => notice.runId));
     const terminal = state.proposals
       .map((proposal, index) => ({ proposal, index }))
-      .filter(({ proposal }) => isTerminal(proposal))
+      .filter(({ proposal }) => isTerminal(proposal) && !undelivered.has(proposal.id))
       .sort((a, b) => ((a.proposal.terminalSeq ?? 0) - (b.proposal.terminalSeq ?? 0)) || (a.index - b.index));
     const expired = new Set(terminal.slice(0, Math.max(0, terminal.length - terminalLimit)).map(({ proposal }) => proposal.id));
     state.proposals = state.proposals.filter(p => !expired.has(p.id));
@@ -295,6 +312,21 @@ export class ImprovementStore {
     return state.manual.find(claim => claim.key === key && this.manualRetained(state, claim, now))?.id;
   }
 
+  enqueueResult(state: ImprovementState, run: ImprovementRun, owner: string,
+    outcome: ImprovementRunOutcome): void {
+    run.resultQueued = true;
+    (state.resultNotices ??= []).push({ runId: run.id, owner, ...outcome });
+  }
+
+  supersedeRun(state: ImprovementState): void {
+    const run = state.run;
+    if (run?.state !== 'running') return;
+    run.state = 'superseded';
+    run.error = 'authority_changed';
+    delete run.progress;
+    if (run.owner) this.enqueueResult(state, run, run.owner, { error: run.error });
+  }
+
   syncAuthority(authority: string, schedule: string, now: number): ImprovementState {
     const current = this.read();
     if (current.authority === authority && current.schedule === schedule) return current;
@@ -308,7 +340,7 @@ export class ImprovementStore {
         state.authority = authority;
         state.configEpoch++;
         delete state.readyEpoch;
-        if (state.run?.state === 'running') state.run.state = 'superseded';
+        this.supersedeRun(state);
         for (const proposal of state.proposals) {
           if (proposal.state === 'pending' || proposal.state === 'approved') proposal.state = 'superseded';
         }
@@ -317,7 +349,7 @@ export class ImprovementStore {
     });
   }
 
-  claim(key: string, date: string, epoch: number, now: number, manual: boolean): { status: 'claimed' | 'duplicate' | 'busy' | 'stale'; id?: string } {
+  claim(key: string, date: string, epoch: number, now: number, manual: boolean, owner?: string): { status: 'claimed' | 'duplicate' | 'busy' | 'stale'; id?: string } {
     return this.transaction<{ status: 'claimed' | 'duplicate' | 'busy' | 'stale'; id?: string }>(state => {
       if (epoch !== state.configEpoch) return { value: { status: 'stale' } as const, changed: false };
       const replay = manual && state.manual.find(run => run.key === key && this.manualRetained(state, run, now));
@@ -327,7 +359,7 @@ export class ImprovementStore {
         return { value: { status: 'duplicate', id: state.daily[date] } as const, changed: false };
       }
       const id = randomUUID();
-      state.run = { id, key, date, epoch, state: 'running', startedAt: now };
+      state.run = { id, key, date, epoch, owner, state: 'running', startedAt: now };
       if (manual) state.manual.push({ key, id, at: now });
       else state.daily[date] = id;
       return { value: { status: 'claimed', id } as const };
