@@ -151,7 +151,7 @@ import {
 } from '../services/bot-config-store.js';
 import { formatClearedRemoteRunnerOptions, type RemoteRunnerModelOptions } from '../services/remote-runner-model-options.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
-import { buildClosedSessionCard } from './closed-session-card.js';
+import { buildClosedSessionCardAsync } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
 import { setCardMode } from '../services/card-mode-store.js';
@@ -3951,7 +3951,7 @@ export async function handleCommand(
             if (!current) return undefined;
             // Capture the closed-session card BEFORE closeWorkerPoolSession —
             // it reads the live session's identity off `current`.
-            const card = buildClosedSessionCard(current, localeForBot(current.larkAppId));
+            const card = await buildClosedSessionCardAsync(current, localeForBot(current.larkAppId));
             const privateCard = getBot(current.larkAppId).config.privateCard === true;
             let closeResult;
             try {
@@ -4924,7 +4924,7 @@ export async function handleCommand(
                 if (hasProtectedSessionMutationOwnership(current)) {
                   return { ok: false as const, error: 'dispatch_pending' as const };
                 }
-                const closedCard = buildClosedSessionCard(current, loc);
+                const closedCard = await buildClosedSessionCardAsync(current, loc);
                 const oldSession = current.session;
                 const closeResult = await closeWorkerPoolSession(targetSessionId);
                 // A refused close (remote cancellation unproven) leaves the row

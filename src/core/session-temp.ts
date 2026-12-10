@@ -2,8 +2,17 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import type { ChildProcess } from 'node:child_process';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { readSessionTempConfig } from '../global-config.js';
+import { mountsAtOrUnder } from '../utils/mounts.js';
+import {
+  defaultSessionTempCacheRoot,
+  ensureCustomSessionTmpRoot,
+  hasSessionTmpRootMarker,
+  normalizeSessionTmpRoot,
+  resolveSessionTmpRoot,
+  sessionTmpRootInsideBotmuxHome,
+} from './session-temp-config.js';
 
 const SAFE_SESSION_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -14,8 +23,49 @@ function sessionTempSegment(sessionId: string): string {
   return `sha256-${createHash('sha256').update(sessionId).digest('hex')}`;
 }
 
-function sessionTempCacheRoot(): string {
-  return join(homedir(), '.cache', 'botmux', 'session-tmp');
+let workerSessionTempRoot: string | undefined;
+
+/** A worker serves exactly one logical session. Its daemon-pinned backing root
+ * is trusted init data, not child env, and survives later global config edits. */
+export function setWorkerSessionTempRoot(root: string | undefined): void {
+  if (root === undefined) {
+    workerSessionTempRoot = undefined;
+    return;
+  }
+  const normalized = normalizeSessionTmpRoot(root);
+  if (!normalized) throw new Error('invalid session root pinned by daemon');
+  workerSessionTempRoot = resolveSessionTmpRoot(normalized);
+}
+
+export function sessionTempCacheRoot(): string {
+  return sessionTempLocation().cacheRoot;
+}
+
+interface SessionTempLocation {
+  cacheRoot: string;
+  root: string;
+  /** A non-default override must already exist; the legacy default may be created. */
+  custom: boolean;
+}
+
+/** Read the setting once per operation so a hot config flip cannot pair one
+ * root's alias with another root's validation or live-probe spellings. */
+function sessionTempLocation(settings?: ReturnType<typeof readSessionTempConfig>): SessionTempLocation {
+  const configured = workerSessionTempRoot ?? (settings ?? readSessionTempConfig()).sessionTmpRoot;
+  const fallback = defaultSessionTempCacheRoot();
+  const cacheRoot = configured ? resolveSessionTmpRoot(configured) : fallback;
+  const custom = !!configured && resolve(cacheRoot) !== resolve(fallback);
+  if (custom && resolve(cacheRoot) === parse(resolve(cacheRoot)).root) {
+    throw new Error('sessionTmpRoot must not be a filesystem root');
+  }
+  if (custom && sessionTmpRootInsideBotmuxHome(cacheRoot)) {
+    throw new Error(`sessionTmpRoot must stay outside BOTMUX_HOME: ${cacheRoot}`);
+  }
+  return {
+    cacheRoot,
+    root: sessionTempRoot(cacheRoot),
+    custom,
+  };
 }
 
 /**
@@ -37,10 +87,10 @@ function sessionTempHub(): string | undefined {
  * Without a uid there is no shared /tmp to be careful about, so the cache root
  * itself is used and no alias exists.
  */
-function sessionTempRoot(): string {
+function sessionTempRoot(cacheRoot: string = sessionTempCacheRoot()): string {
   const hub = sessionTempHub();
-  if (!hub) return sessionTempCacheRoot();
-  return join(hub, createHash('sha256').update(resolve(sessionTempCacheRoot())).digest('hex').slice(0, 8));
+  if (!hub) return cacheRoot;
+  return join(hub, createHash('sha256').update(resolve(cacheRoot)).digest('hex').slice(0, 8));
 }
 
 /**
@@ -304,16 +354,23 @@ function copyEntry(from: string, to: string): void {
   try { chmodSync(to, entry.mode & 0o777); } catch { /* best effort */ }
 }
 
-function ensureSessionTempRoot(): void {
+function ensureSessionTempRoot(location: SessionTempLocation = sessionTempLocation()): void {
+  // A configured data-disk path is an assertion, not a mkdir request: creating
+  // its missing mountpoint would silently put GiB of scratch back on `/`.
+  if (location.custom) {
+    try { ensureCustomSessionTmpRoot(location.cacheRoot); }
+    catch (error) {
+      throw new Error(`configured sessionTmpRoot is not an existing private writable directory: ${location.cacheRoot}`, { cause: error });
+    }
+  }
   // Keep large scratch trees on the cache filesystem, but expose a bounded
   // lexical path to tools. Chrome appends ~40 bytes for its SingletonSocket;
   // shortening only the session/profile segments cannot bound a long HOME.
   const hub = sessionTempHub();
   if (!hub) return;
   ensureSessionTempHub(hub);
-  const cache = sessionTempCacheRoot();
-  mkdirSync(cache, { recursive: true, mode: 0o700 });
-  ensureSessionTempAlias(sessionTempRoot(), cache);
+  if (!location.custom) mkdirSync(location.cacheRoot, { recursive: true, mode: 0o700 });
+  ensureSessionTempAlias(location.root, location.cacheRoot);
 }
 
 /**
@@ -344,7 +401,8 @@ export function ensureSessionTempLayout(): void {
  *
  * This is the fail-closed fallback for a caller whose alias layout could not be
  * trusted. It trades path length for the guarantee that no component can be a
- * link someone else planted: the cache root is under the user's own HOME.
+ * link someone else planted: the backing root is either the user's own cache or
+ * the validated sessionTmpRoot, and this fallback never changes that setting.
  */
 export function sessionTempDirWithoutAlias(dataDir: string, sessionId: string): string {
   return sessionTempDir(dataDir, sessionId, sessionTempCacheRoot());
@@ -356,6 +414,40 @@ function sessionTempProfile(dataDir: string, length: number): string {
 
 function sessionTempKey(sessionId: string): string {
   return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+}
+
+/** Detect the scratch a pre-configuration session already owns before pinning
+ * it. Both current and pre-shortening layouts count; existence is lstat-based
+ * through the backing root, never through a replaceable short alias. */
+export function sessionTempCacheHasSession(dataDir: string, sessionId: string, cacheRoot: string): boolean {
+  const cache = resolveSessionTmpRoot(cacheRoot);
+  return existsSync(sessionTempDir(dataDir, sessionId, cache))
+    || existsSync(join(cache, sessionTempProfile(dataDir, 16), sessionTempSegment(sessionId)));
+}
+
+/** Select once at the daemon boundary; persistence is the caller's job. */
+export function sessionTempRootForSession(
+  dataDir: string,
+  sessionId: string,
+  pinnedRoot: string | undefined,
+  configuredRoot: string | undefined,
+  opts: { preserveMissingPin?: boolean } = {},
+): string | undefined {
+  const fallback = resolve(defaultSessionTempCacheRoot());
+  if (pinnedRoot !== undefined) {
+    const normalized = normalizeSessionTmpRoot(pinnedRoot);
+    if (!normalized) throw new Error(`Invalid pinned sessionTmpRoot for ${sessionId}`);
+    const pinned = resolveSessionTmpRoot(normalized);
+    if (opts.preserveMissingPin || sessionTempCacheHasSession(dataDir, sessionId, pinned)) return pinned;
+    // Normal close and idle detachment prove that the old tree is gone. The
+    // stored pin is then only a historical locator, not a permanent obligation
+    // to remount that disk; cold resume follows the current configured root.
+    return configuredRoot ? resolveSessionTmpRoot(configuredRoot) : fallback;
+  }
+  if (!configuredRoot) return undefined;
+  return sessionTempCacheHasSession(dataDir, sessionId, fallback)
+    ? fallback
+    : resolveSessionTmpRoot(configuredRoot);
 }
 
 /** Records which SESSION_DATA_DIR a profile belongs to. The profile name is a
@@ -382,37 +474,48 @@ export function sessionTempDir(dataDir: string, sessionId: string, root: string 
 }
 
 /** Create and validate the session scratch directory before exposing it. */
-export function ensureSessionTempDir(dataDir: string, sessionId: string, root: string = sessionTempRoot()): string {
-  if (root === sessionTempRoot()) ensureSessionTempRoot();
-  const path = sessionTempDir(dataDir, sessionId, root);
-  let existed = true;
-  try {
-    const existing = lstatSync(path);
-    if (!existing.isDirectory() || existing.isSymbolicLink()) {
-      throw new Error(`session temp path is not a real directory: ${path}`);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    existed = false;
-  }
-  if (existed) {
-    // Fresh mtime = "just claimed": the orphan sweep's grace window then covers
-    // a resume that lands after the sweep read the store.
-    try { const now = new Date(); utimesSync(path, now, now); } catch { /* best-effort */ }
+export function ensureSessionTempDir(dataDir: string, sessionId: string, root?: string): string {
+  let path: string;
+  if (root === undefined) {
+    const location = sessionTempLocation();
+    ensureSessionTempRoot(location);
+    path = sessionTempDir(dataDir, sessionId, location.root);
   } else {
-    try { mkdirSync(path, { recursive: true, mode: 0o700 }); }
-    catch (error) {
-      // The sweep may rmdir an empty profile between our parent and leaf mkdir.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      mkdirSync(path, { recursive: true, mode: 0o700 });
-    }
-    const stat = lstatSync(path);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error(`session temp path is not a real directory: ${path}`);
-    }
+    const location = sessionTempLocation();
+    if (root === location.root) ensureSessionTempRoot(location);
+    path = sessionTempDir(dataDir, sessionId, root);
   }
-  writeProfileDataDirMarker(dirname(path), dataDir);
-  return path;
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return withSessionTempClaimLock(path, () => {
+    let existed = true;
+    try {
+      const existing = lstatSync(path);
+      if (!existing.isDirectory() || existing.isSymbolicLink()) {
+        throw new Error(`session temp path is not a real directory: ${path}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      existed = false;
+    }
+    if (existed) {
+      // Fresh mtime = "just claimed": the orphan sweep's grace window then covers
+      // a resume that lands after the sweep read the store.
+      try { const now = new Date(); utimesSync(path, now, now); } catch { /* best-effort */ }
+    } else {
+      try { mkdirSync(path, { recursive: true, mode: 0o700 }); }
+      catch (error) {
+        // The sweep may rmdir an empty profile between our parent and leaf mkdir.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        mkdirSync(path, { recursive: true, mode: 0o700 });
+      }
+      const stat = lstatSync(path);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new Error(`session temp path is not a real directory: ${path}`);
+      }
+    }
+    writeProfileDataDirMarker(dirname(path), dataDir);
+    return path;
+  });
 }
 
 function writeProfileDataDirMarker(profileDir: string, dataDir: string): void {
@@ -422,27 +525,200 @@ function writeProfileDataDirMarker(profileDir: string, dataDir: string): void {
   catch { /* best-effort: a concurrent writer won; without a marker only emptiness is decidable */ }
 }
 
-/** Best-effort caller decides when the logical session is durably closed. */
-export async function cleanupSessionTempDir(dataDir: string, sessionId: string): Promise<void> {
-  let cache: string;
-  try { cache = realpathSync(sessionTempCacheRoot()); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
-  // A short alias can be replaced while asynchronous removal is in progress.
-  // Delete through the fixed backing path, including the pre-shortening layout.
-  await retireSessionTempPath(sessionTempDir(dataDir, sessionId, cache));
-  await retireSessionTempPath(join(cache, sessionTempProfile(dataDir, 16), sessionTempSegment(sessionId)));
+function sessionTempRetentionLocations(
+  settings: ReturnType<typeof readSessionTempConfig>,
+  pinnedRoot?: string,
+): SessionTempLocation[] {
+  const current = sessionTempLocation(settings);
+  const fallback = resolve(defaultSessionTempCacheRoot());
+  const locations: SessionTempLocation[] = [];
+  const seen = new Set<string>();
+  const candidates = [pinnedRoot, current.cacheRoot, ...(settings.sessionTmpRootHistory ?? []), fallback];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const normalized = normalizeSessionTmpRoot(candidate);
+    if (!normalized) {
+      if (candidate === pinnedRoot) throw new Error(`Invalid pinned sessionTmpRoot: ${candidate}`);
+      continue;
+    }
+    const cacheRoot = resolveSessionTmpRoot(normalized);
+    const custom = cacheRoot !== fallback;
+    if (custom && (cacheRoot === parse(cacheRoot).root || sessionTmpRootInsideBotmuxHome(cacheRoot))) {
+      if (candidate === pinnedRoot || candidate === current.cacheRoot) throw new Error(`Unsafe sessionTmpRoot: ${cacheRoot}`);
+      continue;
+    }
+    if (seen.has(cacheRoot)) continue;
+    seen.add(cacheRoot);
+    // Old custom roots are never created by cleanup/sweep and require proof of
+    // dedication. The current root is prepared by its caller before this list.
+    if (custom && !hasSessionTmpRootMarker(cacheRoot)) continue;
+    locations.push({ cacheRoot, root: sessionTempRoot(cacheRoot), custom });
+  }
+  return locations;
 }
 
-async function retireSessionTempPath(path: string): Promise<void> {
-  const retiredPath = `${path}.retired-${process.pid}-${randomBytes(8).toString('hex')}`;
-  // Claim the old tree synchronously. A resume during asynchronous removal
-  // recreates `path`, and the remover can only traverse the detached tree.
-  try { renameSync(path, retiredPath); }
+/** Best-effort caller decides when the logical session is durably closed. Both
+ * the selected root and the historical default are reclaimed after a switch.
+ *
+ * `beforeRetire` is re-invoked inside each path's claim lock immediately before
+ * the rename, for EVERY root/layout the fan-out visits. A close cleanup awaits
+ * each root's whole-tree removal before moving to the next one, so a resume can
+ * rotate the pin to a later root (e.g. A → B) and create a fresh tree there in
+ * the middle of the fan-out. The one-shot gate in the caller is not enough: the
+ * ownership predicate must be re-evaluated per path so that later roots refuse
+ * to retire the resumed generation's tree. Returning false aborts that path. */
+export async function cleanupSessionTempDir(
+  dataDir: string,
+  sessionId: string,
+  pinnedRoot?: string,
+  options: { beforeRetire?: (heartbeat: () => void) => boolean } = {},
+): Promise<void> {
+  const locations = sessionTempRetentionLocations(readSessionTempConfig(), pinnedRoot);
+  const cacheRoots = locations.map(location => location.cacheRoot);
+  const caches: string[] = [];
+  const errors: unknown[] = [];
+  for (const candidate of cacheRoots) {
+    try {
+      const cache = realpathSync(candidate);
+      if (!caches.includes(cache)) caches.push(cache);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(error);
+    }
+  }
+  for (const cache of caches) {
+    // A short alias can be replaced while asynchronous removal is in progress.
+    // Delete through the fixed backing path, including the pre-shortening layout.
+    for (const path of [
+      sessionTempDir(dataDir, sessionId, cache),
+      join(cache, sessionTempProfile(dataDir, 16), sessionTempSegment(sessionId)),
+    ]) {
+      try { await retireSessionTempPath(path, options.beforeRetire); }
+      catch (error) { errors.push(error); }
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'session temp cleanup failed');
+}
+
+/** Repair only a tree already selected for deletion. Never follow a symlink
+ * into an external tree; read-only snapshot fixtures otherwise survive rm as
+ * EACCES/EPERM forever on non-root hosts. */
+function makeSessionTempTreeWritable(path: string): void {
+  let entry;
+  try { entry = lstatSync(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  if (entry.isSymbolicLink()) return;
+  chmodSync(path, (entry.mode & 0o7777) | 0o700);
+  if (!entry.isDirectory()) return;
+  for (const name of readdirSync(path)) makeSessionTempTreeWritable(join(path, name));
+}
+
+function assertSessionTempTreeUnmounted(path: string): void {
+  const mounts = mountsAtOrUnder(path);
+  if (mounts === null || mounts.length > 0) {
+    throw Object.assign(new Error(`session temp tree is mounted or mount state is unknown: ${path}`), { code: 'EBUSY' });
+  }
+}
+
+async function removeSessionTempTree(path: string): Promise<void> {
+  assertSessionTempTreeUnmounted(path);
+  try { await rm(path, { recursive: true, force: true }); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EACCES' && code !== 'EPERM') throw error;
+    makeSessionTempTreeWritable(path);
+    assertSessionTempTreeUnmounted(path);
+    await rm(path, { recursive: true, force: true });
+  }
+}
+
+const SESSION_TEMP_CLAIM_LOCK_STALE_MS = 5 * 60_000;
+const SESSION_TEMP_CLAIM_OWNER_FILE = 'owner';
+
+/** Serialize a normal claim with the final path-based rename. Asynchronous rm
+ * happens OUTSIDE it; a final whole-tree scan may hold it, with heartbeat.
+ *
+ * The lock directory alone carries no owner identity: a holder stalled past the
+ * stale window can have its lock reclaimed by a successor, and an unconditional
+ * `rmSync(lock)` in the old holder's `finally` would then delete the
+ * successor's fresh lock and let a third party walk in. Every acquisition writes
+ * an unforgeable token into `lock/owner`; heartbeat and release only act while
+ * the token still matches, so a displaced holder can neither refresh nor remove
+ * the successor's lock. */
+export function withSessionTempClaimLock<T>(path: string, body: (heartbeat: () => void) => T): T {
+  const lock = `${path}.claim-lock`;
+  const ownerFile = join(lock, SESSION_TEMP_CLAIM_OWNER_FILE);
+  const token = `${process.pid}-${randomBytes(12).toString('hex')}`;
+  const deadline = Date.now() + SESSION_TEMP_CLAIM_LOCK_STALE_MS;
+  const readOwner = (): string | undefined => {
+    try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
+  };
+  for (;;) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      try {
+        writeFileSync(ownerFile, token, { mode: 0o600, flag: 'wx' });
+      } catch (error) {
+        // Another writer won the owner file inside the directory we just made;
+        // drop our empty directory and re-observe the lock.
+        rmSync(lock, { recursive: true, force: true });
+        throw error;
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let ageMs = 0;
+      try { ageMs = Date.now() - lstatSync(lock).mtimeMs; } catch { continue; }
+      if (ageMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
+        try { rmSync(lock, { recursive: true, force: true }); } catch { /* raced */ }
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error(`session temp claim is locked: ${lock}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  const heartbeat = () => {
+    // A disappearing/replaced lock is not a healthy cleanup lease: fail the
+    // operation instead of continuing an unprotected final scan or refreshing
+    // a successor's lock mtime.
+    if (readOwner() !== token) throw new Error(`session temp claim lock ownership lost: ${lock}`);
+    utimesSync(lock, new Date(), new Date());
+  };
+  try { return body(heartbeat); }
+  finally {
+    // Release only a lock this acquisition still owns. A stale takeover may
+    // already have replaced `lock` with a successor's directory/token.
+    if (readOwner() === token) {
+      try { rmSync(lock, { recursive: true, force: true }); } catch { /* next claimant handles a stale lock */ }
+    }
+  }
+}
+
+async function retireSessionTempPath(
+  path: string,
+  beforeRetire?: (heartbeat: () => void) => boolean,
+): Promise<boolean> {
+  const retiredPath = `${path}.retired-${process.pid}-${randomBytes(8).toString('hex')}`;
+  let claimed: boolean;
+  try {
+    claimed = withSessionTempClaimLock(path, heartbeat => {
+      assertSessionTempTreeUnmounted(path);
+      if (beforeRetire && !beforeRetire(heartbeat)) return false;
+      // Claim the old tree synchronously. A resume during asynchronous removal
+      // recreates `path`, and the remover can only traverse the detached tree.
+      try { renameSync(path, retiredPath); return true; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
-  await rm(retiredPath, { recursive: true, force: true });
+  if (!claimed) return false;
+  await removeSessionTempTree(retiredPath);
+  return true;
 }
 
 /** Cleanup must wait for actual worker exit: its close ACK precedes teardown.
@@ -455,11 +731,17 @@ export function cleanupSessionTempDirAfterExit(
   onError: (error: unknown) => void,
   mayCleanup: () => boolean = () => true,
   alsoRemove?: () => void,
+  pinnedRoot?: string,
 ): void {
   const cleanup = () => {
     try {
       if (!mayCleanup()) return;
-      void cleanupSessionTempDir(dataDir, sessionId).catch(onError);
+      // Re-check ownership inside every path's claim lock: the multi-root
+      // fan-out awaits each root's removal, and a resume can rotate the pin to
+      // a root the fan-out has not visited yet and recreate its tree there.
+      void cleanupSessionTempDir(dataDir, sessionId, pinnedRoot, {
+        beforeRetire: () => mayCleanup(),
+      }).catch(onError);
       alsoRemove?.();
     } catch (error) { onError(error); }
   };
@@ -479,10 +761,15 @@ export interface SessionTempSweepOptions {
   /** Which of `paths` a live process still uses (see findLiveProcessReferences);
    *  `null` = cannot tell, and then nothing is removed this round. */
   liveReferences: (paths: readonly string[]) => Promise<ReadonlySet<string> | null>;
+  /** Default 0/OFF: positive values also admit protected active sessions whose
+   *  whole scratch tree has been untouched for this many days. */
+  idleMaxDays?: number;
 }
 
 const SESSION_TEMP_SWEEP_GRACE_MS = 60_000;
 const RETIRED_ENTRY = /\.retired-\d+-[0-9a-f]{16}$/;
+const SESSION_TEMP_PROFILE = /^(?:[0-9a-f]{8}|[0-9a-f]{16})$/;
+const SESSION_TEMP_CLAIM_LOCK = /\.claim-lock$/;
 
 function isRealDir(path: string): boolean {
   try {
@@ -514,36 +801,74 @@ function profileDataDirGone(profileDir: string): boolean {
  * A session directory of THIS data dir (current and pre-shortening layout) is
  * removed only when its session is not in `protectedSessionIds` (every active
  * row of every bot — a worker:null row still resumes into its scratch), it is
- * older than the grace window, and no live process references it. A closed
- * session loses nothing it needs: resume recreates an empty directory.
+ * older than the grace window, and no live process references it. The optional
+ * idleMaxDays arm additionally admits an active row only when its WHOLE tree
+ * exceeds that threshold and passes a second whole-tree check after the probe.
+ * A closed or opted-in idle session loses no durable session record: resume
+ * recreates an empty directory.
  *
  * Other profiles belong to other data dirs, whose rows this daemon cannot see.
  * They are touched only when that is decidable without the rows: the profile's
  * recorded data dir no longer exists, an entry is an already-detached
  * `.retired-*` tree a crashed remover left, or the profile is empty.
  */
-export async function sweepOrphanSessionTempDirs(
+const SESSION_TEMP_DAY_MS = 24 * 60 * 60_000;
+
+/** Latest mtime anywhere below a scratch leaf. A directory's own mtime does not
+ * change when an existing grandchild file is rewritten, so root-only age is not
+ * an idle proof. Any unreadable/vanishing entry keeps the session. */
+function sessionTempTreeLatestMtime(path: string, heartbeat?: () => void): number | undefined {
+  let latest = -Infinity;
+  let visited = 0;
+  const visit = (current: string): boolean => {
+    let entry;
+    try { entry = lstatSync(current); } catch { return false; }
+    latest = Math.max(latest, entry.mtimeMs);
+    // A many-GiB tree can spend minutes in this final lock. Refresh only the
+    // adjacent lock (never the scratch tree) so it is not mistaken for a corpse.
+    if (++visited % 256 === 0) heartbeat?.();
+    if (!entry.isDirectory() || entry.isSymbolicLink()) return true;
+    let names: string[];
+    try { names = readdirSync(current); } catch { return false; }
+    return names.every(name => visit(join(current, name)));
+  };
+  return visit(path) ? latest : undefined;
+}
+
+interface SessionTempCandidate {
+  path: string;
+  detached: boolean;
+  idleActive: boolean;
+}
+
+async function sweepSessionTempRoot(
   dataDir: string,
   protectedSessionIds: ReadonlySet<string>,
   opts: SessionTempSweepOptions,
+  location: SessionTempLocation,
 ): Promise<string[]> {
-  if (opts.root === undefined) ensureSessionTempRoot();
   let root: string;
-  try { root = realpathSync(opts.root ?? sessionTempCacheRoot()); } catch { return []; }
+  try { root = realpathSync(location.cacheRoot); } catch { return []; }
   const now = opts.now ?? Date.now();
   const graceMs = opts.graceMs ?? SESSION_TEMP_SWEEP_GRACE_MS;
+  const idleMaxMs = (opts.idleMaxDays ?? 0) * SESSION_TEMP_DAY_MS;
   let profiles: string[];
   try { profiles = readdirSync(root); } catch { return []; }
   const isOld = (path: string): boolean => {
     try { return now - lstatSync(path).mtimeMs > graceMs; } catch { return false; }
   };
+  const isIdle = (path: string, heartbeat?: () => void): boolean => {
+    const latest = sessionTempTreeLatestMtime(path, heartbeat);
+    return latest !== undefined && now - latest > idleMaxMs;
+  };
   const keepByProfile = new Map<string, Set<string>>([
     [sessionTempProfile(dataDir, 8), new Set([...protectedSessionIds].map(sessionTempKey))],
     [sessionTempProfile(dataDir, 16), new Set([...protectedSessionIds].map(sessionTempSegment))],
   ]);
-  const candidates: { path: string; detached: boolean }[] = [];
+  const candidates: SessionTempCandidate[] = [];
   const profileDirs: string[] = [];
   for (const profile of profiles) {
+    if (!SESSION_TEMP_PROFILE.test(profile)) continue;
     const profileDir = join(root, profile);
     if (!isRealDir(profileDir)) continue;
     profileDirs.push(profileDir);
@@ -552,40 +877,109 @@ export async function sweepOrphanSessionTempDirs(
     const keep = keepByProfile.get(profile);
     const foreignGone = !keep && profileDataDirGone(profileDir);
     for (const entry of entries) {
-      if (entry === PROFILE_DATA_DIR_MARKER) continue;
+      if (entry === PROFILE_DATA_DIR_MARKER || SESSION_TEMP_CLAIM_LOCK.test(entry)) continue;
       const path = join(profileDir, entry);
       if (!isRealDir(path) || !isOld(path)) continue;
-      if (RETIRED_ENTRY.test(entry)) candidates.push({ path, detached: true });
-      else if (keep ? !keep.has(entry) : foreignGone) candidates.push({ path, detached: false });
+      if (RETIRED_ENTRY.test(entry)) {
+        candidates.push({ path, detached: true, idleActive: false });
+      } else if (keep?.has(entry)) {
+        // Default OFF: no active tree is walked or considered unless opted in.
+        if (idleMaxMs > 0 && isIdle(path)) candidates.push({ path, detached: false, idleActive: true });
+      } else if (keep || foreignGone) {
+        candidates.push({ path, detached: false, idleActive: false });
+      }
     }
   }
   const removed: string[] = [];
   if (candidates.length > 0) {
     // A session without a store row (a v3 workflow attempt) is protected only
     // by its running CLI; when no process can be seen, nothing is provably dead.
+    // Each backing root has its OWN alias hash after sessionTmpRoot changes.
     const spellings = new Map(candidates.map(({ path }) => [path, opts.root === undefined
-      ? [...new Set([path, join(sessionTempRoot(), relative(root, path)), join(sessionTempCacheRoot(), relative(root, path))])]
+      ? [...new Set([
+          path,
+          join(location.root, relative(root, path)),
+          join(location.cacheRoot, relative(root, path)),
+        ])]
       : [path]]));
     const live = await opts.liveReferences([...new Set([...spellings.values()].flat())]);
-    for (const { path, detached } of live ? candidates : []) {
-      // Re-read the mtime at removal time: a resume that landed after the
-      // probe (its worker spawns the CLI later) refreshed it on claim.
+    for (const { path, detached, idleActive } of live ? candidates : []) {
       if (spellings.get(path)!.some(spelling => live!.has(spelling)) || !isOld(path)) continue;
       try {
-        if (detached) await rm(path, { recursive: true, force: true });
-        else await retireSessionTempPath(path);
-        removed.push(path);
+        const observed = idleActive ? lstatSync(path) : undefined;
+        const didRemove = detached
+          ? await removeSessionTempTree(path).then(() => true)
+          : await retireSessionTempPath(path, heartbeat => {
+              // Mount state is checked immediately before this callback. A fresh
+              // nested write must fail a FINAL whole-tree scan, not merely a root
+              // mtime comparison that cannot observe existing-file rewrites.
+              if (!isOld(path)) return false;
+              if (observed) {
+                const current = lstatSync(path);
+                if (current.dev !== observed.dev || current.ino !== observed.ino || current.mtimeMs !== observed.mtimeMs) return false;
+              }
+              if (idleActive && !isIdle(path, heartbeat)) return false;
+              return true;
+            });
+        if (didRemove) removed.push(path);
       } catch { /* best-effort: the next round retries */ }
     }
   }
   for (const profileDir of profileDirs) {
     let entries: string[];
     try { entries = readdirSync(profileDir); } catch { continue; }
+    // A crashed claimant cannot run its finally. Fresh locks (including the
+    // heartbeat of a long final scan) stay untouched; stale real directories
+    // are reclaimed before deciding whether the profile is now empty.
+    for (const entry of entries) {
+      if (!SESSION_TEMP_CLAIM_LOCK.test(entry)) continue;
+      const lock = join(profileDir, entry);
+      try {
+        if (isRealDir(lock) && now - lstatSync(lock).mtimeMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
+          rmSync(lock, { recursive: true, force: true });
+        }
+      } catch { /* vanished or not safely removable; retry next round */ }
+    }
+    try { entries = readdirSync(profileDir); } catch { continue; }
     if (entries.some(entry => entry !== PROFILE_DATA_DIR_MARKER) || !isOld(profileDir)) continue;
     try {
       if (entries.length > 0) unlinkSync(join(profileDir, PROFILE_DATA_DIR_MARKER));
       rmdirSync(profileDir);
     } catch { /* a session claimed it meanwhile */ }
+  }
+  return removed;
+}
+
+export async function sweepOrphanSessionTempDirs(
+  dataDir: string,
+  protectedSessionIds: ReadonlySet<string>,
+  opts: SessionTempSweepOptions,
+): Promise<string[]> {
+  if (opts.root !== undefined) {
+    return sweepSessionTempRoot(dataDir, protectedSessionIds, opts, {
+      cacheRoot: opts.root, root: opts.root, custom: false,
+    });
+  }
+  const settings = readSessionTempConfig();
+  const current = sessionTempLocation(settings);
+  let currentAvailable = true;
+  if (current.custom) {
+    // A missing/unwritable data disk must not starve independently valid old
+    // roots. It is still never created or silently replaced for new sessions.
+    try { ensureSessionTempRoot(current); } catch { currentAvailable = false; }
+  } else {
+    ensureSessionTempRoot(current);
+  }
+  const locations = sessionTempRetentionLocations(settings)
+    .filter(location => currentAvailable || resolve(location.cacheRoot) !== resolve(current.cacheRoot));
+  const removed: string[] = [];
+  const scanned = new Set<string>();
+  for (const location of locations) {
+    let physical: string;
+    try { physical = realpathSync(location.cacheRoot); } catch { continue; }
+    if (scanned.has(physical)) continue;
+    scanned.add(physical);
+    removed.push(...await sweepSessionTempRoot(dataDir, protectedSessionIds, opts, location));
   }
   return removed;
 }
@@ -624,7 +1018,10 @@ const HEX16_SEGMENT = /^[0-9a-f]{16}$/;
  * `resolve`, and on POSIX a backslash is a legal filename character rather
  * than a separator, so segment splitting uses `sep` only.
  */
-function isSessionTempScratchPath(path: string): boolean {
+function isSessionTempScratchPath(path: string, currentRoots: readonly string[] = []): boolean {
+  // A configured root has no fixed `.cache/botmux/session-tmp` literal. Match
+  // both its short alias and backing spelling before structural fallbacks.
+  if (currentRoots.some(root => path === root || path.startsWith(`${root}${sep}`))) return true;
   const parts = path.split(sep);
   // Backing cache spelling: ANY `.cache/botmux/session-tmp` three-component
   // sequence in the path marks a botmux cache root. Scan every occurrence rather
@@ -677,12 +1074,13 @@ function isSessionTempScratchPath(path: string): boolean {
  * absolute values and empty envs without throwing uv_cwd.
  */
 export function scrubSessionTempEnv(env: NodeJS.ProcessEnv, cwd?: string): void {
-  const roots = [sessionTempRoot(), sessionTempCacheRoot()];
+  const location = sessionTempLocation();
+  const roots = [location.root, location.cacheRoot];
   for (const key of SESSION_TEMP_ENV_KEYS) {
     const value = env[key]?.trim();
     if (!value) continue;
     const path = isAbsolute(value) ? resolve(value) : resolve(cwd ?? process.cwd(), value);
     const underCurrentRoots = roots.some(root => path === root || path.startsWith(`${root}${sep}`));
-    if (underCurrentRoots || isSessionTempScratchPath(path)) delete env[key];
+    if (underCurrentRoots || isSessionTempScratchPath(path, roots)) delete env[key];
   }
 }

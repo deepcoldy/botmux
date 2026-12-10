@@ -242,6 +242,7 @@ import {
 import { cliAvailabilityResponse } from './dashboard/cli-availability-request.js';
 import {
   dashboardHostProbeBaseEnv,
+  dashboardModelCatalogProbeOptions,
   modelCatalogProbeContext,
   resolveDashboardProbeBotConfig,
 } from './dashboard/model-catalog-request.js';
@@ -1672,6 +1673,10 @@ interface ResolvedDashboardSettings {
   botToBotSerialInput: boolean;
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
+  /** Machine-wide backing root for session scratch; '' = ~/.cache default. */
+  sessionTmpRoot: string;
+  /** Default 0/OFF: opt-in whole-tree idle retention for active sessions. */
+  sessionTmpIdleMaxDays: number;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
@@ -2452,6 +2457,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     // core/bot-to-bot-serial-input.ts and the settings-write storage convention).
     botToBotSerialInput: global.botToBotSerialInput !== false,
     worktreeRoot: global.worktreeRoot ?? '',
+    sessionTmpRoot: global.sessionTmpRoot ?? '',
+    sessionTmpIdleMaxDays: global.sessionTmpIdleMaxDays ?? 0,
     larkOpenApiBaseUrls: {
       feishu: global.larkOpenApiBaseUrls?.feishu ?? '',
       lark: global.larkOpenApiBaseUrls?.lark ?? '',
@@ -7386,24 +7393,16 @@ const server = createServer(async (req, res) => {
       const probeBaseEnv = appId ? process.env : dashboardHostProbeBaseEnv(process.env);
       const probeContext = modelCatalogProbeContext(key, botConfig, probeBaseEnv);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
-      const body = await buildModelChoicesResponse(key, {
-        requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
+      const body = await buildModelChoicesResponse(key, dashboardModelCatalogProbeOptions(probeContext, {
         ...(probeContext.wrapperCli && probeContext.canProbe ? {
           capabilitiesDetector: () => loadCodexServiceTierCatalog({
             cliBin: probeContext.runtimeExecutable!, env: probeContext.probeEnv,
             wrapperCli: probeContext.wrapperCli, model: probeContext.model,
           }),
         } : {}),
-        runtimeContext: probeContext.runtimeContext,
-        probeEnv: probeContext.probeEnv,
-        probeSettingsEnv: probeContext.probeSettingsEnv,
-        probeConfigDir: probeContext.configDir,
-        runtimeExecutable: probeContext.runtimeExecutable,
         resolveExecutable,
+        canProbe: probeContext.canProbe,
         supportsModelDiscovery: requestedCliId => {
-          // A Bot whose persisted launch shape doesn't match the request (for
-          // example an unknown wrapper) must not borrow the host's catalogue.
-          if (!probeContext.canProbe) return false;
           // Capability fields are static for a CLI. An absolute placeholder
           // keeps even eager constructors (for example pi) from resolving the
           // real command before this preflight has proved discovery is needed.
@@ -7418,7 +7417,7 @@ const server = createServer(async (req, res) => {
             { configDir: probeContext.configDir },
           );
         },
-      });
+      }));
       return jsonRes(res, 200, body);
     }
 

@@ -10,7 +10,7 @@
 // supervisor retries the same incident id (the Lark uuid is derived from it,
 // so a retry after a partial success does not duplicate the message). The
 // diagnosis is a best-effort follow-up that never delays the base notice.
-import { BUGFIX_DIAGNOSIS_SCHEMA, BUGFIX_LOG_TAG, parseBugfixIncident, type BugfixDiagnosis, type BugfixIncident } from './protocol.js';
+import { BUGFIX_DIAGNOSIS_SCHEMA, BUGFIX_LOG_TAG, parseBugfixIncident, type BugfixDiagnosis, type BugfixIncident, type BugfixRemediation } from './protocol.js';
 import type { BugfixBotGlobalConfig } from '../../global-config.js';
 import type { InvocationBackend } from '../model-proxy/backend.js';
 import { matchesSchema, type InvocationRequest, type InvocationResult } from '../constrained-invocation/contract.js';
@@ -85,15 +85,39 @@ export function buildDiagnosisPrompt(incident: BugfixIncident): string {
   ].join('\n');
 }
 
-export function formatIncidentMessage(incident: BugfixIncident, diagnosisNote?: string): string {
+const OUTCOME_HEADER: Record<BugfixRemediation['outcome'], string> = {
+  resolved: '✅ 已自动修复（无需处理）',
+  pr_opened: '🔧 已自动提交修复 PR（请审阅）',
+  needs_human: '⚠️ 需要人工介入',
+  escalated: '⚠️ 自动修复未成功，需要人工介入',
+  ready_for_review: '⚠️ 修复已就绪但未提交，需要人工介入',
+  gate_failed: '⚠️ 自动修复未通过门禁，需要人工介入',
+  abstained: '⚠️ 自动修复放弃，需要人工介入',
+  failed: '⚠️ 自动修复出错，需要人工介入',
+};
+
+function remediationLines(remediation: BugfixRemediation | undefined): string[] {
+  if (!remediation) return [];
   return [
-    `🛠 BotMux bugfix-bot：${CATEGORY_LABEL[incident.category]}`,
+    `处置：${remediation.detail}`,
+    ...(remediation.url ? [`PR：${remediation.url}`] : []),
+    ...(remediation.branch && !remediation.url ? [`分支：${remediation.branch}`] : []),
+    ...(remediation.humanStep && remediation.outcome !== 'resolved' ? [`下一步：${remediation.humanStep}`] : []),
+  ];
+}
+
+export function formatIncidentMessage(incident: BugfixIncident, diagnosisNote?: string): string {
+  const outcome = incident.remediation?.outcome;
+  const automatic = outcome === 'resolved' || outcome === 'pr_opened';
+  return [
+    `${outcome ? OUTCOME_HEADER[outcome] : '🛠 BotMux bugfix-bot'}：${CATEGORY_LABEL[incident.category]}`,
+    ...remediationLines(incident.remediation),
     `来源：${incident.source}${incident.botAppId ? `（${incident.botAppId}）` : ''}　次数：${incident.count}`,
     `时间：${incident.firstSeenAt} ~ ${incident.lastSeenAt}`,
     ...(incident.reference ? [`相关上游 issue/PR：${incident.reference}`] : []),
     '证据（已脱敏）：',
     ...incident.samples.map(sample => `- ${sample}`),
-    `建议：${CATEGORY_ADVICE[incident.category]}`,
+    ...(automatic || incident.remediation?.humanStep ? [] : [`建议：${CATEGORY_ADVICE[incident.category]}`]),
     ...(diagnosisNote ? [`模型诊断：${diagnosisNote}`] : []),
     `事件 ID：${incident.id}`,
   ].join('\n');
@@ -162,6 +186,9 @@ export class BugfixIncidentHandler {
 
   private planDiagnosis(incident: BugfixIncident, config: BugfixBotGlobalConfig): DiagnosisPlan {
     if (incident.disposition !== 'diagnose') return 'not_requested';
+    const outcome = incident.remediation?.outcome;
+    // An automatic fix already explains itself; diagnosis helps only a human.
+    if (outcome === 'resolved' || outcome === 'pr_opened') return 'not_requested';
     if (!config.diagnosisBotAppId || !config.diagnosisModel) return 'not_configured';
     return this.diagnosisQueue.length >= MAX_DIAGNOSIS_QUEUE ? 'skipped_busy' : 'queued';
   }

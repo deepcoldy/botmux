@@ -100,9 +100,9 @@ describe('the WeCom-only blocks of the card', () => {
     expect(cardTile).toContain(t('botDefaults.streamingButton.terminal'));
     expect(cardTile).not.toContain(t('botDefaults.streamingButton.substitute'));
     expect(textOf(root)).not.toMatch(/botDefaults\.[A-Za-z]/);
-    // 授权与额度 has its seven settings: five switches, the duration choice and the quota.
+    // 授权与额度 has its eight settings: six switches, the duration choice and the quota.
     const grant = root.find(node => node.type === 'section' && node.props.id === 'bd-section-wecom-core-security');
-    expect(grant.findAll(node => node.type === 'label' && hasClass(node, 'toggle-row'))).toHaveLength(5);
+    expect(grant.findAll(node => node.type === 'label' && hasClass(node, 'toggle-row'))).toHaveLength(6);
     expect(grant.findAll(node => typeof node.type !== 'string' && node.props.dataInput === 'wecomGrantDefaultDuration' && Array.isArray(node.props.options))).toHaveLength(1);
     expect(grant.findAll(node => node.type === 'input' && node.props.type === 'number')).toHaveLength(1);
   });

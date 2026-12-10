@@ -5,6 +5,7 @@ import {
   prepareFeishuWebSession, type OpenPlatformScopeEntry,
 } from '../../setup/open-platform-automation.js';
 import { resolveOAuthRedirectUri } from '../../utils/user-token.js';
+import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
 import { requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import { z } from 'zod';
 
@@ -52,12 +53,8 @@ async function readConsoleSnapshot(appId: string, signal: AbortSignal): Promise<
   return { redirects: extractOpenPlatformRedirectUrls(safe), scopes: extractOpenPlatformScopeEntries(scopes), publication };
 }
 
-function matchesScope(required: string, granted: string): boolean {
-  return required === granted || (required === 'im:chat:read' && granted === 'im:chat');
-}
-
 function consoleUserScopeStatus(entries: OpenPlatformScopeEntry[] | undefined, scope: string): ScopeStatus {
-  const statuses = new Set(entries?.filter(entry => matchesScope(scope, entry.name) && entry.bucket !== 'tenant')
+  const statuses = new Set(entries?.filter(entry => larkScopeSatisfies(scope, entry.name) && entry.bucket !== 'tenant')
     .flatMap(entry => {
       const status = entry.userStatus ?? (entry.bucket === 'user' && entry.tenantStatus === undefined ? entry.status : undefined);
       return status === undefined ? [] : [status];
@@ -94,7 +91,7 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
   const [rows, consoleSnapshot] = await Promise.all([readTenantScopes(), source === 'local' && brand === 'feishu'
     ? readConsole(bot.larkAppId, signal).catch(() => undefined) : undefined]);
   const scopes = requested.map(scope => {
-    const matching = rows?.filter(row => matchesScope(scope, row.scope_name));
+    const matching = rows?.filter(row => larkScopeSatisfies(scope, row.scope_name));
     let status = consoleUserScopeStatus(consoleSnapshot?.scopes, scope);
     if (matching?.some(row => row.scope_type === 'user' && (row.grant_status === 1 || row.grant_status === 2))) {
       status = 'granted';

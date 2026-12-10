@@ -11,7 +11,7 @@
  * `unknown` and callers must not treat the directory as unused.
  */
 import { execFile } from 'node:child_process';
-import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { PROCESS_TABLE_MAX_BUFFER } from './exec-limits.js';
 
@@ -55,18 +55,18 @@ export function parseLsofCwdOutput(out: string, dir: string): number[] {
   return [...pids];
 }
 
-function defaultRunLsof(): Promise<string> {
+function defaultRunLsof(allFiles = false): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
-    execFile('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-Fpn'], {
+    execFile('lsof', ['-n', '-P', '-w', ...(allFiles ? [] : ['-d', 'cwd']), '-Fpn'], {
       encoding: 'utf-8',
       timeout: LSOF_TIMEOUT_MS,
       killSignal: 'SIGKILL',
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: allFiles ? PROCESS_TABLE_MAX_BUFFER : 16 * 1024 * 1024,
     }, (error, stdout) => {
-      // lsof exits 1 when some processes could not be inspected; the readable
-      // ones are still listed. Anything else (missing binary, timeout) is unknown.
+      // cwd-only discovery tolerates partial exit-1 output. A full listing used
+      // as destructive zero-reference proof instead rejects EVERY nonzero exit.
       const code = (error as { code?: unknown } | null)?.code;
-      if (error && !(code === 1 && stdout)) {
+      if (error && (allFiles || !(code === 1 && stdout))) {
         rejectPromise(error);
         return;
       }
@@ -75,9 +75,32 @@ function defaultRunLsof(): Promise<string> {
   });
 }
 
-/** Pid entries of a procfs root. Throws when the root cannot be listed. */
 function listProcPids(procRoot: string): string[] {
   return readdirSync(procRoot).filter(entry => /^\d+$/.test(entry));
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null | undefined)?.code;
+}
+
+/** ENOENT/ESRCH/ENOTDIR mean the process raced away; EACCES/EPERM mean the
+ * evidence is unreadable. Only the latter is an incomplete proof. */
+function isDeniedRead(error: unknown): boolean {
+  const code = errnoCode(error);
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+/** Real uid of a proc entry. `/proc/<pid>/status` keeps the Uid line readable
+ * even for a PR_SET_DUMPABLE=0 process whose cwd/environ/fd are locked down;
+ * fall back to the proc directory owner (the fake-proc tests have no status). */
+function procEntryUid(procRoot: string, pid: string): number | undefined {
+  try {
+    const status = readFileSync(`${procRoot}/${pid}/status`, 'utf8');
+    const line = status.split('\n').find(candidate => candidate.startsWith('Uid:'));
+    const realUid = Number.parseInt(line?.slice(4).trim().split(/\s+/)[0] ?? '', 10);
+    if (Number.isInteger(realUid)) return realUid;
+  } catch { /* fall through to stat */ }
+  try { return statSync(`${procRoot}/${pid}`).uid; } catch { return undefined; }
 }
 
 export async function findProcessesWithCwdUnder(
@@ -119,6 +142,8 @@ export interface LiveReferenceProbeOptions {
   runPs?: () => Promise<string>;
   /** Override for tests: the pid whose own line proves environments are shown. */
   selfPid?: number;
+  /** Full lsof path listing used off Linux to catch open files and FIFOs. */
+  runLsof?: () => Promise<string>;
 }
 
 function defaultRunPs(): Promise<string> {
@@ -136,11 +161,10 @@ function defaultRunPs(): Promise<string> {
 /**
  * Which of `needles` some live process still references: as a substring of
  * its argv or of the environment it was started with (TMPDIR=…, a bwrap bind
- * source, a Gateway socket path), or — on Linux — as its cwd (equal or
- * below). The per-session directory sweeps (#1748) use it; like the cwd probe
- * above it never signals a process. Linux reads procfs; macOS reads one
- * `ps -E` listing. Null when neither can be read: the caller must not treat a
- * directory as unused on that answer.
+ * source, a Gateway socket path), as an open file/FIFO, or as its cwd. Linux
+ * reads procfs including fd links; macOS / other Unix combine `ps -E` with a
+ * full lsof path listing. Null when those views cannot be read: the caller must
+ * not treat a directory as unused on that answer.
  */
 export async function findLiveProcessReferences(
   needles: readonly string[],
@@ -155,25 +179,58 @@ export async function findLiveProcessReferences(
     const selfPid = String(opts.selfPid ?? process.pid);
     const selfLine = listing.split('\n').find(line => line.trimStart().split(/\s/, 1)[0] === selfPid);
     if (!selfLine?.includes('PATH=')) return null;
-    return new Set(needles.filter(needle => listing.includes(needle)));
+    let openFiles: string;
+    try { openFiles = await (opts.runLsof ?? (() => defaultRunLsof(true)))(); }
+    catch { return null; }
+    return new Set(needles.filter(needle => listing.includes(needle) || openFiles.includes(needle)));
   }
   const procRoot = opts.procRoot ?? '/proc';
   let pids: string[];
   try { pids = listProcPids(procRoot); } catch { return null; }
   const found = new Set<string>();
   if (needles.length === 0) return found;
+  let observedAnyProcess = false;
+  // A denied read from a process OWNED BY THIS USER means the evidence is
+  // incomplete (e.g. PR_SET_DUMPABLE=0 / missing CAP_SYS_PTRACE): that process
+  // may still hold a cwd/fd/environ reference to the private root, so a zero
+  // result must be "unknown", never a proven-empty set. Denied reads from other
+  // users stay tolerable: they cannot traverse this user's 0700 scratch root.
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let incompleteSameUser = false;
+  const noteReadError = (error: unknown, pid: string): void => {
+    if (!isDeniedRead(error)) return; // ENOENT/ESRCH = the process raced away
+    const uid = procEntryUid(procRoot, pid);
+    if (myUid === undefined || uid === undefined || uid === myUid) incompleteSameUser = true;
+  };
   for (const pid of pids) {
     let blob = '';
     // Each read is independent: a process may exit, or deny one file, midway.
-    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); } catch { /* gone */ }
-    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; } catch { /* gone / not ours */ }
+    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); observedAnyProcess = true; }
+    catch (error) { noteReadError(error, pid); }
+    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; observedAnyProcess = true; }
+    catch (error) { noteReadError(error, pid); }
     let cwd = '';
-    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); } catch { /* gone / not ours */ }
+    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); observedAnyProcess = true; }
+    catch (error) { noteReadError(error, pid); }
+    const openPaths: string[] = [];
+    try {
+      const fds = readdirSync(`${procRoot}/${pid}/fd`);
+      observedAnyProcess = true;
+      for (const fd of fds) {
+        try { openPaths.push(readlinkSync(`${procRoot}/${pid}/fd/${fd}`)); }
+        catch (error) {
+          // A vanished fd is a race; a denied read on a live same-user fd is not.
+          if (isDeniedRead(error)) noteReadError(error, pid);
+        }
+      }
+    } catch (error) { noteReadError(error, pid); /* fd table unavailable */ }
     for (const needle of needles) {
       if (found.has(needle)) continue;
-      if (blob.includes(needle) || cwd === needle || cwd.startsWith(`${needle}/`)) found.add(needle);
+      if (blob.includes(needle) || cwd === needle || cwd.startsWith(`${needle}/`)
+        || openPaths.some(path => insideAny(path, [needle]))) found.add(needle);
     }
     if (found.size === needles.length) break;
   }
-  return found;
+  if (incompleteSameUser) return null;
+  return observedAnyProcess ? found : null;
 }

@@ -61,6 +61,13 @@ describe('managed-origin host proof sidecar', () => {
             allowArbitraryMention: true,
             scheduleCreator: { ok: true, ownerUnionId: 'on_current' },
             scheduleOperator: { ok: false, error: 'caller_not_allowed' },
+            botsInviteCrossChat: {
+              callerOpenId: 'ou_crosschat',
+              crossChatOrigin: {
+                sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+              },
+              operator: { ok: true },
+            },
             dispatchAttempt: 4,
             requiresCodexAppLedger: true,
             issuedAtMs: Date.now(),
@@ -82,9 +89,49 @@ describe('managed-origin host proof sidecar', () => {
       allowArbitraryMention: true,
       scheduleCreator: { ok: true, ownerUnionId: 'on_current' },
       scheduleOperator: { ok: false, error: 'caller_not_allowed' },
+      botsInviteCrossChat: {
+        callerOpenId: 'ou_crosschat',
+        crossChatOrigin: {
+          sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+        },
+        operator: { ok: true },
+      },
       dispatchAttempt: 4,
       requiresCodexAppLedger: true,
     });
+  });
+
+  it('rejects a malformed bots-invite cross-chat grant instead of trusting its caller', async () => {
+    const dataDir = makeRoot();
+    const valid = {
+      callerOpenId: 'ou_crosschat',
+      crossChatOrigin: {
+        sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+      },
+      operator: { ok: true },
+    };
+    for (const botsInviteCrossChat of [
+      { ...valid, callerOpenId: 'ou_bad-id' },
+      { ...valid, crossChatOrigin: { ...valid.crossChatOrigin, followedChatId: '' } },
+      { ...valid, operator: { ok: 'true' } },
+      { ...valid, crossChatOrigin: undefined },
+    ]) {
+      let now = 50_000;
+      const nonce = randomBytes(32).toString('hex');
+      await expect(attestManagedOrigin({
+        context: { dataDir, sessionId: 'session-a', channelId: CHANNEL,
+          capability: 'ab'.repeat(32), ipcPortFallback: 4321 },
+        nonce, timeoutMs: 3, now: () => now, wait: async delay => { now += delay; },
+        fetchImpl: async () => {
+          writeManagedOriginAttestationProof({ dataDir, proof: {
+            domain: MANAGED_ORIGIN_PROOF_DOMAIN, version: 1, nonce,
+            channelId: CHANNEL, sessionId: 'session-a', turnId: 'turn-live',
+            requiresCodexAppLedger: false, issuedAtMs: now, botsInviteCrossChat,
+          } as any });
+          return new Response(null, { status: 200 });
+        },
+      })).rejects.toBeInstanceOf(ManagedOriginAttestationError);
+    }
   });
 
   it('rejects malformed mention permission instead of treating it as enabled', async () => {

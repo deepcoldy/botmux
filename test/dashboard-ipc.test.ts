@@ -1816,6 +1816,72 @@ describe('POST /api/session-origin/attest', () => {
     } finally { fixture.cleanup(); }
   });
 
+  it('scopes a callerless cross-chat human verdict to bots invite and re-reads the live allowlist', async () => {
+    const turnId = 'om_cross_chat_managed';
+    const crossChatOrigin = {
+      sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+    };
+    const fixture = installManagedOriginFixture({
+      origin: { turnId, callerOpenId: undefined },
+      ledger: [{
+        dispatchId: 'dispatch-cross-chat', turnId, dispatchAttempt: DISPATCH_ATTEMPT,
+        state: 'prepared', content: 'prompt', deliverySink: 'lark',
+      }],
+    });
+    try {
+      Object.assign(fixture.active.session, {
+        status: 'active', chatId: 'oc_source', rootMessageId: 'om_source_root', scope: 'chat', chatType: 'group',
+        replyTargets: { [turnId]: {
+          updatedAt: '2026-12-10T00:00:00.000Z', senderOpenId: 'ou_cross_chat_owner',
+          participants: [{ openId: 'ou_cross_chat_owner', isBot: false }], crossChatOrigin,
+        } },
+        turnReplyContexts: { [turnId]: {
+          target: { mode: 'plain', chatId: 'oc_source' }, crossChatOrigin,
+        } },
+      });
+      registerBot({ larkAppId: 'app-managed-origin', larkAppSecret: 'test-secret',
+        allowedUsers: ['ou_cross_chat_owner'] });
+      const bot = getBot('app-managed-origin');
+      bot.resolvedAllowedUsers = ['ou_cross_chat_owner'];
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const attest = async () => {
+        const nonce = randomBytes(32).toString('hex');
+        const response = await postAttestation(handle!.port, {
+          sessionId: fixture.sessionId, channelId: CHANNEL, originCapability: CAPABILITY, nonce,
+          // Request-body identity is deliberately ignored.
+          callerOpenId: 'ou_forged', botsInviteCrossChat: { operator: { ok: true } },
+        });
+        expect(response.status).toBe(200);
+        return JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
+      };
+
+      const allowed = await attest();
+      expect(allowed).not.toHaveProperty('callerOpenId');
+      expect(allowed.scheduleOperator).toEqual({ ok: false, error: 'caller_not_allowed' });
+      expect(allowed.botsInviteCrossChat).toEqual({
+        callerOpenId: 'ou_cross_chat_owner', crossChatOrigin, operator: { ok: true },
+      });
+
+      bot.resolvedAllowedUsers = [];
+      expect((await attest()).botsInviteCrossChat.operator).toEqual({ ok: false, error: 'caller_not_allowed' });
+
+      fixture.active.session.replyTargets[turnId].participants = [{ openId: 'ou_cross_chat_owner', isBot: true }];
+      expect(await attest()).not.toHaveProperty('botsInviteCrossChat');
+
+      // A cross-chat envelope can overtake an already-running callerless
+      // scheduled execution while preserving that execution's identity. The
+      // human who opened the new envelope must not authorize the old subject.
+      fixture.active.session.replyTargets[turnId].participants = [{ openId: 'ou_cross_chat_owner', isBot: false }];
+      bot.resolvedAllowedUsers = ['ou_cross_chat_owner'];
+      fixture.active.managedTurnOrigin.identityTurnId = 'schedule:deadbeef:12345678-1234-1234-1234-123456789abc';
+      const overtaken = await attest();
+      expect(overtaken.turnId).toBe(turnId);
+      expect(overtaken).not.toHaveProperty('callerOpenId');
+      expect(overtaken).not.toHaveProperty('botsInviteCrossChat');
+    } finally { fixture.cleanup(); }
+  });
+
   it('rejects missing, disconnected, or dead exact workers without writing a proof', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });

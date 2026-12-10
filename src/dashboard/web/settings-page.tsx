@@ -50,6 +50,8 @@ interface DashboardSettings {
   /** Machine-wide default for the #4583 bot-to-bot serial queue (default ON). */
   botToBotSerialInput: boolean;
   worktreeRoot: string;
+  sessionTmpRoot: string;
+  sessionTmpIdleMaxDays: number;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   /** Default-OFF: local TCP peers (loopback / host NIC addresses) auto-owner. */
@@ -252,6 +254,10 @@ export function parseSettings(s: any): DashboardSettings {
     // default ON — only an explicit persisted false disables (server snapshot)
     botToBotSerialInput: s?.botToBotSerialInput !== false,
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
+    sessionTmpRoot: typeof s?.sessionTmpRoot === 'string' ? s.sessionTmpRoot : '',
+    sessionTmpIdleMaxDays: Number.isSafeInteger(s?.sessionTmpIdleMaxDays) && s.sessionTmpIdleMaxDays >= 0
+      ? s.sessionTmpIdleMaxDays
+      : 0,
     larkOpenApiBaseUrls: {
       feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
       lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
@@ -1464,6 +1470,26 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-session-temp" title={tr('settings.sectionSessionTemp')}>
+          <SessionTmpRootRow
+            value={settings.sessionTmpRoot}
+            disabled={dis || savingKey === 'sessionTmpRoot'}
+            onSave={value => props.onSave(
+              'sessionTmpRoot',
+              { sessionTmpRoot: value },
+              s => ({ ...s, sessionTmpRoot: value }),
+            )}
+          />
+          <SessionTmpIdleMaxDaysRow
+            value={settings.sessionTmpIdleMaxDays}
+            disabled={dis || savingKey === 'sessionTmpIdleMaxDays'}
+            onSave={value => props.onSave(
+              'sessionTmpIdleMaxDays',
+              { sessionTmpIdleMaxDays: value },
+              s => ({ ...s, sessionTmpIdleMaxDays: value }),
+            )}
+          />
+        </SettingsBlock>
         <SettingsBlock id="settings-schedule" title={tr('settings.sectionSchedule')}>
           <TimeZoneRow
             value={settings.scheduleTimeZone}
@@ -2495,6 +2521,96 @@ export function WorktreeRootRow(props: {
           onClick={submit}
         >
           {tr('settings.worktreeRootSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function SessionTmpRootRow(props: {
+  value: string;
+  disabled: boolean;
+  onSave(value: string): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(props.value);
+  useEffect(() => setDraft(props.value), [props.value]);
+  const dirty = draft.trim() !== props.value;
+  const submit = () => {
+    if (props.disabled || !dirty) return;
+    void props.onSave(draft.trim());
+  };
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.sessionTmpRootHelp')}>{tr('settings.sessionTmpRoot')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="sessionTmpRoot"
+          type="text"
+          value={draft}
+          placeholder={tr('settings.sessionTmpRootPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-session-tmp-root-hint>
+        {props.value
+          ? tr('settings.sessionTmpRootCurrent', { path: props.value })
+          : tr('settings.sessionTmpRootDefault')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action="session-tmp-root-save"
+          disabled={props.disabled || !dirty} onClick={submit}>
+          {tr('settings.sessionTmpRootSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function SessionTmpIdleMaxDaysRow(props: {
+  value: number;
+  disabled: boolean;
+  onSave(value: number): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(String(props.value));
+  useEffect(() => setDraft(String(props.value)), [props.value]);
+  const normalized = draft.trim();
+  const parsed = Number(normalized);
+  const valid = normalized !== '' && Number.isSafeInteger(parsed) && parsed >= 0;
+  const dirty = valid && parsed !== props.value;
+  const submit = () => {
+    if (props.disabled || !dirty) return;
+    void props.onSave(parsed);
+  };
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.sessionTmpIdleMaxDaysHelp')}>{tr('settings.sessionTmpIdleMaxDays')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="sessionTmpIdleMaxDays"
+          type="number"
+          min="0"
+          step="1"
+          value={draft}
+          disabled={props.disabled}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-session-tmp-idle-hint>
+        {props.value > 0
+          ? tr('settings.sessionTmpIdleMaxDaysCurrent', { days: props.value })
+          : tr('settings.sessionTmpIdleMaxDaysDefault')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action="session-tmp-idle-save"
+          disabled={props.disabled || !dirty} onClick={submit}>
+          {tr('settings.sessionTmpIdleMaxDaysSave')}
         </button>
       </div>
     </div>
