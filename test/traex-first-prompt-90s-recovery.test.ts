@@ -521,6 +521,7 @@ function createFullTraexColdResumeHarness(opts: {
     lastWebTerminalSubmitAtMs: 0,
     webTerminalSubmitGeneration: 0,
     backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+    captureBackendScreen: () => nativeScreen,
     pendingWebTerminalInput: () => webInputController.pending,
     webTerminalInputWireDirty: () => false,
     hookReviewInputHold: false,

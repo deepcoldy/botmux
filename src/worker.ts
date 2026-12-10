@@ -40277,6 +40277,25 @@ async function flushPending(): Promise<void> {
                     && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
                     return false;
                   }
+                  // Web generation only covers governed WS callbacks. A human
+                  // with host access can also type through an attached tmux
+                  // client or send-keys without changing that generation. At
+                  // the final queue-owned boundary, read the live native pane
+                  // and apply the same strict empty-composer predicate: direct
+                  // drafts, dialogs and stale/unknown captures all veto paste.
+                  if (lastInitConfig?.cliId === 'traex' && guardTraexFirstAdmission
+                    && isTraexNativeViewportBackend(writeBackend)) {
+                    try {
+                      const freshScreen = writeBackend.captureInputState?.()?.viewport
+                        ?? captureBackendScreen(writeBackend);
+                      if (!freshScreen.trim()
+                        || !traexNativeStartupScreenAdmitsPure(freshScreen, true, true)) {
+                        return false;
+                      }
+                    } catch {
+                      return false;
+                    }
+                  }
                   // The precheck continues the scheduled write its edge
                   // admitted. An interrupt (or a dirty Web wire) since that
                   // edge holds it the same way, still queue-owned and unprepared.

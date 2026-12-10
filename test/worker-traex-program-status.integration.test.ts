@@ -311,8 +311,9 @@ process.stdin.on('data', chunk => {
   SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000,
 );
 
+for (const inputChannel of ['web', 'direct-tmux'] as const) {
 it.skipIf(!tmuxAvailable)(
-  'TraeX tmux hard timeout: a Web draft inside the adapter picker capture revokes first-write admission',
+  `TraeX tmux hard timeout: a ${inputChannel} draft inside the adapter picker capture revokes first-write admission`,
   async () => {
     const wrapperRoot = mkdtempSync('/tmp/bmx-traex-capture-gate-');
     const gate = join(wrapperRoot, 'enabled');
@@ -376,7 +377,7 @@ process.stdin.on('data', chunk => {
 });
 `;
     try {
-      await withTraexWorker('tmux', '0.216.0', fake, async ({ messages, logs, pasted, submittedTexts, waitFor }) => {
+      await withTraexWorker('tmux', '0.216.0', fake, async ({ messages, logs, pasted, submittedTexts, directInput, waitFor }) => {
         await waitFor(
           () => messages.some(message => message.type === 'user_notify'
             && message.message.includes('首次输入超过')),
@@ -393,7 +394,9 @@ process.stdin.on('data', chunk => {
           });
           const messageBaseline = messages.length;
           const unexpectedFailureEvents = () => messages.slice(messageBaseline).filter(message =>
-            ['user_notify', 'turn_input_rejected', 'turn_terminal'].includes(message.type));
+            ['turn_input_rejected', 'turn_terminal'].includes(message.type)
+            || (message.type === 'user_notify'
+              && (inputChannel === 'web' || message.message.includes('没有安全写入'))));
           web.send(JSON.stringify({ type: 'input', data: '\x1b[200~manual-web-turn\x1b[201~\r' }));
           await waitFor(
             () => logs.join('').includes('Prompt detected (idle) source=external'),
@@ -404,7 +407,11 @@ process.stdin.on('data', chunk => {
             'queued IM reached the adapter pre-write capture',
             12_000,
           );
-          web.send(JSON.stringify({ type: 'input', data: 'late-human-draft' }));
+          if (inputChannel === 'web') {
+            web.send(JSON.stringify({ type: 'input', data: 'late-human-draft' }));
+          } else {
+            directInput('late-human-draft');
+          }
           await waitFor(() => pasted().includes('late-human-draft'), 'late human draft reached the real pane');
           await new Promise(resolveWait => setTimeout(resolveWait, 6_000));
           expect(existsSync(captureLog) ? readFileSync(captureLog, 'utf8') : '', logs.join('')).toContain('capture');
@@ -412,7 +419,11 @@ process.stdin.on('data', chunk => {
           expect(pasted(), logs.join('')).not.toContain('first-traex-input');
           expect(unexpectedFailureEvents(), logs.join('')).toEqual([]);
 
-          web.send(JSON.stringify({ type: 'input', data: '\x7f'.repeat('late-human-draft'.length) }));
+          if (inputChannel === 'web') {
+            web.send(JSON.stringify({ type: 'input', data: '\x7f'.repeat('late-human-draft'.length) }));
+          } else {
+            directInput('\x7f'.repeat('late-human-draft'.length));
+          }
           await waitFor(
             () => submittedTexts().length === 2 && /^first-traex-input(?:\r|\n|$)/.test(submittedTexts()[1] ?? ''),
             'queued IM recovered after the late draft was cleared',
@@ -441,6 +452,7 @@ process.stdin.on('data', chunk => {
   },
   SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000,
 );
+}
 
 interface FakePaths { inputFile: string; history: string; doneFile: string; nativeId: string; rolloutFd: string }
 
@@ -449,6 +461,7 @@ interface Harness {
   logs: string[];
   pasted: () => string;
   submittedTexts: () => string[];
+  directInput: (text: string) => void;
   doneFile: string;
   send: (message: DaemonToWorker) => void;
   waitFor: (predicate: () => boolean, description: string, timeoutMs?: number) => Promise<void>;
@@ -504,6 +517,15 @@ async function withTraexWorker(
   const pasted = () => (existsSync(inputFile) ? readFileSync(inputFile, 'utf8') : '');
   const submittedTexts = () => readFileSync(history, 'utf8').split('\n').filter(Boolean)
     .map(line => (JSON.parse(line) as { text: string }).text);
+  const directInput = (text: string) => {
+    const socket = tmuxSocketArgs(preferredManagedTmuxSocket(env));
+    const panes = execFileSync('tmux', [...socket, 'list-panes', '-a', '-F', '#{pane_id}'], {
+      env, encoding: 'utf8',
+    }).trim().split('\n').filter(Boolean);
+    if (panes.length !== 1) throw new Error(`expected one private fake TraeX pane, got ${panes.join(',')}`);
+    const keys = /^\x7f+$/.test(text) ? Array.from(text, () => 'BSpace') : ['-l', text];
+    execFileSync('tmux', [...socket, 'send-keys', '-t', panes[0]!, ...keys], { env, stdio: 'ignore' });
+  };
   const waitFor = async (predicate: () => boolean, description: string, timeoutMs = 15_000) => {
     const until = Date.now() + timeoutMs;
     while (!predicate()) {
@@ -536,7 +558,7 @@ async function withTraexWorker(
       prompt: 'first-traex-input', turnId: 'om_first',
       larkAppId: 'app_test', larkAppSecret: 'test',
     });
-    await run({ messages, logs, pasted, submittedTexts, doneFile, send, waitFor });
+    await run({ messages, logs, pasted, submittedTexts, directInput, doneFile, send, waitFor });
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>(r => child!.once('exit', () => r()));
