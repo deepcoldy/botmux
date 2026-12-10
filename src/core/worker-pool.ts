@@ -28291,6 +28291,9 @@ function forkWorkerPrepared(
       const ttl = agentCfg.cliId === 'claude-code' ? resolvedPromptCacheTtl(botCfg) : undefined;
       return ttl ? { promptCacheTtl: ttl } : {};
     })(),
+    // Claude Code MCP isolation, frozen at spawn like promptCacheTtl.
+    ...(agentCfg.cliId === 'claude-code' && botCfg.claudeCode?.isolation
+      ? { claudeCodeIsolation: botCfg.claudeCode.isolation } : {}),
     solo: ds.soloSession === true,
     // Lead-only chat manager: evaluated whenever a worker process is forked (new/reopened topic, or a
     // dead worker process re-forked). /restart, dashboard restart and in-worker CLI respawn reuse

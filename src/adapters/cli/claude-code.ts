@@ -49,6 +49,7 @@ import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
 import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
 import { decideStartupSwitchConfirm } from '../../utils/claude-switch-confirm.js';
 import { unwrapClaudePastedContent } from '../../utils/prompt-display-strip.js';
+import { botmuxGatewayServerConfig } from '../../core/plugins/mcp/gateway-installer.js';
 
 /** Resolve cwd to its canonical (symlink-free) absolute path for project-hash
  *  computation. Claude Code itself runs `process.cwd()` which the kernel returns
@@ -1122,6 +1123,58 @@ function expandHomePath(p: string): string {
   return p === '~' ? homedir() : p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
 }
 
+/**
+ * Strict MCP flags for an opted-in bot. The allowlist names servers defined
+ * in the CLI config file (`mcpServers`); the botmux gateway server is always
+ * added, from the installed entry when present, else synthesized from the
+ * same definition the gateway installer writes. A named server with no
+ * definition, or a malformed config file, throws: launching without it
+ * would silently change which tools the session can reach.
+ */
+function strictMcpConfigArgs(
+  stateJsonPath: string,
+  isolation: { strictMcpConfig?: boolean; allowedMcpServers?: string[] },
+): string[] {
+  if (isolation.strictMcpConfig !== true) return [];
+  const names = [...new Set([...(isolation.allowedMcpServers ?? []).map((n) => n.trim()).filter(Boolean), 'botmux'])];
+  let installed: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(stateJsonPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const servers = (parsed as Record<string, unknown>).mcpServers;
+      if (servers !== undefined) {
+        if (!servers || typeof servers !== 'object' || Array.isArray(servers)) {
+          throw new Error(`mcpServers in ${stateJsonPath} is not an object`);
+        }
+        installed = servers as Record<string, unknown>;
+      }
+    } else if (parsed !== null) {
+      throw new Error(`${stateJsonPath} is not a JSON object`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') installed = {};
+    else throw new Error(`claude-code MCP isolation: cannot read ${stateJsonPath}: ${(error as Error).message}`);
+  }
+  const servers: Record<string, unknown> = {};
+  for (const name of names) {
+    const entry = installed[name];
+    if (entry !== undefined) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`claude-code MCP isolation: server "${name}" in ${stateJsonPath} is not an object`);
+      }
+      servers[name] = entry;
+    } else if (name === 'botmux') {
+      servers[name] = botmuxGatewayServerConfig();
+    } else {
+      throw new Error(`claude-code MCP isolation: allowed server "${name}" has no definition in ${stateJsonPath}`);
+    }
+  }
+  if (Object.keys(servers).length === 0) {
+    throw new Error('claude-code MCP isolation: empty MCP allowlist');
+  }
+  return ['--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: servers })];
+}
+
 export function createClaudeCodeAdapter(pathOverride?: string, configDir?: string): CliAdapter {
   return createClaudeFamilyAdapter({
     id: 'claude-code',
@@ -1246,7 +1299,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1377,6 +1430,12 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (variant.id === 'claude-code' && supportsClaudeNativeWakeMod(cliVersion)) {
         const wakeMod = ensureClaudeWakeMod(CLAUDE_PLUGIN_DIR);
         if (wakeMod) args.push('--plugin-dir', wakeMod);
+      }
+      // Opt-in MCP isolation (bots.json `claudeCode.isolation`). Only for
+      // claude-code itself, never for family variants. The process-level
+      // --settings above is untouched: hooks still load from it.
+      if (variant.id === 'claude-code' && claudeCodeIsolation) {
+        args.push(...strictMcpConfigArgs(variant.stateJsonPath, claudeCodeIsolation));
       }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone
