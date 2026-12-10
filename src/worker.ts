@@ -586,7 +586,7 @@ import {
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
 import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
-import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
+import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
@@ -25512,6 +25512,9 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
   // gates still apply; a shared App-Server may hold the new fd instead of the
   // observed frontend, so do not demand a new frontend fd for this same sid.
   if (codexGenerationSessionIdFromRolloutPath(next)?.toLowerCase() !== sid.toLowerCase()) return;
+  // The resolver may spell the bound file through another path (fd realpath
+  // vs a symlinked HOME/CODEX_HOME). Same file is not a rotation.
+  if (isSameRolloutFile(next, codexBridgeRolloutPath)) return;
   codexBridgeIngest();
   codexBridgeQueue.absorb(codexConsumedRolloutEvents(codexBridgeRolloutPath, codexBridgeOffset));
   log(`Codex rollout rotated for ${sid}: ${codexBridgeRolloutPath} → ${next}`);
