@@ -373,6 +373,41 @@ function isAsciiLetter(c: string | undefined): boolean {
 
 const EMPTY_KEYS: ReadonlyArray<PrivateKeyOccurrence> = [];
 
+/** Bounded cross-line lookahead for a PRIVATE KEY label split across lines in a
+ *  dash-less header (`BEGIN PRIVATE` / `KEY`, `BEGIN PGP` / `PRIVATE KEY BLOCK`).
+ *  The window is capped (4 lines / 512 chars) so the per-keyword call stays
+ *  linear; returns whether the concatenated label contains PRIVATEKEY and whether
+ *  a closing dash run was seen. */
+function bareSplitPrivateLabel(
+  text: string,
+  kwEnd: number,
+): { found: boolean; closed: boolean } {
+  let p = kwEnd;
+  let compact = '';
+  let lines = 0;
+  let chars = 0;
+  let closed = false;
+  while (p < text.length && lines < 4 && chars < 512) {
+    let e = p;
+    while (e < text.length && text[e] !== '\n' && text[e] !== '\r') {
+      e++;
+      chars++;
+    }
+    for (let q = p; q < e; q++) {
+      const c = text[q]!;
+      if (/[A-Za-z0-9]/.test(c)) compact += c.toUpperCase();
+    }
+    // A dash run on this label line after the words is marker-form closure.
+    if (/-{1,}/.test(text.slice(p, e))) closed = true;
+    if (compact.includes('PRIVATEKEY')) return { found: true, closed };
+    if (e >= text.length) break;
+    if (text[e] === '\r' && text[e + 1] === '\n') p = e + 2;
+    else p = e + 1;
+    lines++;
+  }
+  return { found: false, closed };
+}
+
 /** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
  *  precomputed list of `[start,end)` runs of >=3 dashes; the nearest run on the
  *  same line before the keyword supplies the lead dashes and any glue.
@@ -498,6 +533,30 @@ function parsePemMarker(
         lineIndex,
       };
     }
+    // Cross-line partial label (`BEGIN PRIVATE` / `KEY`, `BEGIN PGP` /
+    // `PRIVATE KEY BLOCK`): the same-line cache cannot see the completed KEY.
+    // Only invoke the bounded lookahead for plausible private prefixes so ordinary
+    // prose (`BEGIN NOTE …`) stays cheap.
+    const head = text.slice(kwEnd, Math.min(text.length, kwEnd + 32)).toUpperCase();
+    const plausiblePrefix = head.includes('PRIVATE') || head.includes('PGP') || head.trim() === '';
+    if (plausiblePrefix) {
+      const split = bareSplitPrivateLabel(text, kwEnd);
+      if (split.found) {
+        return {
+          kind,
+          start: kwStart,
+          end: kwEnd,
+          label: 'PRIVATE KEY',
+          privateKey: true,
+          canonical: false,
+          adjacentKeyword: false,
+          wordGlued,
+          markerClosed: split.closed,
+          deferred: false,
+          lineIndex,
+        };
+      }
+    }
     return null;
   }
   // Strict PEM has the keyword directly after the dash run, and the dash run
@@ -523,9 +582,10 @@ function parsePemMarker(
   // Scan one physical label line from `from` to its CR/LF. A dash run directly
   // followed by a label character is an intra-label hyphen (e.g. `BEGIN-PRIVATE`);
   // the closing run is followed by whitespace/newline/end.
-  const scanLabelLine = (from: number): { closeStart: number; closeEnd: number } => {
+  const scanLabelLine = (from: number): { closeStart: number; closeEnd: number; closed: boolean } => {
     let g = from;
     let cs = -1;
+    let closed = false;
     while (g < text.length && text[g] !== '\n' && text[g] !== '\r') {
       if (text[g] === '-') {
         const runStart = g;
@@ -547,36 +607,44 @@ function parsePemMarker(
         }
         cs = runStart;
         g = runEnd;
+        closed = true;
         break;
       }
       g++;
     }
     if (cs === -1) cs = g; // no closing dash run on the line
-    return { closeStart: cs, closeEnd: g };
+    return { closeStart: cs, closeEnd: g, closed };
   };
 
-  let labelStart = f;
-  let scanned = scanLabelLine(labelStart);
+  const labelStart0 = f;
+  let scanned = scanLabelLine(labelStart0);
   let closeStart = scanned.closeStart;
   let closeEnd = scanned.closeEnd;
-  let labelRaw = text.slice(labelStart, closeStart);
-  // Split header `-----BEGIN\nPRIVATE KEY-----`: the keyword line carries no
-  // label and stops at a line break. Continue on the next line so the malformed
-  // split marker is recognized (and fails closed) instead of leaking its body.
+  // Accumulate label segments across line breaks. A split header may carry a
+  // partial label on the keyword line (`-----BEGIN PRIVATE` then `KEY-----`,
+  // `BEGIN PGP` then `PRIVATE KEY BLOCK-----`, with blank lines possible); the
+  // previous empty-only continuation missed these and leaked the body.
+  const labelSegments: string[] = [text.slice(labelStart0, closeStart)];
   let splitLabel = false;
-  if (labelRaw.trim() === '' && (text[closeEnd] === '\n' || text[closeEnd] === '\r')) {
-    let nl = closeEnd;
+  let continuationLines = 0;
+  let cursor = closeEnd;
+  while (!scanned.closed && continuationLines < 4
+    && (text[cursor] === '\n' || text[cursor] === '\r')) {
+    let nl = cursor;
     if (text[nl] === '\r' && text[nl + 1] === '\n') nl += 2;
     else nl += 1;
     let nextStart = nl;
     while (nextStart < text.length && (text[nextStart] === ' ' || text[nextStart] === '\t')) nextStart++;
     const next = scanLabelLine(nextStart);
-    labelStart = nextStart;
+    labelSegments.push(text.slice(nextStart, next.closeStart));
     closeStart = next.closeStart;
     closeEnd = next.closeEnd;
-    labelRaw = text.slice(labelStart, closeStart);
+    scanned = next;
+    cursor = next.closeEnd;
     splitLabel = true;
+    continuationLines++;
   }
+  const labelRaw = labelSegments.join(' ');
   const closeDashes = closeEnd - closeStart;
   // The label swallowed another marker keyword (possibly with `2`/`_` glue,
   // e.g. `CERT-----2BEGIN PRIVATE KEY`); that signals adjacent crammed markers.

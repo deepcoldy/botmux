@@ -2780,6 +2780,29 @@ it('#4810 R19: pending ordering, split/CR/PGP markers, and newline-dense memory'
   expect(denseOut).toBe(dense);
 });
 
+it('#4810 R20: cross-line PARTIAL private labels continue across line boundaries', () => {
+  // review 6278500135: continuation must trigger on a partial first-line label,
+  // not only an empty one. Prefix x line-break x completion, across LF/CRLF/CR.
+  const eols = ['\n', '\r\n', '\r'];
+  const templates: Array<[string, string]> = [
+    ['-----BEGIN PRIVATE{E}KEY-----{E}SECRET-DASH{E}-----END PRIVATE KEY-----', 'SECRET-DASH'],
+    ['-----BEGIN PRIVATE{E}{E}KEY-----{E}SECRET-BLANK{E}-----END PRIVATE KEY-----', 'SECRET-BLANK'],
+    ['BEGIN PRIVATE{E}KEY{E}SECRET-BARE', 'SECRET-BARE'],
+    ['BEGIN PGP{E}PRIVATE KEY BLOCK-----{E}SECRET-PGP1', 'SECRET-PGP1'],
+    ['BEGIN PGP PRIVATE{E}KEY BLOCK-----{E}SECRET-PGP2', 'SECRET-PGP2'],
+  ];
+  for (const [tmpl, secret] of templates) {
+    for (const e of eols) {
+      const input = tmpl.split('{E}').join(e);
+      expect(scrubTraceArtifactText(input)).not.toContain(secret);
+    }
+  }
+  // Prose controls without a completing KEY stay intact.
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE NOTE migration')).toBe('BEGIN PRIVATE NOTE migration');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
