@@ -32,6 +32,21 @@ function isLiveTypeAheadTurn(
     || ds.typeAheadClaimedTurnIds?.has(turnId) === true;
 }
 
+/** Whether any daemon-side type-ahead projection still tracks this turn. */
+export function hasTypeAheadProjection(
+  ds: Pick<DaemonSession,
+    | 'typeAheadPromptTurnIds'
+    | 'typeAheadClaimedTurnIds'
+    | 'typeAheadDeliveryByTurnId'
+    | 'typeAheadWriteIdByTurnId'>,
+  turnId: string,
+): boolean {
+  return ds.typeAheadPromptTurnIds?.includes(turnId) === true
+    || ds.typeAheadClaimedTurnIds?.has(turnId) === true
+    || ds.typeAheadDeliveryByTurnId?.has(turnId) === true
+    || ds.typeAheadWriteIdByTurnId?.has(turnId) === true;
+}
+
 /** All live type-ahead turn IDs still owned by the worker's queue, including
  * turns whose prompt-context sidecar was already claimed by UserPromptSubmit. */
 export function liveTypeAheadTurnIds(

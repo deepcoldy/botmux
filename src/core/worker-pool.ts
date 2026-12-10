@@ -62,6 +62,7 @@ import {
 } from '../services/queued-activation-reconcile.js';
 import {
   dropTypeAheadPromptTurn,
+  hasTypeAheadProjection,
   noteTypeAheadDelivery,
   noteTypeAheadPromptTurn,
   promoteTypeAheadPromptTurn,
@@ -31702,6 +31703,17 @@ function setupWorkerHandlers(
         ) {
           logger.warn(`[${t}] Ignored turn_input_superseded from stale worker generation`);
           break;
+        }
+        // Attempt-less bridge/structured supersession (pre-start lease expiry,
+        // head-of-line drop, mark expiry) removes the worker's queue record
+        // without emitting type_ahead_turn_dropped or a snapshot. Retire the
+        // daemon projection too: a hook-claimed turn otherwise stays in
+        // typeAheadClaimedTurnIds, so the card keeps projecting Steer and a
+        // late same-write receipt is accepted. Durable attempts settle via
+        // turn_terminal and keep their attempt-scoped state here.
+        if (msg.dispatchAttempt === undefined && hasTypeAheadProjection(ds, msg.turnId)) {
+          dropTypeAheadPromptTurn(ds, msg.turnId);
+          publishWaitingStateChange(ds);
         }
         rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input superseded: ${msg.reason}`));
         // Internal settlement for a previously committed/submitted turn whose
