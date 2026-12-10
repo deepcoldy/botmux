@@ -1493,7 +1493,13 @@ export async function runAutoWorktreeCommit(deps: {
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
       // （不提示「重发 /tw」：thread 入口不识别生命周期别名，那样发会被当普通输入暂存。）
       try {
-        await notifyForAudience(t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)), ...attachedWorktreePaths(e));
+        // Same known-path list as the fail-closed branch: baseDir (which may
+        // contain spaces and appear verbatim in a raw git error) plus any paths
+        // structurally attached to the error.
+        await notifyForAudience(
+          t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)),
+          baseDir, ...attachedWorktreePaths(e),
+        );
         await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }

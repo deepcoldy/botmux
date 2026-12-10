@@ -2579,6 +2579,55 @@ describe('auto-worktree detached commit admission', () => {
     for (const call of notify.mock.calls) expect(String(call[0])).not.toContain('/tw');
   });
 
+  it('redacts a space-containing baseDir in the force plain-Error outer notice (Kimi R4 P2-1)', async () => {
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const baseDir = '/data00/My Secret Dir';
+      const ds = makeDs({ pendingRepo: true, pendingPrompt: 'delayed first turn', worker: null, chatType: 'group' });
+      const { deps } = makeDeps(ds);
+      const notify = vi.fn();
+      // A plain (non-WorktreePathError) git error that names the baseDir verbatim.
+      vi.mocked(maybeCreateDefaultWorktree).mockRejectedValueOnce(new Error(`git failed at ${baseDir}`));
+
+      await runAutoWorktreeCommit({
+        ds,
+        anchor: ROOT_ID,
+        larkAppId: APP_ID,
+        baseDir,
+        prompt: 'delayed first turn',
+        activeSessions: deps.activeSessions,
+        notify,
+        force: true,
+      });
+
+      // The first notice is the worktree_failed receipt; the second is the
+      // generic /repo recovery hint (which legitimately contains "/repo").
+      const failedNotice = String(notify.mock.calls[0]![0]);
+      expect(failedNotice).toContain('git failed at');
+      expect(failedNotice).not.toContain(baseDir);
+      // Whitespace truncation must not leave any tail segment of the path.
+      expect(failedNotice).not.toContain('Secret');
+      expect(failedNotice).not.toContain('Dir');
+      expect(failedNotice).not.toMatch(/My Secret/);
+      // The recovery hint stays readable.
+      expect(notify.mock.calls.map(c => String(c[0])).join('\n')).toContain('/repo');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
   it('holds the delayed commit/fork behind a same-bot mutation after the caller lease ended', async () => {
     const ds = makeDs({
       pendingRepo: true,

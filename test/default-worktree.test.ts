@@ -1072,6 +1072,18 @@ describe('worktree notice text scrubber (#4961)', () => {
     expect(scrubWorktreeNoticeText('app_wt', '`/cd <路径>`')).toContain('/cd <路径>');
   });
 
+  it('fails closed on every punctuation continuation of a command-like path (Kimi R4)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    for (const tail of ['!backup', '=old', '$bak', '%old', '&old', ';x', ':y', '.old', '-wt', '_x']) {
+      const token = `/repo${tail}`;
+      const out = scrubWorktreeNoticeText('app_wt', `see ${token} now`);
+      expect(out, token).not.toContain(token);
+    }
+    // Genuine command examples (space / end / hard delimiter) are preserved.
+    expect(scrubWorktreeNoticeText('app_wt', '发送 `/repo <路径|项目名>`')).toContain('/repo <路径|项目名>');
+    expect(scrubWorktreeNoticeText('app_wt', '用 /cd 切换')).toContain('/cd');
+  });
+
   it('redacts every path attached to a multi-path WorktreePathError (Kimi R3 P2-1)', async () => {
     await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
     const root = '/data00/Secret Root';

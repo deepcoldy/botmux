@@ -90,14 +90,18 @@ const ABSOLUTE_PATH_TOKEN = new RegExp(
  * (the `-` is a path-name continuation), so generated one-segment targets are
  * still masked.
  */
-/** Characters that can continue a path segment (Unicode letters/digits plus
- *  filename punctuation). Used as the command token boundary so `/repo` is a
- *  command after whitespace but `/repo@x` and `/repo中文` are path tokens that
- *  the backstop must still mask. */
-const COMMAND_BOUNDARY = String.raw`\p{L}\p{N}_./@\-+`;
+/**
+ * Allowed character immediately AFTER a command token for it to count as a
+ * real slash command (a phrase separator, never a path-name continuation).
+ * Anything else — letters/digits, `!=$%&@_-./+` and the like — means the
+ * `/repo…` shape is a path prefix and must NOT be protected (the backstop then
+ * masks the whole token). A whitelist avoids enumerating every legal filename
+ * punctuation and fails closed on ambiguous shapes.
+ */
+const COMMAND_TRAILING_OK = String.raw`\s|$|[<>"'` + '`' + String.raw`，。、；：！？（）()\[\]{}「」『』]`;
 const COMMAND_NAMES = [...new Set([...DAEMON_COMMANDS, ...FORCE_TOPIC_COMMANDS])].sort((a, b) => b.length - a.length);
 const COMMAND_TOKEN_RE = new RegExp(
-  `(?<![${COMMAND_BOUNDARY}])(?:${COMMAND_NAMES.map(escapeRegExp).join('|')})(?![${COMMAND_BOUNDARY}])`,
+  `(?<![\\p{L}\\p{N}_./@-])(?:${COMMAND_NAMES.map(escapeRegExp).join('|')})(?=${COMMAND_TRAILING_OK})`,
   'gu',
 );
 /** Quoted absolute paths may contain spaces (git stderr wraps them in quotes).
