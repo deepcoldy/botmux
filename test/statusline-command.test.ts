@@ -6,7 +6,7 @@
  *   - 轻量入口的模块图只含叶子模块，不会被顺手 import 拖回整张 CLI 模块图。
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -17,6 +17,7 @@ import {
   STATUSLINE_CHAIN_KILL_GRACE_MS,
   STATUSLINE_DEDUPE_MS,
   chainEnv,
+  groupHasLiveMemberFromProcStats,
   shouldSkipStatuslineWrite,
 } from '../src/services/statusline-command.js';
 import {
@@ -127,6 +128,63 @@ function runHookCommand(env: NodeJS.ProcessEnv, stdin: string): Promise<{ status
     child.once('close', status => resolve({ status, stdout }));
     child.stdin.end(stdin);
   });
+}
+
+/** 轮询等待 chain 写出的 pid/readiness 文件，返回解析出的正整数。 */
+async function waitForPidFile(path: string, timeoutMs = 10_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const parsed = Number(readFileSync(path, 'utf-8').trim());
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } catch { /* not written yet */ }
+    if (Date.now() > deadline) throw new Error(`timed out waiting for pid file ${path}`);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+interface HookChainHandle {
+  child: ReturnType<typeof spawn>;
+  exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null; exitedAtMs: number }>;
+  stdoutChunks: Buffer[];
+  stdoutEnded: boolean;
+  stdoutEndPromise: Promise<void>;
+}
+
+/**
+ * 以 Claude 真实路径启动 hook 包装命令（statuslineHookCommand 末尾 exec 轻量入口）。
+ * stderr 丢弃；stdout 管道持续排空并记录 EOF——漏杀的残留子孙持有写端时 EOF 不会来。
+ */
+function spawnHookChain(env: NodeJS.ProcessEnv, stdin: Buffer = Buffer.from(JSON.stringify(PAYLOAD))): HookChainHandle {
+  const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const stdoutChunks: Buffer[] = [];
+  const handle: HookChainHandle = {
+    child,
+    stdoutChunks,
+    stdoutEnded: false,
+    stdoutEndPromise: new Promise<void>(resolve => {
+      child.stdout?.once('end', () => { handle.stdoutEnded = true; resolve(); });
+    }),
+    exitPromise: new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code, signal) => resolve({ code, signal, exitedAtMs: Date.now() }));
+    }),
+  };
+  child.stdout?.on('data', chunk => stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+  child.stdin?.end(stdin);
+  return handle;
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** 有界等待 stdout EOF；超时返回 false（不抛错，交给断言判红）。 */
+async function waitForStdoutEof(handle: HookChainHandle, timeoutMs: number): Promise<boolean> {
+  if (handle.stdoutEnded) return true;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); });
+  await Promise.race([handle.stdoutEndPromise, timeout]);
+  if (timer) clearTimeout(timer);
+  return handle.stdoutEnded;
 }
 
 function baseEnv(dataDir: string, sessionId: string): NodeJS.ProcessEnv {
@@ -443,6 +501,126 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
   }, 30_000);
+
+  it('leader 提前正常退出但留下抗 TERM 后台子孙：有界宽限后整组 SIGKILL，透传退出码且 stdout EOF', async () => {
+    const dataDir = makeDir();
+    const leaderPidFile = join(dataDir, 'early-leader.pid');
+    const childPidFile = join(dataDir, 'early-child.pid');
+    const env = baseEnv(dataDir, 'sess-early-orphan');
+    env.BOTMUX_CHAIN_LEADER_PID_FILE = leaderPidFile;
+    env.BOTMUX_CHAIN_CHILD_PID_FILE = childPidFile;
+    // 先在 leader 安装 SIG_IGN 再派生后台 sleep：忽略位经 fork/exec 继承，子孙从诞生起
+    // 就抗 TERM，消除「pid 已可见但 trap 尚未安装」的竞争窗口。leader 随后以 7 退出。
+    env.BOTMUX_STATUSLINE_CHAIN = [
+      'trap "" TERM',
+      'printf "early-status\\n"',
+      'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_LEADER_PID_FILE"',
+      'sleep 30 &',
+      'printf "%s\\n" "$!" > "$BOTMUX_CHAIN_CHILD_PID_FILE"',
+      'exit 7',
+    ].join('\n');
+    const handle = spawnHookChain(env);
+    let leaderPid: number | undefined;
+    let childPid: number | undefined;
+    try {
+      leaderPid = await waitForPidFile(leaderPidFile);
+      childPid = await waitForPidFile(childPidFile);
+      expect(leaderPid).toBeGreaterThan(0);
+      expect(childPid).toBeGreaterThan(0);
+
+      // 正对照：entry 已向整组发过 TERM，但宽限（1s）未到，抗 TERM 子孙必须仍存活。
+      await sleep(300);
+      expect(isDeadOrZombie(childPid!)).toBe(false);
+
+      // leader 的退出码必须原样透传（回收子孙是清理动作，不改变 chain 结果语义）。
+      const exitInfo = await handle.exitPromise;
+      expect(exitInfo.code).toBe(7);
+      expect(exitInfo.signal).toBeNull();
+
+      // 整组不得再有存活成员；zombie/回收滞后按非存活处理。
+      expect(await waitGroupReaped(leaderPid, 10_000)).toBe(true);
+      // 漏杀子孙会一直持有继承的 stdout 写端，EOF 断言在基线稳定变红。
+      expect(await waitForStdoutEof(handle, 5_000)).toBe(true);
+      expect(Buffer.concat(handle.stdoutChunks).toString('utf8')).toContain('early-status');
+    } finally {
+      if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* gone */ } }
+      if (leaderPid) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ } }
+      try { handle.child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 30_000);
+
+  it('看门狗 TERM 后合作 leader 退出、抗 TERM 子孙残留：保留 SIGKILL 升级整组回收，exit 0 且 EOF', async () => {
+    const dataDir = makeDir();
+    const leaderPidFile = join(dataDir, 'watchdog-leader.pid');
+    const childPidFile = join(dataDir, 'watchdog-child.pid');
+    const env = baseEnv(dataDir, 'sess-watchdog-orphan');
+    env.BOTMUX_CHAIN_LEADER_PID_FILE = leaderPidFile;
+    env.BOTMUX_CHAIN_CHILD_PID_FILE = childPidFile;
+    // leader 自己合作（wait 被 TERM 打断即退出）；后台子 shell 在子 shell 内安装忽略
+    // 后 exec sleep，作为同组抗 TERM 残留。10s 看门狗才发信号，trap 安装竞争不存在。
+    env.BOTMUX_STATUSLINE_CHAIN = [
+      'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_LEADER_PID_FILE"',
+      '( trap "" TERM; exec sleep 30 ) &',
+      'printf "%s\\n" "$!" > "$BOTMUX_CHAIN_CHILD_PID_FILE"',
+      'wait',
+    ].join('\n');
+    const t0 = Date.now();
+    const handle = spawnHookChain(env);
+    let leaderPid: number | undefined;
+    let childPid: number | undefined;
+    try {
+      leaderPid = await waitForPidFile(leaderPidFile);
+      childPid = await waitForPidFile(childPidFile);
+
+      // 正对照：看门狗（10s）触发前，leader 与抗 TERM 子孙都应存活。
+      await sleep(500);
+      expect(isDeadOrZombie(leaderPid!)).toBe(false);
+      expect(isDeadOrZombie(childPid!)).toBe(false);
+
+      const exitInfo = await handle.exitPromise;
+      // 看门狗路径语义：被超时 TERM 波及的 leader 退出 ⇒ entry exit 0。
+      expect(exitInfo.code).toBe(0);
+      // 必须真的等到 10s 看门狗触发，而非走 leader 提前退出的回收分支。
+      expect(exitInfo.exitedAtMs - t0).toBeGreaterThanOrEqual(9_000);
+
+      expect(await waitGroupReaped(leaderPid, 8_000)).toBe(true);
+      expect(await waitForStdoutEof(handle, 5_000)).toBe(true);
+    } finally {
+      if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* gone */ } }
+      if (leaderPid) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ } }
+      try { handle.child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 30_000);
+
+  it('正常 chain 无残留子孙：立即透传退出码，不等待 TERM→KILL 宽限（快路径零额外延迟）', async () => {
+    const dataDir = makeDir();
+    const startFile = join(dataDir, 'fast-started');
+    const env = baseEnv(dataDir, 'sess-fast-path');
+    env.BOTMUX_CHAIN_START_FILE = startFile;
+    // chain 首条命令落 readiness 文件；用其 mtime 作为 chain 启动时刻（跨平台，不依赖 date %N）。
+    // 退出码 4 必须原样透传。
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf started > "$BOTMUX_CHAIN_START_FILE"; printf "fast-status"; exit 4';
+    const handle = spawnHookChain(env);
+    try {
+      const exitInfo = await handle.exitPromise;
+      expect(exitInfo.code).toBe(4);
+      expect(exitInfo.signal).toBeNull();
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try { statSync(startFile); break; } catch { await sleep(25); }
+      }
+      const startedAtMs = statSync(startFile).mtimeMs;
+      // 测量区间从 chain 启动到 entry 退出，不含运行时冷启动。慢路径结构上至少要等满
+      // GRACE_MS（setTimeout 不会提前），快路径应明显低于 GRACE-100 判定线；阈值与
+      // 重复信号用例的余量约定一致，给高负载 runner 留调度余量。
+      const elapsedMs = exitInfo.exitedAtMs - startedAtMs;
+      expect(elapsedMs).toBeLessThan(STATUSLINE_CHAIN_KILL_GRACE_MS - 100);
+      expect(await waitForStdoutEof(handle, 2_000)).toBe(true);
+      expect(Buffer.concat(handle.stdoutChunks).toString('utf8')).toBe('fast-status');
+    } finally {
+      try { handle.child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 30_000);
 });
 
 describe('shouldSkipStatuslineWrite', () => {
@@ -582,6 +760,43 @@ describe('chainEnv', () => {
   it('只去掉注入的 Bun 线程限制，其它 env 原样保留', () => {
     const env = { ...STATUSLINE_BUN_THREAD_ENV, FOO: 'bar', BUN_JSC_other: 'x' };
     expect(chainEnv(env)).toEqual({ FOO: 'bar', BUN_JSC_other: 'x' });
+  });
+});
+
+describe('groupHasLiveMemberFromProcStats（zombie 判定）', () => {
+  // 样本字段取自真实 /proc/<pid>/stat 布局：pid (comm) state ppid pgrp session ...
+  const stat = (pid: number, comm: string, state: string, ppid: number, pgrp: number) =>
+    `${pid} (${comm}) ${state} ${ppid} ${pgrp} ${pgrp} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0`;
+
+  it('目标组内有任意非 Z 态成员即判活（R/S/D/T 都算持有 fd）', () => {
+    const lines = [
+      stat(100, 'sh', 'S', 1, 100),
+      stat(101, 'sleep', 'S', 100, 100),
+    ];
+    expect(groupHasLiveMemberFromProcStats(100, lines)).toBe(true);
+    expect(groupHasLiveMemberFromProcStats(100, [stat(102, 'worker', 'T', 1, 100)])).toBe(true);
+  });
+
+  it('目标组内只剩 zombie（Z）时判空：zombie 的 fd 已关闭，不应触发额外宽限', () => {
+    const lines = [
+      stat(200, 'sh', 'Z', 1, 200),
+      stat(201, 'sleep', 'Z', 200, 200),
+      // 其它组的活进程不影响判定。
+      stat(999, 'other', 'S', 1, 999),
+    ];
+    expect(groupHasLiveMemberFromProcStats(200, lines)).toBe(false);
+  });
+
+  it('comm 含空格与括号时仍能正确定位 state/pgrp', () => {
+    const weird = '300 (a (weird) task name) S 1 300 300 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0';
+    expect(groupHasLiveMemberFromProcStats(300, [weird])).toBe(true);
+    const zombieWeird = weird.replace(') S ', ') Z ');
+    expect(groupHasLiveMemberFromProcStats(300, [zombieWeird])).toBe(false);
+  });
+
+  it('空样本 / 无目标组成员 ⇒ false', () => {
+    expect(groupHasLiveMemberFromProcStats(1, [])).toBe(false);
+    expect(groupHasLiveMemberFromProcStats(1, [stat(2, 'x', 'S', 1, 2)])).toBe(false);
   });
 });
 

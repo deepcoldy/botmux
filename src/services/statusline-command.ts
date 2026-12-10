@@ -11,6 +11,9 @@
  *      statusLine 命令）⇒ `/bin/sh -c <chain>`，把**原始 stdin 字节**原样喂给它，
  *      stdout/stderr 直接继承（Claude 读的是本进程的 stdout），正常退出透传其退出码；
  *      10s 看门狗 SIGTERM → 1s 后 SIGKILL → exit 0；被信号杀 / spawn 失败 → exit 0。
+ *      leader shell 提前退出但同组仍有存活子孙（如后台 trap/忽略 TERM 的进程）时，
+ *      同样先 TERM 整组、1s 宽限后 SIGKILL 整组再按 leader 退出码退出，杜绝子孙握着
+ *      stdout 管道让宿主读不到 EOF；整组已空（含只剩 zombie）则立即透传，零额外延迟。
  * 无 chain ⇒ stdout 空、exit 0（与用户没配 statusline 时一致：状态栏空）。
  * 诊断只走 stderr（stdout 是状态栏内容）；顶层兜底 exit 0——statusline 失败对 Claude
  * 只是「状态栏空」，绝不能让它挂住或刷错误。
@@ -22,7 +25,7 @@
  * atomic-write），`test/statusline-entry-imports.test.ts` 守着这条边界。
  */
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import {
   parseStatuslinePayload,
@@ -156,6 +159,78 @@ export function chainEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
   return out;
 }
 
+/**
+ * 从若干 `/proc/<pid>/stat` 文本判断目标进程组内是否存在非 zombie 成员。
+ * 抽成纯函数以便用含特殊 comm（空格/括号）的真实格式样本钉住解析与 Z 态判定。
+ */
+export function groupHasLiveMemberFromProcStats(pgid: number, statLines: readonly string[]): boolean {
+  for (const stat of statLines) {
+    try {
+      // comm 可能含空格/括号；最后一个 ')' 之后依次是 state、ppid、pgrp。
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (Number(fields[2]) === pgid && fields[0] !== 'Z') return true;
+    } catch {
+      // 畸形行忽略：真实读取路径对读取错误另有 fail-closed 处理。
+    }
+  }
+  return false;
+}
+
+/**
+ * 进程组内是否还有「活着的、仍持有管道 fd」的成员。
+ *
+ * `kill(-pgid, 0)` 对 zombie 也返回成功（zombie 仍在任务表中），而 zombie 的 fd
+ * 已在 exit 时关闭、不再持有 stdout 写端；若把 zombie 误判为存活，正常短 chain 会
+ * 白白多等一个 SIGKILL 宽限。Linux 下扫 /proc 排除 Z 态；非 Linux 退回 kill 探测
+ * （zombie 误判只多等宽限，方向上 fail-closed，不会漏杀）。
+ * 任何无法判定的错误都按存活处理，宁可多一次 KILL 兜底，不可留下孤儿。
+ */
+export function processGroupHasLiveMembers(pgid: number | undefined): boolean {
+  if (!pgid) return false;
+  if (process.platform !== 'linux') {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  }
+  // 热路径快判：ESRCH 表示整组已全部回收（最常见的正常 chain），一次系统调用即可。
+  // 注意 kill(0) 对 zombie 仍成功，所以「组还在」时必须再扫 /proc 排除 Z 态。
+  try {
+    process.kill(-pgid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    // EPERM 等：落到 /proc 扫描（stat 全局可读），扫描器自身 fail-closed。
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    // /proc 不可读时退回 kill 探测的结论：能 kill 到（或非 ESRCH）就按存活处理。
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  }
+  const statLines: string[] = [];
+  let unreadable = false;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      statLines.push(readFileSync(`/proc/${entry}/stat`, 'utf-8'));
+    } catch (error) {
+      // 扫描间消失（ENOENT/ESRCH）可跳过；其它错误无法判定 ⇒ fail-closed。
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ESRCH') unreadable = true;
+    }
+  }
+  if (unreadable) return true;
+  return groupHasLiveMemberFromProcStats(pgid, statLines);
+}
+
 /** 把原始 payload 转发给用户自己的 statusline 命令；本函数负责最终 process.exit。 */
 function forwardStatuslineChain(chain: string, raw: Buffer): void {
   let child: ReturnType<typeof spawn>;
@@ -182,6 +257,12 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
   const cleanupSignals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
   let terminating = false;
   let parentSignal: NodeJS.Signals | undefined;
+  // 残留进程组被 SIGKILL 收口后要透传的 leader 退出码；undefined 表示看门狗超时路径
+  // （leader 仍存活到宽限结束），按既有契约 exit 0。
+  let pendingExitCode: number | undefined;
+  // detached 进程组 + kill(-pgid) 是 POSIX 语义；Windows 上没有等价整组回收，保持
+  // 旧的「leader 退出即返回」行为，不引入额外宽限延迟。
+  const posixProcessGroups = process.platform !== 'win32';
   const detachParentSignals = () => {
     for (const sig of cleanupSignals) process.off(sig, onParentSignal);
   };
@@ -202,28 +283,16 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     detachParentSignals();
     reRaiseParentSignal();
   };
-  // detached chain 独占一个进程组；kill(-pgid, 0) 探的是整组，能发现已退出的
-  // chain sh 之外仍抗信号的残留子孙。
-  const chainGroupAlive = () => {
-    if (!child.pid) return false;
-    try {
-      process.kill(-child.pid, 0);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-    }
-  };
-  // TERM 宽限后升级 SIGKILL：看门狗路径据此 exit 0；宿主信号路径在 KILL 后按原信号
-  // 自杀，保留宿主看到的信号退出语义。
-  const armKillEscalation = () => {
+  // TERM 宽限后升级 SIGKILL：看门狗路径据此 exit 0；leader 提前退出的残留回收路径
+  // 据此透传 leader 退出码；宿主信号路径在 KILL 后按原信号自杀，保留宿主看到的信号
+  // 退出语义。codeAfterKill 仅在新布防的回收路径上设置。
+  const armKillEscalation = (codeAfterKill?: number) => {
     if (killTimer) clearTimeout(killTimer);
+    if (codeAfterKill !== undefined) pendingExitCode = codeAfterKill;
     killTimer = setTimeout(() => {
       killGroup('SIGKILL');
       if (terminating) finishWithParentSignal();
-      else {
-        cleanup();
-        process.exit(0);
-      }
+      else finish(pendingExitCode ?? 0);
     }, STATUSLINE_CHAIN_KILL_GRACE_MS);
   };
   const onParentSignal = (sig: NodeJS.Signals) => {
@@ -260,15 +329,34 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     statuslineDiagnostic(`chain failed: ${error instanceof Error ? error.message : String(error)}`);
     finish(0);
   });
+  // leader（chain sh，exec 后即被替换的命令进程）退出。
   // 正常结束透传退出码；被信号杀（含看门狗）⇒ 0。
   child.once('exit', (code, signal) => {
+    const leaderExitCode = signal ? 0 : (code ?? 0);
     if (terminating) {
       // 宿主信号路径：整组已空就立刻按原信号退出（合作型 chain 的快路径，不额外等宽限）；
       // 组里还有抗 TERM 的残留进程时留给 SIGKILL 升级收口。
-      if (!chainGroupAlive()) finishWithParentSignal();
+      if (!processGroupHasLiveMembers(child.pid)) finishWithParentSignal();
       return;
     }
-    finish(signal ? 0 : (code ?? 0));
+    if (!posixProcessGroups || !processGroupHasLiveMembers(child.pid)) {
+      // 整组已空（或只剩不持 fd 的 zombie）：立即透传 leader 退出码，零额外延迟。
+      finish(leaderExitCode);
+      return;
+    }
+    // leader 已退出，但同组仍有存活的残留子孙（典型：后台 trap/忽略 TERM 的进程）。
+    if (killTimer) {
+      // 看门狗已经发出 TERM 并布防了 1s SIGKILL 升级：绝不能像旧逻辑那样 finish()
+      // 清掉定时器——保留它完成整组 KILL；只把最终退出码对齐 leader 结局。
+      // 看门狗 TERM 杀死 leader 时 leaderExitCode 为 0，与既有契约一致。
+      pendingExitCode = leaderExitCode;
+      return;
+    }
+    // leader 在 10s 看门狗之前提前退出：接管回收——撤掉看门狗，先向整组发 TERM
+    // 给合作子孙清理机会，宽限后由 armKillEscalation 升级 SIGKILL 并透传退出码。
+    clearTimeout(watchdog);
+    killGroup('SIGTERM');
+    armKillEscalation(leaderExitCode);
   });
   // 用户命令可能不读 stdin 就退出 → EPIPE，吞掉即可。
   child.stdin?.on('error', () => { /* */ });
