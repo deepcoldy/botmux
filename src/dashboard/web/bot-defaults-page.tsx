@@ -6644,6 +6644,7 @@ const improvementRunErrorLabels = {
   isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
   isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
   isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
+  analyzer_timeout: 'botDefaults.oncallImproveRunError.analyzer_timeout',
   analyzer_unsupported: 'botDefaults.oncallImproveRunError.analyzer_unsupported',
   analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
   model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
@@ -7290,7 +7291,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </section>
       <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
-        <summary><strong>{tV2('Advanced')}</strong><small>{tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}</small></summary>
+        <summary><strong>{tV2('Advanced')}</strong><small>
+          {tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}
+          {draft.expansion && ` · ${tV2('ExpansionSelection')}`}
+        </small></summary>
         <div className="oncall-v2-review-prompt">
           <label><FieldTitle>{tV2('ReviewPrompt')}</FieldTitle>
             <textarea rows={7} maxLength={MAX_ONCALL_REVIEW_PROMPT_CHARS} value={draft.reviewPrompt ?? DEFAULT_ONCALL_REVIEW_PROMPT}
@@ -7406,6 +7410,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
               : tr('botDefaults.oncallImproveRunSupersededHint')}
           </span>
         </div>
+        {latestRun.coverage?.expansionDirectory && latestRun.coverage.expansionDirectory.shown < latestRun.coverage.expansionDirectory.active
+          && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', latestRun.coverage.expansionDirectory)}</p>}
+        {latestRun.coverage?.chatsSkipped.some(chat => chat.reason === 'expansion_selection_unavailable')
+          && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectorySelectionFailed')}</p>}
       </section>
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
@@ -7450,8 +7458,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
       {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
         {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
           detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
-      {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>{chat.chatId} {chat.reason}</p>)}
+      {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+        {chat.reason === 'expansion_selection_unavailable' ? tr('botDefaults.oncallImproveDirectorySelectionFailed') : `${chat.chatId} ${chat.reason}`}
+      </p>)}
       {proposal.coverage.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+      {proposal.coverage.expansionDirectory && proposal.coverage.expansionDirectory.shown < proposal.coverage.expansionDirectory.active
+        && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', proposal.coverage.expansionDirectory)}</p>}
       {proposal.edits.map(edit => {
         const key = `${proposal.id}:${edit.targetId}`;
         const lines = edit.diff.split('\n');

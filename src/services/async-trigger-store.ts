@@ -499,6 +499,29 @@ export function recordTerminalFailureStrict(
   });
 }
 
+/** Hand off a committed capacity rejection without inventing an async trigger
+ * for an ordinary IM input or overwriting a stronger native terminal. The
+ * pending check and write share the result lock, so a concurrent completion,
+ * interruption or worker failure cannot be replaced between read and write. */
+export function settlePendingCapacityTrigger(
+  sessionId: string, triggerId: string, failedAt: number, ownerLarkAppId: string, terminalErrorCode: string,
+): void {
+  if (!ownerLarkAppId || !terminalErrorCode) throw new Error('capacity terminal requires owner and reason');
+  ensureDir();
+  withFileLockSync(getFilePath(sessionId), () => {
+    const file = loadStrict(sessionId);
+    if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) throw new Error('capacity terminal async owner mismatch');
+    const prev = file.results[triggerId];
+    if (prev === undefined) return;
+    if (!isValidPersistedResult(prev)) throw new Error('capacity terminal async result is corrupt');
+    if (file.ownerLarkAppId !== ownerLarkAppId) throw new Error('capacity terminal async owner missing');
+    if (prev.status !== 'pending') return;
+    file.results[triggerId] = { status: 'failed', createdAt: prev.createdAt, failedAt,
+      errorCode: 'trigger_failed', reason: 'turn_terminal', terminalErrorCode };
+    saveStrict(sessionId, file);
+  });
+}
+
 /** Persist a user-requested interrupt after the worker has positively confirmed
  * it matched and delivered Ctrl+C to the exact live turn. Completion remains
  * stronger evidence: an already captured final is never replaced. */
