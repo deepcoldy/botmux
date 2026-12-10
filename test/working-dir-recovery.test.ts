@@ -36,10 +36,12 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import {
+  answerRestartWithoutWorkingDir,
   onlyUnstartedOpeningHolds,
   publishWorkingDirRecovery,
   workingDirRecoveryPending,
 } from '../src/core/working-dir-recovery.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { resolveDeletedWorktreeOrigin } from '../src/services/git-worktree.js';
 import { scanMultipleProjects } from '../src/services/project-scanner.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -97,6 +99,29 @@ describe('publishWorkingDirRecovery', () => {
     });
     expect(deps.lastRepoScan.get('oc_chat')).toHaveLength(1);
     expect(workingDirRecoveryPending(ds)).toBe(true);
+  });
+
+  it('redacts the missing worktree path in the recovery card/text for a group when hideLocalAddresses is on (#4961)', async () => {
+    const restore = setHideLocalAddressesResolver(() => true);
+    try {
+      const ds = makeDs();
+      const { deps, sessionReply } = makeDeps();
+      await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_turn', force: true });
+      const card = String(sessionReply.mock.calls[0]?.[1]);
+      expect(card).not.toContain(GONE);
+      expect(card).toContain('【内部文件】');
+      // Functional controls survive (opaque action values are not rendered).
+      expect(card).toContain('repo_rebuild_worktree');
+
+      // The repeat-path text line is scrubbed too.
+      sessionReply.mockClear();
+      await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_second' });
+      const textCall = sessionReply.mock.calls.find(c => c[2] === 'text');
+      expect(textCall).toBeTruthy();
+      expect(String(textCall![1])).not.toContain(GONE);
+    } finally {
+      restore();
+    }
   });
 
   it('does not repeat the card: a human message gets one line, a system start nothing', async () => {
@@ -278,5 +303,68 @@ describe('onlyUnstartedOpeningHolds', () => {
     expect(onlyUnstartedOpeningHolds(refusedOpening({ pendingRepoSetup: undefined }))).toBe(false);
     expect(onlyUnstartedOpeningHolds(refusedOpening({}, { pendingRepo: true }))).toBe(false);
     expect(onlyUnstartedOpeningHolds(refusedOpening({}, { worker: { killed: false } as any }))).toBe(false);
+  });
+});
+
+describe('answerRestartWithoutWorkingDir privacy (#4961)', () => {
+  // Unquoted space-containing configured dir: the whitespace truncation that
+  // leaked a tail in Kimi's P2-1 probe must be fully removed.
+  const GONE_RESTART = '/data00/Secret Team/pr4992-restart';
+
+  it('redacts the repeat-restart missing-dir line whole and keeps the /cd example', async () => {
+    const restore = setHideLocalAddressesResolver(() => true);
+    try {
+      const ds = makeDs({ workingDir: GONE_RESTART, workingDirRecovery: { path: GONE_RESTART } as any });
+      const reply = vi.fn(async () => {});
+      const { deps } = makeDeps();
+
+      const handled = await answerRestartWithoutWorkingDir(ds, reply, deps);
+
+      expect(handled).toBe(true);
+      const text = String(reply.mock.calls[0]?.[0] ?? '');
+      expect(text).toContain('工作目录已不存在');
+      expect(text).not.toContain('Secret Team');
+      expect(text).not.toContain('pr4992-restart');
+      expect(text).not.toMatch(/Team\/pr4992/);
+      expect(text).toContain('【内部文件】');
+      // Kimi P2-2: the recovery command example must survive the scrub.
+      expect(text).toContain('`/cd <路径>`');
+    } finally {
+      restore();
+    }
+  });
+
+  it('redacts the unstarted-opening restart line whole and keeps the /repo example', async () => {
+    const restore = setHideLocalAddressesResolver(() => true);
+    try {
+      const ds = makeDs({ pendingRepo: false, initialStartPending: true, workingDir: GONE_RESTART });
+      Object.assign(ds.session, {
+        queued: true,
+        pendingRepoSetup: { mode: 'picker', linkRefMode: 'disabled', prompt: 'first', turnId: 'om_opening' },
+      });
+      const reply = vi.fn(async () => {});
+      const { deps } = makeDeps();
+
+      await answerRestartWithoutWorkingDir(ds, reply, deps);
+
+      const text = String(reply.mock.calls[0]?.[0] ?? '');
+      expect(text).not.toContain('Secret Team');
+      expect(text).not.toContain('pr4992-restart');
+      expect(text).toContain('【内部文件】');
+      // Kimi P2-2: the /repo command example must survive intact.
+      expect(text).toContain('`/repo <路径|项目名>`');
+    } finally {
+      restore();
+    }
+  });
+
+  it('keeps the raw path when the switch is off', async () => {
+    const ds = makeDs({ workingDir: GONE_RESTART, workingDirRecovery: { path: GONE_RESTART } as any });
+    const reply = vi.fn(async () => {});
+    const { deps } = makeDeps();
+
+    await answerRestartWithoutWorkingDir(ds, reply, deps);
+
+    expect(String(reply.mock.calls[0]?.[0] ?? '')).toContain(GONE_RESTART);
   });
 });
