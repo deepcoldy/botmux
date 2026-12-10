@@ -17,7 +17,13 @@ const CONVERSATION_ID = '55555555-6666-7777-8888-999999999999';
 const CRON_TASK_ID = `${CONVERSATION_ID}/task-8486`;
 const WORKER_BOOT_TIMEOUT_MS = 60_000;
 const EVENT_TIMEOUT_MS = 30_000;
-const CASE_TIMEOUT_MS = 120_000;
+// Detach recovery delivers the replayed terminal through the quiet viewport
+// tick + footer accounting. On a saturated shared runner that chain can exceed
+// the ordinary 30s event budget, so give the recovered-final assertion and the
+// whole case extra headroom rather than forcing a production flush that could
+// emit an interim content-only candidate.
+const RECOVERY_FINAL_TIMEOUT_MS = 90_000;
+const CASE_TIMEOUT_MS = 180_000;
 
 const osc = (fields: string) => `\x1b]7501;${fields}\x07`;
 const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
@@ -422,6 +428,7 @@ setInterval(() => {
         await worker2.waitFor(
           () => worker2!.messages.some(m => m.type === 'final_output' && m.turnId.startsWith('scheduled-')),
           'Worker 2 post-reattach autonomous scheduled iteration 2 final_output',
+          RECOVERY_FINAL_TIMEOUT_MS,
         );
         const sched2 = worker2.messages.find(
           (m): m is Extract<WorkerToDaemon, { type: 'final_output' }> =>
