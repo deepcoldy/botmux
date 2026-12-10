@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { AntigravityBackgroundReplyPreview } from '../src/services/antigravity-background-reply.js';
 import {
   antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery,
-  completeAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery,
+  ANTIGRAVITY_PREVIEW_WAIT_MS, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery,
+  readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery,
 } from '../src/services/antigravity-background-delivery.js';
 
 const roots: string[] = [];
@@ -20,6 +21,39 @@ function fixture() {
 }
 
 describe('Antigravity background delivery recovery', () => {
+  it('bounds the pending barrier across restart without discarding the original POST identity', () => {
+    vi.useFakeTimers({ now: 1000 });
+    const path = fixture();
+    beginAntigravityBackgroundDelivery(path, identity, candidate.uuid);
+    const preview = new AntigravityBackgroundReplyPreview(() => path);
+    expect(preview.hasUnacknowledgedText(owner, identity.text, false, scope)).toBe(true);
+    vi.advanceTimersByTime(ANTIGRAVITY_PREVIEW_WAIT_MS);
+    const restarted = new AntigravityBackgroundReplyPreview(() => path);
+    expect(restarted.hasUnacknowledgedText(owner, identity.text, false, scope)).toBe(false);
+    expect(restarted.hasAcknowledgedText(owner, identity.text, Date.now(), scope)).toBe(false);
+    expect(restarted.take(owner, candidate, scope)).toBeUndefined();
+    expect(restarted.recoveryUuid(owner, identity.text, scope)).toBe(candidate.uuid);
+    expect(handoffAntigravityBackgroundDelivery(path, identity, 'new-alias')).toMatchObject({
+      replyUuid: candidate.uuid, status: 'final', at: 1000,
+    });
+    expect(restarted.recoveryUuid(owner, identity.text, scope)).toBe(candidate.uuid);
+    expect(beginAntigravityBackgroundDelivery(path, identity, 'later-retry')?.at).toBe(1000);
+    completeAntigravityBackgroundDelivery(path, identity, 'om_final');
+    expect(restarted.hasAcknowledgedText(owner, identity.text, Date.now(), scope)).toBe(true);
+  });
+
+  it('does not refresh an in-memory preview budget when its IPC or receipt never arrives', () => {
+    vi.useFakeTimers({ now: 1000 });
+    const preview = new AntigravityBackgroundReplyPreview();
+    const first = preview.take(owner, candidate, scope)!;
+    vi.advanceTimersByTime(ANTIGRAVITY_PREVIEW_WAIT_MS / 2);
+    expect(preview.take(owner, candidate, scope)?.replyUuid).toBe(first.replyUuid);
+    vi.advanceTimersByTime(ANTIGRAVITY_PREVIEW_WAIT_MS / 2);
+    expect(preview.hasUnacknowledgedText(owner, identity.text, false, scope)).toBe(false);
+    expect(preview.take(owner, candidate, scope)).toBeUndefined();
+    expect(preview.recoveryUuid(owner, identity.text, scope)).toBe(first.replyUuid);
+  });
+
   it('retries the original provider UUID after POST succeeded but its receipt was lost across restart/rebind', () => {
     vi.useFakeTimers({ now: 1000 });
     const path = fixture();

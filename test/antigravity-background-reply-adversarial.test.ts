@@ -243,6 +243,34 @@ function daemonRig(h: ReturnType<typeof rig>, provider = new Map<string, string>
 }
 
 describe('Background preview overlap probes', () => {
+  it.each([false, true])('releases an expired preview barrier with the original carrier identity (adopt=%s)', async adoptMode => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      const terminals = enableRealFinalEmitter(h);
+      h.scope.lastInitConfig.adoptMode = adoptMode;
+      h.queue.mark('om_expired', 'Question', Date.now());
+      h.append(user('Question'), answer('A full answer'));
+      h.tick(); vi.advanceTimersByTime(1000); h.tick();
+      const preview = h.scope.send.mock.calls.find(([m]: any[]) => m.type === 'absorbed_reply')![0];
+      const daemon = daemonRig(h);
+      daemon.scope.scopedReply = vi.fn(async () => { throw new Error('permanent provider failure'); });
+      await expect(daemon.handle(preview)).rejects.toThrow('permanent provider failure');
+      h.scope.screen = '? for shortcuts'; h.scope.newTask = false;
+      h.tick();
+      expect(h.scope.send.mock.calls.filter(([m]: any[]) => m.type === 'final_output')).toEqual([]);
+      vi.advanceTimersByTime(60_000);
+      for (let i=0;i<5;i++) { h.tick(); vi.advanceTimersByTime(1000); }
+      h.scope.emitReadyCodexTurns();
+      expect(terminals).toContainEqual({ turnId: 'om_expired', status: 'completed' });
+      expect(h.scope.send.mock.calls.filter(([m]: any[]) => m.type === 'final_output').map(([m]: any[]) => m))
+        .toMatchObject([{ content: 'A full answer', antigravityBackgroundReplyUuid: preview.replyUuid }]);
+      const sent = h.scope.send.mock.calls.length;
+      for (let i=0;i<30;i++) { vi.advanceTimersByTime(5000); h.tick(); }
+      expect(h.scope.send.mock.calls.slice(sent).filter(([m]: any[]) => m.type === 'absorbed_reply')).toEqual([]);
+    } finally { h.close(); }
+  });
+
   it('keeps durable skipped authoritative when the old POST completes after transport is disabled', async () => {
     vi.useFakeTimers();
     const h = rig();
@@ -270,7 +298,7 @@ describe('Background preview overlap probes', () => {
       daemon.scope.managedAuxUiSuppressed = loadWorkerPoolClosure('managedAuxUiSuppressed', daemon.scope);
       vi.advanceTimersByTime(5000); h.tick(); await daemon.handle(h.scope.send.mock.calls.at(-1)![0]);
       expect(daemon.receipts.at(-1)).toMatchObject({ type: 'absorbed_reply_skipped' });
-      release(); await late;
+      release(); await expect(late).rejects.toThrow(/ownership changed/);
       const identity = { turnId: preview.turnId, chatId: 'oc_test', rootMessageId: 'om_root', text: preview.answer };
       expect(readAntigravityBackgroundDelivery(h.receiptPath, identity)?.status).toBe('skipped');
       expect(h.scope.antigravityBackgroundReplyPreview.hasAcknowledgedText({ turnId: preview.turnId }, preview.answer, Date.now(), identity)).toBe(false);
@@ -365,6 +393,7 @@ describe('Background preview overlap probes', () => {
       const terminals = enableRealFinalEmitter(h);
       const receipts: any[] = [];
       const daemonScope: Record<string, any> = {
+        ownsLifecycleMutation: () => true,
         ds: { session: { sessionId: 'sid-background', rootMessageId: 'om_root' }, larkAppId: 'api_bot', chatId: 'oc_test' },
         config: { session: { dataDir: h.root } }, antigravityBackgroundDeliveryPath, skipAntigravityBackgroundDelivery, bridgePostText,
         getBot: () => ({ config: { apiOnly: true, followUpReply: false } }),

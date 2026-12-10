@@ -3016,6 +3016,8 @@ export interface ModelFallbackState {
 }
 
 export interface WorkerFinalOutput {
+  /** Antigravity preview handoff: continue its original card/file provider keys. */
+  antigravityBackgroundReplyUuid?: string;
   sessionOutputOrigin?: import('./services/session-contract.js').SessionEventContext;
   type: 'final_output';
   /** Worker-side botmux session identity. Daemon validates this before

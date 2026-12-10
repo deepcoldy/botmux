@@ -27650,6 +27650,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
       content: postContent,
+      ...(lastInitConfig?.cliId === 'antigravity' && !turn.isLocal
+        && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        ? { antigravityBackgroundReplyUuid: antigravityBackgroundReplyPreview?.recoveryUuid?.(
+          { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt }, postContent,
+          { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
+        ) } : {}),
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,

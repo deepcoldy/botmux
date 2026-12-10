@@ -42,6 +42,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // The absorbed_reply background-delivery identity keys on the same anchor the
   // worker received at init; sliced clauses cannot see worker-pool's import.
   if (!('sessionAnchorId' in scope)) scope.sessionAnchorId = sessionAnchorId;
+  if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references

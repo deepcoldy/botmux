@@ -56,7 +56,7 @@ import {
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../../src/services/antigravity-background-reply.js';
-import { antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../../src/services/antigravity-background-delivery.js';
+import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../../src/services/antigravity-background-delivery.js';
 import { bridgePostText } from '../../src/services/bridge-fallback-gate.js';
 
 /** Untracked handler fixtures still have the daemon's empty delivery registry.
@@ -125,6 +125,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
   if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
   if (key === 'isAntigravityOrdinaryProgress') return isAntigravityOrdinaryProgress;
+  if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
+  if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
+  if (key === 'readAntigravityBackgroundDelivery') return readAntigravityBackgroundDelivery;
   if (key === 'antigravityBackgroundDeliveryPath') return antigravityBackgroundDeliveryPath;
   if (key === 'beginAntigravityBackgroundDelivery') return beginAntigravityBackgroundDelivery;
   if (key === 'completeAntigravityBackgroundDelivery') return completeAntigravityBackgroundDelivery;

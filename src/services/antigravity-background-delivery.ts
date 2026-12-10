@@ -13,11 +13,14 @@ export interface AntigravityBackgroundDeliveryIdentity {
 export interface AntigravityBackgroundDeliveryRecord {
   key: string;
   replyUuid: string;
-  status: 'pending' | 'delivered' | 'skipped';
+  status: 'pending' | 'final' | 'delivered' | 'skipped';
   at: number;
   messageId?: string;
 }
 const MAX_RECORDS = 512;
+/** The preview may hold execution briefly, but never own completion forever. */
+export const ANTIGRAVITY_PREVIEW_WAIT_MS = 60_000;
+export const ANTIGRAVITY_PROVIDER_DEDUP_MS = 60 * 60_000;
 
 export function antigravityBackgroundDeliveryPath(dataDir: string | undefined, sessionId: string | undefined): string | undefined {
   if (!dataDir || !sessionId || !/^[A-Za-z0-9._-]+$/.test(sessionId) || sessionId === '.' || sessionId === '..') return undefined;
@@ -35,7 +38,7 @@ function records(path: string): AntigravityBackgroundDeliveryRecord[] {
   if (data?.version !== 1 || !Array.isArray(data.records) || data.records.length > MAX_RECORDS || data.records.some((r: any) =>
     !r || !/^[a-f0-9]{64}$/.test(r.key) || typeof r.replyUuid !== 'string'
     || !r.replyUuid || r.replyUuid.length > 4096
-    || !['pending', 'delivered', 'skipped'].includes(r.status) || !Number.isFinite(r.at)
+    || !['pending', 'final', 'delivered', 'skipped'].includes(r.status) || !Number.isFinite(r.at)
     || (r.status === 'delivered' && typeof r.messageId !== 'string'))) {
     throw new Error('Invalid Antigravity background delivery journal');
   }
@@ -44,9 +47,9 @@ function records(path: string): AntigravityBackgroundDeliveryRecord[] {
 function save(path: string, rows: AntigravityBackgroundDeliveryRecord[]): void {
   // Never evict an unconfirmed POST. Completed receipts outnumber the maximum
   // bridge queue by an order of magnitude, retaining long-waiting predecessors.
-  const pending = rows.filter(r => r.status === 'pending');
+  const pending = rows.filter(r => r.status === 'pending' || r.status === 'final');
   if (pending.length >= MAX_RECORDS) throw new Error('Too many pending Antigravity background deliveries');
-  const delivered = rows.filter(r => r.status !== 'pending').slice(-(MAX_RECORDS - pending.length));
+  const delivered = rows.filter(r => r.status !== 'pending' && r.status !== 'final').slice(-(MAX_RECORDS - pending.length));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
@@ -68,6 +71,17 @@ export function beginAntigravityBackgroundDelivery(path: string | undefined, ide
   if (existing) return existing;
   const record: AntigravityBackgroundDeliveryRecord = { key: key(identity), replyUuid, status: 'pending', at: Date.now() };
   save(path, [...rows, record]);
+  return record;
+}
+/** Transfer retry ownership, not delivery truth. Preserve the original time
+ * and provider key, including when the preview POST is still in flight. */
+export function handoffAntigravityBackgroundDelivery(path: string | undefined, identity: AntigravityBackgroundDeliveryIdentity, replyUuid: string): AntigravityBackgroundDeliveryRecord | undefined {
+  const existing = beginAntigravityBackgroundDelivery(path, identity, replyUuid);
+  if (!path || !existing || existing.status !== 'pending') return existing;
+  const rows = records(path);
+  const record = rows.find(r => r.key === existing.key)!;
+  record.status = 'final';
+  save(path, rows);
   return record;
 }
 /** Only the daemon calls this, after all user-visible carriers have succeeded. */

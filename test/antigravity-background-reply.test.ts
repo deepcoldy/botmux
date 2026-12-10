@@ -305,7 +305,7 @@ describe('Antigravity replies while background work is still running', () => {
     expect(isAntigravityBackgroundReply('codex', first)).toBe(false);
     expect(previews.take(owner, candidate)).toBeUndefined();
     previews.acknowledge(owner.turnId, 1, candidate.uuid);
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(5_000);
     expect(previews.take(owner, candidate)).toEqual(first);
     previews.acknowledge(owner.turnId, 2, candidate.uuid);
     vi.advanceTimersByTime(60_000);
