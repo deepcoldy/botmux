@@ -2647,6 +2647,50 @@ it('#4810 R16: marker-form evidence overrides the idle glued exemption; 1-2 dash
   expect(scrubTraceArtifactText('BEGIN PRIVATE KEY trailing words')).toBe('BEGIN PRIVATE KEY trailing words');
 });
 
+it('#4810 R17: strict END whitespace, active non-private nesting, and idle END confirmation', () => {
+  // review 6277482049 P2-1: whitespace-structural differences must not fold a
+  // malformed END into a clean label match.
+  const malformedEnds = [
+    '-----END PRIVATE KEY -----', // space before closing dashes
+    '-----END  PRIVATE KEY-----', // double space after keyword
+  ];
+  malformedEnds.forEach((end, i) => {
+    const secret = `LEAK-WS-${i}`;
+    const input = `-----BEGIN PRIVATE KEY-----\ninner\n${end}\n${secret}\n`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  });
+
+  // P2-2: a bare non-private nested BEGIN inside an active block must close.
+  for (const nested of ['BEGIN PUBLIC KEY', 'BEGIN CERTIFICATE']) {
+    const secret = `LEAK-NP-${nested.replace(/\s/g, '')}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer', nested, 'inner',
+      '-----END PRIVATE KEY-----', secret,
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  }
+  // Crammed non-private adjacent marker must not bypass the active guard.
+  const cram = '-----BEGIN PRIVATE KEY-----\nouter\n-----END CERTIFICATE-----BEGIN PUBLIC KEY-----\ninner\n-----END PRIVATE KEY-----\nLEAK-CRAM';
+  expect(scrubTraceArtifactText(cram)).not.toContain('LEAK-CRAM');
+
+  // P2-3: a later canonical matching END confirms a loose idle BEGIN.
+  const idleCases = [
+    'XBEGIN PRIVATE KEY\n\nLEAK-IDLE-GLUED\n\n-----END PRIVATE KEY-----',
+    'BEGIN PRIVATE KEY migration\n\nLEAK-IDLE-TRAILING\n\n-----END PRIVATE KEY-----',
+  ];
+  for (const input of idleCases) {
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-IDLE');
+  }
+  // Without the confirming END the same loose phrases stay prose.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

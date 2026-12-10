@@ -344,6 +344,10 @@ interface PemMarker {
   /** The bound PRIVATE KEY label is followed by a non-empty closing dash run
    *  (marker form), even if the run is only 1-2 dashes or has trailing text. */
   markerClosed: boolean;
+  /** Bare private candidate that is not an eligible marker on its own (word
+   *  glued, or trailing prose after KEY). Idle state defers it until a later
+   *  matching canonical END confirms the block; active state fails closed. */
+  deferred: boolean;
 }
 
 /** A compact PRIVATEKEY phrase on one line with its original offsets.
@@ -382,6 +386,7 @@ function parsePemMarker(
   dashRuns: ReadonlyArray<readonly [number, number]>,
   lineStarts: ReadonlyArray<number>,
   lineEligibleKeys: ReadonlyArray<ReadonlyArray<PrivateKeyOccurrence>>,
+  linePrivateKeys: ReadonlyArray<ReadonlyArray<PrivateKeyOccurrence>>,
 ): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
@@ -441,31 +446,53 @@ function parsePemMarker(
     // active private block such a recognizable private declaration must still
     // converge closed; the state machine decides via `wordGlued`.
     const wordGlued = isAsciiLetter(text[kwStart - 1]) || isAsciiLetter(text[kwEnd]);
-    // Bind the first ELIGIBLE PRIVATE KEY at or after this keyword. Eligibility
-    // (terminal or marker-closed) is precomputed per line, so a non-eligible
-    // first KEY does not preempt a later closed one, and we never scan forward
-    // occurrence-by-occurrence in the parser.
-    const keys = lineEligibleKeys[lineIndex]!;
-    let loK = 0;
-    let hiK = keys.length;
-    while (loK < hiK) {
-      const mid = (loK + hiK) >> 1;
-      if (keys[mid]!.keyAt < kwEnd) loK = mid + 1;
-      else hiK = mid;
-    }
-    if (loK >= keys.length) return null;
-    const priv = keys[loK]!;
-    return {
-      kind,
-      start: kwStart,
-      end: kwEnd,
-      label: 'PRIVATE KEY',
-      privateKey: true,
-      canonical: false,
-      adjacentKeyword: false,
-      wordGlued,
-      markerClosed: priv.markerClosed,
+    // Binary-search a sorted occurrence list for the first key at/after kwEnd.
+    const firstAtOrAfter = (list: ReadonlyArray<PrivateKeyOccurrence>): PrivateKeyOccurrence | undefined => {
+      let lo = 0;
+      let hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid]!.keyAt < kwEnd) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo < list.length ? list[lo] : undefined;
     };
+    // Prefer the first ELIGIBLE key (terminal or marker-closed): a non-eligible
+    // first KEY must not preempt a later closed one (R15).
+    const eligible = firstAtOrAfter(lineEligibleKeys[lineIndex]!);
+    if (eligible) {
+      return {
+        kind,
+        start: kwStart,
+        end: kwEnd,
+        label: 'PRIVATE KEY',
+        privateKey: true,
+        canonical: false,
+        adjacentKeyword: false,
+        wordGlued,
+        markerClosed: eligible.markerClosed,
+        deferred: false,
+      };
+    }
+    // No eligible label, but a PRIVATE KEY follows in prose/trailing form or the
+    // keyword is glued: surface it as deferred so idle can wait for a matching
+    // END and active blocks fail closed.
+    const anyKey = firstAtOrAfter(linePrivateKeys[lineIndex]!);
+    if (anyKey) {
+      return {
+        kind,
+        start: kwStart,
+        end: kwEnd,
+        label: 'PRIVATE KEY',
+        privateKey: true,
+        canonical: false,
+        adjacentKeyword: false,
+        wordGlued,
+        markerClosed: false,
+        deferred: true,
+      };
+    }
+    return null;
   }
   // Strict PEM has the keyword directly after the dash run, and the dash run
   // directly after line-start/whitespace. Any glue on either side (`X-----END`,
@@ -482,7 +509,11 @@ function parsePemMarker(
   // directly followed by a label character is an intra-label hyphen (e.g.
   // `BEGIN-PRIVATE`); the closing run is followed by whitespace/newline/end.
   let f = kwEnd;
+  const sepStart = f;
   while (f < text.length && (text[f] === ' ' || text[f] === '\t')) f++;
+  // Exact whitespace between keyword and label matters for canonical form:
+  // strict PEM uses exactly one space, so `END  PRIVATE KEY` / a tab is malformed.
+  const sep = text.slice(sepStart, f);
   const labelStart = f;
   let closeStart = -1;
   while (f < text.length && text[f] !== '\n' && text[f] !== '\r') {
@@ -532,9 +563,17 @@ function parsePemMarker(
   // above (those malformed labels still fail `canonical` and converge closed).
   const compactLabel = labelRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const privateKey = compactLabel.includes('PRIVATEKEY');
+  // Structural whitespace is significant: canonical PEM has exactly one space
+  // after the keyword, single spaces between label words, no leading/trailing
+  // space, and the close run directly after the last label word. Folding these
+  // differences away let `END  PRIVATE KEY` / `END PRIVATE KEY -----` forge a
+  // clean close. Malformed shapes stay non-canonical and fail closed.
+  const strictLabel = /^[A-Za-z0-9]+(?: [A-Za-z0-9]+)*$/.test(labelRaw);
   const canonical = leadDashes === 5 && closeDashes === 5
     && leadCanonical
-    && /^[A-Z0-9 ]*$/i.test(labelRaw) && tailClean;
+    && sep === ' '
+    && strictLabel
+    && tailClean;
 
   return {
     kind,
@@ -546,6 +585,7 @@ function parsePemMarker(
     adjacentKeyword,
     wordGlued: false,
     markerClosed: closeDashes >= 1,
+    deferred: false,
   };
 }
 
@@ -559,6 +599,9 @@ function scrubPemBlocks(text: string): string {
   let last = 0;
   let activeBegin = -1;
   let activeLabel: string | null = null;
+  // A loose idle private BEGIN (word-glued or trailing prose after KEY) that is
+  // not a block on its own; a later canonical matching END confirms it.
+  let idlePending: { start: number; label: string } | null = null;
   // One linear pass to index every >=3-dash run for O(log D) lead lookup.
   const dashRuns: Array<[number, number]> = [];
   // One linear pass to index line starts for O(log L) same-line checks.
@@ -583,6 +626,9 @@ function scrubPemBlocks(text: string): string {
   // the first eligible key at/after the keyword in O(log E), never skipping
   // occurrences one by one (which would be quadratic).
   const lineEligibleKeys: PrivateKeyOccurrence[][] = lineStarts.map(() => []);
+  // All PRIVATEKEY occurrences (including non-eligible trailing prose), used to
+  // surface a deferred idle candidate that a later matching END may confirm.
+  const linePrivateKeys: PrivateKeyOccurrence[][] = lineStarts.map(() => []);
   for (let li = 0; li < lineStarts.length; li++) {
     const s = lineStarts[li]!;
     const e = lineStarts[li + 1] ?? text.length;
@@ -620,6 +666,7 @@ function scrubPemBlocks(text: string): string {
         if (/[A-Za-z0-9]/.test(text[p]!)) { terminal = false; break; }
       }
       lastOcc.terminal = terminal;
+      linePrivateKeys[li] = occurrences;
       lineEligibleKeys[li] = occurrences.filter(o => o.markerClosed || o.terminal);
     }
   }
@@ -633,29 +680,60 @@ function scrubPemBlocks(text: string): string {
 
   let markerMatch: RegExpExecArray | null;
   while ((markerMatch = pemKeywordPattern.exec(text))) {
-    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys);
-    if (!marker) continue;
+    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys, linePrivateKeys);
+    if (!marker) {
+      // Inside an active private block, a standalone nested BEGIN that the bare
+      // parser did not classify as private (e.g. `BEGIN PUBLIC KEY`,
+      // `BEGIN CERTIFICATE`) is still structural and must converge closed rather
+      // than let a later private END close the outer block early.
+      if (activeLabel !== null && markerMatch[1]!.toUpperCase() === 'BEGIN') {
+        const bs = markerMatch.index;
+        const be = bs + 5;
+        if (!isAsciiLetter(text[bs - 1]) && !isAsciiLetter(text[be])) return failClosed(bs);
+      }
+      continue;
+    }
     // Consume this whole header so overlapping keywords inside its label are
     // not re-parsed (that overlap made the label scan O(n^2)). A later marker
     // on the same line starts after marker.end and is still visited.
     pemKeywordPattern.lastIndex = marker.end;
 
     // A header that glued another marker keyword into its label can hide a real
-    // private BEGIN (e.g. an outside END CERT run directly followed by
-    // `----------BEGIN PRIVATE KEY-----`). The cursor jump would otherwise skip
-    // that BEGIN; if the swallowed region is private, converge to EOF.
-    if (marker.adjacentKeyword && marker.privateKey) return failClosed(marker.start);
+    // nested BEGIN (e.g. `-----END CERTIFICATE-----BEGIN PUBLIC KEY-----`). In
+    // idle a private swallowed region converges (existing conservative rule);
+    // inside an active block ANY swallowed nested keyword closes.
+    if (marker.adjacentKeyword && (marker.privateKey || activeLabel !== null)) {
+      return failClosed(marker.start);
+    }
 
     if (activeLabel === null) {
+      // A later private END confirms a loose earlier BEGIN (word-glued
+      // `XBEGIN PRIVATE KEY`, or trailing `BEGIN PRIVATE KEY …`), whether the
+      // END is canonical or itself whitespace-malformed. Without a pending
+      // candidate it is an orphan END and is ignored.
+      if (marker.kind === 'END' && marker.privateKey) {
+        if (idlePending && marker.label === idlePending.label) return failClosed(idlePending.start);
+        continue;
+      }
+      // A deferred loose private BEGIN is recorded, not acted on until a
+      // matching END appears; prose with no END stays untouched.
+      if (marker.deferred) {
+        idlePending = { start: marker.start, label: marker.label };
+        continue;
+      }
       // A letter-glued keyword (`XBEGIN`, `BEGINX`, `BEGINNING`) is ordinary
-      // prose while idle when there is no marker-form evidence: skip it. A
-      // closing dash run (`XBEGIN PRIVATE KEY-----`, possibly with a body and a
-      // matching END) is a complete malformed block and must fail closed rather
-      // than be exempted by the glue. Inside an active block the nested-BEGIN /
+      // prose while idle when there is no marker-form evidence: defer it too so a
+      // later matching END can confirm a real block. A closing dash run
+      // (`XBEGIN PRIVATE KEY-----`) is complete malformed block evidence and must
+      // fail closed immediately. Inside an active block the nested-BEGIN /
       // non-canonical checks below converge regardless.
-      if (marker.wordGlued && !marker.markerClosed) continue;
+      if (marker.wordGlued && !marker.markerClosed) {
+        idlePending = { start: marker.start, label: marker.label };
+        continue;
+      }
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
       if (!marker.canonical) return failClosed(marker.start); // malformed private header
+      idlePending = null;
       activeLabel = marker.label;
       activeBegin = marker.start;
       continue;
