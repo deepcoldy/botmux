@@ -2728,6 +2728,124 @@ describe('HerdrBackend callbacks', () => {
     be.kill();
   });
 
+  describe('idle agent-list skip while an agent wait watcher is live', () => {
+    function idleWatchedBackend() {
+      vi.useFakeTimers();
+      const waits = captureAgentWaits();
+      const state = { paneText: 'idle', agentGone: false };
+      setHerdrResponses([
+        { match: a => a.includes('wait') && a.includes('--help'), reply: () => AGENT_WAIT_HELP },
+        { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },
+        { match: a => a.includes('agent') && a.includes('get'), reply: () => AGENT_GET_REPLY('1-1') },
+        {
+          match: a => a.includes('agent') && a.includes('list'),
+          reply: () => state.agentGone ? JSON.stringify({ result: { agents: [] } }) : AGENT_LIST_REPLY('1-1'),
+        },
+        { match: a => a.includes('read') && (a.includes('agent') || a.includes('pane')), reply: () => PANE_READ_REPLY(state.paneText) },
+      ]);
+      const be = new HerdrBackend(SESSION, { isReattach: true });
+      const seen: string[] = [];
+      const exits: Array<[number | null, string | null]> = [];
+      be.onData(d => seen.push(d));
+      be.onExit((code, signal) => exits.push([code, signal]));
+      be.spawn('claude', [], { cwd: '/work', cols: 80, rows: 24, env: {} });
+      const count = (pred: (args: string[]) => boolean) =>
+        mockedExecFileSync.mock.calls.filter(call => pred(call[1] as string[])).length;
+      const lists = () => count(a => a.includes('agent') && a.includes('list'));
+      const reads = () => count(a => a.includes('agent') && a.includes('read'));
+      /** Advance like a real Herdr: the live wait times out every 30 s and re-arms. */
+      const advanceWithRearm = (ms: number) => {
+        for (let left = ms; left > 0; left -= 30_000) {
+          vi.advanceTimersByTime(Math.min(30_000, left));
+          if (left >= 30_000) waits[waits.length - 1]!.child.finish(1);
+        }
+      };
+      return { be, waits, state, seen, exits, lists, reads, advanceWithRearm };
+    }
+
+    it('lists at most about once a minute once fully backed off at the default cap', () => {
+      const { be, lists, reads, advanceWithRearm } = idleWatchedBackend();
+      advanceWithRearm(60_000); // well past the 15 s it takes to reach the 5 s cap
+      const lists0 = lists();
+      const reads0 = reads();
+      advanceWithRearm(120_000);
+      // 24 polls at the 5 s cap (plus the read each 30 s watcher re-arm does),
+      // but only the bounded once-a-minute re-confirmations list.
+      expect(reads() - reads0).toBe(24 + 4);
+      expect(lists() - lists0).toBe(2);
+      be.kill();
+    });
+
+    it('lists every poll while not backed off, and again after new output', () => {
+      const { be, state, seen, lists, advanceWithRearm } = idleWatchedBackend();
+      const start = lists();
+      vi.advanceTimersByTime(3_000); // six fast polls, none skipped
+      expect(lists() - start).toBe(6);
+      advanceWithRearm(60_000);
+      state.paneText = 'idle!';
+      for (let i = 0; i < 50 && seen.length === 0; i++) vi.advanceTimersByTime(100);
+      expect(seen).toEqual(['!']);
+      const afterOutput = lists();
+      vi.advanceTimersByTime(1_000);
+      expect(lists() - afterOutput).toBe(2);
+      be.kill();
+    });
+
+    it('a CLI that dies while lists are skipped is still reported through the watcher at once', () => {
+      const { be, waits, state, exits, advanceWithRearm } = idleWatchedBackend();
+      advanceWithRearm(120_000);
+      state.agentGone = true;
+      waits[waits.length - 1]!.child.finish(0, 'idle');
+      expect(exits).toEqual([[0, null]]);
+      be.kill();
+    });
+
+    it('a skipped poll that sees a changed screen runs agent list before emitting it', () => {
+      const { be, state, seen, exits, advanceWithRearm } = idleWatchedBackend();
+      advanceWithRearm(60_000);
+      state.agentGone = true;
+      state.paneText = 'idle\n$ ';
+      vi.advanceTimersByTime(5_000);
+      expect(exits).toEqual([[0, null]]);
+      expect(seen).toEqual([]);
+      be.kill();
+    });
+
+    it('stops skipping when the watcher has not re-armed within a wait timeout, so the poll catches the exit', () => {
+      const { be, state, exits, lists } = idleWatchedBackend();
+      // No re-arm: the single wait child looks alive but is stuck.
+      vi.advanceTimersByTime(50_000);
+      const before = lists();
+      vi.advanceTimersByTime(10_000);
+      expect(lists() - before).toBe(2);
+      state.agentGone = true;
+      vi.advanceTimersByTime(5_000);
+      expect(exits).toEqual([[0, null]]);
+      be.kill();
+    });
+
+    it('never skips without agent wait support', () => {
+      vi.useFakeTimers();
+      setHerdrResponses([
+        { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },
+        { match: a => a.includes('agent') && a.includes('get'), reply: () => AGENT_GET_REPLY('1-1') },
+        { match: a => a.includes('agent') && a.includes('list'), reply: () => AGENT_LIST_REPLY('1-1') },
+        { match: a => a.includes('read') && (a.includes('agent') || a.includes('pane')), reply: () => PANE_READ_REPLY('idle') },
+      ]);
+      const be = new HerdrBackend(SESSION, { isReattach: true });
+      be.spawn('claude', [], { cwd: '/work', cols: 80, rows: 24, env: {} });
+      vi.advanceTimersByTime(60_000);
+      const lists = () => mockedExecFileSync.mock.calls.filter(call => {
+        const a = call[1] as string[];
+        return a.includes('agent') && a.includes('list');
+      }).length;
+      const before = lists();
+      vi.advanceTimersByTime(60_000);
+      expect(lists() - before).toBe(12);
+      be.kill();
+    });
+  });
+
   it('status watcher (agent wait): an unconfirmed status is re-checked instead of announced', () => {
     vi.useFakeTimers();
     const waits = captureAgentWaits();
