@@ -714,8 +714,8 @@ import {
   setDurableBridgeFinalOutputHandler,
   setPermanentStartupFailureHandler,
   detachWorkerForTransfer,
-  refreshRemoteElapsedCards,
-  REMOTE_ELAPSED_SWEEP_MS,
+  refreshElapsedCards,
+  ELAPSED_CARD_SWEEP_MS,
   buildStreamingCardJson,
   substituteCardControlFor,
   isResumeRecoveryPlaceholder,
@@ -42475,10 +42475,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         + `${error instanceof Error ? error.message : String(error)}`);
     });
   });
-  const remoteElapsedTimer = setInterval(() => {
-    try { refreshRemoteElapsedCards(activeSessions); } catch { /* cosmetic */ }
-  }, REMOTE_ELAPSED_SWEEP_MS);
-  remoteElapsedTimer.unref?.();
+  const elapsedCardTimer = setInterval(() => {
+    try { refreshElapsedCards(activeSessions); } catch { /* cosmetic */ }
+  }, ELAPSED_CARD_SWEEP_MS);
+  elapsedCardTimer.unref?.();
   const idleWorkerSweepTimer = setInterval(() => {
     // Before the idle reclaims: a session the idleAutoCompact default turns on
     // is treated like one turned on by hand (the strict reclaims hold for it;
@@ -44117,7 +44117,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
-    clearInterval(remoteElapsedTimer);
+    clearInterval(elapsedCardTimer);
     clearInterval(idleWorkerSweepTimer);
     for (const reconciler of durableRemoteOrphanReconcilers) reconciler.stop();
     clearInterval(orphanSessionSweepTimer);
@@ -44410,7 +44410,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setCrossPrincipalInterruptionDisableHandler(null);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
-    clearInterval(remoteElapsedTimer);
+    clearInterval(elapsedCardTimer);
     clearInterval(idleWorkerSweepTimer);
     for (const reconciler of durableRemoteOrphanReconcilers) reconciler.stop();
     clearInterval(orphanSessionSweepTimer);

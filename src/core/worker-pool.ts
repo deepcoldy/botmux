@@ -106,7 +106,7 @@ import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
-import { sessionExecutionActivity } from './session-execution-activity.js';
+import { sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
@@ -467,7 +467,7 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
@@ -3419,6 +3419,22 @@ export function idleCardLabel(ds: DaemonSession): IdleCardLabel | undefined {
   return undefined;
 }
 
+/** A local card may only describe the visible execution. A surviving worker can
+ * also be serving a silent or background turn while an older card is on screen. */
+function visibleCardExecutionActivity(ds: DaemonSession, now: number) {
+  const observed = sessionExecutionActivity(ds, now);
+  if (observed?.startedAtMs === undefined) return undefined;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
+  if (cliId !== 'traex') {
+    const source = sessionExecutionSource(ds);
+    const target = ds.streamCardDisplayTarget;
+    if (isRemoteBackendSession(ds) || isRemoteCliId(cliId) || ds.lastScreenStatusFromSuppressedFrame
+      || !source?.turnId || screenshotSourceSuppressed(ds, source.turnId, source.dispatchAttempt)
+      || (target?.mode === 'waiting-exact-turn' && target.turnId !== source.turnId)) return undefined;
+  }
+  return { cliId, observed };
+}
+
 /** 活卡卡头标签（重建活卡的 buildStreamingCard 调用点统一从这里取）：主回合已结束
  *  但仍有后台子任务在跑时为「后台子任务运行中（N）」，盖过 idle 标签；否则同
  *  {@link idleCardLabel}。冻结卡不用它——后台计数只描述当下。 */
@@ -3460,9 +3476,8 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
-  const waiting = sessionWaiting(ds);
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-  const observed = sessionExecutionActivity(ds);
+  const waiting = sessionWaiting(ds, now);
+  const { cliId, observed } = visibleCardExecutionActivity(ds, now) ?? {};
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
@@ -3533,14 +3548,26 @@ function sameRemoteTurnTodos(a: RemoteRunnerTurnTodos | undefined, b: RemoteRunn
   return true;
 }
 
-export const REMOTE_ELAPSED_SWEEP_MS = 5_000;
+export const ELAPSED_CARD_SWEEP_MS = 5_000;
 export const REMOTE_TODOS_MIN_PATCH_INTERVAL_MS = 3_000;
 const REMOTE_STARTUP_ELAPSED_TICK_MS = 5_000;
-const REMOTE_WORKING_ELAPSED_TICK_MS = 30_000;
+const WORKING_ELAPSED_TICK_MS = 30_000;
 
-/** Periodically refresh live Remote Runner cards carrying startup stages,
+/** Recheck the exact turn at write time too: the Lark API gate may have queued the PATCH. */
+function localHeartbeatStart(ds: DaemonSession, now: number): number | undefined {
+  if (ds.session.status !== 'active' || ds.lastScreenStatus !== 'working' || ds.backgroundTaskCount
+    || ds.suppressRecoveryCard || isStreamingCardParkedOrPending(ds)
+    || effectiveCardRenderStatus(ds) !== 'working') return undefined;
+  const execution = visibleCardExecutionActivity(ds, now);
+  if (!execution || execution.cliId === 'traex') return undefined;
+  const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  if (streamingCardDisabled(ds, turnId) || hasPendingTriggerStreamingCard(ds, turnId)) return undefined;
+  return execution.observed.startedAtMs;
+}
+
+/** Periodically refresh local working cards and Remote Runner cards carrying startup stages,
  * working elapsed timers, or throttled TODO snapshots. */
-export function refreshRemoteElapsedCards(
+export function refreshElapsedCards(
   activeSessions: Map<string, DaemonSession>,
   now: number = Date.now(),
 ): number {
@@ -3552,7 +3579,6 @@ export function refreshRemoteElapsedCards(
     const startup = activeRemoteStartupStage(ds);
     const working = startup ? undefined : activeRemoteWorkingSince(ds);
     const timer = startup ?? working;
-    if (!timer && !ds.remoteTurnTodosPendingPatch) continue;
     if (ds.suppressRecoveryCard || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
       continue;
     }
@@ -3566,8 +3592,21 @@ export function refreshRemoteElapsedCards(
       refreshed += 1;
       continue;
     }
-    if (!timer) continue;
-    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : REMOTE_WORKING_ELAPSED_TICK_MS;
+    if (!timer) {
+      if (ds.cardPatchInFlight || ds.pendingCardJson) continue;
+      const startedAt = localHeartbeatStart(ds, now);
+      if (startedAt === undefined || now - Math.max(ds.localActivityPatchedAt ?? startedAt, startedAt) < WORKING_ELAPSED_TICK_MS) continue;
+      // An existing usage/wait timer already paints this card every 12 seconds.
+      if (ds.usageRefreshTimer && (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds))) continue;
+      const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+      const owns = () => localHeartbeatStart(ds, Date.now()) === startedAt;
+      if (scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId, { owns, visibleStatus: 'working' })) {
+        ds.localActivityPatchedAt = now;
+        refreshed += 1;
+      }
+      continue;
+    }
+    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : WORKING_ELAPSED_TICK_MS;
     const patchedAt = Math.max(ds.remoteElapsedPatchedAt ?? timer.since, timer.since);
     if (now - patchedAt < tick) continue;
     ds.remoteElapsedPatchedAt = now;
@@ -4011,7 +4050,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
     try {
       if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
         const label = streamCardLabel(ds);
-        return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
+        return !!label && typeof label === 'object' && (('activity' in label && !label.workerAlive) || 'waiting' in label);
       }
     } catch { /* missing config → default streaming → allowed */ }
   }

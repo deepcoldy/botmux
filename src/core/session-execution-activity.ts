@@ -2,12 +2,16 @@ import type { DaemonSession } from './types.js';
 import { traexCapacityQueueVisible } from '../adapters/cli/traex-footer.js';
 import { projectExecutionActivity } from './execution-activity.js';
 
+export function sessionExecutionSource(ds: DaemonSession) {
+  const capture = ds.captureIdentity?.workerGeneration === ds.workerGeneration ? ds.captureIdentity : undefined;
+  return capture ?? ds.managedTurnOrigin;
+}
+
 /** Shared source selection for the card, Dashboard row, and observe projection. */
 export function sessionExecutionActivity(ds: DaemonSession, nowMs = Date.now()) {
   if (ds.session.queued || !ds.worker || ds.worker.killed) return undefined;
   const status = ds.lastScreenStatus ?? (ds.workerReady ? 'working' : 'starting');
-  const capture = ds.captureIdentity?.workerGeneration === ds.workerGeneration ? ds.captureIdentity : undefined;
-  const source = capture ?? ds.managedTurnOrigin;
+  const source = sessionExecutionSource(ds);
   const highWater = ds.turnDispatchAttemptHighWater;
   // Fresh topics bypass beginNewTurn; their exact root/reply turn still binds
   // the execution evidence. A successor's currentTurnId remains authoritative.
