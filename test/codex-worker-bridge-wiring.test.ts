@@ -52,6 +52,9 @@ describe('Codex same-session rollout generation rotation', () => {
     expect(rotation).toContain("structuredBridgeIs('codex')");
     expect(rotation).toContain('rpcTranscriptIngestBlockedByAwaitingActivation');
     expect(rotation).toContain('codexGenerationSessionIdFromRolloutPath(next)?.toLowerCase() !== sid.toLowerCase()');
+    // 同文件的路径别名（symlink HOME/CODEX_HOME、fd realpath）不得误判为换代，否则
+    // fresh-empty 从 0 重读、无 rawId 事件换路径前缀 uuid 被当成当前轮重放（#4970）。
+    expect(rotation).toContain('isSameRolloutFile(next, codexBridgeRolloutPath)');
     expect(rotation).not.toContain('codexHistorySidOwnedByCurrentPid(');
     expect(rotation).toContain('codexBridgeQueue.absorb(codexConsumedRolloutEvents(');
     expect(rotation).toContain("codexBridgeAttach(next, 'fresh-empty')");
