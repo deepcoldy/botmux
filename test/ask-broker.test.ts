@@ -15,6 +15,7 @@ import {
   _resetForTest,
   findPendingAskByAnchor,
   findPendingLegacyAskByCard,
+  findPendingAskByCardForRootlessTopic,
   listPendingHostChoicesByAnchor,
   listPendingAsksByAnchor,
   invalidateAll,
@@ -923,6 +924,78 @@ describe('自定义回复 findPendingAskByAnchor + submitCustomReply', () => {
       anchor: 'oc_chat', messageRootId: 'om_other_choice' })).toBeUndefined();
   });
 
+  it('瘦话题精确卡片定位保留 app/chat 与回答人隔离，不放宽普通 ask 的结算权限', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const waiting = registerAsk(makeInput({ answererOpenId: 'ou_owner', requestId: 'rootless-card-owner' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const askId = d.sendCalls[0]!.askId;
+    const cardMessageId = `om_card_${askId}`;
+
+    expect(findPendingAskByCardForRootlessTopic({
+      larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId,
+    })?.askId).toBe(askId);
+    for (const args of [
+      { larkAppId: 'cli_other', chatId: 'oc_chat', cardMessageId },
+      { larkAppId: 'cli_app', chatId: 'oc_other', cardMessageId },
+      { larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: 'om_unrelated' },
+    ]) {
+      expect(findPendingAskByCardForRootlessTopic(args)).toBeUndefined();
+    }
+    expect(submitCustomReply({ askId, by: 'ou_a', text: 'not the locked answerer' })).toBe('unauthorized');
+    expect(submitCustomReply({ askId, by: 'ou_owner', text: 'thin answer' })).toBe('accepted');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', comment: 'thin answer' });
+  });
+
+  it('瘦话题卡片定位遇到重复卡片状态时 fail closed，不任意选择一张', async () => {
+    const d = mockDispatcher({ send: async () => ({ messageId: 'om_duplicate_card' }) });
+    setCardDispatcher(d);
+    void registerAsk(makeInput({ sessionId: 'sess-duplicate-a', requestId: 'duplicate-a' }));
+    void registerAsk(makeInput({ sessionId: 'sess-duplicate-b', requestId: 'duplicate-b' }));
+    // Card delivery is fire-and-forget behind several microtask hops through the
+    // async dispatcher wrapper. Wait until BOTH records actually carry the same
+    // card id, otherwise the locator sees no match and the duplicate guard is
+    // never exercised (the assertion would stay green if the guard were removed).
+    for (let i = 0; i < 50; i += 1) {
+      await Promise.resolve();
+      const ids = _allAskIds();
+      if (ids.length === 2 && ids.every(id => _getPending(id)?.cardMessageId === 'om_duplicate_card')) break;
+    }
+
+    expect(d.sendCalls).toHaveLength(2);
+    expect(_allAskIds().every(id => _getPending(id)?.cardMessageId === 'om_duplicate_card')).toBe(true);
+    expect(findPendingAskByCardForRootlessTopic({
+      larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: 'om_duplicate_card',
+    })).toBeUndefined();
+  });
+
+  it('瘦话题卡片定位先做 deadline 裁决：到期但超时回调未跑的 ask 不参与恢复', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    void registerAsk(makeInput({ requestId: 'rootless-expired-card', timeoutMs: 5_000 }));
+    let cardMessageId: string | undefined;
+    for (let i = 0; i < 50; i += 1) {
+      await Promise.resolve();
+      const id = _allAskIds()[0];
+      cardMessageId = id ? _getPending(id)?.cardMessageId : undefined;
+      if (cardMessageId) break;
+    }
+    expect(cardMessageId).toBeTruthy();
+    const askId = _allAskIds()[0]!;
+    const deadlineAt = _getPending(askId)!.deadlineAt;
+    // Push the clock past the deadline but do NOT run the armed timeout callback,
+    // matching a event that arrives in the same window before the timer fires.
+    vi.setSystemTime(deadlineAt + 1);
+
+    expect(findPendingAskByCardForRootlessTopic({
+      larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: cardMessageId!,
+    })).toBeUndefined();
+    // The locator's adjudication settles it consistently with submit.
+    expect(_getPending(askId)?.settled).toBe(true);
+    expect(submitCustomReply({ askId, by: 'ou_owner', text: 'late' })).toBe('already_settled');
+  });
+
   it('在群外层 ask 卡片上直接开话题回复（messageRootId === cardMessageId）可精确命中对应外层 ask，且不波及无关话题', async () => {
     let seq = 0;
     const d = mockDispatcher();
@@ -1167,5 +1240,56 @@ describe('submitCustomReply actor context — bot / union 身份透传给 checke
       askId, by: 'ou_stranger', text: '未授权乱答',
       actor: { botSender: false, senderUnionId: undefined, memberUnionId: undefined },
     })).toBe('unauthorized');
+  });
+});
+
+describe('single-fire settlement for no-wait wake', () => {
+  it('a duplicate submit is an idempotent ack with one settle notification', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'single', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).toBe('accepted');
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).toBe('already_settled');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', answers: [['yes']] });
+    expect(dispatcher.settleCalls).toHaveLength(1);
+  });
+
+  it('a submit that wins the race keeps the timeout from settling a second time', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'race-submit', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).toBe('accepted');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', answers: [['yes']] });
+    expect(dispatcher.settleCalls).toHaveLength(1);
+  });
+
+  it('a timeout that wins the race keeps a late submit from settling anything', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'race-timeout', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(waiting).resolves.toMatchObject({ kind: 'timedOut', timedOut: true });
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).not.toBe('accepted');
+    expect(dispatcher.settleCalls).toHaveLength(1);
+    expect(dispatcher.settleCalls[0]!.result.kind).toBe('timedOut');
+  });
+
+  it('an invalidation that wins keeps a later submit from waking the session', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'race-invalid', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    invalidateAll('session closed');
+    await expect(waiting).resolves.toMatchObject({ kind: 'invalidated' });
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).not.toBe('accepted');
+    expect(dispatcher.settleCalls).toHaveLength(1);
   });
 });

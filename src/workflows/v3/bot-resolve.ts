@@ -16,6 +16,7 @@ import { sandboxWithholdsBotSecret } from '../../adapters/cli/sandbox-mode.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from '../../core/cli-config-dir.js';
 import { normalizeEnvPolicy } from '../../core/env-policy.js';
 import { normalizeCredentialsSourceDir } from '../../services/cli-credential-source.js';
+import { normalizeClaudeCodeMcpIsolationConfig } from '../../services/claude-mcp-isolation-policy.js';
 import { effectiveDefaultWorkingDir, type BotConfig } from '../../bot-registry.js';
 import {
   newSessionCodexInstanceState,
@@ -105,6 +106,11 @@ export function botToSnapshot(bot: BotConfig, workingDirOverride?: string): BotS
     ...(credentialsSourceDir ? { credentialsSourceDir } : {}),
     // Same CLI gates as an ordinary session's first-fork freeze (worker-pool).
     ...(bot.cliConfigDir && cliSupportsConfigDir(bot.cliId) ? { cliConfigDir: bot.cliConfigDir } : {}),
+    // Freeze the opt-in MCP isolation on the same claude-code gate as the
+    // ordinary worker init, so workflow nodes cannot silently drop it.
+    ...(bot.cliId === 'claude-code' && bot.claudeCode?.isolation
+      ? { claudeCodeIsolation: bot.claudeCode.isolation }
+      : {}),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
     ...(bot.model ? { model: bot.model } : {}),
     ...(bot.modelBackendVariant && isBackendVariantCliId(bot.cliId)
@@ -191,6 +197,7 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
     'cliPathOverride',
     'credentialsSourceDir',
     'cliConfigDir',
+    'claudeCodeIsolation',
     'wrapperCli',
     'model',
     'reasoningEffort',
@@ -259,6 +266,20 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
         cliConfigDir = normalizeCliConfigDir(obj.cliConfigDir);
       } catch (error) {
         throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // MCP isolation is claude-code-only; re-normalize the frozen artifact so a
+    // hand-edited replay cannot carry an unknown key / wrong type, and reject
+    // it on another CLI rather than silently dropping a security control.
+    let claudeCodeIsolation: BotSnapshot['claudeCodeIsolation'];
+    if (obj.claudeCodeIsolation !== undefined) {
+      try {
+        claudeCodeIsolation = normalizeClaudeCodeMcpIsolationConfig(obj.claudeCodeIsolation);
+      } catch (error) {
+        throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].claudeCodeIsolation: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (claudeCodeIsolation && obj.cliId !== 'claude-code') {
+        throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].claudeCodeIsolation is not supported for ${obj.cliId}`);
       }
     }
     if (obj.modelBackendVariant !== undefined) {
@@ -358,6 +379,7 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
       ...(obj.cliPathOverride !== undefined ? { cliPathOverride: obj.cliPathOverride as string } : {}),
       ...(credentialsSourceDir ? { credentialsSourceDir } : {}),
       ...(cliConfigDir ? { cliConfigDir } : {}),
+      ...(claudeCodeIsolation ? { claudeCodeIsolation } : {}),
       ...(obj.wrapperCli !== undefined ? { wrapperCli: obj.wrapperCli as string } : {}),
       ...(obj.model !== undefined ? { model: obj.model as string } : {}),
       ...(obj.reasoningEffort !== undefined

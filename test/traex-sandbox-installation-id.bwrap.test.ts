@@ -16,20 +16,20 @@
  * performs the exact failing syscall (`exec 3<>` = O_RDWR|O_CREAT) under real
  * bubblewrap. Skipped off Linux / without usable bwrap.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
+import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
 import { prepareSandboxWritableFiles } from '../src/adapters/backend/sandbox-writable-files.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 
 const bwrapUsable = process.platform === 'linux'
-  && spawnSync('sh', ['-c', 'command -v bwrap'], { stdio: 'ignore' }).status === 0
-  && spawnSync('bwrap', [
+  && spawnSync(hostBwrap(), [
     '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
     '--ro-bind', '/usr', '/usr', '--ro-bind', '/bin', '/bin',
     ...(existsSync('/lib') ? ['--ro-bind', '/lib', '/lib'] : []),
@@ -73,7 +73,7 @@ d('TRAE installation_id stays writable under a read-only TRAE root (real bubblew
       if (r.access !== 'deny') continue;
       try { if (statSync(r.path).isFile()) filePaths.add(r.path); } catch { /* */ }
     }
-    const compiled = compileToBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: join(S, 'proj') });
+    const compiled = compileHostBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: join(S, 'proj') });
     chmodSync(emptyDir, 0o000);
     for (const f of compiled.emptyFiles) writeFileSync(f.path, '', { mode: 0o000 });
     for (const m of compiled.maskMounts) {
@@ -85,7 +85,7 @@ d('TRAE installation_id stays writable under a read-only TRAE root (real bubblew
   }
 
   function run(args: string[], cmd: string) {
-    const r = spawnSync('bwrap', [...args, '/bin/sh', '-c', cmd], { encoding: 'utf8' });
+    const r = spawnSync(...hostBwrapLaunch([...args, '/bin/sh', '-c', cmd]), { encoding: 'utf8' });
     return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
   }
 

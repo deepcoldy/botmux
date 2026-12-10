@@ -1,3 +1,4 @@
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { spawnSync } from 'node:child_process';
 import { config as dotenvConfig } from 'dotenv';
 import {
@@ -586,7 +587,7 @@ describe('qodercli assistantMode read-isolation invariant', () => {
 
 describe('qodercli real bwrap filesystem mask + carve-out verification', () => {
   const bwrapAvailable = process.platform === 'linux' && (() => {
-    const probe = spawnSync('bwrap', ['--ro-bind', '/', '/', '--unshare-user', '--', '/bin/true'], {
+    const probe = spawnSync(hostBwrap(), ['--ro-bind', '/', '/', '--unshare-user', '--', '/bin/true'], {
       stdio: 'pipe',
       timeout: 5000,
     });
@@ -634,7 +635,7 @@ describe('qodercli real bwrap filesystem mask + carve-out verification', () => {
       ].join('; '),
     ];
 
-    const res = spawnSync('bwrap', bwrapArgs, { encoding: 'utf8', timeout: 10_000 });
+    const res = spawnSync(hostBwrap(), bwrapArgs, { encoding: 'utf8', timeout: 10_000 });
     expect(res.status).toBe(0);
     expect(res.stdout).toContain('LS=bin,');
     expect(res.stdout).toContain(`CFG=${provisioned.isolatedConfigDir}`);
@@ -706,7 +707,7 @@ describe('qodercli real bwrap filesystem mask + carve-out verification', () => {
         }
       });
 
-    const compiled = compileToBwrap(policy, {
+    const compiled = compileHostBwrap(policy, {
       symlinks: usrmerge,
       emptyDir,
       emptiesDir,
@@ -726,7 +727,7 @@ describe('qodercli real bwrap filesystem mask + carve-out verification', () => {
     }
 
     try {
-      const res = spawnSync('bwrap', [
+      const res = spawnSync(...hostBwrapLaunch([
         ...compiled.args,
         '--setenv', 'HOME', realHome,
         '--setenv', QODER_CONFIG_DIR_ENV, provisioned.isolatedConfigDir,
@@ -745,7 +746,7 @@ describe('qodercli real bwrap filesystem mask + carve-out verification', () => {
           `test -f "$QODER_CONFIG_DIR/.auth/user" && echo "ISO_AUTH=1"`,
           `echo ok > "$QODER_CONFIG_DIR/rw-probe" && echo "ISO_RW=1"`,
         ].join('; '),
-      ], { encoding: 'utf8', timeout: 10_000 });
+      ]), { encoding: 'utf8', timeout: 10_000 });
 
       expect(res.status, `bwrap stderr: ${res.stderr}`).toBe(0);
       expect(res.stdout).toContain('LS=bin,');

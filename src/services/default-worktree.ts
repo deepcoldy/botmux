@@ -47,6 +47,7 @@ import type { Session } from '../types.js';
 import { createRepoWorktree, createRepoWorktreeAndCommit, isGitWorkTree, pushWorktreeBranch, type WorktreeCreation } from './git-worktree.js';
 import { recordCreatedWorktree } from './botmux-worktree-store.js';
 import { worktreeSlugFromContextAI } from './worktree-slug-ai.js';
+import { attachedWorktreePaths, scrubWorktreeNoticeText } from './worktree-notice-privacy.js';
 import { t } from '../i18n/index.js';
 import type { Locale } from '../i18n/types.js';
 import { logger } from '../utils/logger.js';
@@ -62,9 +63,14 @@ import { logger } from '../utils/logger.js';
  * and surfaces `reason` to the chat.
  */
 export class AutoWorktreeFailClosedError extends Error {
-  constructor(public readonly reason: string) {
+  readonly worktreePaths: string[];
+  constructor(public readonly reason: string, worktreePaths: string | readonly string[] = []) {
     super(reason);
     this.name = 'AutoWorktreeFailClosedError';
+    this.worktreePaths = [...new Set((Array.isArray(worktreePaths) ? worktreePaths : [worktreePaths]).filter(Boolean))];
+  }
+  get worktreePath(): string | undefined {
+    return this.worktreePaths[0];
   }
 }
 
@@ -161,6 +167,15 @@ export interface MaybeCreateWorktreeCtx {
    * old value while the fork isolates on the new one (a fail-open window).
    */
   sandboxSnapshot?: AutoWorktreeSandboxSnapshot;
+  /**
+   * Audience privacy decision for the chat-bound notices (#4961): when true
+   * (bot has hideLocalAddresses on AND the audience is a group/topic chat or a
+   * non-admin private chat), success/fallback/error copy omits host absolute
+   * paths and raw error paths are scrubbed. Computed by the caller via
+   * {@link worktreeNoticeRedacted}; omitted/false preserves the historical
+   * raw copy. Server logs always keep the full paths.
+   */
+  redactPaths?: boolean;
 }
 
 /**
@@ -198,6 +213,14 @@ export async function maybeCreateDefaultWorktree(
   // Freeze the presentation preference before any await. Explicit commands keep
   // their feedback; only normal automatic progress/success notices are optional.
   const notifyProgress = ctx.force || getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false;
+  // #4961: redaction is an audience decision supplied by the caller (it knows the
+  // chat type / operator). When on, error text is scrubbed through the shared
+  // local-address policy plus an absolute-path backstop; template choices below
+  // omit paths entirely. Logs further down still print the raw paths/errors.
+  const redactPaths = ctx.redactPaths === true;
+  const scrubError = (raw: string, ...extraPaths: Array<string | undefined>) => (redactPaths
+    ? scrubWorktreeNoticeText(larkAppId, raw, baseDir, ctx.locale, [baseDir, ...extraPaths])
+    : raw);
   const notify = async (msg: string) => {
     if (!ctx.notify) return;
     try { await ctx.notify(msg); } catch { /* notices are best-effort — never fail a session start */ }
@@ -210,7 +233,7 @@ export async function maybeCreateDefaultWorktree(
     const error = t('worktree.err_not_git', undefined, ctx.locale);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree refused: ${baseDir} is not a git work tree`);
-      await notify(error);
+      await notify(scrubError(error));
       throw new Error(error);
     }
     if (failClosed) {
@@ -218,7 +241,9 @@ export async function maybeCreateDefaultWorktree(
       throw new AutoWorktreeFailClosedError(error);
     }
     logger.warn(`[auto-worktree:${larkAppId}] default dir is not a git work tree, using it as-is: ${baseDir}`);
-    await notify(t('worktree.auto_fallback', { dir: baseDir, error }, ctx.locale));
+    await notify(redactPaths
+      ? t('worktree.auto_fallback_safe', { error: scrubError(error) }, ctx.locale)
+      : t('worktree.auto_fallback', { dir: baseDir, error }, ctx.locale));
     return { dir: baseDir };
   }
 
@@ -253,26 +278,35 @@ export async function maybeCreateDefaultWorktree(
       } catch (pe) {
         const perr = pe instanceof Error ? pe.message : String(pe);
         logger.warn(`[auto-worktree:${larkAppId}] riff branch push failed (${creation.branch}): ${perr}`);
-        await notify(t('card.repo.riff_worktree_push_failed', { branch: creation.branch, error: perr }, ctx.locale));
+        await notify(t('card.repo.riff_worktree_push_failed', {
+          branch: creation.branch, error: scrubError(perr, creation.path, ...attachedWorktreePaths(pe)),
+        }, ctx.locale));
       }
     }
-    if (notifyProgress) await notify(t('worktree.auto_created', {
-      path: creation.path, branch: creation.branch, base: creation.baseRef,
-    }, ctx.locale));
+    if (notifyProgress) {
+      await notify(redactPaths
+        ? t('worktree.auto_created_safe', { branch: creation.branch, base: creation.baseRef }, ctx.locale)
+        : t('worktree.auto_created', {
+          path: creation.path, branch: creation.branch, base: creation.baseRef,
+        }, ctx.locale));
+    }
     return { dir: creation.path };
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
+    const errPaths = attachedWorktreePaths(e);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree creation failed for ${baseDir}: ${error}`);
-      await notify(error);
+      await notify(scrubError(error, ...errPaths));
       throw e;
     }
     if (failClosed) {
       logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir} (oncall sandbox → fail-closed, refusing base dir): ${error}`);
-      throw new AutoWorktreeFailClosedError(error);
+      throw new AutoWorktreeFailClosedError(error, errPaths);
     }
     logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir}, falling back to base dir: ${error}`);
-    await notify(t('worktree.auto_fallback', { dir: baseDir, error }, ctx.locale));
+    await notify(redactPaths
+      ? t('worktree.auto_fallback_safe', { error: scrubError(error, ...errPaths) }, ctx.locale)
+      : t('worktree.auto_fallback', { dir: baseDir, error }, ctx.locale));
     return { dir: baseDir };
   }
 }

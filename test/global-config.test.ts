@@ -164,6 +164,34 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: false });
   });
 
+  it('validates an absolute auto-compaction token cap in dashboard settings', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: {
+        autoCompactEnabled: true,
+        autoCompactThreshold: 75,
+        autoCompactMaxTokens: 250_000,
+      },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({
+      autoCompactEnabled: true,
+      autoCompactThreshold: 75,
+      autoCompactMaxTokens: 250_000,
+    });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { autoCompactEnabled: true, autoCompactMaxTokens: 0 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: true });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { autoCompactEnabled: true, autoCompactMaxTokens: 1.5 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: true });
+  });
+
   it('uses an absolute operator-provided global config path', () => {
     const shared = join(home, 'control', 'config.json');
     mkdirSync(dirname(shared), { recursive: true });

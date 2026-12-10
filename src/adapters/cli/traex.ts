@@ -481,9 +481,12 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
+    writeInputDefersPreparation: true,
+
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       if (traexTerminalInputBlocked(pty)) return {
         submitted: false,
+        submissionDisposition: 'untouched',
         failureReason: 'TRAE native status query did not finish. Close the status page or clear its remaining command in the terminal before sending another task; no task was pasted.',
       };
       // /model is a native menu, not a model turn. Pasting a question into it
@@ -492,8 +495,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       // Cancel only these known settings pages, then prove an empty composer
       // before writing any user text. Never select a model with submit retries.
       const pickerFailure = await dismissTraexModelPicker(pty);
-      if (pickerFailure) return { submitted: false, failureReason: pickerFailure };
-      context?.submitGuard?.beforeWrite?.();
+      if (pickerFailure) return {
+        submitted: false,
+        submissionDisposition: 'untouched',
+        failureReason: pickerFailure,
+      };
       // Same bracketed-paste strategy as the Codex adapter: multi-line user
       // messages must not be split into separate turns by embedded \n.
       // A boolean false from sendSpecialKeys (e.g. tmux send-keys timing out
@@ -571,6 +577,16 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         try { return (await guard?.blocked(phase)) || undefined; } catch { return undefined; }
       };
 
+      // All adapter reads and correlation preprocessing are complete. Keep the
+      // worker's queue-owned final admission literally next to the paste: its
+      // fresh native-screen check must not be followed by another await or a
+      // long preprocessing window in which any input channel can take the composer.
+      context?.submitGuard?.beforeWrite?.();
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched',
+        failureReason: 'TRAE input ownership changed before submission; the message remains queued.',
+      };
       try {
         if (pty.pasteText) pty.pasteText(content);
         else pty.write(wrapBracketedPaste(content));

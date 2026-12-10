@@ -66,6 +66,7 @@ import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
 import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
+import { attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
 import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
 import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
@@ -4455,13 +4456,24 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.cd.remote_unsupported', undefined, loc));
           break;
         }
+        // #4961: /cd resolves the target to an absolute path and echoes it in
+        // success/validation replies posted to the same anchor. Decide the
+        // audience once for the whole case; group/topic always redact, a
+        // strict allowlist admin in p2p keeps the raw diagnostics.
+        const cdRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, message.senderId);
+        // literalPaths are the exact values interpolated into the template:
+        // literal replacement keeps space-containing paths whole and leaves
+        // the `/cd <路径>` command example untouched.
+        const scrubCd = (s: string, ...literalPaths: Array<string | undefined>): string =>
+          cdRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, undefined, loc, literalPaths) : s;
         // Only a first message refused for its missing directory holds the
         // session: no turn to wait for, the message waits for a directory.
         // Point at `/repo <路径>`, which starts it there (as bare `/repo` does).
-        const replyOpeningNeedsRepo = () => sessionReply(
-          rootId,
-          t('worker.working_dir_missing_opening_text', { path: getSessionWorkingDir(ds) }, loc),
-        );
+        const replyOpeningNeedsRepo = () => {
+          const openingPath = getSessionWorkingDir(ds);
+          const raw = t('worker.working_dir_missing_opening_text', { path: openingPath }, loc);
+          return sessionReply(rootId, scrubCd(raw, openingPath));
+        };
         if (onlyUnstartedOpeningHolds(ds)) {
           await replyOpeningNeedsRepo();
           break;
@@ -4478,7 +4490,7 @@ export async function handleCommand(
         }
         const validation = validateWorkingDir(targetPath, loc, { autoCreate: true });
         if (!validation.ok) {
-          await sessionReply(rootId, validation.error);
+          await sessionReply(rootId, scrubCd(validation.error, validation.path));
           break;
         }
         const resolvedPath = validation.resolvedPath;
@@ -4518,9 +4530,9 @@ export async function handleCommand(
           break;
         }
         if (validation.created) {
-          await sessionReply(rootId, t('cmd.cd.created_switched', { path: resolvedPath }, loc));
+          await sessionReply(rootId, scrubCd(t('cmd.cd.created_switched', { path: resolvedPath }, loc), resolvedPath));
         } else {
-          await sessionReply(rootId, t('cmd.cd.switched', { path: resolvedPath }, loc));
+          await sessionReply(rootId, scrubCd(t('cmd.cd.switched', { path: resolvedPath }, loc), resolvedPath));
         }
         logger.info(`[${logTag}] Working directory changed to ${resolvedPath} by /cd command${validation.created ? ' (auto-created)' : ''}`);
         break;
@@ -4602,6 +4614,22 @@ export async function handleCommand(
           break;
         }
         const repoArg = message.content.replace(/^\/repo\s*/, '').trim();
+        // #4961: repo/worktree switches close the old session and post a closed
+        // card (old cwd + resume command) and teardown errors into the same
+        // anchor. Compute the audience decision once for the whole /repo flow;
+        // only the VISIBLE closed-card fallback is scrubbed (ephemeral stays
+        // private to the operator).
+        const repoPrivacyAppId = ds?.larkAppId ?? larkAppId;
+        const repoRedact = !!repoPrivacyAppId
+          && worktreeNoticeRedacted(repoPrivacyAppId, ds?.chatType, message.senderId);
+        const scrubRepoText = (s: string, ...literalPaths: Array<string | undefined>): string =>
+          repoRedact && repoPrivacyAppId
+            ? scrubWorktreeNoticeText(repoPrivacyAppId, s, ds?.session?.workingDir, loc, literalPaths)
+            : s;
+        const scrubRepoCard = (cardJson: string): string =>
+          repoPrivacyAppId
+            ? scrubWorktreeCardForAudience(repoPrivacyAppId, ds?.chatType, message.senderId, cardJson, ds?.session?.workingDir, loc)
+            : cardJson;
         // A first message whose start was refused because the directory it fell
         // back to is missing still holds the session; `/repo <路径>` picks the
         // directory for it, like the recovery card (the no-card reply says so).
@@ -4609,7 +4637,7 @@ export async function handleCommand(
         if (ds && !ds.pendingRepo && !repoArg && onlyUnstartedOpeningHolds(ds)) {
           await sessionReply(
             rootId,
-            t('worker.working_dir_missing_opening_text', { path: getSessionWorkingDir(ds) }, loc),
+            scrubRepoText(t('worker.working_dir_missing_opening_text', { path: getSessionWorkingDir(ds) }, loc)),
           );
           break;
         }
@@ -4847,7 +4875,7 @@ export async function handleCommand(
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               logger.warn(`[${logTag}] Repo switch refused because backing teardown was not proven: ${reason}`);
-              await sessionReply(rootId, t('cmd.repo.switch_close_failed', { error: reason }, loc));
+              await sessionReply(rootId, scrubRepoText(t('cmd.repo.switch_close_failed', { error: reason }, loc)));
               return false;
             }
 
@@ -4995,10 +5023,10 @@ export async function handleCommand(
               message.senderId,
               switched.closedCard,
               'interactive',
-              () => sessionReply(rootId, switched.closedCard, 'interactive'),
+              () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
               deps.invocationReplyTarget,
             );
-            await sessionReply(rootId, t('cmd.repo.switched_to', { name: displayName }, loc));
+            await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
             if (switched.cardToWithdraw) {
               try { await deleteMessage(switched.current.larkAppId, switched.cardToWithdraw); }
               catch { /* best-effort */ }
@@ -5017,9 +5045,13 @@ export async function handleCommand(
         // branch arg the branch/dir are auto-named from the topic title / first
         // pending prompt when possible (fallback: wt/N, <repo>-wt-N).
         if (ds && /^wt(\s|$)/i.test(repoArg)) {
+          // #4961: the manual `/repo wt` result echoes host paths into the same
+          // group/topic anchor; reuse the /repo-level audience decision.
+          const wtReply = (content: string, ...literalPaths: Array<string | undefined>) =>
+            sessionReply(rootId, scrubRepoText(content, ...literalPaths));
           const rest = repoArg.replace(/^wt\s*/i, '').trim().split(/\s+/).filter(Boolean);
           if (rest.length < 1 || rest.length > 2) {
-            await sessionReply(rootId, t('cmd.repo.worktree_usage', undefined, loc));
+            await wtReply(t('cmd.repo.worktree_usage', undefined, loc));
             break;
           }
           const [targetArg, branchArg] = rest;
@@ -5027,25 +5059,25 @@ export async function handleCommand(
           if (/^\d+$/.test(targetArg!)) {
             const cached = lastRepoScan.get(ds.chatId);
             if (!cached || cached.length === 0) {
-              await sessionReply(rootId, t('cmd.repo.no_prior_scan', undefined, loc));
+              await wtReply(t('cmd.repo.no_prior_scan', undefined, loc));
               break;
             }
             const repoIndex = parseInt(targetArg!, 10);
             if (repoIndex < 1 || repoIndex > cached.length) {
-              await sessionReply(rootId, t('cmd.repo.index_out_of_range', { max: cached.length }, loc));
+              await wtReply(t('cmd.repo.index_out_of_range', { max: cached.length }, loc));
               break;
             }
             repoPath = cached[repoIndex - 1]!.path;
           } else {
             const resolved = resolveRepoSelection(targetArg!, getProjectScanDirs(ds));
             if (!resolved) {
-              await sessionReply(rootId, t('cmd.repo.path_not_found', { arg: targetArg! }, loc));
+              await wtReply(t('cmd.repo.path_not_found', { arg: targetArg! }, loc));
               break;
             }
             repoPath = resolved.path;
           }
           if (ds.worktreeCreating || ds.pendingRepoCommitInFlight) {
-            await sessionReply(rootId, t('cmd.repo.worktree_in_progress', undefined, loc));
+            await wtReply(t('cmd.repo.worktree_in_progress', undefined, loc));
             break;
           }
           ds.worktreeCreating = true;
@@ -5066,7 +5098,7 @@ export async function handleCommand(
           // releasing it right after `git` would let a second `/repo wt` start
           // while this one is still replying/committing.
           try {
-            await sessionReply(rootId, t('cmd.repo.worktree_creating', { repo: repoPath }, loc));
+            await wtReply(t('cmd.repo.worktree_creating', { repo: repoPath }, loc), repoPath);
             let creation;
             try {
               const slug = branchArg ? undefined : await worktreeSlugFromContextAI(ds!.session.title, ds!.pendingPrompt);
@@ -5076,12 +5108,12 @@ export async function handleCommand(
               });
               await recordCreatedWorktree(ds.larkAppId, creation);
             } catch (e) {
-              await sessionReply(rootId, t('cmd.repo.worktree_failed', { error: e instanceof Error ? e.message : String(e) }, loc));
+              await wtReply(t('cmd.repo.worktree_failed', { error: e instanceof Error ? e.message : String(e) }, loc), ...attachedWorktreePaths(e), repoPath);
               break;
             }
             if (wtSessionChanged()) {
               logger.info(`[${logTag}] Worktree ${creation.path} created but session changed mid-flight — not switching`);
-              await sessionReply(rootId, t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, loc));
+              await wtReply(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, loc), creation.path);
               break;
             }
             const botCfg = getBot(ds.larkAppId).config;
@@ -5097,18 +5129,18 @@ export async function handleCommand(
               } catch (e) {
                 const errMsg = e instanceof Error ? e.message : String(e);
                 logger.warn(`[${logTag}] riff worktree branch push failed (${creation.branch}): ${errMsg}`);
-                await sessionReply(rootId, t('card.repo.riff_worktree_push_failed', { branch: creation.branch, error: errMsg }, loc));
+                await wtReply(t('card.repo.riff_worktree_push_failed', { branch: creation.branch, error: errMsg }, loc), creation.path, ...attachedWorktreePaths(e));
               }
             }
-            await sessionReply(rootId, t('cmd.repo.worktree_created', {
+            await wtReply(t('cmd.repo.worktree_created', {
               path: creation.path, branch: creation.branch, base: creation.baseRef,
-            }, loc));
+            }, loc), creation.path);
             // The reply above awaited a Lark round-trip — a plain selection
             // (not gated by worktreeCreating) can land in that window. Re-check
             // right before committing. Mirror of the card-side double guard.
             if (wtSessionChanged()) {
               logger.info(`[${logTag}] Worktree ${creation.path} created but session changed during reply — not switching`);
-              await sessionReply(rootId, t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, loc));
+              await wtReply(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, loc), creation.path);
               break;
             }
             try {
@@ -5117,7 +5149,7 @@ export async function handleCommand(
               // The worktree DOES exist — only the switch failed. Don't report
               // it as a creation failure, or a retry trips over "already exists".
               logger.warn(`[${logTag}] Worktree ${creation.path} created but switching failed: ${e instanceof Error ? e.message : e}`);
-              await sessionReply(rootId, t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, loc));
+              await wtReply(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, loc), creation.path);
             }
           } finally {
             ds.worktreeCreating = false;
@@ -5186,14 +5218,14 @@ export async function handleCommand(
           // so the user can recover with `/repo <valid-path>` (no card here).
           const invalidDirs = invalidConfiguredWorkingDirs(ds, ds.larkAppId ?? larkAppId);
           if (invalidDirs.length > 0) {
-            await sessionReply(rootId, t('cmd.repo.working_dir_not_exist', { dirs: invalidDirs.map(d => `\`${d}\``).join(', ') }, loc));
+            await sessionReply(rootId, scrubRepoText(t('cmd.repo.working_dir_not_exist', { dirs: invalidDirs.map(d => `\`${d}\``).join(', ') }, loc), ...invalidDirs));
             break;
           }
           const cwd = getSessionWorkingDir(ds);
           // bare /repo is the text twin of skip_repo: launch in the default
           // cwd without pinning it (forkPendingCli does not write workingDir).
           // Confirmation + card withdraw run under the claim inside forkPendingCli.
-          await forkPendingCli(t('cmd.skip.opened', { cwd }, loc));
+          await forkPendingCli(scrubRepoText(t('cmd.skip.opened', { cwd }, loc), cwd));
           logger.info(`[${logTag}] Bare /repo while pending → launch in workingDir ${cwd}`);
           break;
         }
@@ -5214,12 +5246,12 @@ export async function handleCommand(
             }, { force: true });
             break;
           }
-          await sessionReply(rootId, t('cmd.repo.working_dir_not_exist', { dirs: invalidDirs.map(d => `\`${d}\``).join(', ') }, loc));
+          await sessionReply(rootId, scrubRepoText(t('cmd.repo.working_dir_not_exist', { dirs: invalidDirs.map(d => `\`${d}\``).join(', ') }, loc)));
           break;
         }
         const validDirs = scanDirs.filter(d => existsSync(d));
         if (validDirs.length === 0) {
-          await sessionReply(rootId, t('cmd.repo.scan_dir_not_exist', { dirs: scanDirs.join(', ') }, loc));
+          await sessionReply(rootId, scrubRepoText(t('cmd.repo.scan_dir_not_exist', { dirs: scanDirs.join(', ') }, loc), ...scanDirs));
           break;
         }
         let scanBudgetHit = false;

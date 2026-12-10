@@ -993,8 +993,12 @@ export const messages: Record<string, string> = {
   // session start (shared by interactive new topic / dashboard create / webhook).
   'worktree.auto_creating': '🌿 Creating an isolated worktree for this session (includes a git fetch, may take a few seconds)…',
   'worktree.auto_created': '🌿 Auto-created an isolated worktree for this session: `{path}`\nBranch `{branch}`, based on `{base}`. Your default directory is untouched.',
+  // #4961: hideLocalAddresses + group/non-admin audience: branch/base only, no host paths.
+  'worktree.auto_created_safe': '🌿 Auto-created an isolated worktree for this session\nBranch `{branch}`, based on `{base}`. Your default directory is untouched.',
   'worktree.auto_fallback': '⚠️ Could not create a worktree in the default directory `{dir}` ({error}); fell back to starting the session directly in the default directory.',
+  'worktree.auto_fallback_safe': '⚠️ Could not create a worktree in the default directory ({error}); fell back to starting the session directly in the default directory.',
   'worktree.auto_fail_closed': '⛔ File sandbox is enabled, but an isolated worktree could not be created in the default directory `{dir}` ({error}). To keep the agent\'s writes out of the real directory, this session was not started. Configure the default directory as a git repository and start again, or use /repo to pick a working directory manually.',
+  'worktree.auto_fail_closed_safe': '⛔ File sandbox is enabled, but an isolated worktree could not be created for the default directory ({error}). To keep the agent\'s writes out of the real directory, this session was not started. Configure the default directory as a git repository and start again, or use /repo to pick a working directory manually.',
   'worktree.err_not_git': 'default directory is not a git repository (or could not be confirmed)',
   'cmd.skip.opened': '▶️ Session started (working dir: {cwd})',
   'cmd.status.running': 'running',
@@ -1376,6 +1380,7 @@ export const messages: Record<string, string> = {
   'card.config.sec.runtime': '🧠 Runtime',
   'card.config.sec.card': '🎴 Card behavior',
   'card.config.sec.autostart': '🚀 Auto-start',
+  'card.config.sec.worktree': '🌿 Workspace / Worktree',
   'card.config.sec.security': '🔒 Security & grants',
   'card.config.quota_off': 'Default: grant card 3 / Oncall unmetered',
   'card.config.quota_value': 'Current: {quota} messages per person on grant cards (Oncall unmetered)',
@@ -1415,6 +1420,7 @@ export const messages: Record<string, string> = {
   'config.label.foldBackgroundUpdates': 'Fold background waiting updates',
   'config.label.autoStartOnGroupJoin': 'Auto-start on join',
   'config.label.autoStartOnNewTopic': 'Auto-start on new topic',
+  'config.label.defaultWorkingDirAutoWorktreeNotify': 'Auto-worktree progress notices',
   'config.label.chatManagerEnabled': 'Group manager (default responder)',
   'config.label.disableCliBypass': 'Disable bypass · safer',
   'config.label.restrictGrantCommands': 'Grantees chat-only',

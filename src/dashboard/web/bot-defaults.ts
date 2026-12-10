@@ -396,7 +396,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.wecom.core.p2pOpen', 'botDefaults.wecom.core.autoGrantRequestCards',
       'botDefaults.wecom.core.grantRequestToOwnerDm', 'botDefaults.wecom.core.grantDefaultDuration',
       'botDefaults.wecom.core.messageQuotaDefaultLimit', 'botDefaults.wecom.core.trustSameOwnerBots',
-      'botDefaults.wecom.core.botToBotSameDir',
+      'botDefaults.wecom.core.botToBotSameDir', 'botDefaults.wecom.core.botToBotMention',
     ],
   },
   {

@@ -181,6 +181,7 @@ import { recoverAsyncCompletion, resolveAsyncCompletionSession } from './async-c
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { projectCoreOnlyProgress } from './core-only-progress.js';
 import { resolveAsyncTriggerState, decideAsyncOwnership } from '../services/async-trigger-state.js';
+import { executionCapacityTerminalForTurn } from '../services/execution-capacity.js';
 import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
@@ -9234,6 +9235,11 @@ function buildAsyncTriggerLookupResponse(
     }
   }
 
+  const capacityTurnId = memTriggerId ?? persisted?.triggerId;
+  const hasTerminalResult = [memResult, persisted?.result].some(result => result && result.status !== 'pending');
+  const capacityTerminal = cachedLarkAppId && capacityTurnId && stored?.executionCapacity && !hasTerminalResult
+    && (memResult?.status === 'pending' || persisted?.result.status === 'pending')
+    ? executionCapacityTerminalForTurn(cachedLarkAppId, sessionId, capacityTurnId) : undefined;
   const resolved = resolveAsyncTriggerState({
     sessionId,
     liveActive: !!ds,
@@ -9256,6 +9262,7 @@ function buildAsyncTriggerLookupResponse(
     storedStatus: stored ? (stored.status === 'closed' ? 'closed' : 'open') : undefined,
     closedAt: stored?.closedAt,
     requestedTriggerId: triggerId,
+    capacityTerminal,
   });
 
   // Form C: attach the read-only web-terminal URL ONLY in core-only mode, and
@@ -9550,6 +9557,41 @@ function findHeadlessRecordForThisDaemon(idOrSessionId: string): HeadlessSession
   if (!record || record.larkAppId !== cachedLarkAppId) return null;
   return record;
 }
+
+// bugfix-bot: the supervisor probes liveness (any HTTP answer proves the event
+// loop turns) and hands grouped incidents to the selected bot's daemon. Same
+// signed host-only boundary as headless invocations; the handler DMs only the
+// bot owner and runs diagnosis through a separate core-only bot, so this
+// bot's own turn admission is never consumed.
+let bugfixIncidentHandler: import('../services/bugfix-bot/daemon-handler.js').BugfixIncidentHandler | null = null;
+async function getBugfixIncidentHandler() {
+  if (bugfixIncidentHandler) return bugfixIncidentHandler;
+  const { BugfixIncidentHandler } = await import('../services/bugfix-bot/daemon-handler.js');
+  const { ipcInvocationBackend } = await import('../services/model-proxy/backend.js');
+  bugfixIncidentHandler = new BugfixIncidentHandler({
+    selfAppId: () => cachedLarkAppId ?? undefined,
+    readConfig: () => readGlobalConfig().bugfixBot,
+    ownerOpenId: appId => getOwnerOpenId(appId),
+    sendDm: async (appId, openId, text, uuid) => { await sendUserMessage(appId, openId, text, 'text', uuid); },
+    invocationBackend: botAppId => ipcInvocationBackend(botAppId, config.session.dataDir),
+    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    log: message => logger.info(message),
+  });
+  return bugfixIncidentHandler;
+}
+ipcRoute('GET', '/api/bugfix/ping', async (req, res) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+  return jsonRes(res, 200, { ok: true, larkAppId: cachedLarkAppId ?? null });
+});
+ipcRoute('POST', '/api/bugfix/incidents', async (req, res) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+  if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'bot_not_found' });
+  let body: unknown;
+  try { body = await readJsonBody(req, 64 * 1024); } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_json' }); }
+  const handler = await getBugfixIncidentHandler();
+  const result = await handler.accept(body);
+  return jsonRes(res, result.status, result.body);
+});
 
 // Uses the same signed host-CLI IPC boundary and bot admission gate as headless.
 ipcRoute('GET', '/api/headless/invocations/capabilities', async (req, res) => {
@@ -14557,6 +14599,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     envelopeInjection: 'auto',
     triggerUserAuth,
     larkToolBinding: getBot(cachedLarkAppId).config.larkToolBinding !== false,
+    larkBotDocumentDelivery: getBot(cachedLarkAppId).config.larkBotDocumentDelivery === true,
     larkUserOwnerFallback: getBot(cachedLarkAppId).config.larkUserOwnerFallback !== false,
     autoAvoidApproval: getBot(cachedLarkAppId).config.autoAvoidApproval !== false,
     topicUnavailablePolicy: getBot(cachedLarkAppId).config.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
@@ -16615,6 +16658,10 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
         ...(result.ok ? {} : { error: 'oauth_exchange_failed' }),
       });
     }
+    if (action === 'retry-result-delivery') {
+      runtime.retryResultDelivery(owner);
+      return jsonRes(res, 202, { ok: true, ...runtime.status(owner) });
+    }
     if (action === 'run') {
       if (typeof body.key !== 'string' || !/^[a-zA-Z0-9_-]{16,80}$/.test(body.key)) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_idempotency_key' });
@@ -16658,7 +16705,7 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   }
 }
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
-for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill']) {
+for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill', 'retry-result-delivery']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));
 }
 

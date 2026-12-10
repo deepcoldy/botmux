@@ -117,10 +117,14 @@ async function main(): Promise<void> {
   });
 
   let shuttingDown = false;
+  // Started only after this process wins fleet ownership (below); stopped
+  // first on shutdown so no incident is dispatched to a daemon being killed.
+  let bugfixWatcher: { stop(): Promise<void> } | null = null;
   const shutdown = async (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`[supervisor] ${sig} → stopping fleet`);
+    await bugfixWatcher?.stop().catch(() => undefined);
     await supervisor.stopAll();
     process.exit(0);
   };
@@ -176,6 +180,11 @@ async function main(): Promise<void> {
     // supervising; this duplicate has spawned nothing and simply leaves.
     process.exit(0);
   }
+  // Topic search disabled: remove a real (non-symlink) index directory. This must
+  // stay synchronous immediately after start() and BEFORE any await below: the
+  // integration test sends SIGTERM as soon as the dashboard is online, and an
+  // await here previously let the shutdown handler exit before the cleanup ran,
+  // leaving the directory behind (quota-fallback-process).
   if (process.env.BOTMUX_TOPIC_SEARCH === '0') {
     const directory = join(resolveBotmuxDataDir(), 'topic-search');
     try {
@@ -185,6 +194,18 @@ async function main(): Promise<void> {
       }
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) logger.warn(`[supervisor] topic-index cleanup failed: ${String(error)}`);
+    }
+  }
+  // Backend bugfix watcher (dormant unless `bugfixBot` is enabled in global
+  // config). Never allowed to take the supervisor down with it.
+  if (process.env.BOTMUX_BUGFIX_BOT !== '0') {
+    try {
+      const { startSupervisorBugfixWatcher } = await import('./services/bugfix-bot/supervisor.js');
+      const watcher = await startSupervisorBugfixWatcher({ logDir: fleetLogDir(), dataDir: resolveBotmuxDataDir(), log });
+      if (shuttingDown) await watcher.stop();
+      else bugfixWatcher = watcher;
+    } catch (error) {
+      logger.warn(`[supervisor] [bugfix-bot] watcher not started: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   // Keep the process alive supervising; children + timers hold the event loop.

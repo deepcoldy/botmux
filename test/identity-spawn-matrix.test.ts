@@ -37,6 +37,7 @@
  *     non-empty-env short-circuit this resolved to off, also "proven", so the
  *     regression was invisible without an explicit cell)
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import {
@@ -47,7 +48,7 @@ import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
-import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
+import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { resolveLocalSandboxMode } from '../src/adapters/backend/sandbox.js';
 import { resolveSpawnNetworkShape } from '../src/adapters/cli/sandbox-mode.js';
 import { resolveIdentityStorageModel } from '../src/core/lark-tool-binding.js';
@@ -70,7 +71,7 @@ const USRMERGE = ['/bin', '/lib', '/lib64', '/sbin', '/lib32', '/libx32'];
 
 function bwrapUsable(): boolean {
   if (process.platform !== 'linux') return false;
-  const probe = spawnSync('bwrap', [
+  const probe = spawnSync(hostBwrap(), [
     '--unshare-user', '--die-with-parent',
     '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
     '--ro-bind', '/usr', '/usr',
@@ -134,7 +135,7 @@ function compileCellBwrap(root: string, netEnabled: boolean): string[] {
     if (r.access !== 'deny') continue;
     try { if (statSync(r.path).isFile()) filePaths.add(r.path); } catch { /* */ }
   }
-  const compiled = compileToBwrap(policy, {
+  const compiled = compileHostBwrap(policy, {
     symlinks, emptyDir, emptiesDir, filePaths, chdir: join(root, 'proj'),
   });
   chmodSync(emptyDir, 0o000);
@@ -150,7 +151,7 @@ function compileCellBwrap(root: string, netEnabled: boolean): string[] {
 function loopbackReachable(port: number, bwrapArgs: string[] | null): boolean {
   const script = `exec 3<>/dev/tcp/127.0.0.1/${port} && echo REACHED || echo REFUSED`;
   const r = bwrapArgs
-    ? spawnSync('bwrap', [...bwrapArgs, '/bin/bash', '-c', script], { timeout: 10_000, encoding: 'utf8' })
+    ? spawnSync(...hostBwrapLaunch([...bwrapArgs, '/bin/bash', '-c', script]), { timeout: 10_000, encoding: 'utf8' })
     : spawnSync('/bin/bash', ['-c', script], { timeout: 10_000, encoding: 'utf8' });
   return (r.stdout ?? '').includes('REACHED');
 }
