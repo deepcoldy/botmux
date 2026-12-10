@@ -365,18 +365,30 @@ export class ProtectedResultStore {
       && record.acknowledgedTurns.includes(turnId) && record.context.responseKind !== 'auxiliary'
       && record.status !== 'aborted'));
   }
+  /** One consistent snapshot for callers whose settlement depends on both
+   * completed and uncertain state (a writer may commit between separate reads). */
+  finalDeliveryStatus(appId: string, sessionId: string, turnId: string): {
+    completed: string[] | undefined;
+    uncertain: boolean;
+  } {
+    let completed: string[] | undefined;
+    let uncertain = false;
+    for (const record of this.indices().flatMap(index => Object.values(index.deliveries))) {
+      if (record.context.appId !== appId || record.context.sessionId !== sessionId
+        || !record.acknowledgedTurns.includes(turnId) || record.context.responseKind === 'auxiliary') continue;
+      if (!completed && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary')) {
+        completed = [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
+          .map(message => message.messageId);
+      }
+      if (['pending', 'unknown'].includes(record.status)) uncertain = true;
+    }
+    return { completed, uncertain };
+  }
   completedFinal(appId: string, sessionId: string, turnId: string): string[] | undefined {
-    const record = this.indices().flatMap(index => Object.values(index.deliveries)).find(record =>
-      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
-      && record.context.responseKind !== 'auxiliary'
-      && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary'));
-    return record ? [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
-      .map(message => message.messageId) : undefined;
+    return this.finalDeliveryStatus(appId, sessionId, turnId).completed;
   }
   hasUncertainFinal(appId: string, sessionId: string, turnId: string): boolean {
-    return this.indices().some(index => Object.values(index.deliveries).some(record =>
-      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
-      && record.context.responseKind !== 'auxiliary' && ['pending', 'unknown'].includes(record.status)));
+    return this.finalDeliveryStatus(appId, sessionId, turnId).uncertain;
   }
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });
