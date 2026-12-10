@@ -68,6 +68,7 @@ import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
+import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
 import type { PricingOverrides } from './services/model-pricing.js';
@@ -2825,6 +2826,11 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 校验与稀疏存储见 core/task-routing/model.ts 的 normalizeBotTaskRoutingConfig。
    */
   taskRouting?: BotTaskRoutingConfig;
+  /**
+   * Super-Agent（全局单入口路由 + 订阅直通 + Handback）配置。默认关闭（未配置或不设 `enabled: true`
+   * 时零行为变化）。校验与归一化见 core/superagent/model.ts 的 normalizeSuperAgentConfig。
+   */
+  superAgent?: SuperAgentConfig;
   /** Chat IDs excluded from group-join and new-topic auto-start (explicit requests still work). */
   autoStartExcludedChats?: string[];
   /** Bot-wide default listener. It applies to every joined group without an override. */
@@ -5696,6 +5702,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 非法的 taskRouting 配置按关处理（不阻断 bot 启动）；写入路径已校验。
       taskRouting: (() => {
         const parsed = normalizeBotTaskRoutingConfig(entry.taskRouting);
+        return parsed.ok ? parsed.value ?? undefined : undefined;
+      })(),
+      // 非法的 superAgent 配置按关处理（不阻断 bot 启动）；写入路径已校验。
+      superAgent: (() => {
+        const parsed = normalizeSuperAgentConfig(entry.superAgent);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
       autoStartExcludedChats: Array.isArray(entry.autoStartExcludedChats) ? entry.autoStartExcludedChats.filter((id: unknown): id is string => typeof id === 'string') : undefined,

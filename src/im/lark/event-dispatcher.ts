@@ -6391,8 +6391,10 @@ async function decideRoutingWithSource(
   // 显式 'group'（会话群模式）与 thread 同形路由——每条顶层 DM 都是新锚点，随后由
   // handleNewTopic 的会话群出生流程把会话改道进新建的专属群。群聊不受影响。
   {
-    const p2pModeForRouting = getBot(larkAppId)?.config?.p2pMode;
-    if (chatType === 'p2p' && p2pModeForRouting !== 'thread' && p2pModeForRouting !== 'group') {
+    const botCfgForRouting = getBot(larkAppId)?.config;
+    const p2pModeForRouting = botCfgForRouting?.p2pMode;
+    const superAgentDm = botCfgForRouting?.superAgent?.enabled === true && botCfgForRouting.superAgent.includeDm !== false;
+    if (chatType === 'p2p' && (superAgentDm || (p2pModeForRouting !== 'thread' && p2pModeForRouting !== 'group'))) {
       return { scope: 'chat', anchor: chatId, source: 'p2p' };
     }
   }

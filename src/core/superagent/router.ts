@@ -1,0 +1,342 @@
+/**
+ * Super-Agent 纯路由判定引擎与上下文渲染器（无 I/O）。
+ *
+ * 负责将每条入站消息分成两类路径：
+ *   1. Fast Path（Pass-Through，0 Router LLM 成本）：
+ *      - F1 显式工单标签（`#T-12 ...`）
+ *      - F2 引用回复全局回执锚点（`parentId` / `rootId` 命中 `anchor_msg` 订阅）
+ *      - F3 已订阅的外部/子线程直通（`rootId` 命中 `thread` 订阅，排除 Worker 自身所在线程避免自回环）
+ *      - F4 可选单活跃工单粘性窗口（默认关闭，仅显式配置 `stickySingleActiveWindowMs > 0` 生效）
+ *   2. Slow Path（Router Eval）：
+ *      - 全局入口面上无确定性命中 → 交给常驻全局 Router 语义裁决，并按 Inline vs Spill 注入最近活跃 Ticket 摘要表。
+ */
+import {
+  SUPERAGENT_LIMITS,
+  isGlobalRouterSurface,
+  isTicketActiveStatus,
+  isTicketBoundToWorker,
+  parseExplicitTicketTag,
+  type SuperAgentConfig,
+  type SuperAgentRoutingEvent,
+  type SuperAgentRoutingPath,
+  type SuperAgentTicket,
+} from './model.js';
+
+export interface SuperAgentInboundMessage {
+  routerAppId: string;
+  chatId: string;
+  chatType: 'group' | 'p2p';
+  messageId: string;
+  rootId?: string;
+  parentId?: string;
+  text: string;
+  senderOpenId?: string;
+  senderName?: string;
+  isSlashCommand: boolean;
+  /** 已经由 Super-Agent 转发/合成的内部回合标记，防止重入死循环。 */
+  isSuperAgentSynthetic?: boolean;
+  now?: number;
+}
+
+export interface SuperAgentRouteLookup {
+  getRoutingEvent(routerAppId: string, sourceMessageId: string): SuperAgentRoutingEvent | undefined;
+  getTicket(routerAppId: string, ticketId: string): SuperAgentTicket | undefined;
+  findTicketsBySubscription(
+    routerAppId: string,
+    kind: 'thread' | 'anchor_msg' | 'external',
+    chatId: string,
+    refId: string,
+  ): SuperAgentTicket[];
+  listActiveTickets(routerAppId: string, limit: number): SuperAgentTicket[];
+}
+
+export type SuperAgentPassthroughReason =
+  | 'explicit_tag'
+  | 'quote_anchor'
+  | 'subscribed_thread'
+  | 'sticky_single_active';
+
+export type SuperAgentRouteDecision =
+  | { kind: 'disabled' }
+  | { kind: 'bypass_command' }
+  | { kind: 'bypass_synthetic' }
+  | { kind: 'not_surface' }
+  | { kind: 'duplicate'; event: SuperAgentRoutingEvent }
+  | {
+      kind: 'passthrough';
+      reason: SuperAgentPassthroughReason;
+      path: SuperAgentRoutingPath;
+      tickets: SuperAgentTicket[];
+      strippedText: string;
+    }
+  | {
+      kind: 'router_eval';
+      activeTickets: SuperAgentTicket[];
+    };
+
+function isSameWorkerThread(
+  ticket: SuperAgentTicket,
+  routerAppId: string,
+  chatId: string,
+  rootId: string | undefined,
+): boolean {
+  if (!rootId) return false;
+  return (
+    (ticket.workerAppId ?? routerAppId) === routerAppId
+    && ticket.workerChatId === chatId
+    && ticket.workerThreadRoot === rootId
+  );
+}
+
+/**
+ * 纯函数：决定一条入站消息走哪条 Super-Agent 路径。
+ */
+export function decideSuperAgentInboundRoute(input: {
+  config: SuperAgentConfig | undefined;
+  message: SuperAgentInboundMessage;
+  lookup: SuperAgentRouteLookup;
+}): SuperAgentRouteDecision {
+  const { config, message, lookup } = input;
+  if (config?.enabled !== true) return { kind: 'disabled' };
+  if (message.isSuperAgentSynthetic) return { kind: 'bypass_synthetic' };
+  if (message.isSlashCommand) return { kind: 'bypass_command' };
+
+  const existing = lookup.getRoutingEvent(message.routerAppId, message.messageId);
+  if (existing && existing.status !== 'failed') {
+    return { kind: 'duplicate', event: existing };
+  }
+
+  const onGlobalSurface = isGlobalRouterSurface(config, message.chatId, message.chatType);
+
+  // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效，避免干扰普通子群讨论）
+  if (onGlobalSurface) {
+    const tagged = parseExplicitTicketTag(message.text);
+    if (tagged) {
+      const ticket = lookup.getTicket(message.routerAppId, tagged.ticketId);
+      if (ticket && isTicketActiveStatus(ticket.status) && isTicketBoundToWorker(ticket)) {
+        return {
+          kind: 'passthrough',
+          reason: 'explicit_tag',
+          path: 'passthrough_tag',
+          tickets: [ticket],
+          strippedText: tagged.strippedText,
+        };
+      }
+    }
+  }
+
+  // F2: 引用回复全局回执锚点（`parentId` 优先，其次 `rootId`）→ 0 模型成本直通对应子 Thread
+  if (onGlobalSurface) {
+    const anchorCandidates = [message.parentId, message.rootId].filter(
+      (id): id is string => typeof id === 'string' && id.length > 0,
+    );
+    const seen = new Set<string>();
+    for (const refId of anchorCandidates) {
+      if (seen.has(refId)) continue;
+      seen.add(refId);
+      const matched = lookup
+        .findTicketsBySubscription(message.routerAppId, 'anchor_msg', message.chatId, refId)
+        .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId));
+      if (matched.length > 0) {
+        return {
+          kind: 'passthrough',
+          reason: 'quote_anchor',
+          path: 'passthrough_quote',
+          tickets: matched,
+          strippedText: message.text.trim(),
+        };
+      }
+    }
+  }
+
+  // F3: 外部/关联 Thread 订阅直通（当该消息不是直接发在 Worker 自身线程内时转发）
+  if (message.rootId) {
+    const subscribed = lookup
+      .findTicketsBySubscription(message.routerAppId, 'thread', message.chatId, message.rootId)
+      .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId));
+    if (subscribed.length > 0) {
+      return {
+        kind: 'passthrough',
+        reason: 'subscribed_thread',
+        path: 'passthrough_thread',
+        tickets: subscribed,
+        strippedText: message.text.trim(),
+      };
+    }
+  }
+
+  if (!onGlobalSurface) return { kind: 'not_surface' };
+
+  const inlineLimit = config.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets;
+  const activeTickets = lookup.listActiveTickets(message.routerAppId, inlineLimit);
+
+  // F4: 可选单活跃工单粘性窗口（默认 0 关闭）
+  const stickyWindowMs = config.stickySingleActiveWindowMs ?? 0;
+  if (stickyWindowMs > 0 && activeTickets.length === 1) {
+    const only = activeTickets[0];
+    const now = message.now ?? Date.now();
+    if (isTicketBoundToWorker(only) && now - only.lastRoutedAt <= stickyWindowMs) {
+      return {
+        kind: 'passthrough',
+        reason: 'sticky_single_active',
+        path: 'passthrough_sticky',
+        tickets: [only],
+        strippedText: message.text.trim(),
+      };
+    }
+  }
+
+  // Slow Path: 全局 Router 语义裁决
+  return { kind: 'router_eval', activeTickets };
+}
+
+function escapeInline(text: string): string {
+  return text.replace(/[\r\n|]+/g, ' ').trim();
+}
+
+/**
+ * 渲染注入给「全局 Router 会话」的轻量控制面上下文（Inline vs Spill）。
+ * 仅展示最近活跃 Ticket 摘要表与路由命令；详情按需通过 `botmux superagent show <T-N>` 拉取。
+ */
+export function renderSuperAgentRouterContextBlock(input: {
+  activeTickets: readonly SuperAgentTicket[];
+  config: SuperAgentConfig;
+  currentChatId: string;
+}): string {
+  const { activeTickets, config, currentChatId } = input;
+  const lines: string[] = [
+    '<botmux_superagent_router>',
+    '你是当前用户的全局 Super-Agent 路由中枢（Control Plane）。职责是理解意图、维护全局任务脉络、将具体执行路由到隔离的子订阅 Agent Thread，而不是在当前全局会话里亲自执行长耗时代码修改或阻塞任务。',
+    '',
+    '路由原则：',
+    '1. 属于已有活跃工单的追问/补充 → 执行 `botmux superagent route --ticket <T-N> --message "<转发内容>"` 直投到对应子 Thread。',
+    '2. 新的独立任务（开发/排查/调研/长操作） → 执行 `botmux superagent route --new --title "<短标题>" --brief "<清晰目标与上下文>"` 自动创建工单并拉起隔离的子 Agent Thread（宿主会同步登记订阅并在当前入口回贴带锚点的任务回执）。',
+    '3. 极轻量的元问题（查当前有哪些任务、简单问答）可直接回复；不要把多任务混在当前全局会话里写代码。',
+    '4. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
+    '5. 查看更多命令与工单详情：`botmux superagent list` / `botmux superagent show <T-N>` / `botmux superagent close <T-N>` / `botmux superagent guide`。',
+  ];
+
+  if (config.defaultWorkerChatId) {
+    lines.push(`默认子 Thread 承载群：${config.defaultWorkerChatId}（当前全局入口：${currentChatId}）。`);
+  }
+  if (config.defaultWorkerAppId) {
+    lines.push(`默认执行 Worker Bot：${config.defaultWorkerAppId}。`);
+  }
+  if (config.routerPrompt) {
+    lines.push('', '用户附加路由规则：', config.routerPrompt);
+  }
+
+  lines.push('');
+  if (activeTickets.length === 0) {
+    lines.push('当前活跃子工单：（暂无）');
+  } else {
+    lines.push(`当前活跃子工单（共 ${activeTickets.length} 条，按最近活跃排序）：`);
+    lines.push('| 工单 | 状态 | 标题 | Worker Thread | 最近摘要 |');
+    lines.push('|---|---|---|---|---|');
+    for (const t of activeTickets) {
+      const workerRef = t.workerThreadRoot
+        ? `${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`
+        : '未绑定';
+      const summary = t.summary ? escapeInline(t.summary).slice(0, 80) : '-';
+      lines.push(`| ${t.ticketId} | ${t.status} | ${escapeInline(t.title)} | ${workerRef} | ${summary} |`);
+    }
+  }
+  lines.push('</botmux_superagent_router>');
+  return lines.join('\n');
+}
+
+/**
+ * 渲染注入给「子订阅 Worker Thread 会话」的协作协议块：
+ * 让 Worker 知道自己承载的 Ticket，何时通过 `relay` 回传全局入口，何时通过 `handback` 退回 Router。
+ */
+export function renderSuperAgentWorkerContextBlock(ticket: SuperAgentTicket): string {
+  return [
+    '<botmux_superagent_worker>',
+    `当前子线程已绑定全局 Super-Agent 工单 **${ticket.ticketId}**（标题：${escapeInline(ticket.title)}，来源全局入口：${ticket.originChatId}）。`,
+    '- 阶段关键结果、最终交付或需要用户拍板时，请执行：',
+    `  \`botmux superagent relay --ticket ${ticket.ticketId} --status completed|blocked|in_progress "<给用户的精炼进展或结论>"\``,
+    '  （宿主会自动回传到全局入口并登记消息锚点，用户引用该消息即可直通回本线程。）',
+    '- 若收到一条程序直通进来的用户消息，经判断**明显不属于本工单范围**，请不要硬做，执行：',
+    `  \`botmux superagent handback --ticket ${ticket.ticketId} --reason "<越界原因>" --message "<原消息>"\``,
+    '  交由全局 Router 重新分派。',
+    '</botmux_superagent_worker>',
+  ].join('\n');
+}
+
+/** 构造经 Fast Path 直通投递进 Worker Thread 的消息包装。 */
+export function formatPassthroughWorkerPrompt(input: {
+  ticket: SuperAgentTicket;
+  reason: SuperAgentPassthroughReason;
+  senderName?: string;
+  senderOpenId?: string;
+  sourceChatId: string;
+  sourceMessageId: string;
+  text: string;
+}): string {
+  const who = input.senderName
+    ? `${input.senderName}${input.senderOpenId ? ` (${input.senderOpenId})` : ''}`
+    : (input.senderOpenId ?? '用户');
+  const reasonLabel: Record<SuperAgentPassthroughReason, string> = {
+    explicit_tag: '显式工单标签直通',
+    quote_anchor: '引用全局回执直通',
+    subscribed_thread: '订阅线程直通',
+    sticky_single_active: '单活跃工单粘性直通',
+  };
+  return [
+    `[Super-Agent 直通消息 | 工单 ${input.ticket.ticketId} | 路径：${reasonLabel[input.reason]}]`,
+    `发送人：${who} | 来源会话：${input.sourceChatId} | 消息ID：${input.sourceMessageId}`,
+    '',
+    input.text,
+    '',
+    `（如该消息超出 ${input.ticket.ticketId} 范围，请运行 \`botmux superagent handback --ticket ${input.ticket.ticketId} --source-message-id ${input.sourceMessageId} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${input.ticket.ticketId} --status completed "<结论>"\` 回传全局入口。）`,
+  ].join('\n');
+}
+
+/** 构造 Worker Handback 退回给全局 Router 的提示正文。 */
+export function formatHandbackRouterPrompt(input: {
+  ticket: SuperAgentTicket;
+  reason: string;
+  originalMessage: string;
+  sourceMessageId: string;
+  activeTickets: readonly SuperAgentTicket[];
+}): string {
+  const lines = [
+    `[Super-Agent Handback 退回重路由 | 原工单 ${input.ticket.ticketId}（${escapeInline(input.ticket.title)}）]`,
+    `来源消息 ID：${input.sourceMessageId}`,
+    `Worker 退回原因：${input.reason}`,
+    '',
+    '用户原始消息：',
+    input.originalMessage,
+    '',
+    '请根据当前活跃工单重新决策：调用 `botmux superagent route --ticket <其他T-N> --message ...` 改派，或 `botmux superagent route --new --title ... --brief ...` 新建子工单，或直接答复用户。',
+  ];
+  if (input.activeTickets.length > 0) {
+    lines.push('', '当前活跃工单：');
+    for (const t of input.activeTickets) {
+      lines.push(`- ${t.ticketId} [${t.status}] ${escapeInline(t.title)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export const SUPERAGENT_GUIDE_TEXT = `# botmux Super-Agent 使用指南
+
+Super-Agent 实现「单全局入口 Router + 隔离的子订阅 Agent Thread + 零模型成本引用直通 + Handback 退回重路由」闭环：
+
+## 常用命令（全局 Router 或子 Worker 会话内均可调用）
+- 新建子工单并拉起子 Agent Thread：
+  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+- 将追问路由到已有子工单：
+  botmux superagent route --ticket T-1 --message "<追问正文>"
+- 子 Worker 向全局入口回传进展/结果（自动登记引用直通锚点）：
+  botmux superagent relay --ticket T-1 --status completed|blocked|in_progress "<结论或进展>"
+- 子 Worker 将越界直通消息退回全局 Router 重路由：
+  botmux superagent handback --ticket T-1 --reason "<原因>" --message "<原消息>" [--source-message-id <om_...>] [--unsubscribe]
+- 管理订阅与工单：
+  botmux superagent list [--all]
+  botmux superagent show T-1
+  botmux superagent subscribe --ticket T-1 --kind thread|anchor_msg|external --chat <oc_...> --ref <id>
+  botmux superagent unsubscribe --ticket T-1 --kind thread|anchor_msg|external --chat <oc_...> --ref <id>
+  botmux superagent close T-1 [--summary "<收尾摘要>"]
+  botmux superagent status
+`;

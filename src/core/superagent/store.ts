@@ -1,0 +1,775 @@
+/**
+ * Super-Agent SQLite 持久层（`<dataDir>/superagent.sqlite`）。
+ *
+ * 按 `router_app_id` 分区，支持多 Bot 共用同机 dataDir 而不互相污染：
+ *   - `sa_ticket_seq`：每 Bot 单调自增的工单编号（T-1, T-2, …）
+ *   - `sa_tickets`：业务工单，生命周期与底层 CLI Session 解耦
+ *   - `sa_subscriptions`：Ticket ↔ Thread / AnchorMsg / External 的 N:M 订阅关系
+ *   - `sa_routing_events`：入站消息去重、投递状态与 Handback 计数防环账本
+ *
+ * 复用 `sqlite-compat.ts`（Node 22+ `node:sqlite` 与 Bun `bun:sqlite` 双引擎），
+ * 仅在开启 Super-Agent 的 daemon 首次使用时懒创建文件。
+ */
+import { chmodSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../services/sqlite-compat.js';
+import {
+  SUPERAGENT_LIMITS,
+  isTicketActiveStatus,
+  truncateField,
+  type SuperAgentEventStatus,
+  type SuperAgentRoutingEvent,
+  type SuperAgentRoutingPath,
+  type SuperAgentSubscription,
+  type SuperAgentSubscriptionKind,
+  type SuperAgentTicket,
+  type SuperAgentTicketStatus,
+} from './model.js';
+
+export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
+const SCHEMA_VERSION = 1;
+
+export interface CreateTicketInput {
+  routerAppId: string;
+  title: string;
+  summary?: string;
+  status?: SuperAgentTicketStatus;
+  originChatId: string;
+  originMessageId?: string;
+  ownerOpenId?: string;
+  workerAppId?: string;
+  workerChatId?: string;
+  workerThreadRoot?: string;
+  workerSessionId?: string;
+  workingDir?: string;
+  initialSubscriptions?: Array<{ kind: SuperAgentSubscriptionKind; chatId: string; refId: string }>;
+  now?: number;
+}
+
+export interface UpdateTicketInput {
+  title?: string;
+  summary?: string;
+  status?: SuperAgentTicketStatus;
+  workerAppId?: string;
+  workerChatId?: string;
+  workerThreadRoot?: string;
+  workerSessionId?: string;
+  workingDir?: string;
+  lastRoutedAt?: number;
+  now?: number;
+}
+
+export interface ClaimRoutingEventInput {
+  routerAppId: string;
+  sourceChatId: string;
+  sourceMessageId: string;
+  parentMessageId?: string;
+  rootMessageId?: string;
+  path: SuperAgentRoutingPath;
+  ticketId?: string;
+  targetAppId?: string;
+  targetChatId?: string;
+  targetThreadRoot?: string;
+  detail?: string;
+  now?: number;
+}
+
+export type ClaimRoutingEventResult =
+  | { claimed: true; reclaimed: boolean; event: SuperAgentRoutingEvent }
+  | { claimed: false; existing: SuperAgentRoutingEvent };
+
+export type RecordHandbackResult =
+  | { ok: true; event: SuperAgentRoutingEvent }
+  | { ok: false; reason: 'handback_limit_exceeded'; handbackCount: number; maxHandbacks: number };
+
+interface TicketRow {
+  ticket_id: string;
+  router_app_id: string;
+  seq: number;
+  title: string;
+  summary: string;
+  status: string;
+  origin_chat_id: string;
+  origin_message_id: string | null;
+  owner_open_id: string | null;
+  worker_app_id: string | null;
+  worker_chat_id: string | null;
+  worker_thread_root: string | null;
+  worker_session_id: string | null;
+  working_dir: string | null;
+  created_at: number;
+  updated_at: number;
+  last_routed_at: number;
+}
+
+interface SubscriptionRow {
+  sub_id: number;
+  router_app_id: string;
+  ticket_id: string;
+  kind: string;
+  chat_id: string;
+  ref_id: string;
+  active: number;
+  created_at: number;
+  unsubscribed_at: number | null;
+}
+
+interface RoutingEventRow {
+  event_id: number;
+  router_app_id: string;
+  source_chat_id: string;
+  source_message_id: string;
+  parent_message_id: string | null;
+  root_message_id: string | null;
+  path: string;
+  ticket_id: string | null;
+  target_app_id: string | null;
+  target_chat_id: string | null;
+  target_thread_root: string | null;
+  status: string;
+  handback_count: number;
+  detail: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToTicket(row: TicketRow): SuperAgentTicket {
+  return {
+    ticketId: row.ticket_id,
+    routerAppId: row.router_app_id,
+    seq: Number(row.seq),
+    title: row.title,
+    summary: row.summary,
+    status: row.status as SuperAgentTicketStatus,
+    originChatId: row.origin_chat_id,
+    ...(row.origin_message_id ? { originMessageId: row.origin_message_id } : {}),
+    ...(row.owner_open_id ? { ownerOpenId: row.owner_open_id } : {}),
+    ...(row.worker_app_id ? { workerAppId: row.worker_app_id } : {}),
+    ...(row.worker_chat_id ? { workerChatId: row.worker_chat_id } : {}),
+    ...(row.worker_thread_root ? { workerThreadRoot: row.worker_thread_root } : {}),
+    ...(row.worker_session_id ? { workerSessionId: row.worker_session_id } : {}),
+    ...(row.working_dir ? { workingDir: row.working_dir } : {}),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    lastRoutedAt: Number(row.last_routed_at),
+  };
+}
+
+function rowToSubscription(row: SubscriptionRow): SuperAgentSubscription {
+  return {
+    subId: Number(row.sub_id),
+    routerAppId: row.router_app_id,
+    ticketId: row.ticket_id,
+    kind: row.kind as SuperAgentSubscriptionKind,
+    chatId: row.chat_id,
+    refId: row.ref_id,
+    active: Number(row.active) === 1,
+    createdAt: Number(row.created_at),
+    ...(row.unsubscribed_at !== null && row.unsubscribed_at !== undefined
+      ? { unsubscribedAt: Number(row.unsubscribed_at) }
+      : {}),
+  };
+}
+
+function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
+  return {
+    eventId: Number(row.event_id),
+    routerAppId: row.router_app_id,
+    sourceChatId: row.source_chat_id,
+    sourceMessageId: row.source_message_id,
+    ...(row.parent_message_id ? { parentMessageId: row.parent_message_id } : {}),
+    ...(row.root_message_id ? { rootMessageId: row.root_message_id } : {}),
+    path: row.path as SuperAgentRoutingPath,
+    ...(row.ticket_id ? { ticketId: row.ticket_id } : {}),
+    ...(row.target_app_id ? { targetAppId: row.target_app_id } : {}),
+    ...(row.target_chat_id ? { targetChatId: row.target_chat_id } : {}),
+    ...(row.target_thread_root ? { targetThreadRoot: row.target_thread_root } : {}),
+    status: row.status as SuperAgentEventStatus,
+    handbackCount: Number(row.handback_count),
+    ...(row.detail ? { detail: row.detail } : {}),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function superAgentDbPath(dataDir: string): string {
+  return join(dataDir, SUPERAGENT_DB_FILENAME);
+}
+
+export class SuperAgentStore {
+  private readonly db: DatabaseSyncLike;
+  private closed = false;
+
+  constructor(dbPath: string) {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = openDatabaseSyncOrThrow(dbPath);
+    try { chmodSync(dbPath, 0o600); } catch { /* Windows / 权限不可改时忽略 */ }
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+    `);
+    const versionRow = this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const version = Number(versionRow?.user_version ?? 0);
+    if (version === 0) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS sa_ticket_seq (
+          router_app_id TEXT PRIMARY KEY,
+          next_seq INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sa_tickets (
+          router_app_id TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          origin_chat_id TEXT NOT NULL,
+          origin_message_id TEXT,
+          owner_open_id TEXT,
+          worker_app_id TEXT,
+          worker_chat_id TEXT,
+          worker_thread_root TEXT,
+          worker_session_id TEXT,
+          working_dir TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_routed_at INTEGER NOT NULL,
+          PRIMARY KEY (router_app_id, ticket_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_sa_tickets_status
+          ON sa_tickets (router_app_id, status, last_routed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sa_tickets_worker_thread
+          ON sa_tickets (worker_app_id, worker_chat_id, worker_thread_root);
+
+        CREATE TABLE IF NOT EXISTS sa_subscriptions (
+          sub_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          router_app_id TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          ref_id TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          unsubscribed_at INTEGER,
+          UNIQUE (router_app_id, kind, chat_id, ref_id, ticket_id),
+          FOREIGN KEY (router_app_id, ticket_id)
+            REFERENCES sa_tickets (router_app_id, ticket_id)
+            ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_sa_subs_lookup
+          ON sa_subscriptions (router_app_id, kind, chat_id, ref_id, active);
+        CREATE INDEX IF NOT EXISTS idx_sa_subs_ticket
+          ON sa_subscriptions (router_app_id, ticket_id, active);
+
+        CREATE TABLE IF NOT EXISTS sa_routing_events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          router_app_id TEXT NOT NULL,
+          source_chat_id TEXT NOT NULL,
+          source_message_id TEXT NOT NULL,
+          parent_message_id TEXT,
+          root_message_id TEXT,
+          path TEXT NOT NULL,
+          ticket_id TEXT,
+          target_app_id TEXT,
+          target_chat_id TEXT,
+          target_thread_root TEXT,
+          status TEXT NOT NULL,
+          handback_count INTEGER NOT NULL DEFAULT 0,
+          detail TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (router_app_id, source_message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_sa_events_ticket
+          ON sa_routing_events (router_app_id, ticket_id, created_at DESC);
+
+        PRAGMA user_version = ${SCHEMA_VERSION};
+      `);
+    }
+  }
+
+  private runInTx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  createTicket(input: CreateTicketInput): SuperAgentTicket {
+    const now = input.now ?? Date.now();
+    const title = truncateField(input.title, SUPERAGENT_LIMITS.maxTitleChars) || '未命名任务';
+    const summary = truncateField(input.summary, SUPERAGENT_LIMITS.maxSummaryChars);
+    const status: SuperAgentTicketStatus = input.status ?? 'running';
+
+    return this.runInTx(() => {
+      const seqRow = this.db
+        .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
+        .get(input.routerAppId) as { next_seq?: number } | undefined;
+      const seq = seqRow ? Number(seqRow.next_seq) : 1;
+      this.db
+        .prepare(`
+          INSERT INTO sa_ticket_seq (router_app_id, next_seq)
+          VALUES (?, ?)
+          ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq
+        `)
+        .run(input.routerAppId, seq + 1);
+
+      const ticketId = `T-${seq}`;
+      this.db
+        .prepare(`
+          INSERT INTO sa_tickets (
+            router_app_id, ticket_id, seq, title, summary, status,
+            origin_chat_id, origin_message_id, owner_open_id,
+            worker_app_id, worker_chat_id, worker_thread_root, worker_session_id,
+            working_dir, created_at, updated_at, last_routed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.routerAppId,
+          ticketId,
+          seq,
+          title,
+          summary,
+          status,
+          input.originChatId,
+          input.originMessageId ?? null,
+          input.ownerOpenId ?? null,
+          input.workerAppId ?? null,
+          input.workerChatId ?? null,
+          input.workerThreadRoot ?? null,
+          input.workerSessionId ?? null,
+          input.workingDir ?? null,
+          now,
+          now,
+          now,
+        );
+
+      for (const sub of input.initialSubscriptions ?? []) {
+        this.upsertSubscriptionInTx(input.routerAppId, ticketId, sub.kind, sub.chatId, sub.refId, now);
+      }
+
+      const created = this.getTicket(input.routerAppId, ticketId);
+      if (!created) throw new Error(`failed to read created ticket ${ticketId}`);
+      return created;
+    });
+  }
+
+  getTicket(routerAppId: string, ticketId: string): SuperAgentTicket | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM sa_tickets WHERE router_app_id = ? AND ticket_id = ?')
+      .get(routerAppId, ticketId) as TicketRow | undefined;
+    return row ? rowToTicket(row) : undefined;
+  }
+
+  updateTicket(routerAppId: string, ticketId: string, patch: UpdateTicketInput): SuperAgentTicket | undefined {
+    const now = patch.now ?? Date.now();
+    return this.runInTx(() => {
+      const current = this.getTicket(routerAppId, ticketId);
+      if (!current) return undefined;
+      const nextTitle = patch.title !== undefined
+        ? (truncateField(patch.title, SUPERAGENT_LIMITS.maxTitleChars) || current.title)
+        : current.title;
+      const nextSummary = patch.summary !== undefined
+        ? truncateField(patch.summary, SUPERAGENT_LIMITS.maxSummaryChars)
+        : current.summary;
+      const nextStatus = patch.status ?? current.status;
+      const nextWorkerAppId = patch.workerAppId !== undefined ? patch.workerAppId : current.workerAppId;
+      const nextWorkerChatId = patch.workerChatId !== undefined ? patch.workerChatId : current.workerChatId;
+      const nextWorkerThreadRoot = patch.workerThreadRoot !== undefined ? patch.workerThreadRoot : current.workerThreadRoot;
+      const nextWorkerSessionId = patch.workerSessionId !== undefined ? patch.workerSessionId : current.workerSessionId;
+      const nextWorkingDir = patch.workingDir !== undefined ? patch.workingDir : current.workingDir;
+      const nextLastRoutedAt = patch.lastRoutedAt ?? current.lastRoutedAt;
+
+      this.db
+        .prepare(`
+          UPDATE sa_tickets
+          SET title = ?, summary = ?, status = ?,
+              worker_app_id = ?, worker_chat_id = ?, worker_thread_root = ?, worker_session_id = ?,
+              working_dir = ?, updated_at = ?, last_routed_at = ?
+          WHERE router_app_id = ? AND ticket_id = ?
+        `)
+        .run(
+          nextTitle,
+          nextSummary,
+          nextStatus,
+          nextWorkerAppId ?? null,
+          nextWorkerChatId ?? null,
+          nextWorkerThreadRoot ?? null,
+          nextWorkerSessionId ?? null,
+          nextWorkingDir ?? null,
+          now,
+          nextLastRoutedAt,
+          routerAppId,
+          ticketId,
+        );
+      return this.getTicket(routerAppId, ticketId);
+    });
+  }
+
+  listTickets(
+    routerAppId: string,
+    opts?: { activeOnly?: boolean; limit?: number },
+  ): SuperAgentTicket[] {
+    const limit = Math.max(1, Math.min(200, opts?.limit ?? 50));
+    const rows = opts?.activeOnly
+      ? this.db
+          .prepare(`
+            SELECT * FROM sa_tickets
+            WHERE router_app_id = ? AND status IN ('open', 'running', 'waiting')
+            ORDER BY last_routed_at DESC, seq DESC
+            LIMIT ?
+          `)
+          .all(routerAppId, limit) as TicketRow[]
+      : this.db
+          .prepare(`
+            SELECT * FROM sa_tickets
+            WHERE router_app_id = ?
+            ORDER BY last_routed_at DESC, seq DESC
+            LIMIT ?
+          `)
+          .all(routerAppId, limit) as TicketRow[];
+    return rows.map(rowToTicket);
+  }
+
+  /** Worker 侧反查：根据 (workerAppId, workerChatId, workerThreadRoot) 找到所属活跃 Ticket。 */
+  findTicketByWorkerThread(
+    workerAppId: string,
+    workerChatId: string,
+    workerThreadRoot: string,
+    opts?: { includeClosed?: boolean },
+  ): SuperAgentTicket | undefined {
+    const row = opts?.includeClosed
+      ? this.db
+          .prepare(`
+            SELECT * FROM sa_tickets
+            WHERE worker_app_id = ? AND worker_chat_id = ? AND worker_thread_root = ?
+            ORDER BY last_routed_at DESC, seq DESC
+            LIMIT 1
+          `)
+          .get(workerAppId, workerChatId, workerThreadRoot) as TicketRow | undefined
+      : this.db
+          .prepare(`
+            SELECT * FROM sa_tickets
+            WHERE worker_app_id = ? AND worker_chat_id = ? AND worker_thread_root = ?
+              AND status IN ('open', 'running', 'waiting')
+            ORDER BY last_routed_at DESC, seq DESC
+            LIMIT 1
+          `)
+          .get(workerAppId, workerChatId, workerThreadRoot) as TicketRow | undefined;
+    return row ? rowToTicket(row) : undefined;
+  }
+
+  private upsertSubscriptionInTx(
+    routerAppId: string,
+    ticketId: string,
+    kind: SuperAgentSubscriptionKind,
+    chatId: string,
+    refId: string,
+    now: number,
+  ): SuperAgentSubscription {
+    this.db
+      .prepare(`
+        INSERT INTO sa_subscriptions (
+          router_app_id, ticket_id, kind, chat_id, ref_id, active, created_at, unsubscribed_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, NULL)
+        ON CONFLICT(router_app_id, kind, chat_id, ref_id, ticket_id)
+        DO UPDATE SET active = 1, unsubscribed_at = NULL
+      `)
+      .run(routerAppId, ticketId, kind, chatId, refId, now);
+    const row = this.db
+      .prepare(`
+        SELECT * FROM sa_subscriptions
+        WHERE router_app_id = ? AND kind = ? AND chat_id = ? AND ref_id = ? AND ticket_id = ?
+      `)
+      .get(routerAppId, kind, chatId, refId, ticketId) as SubscriptionRow;
+    return rowToSubscription(row);
+  }
+
+  subscribe(
+    routerAppId: string,
+    ticketId: string,
+    kind: SuperAgentSubscriptionKind,
+    chatId: string,
+    refId: string,
+    now = Date.now(),
+  ): SuperAgentSubscription {
+    return this.runInTx(() => {
+      const ticket = this.getTicket(routerAppId, ticketId);
+      if (!ticket) throw new Error(`ticket ${ticketId} not found`);
+      return this.upsertSubscriptionInTx(routerAppId, ticketId, kind, chatId, refId, now);
+    });
+  }
+
+  unsubscribe(
+    routerAppId: string,
+    ticketId: string,
+    kind: SuperAgentSubscriptionKind,
+    chatId: string,
+    refId: string,
+    now = Date.now(),
+  ): boolean {
+    const res = this.db
+      .prepare(`
+        UPDATE sa_subscriptions
+        SET active = 0, unsubscribed_at = ?
+        WHERE router_app_id = ? AND ticket_id = ? AND kind = ? AND chat_id = ? AND ref_id = ? AND active = 1
+      `)
+      .run(now, routerAppId, ticketId, kind, chatId, refId);
+    return Number(res.changes) > 0;
+  }
+
+  /** 按 (kind, chatId, refId) 查询订阅了该锚点/线程的 Ticket 列表（默认仅返回活跃 Ticket）。 */
+  findTicketsBySubscription(
+    routerAppId: string,
+    kind: SuperAgentSubscriptionKind,
+    chatId: string,
+    refId: string,
+    opts?: { includeClosed?: boolean },
+  ): SuperAgentTicket[] {
+    const rows = this.db
+      .prepare(`
+        SELECT t.* FROM sa_tickets t
+        INNER JOIN sa_subscriptions s
+          ON s.router_app_id = t.router_app_id AND s.ticket_id = t.ticket_id
+        WHERE s.router_app_id = ? AND s.kind = ? AND s.chat_id = ? AND s.ref_id = ? AND s.active = 1
+        ORDER BY t.last_routed_at DESC, t.seq DESC
+      `)
+      .all(routerAppId, kind, chatId, refId) as TicketRow[];
+    const tickets = rows.map(rowToTicket);
+    return opts?.includeClosed ? tickets : tickets.filter(t => isTicketActiveStatus(t.status));
+  }
+
+  listSubscriptionsForTicket(
+    routerAppId: string,
+    ticketId: string,
+    opts?: { activeOnly?: boolean },
+  ): SuperAgentSubscription[] {
+    const rows = opts?.activeOnly
+      ? this.db
+          .prepare(`
+            SELECT * FROM sa_subscriptions
+            WHERE router_app_id = ? AND ticket_id = ? AND active = 1
+            ORDER BY created_at DESC, sub_id DESC
+          `)
+          .all(routerAppId, ticketId) as SubscriptionRow[]
+      : this.db
+          .prepare(`
+            SELECT * FROM sa_subscriptions
+            WHERE router_app_id = ? AND ticket_id = ?
+            ORDER BY created_at DESC, sub_id DESC
+          `)
+          .all(routerAppId, ticketId) as SubscriptionRow[];
+    return rows.map(rowToSubscription);
+  }
+
+  getRoutingEvent(routerAppId: string, sourceMessageId: string): SuperAgentRoutingEvent | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM sa_routing_events WHERE router_app_id = ? AND source_message_id = ?')
+      .get(routerAppId, sourceMessageId) as RoutingEventRow | undefined;
+    return row ? rowToRoutingEvent(row) : undefined;
+  }
+
+  listRecentRoutingEvents(routerAppId: string, opts?: { ticketId?: string; limit?: number }): SuperAgentRoutingEvent[] {
+    const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
+    const rows = opts?.ticketId
+      ? this.db
+          .prepare(`
+            SELECT * FROM sa_routing_events
+            WHERE router_app_id = ? AND ticket_id = ?
+            ORDER BY created_at DESC, event_id DESC
+            LIMIT ?
+          `)
+          .all(routerAppId, opts.ticketId, limit) as RoutingEventRow[]
+      : this.db
+          .prepare(`
+            SELECT * FROM sa_routing_events
+            WHERE router_app_id = ?
+            ORDER BY created_at DESC, event_id DESC
+            LIMIT ?
+          `)
+          .all(routerAppId, limit) as RoutingEventRow[];
+    return rows.map(rowToRoutingEvent);
+  }
+
+  /**
+   * 原子认领入站路由事件（防重复投递）：
+   * - 首次出现 → 插入 `admitted`，返回 `{ claimed: true, reclaimed: false }`；
+   * - 上次投递失败落盘为 `failed` → 允许重试接管并重置为 `admitted`（防止半步失败永久静默）；
+   * - 已在途 / 已送达 / 已 handback → 返回 `{ claimed: false, existing }`。
+   */
+  claimRoutingEvent(input: ClaimRoutingEventInput): ClaimRoutingEventResult {
+    const now = input.now ?? Date.now();
+    return this.runInTx(() => {
+      const existing = this.getRoutingEvent(input.routerAppId, input.sourceMessageId);
+      if (existing) {
+        if (existing.status !== 'failed') {
+          return { claimed: false, existing };
+        }
+        this.db
+          .prepare(`
+            UPDATE sa_routing_events
+            SET path = ?, ticket_id = ?, target_app_id = ?, target_chat_id = ?, target_thread_root = ?,
+                status = 'admitted', detail = ?, updated_at = ?
+            WHERE router_app_id = ? AND source_message_id = ?
+          `)
+          .run(
+            input.path,
+            input.ticketId ?? null,
+            input.targetAppId ?? null,
+            input.targetChatId ?? null,
+            input.targetThreadRoot ?? null,
+            input.detail ?? null,
+            now,
+            input.routerAppId,
+            input.sourceMessageId,
+          );
+        const reclaimed = this.getRoutingEvent(input.routerAppId, input.sourceMessageId)!;
+        return { claimed: true, reclaimed: true, event: reclaimed };
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO sa_routing_events (
+            router_app_id, source_chat_id, source_message_id, parent_message_id, root_message_id,
+            path, ticket_id, target_app_id, target_chat_id, target_thread_root,
+            status, handback_count, detail, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', 0, ?, ?, ?)
+        `)
+        .run(
+          input.routerAppId,
+          input.sourceChatId,
+          input.sourceMessageId,
+          input.parentMessageId ?? null,
+          input.rootMessageId ?? null,
+          input.path,
+          input.ticketId ?? null,
+          input.targetAppId ?? null,
+          input.targetChatId ?? null,
+          input.targetThreadRoot ?? null,
+          input.detail ?? null,
+          now,
+          now,
+        );
+      const created = this.getRoutingEvent(input.routerAppId, input.sourceMessageId)!;
+      return { claimed: true, reclaimed: false, event: created };
+    });
+  }
+
+  settleRoutingEvent(
+    routerAppId: string,
+    sourceMessageId: string,
+    status: SuperAgentEventStatus,
+    opts?: { ticketId?: string; targetAppId?: string; targetChatId?: string; targetThreadRoot?: string; detail?: string; now?: number },
+  ): SuperAgentRoutingEvent | undefined {
+    const now = opts?.now ?? Date.now();
+    return this.runInTx(() => {
+      const existing = this.getRoutingEvent(routerAppId, sourceMessageId);
+      if (!existing) return undefined;
+      this.db
+        .prepare(`
+          UPDATE sa_routing_events
+          SET status = ?,
+              ticket_id = COALESCE(?, ticket_id),
+              target_app_id = COALESCE(?, target_app_id),
+              target_chat_id = COALESCE(?, target_chat_id),
+              target_thread_root = COALESCE(?, target_thread_root),
+              detail = COALESCE(?, detail),
+              updated_at = ?
+          WHERE router_app_id = ? AND source_message_id = ?
+        `)
+        .run(
+          status,
+          opts?.ticketId ?? null,
+          opts?.targetAppId ?? null,
+          opts?.targetChatId ?? null,
+          opts?.targetThreadRoot ?? null,
+          opts?.detail ?? null,
+          now,
+          routerAppId,
+          sourceMessageId,
+        );
+      return this.getRoutingEvent(routerAppId, sourceMessageId);
+    });
+  }
+
+  /**
+   * 原子记录一次 Worker Handback 并校验防环上限：
+   * 同一个 `sourceMessageId` 超过 `maxHandbacks` 时拒绝再次退回 Router，防止死循环。
+   */
+  recordHandback(input: {
+    routerAppId: string;
+    sourceChatId: string;
+    sourceMessageId: string;
+    ticketId: string;
+    reason: string;
+    maxHandbacks: number;
+    now?: number;
+  }): RecordHandbackResult {
+    const now = input.now ?? Date.now();
+    const detail = truncateField(input.reason, SUPERAGENT_LIMITS.maxReasonChars);
+    return this.runInTx(() => {
+      const existing = this.getRoutingEvent(input.routerAppId, input.sourceMessageId);
+      if (existing) {
+        if (existing.handbackCount >= input.maxHandbacks) {
+          return {
+            ok: false,
+            reason: 'handback_limit_exceeded',
+            handbackCount: existing.handbackCount,
+            maxHandbacks: input.maxHandbacks,
+          };
+        }
+        this.db
+          .prepare(`
+            UPDATE sa_routing_events
+            SET status = 'handback',
+                handback_count = handback_count + 1,
+                detail = ?,
+                updated_at = ?
+            WHERE router_app_id = ? AND source_message_id = ?
+          `)
+          .run(detail, now, input.routerAppId, input.sourceMessageId);
+        return { ok: true, event: this.getRoutingEvent(input.routerAppId, input.sourceMessageId)! };
+      }
+
+      if (input.maxHandbacks < 1) {
+        return { ok: false, reason: 'handback_limit_exceeded', handbackCount: 0, maxHandbacks: input.maxHandbacks };
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO sa_routing_events (
+            router_app_id, source_chat_id, source_message_id,
+            path, ticket_id, status, handback_count, detail, created_at, updated_at
+          ) VALUES (?, ?, ?, 'handback', ?, 'handback', 1, ?, ?, ?)
+        `)
+        .run(
+          input.routerAppId,
+          input.sourceChatId,
+          input.sourceMessageId,
+          input.ticketId,
+          detail,
+          now,
+          now,
+        );
+      return { ok: true, event: this.getRoutingEvent(input.routerAppId, input.sourceMessageId)! };
+    });
+  }
+}

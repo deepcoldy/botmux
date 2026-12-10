@@ -1,0 +1,931 @@
+/**
+ * Super-Agent 运行时编排服务（`SuperAgentService`）。
+ *
+ * 将纯路由引擎（`router.ts`）、SQLite 持久层（`store.ts`）与外部副作用（飞书消息发送、
+ * 本机/跨 daemon Worker 投递、Global Router 回合唤醒）解耦为可注入依赖，保证：
+ *   1. 默认关闭时零磁盘文件创建、零额外消息拦截；
+ *   2. Fast Path（引用回执 / #T-N 标签 / 订阅 Thread）绕过 Global Router 模型，直接投递子 Thread；
+ *   3. 跨 daemon 单写者纪律：所有对 `routerAppId` 分区的工单/订阅写入与全局入口发言均由 Router daemon 承担；
+ *   4. 半步失败可重试不静默、Handback 有界防死循环、关单/退订中途介入即时生效。
+ */
+import {
+  SUPERAGENT_LIMITS,
+  isGlobalRouterSurface,
+  isSuperAgentSubscriptionKind,
+  isTicketActiveStatus,
+  isTicketBoundToWorker,
+  isValidAppId,
+  isValidChatId,
+  mapRelayStatusToTicketStatus,
+  normalizeTicketId,
+  truncateField,
+  type SuperAgentCliRequest,
+  type SuperAgentConfig,
+  type SuperAgentRoutingEvent,
+  type SuperAgentSubscription,
+  type SuperAgentTicket,
+} from './model.js';
+import {
+  SUPERAGENT_GUIDE_TEXT,
+  decideSuperAgentInboundRoute,
+  formatHandbackRouterPrompt,
+  formatPassthroughWorkerPrompt,
+  renderSuperAgentRouterContextBlock,
+  renderSuperAgentWorkerContextBlock,
+  type SuperAgentInboundMessage,
+  type SuperAgentRouteDecision,
+} from './router.js';
+import { SuperAgentStore, superAgentDbPath } from './store.js';
+
+export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
+export const SUPERAGENT_ROUTER_CALLBACK_ROUTE = '/api/superagent/router-callback';
+export const SUPERAGENT_IPC_MAX_BYTES = 256 * 1024;
+
+export interface SuperAgentWorkerDeliverPayload {
+  routerAppId: string;
+  ticketId: string;
+  ticketTitle: string;
+  originChatId: string;
+  workerChatId: string;
+  workerThreadRoot: string;
+  turnId: string;
+  prompt: string;
+  ownerOpenId?: string;
+  workingDir?: string;
+}
+
+export interface SuperAgentRouterCallbackPayload {
+  kind: 'relay' | 'handback';
+  routerAppId: string;
+  workerAppId: string;
+  workerChatId: string;
+  workerThreadRoot?: string;
+  request: SuperAgentCliRequest;
+}
+
+export interface SuperAgentCliCaller {
+  sessionId: string;
+  larkAppId: string;
+  chatId: string;
+  chatType?: 'group' | 'p2p';
+  scope?: 'thread' | 'chat';
+  rootMessageId?: string;
+  ownerOpenId?: string;
+  workingDir?: string;
+}
+
+export interface SuperAgentServiceDeps {
+  larkAppId: string;
+  dataDir: string;
+  getConfig: () => SuperAgentConfig | undefined;
+  /** 在指定群/私聊发一条文本消息，返回飞书 messageId（om_...）。 */
+  sendText: (chatId: string, text: string, uuid?: string) => Promise<string>;
+  /** 回复指定消息，返回飞书 messageId（om_...）。 */
+  replyText: (targetMessageId: string, text: string, replyInThread?: boolean, uuid?: string) => Promise<string>;
+  /** 在本机当前 daemon 上投递一个 Worker 子 Thread 回合（复用 deliverOwnerBatchTurn）。 */
+  deliverLocalWorkerTurn: (input: {
+    chatId: string;
+    threadRootId: string;
+    turnId: string;
+    prompt: string;
+    ownerOpenId?: string;
+    sessionTitle?: string;
+    workingDir?: string;
+  }) => Promise<{ sessionId: string; created: boolean }>;
+  /** 在本机当前 daemon 上投递一个 Global Router 回合（用于 Handback 退回重路由）。 */
+  deliverLocalRouterTurn: (input: {
+    chatId: string;
+    turnId: string;
+    prompt: string;
+    ownerOpenId?: string;
+    sessionTitle?: string;
+  }) => Promise<{ sessionId: string; created: boolean }>;
+  /** 跨 daemon 投递给同机另一个 Worker Bot（走 host HMAC loopback IPC）。 */
+  deliverPeerWorkerTurn?: (
+    targetAppId: string,
+    payload: SuperAgentWorkerDeliverPayload,
+  ) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
+  /** Worker Bot 跨 daemon 回传给 Router Bot（relay / handback）。 */
+  forwardRouterCallback?: (
+    routerAppId: string,
+    payload: SuperAgentRouterCallbackPayload,
+  ) => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>;
+  now?: () => number;
+  log?: (level: 'info' | 'warn', message: string) => void;
+}
+
+export class SuperAgentError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SuperAgentError';
+  }
+}
+
+export type SuperAgentInboundHandleResult =
+  | { handled: false; decision: SuperAgentRouteDecision }
+  | { handled: true; outcome: 'duplicate'; event: SuperAgentRoutingEvent }
+  | {
+      handled: true;
+      outcome: 'passthrough_delivered';
+      ticketIds: string[];
+      receiptMessageId?: string;
+    }
+  | {
+      handled: true;
+      outcome: 'passthrough_failed';
+      ticketIds: string[];
+      error: string;
+    };
+
+export interface SuperAgentService {
+  /** 尝试在入站热路径做 Fast-Path 直通；未命中时返回 `{ handled: false }` 走正常会话路径。 */
+  tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult>;
+  /** 为会话构造 `<botmux_superagent_router>` 或 `<botmux_superagent_worker>` 上下文提示块。 */
+  renderContextBlock(input: {
+    chatId: string;
+    chatType?: 'group' | 'p2p';
+    scope?: 'thread' | 'chat';
+    rootMessageId?: string;
+  }): string;
+  /** 处理 `botmux superagent ...` 会话内 CLI 请求。 */
+  handleCli(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>>;
+  /** 处理同机 Router daemon 发来的 Worker 投递请求。 */
+  handleWorkerDeliver(payload: SuperAgentWorkerDeliverPayload): Promise<{ sessionId: string; created: boolean }>;
+  /** 处理同机 Worker daemon 发回来的 relay / handback 回调。 */
+  handleRouterCallback(payload: SuperAgentRouterCallbackPayload): Promise<Record<string, unknown>>;
+  /** 关闭底层 SQLite 连接（测试 / daemon 优雅退出用）。 */
+  close(): void;
+}
+
+export function superAgentErrorStatus(error: unknown): { status: number; error: string; message: string } {
+  if (error instanceof SuperAgentError) {
+    return { status: error.status, error: error.code, message: error.message };
+  }
+  return {
+    status: 500,
+    error: 'superagent_internal_error',
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgentService {
+  let store: SuperAgentStore | null = null;
+  const now = () => (deps.now ? deps.now() : Date.now());
+  const log = (level: 'info' | 'warn', msg: string) => deps.log?.(level, `[superagent:${deps.larkAppId}] ${msg}`);
+
+  function getStore(): SuperAgentStore {
+    if (!store) {
+      store = new SuperAgentStore(superAgentDbPath(deps.dataDir));
+    }
+    return store;
+  }
+
+  /** 只在已有数据库或开启配置时才触碰 SQLite，保证未启用 Super-Agent 的 bot 零落盘。 */
+  function getEnabledConfigOrThrow(): SuperAgentConfig {
+    const cfg = deps.getConfig();
+    if (cfg?.enabled !== true) {
+      throw new SuperAgentError(403, 'superagent_disabled', '当前 Bot 未启用 Super-Agent 模式（请先通过 /botconfig set superAgent \'{"enabled":true}\' 开启）。');
+    }
+    return cfg;
+  }
+
+  async function deliverToTargetWorker(input: {
+    ticket: SuperAgentTicket;
+    workerAppId: string;
+    workerChatId: string;
+    workerThreadRoot: string;
+    turnId: string;
+    prompt: string;
+    ownerOpenId?: string;
+    workingDir?: string;
+  }): Promise<{ sessionId?: string; created?: boolean }> {
+    if (input.workerAppId === deps.larkAppId) {
+      const res = await deps.deliverLocalWorkerTurn({
+        chatId: input.workerChatId,
+        threadRootId: input.workerThreadRoot,
+        turnId: input.turnId,
+        prompt: input.prompt,
+        ownerOpenId: input.ownerOpenId,
+        sessionTitle: `${input.ticket.ticketId} · ${input.ticket.title}`,
+        workingDir: input.workingDir ?? input.ticket.workingDir,
+      });
+      return { sessionId: res.sessionId, created: res.created };
+    }
+
+    if (!deps.deliverPeerWorkerTurn) {
+      throw new SuperAgentError(503, 'peer_worker_delivery_unavailable', `未配置跨 Bot 投递通道，无法路由到 ${input.workerAppId}`);
+    }
+    const peerRes = await deps.deliverPeerWorkerTurn(input.workerAppId, {
+      routerAppId: deps.larkAppId,
+      ticketId: input.ticket.ticketId,
+      ticketTitle: input.ticket.title,
+      originChatId: input.ticket.originChatId,
+      workerChatId: input.workerChatId,
+      workerThreadRoot: input.workerThreadRoot,
+      turnId: input.turnId,
+      prompt: input.prompt,
+      // 注意：绝不跨应用传递 app-scoped open_id（遵循 CLAUDE.md 身份边界铁律）
+      ...(input.workingDir ?? input.ticket.workingDir ? { workingDir: input.workingDir ?? input.ticket.workingDir } : {}),
+    });
+    if (!peerRes.ok) {
+      throw new SuperAgentError(502, 'peer_worker_delivery_failed', peerRes.error || `投递到子 Bot ${input.workerAppId} 失败`);
+    }
+    return { sessionId: peerRes.sessionId };
+  }
+
+  async function tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
+    const cfg = deps.getConfig();
+    if (cfg?.enabled !== true) {
+      return { handled: false, decision: { kind: 'disabled' } };
+    }
+    const db = getStore();
+    const ts = message.now ?? now();
+    const decision = decideSuperAgentInboundRoute({
+      config: cfg,
+      message: { ...message, now: ts },
+      lookup: {
+        getRoutingEvent: (appId, msgId) => db.getRoutingEvent(appId, msgId),
+        getTicket: (appId, ticketId) => db.getTicket(appId, ticketId),
+        findTicketsBySubscription: (appId, kind, chatId, refId) =>
+          db.findTicketsBySubscription(appId, kind, chatId, refId),
+        listActiveTickets: (appId, limit) => db.listTickets(appId, { activeOnly: true, limit }),
+      },
+    });
+
+    if (decision.kind === 'duplicate') {
+      return { handled: true, outcome: 'duplicate', event: decision.event };
+    }
+    if (decision.kind !== 'passthrough') {
+      return { handled: false, decision };
+    }
+
+    const primaryTicket = decision.tickets[0];
+    const claim = db.claimRoutingEvent({
+      routerAppId: deps.larkAppId,
+      sourceChatId: message.chatId,
+      sourceMessageId: message.messageId,
+      parentMessageId: message.parentId,
+      rootMessageId: message.rootId,
+      path: decision.path,
+      ticketId: primaryTicket.ticketId,
+      targetAppId: primaryTicket.workerAppId ?? deps.larkAppId,
+      targetChatId: primaryTicket.workerChatId,
+      targetThreadRoot: primaryTicket.workerThreadRoot,
+      detail: decision.reason,
+      now: ts,
+    });
+    if (!claim.claimed) {
+      return { handled: true, outcome: 'duplicate', event: claim.existing };
+    }
+
+    const deliveredTickets: SuperAgentTicket[] = [];
+    const errors: string[] = [];
+
+    for (const candidate of decision.tickets) {
+      // 投递前按最新持久态复核（防人工中途关单/退订）
+      const fresh = db.getTicket(deps.larkAppId, candidate.ticketId);
+      if (!fresh || !isTicketActiveStatus(fresh.status) || !isTicketBoundToWorker(fresh)) {
+        errors.push(`${candidate.ticketId}: 工单已关闭或未绑定 Worker Thread`);
+        continue;
+      }
+      const workerAppId = fresh.workerAppId ?? deps.larkAppId;
+      const workerChatId = fresh.workerChatId!;
+      const workerThreadRoot = fresh.workerThreadRoot!;
+      const prompt = formatPassthroughWorkerPrompt({
+        ticket: fresh,
+        reason: decision.reason,
+        senderName: message.senderName,
+        senderOpenId: message.senderOpenId,
+        sourceChatId: message.chatId,
+        sourceMessageId: message.messageId,
+        text: decision.strippedText,
+      });
+
+      try {
+        const res = await deliverToTargetWorker({
+          ticket: fresh,
+          workerAppId,
+          workerChatId,
+          workerThreadRoot,
+          turnId: `sa-pt:${message.messageId}:${fresh.ticketId}`,
+          prompt,
+          ownerOpenId: workerAppId === deps.larkAppId ? (message.senderOpenId ?? fresh.ownerOpenId) : undefined,
+        });
+        db.updateTicket(deps.larkAppId, fresh.ticketId, {
+          status: fresh.status === 'open' ? 'running' : fresh.status,
+          ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
+          lastRoutedAt: now(),
+          now: now(),
+        });
+        // 将用户自己的这条全局消息也登记为 anchor_msg，方便用户后续直接引用自己的消息继续链式直通
+        if (isGlobalRouterSurface(cfg, message.chatId, message.chatType)) {
+          db.subscribe(deps.larkAppId, fresh.ticketId, 'anchor_msg', message.chatId, message.messageId, now());
+        }
+        deliveredTickets.push(fresh);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${fresh.ticketId}: ${msg}`);
+        log('warn', `passthrough to ${fresh.ticketId} failed: ${msg}`);
+      }
+    }
+
+    if (deliveredTickets.length === 0) {
+      const errorText = errors.join('; ') || 'passthrough_delivery_failed';
+      db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', { detail: errorText, now: now() });
+      await deps
+        .replyText(
+          message.messageId,
+          `⚠️ 直通路由到 ${primaryTicket.ticketId} 失败（${errorText}），请稍后重试或直接发新消息由全局 Router 处理。`,
+          false,
+        )
+        .catch(() => undefined);
+      return {
+        handled: true,
+        outcome: 'passthrough_failed',
+        ticketIds: decision.tickets.map(t => t.ticketId),
+        error: errorText,
+      };
+    }
+
+    const detail = errors.length > 0 ? `partial_ok: ${errors.join('; ')}` : decision.reason;
+    db.settleRoutingEvent(deps.larkAppId, message.messageId, 'delivered', { detail, now: now() });
+
+    let receiptMessageId: string | undefined;
+    if (isGlobalRouterSurface(cfg, message.chatId, message.chatType)) {
+      const ticketLabel = deliveredTickets.map(t => `${t.ticketId}（${t.title}）`).join('、');
+      const partialNote = errors.length > 0 ? `\n⚠️ 部分投递失败：${errors.join('；')}` : '';
+      receiptMessageId = await deps
+        .replyText(
+          message.messageId,
+          `↪ 已直通至子线程 ${ticketLabel}（未消耗全局 Router 推理）。${partialNote}`,
+          false,
+        )
+        .catch(() => undefined);
+      if (receiptMessageId) {
+        for (const t of deliveredTickets) {
+          db.subscribe(deps.larkAppId, t.ticketId, 'anchor_msg', message.chatId, receiptMessageId, now());
+        }
+      }
+    }
+
+    return {
+      handled: true,
+      outcome: 'passthrough_delivered',
+      ticketIds: deliveredTickets.map(t => t.ticketId),
+      ...(receiptMessageId ? { receiptMessageId } : {}),
+    };
+  }
+
+  function renderContextBlock(input: {
+    chatId: string;
+    chatType?: 'group' | 'p2p';
+    scope?: 'thread' | 'chat';
+    rootMessageId?: string;
+  }): string {
+    const cfg = deps.getConfig();
+    // 1. 先检查当前会话是否是某个已绑定的 Worker 子 Thread（即便本 bot 未开启 Router 模式，也可能是跨 Bot 的 Worker）
+    if (input.scope === 'thread' && input.rootMessageId) {
+      try {
+        const db = cfg?.enabled === true ? getStore() : store;
+        const workerTicket = db?.findTicketByWorkerThread(deps.larkAppId, input.chatId, input.rootMessageId);
+        if (workerTicket) {
+          return renderSuperAgentWorkerContextBlock(workerTicket);
+        }
+      } catch {
+        /* 读失败不影响普通会话启动 */
+      }
+    }
+
+    // 2. 再检查是否是本 Bot 的 Global Router 入口面
+    if (!isGlobalRouterSurface(cfg, input.chatId, input.chatType)) return '';
+    // 若当前在全局群里的独立子 Thread（即已派出的子话题），不应同时当成全局 Router
+    if (input.scope === 'thread' && input.rootMessageId) {
+      try {
+        const ticket = getStore().findTicketByWorkerThread(deps.larkAppId, input.chatId, input.rootMessageId, {
+          includeClosed: true,
+        });
+        if (ticket) return renderSuperAgentWorkerContextBlock(ticket);
+      } catch { /* ignore */ }
+    }
+
+    try {
+      const limit = cfg!.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets;
+      const activeTickets = getStore().listTickets(deps.larkAppId, { activeOnly: true, limit });
+      return renderSuperAgentRouterContextBlock({
+        activeTickets,
+        config: cfg!,
+        currentChatId: input.chatId,
+      });
+    } catch (err) {
+      log('warn', `renderContextBlock failed: ${err instanceof Error ? err.message : String(err)}`);
+      return '';
+    }
+  }
+
+  async function executeRouteAction(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>> {
+    const cfg = getEnabledConfigOrThrow();
+    const db = getStore();
+    const ts = now();
+
+    if (req.isNew) {
+      const title = truncateField(req.title, SUPERAGENT_LIMITS.maxTitleChars);
+      const brief = (req.brief ?? req.message ?? '').trim();
+      if (!title) throw new SuperAgentError(400, 'missing_title', 'route --new 必须提供 --title');
+      if (!brief) throw new SuperAgentError(400, 'missing_brief', 'route --new 必须提供 --brief 或 --message');
+
+      const workerAppId = req.workerAppId
+        ? (isValidAppId(req.workerAppId) ? req.workerAppId.trim() : (() => { throw new SuperAgentError(400, 'invalid_worker_app', 'workerAppId 非法'); })())
+        : (cfg.defaultWorkerAppId ?? deps.larkAppId);
+      const workerChatId = req.workerChatId
+        ? (isValidChatId(req.workerChatId) ? req.workerChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_worker_chat', 'workerChatId 非法'); })())
+        : (cfg.defaultWorkerChatId ?? caller.chatId);
+
+      // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId
+      const seedText = `🧵 [Super-Agent 子任务] ${title}\n来源入口：${caller.chatId}`;
+      const threadRoot = await deps.sendText(workerChatId, seedText);
+      const initialSubs: Array<{ kind: 'thread' | 'anchor_msg'; chatId: string; refId: string }> = [
+        { kind: 'thread', chatId: workerChatId, refId: threadRoot },
+      ];
+      if (workerChatId === caller.chatId) {
+        initialSubs.push({ kind: 'anchor_msg', chatId: caller.chatId, refId: threadRoot });
+      }
+
+      // 2. 原子建单 + 写初始订阅
+      const ticket = db.createTicket({
+        routerAppId: deps.larkAppId,
+        title,
+        summary: truncateField(brief, 160),
+        status: 'running',
+        originChatId: caller.chatId,
+        ownerOpenId: caller.ownerOpenId,
+        workerAppId,
+        workerChatId,
+        workerThreadRoot: threadRoot,
+        workingDir: req.workingDir ?? caller.workingDir,
+        initialSubscriptions: initialSubs,
+        now: ts,
+      });
+
+      // 3. 投递首轮任务给 Worker Thread
+      const workerPrompt = [
+        renderSuperAgentWorkerContextBlock(ticket),
+        '',
+        `[Super-Agent 派发任务 | 工单 ${ticket.ticketId} | 标题：${ticket.title}]`,
+        brief,
+      ].join('\n');
+
+      let sessionId: string | undefined;
+      try {
+        const res = await deliverToTargetWorker({
+          ticket,
+          workerAppId,
+          workerChatId,
+          workerThreadRoot: threadRoot,
+          turnId: `sa-init:${ticket.ticketId}:${ts}`,
+          prompt: workerPrompt,
+          ownerOpenId: workerAppId === deps.larkAppId ? caller.ownerOpenId : undefined,
+          workingDir: ticket.workingDir,
+        });
+        sessionId = res.sessionId;
+        if (sessionId) {
+          db.updateTicket(deps.larkAppId, ticket.ticketId, { workerSessionId: sessionId, now: now() });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        db.updateTicket(deps.larkAppId, ticket.ticketId, {
+          status: 'waiting',
+          summary: truncateField(`首次派发失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
+          now: now(),
+        });
+        throw new SuperAgentError(
+          502,
+          'worker_dispatch_failed',
+          `已创建工单 ${ticket.ticketId}（子线程 ${threadRoot}），但启动 Worker 失败：${msg}。可重试 \`botmux superagent route --ticket ${ticket.ticketId} --message ...\`。`,
+        );
+      }
+
+      // 4. 在全局入口发带锚点的回执卡（若种子本身不在全局入口），自动订阅为 anchor_msg
+      let receiptMessageId: string | undefined = workerChatId === caller.chatId ? threadRoot : undefined;
+      let warning: string | undefined;
+      if (workerChatId !== caller.chatId) {
+        try {
+          receiptMessageId = await deps.sendText(
+            caller.chatId,
+            `📌 已创建并路由至子线程 **${ticket.ticketId}** · ${ticket.title}\n后续直接**引用本消息**或发送 \`#${ticket.ticketId} ...\` 即可零延迟直通该子线程。`,
+          );
+          db.subscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
+        } catch (err) {
+          warning = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
+          log('warn', `ticket ${ticket.ticketId} receipt post failed: ${warning}`);
+        }
+      }
+
+      return {
+        action: 'route',
+        mode: 'new',
+        ticket: db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket,
+        threadRoot,
+        ...(sessionId ? { sessionId } : {}),
+        ...(receiptMessageId ? { receiptMessageId } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    }
+
+    // 路由到已有工单
+    const ticketId = normalizeTicketId(req.ticketId);
+    if (!ticketId) throw new SuperAgentError(400, 'invalid_ticket_id', '请提供合法的 --ticket <T-N> 或使用 --new 新建工单');
+    const message = (req.message ?? req.brief ?? '').trim();
+    if (!message) throw new SuperAgentError(400, 'missing_message', 'route --ticket 必须提供 --message');
+
+    const ticket = db.getTicket(deps.larkAppId, ticketId);
+    if (!ticket) throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${ticketId}`);
+    if (!isTicketActiveStatus(ticket.status)) {
+      throw new SuperAgentError(409, 'ticket_not_active', `工单 ${ticketId} 当前状态为 ${ticket.status}，无法路由`);
+    }
+    if (!isTicketBoundToWorker(ticket)) {
+      throw new SuperAgentError(409, 'ticket_unbound', `工单 ${ticketId} 未绑定 Worker Thread`);
+    }
+
+    const workerAppId = ticket.workerAppId ?? deps.larkAppId;
+    const prompt = [
+      `[Super-Agent 路由追问 | 工单 ${ticket.ticketId}（${ticket.title}）]`,
+      message,
+      '',
+      `（完成后请运行 \`botmux superagent relay --ticket ${ticket.ticketId} --status completed "<结论>"\` 回传全局入口；若不属于本工单请运行 \`botmux superagent handback --ticket ${ticket.ticketId} --reason "<原因>" --message "<原文>"\`。）`,
+    ].join('\n');
+
+    const res = await deliverToTargetWorker({
+      ticket,
+      workerAppId,
+      workerChatId: ticket.workerChatId!,
+      workerThreadRoot: ticket.workerThreadRoot!,
+      turnId: `sa-route:${ticket.ticketId}:${ts}`,
+      prompt,
+      ownerOpenId: workerAppId === deps.larkAppId ? (caller.ownerOpenId ?? ticket.ownerOpenId) : undefined,
+    });
+
+    const updated = db.updateTicket(deps.larkAppId, ticket.ticketId, {
+      status: 'running',
+      ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
+      lastRoutedAt: now(),
+      now: now(),
+    })!;
+
+    let receiptMessageId: string | undefined;
+    try {
+      receiptMessageId = await deps.sendText(
+        caller.chatId,
+        `↪ 已路由追问到 **${updated.ticketId}** · ${updated.title}（后续引用本消息可直接免推理直通）。`,
+      );
+      db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
+    } catch { /* best-effort receipt */ }
+
+    return {
+      action: 'route',
+      mode: 'existing',
+      ticket: updated,
+      ...(res.sessionId ? { sessionId: res.sessionId } : {}),
+      ...(receiptMessageId ? { receiptMessageId } : {}),
+    };
+  }
+
+  async function executeRelayAsRouter(
+    req: SuperAgentCliRequest,
+    context: { workerAppId?: string; workerChatId?: string; workerThreadRoot?: string },
+  ): Promise<Record<string, unknown>> {
+    const db = getStore();
+    const ts = now();
+    const explicitId = req.ticketId ? normalizeTicketId(req.ticketId) : null;
+    let ticket = explicitId ? db.getTicket(deps.larkAppId, explicitId) : undefined;
+    if (!ticket && context.workerAppId && context.workerChatId && context.workerThreadRoot) {
+      const candidate = db.findTicketByWorkerThread(
+        context.workerAppId,
+        context.workerChatId,
+        context.workerThreadRoot,
+        { includeClosed: true },
+      );
+      if (candidate && candidate.routerAppId === deps.larkAppId) ticket = candidate;
+    }
+    if (!ticket) {
+      throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${req.ticketId ?? '(当前子线程)'}`);
+    }
+
+    const content = (req.message ?? req.summary ?? '').trim();
+    if (!content) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
+
+    const mappedStatus = mapRelayStatusToTicketStatus(req.status);
+    const updated = db.updateTicket(deps.larkAppId, ticket.ticketId, {
+      ...(mappedStatus ? { status: mappedStatus } : {}),
+      summary: truncateField(content, SUPERAGENT_LIMITS.maxSummaryChars),
+      lastRoutedAt: ts,
+      now: ts,
+    })!;
+
+    const statusBadge = req.status === 'completed' || mappedStatus === 'done'
+      ? '✅ 完成'
+      : req.status === 'blocked' || req.status === 'failed' || mappedStatus === 'waiting'
+        ? '⏸ 需关注'
+        : '🔄 进展';
+
+    const globalText = [
+      `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
+      content,
+      '',
+      `（直接**引用本消息**或发送 \`#${updated.ticketId} ...\` 可直通回该子线程）`,
+    ].join('\n');
+
+    const globalMessageId = await deps.sendText(updated.originChatId, globalText);
+    // 闭环关键：回传消息立即登记为 anchor_msg，用户引用即走 Fast Path 0 成本直通
+    if (isTicketActiveStatus(updated.status)) {
+      db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', updated.originChatId, globalMessageId, ts);
+    }
+
+    return {
+      action: 'relay',
+      ticket: updated,
+      globalChatId: updated.originChatId,
+      globalMessageId,
+      anchorSubscribed: isTicketActiveStatus(updated.status),
+    };
+  }
+
+  async function executeHandbackAsRouter(
+    req: SuperAgentCliRequest,
+    context: { workerAppId?: string; workerChatId?: string; workerThreadRoot?: string },
+  ): Promise<Record<string, unknown>> {
+    const cfg = getEnabledConfigOrThrow();
+    const db = getStore();
+    const ts = now();
+
+    const explicitId = req.ticketId ? normalizeTicketId(req.ticketId) : null;
+    let ticket = explicitId ? db.getTicket(deps.larkAppId, explicitId) : undefined;
+    if (!ticket && context.workerAppId && context.workerChatId && context.workerThreadRoot) {
+      const candidate = db.findTicketByWorkerThread(
+        context.workerAppId,
+        context.workerChatId,
+        context.workerThreadRoot,
+      );
+      if (candidate && candidate.routerAppId === deps.larkAppId) ticket = candidate;
+    }
+    if (!ticket) {
+      throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${req.ticketId ?? '(当前子线程)'}`);
+    }
+
+    const reason = truncateField(req.reason, SUPERAGENT_LIMITS.maxReasonChars);
+    const originalMessage = (req.message ?? '').trim();
+    if (!reason) throw new SuperAgentError(400, 'missing_reason', 'handback 必须提供 --reason');
+    if (!originalMessage) throw new SuperAgentError(400, 'missing_message', 'handback 必须提供 --message（原始用户消息）');
+
+    const sourceMessageId = req.sourceMessageId?.trim() || `handback:${ticket.ticketId}:${ts}`;
+    const maxHandbacks = cfg.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage;
+    const hb = db.recordHandback({
+      routerAppId: deps.larkAppId,
+      sourceChatId: ticket.originChatId,
+      sourceMessageId,
+      ticketId: ticket.ticketId,
+      reason,
+      maxHandbacks,
+      now: ts,
+    });
+    if (!hb.ok) {
+      throw new SuperAgentError(
+        409,
+        'handback_limit_exceeded',
+        `消息 ${sourceMessageId} 已退回 ${hb.handbackCount} 次（上限 ${hb.maxHandbacks}），已阻断防止 Router ↔ Worker 死循环，请直接回复用户澄清。`,
+      );
+    }
+
+    if (req.unsubscribe && req.sourceMessageId) {
+      db.unsubscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', ticket.originChatId, req.sourceMessageId, ts);
+    }
+
+    const activeTickets = db.listTickets(deps.larkAppId, {
+      activeOnly: true,
+      limit: cfg.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets,
+    });
+    const routerPrompt = formatHandbackRouterPrompt({
+      ticket,
+      reason,
+      originalMessage,
+      sourceMessageId,
+      activeTickets,
+    });
+
+    const delivered = await deps.deliverLocalRouterTurn({
+      chatId: ticket.originChatId,
+      turnId: `sa-hb:${sourceMessageId}:${hb.event.handbackCount}`,
+      prompt: routerPrompt,
+      ownerOpenId: ticket.ownerOpenId,
+      sessionTitle: 'Super-Agent 全局路由',
+    });
+
+    return {
+      action: 'handback',
+      ticketId: ticket.ticketId,
+      sourceMessageId,
+      handbackCount: hb.event.handbackCount,
+      routerSessionId: delivered.sessionId,
+    };
+  }
+
+  async function handleCli(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>> {
+    switch (req.action) {
+      case 'guide':
+        return { action: 'guide', guide: SUPERAGENT_GUIDE_TEXT };
+
+      case 'status': {
+        const cfg = deps.getConfig();
+        if (cfg?.enabled !== true) {
+          return { action: 'status', enabled: false };
+        }
+        const db = getStore();
+        const active = db.listTickets(deps.larkAppId, { activeOnly: true, limit: 200 });
+        const all = db.listTickets(deps.larkAppId, { activeOnly: false, limit: 200 });
+        const recentEvents = db.listRecentRoutingEvents(deps.larkAppId, { limit: 10 });
+        return {
+          action: 'status',
+          enabled: true,
+          config: cfg,
+          activeTicketCount: active.length,
+          totalTicketCount: all.length,
+          recentEvents,
+        };
+      }
+
+      case 'list': {
+        getEnabledConfigOrThrow();
+        const tickets = getStore().listTickets(deps.larkAppId, {
+          activeOnly: !req.all,
+          limit: req.limit ?? 30,
+        });
+        return { action: 'list', tickets };
+      }
+
+      case 'show': {
+        getEnabledConfigOrThrow();
+        const ticketId = normalizeTicketId(req.ticketId);
+        if (!ticketId) throw new SuperAgentError(400, 'invalid_ticket_id', '请提供合法的工单号（如 T-1）');
+        const db = getStore();
+        const ticket = db.getTicket(deps.larkAppId, ticketId);
+        if (!ticket) throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${ticketId}`);
+        const subscriptions = db.listSubscriptionsForTicket(deps.larkAppId, ticketId);
+        const events = db.listRecentRoutingEvents(deps.larkAppId, { ticketId, limit: 20 });
+        return { action: 'show', ticket, subscriptions, events };
+      }
+
+      case 'close': {
+        getEnabledConfigOrThrow();
+        const ticketId = normalizeTicketId(req.ticketId);
+        if (!ticketId) throw new SuperAgentError(400, 'invalid_ticket_id', '请提供合法的工单号（如 T-1）');
+        const targetStatus = req.status === 'done' ? 'done' : 'closed';
+        const updated = getStore().updateTicket(deps.larkAppId, ticketId, {
+          status: targetStatus,
+          ...(req.summary ? { summary: req.summary } : {}),
+          now: now(),
+        });
+        if (!updated) throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${ticketId}`);
+        return { action: 'close', ticket: updated };
+      }
+
+      case 'subscribe': {
+        getEnabledConfigOrThrow();
+        const ticketId = normalizeTicketId(req.ticketId);
+        if (!ticketId) throw new SuperAgentError(400, 'invalid_ticket_id', '请提供合法的 --ticket <T-N>');
+        if (!isSuperAgentSubscriptionKind(req.kind)) {
+          throw new SuperAgentError(400, 'invalid_kind', 'kind 必须是 thread | anchor_msg | external');
+        }
+        const chatId = (req.chatId ?? caller.chatId).trim();
+        const refId = (req.refId ?? '').trim();
+        if (!chatId || !refId) throw new SuperAgentError(400, 'missing_ref', 'subscribe 必须提供 --chat 与 --ref');
+        let sub: SuperAgentSubscription;
+        try {
+          sub = getStore().subscribe(deps.larkAppId, ticketId, req.kind, chatId, refId, now());
+        } catch (err) {
+          throw new SuperAgentError(404, 'ticket_not_found', err instanceof Error ? err.message : String(err));
+        }
+        return { action: 'subscribe', subscription: sub };
+      }
+
+      case 'unsubscribe': {
+        getEnabledConfigOrThrow();
+        const ticketId = normalizeTicketId(req.ticketId);
+        if (!ticketId) throw new SuperAgentError(400, 'invalid_ticket_id', '请提供合法的 --ticket <T-N>');
+        if (!isSuperAgentSubscriptionKind(req.kind)) {
+          throw new SuperAgentError(400, 'invalid_kind', 'kind 必须是 thread | anchor_msg | external');
+        }
+        const chatId = (req.chatId ?? caller.chatId).trim();
+        const refId = (req.refId ?? '').trim();
+        if (!chatId || !refId) throw new SuperAgentError(400, 'missing_ref', 'unsubscribe 必须提供 --chat 与 --ref');
+        const removed = getStore().unsubscribe(deps.larkAppId, ticketId, req.kind, chatId, refId, now());
+        return { action: 'unsubscribe', removed };
+      }
+
+      case 'route':
+        return executeRouteAction(req, caller);
+
+      case 'relay':
+      case 'handback': {
+        // 先检查是否属于本 daemon 管理的 Router 分区；否则按 worker thread 反查归属 Router 并跨 daemon 回调
+        const db = getStore();
+        const explicitId = req.ticketId ? normalizeTicketId(req.ticketId) : null;
+        const localTicket = explicitId ? db.getTicket(deps.larkAppId, explicitId) : undefined;
+        if (localTicket) {
+          return req.action === 'relay'
+            ? executeRelayAsRouter(req, {
+                workerAppId: caller.larkAppId,
+                workerChatId: caller.chatId,
+                workerThreadRoot: caller.rootMessageId,
+              })
+            : executeHandbackAsRouter(req, {
+                workerAppId: caller.larkAppId,
+                workerChatId: caller.chatId,
+                workerThreadRoot: caller.rootMessageId,
+              });
+        }
+        // 反查该子 Thread 归属的 Router Bot（支持跨 Bot Worker 调用 relay / handback）
+        const owned = caller.rootMessageId
+          ? db.findTicketByWorkerThread(caller.larkAppId, caller.chatId, caller.rootMessageId, {
+              includeClosed: req.action === 'relay',
+            })
+          : undefined;
+        if (owned && owned.routerAppId !== deps.larkAppId) {
+          if (!deps.forwardRouterCallback) {
+            throw new SuperAgentError(503, 'router_callback_unavailable', `未配置跨 Bot 回调通道，无法回传给 Router ${owned.routerAppId}`);
+          }
+          const forwarded = await deps.forwardRouterCallback(owned.routerAppId, {
+            kind: req.action,
+            routerAppId: owned.routerAppId,
+            workerAppId: caller.larkAppId,
+            workerChatId: caller.chatId,
+            workerThreadRoot: caller.rootMessageId,
+            request: { ...req, ticketId: req.ticketId ?? owned.ticketId },
+          });
+          if (!forwarded.ok) {
+            throw new SuperAgentError(
+              forwarded.status || 502,
+              String(forwarded.body.error ?? 'router_callback_failed'),
+              String(forwarded.body.message ?? forwarded.body.error ?? '跨 Bot 回调 Router 失败'),
+            );
+          }
+          return forwarded.body;
+        }
+        return req.action === 'relay'
+          ? executeRelayAsRouter(req, {
+              workerAppId: caller.larkAppId,
+              workerChatId: caller.chatId,
+              workerThreadRoot: caller.rootMessageId,
+            })
+          : executeHandbackAsRouter(req, {
+              workerAppId: caller.larkAppId,
+              workerChatId: caller.chatId,
+              workerThreadRoot: caller.rootMessageId,
+            });
+      }
+
+      default:
+        throw new SuperAgentError(400, 'unknown_action', `不支持的操作：${String((req as { action?: unknown }).action)}`);
+    }
+  }
+
+  async function handleWorkerDeliver(payload: SuperAgentWorkerDeliverPayload): Promise<{ sessionId: string; created: boolean }> {
+    return deps.deliverLocalWorkerTurn({
+      chatId: payload.workerChatId,
+      threadRootId: payload.workerThreadRoot,
+      turnId: payload.turnId,
+      prompt: payload.prompt,
+      ownerOpenId: payload.ownerOpenId,
+      sessionTitle: `${payload.ticketId} · ${payload.ticketTitle}`,
+      workingDir: payload.workingDir,
+    });
+  }
+
+  async function handleRouterCallback(payload: SuperAgentRouterCallbackPayload): Promise<Record<string, unknown>> {
+    if (payload.routerAppId !== deps.larkAppId) {
+      throw new SuperAgentError(403, 'router_app_mismatch', '回调目标 Router App ID 不匹配');
+    }
+    const ctx = {
+      workerAppId: payload.workerAppId,
+      workerChatId: payload.workerChatId,
+      workerThreadRoot: payload.workerThreadRoot,
+    };
+    return payload.kind === 'relay'
+      ? executeRelayAsRouter(payload.request, ctx)
+      : executeHandbackAsRouter(payload.request, ctx);
+  }
+
+  return {
+    tryHandleInbound,
+    renderContextBlock,
+    handleCli,
+    handleWorkerDeliver,
+    handleRouterCallback,
+    close: () => {
+      store?.close();
+      store = null;
+    },
+  };
+}

@@ -1,0 +1,446 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { SuperAgentConfig } from '../src/core/superagent/model.js';
+import {
+  SuperAgentError,
+  createSuperAgentService,
+  type SuperAgentService,
+  type SuperAgentWorkerDeliverPayload,
+} from '../src/core/superagent/service.js';
+
+const tempDirs: string[] = [];
+
+function setupHarness(initialConfig?: SuperAgentConfig) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'botmux-sa-svc-'));
+  tempDirs.push(dataDir);
+  let currentNow = 10_000;
+  let msgSeq = 1;
+  let config: SuperAgentConfig | undefined = initialConfig ?? {
+    enabled: true,
+    includeDm: true,
+    globalChatIds: ['oc_global_hub'],
+    defaultWorkerChatId: 'oc_worker_pool',
+    maxInlineTickets: 12,
+    maxHandbacksPerMessage: 2,
+    stickySingleActiveWindowMs: 0,
+  };
+
+  const sentTexts: Array<{ chatId: string; text: string; messageId: string }> = [];
+  const repliedTexts: Array<{ targetMessageId: string; text: string; messageId: string }> = [];
+  const localWorkerTurns: Array<{ chatId: string; threadRootId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
+  const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string }> = [];
+  const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
+
+  let failNextLocalWorker = false;
+  let failNextSendTextInChat: string | null = null;
+
+  const service: SuperAgentService = createSuperAgentService({
+    larkAppId: 'cli_router',
+    dataDir,
+    getConfig: () => config,
+    sendText: async (chatId, text) => {
+      if (failNextSendTextInChat === chatId) {
+        failNextSendTextInChat = null;
+        throw new Error('simulated_lark_send_failure');
+      }
+      const messageId = `om_sent_${msgSeq++}`;
+      sentTexts.push({ chatId, text, messageId });
+      return messageId;
+    },
+    replyText: async (targetMessageId, text) => {
+      const messageId = `om_reply_${msgSeq++}`;
+      repliedTexts.push({ targetMessageId, text, messageId });
+      return messageId;
+    },
+    deliverLocalWorkerTurn: async (input) => {
+      if (failNextLocalWorker) {
+        failNextLocalWorker = false;
+        throw new Error('worker_busy_timeout');
+      }
+      localWorkerTurns.push({
+        chatId: input.chatId,
+        threadRootId: input.threadRootId,
+        turnId: input.turnId,
+        prompt: input.prompt,
+        ownerOpenId: input.ownerOpenId,
+      });
+      return { sessionId: `sess_w_${localWorkerTurns.length}`, created: true };
+    },
+    deliverLocalRouterTurn: async (input) => {
+      localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt });
+      return { sessionId: 'sess_router_main', created: false };
+    },
+    deliverPeerWorkerTurn: async (targetAppId, payload) => {
+      peerDeliveries.push({ targetAppId, payload });
+      return { ok: true, sessionId: `sess_peer_${peerDeliveries.length}` };
+    },
+    now: () => currentNow,
+  });
+
+  return {
+    dataDir,
+    service,
+    sentTexts,
+    repliedTexts,
+    localWorkerTurns,
+    localRouterTurns,
+    peerDeliveries,
+    setNow: (ms: number) => { currentNow = ms; },
+    setConfig: (next: SuperAgentConfig | undefined) => { config = next; },
+    failNextLocalWorkerOnce: () => { failNextLocalWorker = true; },
+    failNextSendTextOnce: (chatId: string) => { failNextSendTextInChat = chatId; },
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('SuperAgentService 端到端闭环与对抗场景', () => {
+  it('完整闭环：Slow Path 建单 → 引用回执 0 模型直通 → Relay 自动锚定 → 链式直通 → #T-N 标签直通', async () => {
+    const h = setupHarness();
+    try {
+      // 1. 新消息进全局 DM：无活跃工单 → 走 Slow Path (router_eval)
+      const first = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_user_1',
+        text: '帮我调研并修复支付超时问题',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(first.handled).toBe(false);
+      if (!first.handled) expect(first.decision.kind).toBe('router_eval');
+
+      // 2. 全局 Router 决定新建子工单并派发子 Thread
+      const routed = await h.service.handleCli(
+        {
+          action: 'route',
+          isNew: true,
+          title: '修复支付超时',
+          brief: '排查支付回调链路超时并补单测',
+        },
+        { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const receiptMsgId = String(routed.receiptMessageId);
+      expect(threadRoot).toMatch(/^om_sent_/);
+      expect(receiptMsgId).toMatch(/^om_sent_/);
+      expect(h.localWorkerTurns).toHaveLength(1);
+      expect(h.localWorkerTurns[0].chatId).toBe('oc_worker_pool');
+      expect(h.localWorkerTurns[0].threadRootId).toBe(threadRoot);
+
+      // Router 上下文块应内联展示 T-1 摘要；Worker 子线程上下文块应展示 relay / handback 协议
+      const routerBlock = h.service.renderContextBlock({ chatId: 'oc_dm_user', chatType: 'p2p', scope: 'chat' });
+      expect(routerBlock).toContain('T-1');
+      expect(routerBlock).toContain('修复支付超时');
+      const workerBlock = h.service.renderContextBlock({
+        chatId: 'oc_worker_pool',
+        chatType: 'group',
+        scope: 'thread',
+        rootMessageId: threadRoot,
+      });
+      expect(workerBlock).toContain('botmux superagent relay --ticket T-1');
+      expect(workerBlock).toContain('botmux superagent handback --ticket T-1');
+
+      // 3. 用户在全局 DM 引用回复回执卡 → Fast Path 0 成本直通到子 Thread（不唤醒 Router）
+      const ptQuote = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_user_2',
+        parentId: receiptMsgId,
+        text: '顺便看下东南亚集群的超时配置',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(ptQuote.handled && ptQuote.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(2);
+      expect(h.localWorkerTurns[1].threadRootId).toBe(threadRoot);
+      expect(h.localWorkerTurns[1].prompt).toContain('东南亚集群的超时配置');
+
+      // 4. Worker 通过 relay 回传阶段进展 → 自动把新回传消息登记为 anchor_msg
+      const relayed = await h.service.handleCli(
+        {
+          action: 'relay',
+          status: 'in_progress',
+          message: '已定位到网关 5s 读超时，准备改配置并补回归',
+        },
+        {
+          sessionId: 'sess_w_1',
+          larkAppId: 'cli_router',
+          chatId: 'oc_worker_pool',
+          scope: 'thread',
+          rootMessageId: threadRoot,
+        },
+      );
+      const relayedGlobalMsgId = String(relayed.globalMessageId);
+      expect(relayed.anchorSubscribed).toBe(true);
+
+      // 5. 用户直接引用这条 relay 进展消息 → 再次零成本直通进子 Thread
+      const ptChain = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_user_3',
+        parentId: relayedGlobalMsgId,
+        text: '改成 15s 吧',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(ptChain.handled && ptChain.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(3);
+      expect(h.localWorkerTurns[2].prompt).toContain('改成 15s 吧');
+
+      // 6. 用户发 `#T-1 确认下灰度范围`（无引用） → 显式标签直通并剥离前缀
+      const ptTag = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_user_4',
+        text: '#T-1 确认下灰度范围',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(ptTag.handled && ptTag.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(4);
+      expect(h.localWorkerTurns[3].prompt).toContain('确认下灰度范围');
+      expect(h.localWorkerTurns[3].prompt).not.toContain('#T-1 确认下灰度范围');
+
+      // 7. 同一消息直接发在 Worker 自身线程内 → 不触发自回环直通
+      const selfThreadMsg = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_worker_pool',
+        chatType: 'group',
+        messageId: 'om_in_worker_thread',
+        rootId: threadRoot,
+        text: '我在子话题里直接和你聊',
+        isSlashCommand: false,
+      });
+      expect(selfThreadMsg.handled).toBe(false);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('跨 Bot 派发绝不跨应用传递 app-scoped open_id，且支持斜杠命令绕过', async () => {
+    const h = setupHarness();
+    try {
+      await h.service.handleCli(
+        {
+          action: 'route',
+          isNew: true,
+          title: '跨 Bot 任务',
+          brief: '由子 Bot 执行前端验证',
+          workerAppId: 'cli_fe_worker',
+        },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_router_scoped_id' },
+      );
+      expect(h.peerDeliveries).toHaveLength(1);
+      expect(h.peerDeliveries[0].targetAppId).toBe('cli_fe_worker');
+      // 关键安全不变量：跨应用投递不得携带来源应用的 open_id
+      expect(h.peerDeliveries[0].payload.ownerOpenId).toBeUndefined();
+
+      // 斜杠命令即便引用锚点也必须绕过直通
+      const slash = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_cmd_1',
+        parentId: h.sentTexts[1].messageId,
+        text: '/help',
+        isSlashCommand: true,
+      });
+      expect(slash).toEqual({ handled: false, decision: { kind: 'bypass_command' } });
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('对抗场景 ① 人工中途干预：关单或关闭开关后，旧回执锚点立刻停止直通', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '临时排查', brief: '看日志' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' },
+      );
+      const receiptId = String(routed.receiptMessageId);
+
+      // 人工把工单关掉
+      await h.service.handleCli(
+        { action: 'close', ticketId: 'T-1', summary: '人工取消' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' },
+      );
+
+      // 再次引用旧回执卡 → 绝不再直通到已关工单，退回 Router 语义裁决
+      const afterClose = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_after_close',
+        parentId: receiptId,
+        text: '重新开个新需求吧',
+        isSlashCommand: false,
+      });
+      expect(afterClose.handled).toBe(false);
+      if (!afterClose.handled) expect(afterClose.decision.kind).toBe('router_eval');
+      expect(h.localWorkerTurns).toHaveLength(1);
+
+      // 人工关闭总开关 → 立刻返回 disabled
+      h.setConfig({ enabled: false });
+      const afterDisable = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_after_disable',
+        text: '你好',
+        isSlashCommand: false,
+      });
+      expect(afterDisable).toEqual({ handled: false, decision: { kind: 'disabled' } });
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('对抗场景 ② 半步失败恢复：Worker 投递失败可重试不永久静默；回执发送失败不丢工单；重复事件幂等', async () => {
+    const h = setupHarness();
+    try {
+      // 场景 2a：route --new 时回执发群失败，但 Worker 已启动 → 保留工单并返回 warning
+      h.failNextSendTextOnce('oc_dm_user');
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '半步测试', brief: '验证回执容错' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' },
+      );
+      expect(String(routed.warning)).toContain('receipt_post_failed');
+      expect(h.localWorkerTurns).toHaveLength(1);
+
+      // 场景 2b：直通投递首次失败 → 落盘 failed，同一消息重试可以接管成功
+      h.failNextLocalWorkerOnce();
+      const failedPt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_retry_msg',
+        text: '#T-1 第一次会超时',
+        isSlashCommand: false,
+      });
+      expect(failedPt.handled && failedPt.outcome === 'passthrough_failed').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(1);
+
+      const retriedPt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_retry_msg',
+        text: '#T-1 第一次会超时',
+        isSlashCommand: false,
+      });
+      expect(retriedPt.handled && retriedPt.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(2);
+
+      // 场景 2c：已送达后飞书重推同一 messageId → 严格幂等不重复投递 Worker
+      const dupPt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_retry_msg',
+        text: '#T-1 第一次会超时',
+        isSlashCommand: false,
+      });
+      expect(dupPt.handled && dupPt.outcome === 'duplicate').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(2);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('对抗场景 ③ Handback 退回重路由与防环上限 + 粘性窗口边界', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 60_000,
+    });
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '后端排障', brief: '查 502' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' },
+      );
+
+      // 窗口内（+30s）唯一活跃工单 → 粘性直通
+      h.setNow(40_000);
+      const stickyHit = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_misrouted',
+        text: '顺便帮我买张明天机票',
+        isSlashCommand: false,
+      });
+      expect(stickyHit.handled && stickyHit.outcome === 'passthrough_delivered').toBe(true);
+
+      // Worker 发现越界 → Handback 退回全局 Router（第 1、2 次放行，第 3 次熔断）
+      const hb1 = await h.service.handleCli(
+        {
+          action: 'handback',
+          ticketId: 'T-1',
+          sourceMessageId: 'om_misrouted',
+          reason: '与后端 502 无关',
+          message: '顺便帮我买张明天机票',
+          unsubscribe: true,
+        },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread' },
+      );
+      expect(hb1.handbackCount).toBe(1);
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0].prompt).toContain('Handback 退回重路由');
+
+      const hb2 = await h.service.handleCli(
+        {
+          action: 'handback',
+          ticketId: 'T-1',
+          sourceMessageId: 'om_misrouted',
+          reason: '再次越界',
+          message: '顺便帮我买张明天机票',
+        },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread' },
+      );
+      expect(hb2.handbackCount).toBe(2);
+
+      await expect(
+        h.service.handleCli(
+          {
+            action: 'handback',
+            ticketId: 'T-1',
+            sourceMessageId: 'om_misrouted',
+            reason: '第三次必须阻断防死循环',
+            message: '顺便帮我买张明天机票',
+          },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread' },
+        ),
+      ).rejects.toMatchObject({ status: 409, code: 'handback_limit_exceeded' } satisfies Partial<SuperAgentError>);
+
+      // 超出粘性窗口（+120s > 60s）→ 不再粘性直通，回到 Router 慢路径
+      h.setNow(160_000);
+      const afterStickyWindow = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_after_window',
+        text: '另外开个前端需求',
+        isSlashCommand: false,
+      });
+      expect(afterStickyWindow.handled).toBe(false);
+      if (!afterStickyWindow.handled) expect(afterStickyWindow.decision.kind).toBe('router_eval');
+    } finally {
+      h.service.close();
+    }
+  });
+});

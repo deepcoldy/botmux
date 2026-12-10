@@ -1,0 +1,319 @@
+/**
+ * `botmux superagent` CLI 参数解析与人类可读输出（纯函数，无 I/O）。
+ */
+import {
+  isSuperAgentSubscriptionKind,
+  type SuperAgentCliAction,
+  type SuperAgentCliRequest,
+  type SuperAgentRoutingEvent,
+  type SuperAgentSubscription,
+  type SuperAgentTicket,
+} from '../core/superagent/model.js';
+
+export const SUPERAGENT_CLI_USAGE = `用法:
+  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+  botmux superagent route --ticket <T-N> --message "<追问内容>"
+  botmux superagent relay [--ticket <T-N>] [--status in_progress|blocked|completed|failed] "<回传正文>"
+  botmux superagent handback [--ticket <T-N>] --reason "<退回原因>" --message "<原用户消息>" [--source-message-id <om_...>] [--unsubscribe]
+  botmux superagent subscribe --ticket <T-N> --kind thread|anchor_msg|external --ref <id> [--chat <oc_...>]
+  botmux superagent unsubscribe --ticket <T-N> --kind thread|anchor_msg|external --ref <id> [--chat <oc_...>]
+  botmux superagent list [--all] [--limit <N>]
+  botmux superagent show <T-N>
+  botmux superagent close <T-N> [--done] [--summary "<收尾摘要>"]
+  botmux superagent status
+  botmux superagent guide
+
+通用参数:
+  --session-id <id>   显式指定当前会话 ID（会话内自动推断）
+  --json              以 JSON 输出结果
+  -h, --help          显示帮助`;
+
+export interface ParsedSuperAgentCli {
+  action: SuperAgentCliAction;
+  json: boolean;
+  sessionId?: string;
+  request: SuperAgentCliRequest;
+}
+
+export type ParseSuperAgentArgsResult =
+  | { ok: true; help: true }
+  | { ok: true; help: false; parsed: ParsedSuperAgentCli }
+  | { ok: false; error: string };
+
+const ACTIONS = new Set<SuperAgentCliAction>([
+  'route',
+  'relay',
+  'handback',
+  'subscribe',
+  'unsubscribe',
+  'list',
+  'show',
+  'close',
+  'status',
+  'guide',
+]);
+
+export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArgsResult {
+  if (argv.length === 0 || argv.includes('-h') || argv.includes('--help')) {
+    return { ok: true, help: true };
+  }
+  const rawAction = argv[0] as SuperAgentCliAction;
+  if (!ACTIONS.has(rawAction)) {
+    return { ok: false, error: `未知子命令：${argv[0]}` };
+  }
+
+  let json = false;
+  let sessionId: string | undefined;
+  const req: SuperAgentCliRequest = { action: rawAction };
+  const positional: string[] = [];
+
+  const takeValue = (i: number, flag: string): { ok: true; val: string; next: number } | { ok: false; error: string } => {
+    const val = argv[i + 1];
+    if (val === undefined) return { ok: false, error: `${flag} 缺少参数值` };
+    return { ok: true, val, next: i + 1 };
+  };
+
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    if (arg === '--session-id') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      sessionId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--new') {
+      req.isNew = true;
+      continue;
+    }
+    if (arg === '--all') {
+      req.all = true;
+      continue;
+    }
+    if (arg === '--done') {
+      req.status = 'done';
+      continue;
+    }
+    if (arg === '--unsubscribe') {
+      req.unsubscribe = true;
+      continue;
+    }
+    if (arg === '--ticket' || arg === '-t') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.ticketId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--title') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.title = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--brief') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.brief = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--message' || arg === '-m') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.message = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--worker-app') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.workerAppId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--chat') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      if (rawAction === 'route') req.workerChatId = r.val;
+      else req.chatId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--repo' || arg === '--cwd') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.workingDir = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--status') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.status = r.val as SuperAgentCliRequest['status'];
+      i = r.next;
+      continue;
+    }
+    if (arg === '--summary') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.summary = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--reason') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.reason = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--source-message-id') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.sourceMessageId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--kind') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      if (!isSuperAgentSubscriptionKind(r.val)) {
+        return { ok: false, error: `--kind 必须是 thread | anchor_msg | external，收到：${r.val}` };
+      }
+      req.kind = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--ref') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.refId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--limit') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      const n = Number(r.val);
+      if (!Number.isInteger(n) || n < 1 || n > 200) {
+        return { ok: false, error: '--limit 必须是 1..200 的整数' };
+      }
+      req.limit = n;
+      i = r.next;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return { ok: false, error: `未知参数：${arg}` };
+    }
+    positional.push(arg);
+  }
+
+  if ((rawAction === 'show' || rawAction === 'close') && !req.ticketId && positional[0]) {
+    req.ticketId = positional[0];
+  }
+  if (rawAction === 'relay' && !req.message && positional.length > 0) {
+    req.message = positional.join(' ');
+  }
+  if (rawAction === 'route' && !req.message && !req.brief && positional.length > 0) {
+    req.message = positional.join(' ');
+  }
+
+  return {
+    ok: true,
+    help: false,
+    parsed: {
+      action: rawAction,
+      json,
+      ...(sessionId ? { sessionId } : {}),
+      request: req,
+    },
+  };
+}
+
+export function formatSuperAgentResult(action: SuperAgentCliAction, data: Record<string, unknown>): string {
+  switch (action) {
+    case 'guide':
+      return String(data.guide ?? '');
+
+    case 'status': {
+      if (data.enabled !== true) return 'Super-Agent：未开启';
+      const events = Array.isArray(data.recentEvents) ? (data.recentEvents as SuperAgentRoutingEvent[]) : [];
+      const lines = [
+        `Super-Agent：已开启`,
+        `活跃工单：${String(data.activeTicketCount ?? 0)} / 总工单：${String(data.totalTicketCount ?? 0)}`,
+      ];
+      if (events.length > 0) {
+        lines.push('最近路由事件：');
+        for (const ev of events.slice(0, 5)) {
+          lines.push(`  - [${ev.status}] ${ev.path} ${ev.ticketId ?? '-'} (${ev.sourceMessageId})`);
+        }
+      }
+      return lines.join('\n');
+    }
+
+    case 'list': {
+      const tickets = Array.isArray(data.tickets) ? (data.tickets as SuperAgentTicket[]) : [];
+      if (tickets.length === 0) return '暂无工单。';
+      return tickets
+        .map(t => `${t.ticketId} [${t.status}] ${t.title} (${t.workerThreadRoot ?? '未绑定'})`)
+        .join('\n');
+    }
+
+    case 'show': {
+      const ticket = data.ticket as SuperAgentTicket | undefined;
+      if (!ticket) return '未找到工单。';
+      const subs = Array.isArray(data.subscriptions) ? (data.subscriptions as SuperAgentSubscription[]) : [];
+      const lines = [
+        `${ticket.ticketId} [${ticket.status}] ${ticket.title}`,
+        `全局入口：${ticket.originChatId}`,
+        `Worker：${ticket.workerAppId ?? 'self'} / ${ticket.workerChatId ?? '-'} / ${ticket.workerThreadRoot ?? '-'}`,
+        ...(ticket.summary ? [`摘要：${ticket.summary}`] : []),
+        `订阅（${subs.length} 条）：`,
+        ...subs.map(s => `  - [${s.active ? 'active' : 'off'}] ${s.kind} ${s.chatId}:${s.refId}`),
+      ];
+      return lines.join('\n');
+    }
+
+    case 'route': {
+      const ticket = data.ticket as SuperAgentTicket | undefined;
+      const mode = data.mode === 'new' ? '新建并路由' : '追投路由';
+      const lines = [
+        `✓ ${mode}成功：${ticket?.ticketId ?? '-'} · ${ticket?.title ?? ''}`,
+        ...(ticket?.workerThreadRoot ? [`  Worker Thread：${ticket.workerChatId}/${ticket.workerThreadRoot}`] : []),
+        ...(data.receiptMessageId ? [`  全局回执锚点：${String(data.receiptMessageId)}`] : []),
+        ...(data.warning ? [`  ⚠ ${String(data.warning)}`] : []),
+      ];
+      return lines.join('\n');
+    }
+
+    case 'relay': {
+      const ticket = data.ticket as SuperAgentTicket | undefined;
+      return `✓ 已回传 ${ticket?.ticketId ?? '-'} 到全局入口 ${String(data.globalChatId ?? '-')}（消息 ${String(data.globalMessageId ?? '-')}${data.anchorSubscribed ? '，已登记引用直通锚点' : ''}）`;
+    }
+
+    case 'handback':
+      return `✓ 已将消息 ${String(data.sourceMessageId ?? '-')} 从 ${String(data.ticketId ?? '-')} 退回全局 Router（第 ${String(data.handbackCount ?? 1)} 次）`;
+
+    case 'subscribe': {
+      const sub = data.subscription as SuperAgentSubscription | undefined;
+      return `✓ 已订阅 ${sub?.ticketId ?? '-'} ← ${sub?.kind ?? ''} ${sub?.chatId ?? ''}:${sub?.refId ?? ''}`;
+    }
+
+    case 'unsubscribe':
+      return data.removed ? '✓ 已取消订阅' : '未找到活跃订阅记录';
+
+    case 'close': {
+      const ticket = data.ticket as SuperAgentTicket | undefined;
+      return `✓ 已更新工单 ${ticket?.ticketId ?? '-'} 状态为 ${ticket?.status ?? 'closed'}`;
+    }
+
+    default:
+      return JSON.stringify(data, null, 2);
+  }
+}

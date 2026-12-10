@@ -1151,15 +1151,51 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   }
 }
 
+export type SuperAgentContextBlockProvider = (input: {
+  larkAppId: string;
+  chatId: string;
+  chatType?: 'group' | 'p2p';
+  scope?: 'thread' | 'chat';
+  rootMessageId?: string;
+}) => string;
+
+let superAgentContextBlockProvider: SuperAgentContextBlockProvider | null = null;
+
+/** daemon 启动时注入 Super-Agent 上下文渲染器；未注入或未开启时返回空串。 */
+export function setSuperAgentContextBlockProvider(provider: SuperAgentContextBlockProvider | null): void {
+  superAgentContextBlockProvider = provider;
+}
+
+export function renderSuperAgentContextBlock(
+  larkAppId: string | undefined,
+  chatId: string | undefined,
+  sessionId?: string,
+): string {
+  if (!larkAppId || !chatId || !superAgentContextBlockProvider) return '';
+  try {
+    const persisted = sessionId ? sessionStore.getSession(sessionId) : undefined;
+    return superAgentContextBlockProvider({
+      larkAppId,
+      chatId,
+      ...(persisted?.chatType ? { chatType: persisted.chatType } : {}),
+      ...(persisted?.scope ? { scope: persisted.scope } : {}),
+      ...(persisted?.rootMessageId ? { rootMessageId: persisted.rootMessageId } : {}),
+    });
+  } catch {
+    return '';
+  }
+}
+
 function renderApplicationRoleBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean },
+  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string },
 ): string {
   return [
     renderRoleContextBlock(larkAppId, chatId, opts),
     renderProjectGroupModeBlock(larkAppId, chatId),
     renderStewardContextBlock(larkAppId, chatId),
+    renderSuperAgentContextBlock(larkAppId, chatId, opts?.sessionId),
   ].filter(Boolean).join('\n\n');
 }
 
@@ -1866,6 +1902,7 @@ function buildNewTopicBlocks(
 
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
     escapeTagLikeContent: compactTraexRpcContext,
+    sessionId,
   });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
@@ -2152,7 +2189,7 @@ export function buildNewTopicCliInput(
       { ...opts, attachments, cliId },
     );
   }
-  const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId);
+  const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, { sessionId });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
@@ -2351,6 +2388,7 @@ function buildFollowUpBlocks(
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
     followUp: !opts?.traexRpcContext,
     escapeTagLikeContent: !!opts?.traexRpcContext,
+    sessionId,
   });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
@@ -3049,7 +3087,7 @@ function buildFollowUpCliInputUnmarked(
       opts,
     );
   }
-  const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true });
+  const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true, sessionId });
   const formattingBlock = followUpFormattingBlock(opts, {
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
     injectsSessionContext: true,

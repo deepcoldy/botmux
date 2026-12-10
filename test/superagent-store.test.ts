@@ -1,0 +1,188 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
+
+const tempDirs: string[] = [];
+
+function createTempStore(): { dir: string; store: SuperAgentStore } {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-sa-store-'));
+  tempDirs.push(dir);
+  return { dir, store: new SuperAgentStore(superAgentDbPath(dir)) };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('SuperAgentStore (SQLite 持久层)', () => {
+  it('按 routerAppId 独立分配单调 Ticket 编号并跨重启持久保留', () => {
+    const { dir, store } = createTempStore();
+    const t1 = store.createTicket({
+      routerAppId: 'cli_router_a',
+      title: '排查登录超时',
+      originChatId: 'oc_dm_a',
+      workerAppId: 'cli_worker_1',
+      workerChatId: 'oc_workers',
+      workerThreadRoot: 'om_thread_1',
+      initialSubscriptions: [
+        { kind: 'thread', chatId: 'oc_workers', refId: 'om_thread_1' },
+        { kind: 'anchor_msg', chatId: 'oc_dm_a', refId: 'om_receipt_1' },
+      ],
+      now: 1000,
+    });
+    const t2 = store.createTicket({
+      routerAppId: 'cli_router_a',
+      title: '优化编译速度',
+      originChatId: 'oc_dm_a',
+      now: 2000,
+    });
+    const otherAppTicket = store.createTicket({
+      routerAppId: 'cli_router_b',
+      title: '另一个 bot 的工单',
+      originChatId: 'oc_dm_b',
+      now: 3000,
+    });
+
+    expect(t1.ticketId).toBe('T-1');
+    expect(t2.ticketId).toBe('T-2');
+    expect(otherAppTicket.ticketId).toBe('T-1');
+    store.close();
+
+    // 模拟 daemon 重启重新打开 SQLite
+    const reopened = new SuperAgentStore(superAgentDbPath(dir));
+    try {
+      expect(reopened.getTicket('cli_router_a', 'T-1')?.title).toBe('排查登录超时');
+      expect(reopened.findTicketsBySubscription('cli_router_a', 'anchor_msg', 'oc_dm_a', 'om_receipt_1').map(t => t.ticketId)).toEqual(['T-1']);
+      expect(reopened.findTicketByWorkerThread('cli_worker_1', 'oc_workers', 'om_thread_1')?.ticketId).toBe('T-1');
+      const t3 = reopened.createTicket({ routerAppId: 'cli_router_a', title: '重启后新工单', originChatId: 'oc_dm_a', now: 4000 });
+      expect(t3.ticketId).toBe('T-3');
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('支持 N:M 订阅、退订与关单自动退出活跃直通集合', () => {
+    const { store } = createTempStore();
+    try {
+      const t1 = store.createTicket({ routerAppId: 'cli_r', title: '前端改造', originChatId: 'oc_dm', now: 1000 });
+      const t2 = store.createTicket({ routerAppId: 'cli_r', title: '后端改造', originChatId: 'oc_dm', now: 2000 });
+
+      store.subscribe('cli_r', t1.ticketId, 'thread', 'oc_proj', 'om_shared_topic', 2100);
+      store.subscribe('cli_r', t2.ticketId, 'thread', 'oc_proj', 'om_shared_topic', 2200);
+      expect(store.findTicketsBySubscription('cli_r', 'thread', 'oc_proj', 'om_shared_topic').map(t => t.ticketId)).toEqual(['T-2', 'T-1']);
+
+      // 退订 T-2 后只剩 T-1
+      expect(store.unsubscribe('cli_r', t2.ticketId, 'thread', 'oc_proj', 'om_shared_topic', 2300)).toBe(true);
+      expect(store.findTicketsBySubscription('cli_r', 'thread', 'oc_proj', 'om_shared_topic').map(t => t.ticketId)).toEqual(['T-1']);
+
+      // 关闭 T-1 后默认不再命中活跃直通；显式 includeClosed 仍可回查
+      store.updateTicket('cli_r', t1.ticketId, { status: 'closed', now: 2400 });
+      expect(store.findTicketsBySubscription('cli_r', 'thread', 'oc_proj', 'om_shared_topic')).toEqual([]);
+      expect(store.findTicketsBySubscription('cli_r', 'thread', 'oc_proj', 'om_shared_topic', { includeClosed: true }).map(t => t.ticketId)).toEqual(['T-1']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('入站事件认领具备幂等性，且失败事件允许重领不永久静默', () => {
+    const { store } = createTempStore();
+    try {
+      const c1 = store.claimRoutingEvent({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_in_1',
+        path: 'passthrough_quote',
+        ticketId: 'T-1',
+        now: 1000,
+      });
+      expect(c1.claimed).toBe(true);
+
+      // 仍在途时重复到达 → 拒绝二次投递
+      const dup = store.claimRoutingEvent({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_in_1',
+        path: 'passthrough_quote',
+        ticketId: 'T-1',
+        now: 1100,
+      });
+      expect(dup.claimed).toBe(false);
+
+      // 标记失败后允许重试接管
+      store.settleRoutingEvent('cli_r', 'om_in_1', 'failed', { detail: 'timeout', now: 1200 });
+      const reclaimed = store.claimRoutingEvent({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_in_1',
+        path: 'passthrough_quote',
+        ticketId: 'T-1',
+        now: 1300,
+      });
+      expect(reclaimed.claimed && reclaimed.reclaimed).toBe(true);
+
+      // 送达后再来重投 → 永远幂等拒绝
+      store.settleRoutingEvent('cli_r', 'om_in_1', 'delivered', { now: 1400 });
+      const afterDelivered = store.claimRoutingEvent({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_in_1',
+        path: 'passthrough_quote',
+        ticketId: 'T-1',
+        now: 1500,
+      });
+      expect(afterDelivered.claimed).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('recordHandback 严格执行单消息退回次数上限防死循环', () => {
+    const { store } = createTempStore();
+    try {
+      const h1 = store.recordHandback({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_user_99',
+        ticketId: 'T-1',
+        reason: '非本模块问题',
+        maxHandbacks: 2,
+        now: 1000,
+      });
+      expect(h1.ok && h1.event.handbackCount).toBe(1);
+
+      const h2 = store.recordHandback({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_user_99',
+        ticketId: 'T-2',
+        reason: '仍不属于我',
+        maxHandbacks: 2,
+        now: 2000,
+      });
+      expect(h2.ok && h2.event.handbackCount).toBe(2);
+
+      const h3 = store.recordHandback({
+        routerAppId: 'cli_r',
+        sourceChatId: 'oc_dm',
+        sourceMessageId: 'om_user_99',
+        ticketId: 'T-3',
+        reason: '第三次退回必须被阻断',
+        maxHandbacks: 2,
+        now: 3000,
+      });
+      expect(h3).toEqual({
+        ok: false,
+        reason: 'handback_limit_exceeded',
+        handbackCount: 2,
+        maxHandbacks: 2,
+      });
+    } finally {
+      store.close();
+    }
+  });
+});

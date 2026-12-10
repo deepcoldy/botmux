@@ -1,0 +1,100 @@
+import { describe, expect, it } from 'vitest';
+import {
+  isGlobalRouterSurface,
+  normalizeSuperAgentConfig,
+  normalizeTicketId,
+  parseExplicitTicketTag,
+} from '../src/core/superagent/model.js';
+import { formatSuperAgentResult, parseSuperAgentArgs } from '../src/cli/superagent-command.js';
+
+describe('superagent model & config normalization', () => {
+  it('默认关闭：null/undefined/enabled=false 返回 null（零副作用）', () => {
+    expect(normalizeSuperAgentConfig(undefined)).toEqual({ ok: true, value: null });
+    expect(normalizeSuperAgentConfig(null)).toEqual({ ok: true, value: null });
+    expect(normalizeSuperAgentConfig({ enabled: false })).toEqual({ ok: true, value: null });
+  });
+
+  it('开启时应用安全默认值并去重 globalChatIds', () => {
+    const res = normalizeSuperAgentConfig({
+      enabled: true,
+      globalChatIds: ['oc_hub_1', 'oc_hub_1', 'oc_hub_2'],
+      defaultWorkerChatId: 'oc_workers',
+      defaultWorkerAppId: 'cli_worker_a',
+      routerPrompt: '  优先派发给同仓库子线程  ',
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value).toEqual({
+      enabled: true,
+      globalChatIds: ['oc_hub_1', 'oc_hub_2'],
+      includeDm: true,
+      defaultWorkerChatId: 'oc_workers',
+      defaultWorkerAppId: 'cli_worker_a',
+      routerPrompt: '优先派发给同仓库子线程',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+  });
+
+  it('非法配置 fail-closed 拒绝（includeDm=false 且无群 / 非法 ID / 越界数值）', () => {
+    expect(normalizeSuperAgentConfig('bad').ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, includeDm: false }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, globalChatIds: ['not_a_chat'] }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, defaultWorkerAppId: 'ou_wrong_prefix' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, maxInlineTickets: 0 }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, maxHandbacksPerMessage: 99 }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, stickySingleActiveWindowMs: -1 }).ok).toBe(false);
+  });
+
+  it('isGlobalRouterSurface 准确区分 DM 与配置的全局群', () => {
+    const cfg = { enabled: true, includeDm: true, globalChatIds: ['oc_global'] };
+    expect(isGlobalRouterSurface(cfg, 'oc_dm_1', 'p2p')).toBe(true);
+    expect(isGlobalRouterSurface(cfg, 'oc_global', 'group')).toBe(true);
+    expect(isGlobalRouterSurface(cfg, 'oc_other_group', 'group')).toBe(false);
+    expect(isGlobalRouterSurface({ enabled: true, includeDm: false, globalChatIds: ['oc_global'] }, 'oc_dm_1', 'p2p')).toBe(false);
+    expect(isGlobalRouterSurface(undefined, 'oc_dm_1', 'p2p')).toBe(false);
+  });
+
+  it('parseExplicitTicketTag 支持 #T-N / #TN / [T-N] / T-N: 并拒绝空正文与代码块', () => {
+    expect(parseExplicitTicketTag('#T-3 帮我补一下单测')).toEqual({ ticketId: 'T-3', strippedText: '帮我补一下单测' });
+    expect(parseExplicitTicketTag('#t12 继续跑构建')).toEqual({ ticketId: 'T-12', strippedText: '继续跑构建' });
+    expect(parseExplicitTicketTag('[T-7] 查下日志')).toEqual({ ticketId: 'T-7', strippedText: '查下日志' });
+    expect(parseExplicitTicketTag('T-9：把 diff 发我')).toEqual({ ticketId: 'T-9', strippedText: '把 diff 发我' });
+    expect(parseExplicitTicketTag('#T-3')).toBeNull();
+    expect(parseExplicitTicketTag('/close #T-3')).toBeNull();
+    expect(parseExplicitTicketTag('```\n#T-3 code\n```')).toBeNull();
+    expect(normalizeTicketId('#t5')).toBe('T-5');
+    expect(normalizeTicketId('T-0')).toBeNull();
+  });
+
+  it('CLI 参数解析支持 route / relay / handback / subscribe / close', () => {
+    const r1 = parseSuperAgentArgs(['route', '--new', '--title', '修登录 bug', '--brief', '查 auth.ts', '--json']);
+    expect(r1.ok && !r1.help && r1.parsed).toMatchObject({
+      action: 'route',
+      json: true,
+      request: { action: 'route', isNew: true, title: '修登录 bug', brief: '查 auth.ts' },
+    });
+
+    const r2 = parseSuperAgentArgs(['relay', '--ticket', 'T-2', '--status', 'completed', '已修完并合并']);
+    expect(r2.ok && !r2.help && r2.parsed.request).toMatchObject({
+      action: 'relay',
+      ticketId: 'T-2',
+      status: 'completed',
+      message: '已修完并合并',
+    });
+
+    const r3 = parseSuperAgentArgs(['handback', '--ticket', 'T-2', '--reason', '属于前端需求', '--message', '改下按钮颜色', '--unsubscribe']);
+    expect(r3.ok && !r3.help && r3.parsed.request).toMatchObject({
+      action: 'handback',
+      ticketId: 'T-2',
+      reason: '属于前端需求',
+      message: '改下按钮颜色',
+      unsubscribe: true,
+    });
+
+    expect(parseSuperAgentArgs(['subscribe', '--kind', 'invalid']).ok).toBe(false);
+    expect(parseSuperAgentArgs(['--help'])).toEqual({ ok: true, help: true });
+    expect(formatSuperAgentResult('status', { enabled: false })).toContain('未开启');
+  });
+});
