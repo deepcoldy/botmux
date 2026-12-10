@@ -80,6 +80,8 @@ export function planRemediation(input: {
 }): RemediationPlan {
   const masterOff = input.config?.enabled === false;
   const codeFixReady = !masterOff && input.config?.codeFix?.enabled === true && !!input.config.codeFix.repoDir
+    && input.config.codeFix.agentIsolation === 'external'
+    && (input.config.codeFix.confinedRunnerCommand?.length ?? 0) > 0
     && (input.config.codeFix.agentCommand?.length ?? 0) > 0;
   switch (input.category) {
     case 'daemon_stalled':

@@ -13,16 +13,17 @@ const USAGE = [
   '  botmux bugfix-bot enable --bot <appId> [--diagnosis-bot <appId> --model <modelId>]',
   '  botmux bugfix-bot disable',
   '  botmux bugfix-bot auto on|off                      # all automatic remediation',
-  '  botmux bugfix-bot autofix enable --repo <dir> --agent claude|codex|--agent-json \'["cmd",...]\'',
+  '  botmux bugfix-bot autofix enable --repo <dir> --agent-json \'["claude",...]\'',
+  '      --confined-runner-json \'["/abs/runner",...]\'  # wraps Agent and every gate',
   '      [--submit-json \'["cmd",...]\'] [--no-submit] [--base origin/master] [--max-per-day 2]',
   '  botmux bugfix-bot autofix disable',
 ].join('\n');
 
-/** Agent presets: prompt arrives on stdin; edits only, no shell beyond tests/git reads. */
-export const AGENT_PRESETS: Record<string, string[]> = {
-  claude: ['claude', '-p', '--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Glob,Grep,Bash(bun test:*),Bash(git diff:*),Bash(git status:*),Bash(git log:*)'],
-  codex: ['codex', 'exec', '--sandbox', 'workspace-write', '-'],
-};
+/** Agent presets are deliberately not built in: direct claude/codex processes
+ * inherit host credentials and do not provide the required whole-process
+ * filesystem/network boundary. --confined-runner-json names a trusted external
+ * runner which wraps both the Agent and all gate commands, enforces isolation,
+ * and provisions model auth only for the agent role. */
 
 function jsonArgv(value: string | undefined, name: string): string[] | undefined {
   if (value === undefined) return undefined;
@@ -152,9 +153,14 @@ async function autofix(args: string[]): Promise<number> {
   const repo = flag(args, '--repo');
   if (!repo || !isAbsolute(repo) || !existsSync(join(repo, '.git'))) throw new Error('--repo must be the absolute path of a BotMux git checkout');
   if (!existsSync(join(repo, 'node_modules'))) throw new Error(`${repo} has no node_modules: install dependencies there first`);
-  const preset = flag(args, '--agent');
-  const agentCommand = jsonArgv(flag(args, '--agent-json'), '--agent-json') ?? (preset ? AGENT_PRESETS[preset] : undefined);
-  if (!agentCommand) throw new Error(`--agent ${Object.keys(AGENT_PRESETS).join('|')} or --agent-json is required`);
+  if (flag(args, '--agent') !== undefined) {
+    throw new Error('bare --agent presets are unsupported; use --agent-json together with --confined-runner-json');
+  }
+  const agentCommand = jsonArgv(flag(args, '--agent-json'), '--agent-json');
+  const confinedRunnerCommand = jsonArgv(flag(args, '--confined-runner-json'), '--confined-runner-json');
+  if (!agentCommand || !confinedRunnerCommand) {
+    throw new Error('--agent-json and --confined-runner-json are both required; the runner wraps Agent and every gate with OS isolation');
+  }
   const submitCommand = jsonArgv(flag(args, '--submit-json'), '--submit-json');
   const noSubmit = args.includes('--no-submit');
   if (noSubmit && submitCommand) throw new Error('--no-submit cannot be used with --submit-json');
@@ -167,6 +173,8 @@ async function autofix(args: string[]): Promise<number> {
     enabled: true,
     repoDir: repo,
     agentCommand,
+    agentIsolation: 'external' as const,
+    confinedRunnerCommand,
     ...(submitCommand ? { submitCommand } : {}),
     ...(baseRef ? { baseRef } : {}),
     ...(maxPerDay !== undefined ? { maxPerDay } : {}),
@@ -208,7 +216,7 @@ async function status(json: boolean): Promise<number> {
       auto: config.autoRemediation?.enabled === true,
       restartStalledDaemon: config.autoRemediation?.enabled === true
         && config.autoRemediation?.restartStalledDaemon !== false,
-      codeFix: config.autoRemediation?.codeFix?.enabled === true ? { repoDir: config.autoRemediation.codeFix.repoDir, agent: config.autoRemediation.codeFix.agentCommand?.[0], submits: !!config.autoRemediation.codeFix.submitCommand } : null,
+      codeFix: config.autoRemediation?.codeFix?.enabled === true && config.autoRemediation.codeFix.agentIsolation === 'external' && !!config.autoRemediation.codeFix.confinedRunnerCommand?.length ? { repoDir: config.autoRemediation.codeFix.repoDir, agent: config.autoRemediation.codeFix.agentCommand?.[0], submits: !!config.autoRemediation.codeFix.submitCommand } : null,
       tasks: Object.values(state.remediation.tasks).map(task => ({ action: task.action, status: task.status, outcome: task.result?.outcome ?? null, url: task.result?.url ?? null })),
     },
     recent,

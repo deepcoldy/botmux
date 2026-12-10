@@ -28,7 +28,7 @@ const crashIncident = (overrides: Partial<BugfixIncident> = {}): BugfixIncident 
 /** Real git and child processes: generous bound for slow disks and loaded hosts. */
 const SLOW_MS = 60_000;
 
-const codeFixConfig = { enabled: true, repoDir: '/repo', agentCommand: ['agent'] };
+const codeFixConfig = { enabled: true, repoDir: '/repo', agentCommand: ['agent'], agentIsolation: 'external', confinedRunnerCommand: ['env'] } as const;
 
 describe('remediation policy: automate the deterministic, escalate the uncertain', () => {
   it('does not restart a stalled daemon by default; explicit `auto on` opts in', () => {
@@ -55,6 +55,10 @@ describe('remediation policy: automate the deterministic, escalate the uncertain
     expect(planRemediation({ category: 'unhandled_rejection', samples: ['TypeError: x without a stack'], config: { codeFix: codeFixConfig } }).action).toBe('human');
     expect(planRemediation({ category: 'unhandled_rejection', samples, config: undefined }).action).toBe('human');
     expect(planRemediation({ category: 'unhandled_rejection', samples, config: { enabled: false, codeFix: codeFixConfig } }).action).toBe('human');
+    const { agentIsolation: _external, ...legacyCodeFix } = codeFixConfig;
+    expect(planRemediation({ category: 'unhandled_rejection', samples, config: { codeFix: legacyCodeFix } }).action).toBe('human');
+    const { confinedRunnerCommand: _runner, ...withoutRunner } = codeFixConfig;
+    expect(planRemediation({ category: 'unhandled_rejection', samples, config: { codeFix: withoutRunner } }).action).toBe('human');
   });
 
   it('requires the real `at` frame anchor even when a bare path has line:col', () => {
@@ -123,6 +127,7 @@ describe('static robustness gates', () => {
 describe('code-fix pipeline (real git, scripted agent)', () => {
   let root: string;
   let repo: string;
+  let confinedRunner: string;
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
 
   beforeEach(() => {
@@ -138,6 +143,8 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     git('config', 'user.email', 'fixture@example.com');
     git('add', '-A');
     git('commit', '-q', '-m', 'base');
+    confinedRunner = join(root, 'confined-runner.sh');
+    writeFileSync(confinedRunner, `#!/bin/sh\nprintf '%s\\n' "$BUGFIX_CONFINED_ROLE" >> "${root}/roles.log"\nexec "$@"\n`, { mode: 0o755 });
   }, SLOW_MS);
   afterEach(() => rmSync(root, { recursive: true, force: true }), SLOW_MS);
 
@@ -160,7 +167,7 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
   // The "test" passes only when the source is fixed and the test file exists.
   const TEST = ['sh', '-c', 'test -f test/a.test.ts && grep -q fixed src/a.ts', 'gate', '{files}'];
   const config = (overrides: Partial<BugfixCodeFixConfig>): BugfixCodeFixConfig => ({
-    enabled: true, repoDir: repo, baseRef: 'master', agentCommand: agent(FIX), testCommand: TEST, typecheckCommand: ['true'],
+    enabled: true, repoDir: repo, baseRef: 'master', agentCommand: agent(FIX), agentIsolation: 'external', confinedRunnerCommand: [confinedRunner], testCommand: TEST, typecheckCommand: ['true'],
     submitCommand: ['sh', '-c', 'test -n "$BUGFIX_BRANCH" && test -s "$BUGFIX_PR_BODY_FILE" && echo "pushed $BUGFIX_BRANCH" && echo https://example.test/pr/42'],
     ...overrides,
   });
@@ -214,18 +221,92 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
   it('runs agent-written tests without the supervisor environment', async () => {
     process.env.BUGFIX_TEST_SECRET = 'do-not-leak';
     try {
-      const result = await run({ testCommand: ['sh', '-c', 'test -z "$BUGFIX_TEST_SECRET" && test -f test/a.test.ts && grep -q fixed src/a.ts', 'gate', '{files}'] });
+      const result = await run({ testCommand: ['sh', '-c', 'test "$BUGFIX_CONFINED_ROLE" = gate && test -z "$BUGFIX_TEST_SECRET" && test -f test/a.test.ts && grep -q fixed src/a.ts', 'gate', '{files}'] });
       expect(result.outcome).toBe('pr_opened');
     } finally {
       delete process.env.BUGFIX_TEST_SECRET;
     }
   }, SLOW_MS);
 
+  it.each([{ agentIsolation: undefined }, { confinedRunnerCommand: undefined }])('does not start any process without the complete external confinement contract', async override => {
+    let processCalls = 0;
+    const workRoot = join(root, 'unconfined-work');
+    const result = await runCodeFix(
+      { incident: crashIncident(), config: config(override), workRoot },
+      { run: async () => { processCalls += 1; throw new Error('must not execute'); }, log: () => undefined },
+    );
+    expect(result.outcome).toBe('failed');
+    expect(processCalls).toBe(0);
+    expect(existsSync(workRoot)).toBe(false);
+  }, SLOW_MS);
+
+  it('gives the external runner clean env and a disposable per-attempt HOME', async () => {
+    process.env.BUGFIX_TEST_SECRET = 'do-not-leak';
+    try {
+      const promptFile = join(root, 'work', `${crashIncident().id}.prompt.md`);
+      const result = await run({
+        agentCommand: agent(`printf '%s' "$BUGFIX_TEST_SECRET" > "$BUGFIX_PROMPT_FILE.secret"; printf '%s' "$HOME" > "$BUGFIX_PROMPT_FILE.home"; ${FIX}`),
+      });
+      expect(result.outcome).toBe('pr_opened');
+      const roles = readFileSync(join(root, 'roles.log'), 'utf8').trim().split('\n');
+      expect(roles).toEqual(['agent', 'gate', 'gate', 'gate']);
+      expect(readFileSync(`${promptFile}.secret`, 'utf8')).toBe('');
+      const agentHome = readFileSync(`${promptFile}.home`, 'utf8');
+      expect(agentHome).not.toBe(process.env.HOME);
+      expect(agentHome).toContain('.agent-home');
+      expect(existsSync(agentHome)).toBe(false);
+    } finally {
+      delete process.env.BUGFIX_TEST_SECRET;
+    }
+  }, SLOW_MS);
+
+  it('submits the reviewed commit from a clean host worktree without Agent leftovers', async () => {
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'agent-only.marker\n');
+    const result = await run({
+      agentCommand: agent(`${FIX}; printf 'not for submit' > agent-only.marker`),
+      submitCommand: ['sh', '-c', 'test "$(cd "$BUGFIX_WORKTREE" && pwd -P)" = "$(pwd -P)" && test "$(git rev-parse "$BUGFIX_BRANCH")" = "$(git rev-parse HEAD)" && test ! -e agent-only.marker && echo https://example.test/pr/clean'],
+    });
+    expect(result.outcome).toBe('pr_opened');
+    expect(result.url).toBe('https://example.test/pr/clean');
+    expect(result.gates.find(gate => gate.name === 'submit')).toMatchObject({ ok: true });
+  }, SLOW_MS);
+
+  it.each(['agent', 'gate'] as const)('refuses host git after an %s command rewrites the worktree .git pointer', async where => {
+    const rewrite = `printf 'gitdir: /nonexistent\\n' > .git`;
+    const workRoot = join(root, 'work');
+    const agentWorktree = join(workRoot, crashIncident().id);
+    let rewriteFinished = false;
+    let unsafeHostGitCalls = 0;
+    const result = await runCodeFix(
+      {
+        incident: crashIncident(),
+        config: config({
+          agentCommand: agent(where === 'agent' ? `${FIX}; ${rewrite}` : FIX),
+          ...(where === 'gate' ? { testCommand: ['sh', '-c', rewrite, 'gate', '{files}'] } : {}),
+        }),
+        workRoot,
+      },
+      {
+        run: async (argv, options) => {
+          const rewrites = argv.some(arg => arg.includes('gitdir: /nonexistent'));
+          const out = await spawnRunner(argv, options);
+          if (rewrites) rewriteFinished = true;
+          else if (rewriteFinished && argv[0] === 'git' && options.cwd === agentWorktree) unsafeHostGitCalls += 1;
+          return out;
+        },
+        log: () => undefined,
+        commandTimeoutMs: 30_000,
+      },
+    );
+    expect(result.outcome).toBe('failed');
+    expect(unsafeHostGitCalls).toBe(0);
+  }, SLOW_MS);
+
   it('stops before submitting when auto-fix is turned off during the run', async () => {
     let enabled = true;
     const result = await runCodeFix(
       { incident: crashIncident(), config: config({ agentCommand: agent(FIX) }), workRoot: join(root, 'work') },
-      { run: async (argv, options) => { if (argv[0] === 'sh' && argv[2]?.startsWith('printf')) enabled = false; return spawnRunner(argv, options); }, stillEnabled: () => enabled, log: () => undefined, commandTimeoutMs: 30_000 },
+      { run: async (argv, options) => { if (argv.includes(FIX)) enabled = false; return spawnRunner(argv, options); }, stillEnabled: () => enabled, log: () => undefined, commandTimeoutMs: 30_000 },
     );
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates.some(gate => gate.name === 'submit')).toBe(false);
@@ -239,7 +320,7 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
       {
         run: async (argv, options) => {
           const out = await spawnRunner(argv, options);
-          if (argv[0] === 'sh' && argv[3] === 'gate' && ++testRuns === 2) enabled = false; // after the red run
+          if (argv.includes('gate') && ++testRuns === 2) enabled = false; // after the red run
           return out;
         },
         stillEnabled: () => enabled,

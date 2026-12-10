@@ -9,7 +9,7 @@
 // Only then is the configured submit command run to open the PR. Anything
 // else (agent abstained, gate failed, no submit command) is reported to a
 // human with the branch that holds the attempt.
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { BugfixCodeFixConfig } from '../../../global-config.js';
 import type { BugfixIncident } from '../protocol.js';
@@ -43,8 +43,6 @@ export interface CodeFixJob {
   config: BugfixCodeFixConfig;
   /** Directory for per-attempt worktrees (outside the repo). */
   workRoot: string;
-  /** Absolute log path the agent may read for more context. */
-  logHint?: string;
 }
 
 export interface CodeFixDeps {
@@ -74,7 +72,6 @@ export function buildAgentPrompt(job: CodeFixJob, testCommand: readonly string[]
     '<incident>',
     JSON.stringify({ category: incident.category, rule: incident.ruleId, source: incident.source, occurrences: incident.count, firstSeenAt: incident.firstSeenAt, lastSeenAt: incident.lastSeenAt, samples: incident.samples }, null, 2),
     '</incident>',
-    ...(job.logHint ? [`More context (read-only): ${job.logHint}`] : []),
     '',
     'Do exactly this:',
     '1. Read CLAUDE.md / AGENTS.md first and follow the repository rules (tests prove behaviour, no source-text assertions, fenced probes).',
@@ -108,6 +105,12 @@ function tail(text: string, max = 600): string {
 
 export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: AbortSignal): Promise<CodeFixResult> {
   const config = job.config;
+  if (config.agentIsolation !== 'external' || !config.confinedRunnerCommand?.length) {
+    // Never run a legacy/bare agent command as a fallback. The external runner
+    // is the trusted OS isolation boundary; missing metadata means fail closed.
+    return { outcome: 'failed', detail: '自动修复未启动：必须显式配置外部强制隔离的 Agent runner。', gates: [] };
+  }
+  const confinedRunner = config.confinedRunnerCommand!;
   const repo = config.repoDir!;
   const baseRef = config.baseRef ?? 'origin/master';
   const testCommand = config.testCommand ?? ['bun', 'test', '{files}'];
@@ -117,7 +120,19 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
   const id = job.incident.id;
   const branch = `bugfix-bot/${job.incident.category.replace(/_/g, '-')}-${id.slice(0, 12)}`;
   const worktree = join(job.workRoot, id);
-  const git = (args: string[], cwd = worktree) => deps.run(['git', ...args], { cwd, timeoutMs: commandTimeoutMs, ...(signal ? { signal } : {}) });
+  const submitWorktree = join(job.workRoot, `${id}.submit`);
+  let expectedGitPointer: string | undefined;
+  const git = async (args: string[], cwd = worktree) => {
+    if (cwd === worktree && expectedGitPointer !== undefined) {
+      // Never let an Agent/test redirect a credentialed host git process into a
+      // fake gitdir (hooks/config). Cleanup uses cwd=repo and stays available.
+      const pointer = join(worktree, '.git');
+      if (!lstatSync(pointer).isFile() || readFileSync(pointer, 'utf8') !== expectedGitPointer) {
+        throw new Error('Agent worktree .git pointer changed; refusing host git operation');
+      }
+    }
+    return deps.run(['git', ...args], { cwd, timeoutMs: commandTimeoutMs, ...(signal ? { signal } : {}) });
+  };
   const must = async (args: string[], cwd?: string) => {
     const result = await git(args, cwd);
     if (result.code !== 0) throw new Error(`git ${args[0]} failed: ${tail(result.stderr || result.stdout, 300)}`);
@@ -133,10 +148,15 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
     // exists" / branch checked out). Remove the target and prune its metadata
     // before re-adding. The id is schema-constrained to [A-Za-z0-9_-]{8,64},
     // so this path cannot escape workRoot.
-    await git(['worktree', 'remove', '--force', worktree], repo).catch(() => undefined);
-    rmSync(worktree, { recursive: true, force: true });
+    for (const path of [worktree, submitWorktree]) {
+      await git(['worktree', 'remove', '--force', path], repo).catch(() => undefined);
+      rmSync(path, { recursive: true, force: true });
+    }
     await git(['worktree', 'prune'], repo);
     await must(['worktree', 'add', '--force', '-B', branch, worktree, baseRef], repo);
+    const gitPointer = join(worktree, '.git');
+    if (!lstatSync(gitPointer).isFile()) throw new Error('Agent worktree .git is not a regular file');
+    expectedGitPointer = readFileSync(gitPointer, 'utf8');
     const base = (await must(['rev-parse', 'HEAD'])).trim();
     // Dependencies come from the main checkout; the gates forbid any change
     // that would make them differ (package.json / lockfiles).
@@ -146,10 +166,16 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
     const prompt = buildAgentPrompt(job, testCommand);
     const promptFile = join(job.workRoot, `${id}.prompt.md`);
     writeFileSync(promptFile, prompt, { mode: 0o600 });
-    const agent = await deps.run(config.agentCommand!, {
+    const agentHome = join(job.workRoot, `${id}.agent-home`);
+    mkdirSync(agentHome, { recursive: true });
+    const agent = await deps.run([...confinedRunner, ...config.agentCommand!], {
       cwd: worktree,
       stdin: prompt,
-      env: { BUGFIX_PROMPT_FILE: promptFile, BUGFIX_INCIDENT_ID: id },
+      // The runner enforces OS isolation; BotMux additionally removes ambient
+      // credentials and gives it an empty per-attempt HOME. Model auth must be
+      // provisioned by that trusted runner, not inherited from the supervisor.
+      cleanEnv: true,
+      env: { HOME: agentHome, BUGFIX_CONFINED_ROLE: 'agent', BUGFIX_PROMPT_FILE: promptFile, BUGFIX_INCIDENT_ID: id },
       timeoutMs: deps.agentTimeoutMs ?? 40 * 60_000,
       ...(signal ? { signal } : {}),
     });
@@ -205,7 +231,7 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
         gates.push({ name, ok: false, detail: 'auto-fix disabled during the run' });
         return false;
       }
-      const result = await deps.run(argv, { cwd: worktree, cleanEnv: true, env: { HOME: gateHome }, timeoutMs: commandTimeoutMs, ...(signal ? { signal } : {}) });
+      const result = await deps.run([...confinedRunner, ...argv], { cwd: worktree, cleanEnv: true, env: { HOME: gateHome, BUGFIX_CONFINED_ROLE: 'gate' }, timeoutMs: commandTimeoutMs, ...(signal ? { signal } : {}) });
       const output = `${result.stdout}\n${result.stderr}`;
       // A red must be a real failing test run: a numeric non-zero exit. A
       // signal death (code === null, e.g. the test kills its own process group)
@@ -260,10 +286,16 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
     if (!config.submitCommand?.length) {
       return { outcome: 'ready_for_review', detail: '所有门禁已通过，但未配置提交命令，修复停留在本地分支。', branch, gates };
     }
+    // Submit from a host-created clean worktree at the exact reviewed commit,
+    // never from the Agent-controlled directory or its mutable .git pointer.
+    // The submit command may carry gh/SSH credentials, so this separation is
+    // intentional even though the Agent itself has an external OS sandbox.
+    const submittedCommit = (await must(['rev-parse', `refs/heads/${branch}`], repo)).trim();
+    await must(['worktree', 'add', '--force', '--detach', submitWorktree, submittedCommit], repo);
     const submit = await deps.run(config.submitCommand, {
-      cwd: worktree,
+      cwd: submitWorktree,
       env: {
-        BUGFIX_REPO_DIR: repo, BUGFIX_WORKTREE: worktree, BUGFIX_BRANCH: branch, BUGFIX_BASE_REF: baseRef,
+        BUGFIX_REPO_DIR: repo, BUGFIX_WORKTREE: submitWorktree, BUGFIX_BRANCH: branch, BUGFIX_BASE_REF: baseRef,
         BUGFIX_PR_TITLE: title, BUGFIX_PR_BODY_FILE: bodyFile, BUGFIX_INCIDENT_ID: id,
       },
       timeoutMs: commandTimeoutMs,
@@ -276,9 +308,12 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
   } catch (error) {
     return { outcome: 'failed', detail: `修复流水线出错：${error instanceof Error ? error.message : String(error)}`, branch, gates };
   } finally {
-    // The branch keeps the attempt; the worktree is disposable (disk).
+    // The branch keeps the attempt; both worktrees are disposable (disk).
+    await git(['worktree', 'remove', '--force', submitWorktree], repo).catch(() => undefined);
+    rmSync(submitWorktree, { recursive: true, force: true });
     await git(['worktree', 'remove', '--force', worktree], repo).catch(() => undefined);
     rmSync(join(job.workRoot, `${id}.home`), { force: true, recursive: true });
+    rmSync(join(job.workRoot, `${id}.agent-home`), { force: true, recursive: true });
   }
 }
 

@@ -47,10 +47,12 @@ describe('bugfixBot global config', () => {
     mkdirSync(join(repo, 'node_modules'));
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    const base = ['autofix', 'enable', '--repo', repo, '--agent-json', '["agent"]'];
+    const base = ['autofix', 'enable', '--repo', repo, '--agent-json', '["agent"]', '--confined-runner-json', '["env"]'];
 
     expect(await cmdBugfixBot([...base, '--submit-json', '["submit"]'])).toBe(0);
     expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix?.submitCommand).toEqual(['submit']);
+    expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix?.agentIsolation).toBe('external');
+    expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix?.confinedRunnerCommand).toEqual(['env']);
     // Omitting the option is a partial update, not an implicit destructive clear.
     expect(await cmdBugfixBot(base)).toBe(0);
     expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix?.submitCommand).toEqual(['submit']);
@@ -59,6 +61,18 @@ describe('bugfixBot global config', () => {
     expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix).not.toHaveProperty('submitCommand');
     expect(await cmdBugfixBot([...base, '--submit-json', '["submit"]', '--no-submit'])).toBe(1);
     expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix).not.toHaveProperty('submitCommand');
+  });
+
+  it('rejects bare Agent presets and legacy agent-json instead of running them unconfined', async () => {
+    const repo = join(home, 'unsafe-repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'node_modules'));
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    expect(await cmdBugfixBot(['autofix', 'enable', '--repo', repo, '--agent', 'claude'])).toBe(1);
+    expect(await cmdBugfixBot(['autofix', 'enable', '--repo', repo, '--agent-json', '["agent"]'])).toBe(1);
+    expect(readGlobalConfig({ fresh: true }).bugfixBot?.autoRemediation?.codeFix).toBeUndefined();
   });
 });
 

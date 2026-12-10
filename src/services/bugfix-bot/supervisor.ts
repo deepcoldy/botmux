@@ -177,8 +177,8 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
         },
         runCodeFix: async (incident, signal) => {
           const config = readConfig()?.autoRemediation?.codeFix;
-          if (!config?.enabled || !config.repoDir || !config.agentCommand?.length) {
-            return { outcome: 'failed', detail: '自动修复配置已被移除。', gates: [] };
+          if (!config?.enabled || !config.repoDir || !config.agentCommand?.length || config.agentIsolation !== 'external' || !config.confinedRunnerCommand?.length) {
+            return { outcome: 'failed', detail: '自动修复配置已被移除，或缺少显式外部强制隔离的 Agent runner。', gates: [] };
           }
           const { runCodeFix } = await import('./code-fix/pipeline.js');
           const { spawnRunner } = await import('./code-fix/runner.js');
@@ -186,7 +186,6 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
             incident,
             config,
             workRoot: join(opts.dataDir, 'bugfix-bot', 'worktrees'),
-            ...(incident.source.startsWith('daemon-') ? { logHint: join(opts.logDir, `${incident.source}-err.log`) } : {}),
           }, {
             run: spawnRunner,
             log,

@@ -798,7 +798,7 @@ describe('bugfix-bot watcher with automatic remediation', () => {
   });
 
   it('opens a PR for a code defect and reports the PR, not a request for help', async () => {
-    const h = autoHarness({ config: { autoRemediation: { codeFix: { enabled: true, repoDir: '/repo', agentCommand: ['agent'] } } } });
+    const h = autoHarness({ config: { autoRemediation: { codeFix: { enabled: true, repoDir: '/repo', agentCommand: ['agent'], agentIsolation: 'external', confinedRunnerCommand: ['env'] } } } });
     await h.watcher.tick();
     h.feed('[2026-12-10T09:00:01.000Z] [ERROR] Unhandled promise rejection in daemon: TypeError: x is undefined', '    at parse (dist/services/a.js:10:5)');
     await h.watcher.tick();
@@ -810,7 +810,7 @@ describe('bugfix-bot watcher with automatic remediation', () => {
   });
 
   it('honours the configured codeFix.maxPerDay cap instead of the constructor default', async () => {
-    const h = autoHarness({ config: { autoRemediation: { codeFix: { enabled: true, repoDir: '/repo', agentCommand: ['agent'], maxPerDay: 0 } } } });
+    const h = autoHarness({ config: { autoRemediation: { codeFix: { enabled: true, repoDir: '/repo', agentCommand: ['agent'], agentIsolation: 'external', confinedRunnerCommand: ['env'], maxPerDay: 0 } } } });
     await h.watcher.tick();
     h.feed('[2026-12-10T09:00:01.000Z] [ERROR] Unhandled promise rejection in daemon: TypeError: x is undefined', '    at parse (dist/services/a.js:10:5)');
     await h.watcher.tick();

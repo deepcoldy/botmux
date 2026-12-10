@@ -133,13 +133,15 @@ Agent 只负责改文件。是否提交由流水线的确定性门禁决定，Ag
 
 ### 执行隔离
 
-- 门禁命令运行的是 Agent 写的测试，所以只继承最小环境变量（PATH、语言、TMPDIR 等），HOME 指向一次性目录，不继承 supervisor 的令牌和密钥路径。
+- Agent 与所有门禁都只继承最小环境变量（PATH、语言、TMPDIR 等），各自使用一次性空 HOME，不继承 supervisor 的令牌、密钥路径或全局 CLI 登录态。Agent 的模型认证由外部隔离 runner 自己按单账号、最小权限注入；当前目录上的 HOME 清洗本身不被当作安全边界。
+- **Agent 与所有门禁共用 `--confined-runner-json` 指定的可信外部隔离 runner，Agent 自身 argv 由 `--agent-json` 给出；不提供裸 `claude` / `codex` 预设。** runner 必须实施 OS 级 fresh-root/文件白名单、后代进程回收，并按 `BUGFIX_CONFINED_ROLE=agent|gate` 区分边界：agent 仅允许所选模型端点并注入单账号最小认证，gate 完全断网且不挂模型认证。任一能力缺失都应在启动前失败。runner 还须让 worktree 的 `.git` 指针不可改、主仓库 git 元数据不可见；流水线在每次宿主 git 进入该 worktree 前另行校验指针仍是同一普通文件且内容未变。它不能只依赖 CLI 工具权限，因为同用户绝对路径读取可绕过最小 env/HOME。缺少 `agentIsolation=external` 或 runner 的旧配置在策略层和执行入口均 fail closed。该配置是管理员对 runner 的信任契约，BotMux 不声称能验证外部沙箱本身的正确性。
+- Agent 的输入只有脱敏、限长的 incident samples，不再提供原始 daemon 日志路径。门禁在另一独立 HOME 中运行；默认 Bun 测试还需通过只加载探针。
 - 静态门禁用 `--no-renames` 取改动，重命名必须同时显示被删除的源文件，禁止的文件无法改名藏进 `src/`。符号链接、子模块以及含 `..`、`.git`、`node_modules` 的路径一律拒绝。
 - 回归测试必须是新增的测试文件或新增的测试用例，改弱已有测试不算。red 运行如果是因为模块加载或语法错误而失败，不算复现。
-- PR 标题只允许安全字符集，经跳板机提交时以文件传递，远端脚本不做任何 eval。
+- PR 标题只允许安全字符集，经跳板机提交时以文件传递，远端脚本不做任何 eval。提交命令可能携带 gh/SSH 凭据，因此不直接在 Agent 工作目录运行：门禁通过后，宿主按已审 commit 新建 detached 干净 worktree，submit 只接收该目录。
 - 运行中关闭自动修复，会在下一道门禁和提交前生效。
 
-Agent 本身带写文件工具，提示词注入的风险由“只改文件、由门禁决定是否提交、合并必须人审”三层兜底；建议为 Agent 启用其自身的沙箱（Claude 预设只放行读写文件和 `bun test`，Codex 预设使用 `workspace-write`）。
+门禁决定是否提交、人工决定是否合并，与 OS 强制隔离是三条不同的防线；任何一条都不冒充另一条。
 
 ### 门禁不能证明什么
 
@@ -149,7 +151,9 @@ Agent 本身带写文件工具，提示词注入的风险由“只改文件、�
 
 ```sh
 botmux bugfix-bot auto on|off          # 自动重启总开关；缺省 off，需显式 auto on
-botmux bugfix-bot autofix enable --repo <BotMux checkout> --agent claude|codex \
+botmux bugfix-bot autofix enable --repo <BotMux checkout> \
+  --agent-json '["claude","-p",...]' \
+  --confined-runner-json '["/abs/path/to/confined-runner"]' \
   [--submit-json '["bash","<repo>/scripts/bugfix-bot-submit.sh","--repo","owner/botmux","--head-owner","me"]'] \
   [--base origin/master] [--max-per-day 2] [--no-submit]
 botmux bugfix-bot autofix disable
@@ -162,3 +166,4 @@ botmux bugfix-bot autofix disable
 - Dashboard 全局设置段（参照 `hostOverloadAlert`）。
 - 独立 fallback 通知 Bot：主通知 Bot 心跳陈旧/卡死时改投第二个健康 Bot，覆盖单 Bot 部署的自身卡死告警（见「已知限制」）。
 - 按影子期数据为更多运行时故障类别增加确定性的自动处置。
+- 可提供经过真实 bwrap、网络白名单和单账号认证测试的内置 confined runner；在完成前不支持裸 CLI，macOS 等无法满足网络边界的环境继续 fail closed。

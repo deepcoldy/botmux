@@ -155,8 +155,15 @@ export interface BugfixCodeFixConfig {
   repoDir?: string;
   /** 修复分支的基线，缺省 origin/master。 */
   baseRef?: string;
-  /** Agent 命令（argv）。提示词经 stdin 传入，并以 BUGFIX_PROMPT_FILE 提供文件路径。 */
+  /** Agent 命令（argv），由 confinedRunnerCommand 包装执行；提示词经 stdin 传入，
+   *  并以 BUGFIX_PROMPT_FILE 提供文件路径。裸 CLI 不受支持。 */
   agentCommand?: string[];
+  /** `external` 表示 Agent 与所有门禁都由可信的 OS 级文件/网络隔离 runner 执行。
+   *  未显式标记的旧配置不得启动；BotMux 不把该声明当作沙箱有效性的证明。 */
+  agentIsolation?: 'external';
+  /** 外部隔离 runner 的命令前缀，原 Agent/门禁 argv 追加其后。
+   *  BUGFIX_CONFINED_ROLE=agent|gate 区分模型鉴权/受控网络与断网门禁。 */
+  confinedRunnerCommand?: string[];
   /** 运行测试的命令（argv），`{files}` 展开为改动的测试文件。缺省 bun test {files}。 */
   testCommand?: string[];
   /** 类型检查命令（argv）。缺省 bun scripts/tsc.mjs -p tsconfig.json --noEmit。 */
@@ -1119,10 +1126,11 @@ function readBugfixAutoRemediation(raw: unknown): BugfixAutoRemediationConfig | 
     if (typeof c.enabled === 'boolean') codeFix.enabled = c.enabled;
     if (typeof c.repoDir === 'string' && isAbsolute(c.repoDir.trim())) codeFix.repoDir = c.repoDir.trim();
     if (typeof c.baseRef === 'string' && /^[\w./-]{1,200}$/.test(c.baseRef.trim())) codeFix.baseRef = c.baseRef.trim();
-    for (const key of ['agentCommand', 'testCommand', 'typecheckCommand', 'submitCommand'] as const) {
+    for (const key of ['agentCommand', 'confinedRunnerCommand', 'testCommand', 'typecheckCommand', 'submitCommand'] as const) {
       const argv = readArgv(c[key]);
       if (argv) codeFix[key] = argv;
     }
+    if (c.agentIsolation === 'external') codeFix.agentIsolation = 'external';
     if (Array.isArray(c.extraGateCommands)) {
       const commands = c.extraGateCommands.map(readArgv).filter((argv): argv is string[] => !!argv).slice(0, 10);
       if (commands.length > 0) codeFix.extraGateCommands = commands;
