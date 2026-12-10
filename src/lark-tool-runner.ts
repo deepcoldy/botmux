@@ -1,5 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { basename } from 'node:path';
+import { hostLarkDocumentCommand, larkDocumentTarget, normalizeLarkDocumentRequest, LARK_DOCUMENT_INPUT_LIMIT, LARK_DOCUMENT_FILE_LIMIT } from './core/lark-document-command.js';
 import { readLarkToolBinding, parseLarkToolInvocation, larkToolChildEnv, larkToolPassthroughEnv, LARK_TOOL_ROUTE, larkToolPrompt } from './core/lark-tool-binding.js';
+import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from './core/lark-document-budget.js';
 import { larkToolExecutionArgs } from './core/lark-tool-command.js';
 import { loopbackFetch } from './core/loopback-fetch.js';
 import { isHeadlessSessionChatId } from './core/types.js';
@@ -44,18 +49,75 @@ async function main(): Promise<void> {
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) throw new Error('The bound bot daemon is unavailable');
     const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}), ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
     // `--as user` can run a platform credential grant inside this request.
-    const request = async (body: string) => {
+    const request = async (body: string, timeoutMs = GRANT_ROUTE_CLIENT_TIMEOUT_MS) => {
       const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
-        body, signal: AbortSignal.timeout(GRANT_ROUTE_CLIENT_TIMEOUT_MS),
+        body, signal: AbortSignal.timeout(timeoutMs),
       });
       const result = await response.json() as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string;
         credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string;
-        issuer?: string; actingAs?: string; brand?: string; userName?: string };
+        issuer?: string; actingAs?: string; brand?: string; userName?: string;
+        documentDelivery?: boolean; documentDeliveryRequired?: boolean; documentIdentity?: string; result?: Record<string, unknown> };
       if (!response.ok || result.ok !== true) throw new Error(result.error ?? result.code ?? 'lark_tool_identity_unavailable');
       return result;
     };
     let result = await request(payload);
+    const command = invocation.command.join(' '), target = larkDocumentTarget(invocation);
+    if (isPassthrough && command === 'docs +create' && (result.documentDelivery === true || result.documentDeliveryRequired === true)) throw new Error('document_delivery_foreign_profile_unsupported');
+    const canonicalCreate = /^lark-cli docs \+create(?:\s|$)/.test(invocation.usage);
+    if (canonicalCreate && command !== 'docs +create' && (result.documentDelivery === true || result.documentDeliveryRequired === true)) throw new Error('document_delivery_unsupported_create_alias');
+    const documentCandidate = command === 'docs +create' || !!target;
+    if (!isPassthrough && documentCandidate && (result.documentDelivery === true || result.documentDeliveryRequired === true)) {
+      // Classify a target before imposing delivery-only restrictions. When the
+      // policy is eligible but this execution cannot be attested (macOS, degraded
+      // peer proof), policyOnly reports documentIdentity=user; such unregistered
+      // documents must keep their ordinary identity path instead of failing the
+      // whole command. Only a proven managed classification takes over.
+      const policy = target ? await request(JSON.stringify({ mode: 'bot', policyOnly: true, documentId: target })) : undefined;
+      const managed = command === 'docs +create'
+        ? result.documentDelivery === true
+        : policy?.documentIdentity === 'bot';
+      if (managed) {
+        if (process.env.BOTMUX_AS) throw new Error('BOTMUX_AS cannot select the document owner; delivery uses the authenticated requester of this turn');
+        if (command === 'docs +create' && result.documentDelivery !== true) throw new Error('document_delivery_current_execution_unverified');
+        if (policy && policy.documentDelivery !== true) throw new Error('document_delivery_policy_changed');
+        if (hostLarkDocumentCommand(command)) {
+          const readBytes = async (path: string, limit: number) => {
+            const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+            try { const stat = await file.stat(); if (!stat.isFile() || stat.size > limit) throw new Error('document_delivery_input_limit');
+              const bytes = await file.readFile(); if (bytes.length > limit) throw new Error('document_delivery_input_limit'); return bytes;
+            } finally { await file.close(); }
+          };
+          const documentRequest = await normalizeLarkDocumentRequest(invocation, {
+            readText: async path => (await readBytes(path, LARK_DOCUMENT_INPUT_LIMIT)).toString('utf8'),
+            readFile: async path => ({ name: basename(path).replace(/[^A-Za-z0-9_.-]/g, '_').slice(-200) || 'attachment', base64: (await readBytes(path, LARK_DOCUMENT_FILE_LIMIT)).toString('base64') }),
+            readStdin: () => new Promise<string>((resolve, reject) => {
+              const chunks: Buffer[] = []; let size = 0;
+              const timer = setTimeout(() => finish(new Error('document_delivery_stdin_timeout')), 10_000);
+              const data = (chunk: Buffer) => { size += chunk.length; if (size > LARK_DOCUMENT_INPUT_LIMIT) finish(new Error('document_delivery_input_limit')); else chunks.push(chunk); };
+              const end = () => finish(); const error = () => finish(new Error('document_delivery_stdin_failed'));
+              const finish = (err?: Error) => { clearTimeout(timer); process.stdin.off('data', data); process.stdin.off('end', end); process.stdin.off('error', error);
+                if (err) reject(err); else resolve(Buffer.concat(chunks).toString('utf8')); };
+              process.stdin.on('data', data); process.stdin.once('end', end); process.stdin.once('error', error); process.stdin.resume();
+            }),
+          });
+          const delivery = await request(JSON.stringify({ mode: 'bot', documentRequest }), LARK_DOCUMENT_CLIENT_TIMEOUT_MS);
+          if (!delivery.result || typeof delivery.result !== 'object') throw new Error('document_delivery_invalid_result');
+          process.stdout.write(`${JSON.stringify(delivery.result)}\n`);
+          const deliveryStatus = (delivery.result.document_delivery as { status?: string } | undefined)?.status;
+          if (delivery.result.ok === false || deliveryStatus && deliveryStatus !== 'verified') {
+            process.stderr.write(`botmux: document_delivery_${deliveryStatus ?? 'native_failed'}; preserve the returned document_id and resume using docs +fetch --doc <document_id> --as bot. Do not rerun +create in a later turn.\n`);
+            process.exitCode = 77;
+          }
+          return;
+        }
+        const resourceCommands = ['docs +whiteboard-update', 'whiteboard +update', 'whiteboard +query', 'whiteboard +export',
+          'docs +media-download', 'docs +media-preview', 'docs +resource-download', 'docs +resource-delete'];
+        if (!resourceCommands.includes(command)) throw new Error('document_delivery_unsupported_tracked_operation');
+        invocation.mode = 'bot';
+        result = await request(JSON.stringify({ mode: 'bot', documentId: target }));
+      }
+    }
     // The daemon says `native` when this bot leaves `--as user` to the machine's own lark-cli login.
     native = invocation.mode === 'user' && result.native === true;
     let machine = false;

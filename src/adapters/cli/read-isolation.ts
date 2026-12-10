@@ -1077,7 +1077,10 @@ export function buildSeatbeltProfile(
 // `workingDir=~` or parent `sandboxPaths` grants can no longer expose host
 // `auth.toml` (including `refresh_token`), `sessions/`, `mcp.json`, or `logs/`.
 // Persistent AtomCode panes launched before v24 must cold-spawn once.
-export const ISOLATION_PANE_MARKER_VERSION = 24;
+// 25 seals the host document-delivery provenance journal. Warm panes retain
+// their original mounts; they must cold-spawn before using the new delivery
+// path so a broad data-dir grant cannot expose or forge creation evidence.
+export const ISOLATION_PANE_MARKER_VERSION = 25;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 

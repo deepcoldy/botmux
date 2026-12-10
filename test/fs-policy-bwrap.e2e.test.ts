@@ -143,6 +143,20 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     expect(run(args, `echo x > ${JSON.stringify(join(S, 'ref/hack'))}`).status).not.toBe(0);
   });
 
+  it('keeps document delivery evidence private and immutable under a broad data grant', () => {
+    const data = join(S, 'botmux-home/data');
+    const root = join(data, 'lark-document-delivery-v1');
+    const record = join(root, 'request.json');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(record, 'HOST-CREATION-PROVENANCE');
+    const { args } = build({ readWrite: [data, join(root, 'nested')] });
+    expect(run(args, `cat ${JSON.stringify(record)}`).out).not.toContain('HOST-CREATION-PROVENANCE');
+    expect(run(args, `echo forged > ${JSON.stringify(record)}`).status).not.toBe(0);
+    expect(run(args, `mkdir -p ${JSON.stringify(join(root, 'nested'))}`).status).not.toBe(0);
+    expect(readFileSync(record, 'utf8')).toBe('HOST-CREATION-PROVENANCE');
+    expect(run(args, `echo ordinary > ${JSON.stringify(join(data, 'ordinary.txt'))}`).status).toBe(0);
+  });
+
   it('per-session ready-signal trail: OWN file is writable at the kernel level, a sibling trail is not', () => {
     // The generated dsh-tui wrapper plugin appends its ready-dispatch diagnostics
     // from INSIDE the sandbox, so the per-session file grant has to hold at the

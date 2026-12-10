@@ -25,6 +25,11 @@ const maple: BotDefaultsRow = {
 };
 
 describe('Bot settings summaries', () => {
+  it('keeps dormant document delivery discoverable as a modified identity setting', () => {
+    expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: true, triggerUserAuth: { enabled: false } }))
+      .toEqual(new Set(['trigger-user-auth']));
+    expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: false })).toEqual(new Set());
+  });
   it('summarizes manual, default directory and on-call configurations', () => {
     expect(botEffectiveSummary(maple)).toEqual({
       cli: 'claude-code', model: null, autoModel: false, workingDirMode: 'manual', sandbox: 'off',
