@@ -29063,6 +29063,12 @@ function setupWorkerHandlers(
   // CLI 崩溃自动重启不换 worker、不经过这里，#2551 的快速退出循环熔断照常。
   restartCounts.delete(ds.session.sessionId);
   ds.cliStartupFailureReason = undefined;
+  // Per-worker latch: a structured Advisor-rejection error only owns the generic
+  // fatal path once THIS worker has actually cleared the choice. A later
+  // duplicate error then skips generic handling; but a first fatal with no saved
+  // choice (e.g. a bad Advisor enabled via Claude Code's global default) must
+  // still fall through to the ordinary startup-failure notification.
+  let advisorRejectionCleared = false;
   // Tier authority belongs to this exact worker generation. Start unknown and
   // wait for the new worker's rollout-bound observation; this also clears a
   // Codex badge before a role switch starts a non-Codex worker.
@@ -36611,20 +36617,22 @@ function setupWorkerHandlers(
         // Generation/model guards + an idempotent delete make this exactly-once.
         if (msg.advisorRejected && ds.worker === worker && ds.workerGeneration === workerGeneration) {
           const droppedAdvisor = dropClaudeAdvisorAfterRejection(ds, msg.advisorModel);
-          if (droppedAdvisor && callbacks) {
-            const advisorContent = tr('card.advisor.startup_dropped', { model: droppedAdvisor }, loc);
-            void callbacks.sessionReply(sessionAnchorId(ds), advisorContent, 'text', ds.larkAppId, msg.turnId,
-              { sourceSessionId: ds.session.sessionId }).catch(replyError => {
-              logger.warn(`[${t}] Advisor rejection notice failed: ${String(replyError)}`);
-            });
+          if (droppedAdvisor) {
+            advisorRejectionCleared = true;
+            if (callbacks) {
+              const advisorContent = tr('card.advisor.startup_dropped', { model: droppedAdvisor }, loc);
+              void callbacks.sessionReply(sessionAnchorId(ds), advisorContent, 'text', ds.larkAppId, msg.turnId,
+                { sourceSessionId: ds.session.sessionId }).catch(replyError => {
+                logger.warn(`[${t}] Advisor rejection notice failed: ${String(replyError)}`);
+              });
+            }
           }
-          // Only own the generic fatal path when the advisor rejection was
-          // fully resolved: the choice was cleared now, or it is already gone
-          // (a duplicate delivery). A failed persist rolls the choice back, a
-          // model mismatch leaves a newer pick in place, or the choice is
-          // otherwise still present — fall through to the normal startup
-          // failure notification/recovery so that error is not swallowed.
-          if (droppedAdvisor || !ds.session.claudeAdvisor) break;
+          // Own the generic fatal path only when this rejection was resolved by
+          // this worker: cleared on this delivery, or cleared by an earlier
+          // delivery (a duplicate). A first fatal with no saved choice (global
+          // default bad Advisor), a failed persist (rollback), or a model
+          // mismatch that leaves a newer pick in place falls through.
+          if (droppedAdvisor || advisorRejectionCleared) break;
         }
         noteRemoteRunnerStartupFailure(ds.session.sessionId, msg.message);
         if (isPermanentRemoteRunnerStartupFailure(msg.message)) permanentStartupFailureHandler?.(ds);

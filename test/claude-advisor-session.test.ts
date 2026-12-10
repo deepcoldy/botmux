@@ -552,6 +552,7 @@ describe('the worker report of what a new process carries', () => {
     function errorHandler(ds: any, workerGeneration: number, sessionReply: ReturnType<typeof vi.fn>, notifyStartupFailure: ReturnType<typeof vi.fn> = vi.fn(async () => {})) {
       return loadWorkerPoolMessageHandlers(['error'], {
         ds, worker: ds.worker, workerGeneration, t: 'tag',
+        advisorRejectionCleared: false,
         logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
         tr: (key: string) => key, loc: 'zh',
         sessionAnchorId: (d: any) => d.session.rootMessageId ?? 'root',
@@ -655,6 +656,21 @@ describe('the worker report of what a new process carries', () => {
       await handle(fatal);
       expect(sessionReply).toHaveBeenCalledTimes(1);
       expect(notifyStartupFailure).not.toHaveBeenCalled();
+    });
+
+    it('a first rejection with no saved choice (global-default bad Advisor) still runs generic handling', async () => {
+      // Never used the picker: claudeAdvisor is absent, yet Claude Code's
+      // global default enables a model it rejects. The empty choice must not
+      // be mistaken for a duplicate of our own clear.
+      const ds = fixture();
+      expect(ds.session.claudeAdvisor).toBeUndefined();
+      const sessionReply = vi.fn();
+      const notifyStartupFailure = vi.fn(async () => {});
+      const handle = errorHandler(ds, 1, sessionReply, notifyStartupFailure);
+      await handle({ type: 'error', message: 'CLI 启动后立即退出', advisorRejected: true as const, advisorModel: 'bogus' });
+      expect(ds.session.claudeAdvisor).toBeUndefined();
+      expect(sessionReply).not.toHaveBeenCalled();
+      expect(notifyStartupFailure).toHaveBeenCalledTimes(1);
     });
 
     it('the direct drop is idempotent and model-scoped', () => {
