@@ -1952,6 +1952,10 @@ it('#4810: scrubs cookie headers, arbitrary-scheme userinfo and PEM private keys
   expect(scrubTraceArtifactText('git@github.com:org/repo.git')).toBe('git@github.com:org/repo.git');
   expect(scrubTraceArtifactText('https://user:pass@host/path'))
     .toBe('https://<redacted>@host/path');
+  // A port colon after the '@' is not a password separator; username-only URIs
+  // (no password segment) are left intact.
+  expect(scrubTraceArtifactText('ssh://user@host:22/repo')).toBe('ssh://user@host:22/repo');
+  expect(scrubTraceArtifactText('ssh://user:pass@host:22/repo')).toBe('ssh://user:<redacted>@host:22/repo');
 
   const pem = [
     'before',
@@ -1970,6 +1974,11 @@ it('#4810: scrubs cookie headers, arbitrary-scheme userinfo and PEM private keys
     .toBe('<redacted>');
   expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\nsecret\n-----END NOT A KEY-----\n-----END PRIVATE KEY-----'))
     .toBe('<redacted>');
+  // PGP armor carries an extra "BLOCK" label; lowercased markers are still key material.
+  expect(scrubTraceArtifactText('-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQdGsecret\n-----END PGP PRIVATE KEY BLOCK-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----begin rsa private key-----\nSECRETMATERIAL\n-----end rsa private key-----'))
+    .toBe('<redacted>');
 
   expect(scrubTraceArtifactText('I like cookies and cookie dough')).toBe('I like cookies and cookie dough');
   expect(scrubTraceArtifactText('cookie recipe: flour and sugar')).toBe('cookie recipe: flour and sugar');
@@ -1977,6 +1986,19 @@ it('#4810: scrubs cookie headers, arbitrary-scheme userinfo and PEM private keys
 
   const danglingPem = `-----BEGIN PRIVATE KEY-----\n${'A'.repeat(200_000)}`;
   expect(scrubTraceArtifactText(danglingPem)).toBe('<redacted>');
+});
+
+it('#4810: arbitrary-scheme userinfo scan stays linear on many @-less URLs', () => {
+  // The userinfo pass used text.lastIndexOf('@', authorityEnd-1), which scans
+  // back to index 0 on every scheme match when the text has no '@'; across many
+  // URLs that is O(n^2) (~11s at 800KB on Node). Keep the fixture unchanged
+  // (no credentials) and a generous budget that only a quadratic regression trips.
+  const hostile = 'git://host/path?x=1 '.repeat(20_000); // ~400KB, no '@'
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(hostile);
+  const ms = Date.now() - t0;
+  expect(out).toBe(hostile);
+  expect(ms).toBeLessThan(1500);
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {

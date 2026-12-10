@@ -19,8 +19,14 @@ const urlChar = /[^\s<>"'`]/;
 const urlPrefix = /https?:\/\//;
 const authPrefix = /^(?:bearer|basic)\s/i;
 const anySchemePrefix = /[a-z][a-z0-9+.-]*:\/\//gi;
-const pemBeginPattern = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----/y;
-const pemEndPattern = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----/y;
+// The trailing label is optional so PGP armor (`PGP PRIVATE KEY BLOCK`) is
+// covered too. Case-insensitive: PEM headers are uppercase by convention, but a
+// lowercased copy in a trace is still key material. All label quantifiers are
+// bounded so a long marker cannot backtrack.
+const pemBeginPattern = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY(?: [A-Z0-9 ]{0,64})?-----/yi;
+const pemEndPattern = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY(?: [A-Z0-9 ]{0,64})?-----/yi;
+const pemBeginMarker = /-----BEGIN /gi;
+const pemEndMarker = /-----END /gi;
 const cookieHeaderPattern = /(^|[^\w-])(cookie|set-cookie)(["']?)(\s*:\s*)([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gim;
 
 // Trace-owned credential families that the shared isSecretIdentifier does not
@@ -171,8 +177,10 @@ function scrubPemBlocks(text: string): string {
   let cursor = 0;
 
   while (cursor < text.length) {
-    const begin = text.indexOf('-----BEGIN ', cursor);
-    if (begin === -1) break;
+    pemBeginMarker.lastIndex = cursor;
+    const beginMarker = pemBeginMarker.exec(text);
+    if (!beginMarker) break;
+    const begin = beginMarker.index;
 
     pemBeginPattern.lastIndex = begin;
     const beginMatch = pemBeginPattern.exec(text);
@@ -184,10 +192,10 @@ function scrubPemBlocks(text: string): string {
     const contentStart = begin + beginMatch[0].length;
     let end = -1;
     let endMatch: RegExpExecArray | null = null;
-    let endSearch = contentStart;
-    while (endSearch < text.length) {
-      const candidate = text.indexOf('-----END ', endSearch);
-      if (candidate === -1) break;
+    pemEndMarker.lastIndex = contentStart;
+    let endMarker: RegExpExecArray | null;
+    while ((endMarker = pemEndMarker.exec(text))) {
+      const candidate = endMarker.index;
       pemEndPattern.lastIndex = candidate;
       const candidateMatch = pemEndPattern.exec(text);
       if (candidateMatch && candidateMatch.index === candidate) {
@@ -195,7 +203,6 @@ function scrubPemBlocks(text: string): string {
         endMatch = candidateMatch;
         break;
       }
-      endSearch = candidate + 1;
     }
 
     if (end === -1 || !endMatch) {
@@ -232,11 +239,19 @@ function scrubUriUserInfo(text: string): string {
       authorityEnd++;
     }
 
-    const at = text.lastIndexOf('@', authorityEnd - 1);
-    if (at < schemeEnd) continue;
+    // Search only inside the authority segment. A global lastIndexOf('@', pos)
+    // with no '@' in the text scans all the way back to index 0, so across many
+    // scheme matches it is O(n^2) (measured ~11s at 800KB on Node). The
+    // authority slices are disjoint and bounded by the first delimiter, which
+    // keeps the whole pass linear.
+    const authority = text.slice(schemeEnd, authorityEnd);
+    const atRel = authority.lastIndexOf('@');
+    if (atRel === -1) continue;
+    const at = schemeEnd + atRel;
 
-    const colon = text.indexOf(':', schemeEnd);
-    if (colon === -1 || colon >= at) continue;
+    const colonRel = authority.indexOf(':');
+    if (colonRel === -1 || colonRel >= atRel) continue;
+    const colon = schemeEnd + colonRel;
 
     output += text.slice(last, colon + 1) + redacted;
     last = at;
