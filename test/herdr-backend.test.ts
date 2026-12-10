@@ -2870,6 +2870,19 @@ describe('HerdrBackend callbacks', () => {
       be.kill();
     });
 
+    it('does not skip the list before the configured cap is reached', () => {
+      // Merge adaptation: the skip gate must compare against the bot's
+      // idlePollMaxMs, not the old hard-coded 5 s constant. With a 30 s cap the
+      // delay is 8 s at the t=18 s poll, so the gate is still false there; a
+      // hard-coded 5 s comparison would already skip that poll.
+      const { be, lists } = idleWatchedBackend({ idlePollMaxMs: 30_000 });
+      const start = lists();
+      vi.advanceTimersByTime(20_000);
+      // Six polls at 500 ms, then the 1/2/4/8 s backoff steps (t=4/6/10/18 s).
+      expect(lists() - start).toBe(10);
+      be.kill();
+    });
+
     it('a CLI that dies while lists are skipped is still reported through the watcher at once', () => {
       const { be, waits, state, exits, advanceWithRearm } = idleWatchedBackend();
       advanceWithRearm(120_000);

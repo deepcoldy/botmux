@@ -1807,7 +1807,7 @@ export class HerdrBackend implements SessionBackend {
     return this.started
       && !this.opts.externalTarget
       && this.unchangedPolls >= IDLE_POLLS_BEFORE_BACKOFF
-      && this.pollDelayMs >= IDLE_POLL_MAX_MS
+      && this.pollDelayMs >= this.idlePollMaxMs
       && this.agentProbeFailures === 0
       && agentWaitSupported === true
       && this.statusWaitProcesses.length > 0
