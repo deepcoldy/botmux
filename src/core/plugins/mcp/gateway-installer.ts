@@ -383,6 +383,13 @@ function gatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
   };
 }
 
+/** The `botmux` MCP server definition, identical to the one `ensureClaudeEntry`
+ *  writes into the CLI config file. Callers building a strict `--mcp-config`
+ *  payload use it so the gateway survives when no other config is loaded. */
+export function botmuxGatewayServerConfig(entry: GatewayEntry = defaultGatewayEntry()): Record<string, unknown> {
+  return gatewayJsonValue(entry);
+}
+
 function antigravityGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
   return {
     args: entry.args,
