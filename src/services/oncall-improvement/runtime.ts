@@ -168,6 +168,10 @@ const blockedDeliveryCodes = new Set([LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USE
 const rejectedDeliveryCodes = new Set([...blockedDeliveryCodes, LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED]);
 const noticeIsUnconfirmed = (notice: ImprovementResultNotice, now: number) =>
   notice.legacyUnconfirmed === true || notice.attemptedAt !== undefined && now - notice.attemptedAt >= noticeUuidWindowMs;
+
+function resultDeliveryBlocked(state: ImprovementState, owner: string): boolean {
+  return state.resultNotices?.some(notice => notice.owner === owner && notice.blocked) ?? false;
+}
 function definitelyUnsent(error: unknown): boolean {
   return [...getLarkGatePriorAttemptErrors(error), error].every(attempt =>
     recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
@@ -279,17 +283,20 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     if (!owner || !eligible(deps.bot())) return;
     const due = (notice: ImprovementResultNotice) => {
       const now = deps.now();
-      const delay = Math.max(recoveryNoticeRetryDelayMs(notice.retryCount ?? 1), notice.blocked ? 5 * 60_000 : 0);
+      const delay = recoveryNoticeRetryDelayMs(notice.retryCount ?? 1);
       return (notice.proposal || !!deps.notifyResult) && notice.owner === owner && !noticeIsUnconfirmed(notice, now)
         && (notice.lastAttemptAt === undefined || now - notice.lastAttemptAt >= delay);
     };
-    if (!store.read().resultNotices?.some(due)) return;
+    const snapshot = store.read();
+    if (resultDeliveryBlocked(snapshot, owner) || !snapshot.resultNotices?.some(due)) return;
     deliveringResults = true;
     try {
       // Run completion and future ticks can overlap, including across runtime
       // replacement. Only one sender may update a receipt at a time.
       await withFileLock(store.path + '.result-notice', async () => {
-        for (const notice of store.read().resultNotices?.filter(due) ?? []) {
+        const state = store.read();
+        if (resultDeliveryBlocked(state, owner)) return;
+        for (const notice of state.resultNotices?.filter(due) ?? []) {
           const ownsResult = () => !closed && deps.owner() === owner && eligible(deps.bot());
           if (!ownsResult()) break;
           const priorAttempt = notice.attemptedAt;
@@ -300,6 +307,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           const beforeWrite = () => {
             if (!ownsResult()) throw new Error('owner_changed');
             const current = store.transaction(state => {
+              if (resultDeliveryBlocked(state, owner)) return { value: false, changed: false };
               const record = state.resultNotices?.find(item => item.runId === notice.runId);
               // The transport may call beforeWrite again on an API retry.
               const index = proposal && state.proposals.find(item => item.id === proposal.id);
@@ -323,6 +331,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               await deps.notifyResult!(notice, beforeWrite);
             }
           } catch (error) {
+            const blocked = blockedDeliveryCodes.has(extractLarkBusinessCode(error) ?? 0);
             store.transaction(state => {
               const record = state.resultNotices?.find(item => item.runId === notice.runId);
               if (!record) return { value: undefined, changed: false };
@@ -334,10 +343,13 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
                 if (index) index.notification = { state: 'pending' };
               }
               record.retryCount = (record.retryCount ?? 0) + 1;
-              record.blocked = blockedDeliveryCodes.has(extractLarkBusinessCode(error) ?? 0) ? true : undefined;
+              if (blocked) record.blocked = true;
               record.lastAttemptAt = deps.now();
               return { value: undefined };
             });
+            // These responses apply to the app or recipient, so writing more
+            // result cards for the same Owner will hit the same rejection.
+            if (blocked) break;
             continue;
           }
           const refresh = store.transaction(state => {
@@ -354,6 +366,20 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }, { maxWaitMs: 20, minStaleAgeMs: 1000 });
     } finally { deliveringResults = false; }
   }
+  function retryResultDelivery(owner: string): void {
+    if (closed || deps.owner() !== owner || !eligible(deps.bot())) throw new Error('owner_required');
+    store.transaction(state => {
+      const parked = state.resultNotices?.filter(notice => notice.owner === owner && notice.blocked);
+      if (!parked?.length) return { value: undefined, changed: false };
+      for (const notice of parked) {
+        delete notice.blocked;
+        delete notice.lastAttemptAt;
+      }
+      return { value: undefined };
+    });
+    void deliverResults().catch(() => {});
+  }
+
   const draftAuthority = () => {
     const current = scope(), bot = current.bot;
     // 草稿诊断 / 补权 / 授权是在未落盘配置上跑的长链路异步操作。首次配置时没有已保存的
@@ -509,10 +535,12 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         let startWriteAttempted = false;
         let startDelivery: Promise<unknown> | undefined;
         // An interrupted start can reuse the same UUID while the run is still active.
-        if (manual && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
+        if (manual && !resultDeliveryBlocked(store.read(), owner)
+          && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
           startDelivery = deps.notifyStarted?.(owner, runId, () => {
             const run = currentRun(runId, epoch, owner, 'running');
-            const allowed = !!run && !run.startedNoticeSent && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
+            const allowed = !!run && !run.startedNoticeSent && !resultDeliveryBlocked(store.read(), owner)
+              && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
             if (allowed) startWriteAttempted = true;
             return allowed;
           }, signal).then(() => {
@@ -677,10 +705,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const botCliUnavailableReason = currentBotCliUnavailableReason(ctx.bot, dataDir);
     const resultDelivery = { blocked: 0, unconfirmed: 0 };
     const now = deps.now();
+    const parked = resultDeliveryBlocked(ctx.state, owner);
     for (const notice of ctx.state.resultNotices ?? []) {
       if (notice.owner !== owner) continue;
       if (noticeIsUnconfirmed(notice, now)) resultDelivery.unconfirmed++;
-      else if (notice.blocked) resultDelivery.blocked++;
+      else if (parked) resultDelivery.blocked++;
     }
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
@@ -750,6 +779,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     decide,
     processApplies,
+    retryResultDelivery,
     refreshCard,
     run: launch,
     configChanged: reconcile,

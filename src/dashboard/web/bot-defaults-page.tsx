@@ -6906,6 +6906,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
       }
+      if (command === 'retry-result-delivery' && Array.isArray(result.body?.proposals)) setView(result.body);
       if (command === 'check' || command === 'authorize' || command === 'oauth-callback' || command === 'repair-permissions') updateAuthorization();
       if (command === 'oauth-callback') {
         setCallbackUrl('');
@@ -7365,9 +7366,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
-    {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
-      {tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.blocked })}
-    </p>}
+    {!!view?.resultDelivery?.blocked && <div className="oncall-v2-inline">
+      <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.blocked })}</p>
+      <button type="button" className="btn-sm" disabled={disabled}
+        onClick={() => void action('retry-result-delivery')}>{tr('botDefaults.oncallImproveRetryResultDelivery')}</button>
+    </div>}
     {!!view?.resultDelivery?.unconfirmed && <p className="bd-section-note" role="status">
       {tr('botDefaults.oncallImproveResultUnconfirmed', { count: view.resultDelivery.unconfirmed })}
     </p>}

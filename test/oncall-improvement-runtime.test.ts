@@ -553,14 +553,11 @@ it('keeps an ambiguous receipt without sending a duplicate after the remote UUID
   } finally { resumed?.stop(); f.dispose(); }
 });
 
-it.each([
-  new Error('ENOTFOUND'),
-  new LarkApiError('send user message', LARK_CODE_USER_OUT_OF_AVAILABILITY),
-])('keeps a definitely unsent result across a later run and an outage longer than the UUID window (%s)', async sendError => {
+it('keeps a definitely unsent result across a later run and an outage longer than the UUID window', async () => {
   const f = fixture();
   let resumed: ReturnType<typeof f.create> | undefined;
   try {
-    f.failResultNotice(sendError);
+    f.failResultNotice(new Error('ENOTFOUND'));
     f.failAnalysis(new Error('model_request_failed'));
     await scheduledRun(f, 0);
     await vi.waitFor(() => expect(f.resultAttempts).toHaveLength(1));
@@ -581,21 +578,18 @@ it.each([
   } finally { resumed?.stop(); f.dispose(); }
 });
 
-it.each([
-  { code: LARK_CODE_USER_OUT_OF_AVAILABILITY, blocked: 1, delays: [300_000, 300_000] },
-  { code: 99991400, blocked: 0, delays: [30_000, 60_000] },
-])('persists bounded-rate retries for Feishu business rejection ($code)', async ({ code, blocked, delays }) => {
+it('persists backoff for a transient rate limit across runtime restart', async () => {
   const f = fixture();
   let resumed: ReturnType<typeof f.create> | undefined;
   try {
-    f.failResultNotice(new LarkApiError('send user message', code));
+    f.failResultNotice(new LarkApiError('send user message', 99991400));
     f.answerWith('{"edits":[]}');
     await claimRun(f.runtime, 'backoff');
     await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.retryCount).toBe(1));
-    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked, unconfirmed: 0 });
+    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 0 });
     f.runtime.stop();
     resumed = f.create();
-    for (const [index, delay] of delays.entries()) {
+    for (const [index, delay] of [30_000, 60_000].entries()) {
       f.advanceTime(delay - 1);
       await resumed.tick();
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -607,6 +601,37 @@ it.each([
       });
     }
     expect(new Set(f.resultAttempts).size).toBe(1);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it('parks all cards after a recipient rejection and only the owner can retry them', async () => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.config.time = '23:00';
+    f.failResultNotice(new LarkApiError('send user message', LARK_CODE_USER_OUT_OF_AVAILABILITY));
+    f.answerWith('{"edits":[]}');
+    await claimRun(f.runtime, 'blocked-recipient');
+    await vi.waitFor(() => expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 1, unconfirmed: 0 }));
+    const first = f.store.read().run!.id;
+    expect(f.store.read().resultNotices?.[0]?.attemptedAt).toBeUndefined();
+    f.runtime.stop();
+
+    f.advanceTime(61 * 60_000);
+    resumed = f.create();
+    await claimRun(resumed, 'new-run-while-parked');
+    await vi.waitFor(() => expect(resumed!.status(owner).resultDelivery).toEqual({ blocked: 2, unconfirmed: 0 }));
+    const second = f.store.read().run!.id;
+    await resumed.tick();
+    expect(f.resultAttempts).toEqual([first]);
+    expect(f.startAttempts).toEqual([first]);
+    expect(() => resumed!.retryResultDelivery('ou_other')).toThrow('owner_required');
+
+    f.failResultNotice(undefined);
+    resumed.retryResultDelivery(owner);
+    await vi.waitFor(() => expect(f.resultNotices.map(notice => notice.runId)).toEqual([first, second]));
+    expect(f.resultAttempts).toEqual([first, first, second]);
+    expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 0 });
   } finally { resumed?.stop(); f.dispose(); }
 });
 
@@ -766,7 +791,7 @@ it.each(['legacy-scheduled', 'older-same-cause'])(
       state.failureNotice = { runId: receiptId, error: state.run.error!, epoch: state.configEpoch };
       return { value: undefined };
     });
-    f.advanceTime(61 * 60_000);
+    f.advanceTime(receiptId === 'legacy-scheduled' ? 61 * 60_000 : 60_000);
     await f.runtime.tick();
     expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 1 });
     expect(f.store.read().resultNotices?.map(notice => notice.legacyUuid)).toEqual([`failure-${receiptId}`]);
