@@ -413,7 +413,7 @@ function structuredValueEnd(text: string, start: number): number {
       prevSig = c;
       continue;
     }
-    if (c === '(') parenControl.push(CONTROL_PAREN_KEYWORDS.has(lastWord));
+    if (c === '(') parenControl.push(CONTROL_PAREN_KEYWORDS.has(lastWord) && !lastWordAfterDot);
     if (c === ')') lastCloseParenControl = parenControl.pop() ?? false;
     if (!/\s/.test(c)) prevSig = c;
   }
@@ -426,7 +426,7 @@ function structuredValueEnd(text: string, start: number): number {
  *  `a`, not the keyword). */
 const REGEX_INTRODUCING_KEYWORDS = new Set([
   'return', 'throw', 'typeof', 'instanceof', 'case', 'in', 'of',
-  'delete', 'void', 'yield', 'await', 'new', 'else', 'do',
+  'delete', 'void', 'yield', 'await', 'new', 'else', 'do', 'extends',
 ]);
 
 /** Whether a `/` after `prevSig` begins a regex literal rather than division.
@@ -450,6 +450,40 @@ function regexCanStart(prevSig: string): boolean {
  *  list continuation in either case. Optional backslashes cover escaped JSON. */
 const RAW_ASSIGN_SHAPE_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=/;
 const RAW_QUOTED_ASSIGN_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/;
+
+/** Whether `head` (text just after a comma) starts with a JSON object key
+ *  followed by `:`. Quoted keys are scanned with a real quote-pair state so an
+ *  escaped quote (`"api\"key"`) and the other quote type (`"api'key"`) are
+ *  handled; keys may contain spaces/punctuation. A leading backslash marks a
+ *  serialization layer (`\"key\":`), for which the permissive legacy match
+ *  covers the common simple-key case (deeper escaping stays a follow-up). */
+function jsonKeyIntroducesColon(head: string): boolean {
+  let i = 0;
+  while (i < head.length && /\s/.test(head[i]!)) i++;
+  if (head[i] === '\\') {
+    return /^\\?["'][^"']*?\\?["']\s*:|^\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*:/.test(head.slice(i));
+  }
+  const q = head[i];
+  if (q === '"' || q === "'") {
+    i++;
+    while (i < head.length) {
+      const ch = head[i]!;
+      if (ch === '\\') { i += 2; continue; } // escaped pair; inner quote is not the close
+      if (ch === q) break;
+      i++;
+    }
+    if (i >= head.length || head[i] !== q) return false;
+    i++;
+    while (i < head.length && /\s/.test(head[i]!)) i++;
+    return head[i] === ':';
+  }
+  const ident = /^[A-Za-z_][\w.\-]*/.exec(head.slice(i));
+  if (!ident) return false;
+  i += ident[0].length;
+  while (i < head.length && /\s/.test(head[i]!)) i++;
+  return head[i] === ':';
+}
+
 function commaIntroducesSibling(
   text: string,
   commaIndex: number,
@@ -457,16 +491,7 @@ function commaIntroducesSibling(
   assignmentList: boolean,
 ): boolean {
   const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
-  if (jsonStructural) {
-    // A JSON object key may be any quoted string, including spaces/punctuation
-    // (`"api key":`), or a bare identifier. Each quote may be preceded by one
-    // backslash for a serialization layer (`\"api key\":`, incl. the closing
-    // `\"`); an optional leading backslash is allowed before the opener too.
-    // review 6288148355 P1; the closing-quote backslash must not be swallowed
-    // as key content (double-stringify R31 regression).
-    const jsonKeyRe = /^\s*(?:\\?["'][^"']*?\\?["']|\\?["']?[A-Za-z_][\w.\-]*\\?["']?)\s*:/;
-    return jsonKeyRe.test(head);
-  }
+  if (jsonStructural) return jsonKeyIntroducesColon(head);
   // A non-assignment comma item (`two`, `opaque`) is always a list member.
   if (!RAW_ASSIGN_SHAPE_RE.test(head)) return false;
   // List-valued current key: assignment-shaped items are members, quoted or not.
@@ -600,7 +625,13 @@ function scrub(text: string, includeUrls: boolean): string {
       end = urlEnd(text, matches.lastIndex);
       substitute = scrubUrl(text.slice(start, end), head.length);
     } else if (match[1] || match[2]) {
-      const keyName = match[1] ?? match[2]!;
+      let keyName = match[1] ?? match[2]!;
+      // A serialized line-break escape glues its trailing letter to the key:
+      // raw `\nsessionId=` is matched as `nsessionId`. Strip that escape letter
+      // for classification only; the verbatim prefix still preserves `\n`.
+      if (match[2] !== undefined && keyName.length > 1 && isEscapedBreakLetter(text, match.index)) {
+        keyName = keyName.slice(1);
+      }
       if (!isTraceSecretKey(keyName)) continue;
       // Whitespace around the separator may span LF/CRLF (folded headers, pretty
       // JSON); use \s so a value on the next line is still redacted.
@@ -732,11 +763,46 @@ function findUnescapedQuote(text: string, from: number, quote: string): number {
   return -1;
 }
 
+/** Nearest quote at/before `pos` that opens the enclosing string, skipping
+ *  backslash-escaped quotes. Used when a serialized `\n` sits between the opening
+ *  quote and a Cookie keyword (review 6288448435 P5). */
+function findEnclosingQuoteBefore(text: string, pos: number): string | null {
+  for (let i = pos - 1; i >= 0; i--) {
+    const ch = text[i]!;
+    if (ch === '"' || ch === "'") {
+      let bs = 0;
+      let j = i - 1;
+      while (j >= 0 && text[j] === '\\') { bs++; j--; }
+      if (bs % 2 === 1) continue; // escaped quote
+      return ch;
+    }
+  }
+  return null;
+}
+
+/** Index of the backslash starting the first serialized line-break escape
+ *  (`\n`/`\r`) at/after `from` that terminates the current header line. A
+ *  space/tab directly after the escape is an obs-fold continuation, so it is
+ *  skipped. Returns -1 when none. */
+function firstSerializedLineEnd(text: string, from: number): number {
+  for (let i = from; i < text.length - 1; i++) {
+    if (text[i] === '\\' && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
+      const after = i + 2;
+      if (text[after] === ' ' || text[after] === '\t') { i += 1; continue; }
+      return i;
+    }
+  }
+  return -1;
+}
+
 function scrubCookieHeaders(text: string): string {
   // Linear scan for Cookie/Set-Cookie headers. Unlike a single regex this can
   // pair an escaped/quoted value across literal CR/LF (multi-line serialized
   // JSON), so the second cookie pair on a continuation line cannot survive.
-  const nameRe = /(^|[^\w-])(set-cookie|cookie)/gim;
+  // The boundary also accepts a serialized line-break escape (`\n`/`\r`) as the
+  // prefix: in JSON text `…"\nCookie: …` the trailing `n` glues to Cookie and
+  // the plain `[^\w-]` boundary would miss it (review 6288448435 P5).
+  const nameRe = /(^|[^\w-]|\\[nr])(set-cookie|cookie)/gim;
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;
@@ -771,27 +837,47 @@ function scrubCookieHeaders(text: string): string {
     // The Cookie text occurs inside a quoted JSON/array string value
     // (`{"header":"Cookie: a=b",…}` / `["Cookie: a=b", …]`): bound the redaction
     // to the enclosing string's closing quote so the quote and siblings survive.
-    const insideString = (prefix === '"' || prefix === "'") && !plainQuotedKey && !escapedQuotedKey;
+    // When a serialized `\n` sits between the opening quote and Cookie, the regex
+    // prefix is the two-char escape; recover the enclosing quote by scanning
+    // back (review 6288448435 P5).
+    const directQuote = (prefix === '"' || prefix === "'") ? prefix : null;
+    const escapePrefix = !directQuote && prefix.length === 2 && prefix[0] === '\\'
+      && (prefix[1] === 'n' || prefix[1] === 'r');
+    const enclosingQuote = escapePrefix ? findEnclosingQuoteBefore(text, m.index) : null;
+    const stringQuote = directQuote ?? enclosingQuote;
+    const insideString = !!stringQuote && !plainQuotedKey && !escapedQuotedKey;
 
     let valueEnd: number;
     if (insideString) {
+      // Serialized multiline header block: bound at the first non-folded
+      // `\n`/`\r` escape so a following header (`X: …`) survives, rather than
+      // redacting to the enclosing JSON quote (review 6288448435 P5).
+      if (escapePrefix) {
+        const lineEnd = firstSerializedLineEnd(text, valueStart);
+        if (lineEnd !== -1) { valueEnd = lineEnd; }
+        else {
+          const close = findUnescapedQuote(text, valueStart, stringQuote!);
+          valueEnd = close === -1 ? text.length : close;
+        }
+      } else {
       // Pair the enclosing string's close at the SAME escaping layer as its
-      // opening quote. m.index is the prefix quote (the regex prefix is the
-      // quote char itself when insideString).
+      // opening quote. For a direct-quote match m.index is the quote; for an
+      // escape-prefix match m.index is the backslash of `\n` and the opener is
+      // just before it (openRun stays 0).
       let openRun = 0;
       let bi = m.index - 1;
       while (bi >= 0 && text[bi] === '\\') { openRun++; bi--; }
       if (openRun === 0) {
         // Plain (single-layer) quoted string: the first quote not escaped by a
         // preceding backslash is the close.
-        const close = findUnescapedQuote(text, valueStart, prefix);
+        const close = findUnescapedQuote(text, valueStart, stringQuote!);
         valueEnd = close === -1 ? text.length : close; // exclusive; keep the quote
       } else {
         // Serialized (double+ JSON.stringify) string: the opener quote is
         // backslash-escaped, and findUnescapedQuote would skip the inner closing
         // `\"` too and run to the outer quote, swallowing siblings/structure
         // (review 6286911314 P2-3). Match the close by backslash-run layer.
-        const runStart = escapedQuotedValueEnd(text, m.index + 1, prefix, openRun);
+        const runStart = escapedQuotedValueEnd(text, m.index + 1, stringQuote!, openRun);
         if (runStart >= text.length) {
           valueEnd = text.length; // unclosed layer -> fail closed to EOF
         } else {
@@ -799,6 +885,7 @@ function scrubCookieHeaders(text: string): string {
           // delimiter (`\"` / `\\\"` …) is preserved; the emit kept the opener.
           valueEnd = runStart;
         }
+      }
       }
     } else {
     let bs = 0;
@@ -983,12 +1070,23 @@ function isMarkerLine(rawLine: string): boolean {
     let from = 0;
     let at: number;
     while ((at = upper.indexOf(keyword, from)) !== -1) {
+      // Lead-dash form: `--…BEGIN` (spaces/tabs between run and keyword allowed).
       let i = at;
       while (i > 0 && (rawLine[i - 1] === ' ' || rawLine[i - 1] === '\t')) i--;
-      if (i >= 2 && rawLine[i - 1] === '-' && rawLine[i - 2] === '-') return true;
+      if (i >= 2 && rawLine[i - 1] === '-' && rawLine[i - 2] === '-') {
+        // The dash run must start at a token boundary, not be glued to a prefix
+        // (`X-----BEGIN`); walk to the run start and check its predecessor.
+        let d = i - 1;
+        while (d > 0 && rawLine[d - 1] === '-') d--;
+        if (d === 0 || !/[A-Za-z0-9_$]/.test(rawLine[d - 1]!)) return true;
+      }
+      // Close-dash form: `BEGIN--…`; the keyword itself must sit at a boundary
+      // (`AAABEGIN---CCC` is alnum-glued and is not a marker).
       let j = at + keyword.length;
       while (j < rawLine.length && (rawLine[j] === ' ' || rawLine[j] === '\t')) j++;
-      if (j + 1 < rawLine.length && rawLine[j] === '-' && rawLine[j + 1] === '-') return true;
+      if (j + 1 < rawLine.length && rawLine[j] === '-' && rawLine[j + 1] === '-') {
+        if (at === 0 || !/[A-Za-z0-9_$]/.test(rawLine[at - 1]!)) return true;
+      }
       from = at + keyword.length;
     }
   }
@@ -1144,16 +1242,15 @@ function buildPemIndex(
   const structuralKeywordOffsets = keywordOffsets.filter(off =>
     markerLines.has(lineIndexAt(lineStarts, off)));
 
-  // Boundary-aware barriers for candidate anchoring: drop only a keyword that is
-  // alnum-glued on BOTH sides (unambiguously inside a base64 token). Single-side
-  // glue (`XBEGIN …`, `…ENDCCC`) stays because the glue parser handles it and
-  // removing it could reopen multi-BEGIN anchoring bugs.
+  // Boundary-aware barriers for candidate anchoring. A keyword whose immediate
+  // preceding char is an identifier continuation is word-internal: the `END` in
+  // `recommend`/`friend`, or the embedded `BEGIN/END` in `AAABEGINCCC`, must not
+  // bound a candidate (review 6288448435 P4). Real bare markers sit at a token
+  // boundary (start / whitespace / punctuation) and dash-led markers have a `-`
+  // immediately before the keyword, so they are retained.
   const boundaryKeywordOffsets = keywordOffsets.filter((off) => {
     const before = off > 0 ? text[off - 1]! : '';
-    const kwLen = text.slice(off, off + 5).toUpperCase() === 'BEGIN' ? 5 : 3;
-    const after = text[off + kwLen] ?? '';
-    const gluedBothSides = /[A-Za-z0-9]/.test(before) && /[A-Za-z0-9]/.test(after);
-    return !gluedBothSides;
+    return !/[A-Za-z0-9_$]/.test(before);
   });
 
   // Tier B: bridge a dangling PRIVATE/PUBLIC prefix to a boundary-valid KEY on
@@ -1653,6 +1750,52 @@ function normalizePemLabel(label: string): string {
   return label.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 }
 
+/** Whether `idx` is the `n`/`r` letter of a serialized line-break escape
+ *  (`\n` / `\r`, one or more backslashes) — e.g. the trailing `n` in the raw
+ *  text `\nsessionId` must act as a line boundary rather than glue to the key. */
+function isEscapedBreakLetter(text: string, idx: number): boolean {
+  return idx > 0 && text[idx - 1] === '\\' && (text[idx] === 'n' || text[idx] === 'r');
+}
+
+/** Whether a keyword starting at `start` has a token boundary immediately before
+ *  it: start-of-text / non-identifier char, or the trailing letter of a
+ *  serialized `\n`/`\r` escape. */
+function keywordHasBoundaryBefore(text: string, start: number): boolean {
+  const p = start - 1;
+  if (p < 0) return true;
+  if (!/[A-Za-z0-9_$]/.test(text[p]!)) return true;
+  return isEscapedBreakLetter(text, p);
+}
+
+/** Whether a BEGIN/END keyword at `off` is the keyword of a canonical dash-led
+ *  marker (a `--` run immediately precedes it modulo spaces/tabs). */
+function keywordIsDashLed(text: string, off: number): boolean {
+  let i = off;
+  while (i > 0 && (text[i - 1] === ' ' || text[i - 1] === '\t')) i--;
+  return i >= 2 && text[i - 1] === '-' && text[i - 2] === '-';
+}
+
+/** Detect a bare (non-dash-led) declaration inside a candidate region, e.g. a
+ *  nested `BEGIN PRIVATE KEY` written without dashes (possibly glued to a
+ *  serialized `\n`). Such a declaration makes the close ambiguous; the pre-pass
+ *  must not prove the outer block (review 6288448435 P3). Word-internal
+ *  substrings (`recommend`-END) and base64 tokens are excluded. */
+function regionHasBareDeclaration(text: string, from: number, to: number): boolean {
+  const re = /(BEGIN|END)/gi;
+  re.lastIndex = from;
+  let mm: RegExpExecArray | null;
+  while ((mm = re.exec(text)) !== null) {
+    if (mm.index >= to) break;
+    if (keywordIsDashLed(text, mm.index)) continue;
+    if (!keywordHasBoundaryBefore(text, mm.index)) continue;
+    // Require a declaration-like label after the keyword so a base64 token that
+    // happens to contain a boundary `BEGIN` is not mistaken for a declaration.
+    const after = text.slice(mm.index + mm[0].length, mm.index + mm[0].length + 40);
+    if (/^\s*(?:PRIVATE|PUBLIC|PGP|CERTIFICATE|CERT|RSA|DSA|KEY|BLOCK)\b/i.test(after)) return true;
+  }
+  return false;
+}
+
 /** Whether an END marker match is canonical enough to prove a close in the
  *  serialized form: exactly five lead/closing dashes and no trailing token
  *  glued to the closing run. `-----END PRIVATE KEY-----SECRET-TAIL` and a
@@ -1663,9 +1806,20 @@ function normalizePemLabel(label: string): string {
 function escapedEndIsCanonical(text: string, mm: RegExpExecArray): boolean {
   if (mm.index > 0 && text[mm.index - 1] === '-') return false; // longer lead dash run
   const end = mm.index + mm[0]!.length;
-  const after = text[end];
-  if (after === undefined) return true;
-  return !/[A-Za-z0-9-]/.test(after); // trailing word char / extra dash
+  // Inspect the full region after the closing run, not just one char. Only
+  // horizontal whitespace followed by a legal boundary is allowed; any token
+  // content (`!LEAK`, `_LEAK`, `.LEAK`, ` LEAK`) makes the END malformed and
+  // must not settle the pre-pass (review 6288402862 P2).
+  let j = end;
+  while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++;
+  if (j >= text.length) return true;
+  const c = text[j]!;
+  if (c === '\\') {
+    // Escaped line break / quote / backslash (serialized JSON layer).
+    const nxt = text[j + 1];
+    return nxt === 'n' || nxt === 'r' || nxt === '"' || nxt === "'" || nxt === '\\';
+  }
+  return c === '"' || c === "'" || c === ',' || c === ']' || c === '}';
 }
 
 /** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
@@ -1701,6 +1855,10 @@ function scrubEscapedPemBlocks(text: string): string {
     while (p < text.length && text[p] === '\\') { bs++; p++; }
     // Must be an escaped line break (one-or-more backslashes + n/r).
     if (bs === 0 || (text[p] !== 'n' && text[p] !== 'r')) continue;
+    // Reject an alnum glue prefix directly on the lead dash run (`X-----BEGIN`):
+    // the marker is malformed and the main state machine fail-closes, whereas
+    // settling here would release the post-END tail (review 6288448435 P3A).
+    if (!keywordHasBoundaryBefore(text, bStart)) break;
     // Exact case-insensitive normalized label stack (review 6287557178): an END
     // must match the stack top, not merely contain PRIVATE/PGP, so
     // PRIVATE→RSA / RSA→EC / PGP-BLOCK→PRIVATE / NOTPRIVATE mismatches cannot
@@ -1721,6 +1879,9 @@ function scrubEscapedPemBlocks(text: string): string {
       if (stack.length === 0) { closeEnd = markerEnd; proven = true; break; }
       // Matched a nested block; the outer label is still on the stack.
     }
+    // A bare (non-dash-led) nested declaration makes the close ambiguous; do
+    // not settle (review 6288448435 P3B).
+    if (proven && regionHasBareDeclaration(text, bStart, closeEnd)) proven = false;
     if (!proven) {
       // Mismatch/underflow/unclosed: leave this candidate and the whole tail
       // verbatim for scrubPemBlocks' mismatch/nesting/truncation fail-closed

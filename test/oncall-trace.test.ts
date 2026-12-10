@@ -3876,6 +3876,68 @@ it('#4810 R41: spaced JSON keys, malformed escaped END, control-paren regex, fak
   expect(scrubTraceArtifactText(noFake)).not.toContain('SECRET-NOFAKE-R41');
 });
 
+it('#4810 R42: escaped JSON keys, END tails, BEGIN glue/nesting, prose barriers, serialized breaks, regex edges', () => {
+  // reviews 6288402862 + 6288448435.
+  // 1: quoted JSON key with escaped quote / apostrophe.
+  const escQ = JSON.stringify({ sessionId: 123, 'api"key': 'SECRET-ESCQ-R42' });
+  const outEscQ = scrubTraceArtifactText(escQ);
+  expect(outEscQ).not.toContain('SECRET-ESCQ-R42');
+  expect(() => JSON.parse(outEscQ)).not.toThrow();
+  const apos = JSON.stringify({ sessionId: 123, "api'key": 'SECRET-APOS-R42' });
+  const outApos = scrubTraceArtifactText(apos);
+  expect(outApos).not.toContain('SECRET-APOS-R42');
+  expect(() => JSON.parse(outApos)).not.toThrow();
+
+  // 2: punctuation / spaced END tails are malformed -> fail closed.
+  for (const tail of ['!LEAK-BANG-R42', '_LEAK-UND-R42', ' LEAK-SPC-R42', '.LEAK-DOT-R42']) {
+    const t = JSON.stringify({ pem: `-----BEGIN PRIVATE KEY-----\nSEC-R42\n-----END PRIVATE KEY-----${tail}` });
+    expect(scrubTraceArtifactText(t)).not.toContain(tail.trim());
+  }
+  // Canonical END still precise.
+  const endOk = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nSEC-OK-R42\n-----END PRIVATE KEY-----', after: 'PUB-END-R42' });
+  expect(scrubTraceArtifactText(endOk)).toContain('PUB-END-R42');
+
+  // 3: BEGIN prefix glue + bare nested BEGIN.
+  const prefix = JSON.stringify({ pem: 'X-----BEGIN PRIVATE KEY-----\nIN-R42\n-----END PRIVATE KEY-----\nLEAK-PREFIX-R42' });
+  expect(scrubTraceArtifactText(prefix)).not.toContain('LEAK-PREFIX-R42');
+  const bareNested = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nOUTER-R42\nBEGIN PRIVATE KEY\nINNER-R42\n-----END PRIVATE KEY-----\nLEAK-BARE-R42' });
+  expect(scrubTraceArtifactText(bareNested)).not.toContain('LEAK-BARE-R42');
+
+  // 4: remaining fake barriers.
+  const fakeDash = '-----BEGIN PUBLIC\nAAABEGIN---CCC\n' + 'ordinary\n'.repeat(12) + 'PRIVATE KEY-----\nLEAK-FAKE-DASH-R42';
+  expect(scrubTraceArtifactText(fakeDash)).not.toContain('LEAK-FAKE-DASH-R42');
+  for (const prose of ['recommend', 'friend']) {
+    const t = `BEGIN\n${prose}\nPRIVATE KEY\nLEAK-PROSE-R42`;
+    expect(scrubTraceArtifactText(t)).not.toContain('LEAK-PROSE-R42');
+  }
+
+  // 5: serialized line-break escapes act as assignment boundaries.
+  const nlAssign = JSON.stringify({ text: 'first line\nsessionId=LEAK-SESSION-R42' });
+  expect(scrubTraceArtifactText(nlAssign)).not.toContain('LEAK-SESSION-R42');
+  const crlfAuth = JSON.stringify({ text: 'first\r\nauthorization=LEAK-AUTH-R42' });
+  expect(scrubTraceArtifactText(crlfAuth)).not.toContain('LEAK-AUTH-R42');
+  const cookieLine = JSON.stringify({ headers: '\nCookie: a=SECRET-COOKIE-R42', after: 'KEEP-R42' });
+  const outCookie = scrubTraceArtifactText(cookieLine);
+  expect(outCookie).not.toContain('SECRET-COOKIE-R42');
+  expect(outCookie).toContain('KEEP-R42');
+  expect(() => JSON.parse(outCookie)).not.toThrow();
+  const crlfHeaders = JSON.stringify({ headers: 'Accept: x\r\nCookie: a=SECRET-CRLF-R42\r\nX: KEEP-HEADER-R42' });
+  const outCrlf = scrubTraceArtifactText(crlfHeaders);
+  expect(outCrlf).not.toContain('SECRET-CRLF-R42');
+  expect(outCrlf).toContain('KEEP-HEADER-R42');
+  expect(() => JSON.parse(outCrlf)).not.toThrow();
+
+  // 6: extends regex + property-control call stays division.
+  const ext = 'password={f: class extends /}/ {}, z:"LEAK-EXT-R42"}\nPUBLIC-EXT-R42';
+  const outExt = scrubTraceArtifactText(ext);
+  expect(outExt).not.toContain('LEAK-EXT-R42');
+  expect(outExt).toContain('PUBLIC-EXT-R42');
+  const propIf = 'password={v:obj.if(x) / 2,z:"SECRET-IFCALL-R42"}\nPUBLIC-IFCALL-R42';
+  const outIf = scrubTraceArtifactText(propIf);
+  expect(outIf).not.toContain('SECRET-IFCALL-R42');
+  expect(outIf).toContain('PUBLIC-IFCALL-R42');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
