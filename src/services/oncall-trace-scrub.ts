@@ -599,9 +599,14 @@ function scrubPemBlocks(text: string): string {
   let last = 0;
   let activeBegin = -1;
   let activeLabel: string | null = null;
-  // A loose idle private BEGIN (word-glued or trailing prose after KEY) that is
-  // not a block on its own; a later canonical matching END confirms it.
-  let idlePending: { start: number; label: string } | null = null;
+  // Earliest start of a loose idle private BEGIN (word-glued or trailing prose
+  // after KEY) that is not a block on its own. Keeping the EARLIEST anchor means
+  // several loose candidates followed by one END redact the whole span, and a
+  // later canonical block cannot discard an earlier unconfirmed candidate.
+  let idlePendingStart: number | null = null;
+  const noteIdlePending = (start: number): void => {
+    if (idlePendingStart === null || start < idlePendingStart) idlePendingStart = start;
+  };
   // One linear pass to index every >=3-dash run for O(log D) lead lookup.
   const dashRuns: Array<[number, number]> = [];
   // One linear pass to index line starts for O(log L) same-line checks.
@@ -682,14 +687,14 @@ function scrubPemBlocks(text: string): string {
   while ((markerMatch = pemKeywordPattern.exec(text))) {
     const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys, linePrivateKeys);
     if (!marker) {
-      // Inside an active private block, a standalone nested BEGIN that the bare
-      // parser did not classify as private (e.g. `BEGIN PUBLIC KEY`,
-      // `BEGIN CERTIFICATE`) is still structural and must converge closed rather
-      // than let a later private END close the outer block early.
+      // Inside an active private block, ANY nested BEGIN the bare parser did not
+      // classify as a private marker is structural and must converge closed:
+      // standalone (`BEGIN PUBLIC KEY`), letter-glued with marker form
+      // (`XBEGIN PUBLIC KEY-----`, `BEGINX CERTIFICATE-----`), etc. A block is
+      // already being redacted, so fail-closed on an unclassified BEGIN cannot
+      // leak; idle prose is unaffected because this branch requires active.
       if (activeLabel !== null && markerMatch[1]!.toUpperCase() === 'BEGIN') {
-        const bs = markerMatch.index;
-        const be = bs + 5;
-        if (!isAsciiLetter(text[bs - 1]) && !isAsciiLetter(text[be])) return failClosed(bs);
+        return failClosed(markerMatch.index);
       }
       continue;
     }
@@ -707,33 +712,36 @@ function scrubPemBlocks(text: string): string {
     }
 
     if (activeLabel === null) {
-      // A later private END confirms a loose earlier BEGIN (word-glued
+      // A later private END confirms the earliest loose BEGIN (word-glued
       // `XBEGIN PRIVATE KEY`, or trailing `BEGIN PRIVATE KEY …`), whether the
-      // END is canonical or itself whitespace-malformed. Without a pending
-      // candidate it is an orphan END and is ignored.
+      // END is canonical or itself whitespace-malformed. Redact from the
+      // earliest anchor so several loose candidates cannot leave an earlier
+      // secret behind. Without a pending candidate it is an orphan END.
       if (marker.kind === 'END' && marker.privateKey) {
-        if (idlePending && marker.label === idlePending.label) return failClosed(idlePending.start);
+        if (idlePendingStart !== null) return failClosed(idlePendingStart);
         continue;
       }
       // A deferred loose private BEGIN is recorded, not acted on until a
-      // matching END appears; prose with no END stays untouched.
+      // confirming END or a later block; prose with no END stays untouched.
       if (marker.deferred) {
-        idlePending = { start: marker.start, label: marker.label };
+        noteIdlePending(marker.start);
         continue;
       }
       // A letter-glued keyword (`XBEGIN`, `BEGINX`, `BEGINNING`) is ordinary
-      // prose while idle when there is no marker-form evidence: defer it too so a
-      // later matching END can confirm a real block. A closing dash run
-      // (`XBEGIN PRIVATE KEY-----`) is complete malformed block evidence and must
-      // fail closed immediately. Inside an active block the nested-BEGIN /
+      // prose while idle when there is no marker-form evidence: record it too so
+      // a later matching END can confirm a real block. A closing dash run
+      // (`XBEGIN PRIVATE KEY-----`) is complete malformed block evidence and
+      // must fail closed immediately. Inside an active block the nested-BEGIN /
       // non-canonical checks below converge regardless.
       if (marker.wordGlued && !marker.markerClosed) {
-        idlePending = { start: marker.start, label: marker.label };
+        noteIdlePending(marker.start);
         continue;
       }
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
       if (!marker.canonical) return failClosed(marker.start); // malformed private header
-      idlePending = null;
+      // A new canonical block must not discard an earlier unconfirmed candidate:
+      // the span between that anchor and this BEGIN may hold sensitive prose.
+      if (idlePendingStart !== null) return failClosed(idlePendingStart);
       activeLabel = marker.label;
       activeBegin = marker.start;
       continue;

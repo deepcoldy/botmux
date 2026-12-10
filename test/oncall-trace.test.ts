@@ -2691,6 +2691,46 @@ it('#4810 R17: strict END whitespace, active non-private nesting, and idle END c
   expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
 });
 
+it('#4810 R18: active glued non-private nesting and earliest idle pending anchor', () => {
+  // review 6277768936 P2-1: letter-glued non-private markers with dash form
+  // inside an active block must still converge.
+  for (const nested of ['XBEGIN PUBLIC KEY-----', 'BEGINX CERTIFICATE-----', 'XBEGIN PUBLIC KEY']) {
+    const secret = `LEAK-GLUED-${nested.replace(/[^A-Z]/g, '').slice(0, 8)}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer', nested, 'inner',
+      '-----END PRIVATE KEY-----', secret,
+    ].join('\n');
+    expect(scrubTraceArtifactText(input)).not.toContain(secret);
+  }
+  // Idle glued prose without block evidence stays intact.
+  expect(scrubTraceArtifactText('XBEGIN PUBLIC KEY')).toBe('XBEGIN PUBLIC KEY');
+
+  // P2-2a: two loose candidates then one END must redact from the EARLIEST
+  // anchor, so the first candidate's secret cannot survive.
+  const twoPending = [
+    'XBEGIN PRIVATE KEY',
+    'FIRST-PENDING-SECRET',
+    'BEGIN PRIVATE KEY migration',
+    'SECOND-STUFF',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  const twoOut = scrubTraceArtifactText(twoPending);
+  expect(twoOut).not.toContain('FIRST-PENDING-SECRET');
+  expect(twoOut).not.toContain('SECOND-STUFF');
+
+  // P2-2b: a loose candidate followed by a new canonical block must not drop
+  // the earlier anchor when the canonical BEGIN opens.
+  const pendingThenBlock = [
+    'XBEGIN PRIVATE KEY',
+    'OLD-PENDING-SECRET',
+    '-----BEGIN PRIVATE KEY-----',
+    'NEWBLOCK',
+    '-----END PRIVATE KEY-----',
+    'AFTER',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pendingThenBlock)).not.toContain('OLD-PENDING-SECRET');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
