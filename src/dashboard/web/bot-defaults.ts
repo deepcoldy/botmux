@@ -136,7 +136,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'oncall-auto-start', tab: 'oncall', titleKey: 'botDefaults.oncallV2AutoStartSection',
     aliasKeys: ['botDefaults.sectionAutoStart'],
     fieldKeys: [
-      'botDefaults.autoStartJoin', 'botDefaults.autoStartJoinPrompt',
+      'botDefaults.autoStartJoin', 'botDefaults.groupJoinStatusCard', 'botDefaults.groupJoinStatusCardBody',
+      'botDefaults.autoStartJoinPrompt',
       'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField', 'botDefaults.autoStartExcludedChats',
       'botDefaults.autoStartJoinPromptSave', 'botDefaults.autoStartJoinSeedSave',
@@ -281,7 +282,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionCard',
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
-      'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
+      'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming',
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
@@ -756,6 +757,7 @@ export type BotDefaultsRow = {
   codexBrowser?: boolean;
   codexBrowserAutoApproveOrigins?: boolean;
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   goalStatusCard?: boolean;
   followUpReply?: boolean;
   foldBackgroundUpdates?: boolean;
@@ -877,6 +879,9 @@ export type BotDefaultsRow = {
   commandTriggersConfigured?: boolean;
   blockedUsersConfigured?: boolean;
   autoStartOnGroupJoin?: boolean;
+  groupJoinStatusCard?: boolean;
+  groupJoinStatusCardBody?: string;
+  groupJoinStatusCardBodyDefault?: string;
   autoStartOnGroupJoinPrompt?: string;
   autoStartOnGroupJoinSeed?: string;
   /** 内置默认 seed 文案（按 bot locale），供留空时 placeholder 展示。 */
@@ -968,8 +973,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false],
     [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
-    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
-      || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
+    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
+      || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
     ['oncall-feedback', fields(bot.feedback)],
@@ -1009,6 +1014,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
+      || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
       || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || REPLY_FOOTER_KEYS.some(key => bot[key] === false)],

@@ -339,6 +339,7 @@ describe('local address presentation policy', () => {
       `http://10.20.30.40:45678/?viewToken=${cap}`, 'http://10.20.30.40:45678/?token=0123456789abcdef0123456789abcdef',
       'http://10.20.30.40:7891/', `http://10.20.30.40:7891/?t=${cap}`, 'http://10.20.30.40:7891/#/v3/run-1',
       'http://10.20.30.40:7891/#/workflows/run-1', `http://10.20.30.40:7891/#/sessions?session=${sid}`,
+      `http://10.20.30.40:7891/session-history/${sid}`,
       `http://10.20.30.40:7891/?t=${cap}#/agent-workbench?botmuxWorkbenchShell=immersive`,
       'http://10.20.30.40:7891/workbench', `http://10.20.30.40:7891/workbench?t=${cap}`, `http://10.20.30.40:7891/plugin-result-access/${cap}`,
       'http://10.20.30.40:7891/board/cli_a1/12', 'http://10.20.30.40:7891/workflow/cli_a1/run-1',
@@ -351,6 +352,7 @@ describe('local address presentation policy', () => {
 
     it.each([
       'http://10.20.30.40:3000/', 'http://10.20.30.40:45678/', 'http://10.20.30.40:45678/anything',
+      `http://10.20.30.40:3000/session-history/${sid}`, `http://10.20.30.40:7891/session-history/${sid}?t=${cap}`,
       'http://10.20.30.40:45678/?viewToken=GUESS', `http://10.20.30.40:45678/?viewToken=${cap}&next=x`,
       'http://10.20.30.40:8800/s/victim?token=x', `http://10.20.30.40:8800/s/${sid}/../../etc`, `http://10.20.30.40:8800/s/${sid}/x`,
       `http://10.20.30.40:8800/s/${sid}#/x`, 'http://10.20.30.40:3000/#/v3/run-1',

@@ -40,11 +40,15 @@ import {
   parkStreamCard,
   postFreshStreamingCard,
   postTurnStartingCard,
+  reconcileRestoredStreamingCardStatus,
   scheduleCardPatch,
   setActiveSessionsRegistry,
+  streamingCardDisabled,
 } from '../src/core/worker-pool.js';
+import { publishGroupJoinStatus, settleGroupJoinStatus } from '../src/core/group-join-status-card.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
@@ -329,6 +333,7 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
               message_id: id,
               chat_id: CHAT,
               deleted: sim.withdrawnTargets.has(id) || stored?.deleted === true,
+              ...(stored ? { msg_type: 'interactive', body: { content: stored.content } } : {}),
             }],
           },
         };
@@ -359,6 +364,180 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     rmSync(home, { recursive: true, force: true });
     vi.unstubAllEnvs();
     __testOnly_resetLarkGate();
+  });
+
+  it.each([false, true])('replaces only the join status card and respects regular card settings on the next turn (disabled=%s)', async disableStreamingCard => {
+    registerBot({
+      larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      replyCardMode: 'legacy', replyDelivery: 'send', cotEnabled: true,
+      groupJoinStatusCard: true, disableStreamingCard,
+    });
+    const request = mocks.request.getMockImplementation()!;
+    let thinkingPosts = 0;
+    mocks.request.mockImplementation(async input => {
+      if (input.url !== '/open-apis/im/v1/message_cot') return request(input);
+      if (input.method === 'POST') {
+        thinkingPosts++;
+        return { code: 0, data: { cot_id: 'cot_next', message_id: 'om_cot_next' } };
+      }
+      return { code: 0 };
+    });
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    const joinTurn = 'join_opening';
+    ds.groupJoinStatusCard = { turnId: joinTurn };
+    ds.currentTurnId = joinTurn;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = joinTurn;
+    beginReplyTargetTurn(ds, undefined, joinTurn, undefined, { synthetic: true });
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+
+    publishGroupJoinStatus(ds, joinTurn);
+    expect(await postTurnStartingCard(ds, sessionReply, joinTurn)).toBe(false);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: joinTurn });
+    worker.emit('message', { type: 'screen_update', content: 'running', status: 'working', turnId: joinTurn });
+    const emitThinking = (turnId: string) => worker.emit('message', {
+      type: 'thinking_update', sessionId: ds.session.sessionId, turnId,
+      entries: [{ kind: 'thinking', text: 'Checking the example' }],
+    });
+    emitThinking(joinTurn);
+    await flush();
+    expect(streamingCardDisabled(ds, joinTurn)).toBe(disableStreamingCard);
+    expect(sim.liveMessages()).toHaveLength(1);
+    const [joinCard] = sim.liveMessages();
+    expect(joinCard?.destination).toBe(CHAT);
+    expect(extractCardNonce(joinCard!.content)).toBeUndefined();
+    await settleGroupJoinStatus(ds, joinTurn, 'completed');
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: joinTurn, status: 'completed',
+    });
+    await flush();
+    expect(ds.lastTurnTerminalTurnId).toBe(joinTurn);
+    expect(thinkingPosts).toBe(0);
+    expect(sim.liveMessages().map(card => card.messageId)).toEqual([joinCard!.messageId]);
+    expect(sim.patches.map(patch => patch.messageId)).toEqual([joinCard!.messageId]);
+
+    const nextTurn = 'om_user_followup';
+    ds.currentTurnId = nextTurn;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = nextTurn;
+    ds.streamCardTurnGeneration = 2;
+    expect(await postTurnStartingCard(ds, sessionReply, nextTurn)).toBe(!disableStreamingCard);
+    emitThinking(nextTurn);
+    await flush();
+    expect(thinkingPosts).toBe(1);
+    const regularCards = sim.liveMessages().filter(card => extractCardNonce(card.content));
+    expect(regularCards).toHaveLength(disableStreamingCard ? 0 : 1);
+    expect(sim.liveMessages().map(card => card.messageId)).toContain(joinCard!.messageId);
+  });
+
+  it.each(['worker gone', 'reattached', 'already completed', 'failed update', 'not sent'] as const)('recovers a join card without posting after restart: %s', async scenario => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_opening';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    if (scenario !== 'not sent') {
+      publishGroupJoinStatus(ds, turnId);
+      await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    }
+    const message = sim.liveMessages()[0];
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+      .toEqual(message ? { turnId, messageId: message.messageId } : undefined);
+    if (scenario === 'already completed' || scenario === 'failed update') {
+      sim.nextPatchMode = () => scenario === 'failed update' ? '500_fail' : 'ok';
+      await settleGroupJoinStatus(ds, turnId, 'completed');
+      sim.nextPatchMode = () => 'ok';
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+        .toEqual(scenario === 'failed update' ? { turnId, messageId: message!.messageId, outcome: 'completed' } : undefined);
+    }
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.set(activeSessionKey(restored), restored);
+    if (scenario === 'reattached' || scenario === 'not sent') {
+      const worker = createFakeWorker();
+      restored.worker = worker as any;
+      setupWorkerHandlers(restored, worker as any, undefined, 1);
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+      await flush();
+      expect(sim.patches).toEqual([]);
+      worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle' });
+    } else {
+      await reconcileRestoredStreamingCardStatus(APP);
+    }
+    const result = scenario === 'worker gone' || scenario === 'reattached' ? /未完成|Incomplete/
+      : scenario === 'failed update' || scenario === 'already completed' ? /已完成|Completed/ : undefined;
+    await vi.waitFor(() => expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined());
+    expect(sim.wireAttempts).toHaveLength(message ? 1 : 0);
+    expect(sim.patches).toEqual(result ? [{ messageId: message!.messageId, content: expect.stringMatching(result) }] : []);
+  });
+
+  it('updates the restored join card if a new turn arrives during the provider read', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_opening';
+    ds.groupJoinStatusCard = { turnId };
+    getBot(APP).config.groupJoinStatusCardBody = 'Original welcome message';
+    publishGroupJoinStatus(ds, turnId);
+    const messageId = await ds.groupJoinStatusCard.delivery;
+    expect(messageId).toBeTruthy();
+    ds.session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    getBot(APP).config.groupJoinStatusCardBody = 'New welcome message';
+    ds.groupJoinStatusCard = undefined;
+    ds.suppressRecoveryCard = true;
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const request = mocks.request.getMockImplementation()!;
+    const { promise: reading, resolve: readStarted } = Promise.withResolvers<void>();
+    const { promise: release, resolve: finishRead } = Promise.withResolvers<void>();
+    mocks.request.mockImplementation(async input => {
+      if (input.method === 'GET' && input.url.endsWith(`/messages/${messageId}`)) {
+        readStarted();
+        await release;
+      }
+      return request(input);
+    });
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle' });
+    await reading;
+    ds.suppressRecoveryCard = undefined;
+    ds.currentTurnId = 'om_followup';
+    ds.lastScreenStatus = 'working';
+    finishRead();
+    await vi.waitFor(() => expect(sim.patches).toEqual([
+      { messageId, content: expect.stringMatching(/未完成|Incomplete/) },
+    ]));
+    expect(sim.patches[0].content).toContain('Original welcome message');
+    expect(sim.patches[0].content).not.toContain('New welcome message');
+    expect(sim.wireAttempts).toHaveLength(1);
+  });
+
+  it('marks an unfinished join card incomplete only on exit of its current worker', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_opening';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    const predecessor = createFakeWorker();
+    ds.worker = predecessor as any;
+    setupWorkerHandlers(ds, predecessor as any, undefined, 1);
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    ds.workerGeneration = 2;
+    ds.session.workerGeneration = 2;
+    setupWorkerHandlers(ds, worker as any, undefined, 2);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+    publishGroupJoinStatus(ds, turnId);
+    await flush();
+    expect(sim.liveMessages()).toHaveLength(1);
+    predecessor.emit('exit', 1, null);
+    await flush();
+    expect(sim.patches).toHaveLength(0);
+    worker.emit('exit', 1, null);
+    await flush();
+    expect(sim.patches).toEqual([{ messageId: sim.liveMessages()[0].messageId, content: expect.stringMatching(/未完成|Incomplete/) }]);
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(sim.patches).toHaveLength(1);
   });
 
   it('reuses one per-turn uuid and card_nonce across postTurnStartingCard and 3 screen_update retries under HTTP 500 code=2200, reconciles stale body via PATCH, and rotates/recalls on next turn', async () => {

@@ -2626,6 +2626,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link disableStreamingCard} is on (no card to embed it in).
    */
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   /**
    * Opt-in (default off): when a Codex / TRAE session sets a native goal, post
    * one goal status card in the conversation and update it in place (status,
@@ -2765,6 +2766,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link autoStartOnGroupJoin} 开关检查，开关关闭时 seed 仍可能发出。
    */
   autoStartOnGroupJoinSeed?: string;
+  groupJoinStatusCard?: boolean;
+  groupJoinStatusCardBody?: string;
   /**
    * 主动开工 — 入群执行命令开关。true 且 {@link groupJoinCommand} 非空时，bot 被拉进
    * 任意群就直接执行该命令（不起 CLI 会话、不经 LLM），与 {@link autoStartOnGroupJoin}
@@ -5637,6 +5640,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCardChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
+      sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
@@ -5680,6 +5684,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // so an empty string doesn't linger in bots.json.
       autoStartOnGroupJoinSeed: typeof entry.autoStartOnGroupJoinSeed === 'string' && entry.autoStartOnGroupJoinSeed.trim()
         ? entry.autoStartOnGroupJoinSeed
+        : undefined,
+      groupJoinStatusCard: entry.groupJoinStatusCard === true || undefined,
+      groupJoinStatusCardBody: typeof entry.groupJoinStatusCardBody === 'string'
+        ? entry.groupJoinStatusCardBody.trim() || undefined
         : undefined,
       autoStartOnNewTopic: entry.autoStartOnNewTopic === true || undefined,
       chatManagerEnabled: entry.chatManagerEnabled === true || undefined,

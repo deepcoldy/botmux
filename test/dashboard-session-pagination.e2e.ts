@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { sessionHistoryRedirect } from '../src/core/session-history-route.js';
 import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 import type { GuidanceView } from '../src/services/private-guidance.js';
 
@@ -32,8 +33,12 @@ describe('dashboard history pagination in Chromium', () => {
       stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
         import { bootstrap, store } from './src/dashboard/web/store.ts';
         import { renderSessionsPage } from './src/dashboard/web/sessions-page.tsx';
+        import { ui } from './src/dashboard/web/ui.ts';
         class Stream { addEventListener() {} close() {} }
         window.EventSource = Stream;
+        if (location.search === '?operator') {
+          ui.workbenchCapabilities = { ...ui.workbenchCapabilities, canAppendPrivateHistory: true };
+        }
         renderSessionsPage(document.getElementById('root'));
         void bootstrap({ canReadSchedules: () => false });
         window.fixtureStore = store;
@@ -71,6 +76,63 @@ describe('dashboard history pagination in Chromium', () => {
   });
 
   afterEach(async () => { await page.close(); });
+
+  it.each([
+    { status: 401, headers: {}, hint: '请先登录后台', platformLogin: false },
+    { status: 401, headers: { 'x-botmux-login-url': 'https://login.example.test/open/machine' }, hint: '请先登录后台', platformLogin: true },
+    { status: 401, headers: { 'x-botmux-auth-scope': 'workbench' }, hint: '当前登录身份无权查看', platformLogin: false },
+    { status: 403, headers: {}, hint: '当前登录身份无权查看', platformLogin: false },
+  ])('offers the appropriate access guidance after a denied history request ($status, $hint)', async ({ status, headers, hint, platformLogin }) => {
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ status, headers: headers as Record<string, string> }));
+    await page.goto('http://pagination.test/#/sessions?history=s-0001');
+    const modal = page.locator('#history-modal');
+    await modal.getByRole('status').filter({ hasText: hint }).waitFor();
+    expect(await modal.getByText(`历史拉取失败: ${status}`).count()).toBe(0);
+    expect(await modal.locator('#history-assistant-input').count()).toBe(0);
+    const link = modal.getByRole('link', { name: '登录并返回本会话' });
+    if (platformLogin) {
+      const href = await link.getAttribute('href');
+      expect(href && new URL(href).searchParams.get('next')).toBe('/#/sessions?history=s-0001');
+    } else {
+      expect(await link.count()).toBe(0);
+      if (status === 401 && Object.keys(headers).length === 0) {
+        expect(await modal.getByText('botmux dashboard', { exact: false }).count()).toBe(1);
+      }
+    }
+  });
+
+  it('opens history from the card URL and shows private chat only for an authorized viewer', async () => {
+    const guidanceRequests: string[] = [];
+    const destination = sessionHistoryRedirect('/session-history/s-0001');
+    expect(destination).toBeDefined();
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ json: { ok: true, messages: [] } }));
+    await page.route('**/api/im-user-bridge/status?*', route => route.fulfill({ json: {
+      ok: true, available: true, bridges: [{
+        pluginId: 'fixture-bridge', displayName: 'Fixture', platform: 'lark', ready: true, authenticated: true, capabilities: ['send'],
+      }],
+      sessionContext: { supported: true, platform: 'lark', scope: 'chat', chatType: 'group', canSend: true },
+    } }));
+    await page.route('**/api/sessions/s-0001/private-guidance', route => {
+      guidanceRequests.push(route.request().postDataJSON().op);
+      return route.fulfill({ json: emptyGuidance });
+    });
+    await page.goto(`http://pagination.test${destination}`);
+    await page.locator('#history-modal').waitFor();
+    expect(await page.locator('#history-assistant-input').count()).toBe(0);
+    expect(guidanceRequests).toEqual([]);
+    await page.goto(`http://pagination.test/?operator${destination!.slice(1)}`);
+    const composer = page.locator('#history-assistant-input');
+    await page.getByTestId('mode-assistant').waitFor();
+    await composer.waitFor();
+    expect(await page.getByTestId('mode-assistant').getAttribute('aria-selected')).toBe('true');
+    await expect.poll(() => guidanceRequests[0]).toBe('open');
+    expect(await page.locator('#drawer[open]').count()).toBe(0);
+    if (process.env.BOTMUX_SESSION_HISTORY_SCREENSHOT) {
+      await page.locator('#history-modal').screenshot({ path: process.env.BOTMUX_SESSION_HISTORY_SCREENSHOT });
+    }
+    await page.keyboard.press('Escape');
+    await expect.poll(() => new URL(page.url()).hash).toBe('#/sessions');
+  });
 
   it.each(['HTTP error', 'malformed success', 'repeated cursor'])('keeps earlier Feishu messages reachable after a %s', async failure => {
     const routePath = '**/api/sessions/s-0001/history?*';

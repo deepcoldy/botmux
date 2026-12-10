@@ -1315,6 +1315,12 @@ export interface Session {
   /** Persisted streaming-card state — allows the existing card to be PATCHed
    *  (rather than a fresh POST) after daemon restart. */
   streamCardId?: string;
+  pendingGroupJoinStatusCard?: {
+    turnId: string;
+    messageId: string;
+    customBody?: string;
+    outcome?: 'completed' | 'incomplete';
+  };
   streamCardNonce?: string;
   /** Stable visible destination of the persisted live streaming card. */
   streamCardReplyTargetKey?: string;

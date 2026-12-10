@@ -356,6 +356,10 @@ export interface DashboardRequestGate {
   decision: AuthDecision;
 }
 
+export function isDashboardCoManager(identity: DashboardRequestIdentity | null): boolean {
+  return identity?.kind === 'platform-dashboard' && identity.terminalCapability === 'owner';
+}
+
 export function resolveDashboardRequestGate(input: {
   method: string;
   pathname: string;
@@ -400,6 +404,9 @@ export function resolveDashboardRequestGate(input: {
   const turnsRead = input.method === 'GET' && /^\/api\/sessions\/[^/]+\/turns$/.test(input.pathname);
   const decision = turnsRead && !managementCredential
     ? { kind: 'deny401' as const }
+    : isDashboardCoManager(input.identity) && input.method === 'GET'
+      && /^\/api\/sessions\/[^/]+\/(?:history(?:\/reactions|\/[^/]+\/merge-forward)?|media\/[^/]+\/[^/]+)$/.test(input.pathname)
+    ? { kind: 'allow' as const }
     : workbenchOnlyIdentity
     ? decideWorkbenchH5Auth({ method: input.method, pathname: input.pathname })
     : decideDashboardAuth({

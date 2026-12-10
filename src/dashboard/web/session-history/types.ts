@@ -213,6 +213,7 @@ export interface HistoryState {
   hasMore?: boolean;
   pageToken?: string;
   error?: string;
+  accessError?: { kind: 'sign-in'; loginUrl?: string } | { kind: 'forbidden' };
   staleHint?: { running: string; disk: string };
 }
 

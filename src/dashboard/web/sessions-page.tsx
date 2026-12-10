@@ -52,6 +52,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import { dashboardLoginHref } from './auth-login.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
@@ -230,6 +231,17 @@ export function useSessionHistoryState() {
       try {
         const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
         if (requestGenRef.current !== seq) return;
+        if (r.status === 401 || r.status === 403) {
+          const accessError: HistoryState['accessError'] = r.status === 403 || r.headers.get('x-botmux-auth-scope') === 'workbench'
+            ? { kind: 'forbidden' }
+            : {
+              kind: 'sign-in',
+              loginUrl: dashboardLoginHref(r.headers.get('x-botmux-login-url') ?? undefined,
+                `#/sessions?history=${encodeURIComponent(row.sessionId)}`),
+            };
+          setHistoryState({ sessionId: row.sessionId, loading: false, messages: [], accessError });
+          return;
+        }
         const body = await r.json().catch(() => ({}));
         if (requestGenRef.current !== seq) return;
         if (!r.ok || body?.ok === false) {
@@ -1454,7 +1466,19 @@ export function HistoryModal(props: {
                 ) : null}
               </div>
             ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
+            {props.state.accessError ? (
+              <div className="history-error" role="status">
+                {props.state.accessError.kind === 'forbidden' ? t('sessions.history.forbidden') : (
+                  <>
+                    <strong>{t('sessions.history.signIn')}</strong>
+                    {props.state.accessError.loginUrl
+                      ? <p><a className="auth-login-link primary" href={props.state.accessError.loginUrl} target="_top" rel="noopener">{t('sessions.history.openSignIn')}</a></p>
+                      : <p>{t('sessions.history.localSignIn')}</p>}
+                  </>
+                )}
+              </div>
+            ) : null}
+            {!props.state.loading && !props.state.error && !props.state.accessError && props.state.messages.length === 0 ? (
               <div className="history-error">
                 {props.state.hasMore && props.onLoadMore ? (
                   <div className="fh-load-more-bar">
@@ -1489,7 +1513,7 @@ export function HistoryModal(props: {
               />
             ) : null}
           </div>
-          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
+          {props.footer && !props.state.accessError ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -2656,6 +2680,8 @@ export function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
+  const [historyLinkId, setHistoryLinkId] = useState<string | null>(() => hashQueryParam('history'));
+  const [assistantLinkId, setAssistantLinkId] = useState<string | null>(null);
   const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
   const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
@@ -2669,12 +2695,17 @@ export function SessionsPage(): React.JSX.Element {
   const {
     historyState,
     openHistoryModal,
-    closeHistoryModal,
+    closeHistoryModal: resetHistoryModal,
     loadMoreSessionHistory,
     appendHistoryOptimisticMessage,
     updateHistoryReactions,
     refreshHistoryModal,
   } = useSessionHistoryState();
+  const closeHistoryModal = useCallback(() => {
+    resetHistoryModal();
+    setAssistantLinkId(null);
+    clearHashQueryParam('history');
+  }, [resetHistoryModal]);
   const [historyBridge, setHistoryBridge] = useState<{
     sessionId: string;
     bridge: UserBridgeInfo | null;
@@ -2800,31 +2831,51 @@ export function SessionsPage(): React.JSX.Element {
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
-  const drawerResolved = drawerRow !== null;
+  const linkedSessionId = historyLinkId ?? drawerSessionId;
+  const linkedRow = linkedSessionId ? rowsById.get(linkedSessionId) : undefined;
   useEffect(() => {
-    if (!drawerSessionId || drawerResolved) {
+    if (!linkedSessionId) {
       setSessionLink(null);
       return;
     }
-    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (linkedRow) {
+      if (historyLinkId && !sessionSupports(linkedRow, 'history')) {
+        setSessionLink({ id: linkedSessionId, state: 'unavailable' });
+        return;
+      }
+      setSessionLink(null);
+      if (historyLinkId) {
+        openHistoryModal(linkedRow);
+        setAssistantLinkId(historyLinkId);
+        setHistoryLinkId(null);
+      }
+      return;
+    }
+    setSessionLink({ id: linkedSessionId, state: 'loading' });
     if (!bootstrapped) return;
 
     let active = true;
-    void store.ensureSession(drawerSessionId).then(() => {
-      if (active && !store.sessions.has(drawerSessionId)) {
-        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+    void store.ensureSession(linkedSessionId).then(() => {
+      if (active && !store.sessions.has(linkedSessionId)) {
+        setSessionLink({ id: linkedSessionId, state: 'unavailable' });
       }
     }, () => {
-      if (active && !store.sessions.has(drawerSessionId)) {
-        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      if (active && !store.sessions.has(linkedSessionId)) {
+        setSessionLink({ id: linkedSessionId, state: 'failed' });
       }
     });
     return () => { active = false; };
-  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  }, [bootstrapped, historyLinkId, linkedRow, linkedSessionId, openHistoryModal, sessionLinkAttempt, sessionSnapshotVersion]);
   const closeDetails = useCallback(() => {
     setDrawerSessionId(null);
     clearHashQueryParam('session');
   }, []);
+  const dismissSessionLink = () => {
+    if (historyLinkId) {
+      setHistoryLinkId(null);
+      clearHashQueryParam('history');
+    } else closeDetails();
+  };
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
@@ -2833,8 +2884,10 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
-  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const isAssistantLink = historyState !== null && assistantLinkId === historyState.sessionId;
+  const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
+    ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
   const historyWithNotes = historyState && historyNotes.length ? {
@@ -3510,7 +3563,7 @@ export function SessionsPage(): React.JSX.Element {
 
       <DocCommentFailures />
 
-      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+      {sessionLink && sessionLink.id === linkedSessionId ? (
         <div className="sessions-link-feedback">
           <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
           {sessionLink.state !== 'loading' ? (
@@ -3518,7 +3571,7 @@ export function SessionsPage(): React.JSX.Element {
               {t('sessions.link.retry')}
             </button>
           ) : null}
-          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+          <button type="button" onClick={dismissSessionLink}>{t('sessions.link.dismiss')}</button>
         </div>
       ) : null}
 
@@ -3707,6 +3760,7 @@ export function SessionsPage(): React.JSX.Element {
           if (!view || !turn) return null;
           const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
           if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          if (!ui.hostTerminal) return null;
           return <button className="fh-private-publish" type="button"
             disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
               if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
@@ -3722,6 +3776,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            preferAssistant={isAssistantLink && Boolean(assistantSession && historyRow?.status !== 'closed')}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}

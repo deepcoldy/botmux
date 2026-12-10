@@ -26,6 +26,7 @@ import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
+import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinStatus, renderGroupJoinStatus, settleGroupJoinStatus } from './group-join-status-card.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
@@ -269,8 +270,9 @@ import {
   recordExternalAuthorizationWaitCard,
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
+import { streamingCardSession } from './session-history-link.js';
 import { buildClosedSessionCard } from './closed-session-card.js';
-import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
+import { cardMessageTitle, groupJoinCardTitleClaimsWork, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
 import { ATOMCODE_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
@@ -3163,6 +3165,10 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   } catch { return false; }
 }
 
+function streamingStatusCardSuppressed(ds: DaemonSession, turnId?: string): boolean {
+  return isGroupJoinStatusTurn(ds, turnId) || streamingCardDisabled(ds, turnId);
+}
+
 function silentTurnReactions(ds: DaemonSession): boolean {
   if (isSilentMessageListenerSession(ds.session)) return true;
   try {
@@ -3278,7 +3284,7 @@ export function scheduleStreamingCardTitlePatch(
 }
 
 function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
-  if (!isLocalCliOpenEnabled() || streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
+  if (!isLocalCliOpenEnabled() || streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard) {
     ds.pendingLocalCliButtonRefresh = undefined;
     return;
   }
@@ -3294,7 +3300,7 @@ function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
   const effectiveCliId = sessionCliId(ds, botCfg);
   const status = effectiveCardRenderStatus(ds);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -3337,7 +3343,7 @@ function flushPendingLocalCliOpenReadinessPatch(ds: DaemonSession): void {
 /** PATCH the live card when the executor reports a different active runtime.
  * Runtime identity stays attached to the streaming usage line. */
 export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
-  if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
+  if (streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard) {
     ds.pendingActiveRuntimeCardRefresh = undefined;
     return false;
   }
@@ -3358,7 +3364,7 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   const effectiveCliId = sessionCliId(ds, botCfg);
   const status = effectiveCardRenderStatus(ds);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -3906,7 +3912,7 @@ function takeTurnExplicitMention(ds: DaemonSession, turnId: string): boolean {
 
 /** PATCH a live card when rollout settings change, even if the PTY is static. */
 function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
-  if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
+  if (streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard) {
     ds.pendingCodexTierCardRefresh = undefined;
     return;
   }
@@ -3927,7 +3933,7 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
   const effectiveCliId = sessionCliId(ds, botCfg);
   const status = effectiveCardRenderStatus(ds);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg, getCliDisplayName(effectiveCliId)),
@@ -3999,7 +4005,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   // to stale `working` before a real live working signal exits `starting`.
   if (liveCardIsVisiblyStarting(ds)) return false;
   if (!liveUsagePublicationShouldRun(ds)) return false;
-  if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) return false;
+  if (streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard) return false;
   // New-turn handoff window: beginNewTurn sets streamCardPending=true and swaps
   // currentTurnTitle while the OLD streamCardId is still present (the live
   // worker is still `working`). A stray tick here would PATCH the previous
@@ -4022,7 +4028,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
  *  or working status is required. It rides the SAME bounded 12s scheduler as
  *  usage so enabling both never doubles Feishu PATCH traffic. */
 function waitingRefreshShouldRun(ds: DaemonSession): boolean {
-  if (ds.session.status !== 'active' || streamingCardDisabled(ds) || ds.suppressRecoveryCard
+  if (ds.session.status !== 'active' || streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard
     || ds.streamCardPending || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
   const label = streamCardLabel(ds);
   if (!label || typeof label !== 'object' || !('waiting' in label) || !label.waiting) return false;
@@ -4103,14 +4109,14 @@ export function refreshStreamingCardUsage(
     if (!liveUsage) clearUsageRefreshTimer(ds);
     // State edges still repaint when usage is hidden, startup is pending, or
     // the CLI has no native usage transcript. Keep exact card handoff fences.
-    if (!options?.stateChange || ds.session.status !== 'active' || streamingCardDisabled(ds)
+    if (!options?.stateChange || ds.session.status !== 'active' || streamingStatusCardSuppressed(ds)
       || ds.suppressRecoveryCard || ds.streamCardPending || !ds.streamCardId
       || ds.streamCardId === CARD_POSTING_SENTINEL) return;
   }
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     // liveReadableTerminalUrlFor (NOT raw buildTerminalUrl): now that this tick can
     // run for a port=0 backend (ZMX reports ready without a Web Terminal), a raw
@@ -4204,7 +4210,7 @@ function clearUsageRefreshTimer(ds: DaemonSession): void {
  * in-card writable link would stay stale until the next status-edge PATCH.
  */
 export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
-  if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
+  if (streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard) {
     ds.pendingRiffUrlCardRefresh = undefined;
     return;
   }
@@ -4220,7 +4226,7 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
   const effectiveCliId = sessionCliId(ds, botCfg);
   const status = effectiveCardRenderStatus(ds);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -4255,13 +4261,13 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
 }
 
 function scheduleRemoteCardRefresh(ds: DaemonSession): void {
-  if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) return;
+  if (streamingStatusCardSuppressed(ds) || ds.suppressRecoveryCard) return;
   if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)) return;
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   const status = effectiveCardRenderStatus(ds);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -6859,7 +6865,7 @@ function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
   const readUrl = liveReadableTerminalUrlFor(ds);
   const turnTitle = streamingCardTitleFor(ds, bot.config);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     readUrl,
     turnTitle,
@@ -8352,7 +8358,7 @@ export function canRestoreStreamingCardIdentity(
   // Never re-enable a card the bot/turn policy keeps off, nor re-bind during
   // a silent/managed/substitute turn (streamingCardDisabled alone misses
   // those, and streamingCardForced bypasses substitute).
-  if (streamingCardDisabled(ds, ds.currentTurnId)) return false;
+  if (streamingStatusCardSuppressed(ds, ds.currentTurnId)) return false;
   if (currentCaptureSourcesSuppressed(ds)) return false;
   return true;
 }
@@ -8993,64 +8999,92 @@ function restoredSessionsWithCliGone(sessions: readonly DaemonSession[]): Set<Da
  *  back. Re-attached sessions need nothing here: their first screen_update
  *  re-renders the card even under suppressRecoveryCard. For the rest the card
  *  header is read back from Lark, and only a card still claiming work is
- *  touched — PATCHed to 「等待输入」, or withdrawn once Lark's 14-day edit window
- *  has closed (the next turn's card would withdraw it anyway). No card is
- *  posted and nobody is mentioned. */
+ *  touched — PATCHed to a non-working status, or withdrawn once Lark's edit
+ *  window has closed. No card is posted and nobody is mentioned. */
 export async function reconcileRestoredStreamingCardStatus(larkAppId: string): Promise<void> {
   if (!activeSessionsRegistry) return;
   const candidates = [...new Set(activeSessionsRegistry.values())].filter(ds =>
     ds.larkAppId === larkAppId
-    && ds.session.status === 'active'
-    && isRealStreamingCardId(ds.streamCardId)
-    && !ds.streamCardPending);
-  const owns = (ds: DaemonSession, messageId: string): boolean =>
+    && (isRealStreamingCardId(ds.streamCardId) || ds.session.pendingGroupJoinStatusCard));
+  const ownsWithoutWorker = (ds: DaemonSession): boolean =>
     ds.session.status === 'active'
-    && ds.streamCardId === messageId
-    && !ds.streamCardPending
     && !ds.worker
     && !isSessionTransferring(ds)
     && activeSessionsRegistry?.get(activeSessionKey(ds)) === ds
-    && retainsLarkStreamingCardTransport(ds)
-    && !streamingCardDisabled(ds);
-  const cliGone = restoredSessionsWithCliGone(candidates.filter(ds => owns(ds, ds.streamCardId!)));
+    && retainsLarkStreamingCardTransport(ds);
+  const ownsStreaming = (ds: DaemonSession, messageId: string): boolean =>
+    ownsWithoutWorker(ds) && ds.streamCardId === messageId && !ds.streamCardPending && !streamingStatusCardSuppressed(ds);
+  const ownsJoin = (ds: DaemonSession, messageId: string): boolean =>
+    ownsWithoutWorker(ds) && !ds.groupJoinStatusCard && !privateReplyEnabled(ds.session)
+    && ds.session.pendingGroupJoinStatusCard?.messageId === messageId;
+  const cliGone = restoredSessionsWithCliGone(candidates.filter(ds => {
+    const streamId = ds.streamCardId;
+    const joinId = ds.session.pendingGroupJoinStatusCard?.messageId;
+    return (isRealStreamingCardId(streamId) && ownsStreaming(ds, streamId)) || (!!joinId && ownsJoin(ds, joinId));
+  }));
   const reconcileOne = async (ds: DaemonSession): Promise<void> => {
-    const messageId = ds.streamCardId!;
-    if (!cliGone.has(ds) || !owns(ds, messageId)) return;
-    let title: string | undefined;
-    try {
-      title = cardMessageTitle(await getTopicMessageDetail(ds.larkAppId, messageId, { timeoutMs: 10_000 }));
-    } catch (err) {
-      logger.debug(`[${tag(ds)}] restored card status read failed: ${err instanceof Error ? err.message : String(err)}`);
-      return;
+    if (!cliGone.has(ds)) return;
+    const streamId = ds.streamCardId;
+    if (isRealStreamingCardId(streamId)) {
+      await alignRestoredStatusCard(ds, streamId, 'streaming', () => ownsStreaming(ds, streamId));
     }
-    if (!streamingCardTitleClaimsWork(title) || !owns(ds, messageId)) return;
-    try {
-      await updateMessage(ds.larkAppId, messageId, buildStreamingCardJson(ds, 'idle'), { beforeWrite: () => {
-        if (!owns(ds, messageId)) throw new Error('Restored card no longer owned by a worker-less session');
-      } });
-      logger.info(`[${tag(ds)}] Restored card ${messageId.substring(0, 12)} still claimed work with no CLI running — set to idle`);
-    } catch (err) {
-      if (!(err instanceof MessageUpdateExpiredError)
-        && !(err instanceof MessageWithdrawnError)
-        && !isStreamingCardTargetBlockedError(err)) {
-        logger.debug(`[${tag(ds)}] restored card status PATCH failed: ${err instanceof Error ? err.message : String(err)}`);
-        return;
-      }
-      if (err instanceof MessageUpdateExpiredError && owns(ds, messageId)) {
-        await deleteMessage(ds.larkAppId, messageId).catch(() => { /* best-effort */ });
-        logger.info(`[${tag(ds)}] Withdrew restored card ${messageId.substring(0, 12)}: claims work, past Lark's edit window`);
-      }
-      if (owns(ds, messageId)) {
-        forgetPublishedStreamingCardIdentity(ds, messageId);
-        forgetStreamCardDisplayTarget(ds, messageId);
-        invalidateTurnStreamingCardPostSlot(ds);
-        ds.streamCardId = undefined;
-        persistStreamCardState(ds);
-      }
+    const joinId = ds.session.pendingGroupJoinStatusCard?.messageId;
+    if (joinId) {
+      await alignRestoredStatusCard(ds, joinId, 'join', () => ownsJoin(ds, joinId));
     }
   };
   for (let offset = 0; offset < candidates.length; offset += RESTORED_CARD_STATUS_CONCURRENCY) {
     await Promise.allSettled(candidates.slice(offset, offset + RESTORED_CARD_STATUS_CONCURRENCY).map(reconcileOne));
+  }
+}
+
+async function alignRestoredStatusCard(
+  ds: DaemonSession, messageId: string, kind: 'streaming' | 'join', owns: () => boolean,
+): Promise<void> {
+  if (!owns()) return;
+  let title: string | undefined;
+  try {
+    title = cardMessageTitle(await getTopicMessageDetail(ds.larkAppId, messageId, { timeoutMs: 10_000 }));
+  } catch (err) {
+    logger.debug(`[${tag(ds)}] restored card status read failed: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  if (!owns()) return;
+  const claimsWork = kind === 'join' ? groupJoinCardTitleClaimsWork(title) : streamingCardTitleClaimsWork(title);
+  if (!claimsWork) {
+    if (kind === 'join' && title !== undefined) forgetGroupJoinStatusReceipt(ds, messageId);
+    return;
+  }
+  try {
+    const body = kind === 'join'
+      ? renderGroupJoinStatus(ds, ds.session.pendingGroupJoinStatusCard?.outcome ?? 'incomplete')
+      : buildStreamingCardJson(ds, 'idle');
+    await updateMessage(ds.larkAppId, messageId, body, { beforeWrite: () => {
+      if (!owns()) throw new Error('Restored card no longer owned by this session');
+    } });
+    if (kind === 'join') forgetGroupJoinStatusReceipt(ds, messageId);
+    logger.info(`[${tag(ds)}] Restored ${kind} card ${messageId.substring(0, 12)} no longer claims work`);
+  } catch (err) {
+    if (!(err instanceof MessageUpdateExpiredError)
+      && !(err instanceof MessageWithdrawnError)
+      && !isStreamingCardTargetBlockedError(err)) {
+      logger.debug(`[${tag(ds)}] restored card status PATCH failed: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    if (err instanceof MessageUpdateExpiredError && owns()) {
+      await deleteMessage(ds.larkAppId, messageId).catch(() => { /* best-effort */ });
+      logger.info(`[${tag(ds)}] Withdrew restored card ${messageId.substring(0, 12)}: claims work, past Lark's edit window`);
+    }
+    if (!owns()) return;
+    if (kind === 'join') {
+      forgetGroupJoinStatusReceipt(ds, messageId);
+    } else {
+      forgetPublishedStreamingCardIdentity(ds, messageId);
+      forgetStreamCardDisplayTarget(ds, messageId);
+      invalidateTurnStreamingCardPostSlot(ds);
+      ds.streamCardId = undefined;
+      persistStreamCardState(ds);
+    }
   }
 }
 
@@ -9519,7 +9553,7 @@ function settleStaleBusyCardStatus(
     if (!isRealStreamingCardId(ds.streamCardId)) return false;
     if (turnId && ds.currentTurnId && ds.currentTurnId !== turnId
       && !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds))) return false;
-    if (streamingCardDisabled(ds, turnId)) return false;
+    if (streamingStatusCardSuppressed(ds, turnId)) return false;
 
     // Display correction must not manufacture an execution idle edge: the
     // actual screen still owns usage settlement, suspend and readiness clocks.
@@ -9666,7 +9700,7 @@ export function sweepStaleLiveCardStatuses(larkAppId: string): number {
       if (ds.suppressRecoveryCard) continue;
       // apiOnly / no-transport sessions have no real card to repair.
       if (!retainsLarkStreamingCardTransport(ds)) continue;
-      if (streamingCardDisabled(ds)) continue;
+      if (streamingStatusCardSuppressed(ds)) continue;
       if (!isRealStreamingCardId(ds.streamCardId) || ds.streamCardPending) continue;
       if (ds.usageLimit) continue;
       if ((ds.backgroundTaskCount ?? 0) > 0) continue;
@@ -9827,7 +9861,7 @@ function reconcilePostedStartingCard(
   const status = statusOverride
     ?? (ds.usageLimit ? 'limited' : (ds.lastScreenStatus ?? turnStartingCardStatus(ds, effectiveCliId)));
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -10342,7 +10376,7 @@ async function postTurnStartingStatusCard(
 ): Promise<boolean> {
   if (ds.streamCardId === CARD_POSTING_SENTINEL) return false;
   if (isSessionTransferring(ds)) return false;
-  if (streamingCardDisabled(ds, turnId)) return false;
+  if (streamingStatusCardSuppressed(ds, turnId)) return false;
   if (!workerHasInitialized(ds)) return false;
   if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return false;
 
@@ -10379,7 +10413,7 @@ async function postTurnStartingStatusCard(
   const statusRevisionAtPost = ds.streamCardStatusRevision ?? 0;
   const healthyAtPost = startingCardHealthySequence(ds, turnId);
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     displayAnchorAtPost,
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -10616,7 +10650,7 @@ export async function postFreshStreamingCard(
   const postingNonce = slot.nonce;
   ds.streamCardNonce = postingNonce;
   const cardJson = buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     displayAnchorAtPost,
     readUrl,
     title,
@@ -11221,7 +11255,7 @@ function captureStreamingCardPatchFence(
     && ds.larkAppId === appId && ds.chatId === chatId && sessionAnchorId(ds) === anchor
     && ds.streamCardId === cardId && ds.streamCardNonce === nonce
     && larkTransportEnabled({ chatId, apiOnly: getBot(appId).config.apiOnly })
-    && !streamingCardDisabled(ds, turnId)
+    && !streamingStatusCardSuppressed(ds, turnId)
     && (status === 'closed'
       ? !getBot(appId).config.privateCard
       : activeSessionKey(ds) === runtimeKey && activeSessionsRegistry?.get(runtimeKey) === ds
@@ -11272,7 +11306,7 @@ export function scheduleCardPatch(
   // Turn-exact when the caller has turn context (screen updates): a substitute
   // turn arriving mid-PATCH must not suppress a normal turn's card (or vice
   // versa) just because it overwrote the latest-turn slot.
-  if (streamingCardDisabled(ds, turnId)) return false;
+  if (streamingStatusCardSuppressed(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
   const userOnSettled = opts?.onSettled;
@@ -17889,7 +17923,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   return buildStreamingCard(
-    ds.session.sessionId,
+    streamingCardSession(ds),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -18494,7 +18528,7 @@ async function closeSessionBody(
       && ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL) {
     try {
       const botCfg = getBot(ds.larkAppId).config;
-      if (!botCfg.privateCard && !streamingCardDisabled(ds)
+      if (!botCfg.privateCard && !streamingStatusCardSuppressed(ds)
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
         pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
         ds.pendingCardId = ds.streamCardId;
@@ -28663,6 +28697,7 @@ function forkWorkerPrepared(
   } catch (err) {
     logger.error(`[${t}] Failed to record attached worker ownership: ${err instanceof Error ? err.message : String(err)}`);
   }
+  publishGroupJoinStatus(ds, initMsg.turnId);
   reportAdmission('accepted');
   return true;
 }
@@ -32149,7 +32184,7 @@ function setupWorkerHandlers(
           }
         }
         commitTriggerStreamingCard(ds, msg.turnId, (target, title, turnId) => {
-          if (!managedAuxUiSuppressed(turnId) && !streamingCardDisabled(target, turnId)
+          if (!managedAuxUiSuppressed(turnId) && !streamingStatusCardSuppressed(target, turnId)
             && !getBot(target.larkAppId).config.privateCard) {
             cb.onTriggerTurnStarted?.(target, title, turnId);
           }
@@ -32510,7 +32545,7 @@ function setupWorkerHandlers(
         // turn's id — gate on THAT turn, not on whichever turn was accepted
         // last (a queued normal turn must not resurrect a substitute turn's
         // initial card, nor the reverse).
-        if (streamingCardDisabled(ds, msg.turnId)) {
+        if (streamingStatusCardSuppressed(ds, msg.turnId)) {
           logger.info(`[${t}] Streaming card disabled for this bot — skipping card post`);
           break;
         }
@@ -32572,7 +32607,7 @@ function setupWorkerHandlers(
             const localCliReadyAtBuild = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
             const codexTierAtBuild = ds.codexServiceTier;
             const streamCardJson = buildStreamingCard(
-              ds.session.sessionId,
+              streamingCardSession(ds),
               restoredDisplayAnchor,
               readOnlyUrl,
               initTitle,
@@ -32796,7 +32831,7 @@ function setupWorkerHandlers(
           const fromProvenLiveWorking = resolvedInitialStatus.fromProvenLiveWorking;
           const fromPrePostNativeAcceptance = resolvedInitialStatus.fromPrePostNativeAcceptance;
           const streamCardJson = buildStreamingCard(
-            ds.session.sessionId,
+            streamingCardSession(ds),
             postingDisplayAnchor,
             readOnlyUrl,
             initTitle,
@@ -32994,7 +33029,7 @@ function setupWorkerHandlers(
             && (ds.streamCardTurnGeneration ?? 0) === postingGeneration
             && captureStreamingCardReplyTarget(ds).replyTargetKey === cardReplyTarget.replyTargetKey
             && activeSessionKey(ds) === postingRuntimeKey
-            && !streamingCardDisabled(ds, msg.turnId) && retainsLarkStreamingCardTransport(ds)
+            && !streamingStatusCardSuppressed(ds, msg.turnId) && retainsLarkStreamingCardTransport(ds)
             && remoteRetirementAdmissionPhase(ds) === null;
           const beforeFallbackWrite = (): void => {
             if (!ownsFallbackCard()) throw new Error('Fallback card no longer owns delivery');
@@ -34287,7 +34322,7 @@ function setupWorkerHandlers(
         });
         const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
         const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
-          || streamingCardDisabled(ds, msg.turnId);
+          || streamingStatusCardSuppressed(ds, msg.turnId);
         // Per-turn non-card sources (silent/managed/substitute/pending-trigger)
         // must not open postTerminalLiveWorkAt against another visible turn's
         // card, whereas session-wide card-off modes (disableStreamingCard,
@@ -34418,6 +34453,16 @@ function setupWorkerHandlers(
             turnId: msg.turnId,
             dispatchAttempt: msg.dispatchAttempt,
           });
+          if (prevStatus === 'working' || prevStatus === 'analyzing') {
+            void settleGroupJoinStatus(ds, screenTurnId, 'completed');
+          }
+        }
+        const restoredJoin = ds.session.pendingGroupJoinStatusCard;
+        if (restoredJoin && !ds.groupJoinStatusCard && prevStatus !== 'idle'
+          && ds.lastScreenStatus === 'idle' && !ds.backgroundTaskCount && !hasUnsettledAcceptedInput(ds)) {
+          void alignRestoredStatusCard(ds, restoredJoin.messageId, 'join', () => ownsLifecycleMutation()
+            && !ds.groupJoinStatusCard && ds.session.pendingGroupJoinStatusCard?.messageId === restoredJoin.messageId
+            && !privateReplyEnabled(ds.session) && retainsLarkStreamingCardTransport(ds));
         }
         ds.awaySummaryPending = msg.awaySummaryPending === true;
         // Worker observations, so stale frames carry facts as truly as live ones.
@@ -34686,7 +34731,7 @@ function setupWorkerHandlers(
             && !ds.streamCardPendingTurnId
             && !!visibleTurnId
             && !managedAuxUiSuppressed(visibleTurnId, visibleDispatchAttempt)
-            && !streamingCardDisabled(ds, visibleTurnId)
+            && !streamingStatusCardSuppressed(ds, visibleTurnId)
           ) {
             visibleStreamingCardStatus.set(ds, { cardId: ds.streamCardId, status: prevStatus });
           }
@@ -34728,7 +34773,7 @@ function setupWorkerHandlers(
             && visibleTurnId !== msg.turnId
             && !managedAuxUiSuppressed(visibleTurnId, visibleDispatchAttempt)
             && !hasPendingTriggerStreamingCard(ds, visibleTurnId)
-            && !streamingCardDisabled(ds, visibleTurnId)
+            && !streamingStatusCardSuppressed(ds, visibleTurnId)
             && isRealStreamingCardId(ds.streamCardId)
             && !ds.streamCardPending
             && !ds.streamCardPendingTurnId
@@ -34764,7 +34809,7 @@ function setupWorkerHandlers(
           snapshotUntrackedVisibleCardStatus();
           break;
         }
-        if (streamingCardDisabled(ds, msg.turnId)) {
+        if (streamingStatusCardSuppressed(ds, msg.turnId)) {
           // No Feishu card, but the shared timer still drives Dashboard SSE.
           syncUsageRefreshTimer(ds);
           snapshotUntrackedVisibleCardStatus();
@@ -34830,7 +34875,7 @@ function setupWorkerHandlers(
           // New turn → image_key from previous turn no longer valid
           if (isNewTurn) ds.currentImageKey = undefined;
           const cardJson = buildStreamingCard(
-            ds.session.sessionId,
+            streamingCardSession(ds),
             postingDisplayAnchor,
             readUrl,
             turnTitle,
@@ -35044,7 +35089,7 @@ function setupWorkerHandlers(
           if (!statusChanged && !limitChanged && prevBackgroundTaskCount === ds.backgroundTaskCount
             && prevActivity === activity && !forcePostTerminalBusyRepaint && !startingCardRecovered && !startingExitRetry) break;
           const cardJson = buildStreamingCard(
-            ds.session.sessionId,
+            streamingCardSession(ds),
             sessionAnchorId(ds),
             readUrl,
             turnTitle,
@@ -35236,7 +35281,7 @@ function setupWorkerHandlers(
         }
         const shotCardSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
           || isSubstituteTurn(ds, msg.turnId);
-        ds.lastScreenStatusFromSuppressedFrame = shotCardSuppressed || streamingCardDisabled(ds, msg.turnId);
+        ds.lastScreenStatusFromSuppressedFrame = shotCardSuppressed || streamingStatusCardSuppressed(ds, msg.turnId);
         // Record liveness for a newer-turn / newer-attempt screenshot so the
         // settle and self-heal treat it as live work (screenshot frames carry
         // no direct-submit marker; untagged ones are keepalive and stay stale).
@@ -35357,7 +35402,7 @@ function setupWorkerHandlers(
         const readUrl = liveReadableTerminalUrlFor(ds);
         const turnTitle = streamingCardTitleFor(ds, botCfg);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -36028,7 +36073,7 @@ function setupWorkerHandlers(
             const readUrl = '';
             const turnTitle = streamingCardTitleFor(ds, botCfg);
             const frozenCard = buildStreamingCard(
-              ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
+              streamingCardSession(ds), sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
               isAdopt, showTakeover, loc, undefined, writableTerminalLinkFor(ds),
@@ -36245,7 +36290,7 @@ function setupWorkerHandlers(
             const readUrl = keepDiagnosticWorker ? liveReadableTerminalUrlFor(ds) : '';
             const turnTitle = streamingCardTitleFor(ds, botCfg);
             const frozenCard = buildStreamingCard(
-              ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
+              streamingCardSession(ds), sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
               isAdopt, showTakeover, loc, undefined, writableTerminalLinkFor(ds),
@@ -38867,6 +38912,8 @@ function setupWorkerHandlers(
                 + `no standard reply card (carrier=${carrier ? carrier.kind : 'none'})`);
             }
 
+            if ((kind === 'completed' || kind === 'silent') && isGroupJoinStatusTurn(ds, msg.turnId)) return undefined;
+
             // With no explicit/fallback body, the live streaming card is
             // already the last visible carrier. Keep the thread quiet and
             // render the terminal wording there. CARD_POSTING_SENTINEL is
@@ -40887,6 +40934,15 @@ function setupWorkerHandlers(
       // path) — settle any live CoT thinking bubble as interrupted so it
       // doesn't spin until the next daemon restart. Cosmetic, self-catching.
       abortCotMessage(ds);
+      if (ds.groupJoinStatusCard) {
+        void settleGroupJoinStatus(ds, ds.groupJoinStatusCard.turnId, 'incomplete');
+      } else {
+        const joinId = ds.session.pendingGroupJoinStatusCard?.messageId;
+        if (joinId) void alignRestoredStatusCard(ds, joinId, 'join', () => !ds.worker
+          && ds.session.status === 'active' && !isSessionTransferring(ds)
+          && ds.session.pendingGroupJoinStatusCard?.messageId === joinId
+          && !privateReplyEnabled(ds.session) && retainsLarkStreamingCardTransport(ds));
+      }
       void settleTurnReplyCards(ds).catch(error => logger.warn(`[${t}] reply-card disconnect: ${error.message}`));
       ds.lastThinkingUpdate = undefined;
       // Fence this lifetime before a polling dispatcher can observe its last

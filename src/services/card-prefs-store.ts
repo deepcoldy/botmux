@@ -120,6 +120,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   codexBrowser: boolean;
   codexBrowserAutoApproveOrigins: boolean;
   writableTerminalLinkInCard: boolean;
+  sessionHistoryLinkInCard: boolean;
   /** Codex / TRAE native-goal status card. Default false; only true persists. */
   goalStatusCard: boolean;
   /** Mid-turn replies (see BotConfig.followUpReply). Default false; only true persists. */
@@ -182,6 +183,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   autoStartOnGroupJoinPrompt: string;
   /** 主动开工 — 场景① custom join seed message ('' = built-in i18n text). */
   autoStartOnGroupJoinSeed: string;
+  groupJoinStatusCard: boolean;
+  groupJoinStatusCardBody: string;
   /** 主动开工 — 场景②: auto-start on every new topic in a topic group. */
   autoStartOnNewTopic: boolean;
   /** 群负责人（默认接待者）开关，默认关。 */
@@ -237,6 +240,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
+      sessionHistoryLinkInCard: c.sessionHistoryLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates === true,
@@ -261,6 +265,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: c.autoStartOnGroupJoin === true,
       autoStartOnGroupJoinPrompt: typeof c.autoStartOnGroupJoinPrompt === 'string' ? c.autoStartOnGroupJoinPrompt : '',
       autoStartOnGroupJoinSeed: typeof c.autoStartOnGroupJoinSeed === 'string' ? c.autoStartOnGroupJoinSeed : '',
+      groupJoinStatusCard: c.groupJoinStatusCard === true,
+      groupJoinStatusCardBody: c.groupJoinStatusCardBody ?? '',
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
@@ -302,6 +308,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: true,
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
+      sessionHistoryLinkInCard: false,
       goalStatusCard: false,
       followUpReply: false,
       foldBackgroundUpdates: false,
@@ -322,6 +329,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: false,
       autoStartOnGroupJoinPrompt: '',
       autoStartOnGroupJoinSeed: '',
+      groupJoinStatusCard: false,
+      groupJoinStatusCardBody: '',
       autoStartOnNewTopic: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
@@ -374,6 +383,7 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
   for (const key of REACTION_EMOJI_KEYS) {
     if (patch[key] === undefined) continue;
     const parsed = parseReactionEmoji(patch[key]);
@@ -483,6 +493,7 @@ async function updateBotCardPrefsInternal(
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
+    apply(entry, 'sessionHistoryLinkInCard', patch.sessionHistoryLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
     apply(entry, 'followUpReply', patch.followUpReply);
     apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
@@ -525,6 +536,8 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'autoStartOnGroupJoin', patch.autoStartOnGroupJoin);
     applyStr(entry, 'autoStartOnGroupJoinPrompt', patch.autoStartOnGroupJoinPrompt);
     applyStr(entry, 'autoStartOnGroupJoinSeed', patch.autoStartOnGroupJoinSeed);
+    apply(entry, 'groupJoinStatusCard', patch.groupJoinStatusCard);
+    applyStr(entry, 'groupJoinStatusCardBody', patch.groupJoinStatusCardBody);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
@@ -576,6 +589,7 @@ async function updateBotCardPrefsInternal(
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
+        sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates === true,
@@ -602,6 +616,8 @@ async function updateBotCardPrefsInternal(
         autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true,
         autoStartOnGroupJoinPrompt: typeof entry.autoStartOnGroupJoinPrompt === 'string' ? entry.autoStartOnGroupJoinPrompt : '',
         autoStartOnGroupJoinSeed: typeof entry.autoStartOnGroupJoinSeed === 'string' ? entry.autoStartOnGroupJoinSeed : '',
+        groupJoinStatusCard: entry.groupJoinStatusCard === true,
+        groupJoinStatusCardBody: typeof entry.groupJoinStatusCardBody === 'string' ? entry.groupJoinStatusCardBody : '',
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
@@ -689,6 +705,9 @@ async function updateBotCardPrefsInternal(
   if (patch.writableTerminalLinkInCard !== undefined) {
     bot.config.writableTerminalLinkInCard = patch.writableTerminalLinkInCard || undefined;
   }
+  if (patch.sessionHistoryLinkInCard !== undefined) {
+    bot.config.sessionHistoryLinkInCard = patch.sessionHistoryLinkInCard || undefined;
+  }
   if (patch.goalStatusCard !== undefined) {
     bot.config.goalStatusCard = patch.goalStatusCard || undefined;
   }
@@ -770,6 +789,12 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.autoStartOnGroupJoinSeed !== undefined) {
     bot.config.autoStartOnGroupJoinSeed = patch.autoStartOnGroupJoinSeed.trim() ? patch.autoStartOnGroupJoinSeed : undefined;
+  }
+  if (patch.groupJoinStatusCard !== undefined) {
+    bot.config.groupJoinStatusCard = patch.groupJoinStatusCard || undefined;
+  }
+  if (patch.groupJoinStatusCardBody !== undefined) {
+    bot.config.groupJoinStatusCardBody = patch.groupJoinStatusCardBody || undefined;
   }
   if (patch.autoStartExcludedChats !== undefined) bot.config.autoStartExcludedChats = patch.autoStartExcludedChats;
   if (patch.autoStartOnNewTopic !== undefined) {
