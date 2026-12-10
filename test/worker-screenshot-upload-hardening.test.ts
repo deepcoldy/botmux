@@ -62,10 +62,11 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
     let awaitingFirstPrompt = false;
     let apiOnlyForUpload = false;
     let larkAppIdForUpload = 'app';
-    let larkAppSecretForUpload = 'secret';
+    let larkAppSecretForUpload = deps.larkAppSecretForUpload ?? 'secret';
+    let larkHostedForUpload = deps.larkHostedForUpload === true;
     let larkBrandForUpload = 'feishu';
     // 与 src/worker.ts 的模块级上传身份变量保持一致：captureAndUpload 的上传
-    // 调用会把它作为第 5 参传给 uploadImageBuffer；源码切片求值时该自由变量
+    // 调用会把它作为第 6 参传给 uploadImageBuffer；源码切片求值时该自由变量
     // 必须在 harness 作用域内声明（测试默认 undefined，等价于未配置自定义基址）。
     // 注意：这里是 new Function 的原始 JS 函数字符串，不能写 TS 类型标注。
     let larkOpenApiBaseUrlForUpload;
@@ -104,6 +105,25 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
 afterEach(() => vi.useRealTimers());
 
 describe('worker screenshot upload hardening', () => {
+  it('uses host upload with an empty hosted app secret instead of skipping the frame', async () => {
+    const uploadImageBuffer = vi.fn(async () => 'img_hosted');
+    const send = vi.fn();
+    const harness = executeProductionCapture({
+      logScreenshotSkip: vi.fn(),
+      snapshotToPng: vi.fn(async () => ({ ansi: 'hosted-frame', png: Buffer.from('png'), content: 'hosted-frame' })),
+      backend: {}, renderCols: 80, renderRows: 24, renderer: null,
+      createHash: vi.fn(), clamp: vi.fn(), captureToPng: vi.fn(), uploadImageBuffer,
+      logError: vi.fn(), log: vi.fn(), projectedRuntimeScreenStatus: () => 'working', send,
+      classifyScreenUsageLimit: () => ({ status: 'working' }),
+      larkHostedForUpload: true, larkAppSecretForUpload: '',
+    });
+    await harness.captureAndUpload();
+    expect(uploadImageBuffer).toHaveBeenCalledOnce();
+    expect(uploadImageBuffer.mock.calls[0]?.[1]).toBe('');
+    expect(uploadImageBuffer.mock.calls[0]?.[5]).toBe(true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'screenshot_uploaded', imageKey: 'img_hosted' }));
+  });
+
   it('delivers an unchanged-pixel recovery edge once without continuously reuploading it', async () => {
     let usageLimitRecovery: 'antigravity-ready-composer' | undefined;
     const send = vi.fn();

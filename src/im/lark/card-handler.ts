@@ -8,6 +8,8 @@ import { modelPinText } from '../../core/model-pin.js';
 import { resolveSessionModelPinView } from '../../core/session-model.js';
 import { sessionContractPrimary } from '../../core/session-contract-primary.js';
 import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
+import { rememberHostedTurnSource } from '../../core/hosted-turn-provenance.js';
+import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
@@ -2792,6 +2794,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!accepted) {
       return { toast: { type: 'error', content: t('card.quote.toast_busy', undefined, loc) } };
     }
+    // The picker can deliver search/page/select and confirm on ONE messageId.
+    // Preserve the exact confirmed interaction; all earlier captures stay
+    // unbound and cannot replace its grant. The later origin publication binds it.
+    rememberHostedTurnSource(ds, turnId, hostedIngressTurnSourceRef());
     // Turn bookkeeping — the same set retry_last_task arms. Without it this
     // injected turn is invisible to the card lifecycle: no fresh streaming card
     // (the first screen_update PATCHes the PREVIOUS turn's card), a stale

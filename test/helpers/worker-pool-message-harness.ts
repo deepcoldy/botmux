@@ -19,6 +19,7 @@ import {
   boundQoderAvailableCommands,
   sanitizeQoderRuntimeMode,
 } from '../../src/services/qoder-live-notifications.js';
+import { rememberHostedTurnSource } from '../../src/core/hosted-turn-provenance.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 // Compiled wrapper factories are cached by their generated clause code (see
@@ -143,6 +144,21 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sanitizeQoderRuntimeMode' in scope)) scope.sanitizeQoderRuntimeMode = sanitizeQoderRuntimeMode;
   if (!('boundQoderAvailableCommands' in scope)) scope.boundQoderAvailableCommands = boundQoderAvailableCommands;
   if (!('clearQoderLiveMetadata' in scope)) scope.clearQoderLiveMetadata = loadWorkerPoolFunction('clearQoderLiveMetadata', scope);
+  // Hosted Edge M4's turn_terminal / origin-publication clauses call the
+  // daemon-memory turn provenance store. Sliced clauses run under `with(scope)`
+  // and cannot see worker-pool's module import; reply-card fixtures do not model
+  // hosted turn authority, so inert defaults keep terminal settlement executable
+  // (the production singleton is covered by hosted-turn-provenance tests).
+  if (!('hostedTurnProvenance' in scope)) {
+    scope.hostedTurnProvenance = {
+      bind: () => undefined,
+      bindForDispatch: () => undefined,
+      bindMessage: () => undefined,
+      boundSourceRefForTurn: () => undefined,
+      releaseTurn: () => false,
+    };
+  }
+  if (!('rememberHostedTurnSource' in scope)) scope.rememberHostedTurnSource = rememberHostedTurnSource;
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {

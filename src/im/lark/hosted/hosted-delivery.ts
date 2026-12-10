@@ -8,7 +8,9 @@ import {
 
 export const HOSTED_LARK_DELIVERY_PATH = '/__botmux/hosted-lark/v1/deliver';
 export const HOSTED_LARK_DELIVERY_IPC_PATH = '/api/hosted-lark/v1/deliver';
+export const HOSTED_LARK_IMAGE_UPLOAD_IPC_PATH = '/api/hosted-lark/v1/upload-image';
 export const HOSTED_LARK_IDENTITY_HEADER = 'x-botmux-hosted-lark-identity';
+export const HOSTED_LARK_TURN_PROOF_INVALID_HEADER = 'x-botmux-hosted-turn-proof-invalid';
 export const HOSTED_LARK_CARD_EVENT_TYPE = 'card.action.trigger';
 
 const HOSTED_DELIVERY_TOKEN_TYPE = 'botmux-hosted-delivery+jwt';
@@ -33,6 +35,9 @@ export interface HostedLarkEnvelope {
   receivedAt: number;
   deadlineAt: number;
   bodySha256: string;
+  /** Platform-signed source proof and its stable grant reference; memory-only downstream. */
+  turnProof?: string;
+  turnGrantId?: string;
   event: Record<string, unknown>;
 }
 
@@ -216,6 +221,11 @@ export function parseHostedLarkEnvelope(body: Buffer): ParsedHostedLarkEnvelope 
     || !validNonNegativeInteger(value.deadlineAt)) invalid('invalid_hosted_envelope');
   for (const key of ['eventId', 'messageId'] as const) {
     if (value[key] !== undefined && !validToken(value[key], 128)) invalid('invalid_hosted_envelope');
+  }
+  if ((value.turnProof === undefined) !== (value.turnGrantId === undefined)
+    || (value.turnProof !== undefined && !validToken(value.turnProof, 16_384))
+    || (value.turnGrantId !== undefined && !validToken(value.turnGrantId, 200))) {
+    invalid('invalid_hosted_turn_source');
   }
   const eventBytes = rawHostedEventSlice(body);
   const event = parseJson(eventBytes, 'invalid_hosted_envelope');

@@ -1,3 +1,4 @@
+import { hostedTurnProvenance, rememberHostedTurnSource } from './hosted-turn-provenance.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import {
   consumeTerminalWakeHoldForAttach,
@@ -27906,7 +27907,8 @@ function forkWorkerPrepared(
       // session (apiOnly bot or HTTP virtual chat). SEPARATE leak from the
       // init-message larkAppSecret — the spawned CLI env carries it directly from
       // botCfg. Empty it here too so no secret reaches the worker/sandbox.
-      LARK_APP_SECRET: larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      LARK_APP_SECRET: botCfg.larkTransport?.mode === 'hosted' ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      ...(botCfg.larkTransport?.mode === 'hosted' ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
@@ -28262,7 +28264,8 @@ function forkWorkerPrepared(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: botCfg.larkTransport?.mode === 'hosted' ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
     apiOnly: botCfg.apiOnly,
     headless: ds.session.headless ? { id: ds.session.headless.id, source: ds.session.headless.source } : undefined,
     // replyDelivery=transcript 的冻结值（core/reply-delivery.ts）：worker 只用它给
@@ -39049,6 +39052,15 @@ function setupWorkerHandlers(
           releaseActiveIdentityTurn(config.session.dataDir, msg.sessionId, terminalIdentityTurn);
         }
         collectSessionTurnGarbage(ds);
+        const releasedTurnSource = hostedTurnProvenance.releaseTurn(ds.larkAppId, msg.sessionId, msg.turnId, msg.dispatchAttempt);
+        // A failed/never-bound admission leaves no store authority, so its
+        // terminal must still clear the unbound carrier. An attempt mismatch
+        // with a newer live binding retains the newer ref.
+        if (releasedTurnSource
+          || !hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, msg.sessionId, msg.turnId)) {
+          ds.hostedTurnSourceRefs?.delete(msg.turnId);
+          if (ds.hostedTurnSourceRefs?.size === 0) ds.hostedTurnSourceRefs = undefined;
+        }
         // A suspend queued for this turn may have been held for its terminal.
         // Only now, after the terminal's own card and receipt work has run and
         // registered its deliveries (which the hold then waits for).
@@ -39249,6 +39261,22 @@ function setupWorkerHandlers(
         const preexistingProcessIdentities = (sameExecution ? previousOrigin.preexistingProcessIdentities : undefined)
           ?? currentTurnProcessIdentities(ds, msg.turnId);
         noteTurnDispatchAttempt(ds, msg.turnId, msg.dispatchAttempt);
+        if (msg.turnId) {
+          try {
+            const binding = {
+              appId: ds.larkAppId,
+              sessionId: ds.session.sessionId,
+              turnId: msg.turnId,
+              dispatchAttempt: msg.dispatchAttempt ?? 1,
+              ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+            };
+            const candidateRef = ds.hostedTurnSourceRefs?.get(msg.turnId);
+            const boundRef = hostedTurnProvenance.bindForDispatch(binding, candidateRef);
+            if (boundRef) rememberHostedTurnSource(ds, msg.turnId, boundRef);
+          } catch {
+            // Keep a conflicting source without grant authority, not as a worker error.
+          }
+        }
         ds.managedTurnOrigin = {
           capability: msg.capability,
           ...(msg.policyCapability ? { policyCapability: msg.policyCapability } : {}),
@@ -43801,7 +43829,8 @@ function forkAdoptWorkerUnmetered(
       LARK_APP_ID: botCfg.larkAppId,
       // Withhold the real secret from the adopt worker's CLI env for a
       // no-transport session — same rationale as forkWorker above.
-      LARK_APP_SECRET: larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      LARK_APP_SECRET: botCfg.larkTransport?.mode === 'hosted' ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      ...(botCfg.larkTransport?.mode === 'hosted' ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
@@ -44001,7 +44030,8 @@ function forkAdoptWorkerUnmetered(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: botCfg.larkTransport?.mode === 'hosted' ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
     apiOnly: botCfg.apiOnly,
     headless: ds.session.headless ? { id: ds.session.headless.id, source: ds.session.headless.source } : undefined,
     brand: normalizeBrand(botCfg.brand),

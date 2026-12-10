@@ -14,6 +14,7 @@ import { isNativeTopicId } from '../core/native-topic-id.js';
 import type { DispatchRegistry } from '../core/dispatch-registry.js';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import { parseAntigravitySystemMessage } from './antigravity-transcript.js';
+import { parseCodexSubagentActivity } from './codex-transcript.js';
 import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { readSessionsByRoots } from './session-store.js';
@@ -137,6 +138,12 @@ function parseArgsObject(raw: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function codexSubagentLabel(value: unknown): string {
+  // Codex can persist collaboration prompts as encrypted Fernet payloads.
+  if (typeof value !== 'string' || /^gAAAA[A-Za-z0-9_-]{40,}/.test(value.trimStart())) return '';
+  return cleanLabel(value);
+}
+
 interface SubagentRecord {
   id: string;
   title: string;
@@ -159,7 +166,13 @@ interface NativeSubagentFoldState {
   kind: TodoDialect;
   items: Map<string, SubagentRecord>;
   byAgentId: Map<string, SubagentRecord>;
-  codexPendingCalls: Map<string, { title: string; assignee?: string }>;
+  codexSpawnCalls: Map<string, SubagentRecord>;
+  /** call_ids of send_message/followup_task calls; an Interacted activity whose
+   *  itemId matches one is a genuine parent-triggered new turn (multi-round). */
+  codexMessageCalls: Set<string>;
+  /** Interacted activity ids already folded, so a replayed/duplicate record is a
+   *  no-op instead of re-opening a row that has since settled or been re-interrupted. */
+  codexSeenInteracted: Set<string>;
   agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
 }
 
@@ -168,9 +181,20 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
     kind,
     items: new Map(),
     byAgentId: new Map(),
-    codexPendingCalls: new Map(),
+    codexSpawnCalls: new Map(),
+    codexMessageCalls: new Set(),
+    codexSeenInteracted: new Set(),
     agyPendingLaunches: [],
   };
+}
+
+function bindCodexSubagent(state: NativeSubagentFoldState, item: SubagentRecord, id: string): void {
+  if (item.id !== id) {
+    state.items.delete(item.id);
+    item.id = id;
+    state.items.set(id, item);
+  }
+  state.byAgentId.set(id, item);
 }
 
 function rememberClaudeAgentId(
@@ -304,6 +328,58 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   }
 
   if (state.kind === 'codex') {
+    const activity = parseCodexSubagentActivity(entry);
+    if (activity?.kind === 'started') {
+      // The native start can be persisted before or after the tool output.
+      const item = activity.itemId ? state.codexSpawnCalls.get(activity.itemId) : undefined;
+      if (item) {
+        item.agentId = activity.threadId;
+        bindCodexSubagent(state, item, activity.threadId);
+        if (activity.agentPath) state.byAgentId.set(activity.agentPath, item);
+      }
+      return;
+    }
+    if (activity?.kind === 'interacted') {
+      // send_message/followup_task resumes or extends a subagent. Upstream treats
+      // Interrupted as non-final and a follow-up on an idle/completed agent
+      // triggers a brand-new turn. Each Interacted id is a unique tool call, so a
+      // replayed/duplicate record is a no-op (covers replay after the later turn
+      // settled or after a second interrupt).
+      const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
+      if (!item) return;
+      if (activity.itemId !== undefined) {
+        if (state.codexSeenInteracted.has(activity.itemId)) return;
+        state.codexSeenInteracted.add(activity.itemId);
+      }
+      // The call id is a one-shot reopen permission: consume it on the first
+      // Interacted so the same id cannot reopen a settled row on replay.
+      const correlated = activity.itemId !== undefined && state.codexMessageCalls.has(activity.itemId);
+      if (correlated && activity.itemId !== undefined) state.codexMessageCalls.delete(activity.itemId);
+      if (item.state === 'closed') {
+        // Any first-time resume interaction reopens an interrupt-paused row (the
+        // call may be outside the folded window); the first move leaves closed.
+        item.state = 'running';
+      } else if (item.state === 'done' && correlated) {
+        // Only a genuine, not-yet-consumed follow-up call starts a new turn.
+        item.state = 'running';
+      }
+      return;
+    }
+    if (activity?.kind === 'completed' || activity?.kind === 'interrupted') {
+      const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
+      if (!item) return;
+      if (activity.kind === 'interrupted') {
+        // Interrupted is a pausable state, not a final one: only stop a running
+        // row. A late interrupt after completed must not downgrade the result.
+        if (item.state === 'running') item.state = 'closed';
+        return;
+      }
+      // Completed is authoritative for a successful finish. It settles a running
+      // row and also an interrupt-closed row whose resumed turn finished (the
+      // interacted reopen is the common path; this covers a missing interacted).
+      if (item.state === 'running' || item.state === 'closed') item.state = 'done';
+      return;
+    }
     if (entry?.type !== 'response_item') return;
     const payload = entry.payload ?? {};
     if (payload.type === 'function_call') {
@@ -311,37 +387,41 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
       const args = parseArgsObject(payload.arguments ?? payload.input);
       if (name === 'spawn_agent' && callId) {
-        const title = cleanLabel(args?.task ?? args?.title ?? args?.message ?? args?.prompt ?? '子代理任务');
+        if (state.codexSpawnCalls.has(callId)) return;
+        const title = [args?.title, args?.task_name, args?.task, args?.message, args?.prompt]
+          .map(codexSubagentLabel).find(Boolean) || '子代理任务';
         const assignee = cleanLabel(args?.agent_type ?? args?.role ?? '', 32) || undefined;
-        const tempId = `call:${callId}`;
-        state.codexPendingCalls.set(callId, { title: title || '子代理任务', ...(assignee ? { assignee } : {}) });
-        state.items.set(tempId, { id: tempId, title: title || '子代理任务', ...(assignee ? { assignee } : {}), state: 'running' });
+        const item: SubagentRecord = { id: `call:${callId}`, title, assignee, state: 'running' };
+        state.codexSpawnCalls.set(callId, item);
+        state.items.set(item.id, item);
       } else if (name === 'close_agent') {
-        const targetId = typeof args?.id === 'string' ? args.id.trim()
-          : typeof args?.agent_id === 'string' ? args.agent_id.trim() : '';
-        const target = targetId ? state.items.get(targetId) : undefined;
+        // Current Codex serializes the target as `target`; older records used
+        // `id`/`agent_id`, and named collaboration agents may carry task_name.
+        const targetId = typeof args?.target === 'string' ? args.target.trim()
+          : typeof args?.id === 'string' ? args.id.trim()
+            : typeof args?.agent_id === 'string' ? args.agent_id.trim()
+              : typeof args?.task_name === 'string' ? args.task_name.trim() : '';
+        const target = state.byAgentId.get(targetId);
         if (target && target.state === 'running') target.state = 'done';
+      } else if ((name === 'send_message' || name === 'followup_task') && callId) {
+        // The matching Interacted activity carries this same call id; record it so
+        // a completed row can reopen only for a real parent-triggered new turn.
+        state.codexMessageCalls.add(callId);
       }
     } else if (payload.type === 'function_call_output') {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
-      const pending = callId ? state.codexPendingCalls.get(callId) : undefined;
+      const spawned = state.codexSpawnCalls.get(callId);
       const outObj = parseArgsObject(payload.output);
-      if (pending) {
-        state.codexPendingCalls.delete(callId);
-        state.items.delete(`call:${callId}`);
-        const agentId = typeof outObj?.agent_id === 'string' ? outObj.agent_id.trim()
-          : typeof outObj?.thread_id === 'string' ? outObj.thread_id.trim()
-            : typeof outObj?.id === 'string' ? outObj.id.trim()
-              : callId;
-        state.items.set(agentId, {
-          id: agentId,
-          title: pending.title,
-          ...(pending.assignee ? { assignee: pending.assignee } : {}),
-          state: 'running',
-        });
+      if (spawned) {
+        const resultId = [outObj?.agent_id, outObj?.thread_id, outObj?.id]
+          .find((id): id is string => typeof id === 'string' && !!id.trim())?.trim();
+        if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
+        if (typeof outObj?.task_name === 'string' && !state.byAgentId.has(outObj.task_name)) {
+          state.byAgentId.set(outObj.task_name, spawned);
+        }
       } else if (outObj?.status && typeof outObj.status === 'object' && !Array.isArray(outObj.status)) {
         for (const [agentId, rawSt] of Object.entries(outObj.status as Record<string, unknown>)) {
-          const item = state.items.get(agentId);
+          const item = state.byAgentId.get(agentId);
           if (!item) continue;
           if (rawSt === 'completed' || (rawSt && typeof rawSt === 'object' && ('completed' in rawSt || 'shutdown' in rawSt))) {
             item.state = 'done';

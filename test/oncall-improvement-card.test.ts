@@ -1,3 +1,5 @@
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { currentBotCliFailureMessages } from '../src/services/oncall-improvement/cli-diagnostics.js';
 import { describe, expect, it } from 'vitest';
 import { buildOncallImprovementFailureCard } from '../src/im/lark/oncall-improvement-card.js';
 
@@ -25,6 +27,17 @@ it('uses the known reason for a manual failure and links to progress', () => {
     })]);
     const unknown = JSON.parse(buildOncallImprovementFailureCard('model_request_failed', english, url, 'manual'));
     expect(unknown.elements[0].content).toContain('model_request_failed');
+  }
+});
+
+it.each(['zh', 'en'] as const)('uses the same localized causes in Dashboard and scheduled failure cards (%s)', locale => {
+  const t = createDashboardTranslator(locale);
+  for (const code of Object.keys(currentBotCliFailureMessages)) {
+    const key = `botDefaults.oncallImproveRunError.${code}`;
+    const reason = t(key);
+    expect(reason).not.toBe(key);
+    const card = JSON.parse(buildOncallImprovementFailureCard(code, locale === 'en'));
+    expect(card.elements[0].content.split('\n\n')[0]).toBe(reason);
   }
 });
 

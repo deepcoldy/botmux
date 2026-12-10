@@ -34,6 +34,7 @@ import { deliverHostedLarkEnvelope } from '../src/im/lark/transport/hosted-conne
 import {
   HOSTED_LARK_DELIVERY_IPC_PATH,
   HOSTED_LARK_DELIVERY_PATH,
+  HOSTED_LARK_IMAGE_UPLOAD_IPC_PATH,
   HOSTED_LARK_IDENTITY_HEADER,
   parseHostedLarkEnvelope,
   type HostedLarkEnvelope,
@@ -53,6 +54,16 @@ import {
   type IpcServerHandle,
 } from '../src/core/dashboard-ipc-server.js';
 import { logger } from '../src/utils/logger.js';
+import { uploadHostedImageBuffer } from '../src/utils/hosted-lark-upload.js';
+import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+import { hostedTurnGolden, issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
+import { inspectHostedTurnProof } from '../src/im/lark/hosted/turn-proof.js';
+import {
+  HOSTED_APP_ID as UPLOAD_APP_ID,
+  HOSTED_BOT_ID as UPLOAD_BOT_ID,
+  HOSTED_HBT as UPLOAD_HBT,
+  startMockStack,
+} from './helpers/hosted-edge-mock.js';
 import { config } from '../src/config.js';
 import {
   hostedTestEnvelope,
@@ -304,6 +315,60 @@ describe('direct and hosted dispatcher parity', () => {
     expect(hostedHandlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
+  it('captures turnProof into daemon memory and exposes only an opaque sourceRef to routing', async () => {
+    const handlers = makeHandlers();
+    startHostedRuntime(handlers);
+    const raw = messageEvent('evt_turn_proof', 'om_turn_proof');
+    const fixture = envelopeFor(raw, { messageId: 'om_turn_proof' });
+    const turnGrantId = 'grant-hosted-routing-0001';
+    const turnProof = issueHostedTurnProofForTest({
+      appId: APP_ID, eventId: 'evt_turn_proof', eventType: 'im.message.receive_v1', messageId: 'om_turn_proof',
+      bodySha256: fixture.envelope.bodySha256, hostedGeneration: 7, hostedIncarnation: 3,
+      turnGrantId,
+    });
+    fixture.envelope.turnProof = turnProof;
+    fixture.envelope.turnGrantId = turnGrantId;
+    expect(inspectHostedTurnProof(turnProof).claims).toMatchObject({
+      appId: APP_ID, eventId: 'evt_turn_proof', eventType: 'im.message.receive_v1', messageId: 'om_turn_proof',
+      bodySha256: fixture.envelope.bodySha256, hostedGeneration: 7, hostedIncarnation: 3, turnGrantId,
+    });
+    const body = marshalHostedTestEnvelope(fixture.envelope, fixture.eventBytes);
+    expect((await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(body))).status).toBe('accepted');
+    await waitForNewTopic(handlers);
+    hostedTurnProvenance.bindMessage(APP_ID, 'om_turn_proof', {
+      appId: APP_ID, sessionId: 'hosted-provenance-session', turnId: 'om_turn_proof', dispatchAttempt: 1,
+    });
+    const material = hostedTurnProvenance.resolveTurn(APP_ID, 'hosted-provenance-session', 'om_turn_proof');
+    expect(material).toMatchObject({ turnGrantId, requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    const [data, ctx] = handlers.handleNewTopic.mock.calls[0]!;
+    expect(ctx.turnSourceRef).toMatch(/^[A-Za-z0-9_-]{16,200}$/);
+    expect(JSON.stringify(ctx)).not.toContain(turnProof);
+    expect(JSON.stringify(ctx)).not.toContain(turnGrantId);
+    expect(JSON.stringify(data)).not.toContain(turnProof);
+    expect(JSON.stringify(data)).not.toContain(turnGrantId);
+    expect(material?.turnProof).toBeUndefined(); // the golden clock is expired; grant-only remains valid
+    expect(JSON.stringify(vi.mocked(logger.info).mock.calls)).not.toContain(turnProof);
+    expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain(turnGrantId);
+    hostedTurnProvenance.clearSession('hosted-provenance-session');
+  });
+
+  it('keeps ordinary UI handling when turn proof provenance is invalid', async () => {
+    const handlers = makeHandlers();
+    startHostedRuntime(handlers);
+    const raw = messageEvent('evt_bad_turn_proof', 'om_bad_turn_proof');
+    const fixture = envelopeFor(raw, { messageId: 'om_bad_turn_proof' });
+    fixture.envelope.turnProof = issueHostedTurnProofForTest({
+      appId: APP_ID, eventId: 'evt_bad_turn_proof', eventType: 'im.message.receive_v1', messageId: 'om_bad_turn_proof',
+      bodySha256: 'A'.repeat(43), hostedGeneration: 7, hostedIncarnation: 3,
+      turnGrantId: 'grant-bad-routing-0001',
+    });
+    fixture.envelope.turnGrantId = 'grant-bad-routing-0001';
+    const body = marshalHostedTestEnvelope(fixture.envelope, fixture.eventBytes);
+    expect((await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(body))).status).toBe('accepted');
+    await waitForNewTopic(handlers);
+    expect(handlers.handleNewTopic.mock.calls[0]?.[1].turnSourceRef).toBeUndefined();
+  });
+
   it('waits for durable primary persistence, reports duplicates, and retries enqueue failures', async () => {
     installBot(true);
     const enqueuePrimary = vi.fn();
@@ -448,10 +513,10 @@ function routeDeps(): HostedLarkRouteDeps {
   };
 }
 
-function installTunnelIdentity(identity: HostedTestIdentity): number {
+function installTunnelIdentity(identity: HostedTestIdentity, turnProofKey?: string): number {
   const control = {};
   keyConnections.push(control);
-  registerHostedLarkIdentityKey(control, { machineId: MACHINE_ID, platformUrl: PLATFORM_URL }, identity.publicKey);
+  registerHostedLarkIdentityKey(control, { machineId: MACHINE_ID, platformUrl: PLATFORM_URL }, identity.publicKey, turnProofKey);
   const port = 40_000 + Math.floor(Math.random() * 10_000);
   bridgeCleanups.push(registerPlatformTunnelBridge(port, { machineId: MACHINE_ID, platformUrl: PLATFORM_URL }));
   return port;
@@ -490,6 +555,50 @@ async function callRoute(input: {
   return output;
 }
 
+describe('hosted worker image upload IPC', () => {
+  it('uploads PNG through authenticated host IPC without exposing the configured secret canary', async () => {
+    const stack = await startMockStack();
+    try {
+      vi.stubEnv('BOTMUX_HOSTED_ALLOW_LOOPBACK_HTTP', '1');
+      writeFileSync(credentialPath, JSON.stringify({
+        hbt: UPLOAD_HBT, hostedBotId: UPLOAD_BOT_ID, generation: 7, incarnation: 3,
+      }), { mode: 0o600 });
+      installBot(true, {
+        larkAppId: UPLOAD_APP_ID,
+        larkTransport: {
+          mode: 'hosted', platformUrl: stack.edgeBase, credentialRef: credentialPath, hostedBotId: UPLOAD_BOT_ID,
+        },
+      });
+      setLarkAppId(UPLOAD_APP_ID);
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      ipcHandle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const fetchIpc = (port: number, path: string, init: RequestInit = {}) =>
+        fetchDaemonIpc(port, path, init, TEST_IPC_SECRET);
+      const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from('synthetic-png-payload')]);
+      const imageKey = await uploadHostedImageBuffer(png, { port: ipcHandle.port, fetchIpc });
+      expect(imageKey).toMatch(/^img_mock_/);
+      expect(stack.uploads).toHaveLength(1);
+      expect(stack.uploads[0]).toMatchObject({ kind: 'image', fileField: 'image', size: png.length,
+        sha256: createHash('sha256').update(png).digest('hex') });
+      expect(JSON.stringify(stack.requests)).not.toContain(SECRET_CANARY);
+      expect(JSON.stringify(stack.uploads)).not.toContain(SECRET_CANARY);
+      expect(JSON.stringify(stack.tokenExchanges)).not.toContain(SECRET_CANARY);
+
+      const unsigned = await loopbackFetch(`http://127.0.0.1:${ipcHandle.port}${HOSTED_LARK_IMAGE_UPLOAD_IPC_PATH}`, {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: png,
+      });
+      expect(unsigned.status).toBe(401);
+      const invalid = await fetchIpc(ipcHandle.port, HOSTED_LARK_IMAGE_UPLOAD_IPC_PATH, {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: Buffer.from('not-a-png'),
+      });
+      expect(invalid.status).toBe(400);
+      expect(stack.uploads).toHaveLength(1);
+    } finally {
+      await stack.stop();
+    }
+  });
+});
+
 describe('hosted private route and authenticated daemon IPC', () => {
   it('verifies the signed raw body, forwards it once over HMAC, and reports duplicate delivery', async () => {
     const handlers = makeHandlers();
@@ -525,6 +634,55 @@ describe('hosted private route and authenticated daemon IPC', () => {
       body,
     });
     expect(unsigned.status).toBe(401);
+  });
+
+  it('verifies turnProof with its independent registered key and degrades a bad proof without dropping UI', async () => {
+    const handlers = makeHandlers();
+    await startHostedIpc(handlers);
+    const identity = hostedTestIdentity();
+    const peerPort = installTunnelIdentity(identity, hostedTurnGolden.publicKeyBase64);
+    const raw = messageEvent('evt_route_turn_valid', 'om_route_turn_valid');
+    const fixture = envelopeFor(raw, { messageId: 'om_route_turn_valid' });
+    const turnGrantId = 'grant-route-valid-0001';
+    const now = Math.floor(Date.now() / 1000);
+    const turnProof = issueHostedTurnProofForTest({
+      iss: PLATFORM_ID, aud: MACHINE_ID, appId: APP_ID, hostedBotId: HOSTED_BOT_ID,
+      eventId: 'evt_route_turn_valid', eventType: 'im.message.receive_v1', messageId: 'om_route_turn_valid',
+      bodySha256: fixture.envelope.bodySha256, hostedGeneration: 7, hostedIncarnation: 3,
+      turnGrantId, iat: now, exp: now + 60,
+    });
+    fixture.envelope.turnProof = turnProof;
+    fixture.envelope.turnGrantId = turnGrantId;
+    const body = marshalHostedTestEnvelope(fixture.envelope, fixture.eventBytes);
+    const signed = issueHostedTestDelivery({ identity, envelope: fixture.envelope, body, now: new Date() });
+    expect((await callRoute({ body, token: signed.token, peerPort })).status).toBe(200);
+    await flushEventWork();
+    expect(handlers.handleNewTopic.mock.calls[0]?.[1].turnSourceRef).toBeDefined();
+    hostedTurnProvenance.bindMessage(APP_ID, 'om_route_turn_valid', {
+      appId: APP_ID, sessionId: 'route-proof-session', turnId: 'om_route_turn_valid', dispatchAttempt: 1,
+    });
+    const material = hostedTurnProvenance.resolveTurn(APP_ID, 'route-proof-session', 'om_route_turn_valid');
+    expect(material?.turnProof).toBe(turnProof);
+    hostedTurnProvenance.clearSession('route-proof-session');
+
+    const badRaw = messageEvent('evt_route_turn_bad', 'om_route_turn_bad');
+    const badFixture = envelopeFor(badRaw, { messageId: 'om_route_turn_bad' });
+    const badProof = issueHostedTurnProofForTest({
+      iss: PLATFORM_ID, aud: MACHINE_ID, appId: APP_ID, hostedBotId: HOSTED_BOT_ID,
+      eventId: 'evt_route_turn_bad', eventType: 'im.message.receive_v1', messageId: 'om_route_turn_bad',
+      bodySha256: badFixture.envelope.bodySha256, hostedGeneration: 7, hostedIncarnation: 3,
+      turnGrantId: 'grant-route-bad-0001', iat: now, exp: now + 60,
+    });
+    const parts = badProof.split('.');
+    const signature = parts[2]!;
+    badFixture.envelope.turnProof = `${parts[0]}.${parts[1]}.${signature[0] === 'A' ? 'B' : 'A'}${signature.slice(1)}`;
+    badFixture.envelope.turnGrantId = 'grant-route-bad-0001';
+    const badBody = marshalHostedTestEnvelope(badFixture.envelope, badFixture.eventBytes);
+    const badSigned = issueHostedTestDelivery({ identity, envelope: badFixture.envelope, body: badBody, now: new Date() });
+    expect((await callRoute({ body: badBody, token: badSigned.token, peerPort })).status).toBe(200);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic.mock.calls[1]?.[1].turnSourceRef).toBeUndefined();
   });
 
   it('rejects non-tunnel callers, missing keys, body tampering, expiry, and audience mismatch', async () => {
