@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { parseBotConfigsFromText, type BotConfig } from '../src/bot-registry.js';
 import { readTeamRoleStrict } from '../src/core/role-resolver.js';
 import { analyzerFor } from '../src/services/oncall-improvement/analyzer.js';
+import { collectImprovementEvidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
 import { createOncallImprovementRuntime, improvementDashboardUrl } from '../src/services/oncall-improvement/runtime.js';
 import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
@@ -36,7 +37,7 @@ async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprove
   });
 }
 
-function fixture(makeAnalyzer?: typeof analyzerFor) {
+function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
   const dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
   let now = day + 40 * 60_000;
   let currentOwner = owner;
@@ -76,9 +77,9 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
       ...options, readConsole: async () => undefined,
     }),
     credential: async () => ready
-      ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: async () => ({ code: 0 }) }
+      ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: read ?? (async () => ({ code: 0 })) }
       : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
-    collect: async ({ from, to }) => {
+    collect: read ? collectImprovementEvidence : async ({ from, to }) => {
       collectionWindows.push({ from, to });
       await deferredCollection?.wait();
       return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
@@ -782,6 +783,38 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
     f.dispose();
     vi.unstubAllEnvs();
   }
+});
+
+it('uses two analyzer calls and persists only evidence from bound and selected groups', async () => {
+  const read: ReadLark = async (resource, params) => {
+    const chatId = params.get('container_id')!;
+    return { code: 0, data: { has_more: false, items: resource === 'chats'
+      ? [{ chat_id: 'oc_unselected' }, { chat_id: 'oc_selected' }]
+      : [{ chat_id: chatId, message_id: 'om_chat_message', create_time: String(day + 5 * 60_000),
+        msg_type: 'text', body: { content: JSON.stringify({ text: `Reproduction from ${chatId}` }) } }] } };
+  };
+  const analyze = vi.fn(async (_system: string, payload: string) => {
+    const input = JSON.parse(payload);
+    if (input.chats) {
+      expect(input.chats.map((chat: { chatId: string }) => chat.chatId)).toEqual(['oc_unselected', 'oc_selected']);
+      return JSON.stringify({ chatIds: ['oc_selected', 'oc_outside'] });
+    }
+    type Observation = { id: string; source: string; text: string };
+    const observations = input.evidence as Observation[];
+    expect(observations.map(item => item.text)).toEqual(['Reproduction from oc_fixture', 'Reproduction from oc_selected']);
+    return JSON.stringify({ edits: [{ targetId: 'team-role', rationale: 'Add the reproduction steps.',
+      content: 'Record the reproduction steps.', evidenceIds: observations.map(item => item.id) }] });
+  });
+  const f = fixture(() => ({ analyze }), read);
+  try {
+    f.bot.oncallSelfImprovement = { ...f.config, expansion: { kind: 'all' } };
+    await claimRun(f.runtime, 'expansion-directory');
+    await waitForRunToSettle(f.runtime);
+    const state = f.store.read();
+    expect(analyze).toHaveBeenCalledTimes(2);
+    expect(state.run).toMatchObject({ state: 'done', coverage: { expansionDirectory: { active: 2, shown: 2, selected: 1 } } });
+    expect(f.store.readProposal(state.run!.id)?.evidence.map(ref => ref.chatId)).toEqual(['oc_fixture', 'oc_selected']);
+  } finally { f.dispose(); }
 });
 
 it('records and delivers the analyzer timeout code on manual reviews', async () => {

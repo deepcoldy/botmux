@@ -617,6 +617,24 @@ describe('Oncall analyzer boundary', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('keeps bound and selected chat evidence when the target payload cannot hold every observation', async () => {
+    const privateTurns = Array.from({ length: 150 }, (_, i): Evidence => ({
+      id: `private-${i}`, source: 'session', at, text: 'p'.repeat(1200),
+    }));
+    const groupEntries: Evidence[] = [
+      { id: 'bound', chatId: 'oc_bound', source: 'oncall', at, text: 'Bound group feedback.'.padEnd(1200, 'g') },
+      { id: 'selected', chatId: 'oc_selected', source: 'expansion', at, text: 'Selected group feedback.'.padEnd(1200, 'g') },
+    ];
+    const analyze = vi.fn(async (_system: string, payload: string) => {
+      const ids = JSON.parse(payload).evidence.map((entry: Evidence) => entry.id);
+      expect(ids).toContain('bound');
+      expect(ids).toContain('selected');
+      expect(ids).not.toContain(privateTurns.at(-1)!.id);
+      return '{"edits":[]}';
+    });
+    await expect(analyzeImprovement({ analyze }, [target], [...privateTurns, ...groupEntries], signal)).resolves.toEqual([]);
+  });
+
   it('pairs the all-rejected error with the response that produced it across batches', async () => {
     const header = '---\nname: support\n---\n';
     const targets = ['skill-a', 'skill-b', 'skill-c'].map(id => ({

@@ -26,6 +26,7 @@ export interface ImprovementCoverage {
   sessionsRead: number;
   sessionsSkipped: number;
   truncated: boolean;
+  expansionDirectory?: { active: number; shown: number; selected: number };
 }
 
 export interface ImprovementEdit {
