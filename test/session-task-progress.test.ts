@@ -264,7 +264,7 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     ]);
   });
 
-  it("treats Codex interrupted activities as closed and ignores interacted pings", () => {
+  it("models Codex interrupted as pausable and resumes through interacted", () => {
     const threadId = "019f7f6f-af03-75e1-a29a-53e31de58423";
     const activity = (kind: string, id: string) => ({
       type: "event_msg",
@@ -289,10 +289,60 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
       .toMatchObject([{ id: threadId, title: "named_task", state: "running" }]);
     expect(parseNativeSubagents([spawn, activity("started", "call_1"), activity("interrupted", "interrupt-1")], "codex"))
       .toMatchObject([{ id: threadId, state: "closed" }]);
+    // Resume: the interacted (send_message/followup) reopens the interrupted row,
+    // and the later completed settles it as done instead of leaving it closed.
+    expect(parseNativeSubagents([
+      spawn, activity("started", "call_1"), activity("interrupted", "interrupt-1"), activity("interacted", "resume-1"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "running" }]);
+    expect(parseNativeSubagents([
+      spawn, activity("started", "call_1"), activity("interrupted", "interrupt-1"),
+      activity("interacted", "resume-1"), activity("completed", "completed-1"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+    // A completed event after an interrupt without an explicit interacted still settles.
+    expect(parseNativeSubagents([
+      spawn, activity("started", "call_1"), activity("interrupted", "interrupt-1"), activity("completed", "completed-1"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+    // A late interacted after completion must not reopen the settled row.
+    expect(parseNativeSubagents([
+      spawn, activity("started", "call_1"), activity("completed", "completed-1"), activity("interacted", "late-1"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
     // A late interrupted notice must not downgrade a row the completed event settled.
     expect(parseNativeSubagents([
       spawn, activity("started", "call_1"), activity("completed", "completed-1"), activity("interrupted", "interrupt-2"),
     ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+  });
+
+  it("replays an interrupted-resumed-completed Codex sequence across incremental appends", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "10");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abcdf0";
+    const threadId = "01234567-89ab-4def-8123-456789abcdf1";
+    const rollout = join(day, `rollout-2026-12-10T02-00-00-${cliSessionId}.jsonl`);
+    const activity = (kind: string, id: string) => JSON.stringify({
+      type: "event_msg",
+      payload: { type: "item_completed", item: {
+        type: "SubAgentActivity", kind, id, agent_thread_id: threadId, agent_path: "/root/resume_task",
+      } },
+    });
+    const spawn = JSON.stringify({
+      type: "response_item",
+      payload: { type: "function_call", name: "spawn_agent", call_id: "call_resume",
+        arguments: JSON.stringify({ task_name: "resume_task", message: "m" }) },
+    });
+    mkdirSync(day, { recursive: true });
+    writeFileSync(rollout, [
+      JSON.stringify({ type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } }),
+      spawn,
+      activity("started", "call_resume"),
+      activity("interrupted", "interrupt-1"),
+    ].join("\n") + "\n");
+    const session = { sessionId: "botmux-session-resume", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "closed" }]);
+
+    // Resume and finish in later appends; the cached incremental fold must reopen then settle.
+    writeFileSync(rollout, `${activity("interacted", "resume-1")}\n${activity("completed", "completed-1")}\n`, { flag: "a" });
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
   });
 
   it("reads Codex App plans and tracks native subagent completion from the original rollout", () => {

@@ -949,9 +949,9 @@ export interface CodexSpawnedSubagent {
 }
 
 /** Native collaboration events correlate launches by tool call id and
- *  terminal activities (completed/interrupted) by the spawned thread id. */
+ *  terminal/resume activities by the spawned thread id. */
 export function parseCodexSubagentActivity(obj: any): {
-  kind: 'started' | 'completed' | 'interrupted';
+  kind: 'started' | 'completed' | 'interrupted' | 'interacted';
   threadId: string;
   itemId?: string;
   agentPath?: string;
@@ -961,7 +961,8 @@ export function parseCodexSubagentActivity(obj: any): {
   if (p?.type !== 'item_completed') return undefined;
   const item = p.item;
   if (item?.type !== 'SubAgentActivity'
-    || (item.kind !== 'started' && item.kind !== 'completed' && item.kind !== 'interrupted')) return undefined;
+    || (item.kind !== 'started' && item.kind !== 'completed'
+      && item.kind !== 'interrupted' && item.kind !== 'interacted')) return undefined;
   const threadId = item.agent_thread_id;
   if (typeof threadId !== 'string' || !CODEX_THREAD_ID_RE.test(threadId)) return undefined;
   return {

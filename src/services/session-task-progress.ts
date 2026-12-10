@@ -331,11 +331,28 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       }
       return;
     }
-    if (activity?.kind === 'completed' || activity?.kind === 'interrupted') {
-      // Completed only follows AgentStatus::Completed; an explicit interrupt is
-      // terminal too and must not leave the row spinning forever.
+    if (activity?.kind === 'interacted') {
+      // send_message/followup_task resumes an interrupted agent; upstream treats
+      // AgentStatus::Interrupted as non-final and the next turn returns to Running.
+      // Reopen only a row the interrupt closed; ordinary interaction while running
+      // is a no-op, and a settled row must never be reopened by a late event.
       const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
-      if (item?.state === 'running') item.state = activity.kind === 'completed' ? 'done' : 'closed';
+      if (item?.state === 'closed') item.state = 'running';
+      return;
+    }
+    if (activity?.kind === 'completed' || activity?.kind === 'interrupted') {
+      const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
+      if (!item) return;
+      if (activity.kind === 'interrupted') {
+        // Interrupted is a pausable state, not a final one: only stop a running
+        // row. A late interrupt after completed must not downgrade the result.
+        if (item.state === 'running') item.state = 'closed';
+        return;
+      }
+      // Completed is authoritative for a successful finish. It settles a running
+      // row and also an interrupt-closed row whose resumed turn finished (the
+      // interacted reopen is the common path; this covers a missing interacted).
+      if (item.state === 'running' || item.state === 'closed') item.state = 'done';
       return;
     }
     if (entry?.type !== 'response_item') return;
