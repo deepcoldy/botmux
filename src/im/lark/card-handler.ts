@@ -870,11 +870,11 @@ export async function commitRepoSelection(
     }
     const moved = await moveSessionForRecovery(ctx, dirPath, opts?.riffRepoDirs);
     if (moved) {
-      await sessionReply(rootId, t(
+      await sessionReply(rootId, scrubRepoText(t(
         opts?.suppressConfirmReply ? 'card.repo.recovery_resend_hint' : 'card.repo.recovery_switched',
         { path: dirPath },
         locTarget,
-      ));
+      )));
       logger.info(`[${tag(ds)}] Working directory recovered: session moved to ${dirPath}`);
     }
     return moved;
@@ -1081,14 +1081,14 @@ export async function commitRepoSelection(
         if (!opts?.suppressConfirmReply) {
           await sessionReply(
             rootId,
-            t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget),
+            scrubRepoText(t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget)),
             undefined,
             fallbackTurnId(ds, undefined),
           );
         } else if (opts.confirmReplyText) {
           await sessionReply(
             rootId,
-            opts.confirmReplyText,
+            scrubRepoText(opts.confirmReplyText),
             undefined,
             fallbackTurnId(ds, undefined),
           );
@@ -6643,6 +6643,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // there. Git can take many seconds, so ack with a toast and finish async.
     if (actionType === 'repo_rebuild_worktree' && ds) {
       const locDs = localeForBot(ds.larkAppId);
+      // #4961: rebuild receipts echo the restored worktree absolute path;
+      // apply the same audience gate as the rest of the recovery flow.
+      const rebuildRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, operatorOpenId);
+      const scrubRebuildText = (s: string): string =>
+        rebuildRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, getSessionWorkingDir(ds), locDs) : s;
       const recovery = ds.workingDirRecovery;
       if (!cardMessageId || !isActiveRepoCard(ds, cardMessageId) || recovery?.cardMessageId !== cardMessageId) {
         return { toast: { type: 'info', content: t('cmd.repo.card_already_consumed', undefined, locDs) } };
@@ -6677,7 +6682,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           } catch (e) {
             const errMsg = e instanceof Error ? e.message : String(e);
             logger.warn(`[${tag(ds)}] Rebuilding deleted worktree ${recovery.path} failed: ${errMsg}`);
-            await sessionReply(rootId, t('card.repo.recovery_rebuild_failed', { error: errMsg }, locDs));
+            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuild_failed', { error: errMsg }, locDs)));
             return;
           }
           // A `/cd` while git ran already moved the session; leave it there.
@@ -6689,7 +6694,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             });
             if (started) logger.info(`[${tag(ds)}] Rebuilt deleted worktree ${creation.path} on ${creation.branch}; first message starting there`);
           } else if (await moveSessionForRecovery(commitCtx, creation.path)) {
-            await sessionReply(rootId, t('card.repo.recovery_rebuilt', { path: creation.path, branch: creation.branch }, locDs));
+            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuilt', { path: creation.path, branch: creation.branch }, locDs)));
             logger.info(`[${tag(ds)}] Rebuilt deleted worktree ${creation.path} on ${creation.branch}`);
           }
         } catch (e) {
@@ -6757,7 +6762,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const oldCardMessageId = ds.repoCardMessageId;
       let newCardMessageId: string;
       try {
-        newCardMessageId = await sessionReply(rootId, newCard, 'interactive');
+        // #4961: the rebuilt picker re-embeds the current/missing host path;
+        // scrub its rendered prose for the audience before posting visibly.
+        const safeCard = scrubWorktreeCardForAudience(
+          ds.larkAppId, ds.chatType, operatorOpenId, newCard, getSessionWorkingDir(ds), locDs,
+        );
+        newCardMessageId = await sessionReply(rootId, safeCard, 'interactive');
       } catch (err) {
         logger.warn(
           `[${tag(ds)}] Failed to publish replacement repo picker; old card remains authoritative: `

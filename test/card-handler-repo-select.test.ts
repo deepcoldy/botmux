@@ -2793,6 +2793,36 @@ describe('repo select card — working-directory recovery', () => {
     expect(repliedText(sessionReply)).toContain('wt/review-pr-1809');
   });
 
+  it('redacts the rebuild success/failure receipts for a group when hideLocalAddresses is on (#4961)', async () => {
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const ds = makeRecoveryDs();
+      const { deps, sessionReply } = makeDeps(ds);
+      vi.mocked(restoreDeletedWorktree).mockResolvedValue({ path: GONE, branch: 'wt/review-pr-1809', baseRef: 'wt/review-pr-1809' });
+
+      await handleCardAction(makeRebuildEvent(), deps, APP_ID);
+      await vi.waitFor(() => expect(ds.workingDirRecovery).toBeUndefined());
+
+      const okText = repliedText(sessionReply);
+      expect(okText).not.toContain(GONE);
+      expect(okText).toContain('wt/review-pr-1809');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
   it('a failed rebuild says why and leaves the card usable', async () => {
     const ds = makeRecoveryDs();
     const { deps, sessionReply } = makeDeps(ds);
