@@ -72,8 +72,8 @@ function normalizeKeyParts(key: string): string[] {
 }
 
 /** Cookie-carrier keys whose unquoted value may contain ';'-separated pairs. */
-function isCookieFamilyKey(key: string): boolean {
-  if (normalizeKeyParts(key).some(part => part === 'cookie' || part === 'cookies')) return true;
+function isCookieFamilyKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
+  if (parts.some(part => part === 'cookie' || part === 'cookies')) return true;
   // Compact one-token forms without separators/case (`setcookie`,
   // `requestcookie`): "cookie" is an unambiguous suffix morpheme.
   return /cookies?$/.test(key.toLowerCase().replace(/[-_\s]+/g, ''));
@@ -127,6 +127,33 @@ function valueSpansList(key: string): boolean {
   return isCookieFamilyKey(key) || isIdListKey(key);
 }
 
+/** Compact one-token PLURAL session/sid carriers only (`sessionids`,
+ *  `requestsessionids`, `sids`, `requestsids`). The singular `sessionid`/`sid`
+ *  forms are scalar and must not be classified here. */
+function compactPartIsPluralSessionId(part: string): boolean {
+  let m = part.match(/^(.*?)sessionids$/);
+  if (m) return compactSessionIdPrefixes.has(m[1]!);
+  m = part.match(/^(.*?)sids$/);
+  return m ? compactSessionIdPrefixes.has(m[1]!) : false;
+}
+
+/** Whether a raw comma-separated value may itself be a sequence of
+ *  `name=value` assignment items. Cookie carriers are inherently pairs, and
+ *  PLURAL id carriers (`sessionIds`, `sids`, `sessionIDs`) may carry
+ *  assignment-shaped members; such keys keep consuming `,two="…"` /
+ *  `,two=…` regardless of quoting. Singular scalar carriers (`sessionId`,
+ *  `sid`) are excluded so a quoted common sibling (`after="PUBLIC"`) is
+ *  released instead of being swallowed (review 6286755333 P2). */
+function isAssignmentListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
+  if (isCookieFamilyKey(key, parts)) return true;
+  if (parts.includes('ids') || parts.includes('sids')) return true;
+  for (let i = 0; i < parts.length; i++) {
+    // `sessionIDs` normalizes to session/id/s; `sidS` style to sid/s.
+    if ((parts[i] === 'id' || parts[i] === 'sid') && parts[i + 1] === 's') return true;
+  }
+  return parts.some(compactPartIsPluralSessionId);
+}
+
 function hasTraceSecretSegment(key: string): boolean {
   const parts = normalizeKeyParts(key);
   if (parts.some(part => traceSecretSegments.has(part))) return true;
@@ -171,7 +198,52 @@ function directEnd(text: string, head: string, start: number): number {
   return signature >= payload + 5 ? signature : -1;
 }
 
-function assignmentEnd(text: string, start: number): number {
+/** Unquoted scalar value run for a non-list sensitive assignment (password,
+ *  apiKey, …). Mirrors the list scanner's sibling-vs-opaque boundary (review
+ *  6286911314 P2-5): `&` only stops for a real `key=` sibling; raw `}`/`]`/`)`
+ *  are opaque token characters and are consumed, while in JSON structural
+ *  context `}`/`]` remain the closing delimiter; a comma stops only for a
+ *  JSON-colon / quoted-assignment sibling. Whitespace, semicolon, quotes and
+ *  markup/backtick still terminate the value. */
+function scalarUnquotedEnd(text: string, start: number, jsonStructural: boolean): number {
+  const n = text.length;
+  let i = start;
+  while (i < n) {
+    const c = text[i]!;
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r'
+      || c === ';' || c === '"' || c === "'" || c === '`'
+      || c === '<' || c === '>') {
+      return i;
+    }
+    if (c === ',') {
+      // Same scalar rule as the list scanner: stop only at a JSON-colon sibling
+      // or a confidently QUOTED raw assignment (`after="P"`); a comma-glued
+      // opaque suffix (`abc,SECRET`) is consumed fail-closed.
+      if (commaIntroducesSibling(text, i, jsonStructural, false)) return i;
+      i++;
+      continue;
+    }
+    if (c === '&') {
+      if (ampIntroducesSibling(text, i)) return i;
+      i++;
+      continue;
+    }
+    if (c === '}' || c === ']') {
+      if (jsonStructural) return i;
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      // Raw opaque token char (`abc)SECRET`); align with the list path.
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return i;
+}
+
+function assignmentEnd(text: string, start: number, opts: { jsonStructural?: boolean } = {}): number {
   const quote = text[start];
   if (quote === '"' || quote === "'") {
     let end = start + 1;
@@ -182,7 +254,7 @@ function assignmentEnd(text: string, start: number): number {
   const auth = authPrefix.exec(prefix);
   if (auth) return directEnd(text, auth[0], start + auth[0].length);
   if (/^https?:\/\//i.test(prefix)) return urlEnd(text, start);
-  return scan(text, start, /[^\s&,"'`\])}<>;]/);
+  return scalarUnquotedEnd(text, start, opts.jsonStructural === true);
 }
 
 /** Whether a quote at `quoteIndex` sits at a value boundary (JSON structural
@@ -324,15 +396,30 @@ function regexCanStart(prevSig: string): boolean {
 
 /** Whether a comma at `commaIndex` separates a sibling rather than a list item.
  *  In JSON structural context (quoted JSON key + `:`) a following `key:` is a
- *  sibling. In raw `key=value` context the following assignment must carry a
- *  QUOTED value (`after="PUBLIC"`) so an unquoted list item (`two=SECRET`,
- *  `bar=HIDDEN`) keeps being consumed. Optional backslashes cover escaped JSON. */
-function commaIntroducesSibling(text: string, commaIndex: number, jsonStructural: boolean): boolean {
+ *  sibling. In raw `key=value` context the decision is bound to the CURRENT
+ *  key's list/scalar semantics: for an assignment-list carrier
+ *  (`sessionIds`, Cookie family) every assignment-shaped item is a member
+ *  regardless of quoting (`two="SECRET"` / `two=SECRET`); for a scalar key
+ *  only a QUOTED assignment is a confident sibling (`after="PUBLIC"`), while an
+ *  unquoted assignment stays fail-closed. A bare comma item (`one,two`) is a
+ *  list continuation in either case. Optional backslashes cover escaped JSON. */
+const RAW_ASSIGN_SHAPE_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=/;
+const RAW_QUOTED_ASSIGN_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/;
+function commaIntroducesSibling(
+  text: string,
+  commaIndex: number,
+  jsonStructural: boolean,
+  assignmentList: boolean,
+): boolean {
   const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
   if (jsonStructural) return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*:/.test(head);
-  // Raw assignment context: the following sibling must carry a quoted value so
-  // an unquoted list item (`two=SECRET`) keeps being consumed.
-  return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/.test(head);
+  // A non-assignment comma item (`two`, `opaque`) is always a list member.
+  if (!RAW_ASSIGN_SHAPE_RE.test(head)) return false;
+  // List-valued current key: assignment-shaped items are members, quoted or not.
+  if (assignmentList) return false;
+  // Scalar key: a quoted value is the confident sibling boundary; an unquoted
+  // assignment is ambiguous and is consumed fail-closed.
+  return RAW_QUOTED_ASSIGN_RE.test(head);
 }
 
 /** Whether `&` at `ampIndex` starts a real query/form sibling field
@@ -377,9 +464,14 @@ function skipQuotedItem(text: string, i: number): number {
  *  JSON scalar keeps its closing brace; in raw `=` context those chars may be
  *  part of an opaque token (`abc)SECRET`) and are consumed. Returns the
  *  exclusive end offset. */
-function listValueEnd(text: string, start: number, opts: { jsonStructural?: boolean } = {}): number {
+function listValueEnd(
+  text: string,
+  start: number,
+  opts: { jsonStructural?: boolean; assignmentList?: boolean } = {},
+): number {
   const n = text.length;
   const jsonStructural = opts.jsonStructural === true;
+  const assignmentList = opts.assignmentList === true;
   let i = start;
   while (i < n) {
     while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
@@ -397,7 +489,7 @@ function listValueEnd(text: string, start: number, opts: { jsonStructural?: bool
       if (text[i] === ';') { i++; continue; }
       if (text[i] === ',') {
         // A comma introducing a sibling ends this value (context-dependent).
-        if (commaIntroducesSibling(text, i, jsonStructural)) return closeQuote;
+        if (commaIntroducesSibling(text, i, jsonStructural, assignmentList)) return closeQuote;
         i++; continue;
       }
       if (text[i] === '\n' || text[i] === '\r') {
@@ -423,7 +515,7 @@ function listValueEnd(text: string, start: number, opts: { jsonStructural?: bool
     if (c === ',') {
       // Sibling after a scalar (`null,"after":…` / `one,after="P"`): stop only
       // when the context-specific sibling shape matches.
-      if (commaIntroducesSibling(text, i, jsonStructural)) return i;
+      if (commaIntroducesSibling(text, i, jsonStructural, assignmentList)) return i;
       i++; continue;
     }
     if (c === ' ' || c === '\t') {
@@ -502,6 +594,7 @@ function scrub(text: string, includeUrls: boolean): string {
       }
       // Cookie values carry ';'-pairs and ID lists carry commas; span the whole
       // run so a later item cannot survive. Quoted values end at their quote.
+      const assignmentList = isAssignmentListKey(keyName);
       if (escapedQuote) {
         end = escapedQuotedValueEnd(text, start, escapedQuote, openRun);
       } else if (!quoted) {
@@ -511,14 +604,14 @@ function scrub(text: string, includeUrls: boolean): string {
         // scanner; a plain scalar uses the normal run.
         const structured = structuredValueEnd(text, start);
         if (structured >= 0) end = structured;
-        else if (valueSpansList(keyName)) end = listValueEnd(text, start, { jsonStructural });
-        else end = assignmentEnd(text, start);
+        else if (valueSpansList(keyName)) end = listValueEnd(text, start, { jsonStructural, assignmentList });
+        else end = assignmentEnd(text, start, { jsonStructural });
       } else if (valueSpansList(keyName)) {
         // Plain-quoted cookie/id list (`"a", "b"` / `"x"; y=z`): scan all
         // items, honoring JSON-colon sibling boundaries when in JSON context.
-        end = listValueEnd(text, start, { jsonStructural });
+        end = listValueEnd(text, start, { jsonStructural, assignmentList });
       } else {
-        end = assignmentEnd(text, start);
+        end = assignmentEnd(text, start, { jsonStructural });
       }
       if (quoted && escapedQuote === null) start++;
     } else {
@@ -567,7 +660,8 @@ function scrubUrl(url: string, schemeLength: number): string {
 }
 
 export function scrubTraceArtifactText(value: string): string {
-  const pemScrubbed = scrubPemBlocks(value);
+  const escapedPemScrubbed = scrubEscapedPemBlocks(value);
+  const pemScrubbed = scrubPemBlocks(escapedPemScrubbed);
   const cookieScrubbed = scrubCookieHeaders(pemScrubbed);
   const userInfoScrubbed = scrubUriUserInfo(cookieScrubbed);
   return scrub(userInfoScrubbed, true);
@@ -627,8 +721,31 @@ function scrubCookieHeaders(text: string): string {
 
     let valueEnd: number;
     if (insideString) {
-      const close = findUnescapedQuote(text, valueStart, prefix);
-      valueEnd = close === -1 ? text.length : close; // exclusive; keep the quote
+      // Pair the enclosing string's close at the SAME escaping layer as its
+      // opening quote. m.index is the prefix quote (the regex prefix is the
+      // quote char itself when insideString).
+      let openRun = 0;
+      let bi = m.index - 1;
+      while (bi >= 0 && text[bi] === '\\') { openRun++; bi--; }
+      if (openRun === 0) {
+        // Plain (single-layer) quoted string: the first quote not escaped by a
+        // preceding backslash is the close.
+        const close = findUnescapedQuote(text, valueStart, prefix);
+        valueEnd = close === -1 ? text.length : close; // exclusive; keep the quote
+      } else {
+        // Serialized (double+ JSON.stringify) string: the opener quote is
+        // backslash-escaped, and findUnescapedQuote would skip the inner closing
+        // `\"` too and run to the outer quote, swallowing siblings/structure
+        // (review 6286911314 P2-3). Match the close by backslash-run layer.
+        const runStart = escapedQuotedValueEnd(text, m.index + 1, prefix, openRun);
+        if (runStart >= text.length) {
+          valueEnd = text.length; // unclosed layer -> fail closed to EOF
+        } else {
+          // Start the retained suffix at the first closing backslash so the whole
+          // delimiter (`\"` / `\\\"` …) is preserved; the emit kept the opener.
+          valueEnd = runStart;
+        }
+      }
     } else {
     let bs = 0;
     let q = valueStart;
@@ -637,7 +754,7 @@ function scrubCookieHeaders(text: string): string {
       if (bs === 0) {
         // Plain quoted cookie/list value: use the list scanner so a following
         // `;`/`,` item or trailing-delimiter continuation is also covered.
-        valueEnd = listValueEnd(text, valueStart);
+        valueEnd = listValueEnd(text, valueStart, { assignmentList: true });
       } else {
         // Escaped-quoted (serialized JSON) value: pair the layer delimiter across
         // newlines. `escapedQuotedValueEnd` returns the closing backslash run.
@@ -653,7 +770,7 @@ function scrubCookieHeaders(text: string): string {
       // Unquoted value: a structured `{...}`/`[...]` body balances across
       // lines first; otherwise end-of-line + obs-fold list spanning.
       const structured = structuredValueEnd(text, valueStart);
-      valueEnd = structured >= 0 ? structured : listValueEnd(text, valueStart);
+      valueEnd = structured >= 0 ? structured : listValueEnd(text, valueStart, { assignmentList: true });
     }
     }
 
@@ -743,6 +860,10 @@ interface PemIndex {
   dashRuns: ReadonlyArray<readonly [number, number]>;
   /** Every BEGIN/END keyword start, sorted (candidate barriers). */
   keywordOffsets: ReadonlyArray<number>;
+  /** BEGIN/END keyword starts that lie on a real marker line (dash-led /
+   *  dash-adjacent). Excludes keyword substrings glued inside base64 tokens
+   *  such as `AAABEGINCCC` / `AAABENDCCC`, which must not act as barriers. */
+  structuralKeywordOffsets: ReadonlyArray<number>;
   /** Boundary-valid label events sorted by `start`. */
   events: ReadonlyArray<LabelEvent>;
   /** Unresolved private/pgp prefixes sorted by `start`. */
@@ -952,6 +1073,13 @@ function buildPemIndex(
     if (foundLabel) lineStructural.add(li);
   }
 
+  // Structural-only keyword offsets for the "real next marker" barriers. A
+  // BEGIN/END glued into a base64 token on a non-marker line (`AAABEGINCCC`,
+  // `AAABENDCCC`) is not a structural boundary and must not hide a later
+  // provable PRIVATE KEY event (review 6286911314 P2-2).
+  const structuralKeywordOffsets = keywordOffsets.filter(off =>
+    markerLines.has(lineIndexAt(lineStarts, off)));
+
   // Tier B: bridge a dangling PRIVATE/PUBLIC prefix to a boundary-valid KEY on
   // a following line within the shared budget. Computed once per prefix line.
   const trunc: TruncPrefix[] = [];
@@ -1003,7 +1131,7 @@ function buildPemIndex(
 
   events.sort((a, b) => a.start - b.start);
   trunc.sort((a, b) => a.start - b.start);
-  return { lineStarts, dashRuns, keywordOffsets, events, trunc, markerLines, lineStructural, lineLastAlnum };
+  return { lineStarts, dashRuns, keywordOffsets, structuralKeywordOffsets, events, trunc, markerLines, lineStructural, lineLastAlnum };
 }
 
 interface CandidateQuery {
@@ -1370,13 +1498,15 @@ function parsePemMarker(
   // with no later private event is still preserved.
   let hasLaterPrivateEvent = false;
   if (splitTruncated && definiteNonPrivate) {
-    // Bound the search to the current truncated candidate: the next BEGIN/END
-    // keyword is a structural barrier. A deep `PRIVATE KEY-----` inside this same
-    // malformed region (no intervening marker) proves the cap hid a private label;
-    // a later independent canonical block (its own BEGIN) must not pollute this
-    // PUBLIC truncation and swallow its tail/AFTER.
-    const barrierIdx = lowerBoundNumber(index.keywordOffsets as number[], kwStart + 1);
-    const barrier = barrierIdx < index.keywordOffsets.length ? index.keywordOffsets[barrierIdx]! : Number.POSITIVE_INFINITY;
+    // Bound the search to the current truncated candidate: the next REAL marker
+    // (structural BEGIN/END on a marker line) is a barrier. A keyword substring
+    // inside a base64 token (`AAABEGINCCC`) is not a barrier, otherwise it would
+    // hide a deep `PRIVATE KEY-----` in the same malformed region (review
+    // 6286911314 P2-2). A later independent canonical block (its own dash-led
+    // BEGIN) still bounds the search and must not pollute this PUBLIC
+    // truncation / swallow its tail AFTER.
+    const barrierIdx = lowerBoundNumber(index.structuralKeywordOffsets as number[], kwStart + 1);
+    const barrier = barrierIdx < index.structuralKeywordOffsets.length ? index.structuralKeywordOffsets[barrierIdx]! : Number.POSITIVE_INFINITY;
     let lo = 0;
     let hi = index.events.length;
     while (lo < hi) {
@@ -1426,6 +1556,42 @@ function parsePemMarker(
     privatePrefix,
     definiteNonPrivate,
   };
+}
+
+/** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
+ *  escape sequence `\n` (one backslash) or `\\n` (two, double stringify) rather
+ *  than real newlines. The line-oriented PEM state machine then rejects the END
+ *  tail and fail-closes to EOF, swallowing later JSON sibling fields and the
+ *  closing structure (review 6286911314 P2-4). Neutralize every CLOSED escaped
+ *  private block up front by replacing the whole BEGIN…END span with the
+ *  redaction token; the enclosing JSON quotes/delimiters and sibling fields are
+ *  preserved, and `<redacted>` contains no quote/backslash so it is valid at
+ *  every serialization layer. Only a header immediately followed by an escaped
+ *  line break is handled; ordinary real-newline PEM is left to scrubPemBlocks.
+ *  An unclosed escaped block is left to the main scanner's fail-closed path. */
+function scrubEscapedPemBlocks(text: string): string {
+  const beginRe = /-{5}BEGIN[ \t]+[A-Z0-9 ]{0,120}?(?:PRIVATE|PGP)[A-Z0-9 ]{0,64}?-{5}/gi;
+  let out = '';
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = beginRe.exec(text)) !== null) {
+    const bEnd = beginRe.lastIndex;
+    let p = bEnd;
+    let bs = 0;
+    while (p < text.length && text[p] === '\\') { bs++; p++; }
+    // Must be an escaped line break (one-or-more backslashes + n/r).
+    if (bs === 0 || (text[p] !== 'n' && text[p] !== 'r')) continue;
+    const endKw = text.indexOf('-----END', p);
+    if (endKw === -1) continue; // truncated: main scanner fail-closed
+    const closeDash = text.indexOf('-----', endKw + 5);
+    // Bound the END label so a far/later marker cannot swallow a huge span.
+    if (closeDash === -1 || closeDash - endKw > 120) continue;
+    const blockEnd = closeDash + 5;
+    out += text.slice(last, m.index) + redacted;
+    last = blockEnd;
+    beginRe.lastIndex = blockEnd;
+  }
+  return last === 0 ? text : out + text.slice(last);
 }
 
 function scrubPemBlocks(text: string): string {

@@ -3421,6 +3421,141 @@ it('#4810 R34: comma list items with =value stay sealed; ampersand only splits k
   expect(scrubTraceArtifactText('Cookie=foo=bar&user=alice')).toBe('Cookie=<redacted>&user=alice');
 });
 
+it('#4810 R35: list-key comma assignment items stay sealed when quoted; scalar siblings survive', () => {
+  // review 6286755333 P2: `two="SECRET"` and scalar sibling `after="PUBLIC"`
+  // are raw-syntax identical. The decision must bind the CURRENT key's
+  // list/scalar semantics rather than the presence of quotes alone.
+  // Exact Kimi counter-examples (quoted second assignment item).
+  expect(scrubTraceArtifactText('sessionIds=one,two="SECRET-QUOTED-ITEM"'))
+    .toBe('sessionIds=<redacted>');
+  expect(scrubTraceArtifactText('sessionIds="one",two="SECRET-QUOTED-SECOND"'))
+    .not.toContain('SECRET-QUOTED-SECOND');
+  expect(scrubTraceArtifactText('sessionIds=one,opaque="SECRET-QUOTED-PADDING"'))
+    .toBe('sessionIds=<redacted>');
+  expect(scrubTraceArtifactText('requestCookie=foo=secret,bar="HIDDEN-QUOTED-COOKIE"'))
+    .toBe('requestCookie=<redacted>');
+
+  // Bidirectional matrix: list carriers consume assignment-shaped items whether
+  // the value is quoted or unquoted and whether the FIRST item is quoted.
+  const listKeys = ['sessionIds', 'sessionIDs', 'sids', 'sessionids', 'requestSessionIds'];
+  for (const key of listKeys) {
+    expect(scrubTraceArtifactText(`${key}=one,two="SECRET-Q-${key}"`)).not.toContain(`SECRET-Q-${key}`);
+    expect(scrubTraceArtifactText(`${key}="one",two="SECRET-Q2-${key}"`)).not.toContain(`SECRET-Q2-${key}`);
+    expect(scrubTraceArtifactText(`${key}=one,two=SECRET-U-${key}`)).not.toContain(`SECRET-U-${key}`);
+    expect(scrubTraceArtifactText(`${key}="one",two=SECRET-U2-${key}`)).not.toContain(`SECRET-U2-${key}`);
+    expect(scrubTraceArtifactText(`${key}=one,opaque="SECRET-OP-${key}"`)).not.toContain(`SECRET-OP-${key}`);
+  }
+
+  // Cookie headers (colon / equals / quoted first item / mixed ; and ,).
+  expect(scrubTraceArtifactText('Cookie: foo=secret,bar="HIDDEN-HDR-Q"')).not.toContain('HIDDEN-HDR-Q');
+  expect(scrubTraceArtifactText('Cookie=foo=secret,bar="HIDDEN-EQ-Q"')).not.toContain('HIDDEN-EQ-Q');
+  expect(scrubTraceArtifactText('Cookie: "foo=secret",bar="HIDDEN-FQ"')).not.toContain('HIDDEN-FQ');
+  expect(scrubTraceArtifactText('Set-Cookie: foo=secret,bar="HIDDEN-SC"')).not.toContain('HIDDEN-SC');
+  expect(scrubTraceArtifactText('cookie: a=1; b=2, c="HIDDEN-MIX"')).not.toContain('HIDDEN-MIX');
+
+  // Scalar carriers still release the quoted common sibling (the discriminator
+  // must not over-merge singular sessionId/sid).
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R35"'))
+    .toBe('sessionId="<redacted>",after="PUBLIC-R35"');
+  expect(scrubTraceArtifactText('sid="secret",after="PUBLIC-R35B"')).toContain('after="PUBLIC-R35B"');
+  expect(scrubTraceArtifactText('sessionid="secret",after="PUBLIC-R35C"')).toContain('after="PUBLIC-R35C"');
+
+  // Bare comma items on a singular compact carrier are still a list and seal.
+  expect(scrubTraceArtifactText('sessionid=one,two,SECRET-BARE-R35'))
+    .toBe('sessionid=<redacted>');
+  // A whitespace-separated public field after the list survives.
+  expect(scrubTraceArtifactText('sessionIds=one,two next=public-r35'))
+    .toBe('sessionIds=<redacted> next=public-r35');
+
+  // JSON structural colon siblings keep the existing path and parse.
+  for (const t of ['{"sessionIds":"S","after":"P-R35"}', '{"sessionId":"S","after":"P-R35"}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(out).toContain('"after":"P-R35"');
+    expect(() => JSON.parse(out)).not.toThrow();
+  }
+
+  // A generic non-credential `ids` key is not classified as secret at all.
+  expect(scrubTraceArtifactText('ids=one,two=PUBLIC-IDS-R35')).toBe('ids=one,two=PUBLIC-IDS-R35');
+});
+
+it('#4810 R36: base64 fake PEM barriers, serialized-string Cookie/PEM layers, non-list opaque suffix', () => {
+  // review 6286911314 P2-2: a BEGIN/END keyword glued inside a base64 token
+  // (`AAABEGINCCC`/`AAABENDCCC`) is not a structural barrier and must not hide
+  // a later provable PRIVATE KEY fragment. Both exact counter-examples converge.
+  const fakeBegin = '-----BEGIN PUBLIC\nAAABEGINCCC\n' + 'ordinary\n'.repeat(12)
+    + 'PRIVATE KEY-----\nSECRET-DEEP-BARRIER-R36';
+  const fakeEnd = '-----BEGIN PUBLIC\nAAABENDCCC\n' + 'ordinary\n'.repeat(12)
+    + 'PRIVATE KEY-----\nSECRET-DEEP-END-BARRIER-R36';
+  expect(scrubTraceArtifactText(fakeBegin)).toBe('<redacted>');
+  expect(scrubTraceArtifactText(fakeEnd)).toBe('<redacted>');
+  // The same region without the fake keyword is the documented fail-closed control.
+  const noFake = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(12)
+    + 'PRIVATE KEY-----\nSECRET-NOBAR-R36';
+  expect(scrubTraceArtifactText(noFake)).toBe('<redacted>');
+  // A well-formed PUBLIC + independent PRIVATE block keeps the public tail.
+  const wellFormed = '-----BEGIN PUBLIC KEY-----\nPUBBODY-R36\n-----END PUBLIC KEY-----\n'
+    + '-----BEGIN PRIVATE KEY-----\nPRIV-R36\n-----END PRIVATE KEY-----\nTAIL-OK-R36';
+  const wf = scrubTraceArtifactText(wellFormed);
+  expect(wf).toContain('PUBBODY-R36');
+  expect(wf).toContain('TAIL-OK-R36');
+  expect(wf).not.toContain('PRIV-R36');
+
+  // P2-3: a double-serialized Cookie inside a JSON string must stop at the
+  // matching escaping-layer close and preserve the sibling + structure.
+  const cookieDbl = JSON.stringify(JSON.stringify({ header: 'Cookie: a=SECRET-COOKIE-DBL-R36', after: 'PUBLIC-DBL-R36' }));
+  const cookieDblOut = scrubTraceArtifactText(cookieDbl);
+  expect(cookieDblOut).not.toContain('SECRET-COOKIE-DBL-R36');
+  expect(cookieDblOut).toContain('PUBLIC-DBL-R36');
+  const cookieOuter = JSON.parse(cookieDblOut) as string;
+  expect(() => JSON.parse(cookieOuter)).not.toThrow();
+  expect(JSON.parse(cookieOuter)).toMatchObject({ after: 'PUBLIC-DBL-R36' });
+  // Single-layer object + array controls.
+  const cookieOne = JSON.stringify({ header: 'Cookie: a=SECRET-COOKIE-ONE-R36', after: 'PUBLIC-ONE-R36' });
+  const cookieOneOut = scrubTraceArtifactText(cookieOne);
+  expect(cookieOneOut).not.toContain('SECRET-COOKIE-ONE-R36');
+  expect(cookieOneOut).toContain('PUBLIC-ONE-R36');
+  expect(() => JSON.parse(cookieOneOut)).not.toThrow();
+  const cookieArr = JSON.stringify(['Cookie: a=SECRET-COOKIE-ARR-R36', 'PUBLIC-ARR-R36']);
+  const cookieArrOut = scrubTraceArtifactText(cookieArr);
+  expect(cookieArrOut).not.toContain('SECRET-COOKIE-ARR-R36');
+  expect(cookieArrOut).toContain('PUBLIC-ARR-R36');
+
+  // P2-4: a PEM block whose newlines are JSON-escaped (`\n` / `\\n`) must be
+  // neutralized as a whole string value without swallowing the sibling.
+  const pemOne = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nSECRET-PEM-ONE-R36\n-----END PRIVATE KEY-----', after: 'PUBLIC-PEM-ONE-R36' });
+  const pemOneOut = scrubTraceArtifactText(pemOne);
+  expect(pemOneOut).not.toContain('SECRET-PEM-ONE-R36');
+  expect(pemOneOut).toContain('PUBLIC-PEM-ONE-R36');
+  expect(() => JSON.parse(pemOneOut)).not.toThrow();
+  const pemDbl = JSON.stringify(JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nSECRET-PEM-DBL-R36\n-----END PRIVATE KEY-----', after: 'PUBLIC-PEM-DBL-R36' }));
+  const pemDblOut = scrubTraceArtifactText(pemDbl);
+  expect(pemDblOut).not.toContain('SECRET-PEM-DBL-R36');
+  expect(pemDblOut).toContain('PUBLIC-PEM-DBL-R36');
+  const pemOuter = JSON.parse(pemDblOut) as string;
+  const pemInner = JSON.parse(pemOuter) as { after: string };
+  expect(pemInner.after).toBe('PUBLIC-PEM-DBL-R36');
+  // Real-newline PEM is unaffected by the escaped pre-pass and still keeps tail.
+  const realPem = '-----BEGIN PRIVATE KEY-----\nREAL-PEM-R36\n-----END PRIVATE KEY-----\nAFTER-REAL-R36';
+  const realPemOut = scrubTraceArtifactText(realPem);
+  expect(realPemOut).not.toContain('REAL-PEM-R36');
+  expect(realPemOut).toContain('AFTER-REAL-R36');
+
+  // P2-5: non-list sensitive assignments apply the same sibling-vs-opaque boundary.
+  expect(scrubTraceArtifactText('password=abc&SECRET-AMP-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc}SECRET-CLOSER-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc]SECRET-BRACKET-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc)SECRET-PAREN-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc,SECRET-COMMA-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('apiKey=abc&SECRET-API-AMP-R36')).toBe('apiKey=<redacted>');
+  // A confidently quoted raw sibling after a comma is preserved; a real `&key=`
+  // sibling is preserved too.
+  expect(scrubTraceArtifactText('password=abc,after="PUBLIC-COMMA-R36"')).toContain('after="PUBLIC-COMMA-R36"');
+  expect(scrubTraceArtifactText('password=abc&user=alice')).toBe('password=<redacted>&user=alice');
+  const jsonScalar = scrubTraceArtifactText('{"password":abc}');
+  expect(() => JSON.parse(jsonScalar)).not.toThrow();
+  expect(jsonScalar).toBe('{"password":"<redacted>"}');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
