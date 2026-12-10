@@ -112,7 +112,9 @@ function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boole
   const rawTitle = child.title.trim() || (en ? 'Subtask' : '子任务');
   const titlePart = child.kind === 'subtopic' && child.url
     ? `[${escapeLinkLabel(rawTitle)}](${child.url})`
-    : isTaskProgressChildSettled(child)
+    // Failed rows stay fully legible (red ✕ / 失败 hint already mark them);
+    // only the successful/neutral terminal rows recede to grey.
+    : isTaskProgressChildSettled(child) && child.state !== 'failed'
       ? `<font color='grey'>${escapeCardInline(rawTitle)}</font>`
       : escapeCardInline(rawTitle);
 
@@ -162,9 +164,11 @@ function summaryMeta(
     const childNote = children.length > 0
       ? (en ? ` · ${children.length} ${children.length === 1 ? 'subtask' : 'subtasks'}` : ` · ${children.length} 个子任务`)
       : '';
-    const collapsedTitle = en
-      ? `✓ Task progress (done ${ratio}${childNote})`
-      : `✓ 任务进度（已完成 ${ratio}${childNote}）`;
+    const collapsedTitle = hasFailure
+      ? (en ? `✕ Task progress (attention ${ratio}${childNote})` : `✕ 任务进度（存在异常 ${ratio}${childNote}）`)
+      : en
+        ? `✓ Task progress (done ${ratio}${childNote})`
+        : `✓ 任务进度（已完成 ${ratio}${childNote}）`;
     return { tagColor, tagText, collapsedTitle };
   }
 
@@ -174,9 +178,11 @@ function summaryMeta(
     : settled
       ? (en ? `Done · ${childRatio}` : `已完成 · ${childRatio}`)
       : (en ? `Subtasks · ${childRatio}` : `子任务 · ${childRatio}`);
-  const collapsedTitle = en
-    ? `✓ Subtasks (done ${childRatio})`
-    : `✓ 任务进度（子任务已完成 ${childRatio}）`;
+  const collapsedTitle = hasFailure
+    ? (en ? `✕ Subtasks (attention ${childRatio})` : `✕ 任务进度（子任务异常 ${childRatio}）`)
+    : en
+      ? `✓ Subtasks (done ${childRatio})`
+      : `✓ 任务进度（子任务已完成 ${childRatio}）`;
   return { tagColor, tagText, collapsedTitle };
 }
 

@@ -960,3 +960,142 @@ describe('explicit Ask durable continuation', () => {
     t.tick(); await restored.sweep(); expect(t.dispatch).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('explicit Ask no-wait registration', () => {
+  function noWaitSetup() {
+    const t = setup();
+    let snapshot: { askId: string; cardMessageId?: string; result?: AskResult } | undefined;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      snapshot: () => snapshot,
+      sleep: async () => {},
+      cardAckPollMs: 1,
+      cardAckDeadlineMs: 1000,
+    });
+    return { ...t, manager, setSnapshot: (value: typeof snapshot) => { snapshot = value; } };
+  }
+
+  it('returns pending only after the card is delivered, with the receipt already on disk', async () => {
+    const t = noWaitSetup();
+    t.register.mockImplementation(() => new Promise<AskResult>(() => {}));
+    let polls = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      snapshot: () => {
+        polls += 1;
+        return polls < 3 ? { askId: 'ask-1' } : { askId: 'ask-1', cardMessageId: 'om_card' };
+      },
+      sleep: async () => {},
+      cardAckPollMs: 1,
+      cardAckDeadlineMs: 1000,
+    });
+    const pending = await manager.registerPending(input);
+    expect(pending).toEqual({ status: 'pending', requestId: 'request', askId: 'ask-1', cardMessageId: 'om_card' });
+    expect(t.register).toHaveBeenCalledTimes(1);
+    const receipts = readdirSync(t.deps.dir).filter(file => /^[a-f0-9]{64}\.json$/.test(file));
+    expect(receipts).toHaveLength(1);
+    const receipt = JSON.parse(readFileSync(join(t.deps.dir, receipts[0]!), 'utf8')) as ExplicitAskReceipt;
+    expect(receipt.input.requestId).toBe('request');
+    expect(receipt.result).toBeUndefined();
+  });
+
+  it('does not wait for the human answer', async () => {
+    const t = noWaitSetup();
+    t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card' });
+    const pending = t.manager.registerPending(input);
+    await expect(pending).resolves.toMatchObject({ status: 'pending' });
+    expect(t.register).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a settled ask instead of pending when the result is already recorded', async () => {
+    const t = noWaitSetup();
+    t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card', result: answer });
+    await expect(t.manager.registerPending(input)).resolves.toEqual({
+      status: 'settled', requestId: 'request', askId: 'ask-1', result: answer,
+    });
+  });
+
+  it('rejects when registration itself fails', async () => {
+    const t = noWaitSetup();
+    t.register.mockRejectedValue(new Error('broker down'));
+    await expect(t.manager.registerPending(input)).rejects.toThrow('broker down');
+  });
+
+  it('rejects when the card is never acknowledged within the deadline', async () => {
+    const t = noWaitSetup();
+    t.register.mockImplementation(() => new Promise<AskResult>(() => {}));
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+  });
+
+  it('tears down a timed-out no-wait registration so a late answer never wakes the session', async () => {
+    const t = noWaitSetup();
+    let resolveRegister: (r: AskResult) => void = () => {};
+    t.register.mockImplementation(() => new Promise<AskResult>(resolve => { resolveRegister = resolve; }));
+    const invalidate = vi.fn();
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      invalidate,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    // The card delivery lands late and the human answers after the caller
+    // already received the failure.
+    resolveRegister(answer);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    clock += 10_000;
+    await manager.sweep();
+    expect(t.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('fails open to recovery when deadline invalidation cannot be confirmed', async () => {
+    const t = noWaitSetup();
+    let resolveRegister: (r: AskResult) => void = () => {};
+    t.register.mockImplementation(() => new Promise<AskResult>(resolve => { resolveRegister = resolve; }));
+    const invalidate = vi.fn(() => { throw new Error('injected settlement write failure'); });
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      invalidate,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+    // Invalidation did not durably settle the broker ask; a late answer must
+    // still be delivered by the sweep rather than silently swallowed.
+    resolveRegister(answer);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    clock += 10_000;
+    await manager.sweep();
+    expect(t.dispatch).toHaveBeenCalledTimes(1);
+    expect(t.dispatch.mock.calls[0]![0].result).toEqual(answer);
+  });
+
+  it('a no-wait ask still wakes the session through the normal sweep after an answer', async () => {
+    const t = noWaitSetup();
+    t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card' });
+    await t.manager.registerPending(input);
+    t.tick();
+    const rebooted = createExplicitAskContinuation(t.deps);
+    await rebooted.sweep();
+    expect(t.dispatch).toHaveBeenCalledTimes(1);
+    expect(t.dispatch.mock.calls[0]![0].result).toEqual(answer);
+  });
+});

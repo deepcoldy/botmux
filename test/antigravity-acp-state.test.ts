@@ -24,6 +24,7 @@ describe('Antigravity topic state', () => {
     const { home, shared } = fixture();
     writeFileSync(join(shared, 'settings.json'), '{"trustedWorkspaces":["/repo"]}');
     writeFileSync(join(shared, 'antigravity-oauth-token'), 'test-token');
+    writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"v1"}}');
     writeFileSync(join(shared, 'conversation_summaries.db'), 'foreign active tasks');
     const a = prepareAntigravityAcpState({ home, sessionId: 'topic-a' });
     const b = prepareAntigravityAcpState({ home, sessionId: 'topic-b' });
@@ -34,6 +35,8 @@ describe('Antigravity topic state', () => {
     expect(readFileSync(join(b, 'settings.json'), 'utf8')).toContain('/repo');
     writeFileSync(join(shared, 'antigravity-oauth-token'), 'refreshed-token');
     expect(readFileSync(join(b, 'antigravity-oauth-token'), 'utf8')).toBe('refreshed-token');
+    writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"v2"}}');
+    expect(readFileSync(join(b, 'mcp_oauth_tokens.json'), 'utf8')).toContain('"token":"v2"');
     expect(readFileSync(join(shared, 'conversation_summaries.db'), 'utf8')).toBe('foreign active tasks');
   });
 

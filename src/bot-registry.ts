@@ -132,6 +132,7 @@ import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/p
 import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
+import { normalizeAutoCompactConfig, type AutoCompactConfig } from './services/auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -1834,6 +1835,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * daemon's idle sweep.
    */
   idleAutoCompact?: IdleAutoCompactConfig;
+  /**
+   * Idle native `/compact` for this bot's sessions. Each field overrides
+   * the machine-wide `dashboard.autoCompact*` fields in config.json;
+   * unset fields inherit them (services/auto-compact-policy.ts).
+   * `maxTokens: 0` or `null` disables a global absolute cap for this bot
+   * without falling back to it. Missing on both layers = off.
+   */
+  autoCompact?: AutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -5324,6 +5333,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      autoCompact: (() => {
+        if (entry.autoCompact === undefined) return undefined;
+        try {
+          return normalizeAutoCompactConfig(entry.autoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid autoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;

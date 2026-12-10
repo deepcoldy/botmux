@@ -277,6 +277,12 @@ async function emitProgressFrame(
   if (!wecomProgressEnabled(policy) || cardClosed) {
     return;
   }
+  // A proactive task (a same-host peer's hand-over, or one whose card was
+  // closed) has no platform callback to stream on: only legacy progress,
+  // sent as messages of its own, reaches the chat.
+  if (task.proactive && policy.replyCardMode !== 'legacy') {
+    return;
+  }
   // `presentation` was already rendered and sanitized with this tick's policy;
   // re-running sanitize is idempotent and covers the legacy per-part path.
   const safeText = bridge.sanitize(presentation, policy);

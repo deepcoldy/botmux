@@ -8,6 +8,7 @@ import { seedPersistedSessionRows } from "./helpers/session-store-disk.js";
 import {
   __resetTaskProgressCacheForTest,
   DEFAULT_TASK_PROGRESS_MIN_STEPS,
+  isTaskProgressSettled,
   parseNativeSubagents,
   readSessionTaskProgress,
   resolveTaskProgressConfig,
@@ -523,6 +524,61 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     ]);
   });
 
+  it("settles a plain-text spawn rejection across incremental appends and revives on a late start", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "07", "06");
+    const cliSessionId = "019f3733-8c7a-7c11-ab97-bb208690a037";
+    const threadId = "019f3c1a-a213-7571-88cd-51912eda9e2b";
+    const callId = "call_yRMOfXrjeWrlkysITv9fOpbU";
+    const rollout = join(day, `rollout-2026-07-06T04-32-33-${cliSessionId}.jsonl`);
+    const line = (obj: unknown) => JSON.stringify(obj);
+    const rejection = "Reasoning effort `medium` is not supported for model `gpt-5.5`. Supported reasoning efforts: ";
+    const spawn = line({
+      type: "response_item",
+      payload: { type: "function_call", name: "spawn_agent", call_id: callId,
+        arguments: JSON.stringify({ agent_type: "explorer", message: "investigate panic" }) },
+    });
+    const rejectedOutput = line({
+      type: "response_item",
+      payload: { type: "function_call_output", call_id: callId, output: rejection },
+    });
+    mkdirSync(day, { recursive: true });
+    writeFileSync(rollout, [
+      line({ type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } }),
+      spawn,
+      rejectedOutput,
+    ].join("\n") + "\n");
+    const session = { sessionId: "botmux-session-reject", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+
+    // The cached incremental fold must settle the rejected row as failed and the
+    // whole snapshot must read as settled so the card stops showing 进行中.
+    const rejected = readSessionTaskProgress(session);
+    expect(rejected.children).toMatchObject([{ id: callId, state: "failed" }]);
+    expect(isTaskProgressSettled(rejected)).toBe(true);
+
+    // If a real authoritative start for the same call id arrives later, it must
+    // revive the row to running and a completion must settle it done.
+    const started = line({
+      type: "event_msg",
+      payload: { type: "item_completed", item: {
+        type: "SubAgentActivity", kind: "started", id: callId, agent_thread_id: threadId,
+      } },
+    });
+    writeFileSync(rollout, `${started}\n`, { flag: "a" });
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "running" }]);
+    const completed = line({
+      type: "event_msg",
+      payload: { type: "item_completed", item: {
+        type: "SubAgentActivity", kind: "completed", id: "completed-1", agent_thread_id: threadId,
+      } },
+    });
+    writeFileSync(rollout, `${completed}\n`, { flag: "a" });
+    const finished = readSessionTaskProgress(session);
+    expect(finished.children).toMatchObject([{ id: threadId, state: "done" }]);
+    expect(isTaskProgressSettled(finished)).toBe(true);
+  });
+
   it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
     const conv1 = "11111111-2222-3333-4444-555555555555";
     const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -971,5 +1027,228 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
         url: "https://applink.larksuite.com/client/thread/open?open_chat_id=oc_lark_group&open_thread_id=omt_native_lark_thread&openchatid=oc_lark_group&openthreadid=omt_native_lark_thread&thread_position=-1",
       },
     ]);
+  });
+});
+
+describe("Codex spawn_agent refusal settlement (#4987)", () => {
+  const threadId = "019f3c1a-a213-7571-88cd-51912eda9e2b";
+  // Exact text captured from a real 2026-07-06 rollout (call_yRM…).
+  const REAL_REJECTION = "Reasoning effort `medium` is not supported for model `gpt-5.5`. Supported reasoning efforts: ";
+  // Real benign plain-text spawn acknowledgement from older Codex rollouts.
+  const BENIGN_PLAIN_SPAWN = "You are the newly spawned agent. The prior conversation history was forked from your parent agent. Treat the next user message as your new task, and use the forked history only as background context.";
+
+  const spawnCall = (callId = "call_reject") => ({
+    type: "response_item",
+    payload: {
+      type: "function_call", name: "spawn_agent", call_id: callId,
+      arguments: JSON.stringify({ agent_type: "explorer", message: "Investigate the panic" }),
+    },
+  });
+  const outputCall = (callId: string, output: unknown, extra: Record<string, unknown> = {}) => ({
+    type: "response_item",
+    payload: { type: "function_call_output", call_id: callId, output, ...extra },
+  });
+  const codexChildren = (entries: unknown[]) => parseNativeSubagents(entries as any[], "codex");
+  const firstState = (entries: unknown[]) => codexChildren(entries)[0]?.state;
+  const settled = (entries: unknown[]) =>
+    isTaskProgressSettled({ todos: null, children: codexChildren(entries) });
+  const activity = (kind: string, id: string) => ({
+    type: "event_msg",
+    payload: { type: "item_completed", item: {
+      type: "SubAgentActivity", kind, id, agent_thread_id: threadId,
+    } },
+  });
+
+  it("settles the real plain-text reasoning-effort rejection as failed and settled", () => {
+    const entries = [spawnCall(), outputCall("call_reject", REAL_REJECTION)];
+    const children = codexChildren(entries);
+    expect(children).toHaveLength(1);
+    expect(children[0]).toMatchObject({ id: "call_reject", state: "failed" });
+    expect(isTaskProgressSettled({ todos: null, children })).toBe(true);
+  });
+
+  it("settles identity-less structured error JSON as failed", () => {
+    const errorOutputs = [
+      JSON.stringify({ error: { message: "spawn rejected" } }),
+      JSON.stringify({ error: "invalid reasoning effort" }),
+      JSON.stringify({ status: "errored" }),
+      JSON.stringify({ status: "failed" }),
+      JSON.stringify({ ok: false, message: "model unavailable" }),
+      JSON.stringify({ type: "error", message: "denied" }),
+    ];
+    for (const output of errorOutputs) {
+      expect(firstState([spawnCall(), outputCall("call_reject", output)])).toBe("failed");
+      expect(settled([spawnCall(), outputCall("call_reject", output)])).toBe(true);
+    }
+    // Protocol-level is_error flag on the output item.
+    expect(firstState([spawnCall(), outputCall("call_reject", "{}", { is_error: true })])).toBe("failed");
+  });
+
+  it("keeps successful identity-bearing spawn JSON running (positive control)", () => {
+    expect(firstState([spawnCall(), outputCall("c", JSON.stringify({ agent_id: "agent_abc" }))])).toBe("running");
+    expect(firstState([spawnCall(), outputCall("c", JSON.stringify({ thread_id: threadId }))])).toBe("running");
+    expect(firstState([spawnCall(), outputCall("c", JSON.stringify({ id: "agent_xyz" }))])).toBe("running");
+    // Legacy task_name-only shape from #4968 is still a successful spawn.
+    expect(firstState([spawnCall(), outputCall("c", JSON.stringify({ task_name: "/root/review_routes" }))])).toBe("running");
+    expect(firstState([
+      spawnCall(),
+      outputCall("c", JSON.stringify({ agent_id: threadId, nickname: "Heisenberg" })),
+    ])).toBe("running");
+    // A lone running row must not read as settled.
+    expect(settled([spawnCall(), outputCall("c", JSON.stringify({ agent_id: "agent_abc" }))])).toBe(false);
+  });
+
+  it("does not mistake the real benign plain-text forked-spawn acknowledgement for failure", () => {
+    const entries = [spawnCall("call_fork"), outputCall("call_fork", BENIGN_PLAIN_SPAWN)];
+    expect(firstState(entries)).toBe("running");
+    expect(settled(entries)).toBe(false);
+  });
+
+  it("does not flag a long plain-text result that merely mentions errors", () => {
+    const longText = `${"The analysis finished successfully with detailed findings. ".repeat(40)}`
+      + "One unrelated test had an error earlier but it was fixed and the run is green.";
+    expect(longText.length).toBeGreaterThan(300);
+    expect(firstState([spawnCall(), outputCall("call_reject", longText)])).toBe("running");
+  });
+
+  it("leaves non-spawn plain-text function_call_outputs without a spawn row", () => {
+    const entries = [
+      {
+        type: "response_item",
+        payload: { type: "function_call", call_id: "exec1", name: "exec_command",
+          arguments: JSON.stringify({ command: "ls" }) },
+      },
+      outputCall("exec1", "Command completed. The word error appears but this is not a spawn result."),
+    ];
+    expect(codexChildren(entries)).toEqual([]);
+  });
+
+  it("advances a rejected row through authoritative started/completed activity", () => {
+    const rejected = [spawnCall("c1"), outputCall("c1", REAL_REJECTION)];
+    expect(firstState(rejected)).toBe("failed");
+    const started = [...rejected, activity("started", "c1")];
+    expect(firstState(started)).toBe("running");
+    const done = [...started, activity("completed", "completed-1")];
+    expect(firstState(done)).toBe("done");
+    expect(settled(done)).toBe(true);
+  });
+
+  it("does not let a rejection-shaped output override a start already observed first", () => {
+    // Codex can persist the authoritative started activity before the tool
+    // output. Once a real start is known, a later identity-less rejection string
+    // must not downgrade the running row to failed.
+    const entries = [spawnCall("c1"), activity("started", "c1"), outputCall("c1", REAL_REJECTION)];
+    expect(firstState(entries)).toBe("running");
+  });
+
+  // An authoritative structured `status: failed` (e.g. the wait/status tool
+  // result) is a different failure source from the spawn-output heuristic and
+  // must stay pinned against late/duplicate authoritative activity (#5009 R2).
+  const waitStatusOutput = (agentKey: string, status: unknown) => ({
+    type: "response_item",
+    payload: {
+      type: "function_call_output",
+      call_id: "wait-call-1",
+      output: JSON.stringify({ status: { [agentKey]: status } }),
+    },
+  });
+
+  it("keeps an authoritative status=failed pinned through a later completed", () => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      waitStatusOutput(threadId, "failed"),
+      activity("completed", "comp1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+    expect(settled(entries)).toBe(true);
+  });
+
+  it("keeps an authoritative status=failed pinned through a duplicate late started", () => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      waitStatusOutput(threadId, "failed"),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+  });
+
+  it("also pins an authoritative object-form errored status against late started", () => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      waitStatusOutput(threadId, { errored: true }),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+  });
+
+  // Deterministic structured spawn-output errors are authoritative too: a late
+  // or duplicate started must not revive them (#5009 R3). Only the plain-text
+  // phrase heuristic is revivable.
+  it.each([
+    ["string status failed", JSON.stringify({ status: "failed" }), {}],
+    ["error string", JSON.stringify({ error: "spawn rejected" }), {}],
+    ["error object", JSON.stringify({ error: { message: "spawn rejected" } }), {}],
+    ["is_error flag", "{}", { is_error: true }],
+    ["ok false", JSON.stringify({ ok: false }), {}],
+    ["type error", JSON.stringify({ type: "error" }), {}],
+  ])("pins structured spawn failure (%s) against a late started", (_label, output, extra) => {
+    const entries = [
+      spawnCall("c1"),
+      outputCall("c1", output, extra),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+  });
+
+  it("still revives the phrase-heuristic spawn failure via a late started", () => {
+    const entries = [
+      spawnCall("c1"),
+      outputCall("c1", REAL_REJECTION),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("running");
+  });
+
+  // Reverse ordering (#5009 R5): Codex can persist `started` before the tool
+  // output. A deterministic structured failure arriving afterwards must still
+  // settle the row (and stay pinned against a duplicate started), whereas the
+  // phrase heuristic yields to the already-observed start.
+  it.each([
+    ["string status failed", JSON.stringify({ status: "failed" }), {}],
+    ["ok false", JSON.stringify({ ok: false }), {}],
+    ["error string", JSON.stringify({ error: "spawn rejected" }), {}],
+    ["is_error flag", "{}", { is_error: true }],
+  ])("settles structured spawn failure after an earlier started (%s)", (_label, output, extra) => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      outputCall("c1", output, extra),
+      activity("started", "c1"),
+    ];
+    const children = codexChildren(entries);
+    expect(children[0]?.state).toBe("failed");
+    expect(isTaskProgressSettled({ todos: null, children })).toBe(true);
+  });
+
+  it("keeps the phrase heuristic non-settling when started was observed first", () => {
+    const entries = [spawnCall("c1"), activity("started", "c1"), outputCall("c1", REAL_REJECTION)];
+    expect(firstState(entries)).toBe("running");
+    expect(settled(entries)).toBe(false);
+  });
+
+  it("models the real rollout: rejected first spawn stays failed, retry spawn tracks the agent", () => {
+    const cid1 = "call_yRMOfXrjeWrlkysITv9fOpbU";
+    const cid2 = "call_4cdAbQb6gr7JSDyqXyYGAanq";
+    const entries = [
+      spawnCall(cid1), outputCall(cid1, REAL_REJECTION),
+      spawnCall(cid2), outputCall(cid2, JSON.stringify({ agent_id: threadId, nickname: "Heisenberg" })),
+    ];
+    const children = codexChildren(entries);
+    expect(children).toHaveLength(2);
+    expect(children.find(child => child.id === cid1)).toMatchObject({ state: "failed" });
+    expect(children.find(child => child.id === threadId)).toMatchObject({ state: "running" });
   });
 });

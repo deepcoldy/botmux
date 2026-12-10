@@ -11,6 +11,7 @@
  *     credential stores) when triggerUserAuth governs `bytecloud` or `meego`,
  *     without disrupting authorized trigger-user sessions or #3971 strict broker.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -530,7 +531,7 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
 
   it('Linux bwrap e2e: blocks reading host ~/.local/share/bytedcli/data while authorized wrapped bytedcli succeeds in scratch HOME', () => {
     if (process.platform !== 'linux') return;
-    const probe = spawnSync('bwrap', ['--unshare-user', '--ro-bind', '/', '/', '/bin/true'], { stdio: 'ignore' });
+    const probe = spawnSync(hostBwrap(), ['--unshare-user', '--ro-bind', '/', '/', '/bin/true'], { stdio: 'ignore' });
     if (probe.status !== 0) return; // skip when bwrap/userns unavailable
 
     const fakeHome = join(root, 'bwrap-home');
@@ -616,7 +617,7 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
         if (target !== p) symlinks.push({ path: p, target });
       } catch { /* absent */ }
     }
-    const compiled = compileToBwrap(policy, {
+    const compiled = compileHostBwrap(policy, {
       symlinks,
       emptyDir,
       emptiesDir,
@@ -638,14 +639,14 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
       `printf 'HOST=%s\\nDEP=%s\\nWRAPPED=%s\\n' "$host_read" "$dep_read" "$wrapped_out"`,
     ].join('\n');
 
-    const res = spawnSync('bwrap', [
+    const res = spawnSync(...hostBwrapLaunch([
       ...compiled.args,
       '--setenv', 'HOME', fakeHome,
       '--setenv', 'PATH', childEnv.PATH!,
       '--setenv', 'SESSION_DATA_DIR', childEnv.SESSION_DATA_DIR!,
       '--setenv', 'BOTMUX_SESSION_ID', sessionId,
       '--', '/bin/sh', '-c', script,
-    ], { encoding: 'utf8' });
+    ]), { encoding: 'utf8' });
 
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout).toContain('HOST=BLOCKED');

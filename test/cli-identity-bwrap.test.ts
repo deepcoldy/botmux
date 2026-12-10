@@ -7,6 +7,7 @@
  * The harness deliberately runs buildFsPolicy → compileToBwrap so it also locks
  * down the production authorization shape, not only bubblewrap's mount behavior.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -23,7 +24,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
+import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import {
   ensureSessionIdentityStorage,
   publishActiveTurn,
@@ -40,7 +41,7 @@ const USRMERGE = ['/bin', '/lib', '/lib64', '/sbin', '/lib32', '/libx32'];
 function bwrapUsable(): boolean {
   if (process.platform !== 'linux') return false;
   try {
-    const probe = spawnSync('bwrap', [
+    const probe = spawnSync(hostBwrap(), [
       '--unshare-user', '--die-with-parent',
       '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
       '--ro-bind', '/usr', '/usr',
@@ -128,7 +129,7 @@ function compileIdentityPolicy(withEpochDirectory = false): IdentityPolicyHarnes
     if (rule.access !== 'deny') continue;
     try { if (statSync(rule.path).isFile()) filePaths.add(rule.path); } catch { /* absent → dir mask */ }
   }
-  const compiled = compileToBwrap(policy, {
+  const compiled = compileHostBwrap(policy, {
     symlinks,
     emptyDir,
     emptiesDir,
@@ -222,7 +223,7 @@ describe.skipIf(!bwrapUsable())('bwrap persistent pane × trigger-user identity'
       ]),
     ].join('\n');
     const env = { ...process.env, SESSION_DATA_DIR: harness.dataDir, BOTMUX_SESSION_ID: harness.sessionId };
-    const oldPane = spawn('bwrap', [...oldArgs, '/usr/bin/sh', '-c', script], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const oldPane = spawn(...hostBwrapLaunch([...oldArgs, '/usr/bin/sh', '-c', script]), { env, stdio: ['ignore', 'ignore', 'pipe'] });
     try {
       await pollFor(() => existsSync(ready), 'restored namespace ready');
       for (const attempt of [1, 2]) {
@@ -233,7 +234,7 @@ describe.skipIf(!bwrapUsable())('bwrap persistent pane × trigger-user identity'
         expect(readFileSync(status, 'utf8')).toBe('77');
         expect(readFileSync(join(harness.ctlDir, `migration-out-${attempt}`), 'utf8')).toBe('');
       }
-      const recreated = spawnSync('bwrap', [...harness.args, wrapper, 'docx', 'get', '--as', 'user'], {
+      const recreated = spawnSync(...hostBwrapLaunch([...harness.args, wrapper, 'docx', 'get', '--as', 'user']), {
         env, encoding: 'utf8', timeout: 10_000,
       });
       expect(recreated.status).toBe(0);
@@ -257,7 +258,7 @@ describe.skipIf(!bwrapUsable())('bwrap persistent pane × trigger-user identity'
       `if printf 99 > ${JSON.stringify(epochPath)} 2>/dev/null; then printf yes > ${JSON.stringify(writable)}; else printf no > ${JSON.stringify(writable)}; fi`,
       `cat ${JSON.stringify(epochPath)} > ${JSON.stringify(after)}`,
     ].join('\n');
-    const pane = spawn('bwrap', [...harness.args, '/usr/bin/sh', '-c', script], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const pane = spawn(...hostBwrapLaunch([...harness.args, '/usr/bin/sh', '-c', script]), { stdio: ['ignore', 'ignore', 'pipe'] });
     try {
       await pollFor(() => existsSync(ready), 'epoch reader ready');
       expect(readFileSync(before, 'utf8')).toBe('0');
@@ -282,10 +283,10 @@ describe.skipIf(!bwrapUsable())('bwrap persistent pane × trigger-user identity'
       `while [ ! -f ${JSON.stringify(join(harness.ctlDir, 'go'))} ]; do sleep 0.05; done`,
       `cat ${JSON.stringify(harness.identityPath)} > ${JSON.stringify(join(harness.ctlDir, 'out'))}`,
     ].join('\n');
-    const pane = spawn('bwrap', [
+    const pane = spawn(...hostBwrapLaunch([
       ...harness.args,
       '/usr/bin/sh', '-c', script,
-    ], { stdio: ['ignore', 'inherit', 'inherit'] });
+    ]), { stdio: ['ignore', 'inherit', 'inherit'] });
 
     try {
       await pollFor(() => existsSync(join(harness.ctlDir, 'ready')), 'sandbox reader ready');

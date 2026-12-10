@@ -142,6 +142,14 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     activeSessions, sessionCliPathOverride, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
     sessionReply: async () => '', prepareTurnCliIdentity,
     freezeSessionSandboxDecision: noop, getBot: () => ({ config: {}, botName: 'test', botOpenId: 'bot' }),
+    // The extracted runAutoWorktreeCommit/commitRepoSelection now reference the
+    // #4961 audience-redaction helpers as free variables. This harness asserts
+    // caller identity, so keep redaction neutral (off / passthrough) rather than
+    // dragging the real policy + bot registry into the source-slice compile.
+    worktreeNoticeRedacted: () => false,
+    scrubWorktreeNoticeText: (_app: string, text: string) => text,
+    scrubWorktreeCardForAudience: (_app: string, _chatType: string, _sender: unknown, card: string) => card,
+    attachedWorktreePaths: () => [],
     announcePendingRepoSession: noop,
     mockedWorktree: async (_app: string, _base: string, worktreeOptions: any) => {
       events.push('worktree');

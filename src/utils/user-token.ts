@@ -32,6 +32,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
 import { ON_DEMAND_USER_SCOPES, RESOURCE_DOWNLOAD_OAUTH_SCOPES } from './lark-scope-catalog.js';
+import { larkScopeSatisfies } from './lark-scope-match.js';
 import { isUsableOpenId } from './open-id.js';
 import {
   hostedOAuthAppMarked,
@@ -451,6 +452,89 @@ export function userTokenAuthState(
     };
   } catch {
     return { state: 'unknown' };
+  }
+}
+
+export interface UserTokenScopeCheckResult {
+  state: 'ready' | 'missing' | 'needs_login' | 'unknown';
+  grantedScopes: string[];
+  missingScopes: string[];
+  expiresAt?: string;
+  refreshExpiresAt?: string;
+}
+
+/**
+ * Pure read-only check of whether this person's local bot-app OAuth grant is
+ * still usable (active or refreshable) and records every requested scope.
+ *
+ * Strictly per-person and fail-closed:
+ * - An unusable open_id never falls through to an unattributed per-app file.
+ * - A token whose stored `scope` metadata is absent/empty reports `unknown`
+ *   rather than assuming scopes are present.
+ * - Never triggers network refresh, never mutates disk, and never returns
+ *   access/refresh token contents or unrelated granted scopes.
+ */
+export function checkUserTokenScopes(
+  appId: string,
+  brand: Brand = 'feishu',
+  openId: string | undefined,
+  requiredScopes: readonly string[],
+): UserTokenScopeCheckResult {
+  const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
+  if (!isUsableOpenId(openId)) {
+    return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+  try {
+    const loaded = loadTokenForApp(appId, brand, openId);
+    if (!loaded) {
+      return { state: 'needs_login', grantedScopes: [], missingScopes: required };
+    }
+    const { token } = loaded;
+    // Expiry timestamps alone are not enough: a hand-edited or partially
+    // written file can carry a future expires_at with no credential material.
+    // resolveUserToken() then yields an empty access token, so reporting ready
+    // would make the CLI exit 0 for a token that cannot be used.
+    const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
+    const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
+    // Mirror resolveTokenStoreFrom(): it short-circuits on a valid expires_at
+    // regardless of access material, and otherwise enters the refresh branch.
+    const accessExpiryValid = isValid(token.expires_at);
+    const accessValid = hasAccessToken && accessExpiryValid;
+    const refreshMetadataValid = hasRefreshToken
+      && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
+    // Refresh rescues any record whose access expiry is not valid (present but
+    // expired access, or empty access with a past expiry) when refresh material
+    // is usable. It must NOT rescue the inconsistent shape where expires_at is
+    // still valid but access_token is empty: the resolver short-circuits there
+    // and hands back an empty access token instead of refreshing.
+    const refreshOnly = !accessExpiryValid && refreshMetadataValid;
+    if (!accessValid && !refreshOnly) {
+      return { state: 'needs_login', grantedScopes: [], missingScopes: required };
+    }
+    const expiresAt = reportedExpiry(token.expires_at);
+    const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
+    const storedScopes = splitScopes(token.scope);
+    if (storedScopes.length === 0) {
+      return {
+        state: 'unknown',
+        grantedScopes: [],
+        missingScopes: required,
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      };
+    }
+    const isGranted = (scope: string) => storedScopes.some(granted => larkScopeSatisfies(scope, granted));
+    const grantedScopes = required.filter(isGranted);
+    const missingScopes = required.filter(scope => !isGranted(scope));
+    return {
+      state: missingScopes.length === 0 ? 'ready' : 'missing',
+      grantedScopes,
+      missingScopes,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+    };
+  } catch {
+    return { state: 'unknown', grantedScopes: [], missingScopes: required };
   }
 }
 

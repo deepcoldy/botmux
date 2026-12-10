@@ -33,25 +33,25 @@ export function validateWorkingDir(
   input: string,
   locale?: Locale,
   opts?: { autoCreate?: boolean },
-): { ok: true; resolvedPath: string; created?: boolean } | { ok: false; error: string } {
+): { ok: true; resolvedPath: string; created?: boolean } | { ok: false; error: string; path: string } {
   const resolvedPath = resolve(expandHome(input));
   if (!existsSync(resolvedPath)) {
     if (!opts?.autoCreate) {
-      return { ok: false, error: t('cmd.cd.dir_not_exist', { path: resolvedPath }, locale) };
+      return { ok: false, path: resolvedPath, error: t('cmd.cd.dir_not_exist', { path: resolvedPath }, locale) };
     }
     try {
       mkdirSync(resolvedPath, { recursive: true });
       return { ok: true, resolvedPath, created: true };
     } catch (e: any) {
-      return { ok: false, error: t('cmd.cd.cannot_create', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
+      return { ok: false, path: resolvedPath, error: t('cmd.cd.cannot_create', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
     }
   }
   let isDir = false;
   try { isDir = statSync(resolvedPath).isDirectory(); } catch (e: any) {
-    return { ok: false, error: t('cmd.cd.cannot_read', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
+    return { ok: false, path: resolvedPath, error: t('cmd.cd.cannot_read', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
   }
   if (!isDir) {
-    return { ok: false, error: t('cmd.cd.not_a_directory', { path: resolvedPath }, locale) };
+    return { ok: false, path: resolvedPath, error: t('cmd.cd.not_a_directory', { path: resolvedPath }, locale) };
   }
   return { ok: true, resolvedPath };
 }

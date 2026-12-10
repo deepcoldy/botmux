@@ -22,6 +22,8 @@ import { pruneWhenDue } from './prune.js';
 import { recordThenSend } from './outbox.js';
 import { interruptTurn, whileRunning, type AskDispatches } from './running-turn.js';
 import { confirmedAdmissionNotice, deliverAnswer } from './answer-delivery.js';
+import { planMentions, relayMentions } from './mention-delivery.js';
+import { wecomMentionAck } from '../mention-relay.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task } from './types.js';
 
@@ -84,6 +86,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     envelope: task.request.envelope,
     policy,
     selected: repository.selected,
+    ...(task.relay ? { relay: { sourceName: task.relay.sourceName, kind: task.relay.kind, noReturn: task.relay.noReturn } } : {}),
     attachments: task.attachments,
   });
   task.request = turn.request;
@@ -160,6 +163,7 @@ export function tick(this: WecomBridge): Promise<void> {
       }
       if (task.delivered) {
         await this.auxiliaryCards(task);
+        await relayDelivered(this, task);
         continue;
       }
       if (!this.taskAllowed(task)) {
@@ -179,6 +183,10 @@ export function tick(this: WecomBridge): Promise<void> {
         }
         // One unavailable session or conversation must not starve other users.
       }
+      // Just delivered: its mentions go to their peers now, not a tick later.
+      if (task.delivered && !this.halted) {
+        await relayDelivered(this, task);
+      }
     }
     if (asks.dispatched && !asks.failed) {
       this.asksFailureLogged = false;
@@ -197,6 +205,20 @@ export function tick(this: WecomBridge): Promise<void> {
   });
 }
 
+/** The group mentions of a delivered task (mention-delivery.ts); one peer's failure does not stop the tick. */
+async function relayDelivered(bridge: WecomBridge, task: Task): Promise<void> {
+  if (!task.mentions?.some(intent => intent.status === 'pending' || ((intent.status === 'rejected' || intent.status === 'failed') && !intent.noticeSent))) {
+    return;
+  }
+  try {
+    await relayMentions(bridge, task);
+  } catch (error) {
+    if (bridge.poisoned) {
+      throw error;
+    }
+  }
+}
+
 /** A task that may run and is not delivered yet: dispatch its turn, follow it, deliver its answer. */
 async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches): Promise<Exclude<TaskStep, 'proceed'>> {
   if (task.result === undefined && (!task.sessionId || !task.triggerId)) {
@@ -206,6 +228,9 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
   }
   if (bridge.halted) {
     return 'endTick';
+  }
+  if (task.relay && !task.relayAckSent && task.result === undefined && task.sessionId) {
+    await sendRelayAck(bridge, task);
   }
   if (task.result === undefined && !task.runningCardAttempted && bridge.options.transport.sendCard) {
     await sendRunningCard(bridge, task);
@@ -224,6 +249,25 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
     return 'nextTask';
   }
   return deliverAnswer(bridge, task);
+}
+
+/**
+ * The 「正在处理…」 line of a task a peer handed over, once its turn is under
+ * way: the platform streams only into replies to a person's message, so this
+ * is what shows the bot at work. Attempted once (outbox.ts); a lost send is
+ * not repeated.
+ */
+async function sendRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
+  if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+    return;
+  }
+  await recordThenSend(bridge, {
+    record: () => {
+      task.relayAckSent = true;
+    },
+    send: () => bridge.options.transport.send(bridge.recipient(task), wecomMentionAck(task.relay!.sourceName, task.relay!.kind)),
+    onFailure: 'ignore',
+  });
 }
 
 /**
@@ -344,6 +388,12 @@ function recordSettled(bridge: WecomBridge, task: Task, response: TriggerRespons
     && task.modelSends.finalText) {
     task.result = bridge.sanitize(task.modelSends.finalText, bridge.policy());
     task.silent = false;
+  }
+  if (response.state === 'completed' && !task.silent) {
+    // The mentions are read from the answer the group sees — the model's own
+    // delivered final (`send`, adopted just above) or the turn's output — and
+    // saved with the result below: a restart hands over exactly what it mentioned.
+    planMentions(bridge, task);
   }
   bridge.reminders.clearLongTask(task);
   task.completedAt = Date.now();
