@@ -181,6 +181,7 @@ import { recoverAsyncCompletion, resolveAsyncCompletionSession } from './async-c
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { projectCoreOnlyProgress } from './core-only-progress.js';
 import { resolveAsyncTriggerState, decideAsyncOwnership } from '../services/async-trigger-state.js';
+import { executionCapacityTerminalForTurn } from '../services/execution-capacity.js';
 import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
@@ -9179,6 +9180,11 @@ function buildAsyncTriggerLookupResponse(
     }
   }
 
+  const capacityTurnId = memTriggerId ?? persisted?.triggerId;
+  const hasTerminalResult = [memResult, persisted?.result].some(result => result && result.status !== 'pending');
+  const capacityTerminal = cachedLarkAppId && capacityTurnId && stored?.executionCapacity && !hasTerminalResult
+    && (memResult?.status === 'pending' || persisted?.result.status === 'pending')
+    ? executionCapacityTerminalForTurn(cachedLarkAppId, sessionId, capacityTurnId) : undefined;
   const resolved = resolveAsyncTriggerState({
     sessionId,
     liveActive: !!ds,
@@ -9201,6 +9207,7 @@ function buildAsyncTriggerLookupResponse(
     storedStatus: stored ? (stored.status === 'closed' ? 'closed' : 'open') : undefined,
     closedAt: stored?.closedAt,
     requestedTriggerId: triggerId,
+    capacityTerminal,
   });
 
   // Form C: attach the read-only web-terminal URL ONLY in core-only mode, and
