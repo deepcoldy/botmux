@@ -1,4 +1,4 @@
-import { selectionKeyForBot } from '../src/setup/cli-selection.js';
+import { isTtadkWrapper, selectionKeyForBot } from '../src/setup/cli-selection.js';
 /**
  * Codex reasoning levels follow the live model catalogue of the runtime that
  * launches the model (`codex debug models`), with the static table as the
@@ -257,7 +257,8 @@ describe('launch-time gate', () => {
     const send = vi.fn();
     const gate = loadWorkerFunction<(cfg: any, cliBin: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>>(
       'codexLaunchReasoningEffort',
-      { resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice, loadCodexServiceTierCatalog, isRemoteBackendType, selectionKeyForBot, log, send, currentBotmuxTurnId: 'om_turn' },
+      { resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice, loadCodexServiceTierCatalog, isRemoteBackendType, selectionKeyForBot, isTtadkWrapper,
+        detectTtadkCodexCapabilities: vi.fn(async () => null), log, send, currentBotmuxTurnId: 'om_turn' },
     );
     const cfg = { cliId: 'codex', model: FUTURE, reasoningEffort: 'max', backendType: 'tmux' };
     const env = { CODEX_HOME: '/fixture/codex-home' };
@@ -277,6 +278,36 @@ describe('launch-time gate', () => {
     send.mockClear();
     await gate(cfg, '/fixture/codex', env);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('the worker uses TTADK gateway capabilities for a registered TTADK Codex launch', async () => {
+    const detectTtadkCodexCapabilities = vi.fn(async () => officialCatalog);
+    const loadCodexServiceTierCatalog = vi.fn(async () => null);
+    const gate = loadWorkerFunction<(cfg: any, cliBin: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>>(
+      'codexLaunchReasoningEffort',
+      {
+        resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice: vi.fn(),
+        loadCodexServiceTierCatalog, detectTtadkCodexCapabilities,
+        isRemoteBackendType, selectionKeyForBot, isTtadkWrapper,
+        log: vi.fn(), send: vi.fn(), currentBotmuxTurnId: 'om_turn',
+      },
+    );
+    const env = { PATH: '/fixture/gateway-bin', TTADK_CATALOG_TEST: 'bot-env' };
+
+    await expect(gate({
+      cliId: 'codex', wrapperCli: 'ttadk codex', model: FUTURE, reasoningEffort: 'max', backendType: 'tmux',
+    }, '/fixture/codex', env)).resolves.toBe('max');
+    expect(detectTtadkCodexCapabilities).toHaveBeenCalledExactlyOnceWith('ttadk codex', env);
+    expect(loadCodexServiceTierCatalog).not.toHaveBeenCalled();
+
+    detectTtadkCodexCapabilities.mockClear();
+    for (const blind of [{ codexProfile: 'work' }, { backendType: 'remote-runner' }]) {
+      await expect(gate({
+        cliId: 'codex', wrapperCli: 'ttadk codex', model: FUTURE, reasoningEffort: 'max', backendType: 'tmux', ...blind,
+      }, '/fixture/codex', env)).resolves.toBeUndefined();
+    }
+    expect(detectTtadkCodexCapabilities).not.toHaveBeenCalled();
+    expect(loadCodexServiceTierCatalog).not.toHaveBeenCalled();
   });
 });
 
@@ -497,6 +528,26 @@ describe('Dashboard offers, saves and keeps catalogue levels', () => {
       expect((await loadCodexServiceTierCatalog({ cliBin, env }))?.[0]?.reasoningEfforts).toEqual(SIX); // cached
       writeFileSync(join(home, 'config.toml'), 'model = "gpt-6.1-sol"\nmodel_catalog_json = "catalog.json"\n');
       expect((await loadCodexServiceTierCatalog({ cliBin, env }))?.[0]?.reasoningEfforts).toEqual(FOUR);
+    });
+
+    it('a TTADK Codex selection saves a level advertised by its gateway catalogue', async () => {
+      const ttadk = join(dir, 'bin', 'ttadk');
+      writeFileSync(ttadk, [
+        '#!/bin/sh',
+        'if [ "$1" = models ] && [ "$2" = -t ] && [ "$3" = codex ] && [ "$4" = -f ] && [ "$5" = json ]; then',
+        `  printf '%s' '{"models":[{"id":"${FUTURE}","supportedReasoningLevels":["high","max"]}],"defaultModel":"${FUTURE}"}'`,
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'));
+      chmodSync(ttadk, 0o755);
+
+      await expect(save({ cliId: 'ttadk-x-codex', model: FUTURE, reasoningEffort: 'max' }))
+        .resolves.toMatchObject({ status: 200, body: { ok: true } });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({
+        cliId: 'codex', wrapperCli: 'ttadk codex', model: FUTURE, reasoningEffort: 'max',
+      });
     });
 
     it('a wrapper selection is judged by the static table even when its binary answers a catalogue', async () => {

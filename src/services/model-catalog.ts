@@ -60,6 +60,10 @@ export interface DetectModelsOptions {
    * probes such as TTADK / Aiden that do not construct the underlying adapter).
    * Returning false prevents adapter construction and executable resolution. */
   readonly supportsModelDiscovery?: (cliId: CliId) => boolean;
+  /** Whether the requested selection may run an external probe in this Bot/launch
+   * shape. Unlike supportsModelDiscovery, this is a safety veto that also applies
+   * to gateway detectors which do not construct a native CLI adapter. */
+  readonly canProbe?: boolean;
   /** Aiden AIPROXY 探测器注入，默认调用 `aiden x models --codex --json`。 */
   readonly aidenCodexDetector?: (env?: NodeJS.ProcessEnv) => Promise<readonly string[] | null>;
   readonly ttadkModelsDetector?: (tool: string, env?: NodeJS.ProcessEnv) => Promise<TtadkDetectedCatalog | null>;
@@ -214,6 +218,9 @@ async function detectModelCatalogWith(
   try {
     const opt = lookupCliSelection(key);
     if (!opt) return null;
+    // A persisted launch-shape mismatch is a safety veto, not an adapter
+    // capability answer. Apply it before any gateway/native probe or config read.
+    if (opts?.canProbe === false) return null;
     const isTtadk = isTtadkWrapper(opt.wrapperCli);
     const ttadkTool = isTtadk ? ttadkToolForWrapper(opt.wrapperCli) : null;
     if (isTtadk && !ttadkTool) return null;

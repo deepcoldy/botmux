@@ -1,17 +1,15 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createCodexLaunchReasoningCatalogLoader } from '../src/services/codex-service-tier-catalog.js';
-import { resolveCodexLaunchReasoningEffort } from '../src/services/codex-reasoning-effort.js';
+import { cliModelSupportsReasoningEffort, resolveCodexLaunchReasoningEffort } from '../src/services/codex-reasoning-effort.js';
 import {
+  detectTtadkCodexCapabilities,
   detectTtadkSupportsDefaultModel,
-  detectTtadkSupportsDefaultModelSync,
-  loadTtadkCodexReasoningCatalog,
   parseTtadkCodeHelpSupportsDefaultModel,
   parseTtadkModelsJson,
+  probeTtadkDefaultModelFlag,
   resetTtadkDefaultModelSupportCache,
-  ttadkSupportsDefaultModelForWrapperSync,
   ttadkToolForWrapper,
 } from '../src/services/ttadk-model-catalog.js';
 
@@ -77,6 +75,49 @@ describe('parseTtadkModelsJson', () => {
   });
 });
 
+describe('detectTtadkCodexCapabilities', () => {
+  it('uses the exact wrapper binary and environment and ignores non-TTADK/non-Codex wrappers', async () => {
+    const env = { PATH: '/gateway/bin', TTADK_CATALOG_TEST: 'bot-env' };
+    const modelCapabilities = [{ slug: 'gateway/new-model', serviceTiers: [], reasoningEfforts: ['high', 'max'] }];
+    const detector = vi.fn(async () => ({ models: ['gateway/new-model'], modelCapabilities }));
+
+    await expect(detectTtadkCodexCapabilities('/opt/ttadk/bin/ttadk codex', env, detector))
+      .resolves.toEqual(modelCapabilities);
+    expect(detector).toHaveBeenCalledExactlyOnceWith('codex', env, '/opt/ttadk/bin/ttadk');
+
+    await expect(detectTtadkCodexCapabilities('aiden x codex', env, detector)).resolves.toBeNull();
+    await expect(detectTtadkCodexCapabilities('ttadk claude', env, detector)).resolves.toBeNull();
+    expect(detector).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets an advertised catalog-only level pass the same save and launch judgments', async () => {
+    const modelCapabilities = [{ slug: 'gateway/new-model', serviceTiers: [], reasoningEfforts: ['high', 'max'] }];
+    const detector = vi.fn(async () => ({ models: ['gateway/new-model'], modelCapabilities }));
+    const catalog = await detectTtadkCodexCapabilities('ttadk codex', undefined, detector);
+
+    expect(cliModelSupportsReasoningEffort('codex', 'gateway/new-model', 'max', catalog)).toBe(true);
+    await expect(resolveCodexLaunchReasoningEffort({
+      cliId: 'codex', model: 'gateway/new-model', effort: 'max',
+      loadCatalog: async () => catalog,
+    })).resolves.toEqual({ effort: 'max' });
+  });
+});
+
+describe('probeTtadkDefaultModelFlag', () => {
+  it('probes only model-less managed TTADK wrappers, using their own binary and environment', async () => {
+    const env = { PATH: '/gateway/bin', TTADK_ADVERSARIAL_HOST_SECRET: 'must-not-reach-help' };
+    const probe = vi.fn(async () => true);
+
+    await expect(probeTtadkDefaultModelFlag('/opt/ttadk claude', '', env, probe)).resolves.toBe(true);
+    expect(probe).toHaveBeenCalledExactlyOnceWith('/opt/ttadk', { PATH: '/gateway/bin' });
+
+    await expect(probeTtadkDefaultModelFlag('ttadk claude', 'explicit-model', env, probe)).resolves.toBe(false);
+    await expect(probeTtadkDefaultModelFlag('ttadk coco', '', env, probe)).resolves.toBe(false);
+    await expect(probeTtadkDefaultModelFlag('aiden x claude', '', env, probe)).resolves.toBe(false);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('parseTtadkCodeHelpSupportsDefaultModel & detectTtadkSupportsDefaultModel', () => {
   afterEach(resetTtadkDefaultModelSupportCache);
 
@@ -105,83 +146,21 @@ describe('parseTtadkCodeHelpSupportsDefaultModel & detectTtadkSupportsDefaultMod
     expect(await detectTtadkSupportsDefaultModel('/opt/missing/ttadk', undefined, failRunner)).toBe(false);
   });
 
-  it('shares cache between sync and async probes and skips sync probes when model is set or unsupported', async () => {
-    const syncRunner = vi.fn(() => 'Usage: ttadk code\n  --default-model  Use default model');
-    expect(detectTtadkSupportsDefaultModelSync('/opt/shared/ttadk', undefined, syncRunner)).toBe(true);
-    const asyncRunner = vi.fn(async () => 'should not be called');
-    expect(await detectTtadkSupportsDefaultModel('/opt/shared/ttadk', undefined, asyncRunner)).toBe(true);
-    expect(syncRunner).toHaveBeenCalledTimes(1);
-    expect(asyncRunner).not.toHaveBeenCalled();
-
-    expect(ttadkSupportsDefaultModelForWrapperSync('ttadk coco', undefined)).toBe(false);
-    expect(ttadkSupportsDefaultModelForWrapperSync('ttadk codex', 'explicit-model')).toBe(false);
-    expect(ttadkSupportsDefaultModelForWrapperSync('aiden codex', undefined)).toBe(false);
-  });
-});
-
-describe('TTADK Codex launch reasoning catalog alignment', () => {
-  it('loads the TTADK catalog for worker launch validation so advertised efforts survive launch', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'ttadk-launch-reasoning-'));
+  it('re-keys a bare command cache when the binary selected by PATH is replaced', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ttadk-binary-identity-'));
     try {
-      const fakeTtadk = join(dir, 'ttadk');
-      writeFileSync(fakeTtadk, `#!/bin/sh
-if [ "$1" = "models" ]; then
-  printf '%s\\n' '{"defaultModel":"gateway/new-model","models":[{"id":"gateway/new-model","displayName":"New Gateway Model","supportedReasoningLevels":["high","max"]}]}'
-  exit 0
-fi
-exit 1
-`);
-      chmodSync(fakeTtadk, 0o755);
+      const bin = join(dir, 'ttadk');
+      writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      let help = '  --default-model  Use gateway default';
+      const runner = vi.fn(async () => help);
+      expect(await detectTtadkSupportsDefaultModel('ttadk', { PATH: dir }, runner)).toBe(true);
 
-      const loaded = await loadTtadkCodexReasoningCatalog({
-        wrapperCli: 'ttadk codex',
-        env: { PATH: dir },
-        bin: fakeTtadk,
-      });
-      expect(loaded).toEqual([
-        { slug: 'gateway/new-model', displayName: 'New Gateway Model', serviceTiers: [], reasoningEfforts: ['high', 'max'] },
-      ]);
-
-      const loadCatalog = createCodexLaunchReasoningCatalogLoader({
-        cliId: 'codex',
-        cliBin: '/nonexistent/codex',
-        env: { PATH: dir },
-        wrapperCli: 'ttadk codex',
-        model: 'gateway/new-model',
-      });
-      expect(loadCatalog).not.toBeNull();
-
-      expect(await resolveCodexLaunchReasoningEffort({
-        cliId: 'codex',
-        model: 'gateway/new-model',
-        effort: 'max',
-        loadCatalog,
-      })).toEqual({ effort: 'max' });
-
-      expect(await resolveCodexLaunchReasoningEffort({
-        cliId: 'codex',
-        model: 'gateway/new-model',
-        effort: 'ultra',
-        loadCatalog,
-      })).toEqual({
-        dropped: { effort: 'ultra', supported: ['high', 'max'], catalog: true },
-      });
-
-      // Profiles and remote backends keep null loader.
-      expect(createCodexLaunchReasoningCatalogLoader({
-        cliId: 'codex',
-        cliBin: '/nonexistent/codex',
-        env: { PATH: dir },
-        wrapperCli: 'ttadk codex',
-        codexProfile: 'work',
-      })).toBeNull();
-      expect(createCodexLaunchReasoningCatalogLoader({
-        cliId: 'codex',
-        cliBin: '/nonexistent/codex',
-        env: { PATH: dir },
-        wrapperCli: 'ttadk codex',
-        remoteBackend: true,
-      })).toBeNull();
+      // Same command name and PATH, different binary contents/size.
+      writeFileSync(bin, '#!/bin/sh\n# an older binary with a different size\nexit 0\n');
+      help = '  -m, --model <model>  Model ID';
+      expect(await detectTtadkSupportsDefaultModel('ttadk', { PATH: dir }, runner)).toBe(false);
+      expect(runner).toHaveBeenCalledTimes(2);
+      expect(runner.mock.calls.every(call => call[0] === bin)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

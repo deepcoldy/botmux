@@ -160,9 +160,7 @@ export class WecomDashboardConfig {
     // The requested selection is the one this connection is saved with: only
     // then does the probe context carry the connection's own launch shape.
     const savedSelection = context.runtimeContext !== undefined;
-    const allowProbe = context.canProbe || !savedSelection;
     return buildModelChoicesResponse(key, {
-      skipRuntimeProbe: !allowProbe,
       runtimeExecutable: context.runtimeExecutable,
       runtimeContext: context.runtimeContext,
       probeEnv: context.probeEnv ?? env,
@@ -176,7 +174,8 @@ export class WecomDashboardConfig {
       // credential source) is not probed, and a CLI profile directory is read
       // instead of the host's default one. Trying out another selection keeps
       // probing in the sanitized environment, as before.
-      supportsModelDiscovery: () => allowProbe,
+      canProbe: context.canProbe || !savedSelection,
+      supportsModelDiscovery: () => context.canProbe || !savedSelection,
       adapterFactory: (cliId, pathOverride) => createCliAdapterSync(cliId, pathOverride, { configDir: context.configDir }),
     });
   }

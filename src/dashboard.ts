@@ -7395,6 +7395,7 @@ const server = createServer(async (req, res) => {
           }),
         } : {}),
         resolveExecutable,
+        canProbe: probeContext.canProbe,
         supportsModelDiscovery: requestedCliId => {
           // Capability fields are static for a CLI. An absolute placeholder
           // keeps even eager constructors (for example pi) from resolving the

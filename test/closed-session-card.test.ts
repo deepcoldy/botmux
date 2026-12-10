@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +18,7 @@ const botConfig = {
   model: undefined as string | undefined,
   env: undefined as Record<string, string> | undefined,
   envUnset: undefined as string[] | undefined,
+  envPolicy: undefined as import('../src/core/env-policy.js').EnvPolicy | undefined,
 };
 
 vi.mock('../src/bot-registry.js', () => ({
@@ -29,9 +30,12 @@ vi.mock('../src/bot-registry.js', () => ({
     },
   })),
 }));
+vi.mock('../src/services/ttadk-model-catalog.js', () => ({
+  probeTtadkDefaultModelFlag: vi.fn(async () => true),
+}));
 
-import { buildClosedSessionCard } from '../src/core/closed-session-card.js';
-import { resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync } from '../src/core/closed-session-card.js';
+import { probeTtadkDefaultModelFlag } from '../src/services/ttadk-model-catalog.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function makeSession(): DaemonSession {
@@ -163,6 +167,8 @@ describe('buildClosedSessionCard — frozen runtime resume identity', () => {
     botConfig.model = undefined;
     botConfig.env = undefined;
     botConfig.envUnset = undefined;
+    botConfig.envPolicy = undefined;
+    vi.mocked(probeTtadkDefaultModelFlag).mockReset().mockResolvedValue(true);
   });
 
   it('uses the session-frozen executable and display after the bot runtime changes', () => {
@@ -234,44 +240,75 @@ describe('buildClosedSessionCard — frozen runtime resume identity', () => {
     expect(content).toContain('-m glm-5.9-pro');
   });
 
-  it('uses --default-model on closed-session ttadk resume commands when model is unset and the binary supports it', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'closed-card-ttadk-'));
+  it('uses the probed default-model capability for a model-less TTADK resume command', async () => {
+    const ds = makeSession();
+    ds.session.wrapperCli = 'ttadk codex';
+
+    const content = markdown(await buildClosedSessionCardAsync(ds, 'en'));
+    expect(content).toContain('ttadk codex --default-model --skip-check resume codex-thread');
+    expect(content).not.toContain('-m glm-5.1');
+    expect(probeTtadkDefaultModelFlag).toHaveBeenCalledWith('ttadk codex', undefined, expect.any(Object));
+
+    vi.mocked(probeTtadkDefaultModelFlag).mockResolvedValue(false);
+    const fallback = markdown(await buildClosedSessionCardAsync(ds, 'en'));
+    expect(fallback).toContain('ttadk codex -m glm-5.1 --skip-check resume codex-thread');
+  });
+
+  it.each(['wrapper', 'PATH'] as const)('does not apply a stale capability after %s changes during the probe', async change => {
+    let answer!: (supported: boolean) => void;
+    vi.mocked(probeTtadkDefaultModelFlag).mockImplementation(
+      () => new Promise<boolean>(resolve => { answer = resolve; }),
+    );
+    const ds = makeSession();
+    ds.session.wrapperCli = 'ttadk codex';
+    const pending = buildClosedSessionCardAsync(ds, 'en');
+    if (change === 'wrapper') ds.session.wrapperCli = '/opt/old/ttadk codex';
+    else botConfig.env = { PATH: '/opt/stable/bin' };
+    answer(true);
+
+    const content = markdown(await pending);
+    expect(content).not.toContain('--default-model');
+    expect(content).toContain('-m glm-5.1');
+  });
+
+  it('does not inherit host secrets into the TTADK help probe under strict env policy', async () => {
+    const key = 'TTADK_ADVERSARIAL_HOST_SECRET';
+    process.env[key] = 'host-secret';
+    botConfig.envPolicy = { mode: 'strict' };
+    botConfig.env = { PATH: '/bot/gateway/bin' };
+    const ds = makeSession();
+    ds.session.wrapperCli = 'ttadk codex';
     try {
-      const modernTtadk = join(dir, 'ttadk');
-      writeFileSync(modernTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  --default-model  Use default model"\n');
-      chmodSync(modernTtadk, 0o755);
-
-      const legacyDir = mkdtempSync(join(tmpdir(), 'closed-card-ttadk-legacy-'));
-      try {
-        const legacyTtadk = join(legacyDir, 'ttadk');
-        writeFileSync(legacyTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  -m, --model <model>"\n');
-        chmodSync(legacyTtadk, 0o755);
-
-        resetTtadkDefaultModelSupportCache();
-        botConfig.model = undefined;
-        const modernDs = makeSession();
-        modernDs.session.wrapperCli = `${modernTtadk} codex`;
-        const modernContent = markdown(buildClosedSessionCard(modernDs, 'en'));
-        expect(modernContent).toContain(`${modernTtadk} codex --default-model --skip-check resume codex-thread`);
-        expect(modernContent).not.toContain('-m glm-5.1');
-
-        const legacyDs = makeSession();
-        legacyDs.session.wrapperCli = `${legacyTtadk} codex`;
-        const legacyContent = markdown(buildClosedSessionCard(legacyDs, 'en'));
-        expect(legacyContent).toContain(`${legacyTtadk} codex -m glm-5.1 --skip-check resume codex-thread`);
-        expect(legacyContent).not.toContain('--default-model');
-
-        botConfig.model = 'gateway-explicit';
-        const explicitContent = markdown(buildClosedSessionCard(modernDs, 'en'));
-        expect(explicitContent).toContain(`${modernTtadk} codex -m gateway-explicit --skip-check resume codex-thread`);
-        expect(explicitContent).not.toContain('--default-model');
-      } finally {
-        rmSync(legacyDir, { recursive: true, force: true });
-      }
+      await buildClosedSessionCardAsync(ds, 'en');
+      const probeEnv = vi.mocked(probeTtadkDefaultModelFlag).mock.calls[0]?.[2];
+      expect(probeEnv?.PATH).toBe('/bot/gateway/bin');
+      expect(probeEnv?.[key]).toBeUndefined();
     } finally {
-      resetTtadkDefaultModelSupportCache();
-      rmSync(dir, { recursive: true, force: true });
+      delete process.env[key];
     }
+  });
+
+  it('keeps an explicit TTADK model when building the resume command asynchronously', async () => {
+    botConfig.model = 'gateway/explicit';
+    const ds = makeSession();
+    ds.session.wrapperCli = 'ttadk codex';
+
+    const content = markdown(await buildClosedSessionCardAsync(ds, 'en'));
+    expect(content).toContain('ttadk codex -m gateway/explicit --skip-check resume codex-thread');
+    expect(content).not.toContain('--default-model');
+  });
+
+  it('hides an unprobed model-less TTADK resume command for an immediate progress card', () => {
+    const ds = makeSession();
+    ds.session.wrapperCli = 'ttadk codex';
+    const content = markdown(buildClosedSessionCard(ds, 'en', undefined, { suppressUnprobedTtadkResume: true }));
+    expect(content).not.toContain('glm-5.1');
+    expect(content).not.toContain('--default-model');
+    expect(content).not.toContain('resume codex-thread');
+
+    botConfig.model = 'gateway/explicit';
+    const explicit = markdown(buildClosedSessionCard(ds, 'en', undefined, { suppressUnprobedTtadkResume: true }));
+    expect(explicit).toContain('-m gateway/explicit');
   });
 
   it('does not inherit a new bot wrapper, model, or runtime into an old frozen official session', () => {

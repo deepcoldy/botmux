@@ -591,7 +591,7 @@ import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPu
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
 import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation, type CodexModelPinApplied } from './services/codex-model-selection.js';
-import { createCodexLaunchReasoningCatalogLoader, validateCodexServiceTier } from './services/codex-service-tier-catalog.js';
+import { loadCodexServiceTierCatalog, validateCodexServiceTier } from './services/codex-service-tier-catalog.js';
 import { WORKER_IPC_HANDLER_READY_EVENT } from './worker-ipc-preload.js';
 import { probeTraexHookTrustSupport, traexRejectedArgument } from './adapters/cli/traex-version.js';
 import { isTraexProcess, resolveTraexOwnershipPid, scheduleTraexLeafPidResolve } from './core/traex-leaf-pid.js';
@@ -759,7 +759,7 @@ import {
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
 import { buildWrappedLaunch, isTtadkWrapper, parseWrapperCli, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
-import { detectTtadkSupportsDefaultModel } from './services/ttadk-model-catalog.js';
+import { detectTtadkCodexCapabilities, detectTtadkSupportsDefaultModel } from './services/ttadk-model-catalog.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2134,24 +2134,21 @@ async function codexLaunchReasoningEffort(
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
+  const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
+    && isTtadkWrapper(cfg.wrapperCli);
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
     requireCatalog: Boolean(customWrapper),
-    // Profiles, remote backends and non-TTADK registered gateway integrations
-    // keep their existing policies. TTADK Codex and custom launchers supply
-    // their own catalogue so advertised levels pass launch validation too.
-    loadCatalog: createCodexLaunchReasoningCatalogLoader({
-      cliId: cfg.cliId,
-      cliBin,
-      env,
-      wrapperCli: cfg.wrapperCli,
-      model: cfg.model,
-      codexProfile: cfg.codexProfile,
-      remoteBackend: isRemoteBackendType(cfg.backendType),
-      resolveWrapperBin: locateOnEffectiveChildPath,
-    }),
+    // TTADK advertises reasoning levels through its gateway catalogue, so the
+    // launch gate must consume the same capabilities as Dashboard save/pickers.
+    // Profiles, other registered gateways and remote backends keep their policies.
+    loadCatalog: ttadkCodex
+      ? () => detectTtadkCodexCapabilities(cfg.wrapperCli, env)
+      : (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+        ? null
+        : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';

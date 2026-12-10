@@ -146,8 +146,9 @@ type OnboardingFormState = {
   dirMode: 'fixed' | 'card';
   workingDir: string;
   model: string;
-  /** True only while `model` was auto-seeded for a TTADK selection (never for manual or cloned values). */
-  modelAutoDefault?: boolean;
+  /** CLI key that owns an automatically filled TTADK default. Internal form
+   * metadata, never submitted; absent/null means saved or user-owned input. */
+  ttadkAutoDefaultOwner?: string | null;
   autoAvoidApproval: boolean;
 };
 
@@ -362,26 +363,25 @@ function syncModelForCli(
   const option = cliState.options.find(item => item.id === cliId);
   const isTtadk = option?.gateway === 'ttadk';
   const acceptsModel = isTtadk && option?.acceptsModel !== false;
-  const ownsAutoDefault = form.modelAutoDefault === true;
-  const cliChanged = form.cliId !== cliId;
-  let model = form.model;
-  let modelAutoDefault = form.modelAutoDefault;
+  const previousOwner = form.ttadkAutoDefaultOwner ?? null;
   if (isTtadk && !acceptsModel) {
-    model = '';
-    modelAutoDefault = undefined;
-  } else if (acceptsModel) {
-    if (!model.trim() || (ownsAutoDefault && cliChanged)) {
-      model = cliState.ttadkModelDefault;
-      modelAutoDefault = true;
-    }
-  } else if (ownsAutoDefault) {
-    model = '';
-    modelAutoDefault = undefined;
+    return { ...form, cliId, model: '', ttadkAutoDefaultOwner: null };
   }
-  const next: OnboardingFormState = { ...form, cliId, model };
-  if (modelAutoDefault) next.modelAutoDefault = true;
-  else delete next.modelAutoDefault;
-  return next;
+  if (acceptsModel) {
+    if (previousOwner === cliId) return { ...form, cliId };
+    if (previousOwner || !form.model.trim()) {
+      // Only an actual automatic transition creates ownership. A cloned/saved
+      // value that merely equals the static placeholder remains user-owned.
+      return { ...form, cliId, model: cliState.ttadkModelDefault, ttadkAutoDefaultOwner: cliId };
+    }
+    return { ...form, cliId, ttadkAutoDefaultOwner: null };
+  }
+  return {
+    ...form,
+    cliId,
+    model: previousOwner ? '' : form.model,
+    ttadkAutoDefaultOwner: null,
+  };
 }
 
 function normalizeFormForOptions(
@@ -435,15 +435,13 @@ export function applyCloneDefaults(
   defaults: CloneSourceDefaults | undefined,
 ): OnboardingFormState {
   if (!defaults) return form;
-  const next: OnboardingFormState = {
+  return {
     ...form,
     ...(defaults.cliId ? { cliId: defaults.cliId } : {}),
     ...(defaults.workingDir ? { workingDir: defaults.workingDir } : {}),
     ...(defaults.dirMode ? { dirMode: defaults.dirMode } : {}),
     ...(defaults.model ? { model: defaults.model } : {}),
   };
-  if (defaults.model) delete next.modelAutoDefault;
-  return next;
 }
 
 /**
@@ -895,10 +893,8 @@ function OnboardingForm(props: {
       setDetectedModels(result);
       if (isTtadkWithModel && result?.source === 'live' && result.defaultModel) {
         const latest = formRef.current;
-        if (latest.cliId === cliId && latest.modelAutoDefault === true) {
-          const updated: OnboardingFormState = { ...latest, model: result.defaultModel, modelAutoDefault: true };
-          formRef.current = updated;
-          onFormChangeRef.current(updated);
+        if (latest.cliId === cliId && latest.ttadkAutoDefaultOwner === cliId) {
+          onFormChangeRef.current({ ...latest, model: result.defaultModel });
         }
       }
     });
@@ -1137,10 +1133,7 @@ function OnboardingForm(props: {
             key={props.form.cliId}
             value={props.form.model}
             onChange={model => {
-              const nextForm: OnboardingFormState = { ...props.form, model };
-              delete nextForm.modelAutoDefault;
-              formRef.current = nextForm;
-              props.onFormChange(nextForm);
+              props.onFormChange({ ...props.form, model, ttadkAutoDefaultOwner: null });
             }}
             options={modelCandidates}
             modelLabels={catalogModelLabels(modelCandidates, detectedModels?.modelCapabilities, props.form.cliId)}

@@ -20,7 +20,6 @@ import {
 } from '../src/services/model-catalog.js';
 import {
   dashboardHostProbeBaseEnv,
-  dashboardModelCatalogProbeOptions,
   modelCatalogProbeContext,
   resolveDashboardProbeBotConfig,
 } from '../src/dashboard/model-catalog-request.js';
@@ -149,43 +148,42 @@ describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
     expect(probe.wrapperCli).toBeUndefined();
     expect(probe.runtimeExecutable).toBeUndefined();
     const ttadkModelsDetector = vi.fn(async () => ({ models: ['gateway/bot-model'] }));
-    const body = await buildModelChoicesResponse(key, dashboardModelCatalogProbeOptions(probe, {
+    const body = await buildModelChoicesResponse(key, {
+      runtimeContext: probe.runtimeContext,
+      probeEnv: probe.probeEnv,
       supportsModelDiscovery: () => false,
       ttadkModelsDetector,
-    }));
+    });
     expect(ttadkModelsDetector).toHaveBeenCalledExactlyOnceWith('codex', probe.probeEnv);
     expect(body).toMatchObject({ source: 'live', models: ['gateway/bot-model'] });
   });
 
-  it('fails closed without running TTADK discovery when a Bot launch shape does not match the request', async () => {
-    const ttadkModelsDetector = vi.fn(async () => ({ models: ['ambient-host'] }));
-    const mismatchedBot = {
-      larkAppId: 'ttadk_mismatch_bot',
+  it('fails closed before a TTADK probe when the Bot launch shape does not match', async () => {
+    const bot = {
+      larkAppId: 'ttadk_catalog_shape_mismatch',
       cliId: 'codex',
       wrapperCli: 'ttadk codex',
-      env: { TTADK_CATALOG_TEST: 'bot-env' },
+      env: { TTADK_CATALOG_TEST: 'saved-bot-env' },
     } as BotConfig;
-    const mismatchProbe = modelCatalogProbeContext('ttadk-x-claude', mismatchedBot, { PATH: '/system/bin' });
-    expect(mismatchProbe.canProbe).toBe(false);
-    expect(mismatchProbe.probeEnv).toBeUndefined();
-    const mismatchBody = await buildModelChoicesResponse('ttadk-x-claude', dashboardModelCatalogProbeOptions(mismatchProbe, {
-      ttadkModelsDetector,
-    }));
-    expect(ttadkModelsDetector).not.toHaveBeenCalled();
-    expect(mismatchBody).toMatchObject({ source: 'static', models: [...TTADK_MODEL_SUGGESTIONS] });
+    const probe = modelCatalogProbeContext('ttadk-x-claude', bot, {
+      PATH: '/host/bin', TTADK_CATALOG_TEST: 'ambient-host-env',
+    });
+    expect(probe.canProbe).toBe(false);
+    expect(probe.probeEnv).toBeUndefined();
 
-    const unknownWrapperBot = {
-      larkAppId: 'ttadk_unknown_wrapper_bot',
-      cliId: 'codex',
-      wrapperCli: 'custom-wrap codex',
-    } as BotConfig;
-    const unknownProbe = modelCatalogProbeContext('ttadk-x-codex', unknownWrapperBot, { PATH: '/system/bin' });
-    expect(unknownProbe.canProbe).toBe(false);
-    const unknownBody = await buildModelChoicesResponse('ttadk-x-codex', dashboardModelCatalogProbeOptions(unknownProbe, {
+    const ttadkModelsDetector = vi.fn(async () => ({ models: ['ambient-host-model'] }));
+    const supportsModelDiscovery = vi.fn(() => false);
+    const body = await buildModelChoicesResponse('ttadk-x-claude', {
+      canProbe: probe.canProbe,
+      runtimeContext: probe.runtimeContext,
+      probeEnv: probe.probeEnv,
+      supportsModelDiscovery,
       ttadkModelsDetector,
-    }));
+    });
+
     expect(ttadkModelsDetector).not.toHaveBeenCalled();
-    expect(unknownBody).toMatchObject({ source: 'static', models: [...TTADK_MODEL_SUGGESTIONS] });
+    expect(supportsModelDiscovery).not.toHaveBeenCalled();
+    expect(body).toMatchObject({ source: 'static', models: [...TTADK_MODEL_SUGGESTIONS] });
   });
 
   it('每个 alias 与正式键使用相同的 Bot runtime executable、context 和 env', () => {

@@ -268,7 +268,7 @@ import {
   recordExternalAuthorizationWaitCard,
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
-import { buildClosedSessionCard } from './closed-session-card.js';
+import { buildClosedSessionCardAsync } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
@@ -18497,7 +18497,7 @@ async function closeSessionBody(
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
         pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
         ds.pendingCardId = ds.streamCardId;
-        ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
+        ds.pendingCardJson = await buildClosedSessionCardAsync(ds, localeForBot(ds.larkAppId));
         // The closed card replaces any waiting screen patch. Settle that
         // renderer separately so its callback cannot consume the close receipt.
         pendingStreamingCardPatchSettlement.get(ds)?.(false);

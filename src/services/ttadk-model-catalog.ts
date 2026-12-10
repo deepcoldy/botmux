@@ -1,7 +1,7 @@
-import { execFile, execFileSync } from 'node:child_process';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { realpathSync, statSync } from 'node:fs';
 import { promisify } from 'node:util';
+import { locateExecutable } from '../utils/executable.js';
 import type { DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import { isTtadkWrapper, parseWrapperCli, ttadkAcceptsModel, wrapperIdentityTokens } from '../setup/cli-selection.js';
 
@@ -63,8 +63,7 @@ export async function detectTtadkModels(
   bin = 'ttadk',
 ): Promise<TtadkDetectedCatalog | null> {
   try {
-    const executable = bin.trim() || 'ttadk';
-    const { stdout } = await promisify(execFile)(executable, ['models', '-t', tool, '-f', 'json'], {
+    const { stdout } = await promisify(execFile)(bin, ['models', '-t', tool, '-f', 'json'], {
       ...(env ? { env } : {}),
       timeout: 15_000,
       maxBuffer: 2 * 1024 * 1024,
@@ -76,20 +75,31 @@ export async function detectTtadkModels(
   }
 }
 
-/**
- * Load the TTADK gateway's per-model reasoning capability list for save
- * preflight and worker launch validation, matching what Dashboard advertises.
- */
+/** Shared TTADK Codex catalogue loader retained for the launch-loader factory. */
 export async function loadTtadkCodexReasoningCatalog(input: {
   wrapperCli: string | undefined;
   env?: NodeJS.ProcessEnv;
   bin?: string;
   detector?: (tool: string, env?: NodeJS.ProcessEnv, bin?: string) => Promise<TtadkDetectedCatalog | null>;
 }): Promise<readonly DebugModelCapabilities[] | null> {
-  const tool = ttadkToolForWrapper(input.wrapperCli);
-  if (!tool) return null;
-  const catalog = await (input.detector ?? detectTtadkModels)(tool, input.env, input.bin);
+  if (ttadkToolForWrapper(input.wrapperCli) !== 'codex') return null;
+  const catalog = await (input.detector ?? detectTtadkModels)('codex', input.env, input.bin ?? 'ttadk');
   return catalog?.modelCapabilities?.length ? catalog.modelCapabilities : null;
+}
+
+/** Codex reasoning validation for the exact TTADK wrapper/environment used by
+ * Dashboard save preflight and worker launch. Other gateways return null. */
+export async function detectTtadkCodexCapabilities(
+  wrapperCli: string | undefined,
+  env?: NodeJS.ProcessEnv,
+  detector: (
+    tool: string,
+    env?: NodeJS.ProcessEnv,
+    bin?: string,
+  ) => Promise<TtadkDetectedCatalog | null> = detectTtadkModels,
+): Promise<readonly DebugModelCapabilities[] | null> {
+  const bin = wrapperCli ? parseWrapperCli(wrapperCli)[0] : undefined;
+  return loadTtadkCodexReasoningCatalog({ wrapperCli, env, bin, detector });
 }
 
 export function parseTtadkCodeHelpSupportsDefaultModel(stdout: string): boolean {
@@ -101,29 +111,22 @@ export function parseTtadkCodeHelpSupportsDefaultModel(stdout: string): boolean 
 const defaultModelSupportCache = new Map<string, boolean>();
 const defaultModelSupportInFlight = new Map<string, Promise<boolean>>();
 
-function resolveExecutableForIdentity(bin: string, env?: NodeJS.ProcessEnv): string {
-  if (bin.includes('/') || bin.includes('\\')) return bin;
-  const pathValue = env?.PATH ?? process.env.PATH ?? '';
-  for (const dir of pathValue.split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, bin);
-    try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
-    } catch { /* try next PATH entry */ }
-  }
-  return bin;
-}
-
 function ttadkBinaryIdentity(bin: string, env?: NodeJS.ProcessEnv): string {
-  const candidate = resolveExecutableForIdentity(bin, env);
   try {
-    const resolved = realpathSync(candidate);
+    const resolved = realpathSync(bin);
     const stat = statSync(resolved);
     return `${resolved}:${stat.size}:${stat.mtimeMs}`;
   } catch {
     return `${bin}\0${env?.PATH ?? ''}`;
   }
+}
+
+function resolveTtadkExecutable(bin: string, env?: NodeJS.ProcessEnv): string {
+  const executable = bin.trim() || 'ttadk';
+  // realpathSync('ttadk') resolves against cwd, not PATH. Resolve bare command
+  // names first so cache identity follows the actual binary and its replacement.
+  if (executable.includes('/') || executable.includes('\\')) return executable;
+  return locateExecutable(executable, env) ?? executable;
 }
 
 /**
@@ -136,7 +139,7 @@ export async function detectTtadkSupportsDefaultModel(
   env?: NodeJS.ProcessEnv,
   runner?: (executable: string, args: readonly string[], env?: NodeJS.ProcessEnv) => Promise<string>,
 ): Promise<boolean> {
-  const executable = bin.trim() || 'ttadk';
+  const executable = resolveTtadkExecutable(bin, env);
   const cacheKey = ttadkBinaryIdentity(executable, env);
   const cached = defaultModelSupportCache.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -166,54 +169,35 @@ export async function detectTtadkSupportsDefaultModel(
   return probe;
 }
 
-/**
- * Synchronous counterpart of {@link detectTtadkSupportsDefaultModel} sharing
- * the same per-binary cache, for synchronous resume command builders (closed
- * session cards and local terminal openers).
- */
-export function detectTtadkSupportsDefaultModelSync(
-  bin = 'ttadk',
-  env?: NodeJS.ProcessEnv,
-  runner?: (executable: string, args: readonly string[], env?: NodeJS.ProcessEnv) => string,
-): boolean {
-  const executable = bin.trim() || 'ttadk';
-  const cacheKey = ttadkBinaryIdentity(executable, env);
-  const cached = defaultModelSupportCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-  try {
-    const stdout = runner
-      ? runner(executable, ['code', '--help'], env)
-      : execFileSync(executable, ['code', '--help'], {
-          ...(env ? { env } : {}),
-          encoding: 'utf8',
-          timeout: 5_000,
-          maxBuffer: 512 * 1024,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        });
-    const supported = parseTtadkCodeHelpSupportsDefaultModel(stdout);
-    defaultModelSupportCache.set(cacheKey, supported);
-    return supported;
-  } catch {
-    return false;
+/** Environment for an offline help parse: executable resolution only, never
+ * gateway credentials or other Bot/host secrets. */
+function ttadkHelpProbeEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const source = env ?? process.env;
+  const out: NodeJS.ProcessEnv = {};
+  const path = source.PATH ?? (source as NodeJS.ProcessEnv & { Path?: string }).Path;
+  if (path !== undefined) out.PATH = path;
+  for (const key of ['PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR']) {
+    const actual = Object.keys(source).find(candidate => candidate.toUpperCase() === key);
+    if (actual && source[actual] !== undefined) out[actual] = source[actual];
   }
+  return out;
 }
 
-/**
- * Resolve whether a synchronous TTADK launch/resume surface should emit
- * `--default-model`: only when the wrapper is a model-accepting TTADK command,
- * no explicit model is configured, and the target binary advertises the flag.
- */
-export function ttadkSupportsDefaultModelForWrapperSync(
+/** Resolve the model-less launch/resume decision without blocking the event
+ * loop. Explicit models and subcommands without managed models never probe. */
+export async function probeTtadkDefaultModelFlag(
   wrapperCli: string | undefined,
   model: string | undefined,
   env?: NodeJS.ProcessEnv,
-): boolean {
-  if (!wrapperCli || !isTtadkWrapper(wrapperCli) || !ttadkAcceptsModel(wrapperCli) || (model ?? '').trim()) {
+  probe: typeof detectTtadkSupportsDefaultModel = detectTtadkSupportsDefaultModel,
+): Promise<boolean> {
+  try {
+    if (!ttadkAcceptsModel(wrapperCli) || (model ?? '').trim()) return false;
+    const bin = wrapperCli ? parseWrapperCli(wrapperCli)[0] : undefined;
+    return await probe(bin || 'ttadk', ttadkHelpProbeEnv(env));
+  } catch {
     return false;
   }
-  const bin = parseWrapperCli(wrapperCli)[0] ?? 'ttadk';
-  return detectTtadkSupportsDefaultModelSync(bin, env);
 }
 
 export function resetTtadkDefaultModelSupportCache(): void {

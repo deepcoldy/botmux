@@ -5093,7 +5093,7 @@ export function BotAgentSection(props: {
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
     setSkillValue(skillInjectionResolved(bot));
-    ttadkAutoDefaultRef.current = null;
+    ttadkAutoDefaultOwnerRef.current = null;
   }, [
     bot.agentSelectionKey,
     bot.cliId,
@@ -5134,12 +5134,11 @@ export function BotAgentSection(props: {
   // response resolves first); every probe captures its generation and its
   // .then/.finally only apply while it is still current.
   const catalogGenerationRef = useRef(0);
-  // Holds the exact value currently auto-filled for a TTADK selection (first the
-  // static placeholder, then any live defaultModel that replaced it), or null
-  // for saved/manual edits so switching CLIs can clean up or re-seed safely.
-  const ttadkAutoDefaultRef = useRef<string | null>(null);
+  // CLI key that owns the current auto-filled TTADK default. Only an actual
+  // automatic fill sets this; saved, cloned and manually edited values are unowned.
+  const ttadkAutoDefaultOwnerRef = useRef<string | null>(null);
   const updateModel = (next: string) => {
-    ttadkAutoDefaultRef.current = null;
+    ttadkAutoDefaultOwnerRef.current = null;
     setModel(next);
   };
   useEffect(() => {
@@ -5174,15 +5173,10 @@ export function BotAgentSection(props: {
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
-          const expectedAuto = ttadkAutoDefaultRef.current;
           if (option?.gateway === 'ttadk' && option.acceptsModel !== false
-            && result?.source === 'live' && result.defaultModel && expectedAuto !== null) {
+            && result?.source === 'live' && result.defaultModel && ttadkAutoDefaultOwnerRef.current === cliKey) {
             const liveDefault = result.defaultModel;
-            setModel(current => {
-              if (current.trim() !== expectedAuto.trim()) return current;
-              ttadkAutoDefaultRef.current = liveDefault;
-              return liveDefault;
-            });
+            setModel(current => ttadkAutoDefaultOwnerRef.current === cliKey ? liveDefault : current);
           }
           // Resolve only from the response for this exact runtime, not from
           // the previous CLI's catalog while a replacement probe is loading.
@@ -5264,28 +5258,24 @@ export function BotAgentSection(props: {
     const nextOption = selectedCliOption(cliState.options, nextKey);
     const isTtadk = nextOption?.gateway === 'ttadk';
     const acceptsModel = isTtadk && nextOption.acceptsModel !== false;
-    const autoValue = ttadkAutoDefaultRef.current;
-    const cliChanged = nextKey !== previousKey;
     if (isTtadk && !acceptsModel) {
-      ttadkAutoDefaultRef.current = null;
+      ttadkAutoDefaultOwnerRef.current = null;
       setModel('');
     } else if (acceptsModel) {
-      setModel(current => {
-        const trimmed = current.trim();
-        const ownsAuto = autoValue !== null && trimmed === autoValue.trim();
-        if (!trimmed || (ownsAuto && cliChanged)) {
-          ttadkAutoDefaultRef.current = cliState.ttadkModelDefault;
-          return cliState.ttadkModelDefault;
-        }
-        return current;
-      });
+      const hadAutoDefault = ttadkAutoDefaultOwnerRef.current !== null;
+      if (hadAutoDefault && nextKey !== previousKey) {
+        // Transfer ownership to the new tool: its static placeholder is only a
+        // seed until that tool's own live catalogue answers.
+        ttadkAutoDefaultOwnerRef.current = nextKey;
+        setModel(cliState.ttadkModelDefault);
+      } else if (!model.trim()) {
+        ttadkAutoDefaultOwnerRef.current = nextKey;
+        setModel(cliState.ttadkModelDefault);
+      }
     } else {
-      ttadkAutoDefaultRef.current = null;
-      setModel(current => {
-        const trimmed = current.trim();
-        const ownsAuto = autoValue !== null && trimmed === autoValue.trim();
-        return (ownsAuto || trimmed === cliState.ttadkModelDefault) ? '' : current;
-      });
+      const hadAutoDefault = ttadkAutoDefaultOwnerRef.current !== null;
+      ttadkAutoDefaultOwnerRef.current = null;
+      if (hadAutoDefault) setModel('');
     }
     if (!isBackendVariantCliId(selectedAgentCliId(nextKey))) {
       setModelBackendVariant('');

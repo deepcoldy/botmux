@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localCliCommandForSession, localTerminalCapable, terminalLaunchArgs } from '../src/core/local-terminal-opener.js';
-import { resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
+import { probeTtadkDefaultModelFlag, resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 
@@ -171,6 +171,35 @@ describe('localCliCommandForSession', () => {
       expect(result.executable).toBe('sh');
       expect(result.command).toContain('exec sh resume codex-native-session');
     }
+  });
+
+  it('uses the probed default-model flag for TTADK resume and fresh launch commands', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-local-ttadk-'));
+    try {
+      writeFileSync(join(dir, 'ttadk'), '#!/bin/sh\nexit 0\n');
+      chmodSync(join(dir, 'ttadk'), 0o755);
+      process.env.PATH = originalPath ? `${dir}:${originalPath}` : dir;
+      const base = session({
+        session: {
+          ...session().session,
+          cliId: 'codex', cliPathOverride: undefined, cliSessionId: 'codex-native-session', wrapperCli: 'ttadk codex',
+        },
+      });
+
+      const resume = localCliCommandForSession(base, { ttadkUseDefaultModelFlag: true });
+      expect(resume.ok).toBe(true);
+      if (resume.ok) expect(resume.command).toContain('exec ttadk codex --default-model --skip-check resume codex-native-session');
+
+      const fresh = localCliCommandForSession(session({
+        session: { ...base.session, cliSessionId: undefined },
+      }), { ttadkUseDefaultModelFlag: true });
+      expect(fresh.ok).toBe(true);
+      if (fresh.ok) {
+        expect(fresh.mode).toBe('launch');
+        expect(fresh.command).toContain("exec 'ttadk' 'codex' '--default-model' '--skip-check'");
+        expect(fresh.command).not.toContain('-m glm-5.1');
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('decorates TraeX resume commands with Forge launch mode', () => {
@@ -432,7 +461,7 @@ describe.skipIf(process.platform !== 'linux')('localTerminalCapable (linux)', ()
 describe('localCliCommandForSession TTADK --default-model', () => {
   afterEach(resetTtadkDefaultModelSupportCache);
 
-  it('uses --default-model for both resume and fresh launch when model is unset and ttadk supports it', () => {
+  it('uses --default-model for both resume and fresh launch when model is unset and ttadk supports it', async () => {
     const modernDir = mkdtempSync(join(tmpdir(), 'local-open-ttadk-modern-'));
     const legacyDir = mkdtempSync(join(tmpdir(), 'local-open-ttadk-legacy-'));
     try {
@@ -445,7 +474,7 @@ describe('localCliCommandForSession TTADK --default-model', () => {
 
       const modernResume = localCliCommandForSession(session({
         session: { ...session().session, wrapperCli: `${modernTtadk} codex` },
-      }));
+      }), { ttadkUseDefaultModelFlag: await probeTtadkDefaultModelFlag(`${modernTtadk} codex`, undefined, process.env) });
       expect(modernResume.ok).toBe(true);
       if (!modernResume.ok) throw new Error(modernResume.error);
       expect(modernResume.mode).toBe('resume');
@@ -454,7 +483,7 @@ describe('localCliCommandForSession TTADK --default-model', () => {
 
       const modernFresh = localCliCommandForSession(session({
         session: { ...session().session, cliSessionId: undefined, wrapperCli: `${modernTtadk} codex` },
-      }));
+      }), { ttadkUseDefaultModelFlag: await probeTtadkDefaultModelFlag(`${modernTtadk} codex`, undefined, process.env) });
       expect(modernFresh.ok).toBe(true);
       if (!modernFresh.ok) throw new Error(modernFresh.error);
       expect(modernFresh.mode).toBe('launch');
@@ -463,7 +492,7 @@ describe('localCliCommandForSession TTADK --default-model', () => {
 
       const legacyResume = localCliCommandForSession(session({
         session: { ...session().session, wrapperCli: `${legacyTtadk} codex` },
-      }));
+      }), { ttadkUseDefaultModelFlag: await probeTtadkDefaultModelFlag(`${legacyTtadk} codex`, undefined, process.env) });
       expect(legacyResume.ok).toBe(true);
       if (!legacyResume.ok) throw new Error(legacyResume.error);
       expect(legacyResume.command).toContain(`${legacyTtadk} codex -m glm-5.1 --skip-check resume codex-native-session`);
