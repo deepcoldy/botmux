@@ -52,7 +52,10 @@ export async function registerSelfFromCredFile(): Promise<void> {
     if (hosted && !process.env.BOTMUX_SEND_RELAY?.trim()) {
       throw new Error('托管凭据不可用：当前环境缺少认证宿主 relay，请从具备 daemon 回路的会话重试');
     }
-    return;
+    // No usable live registry: bots.json may be filesystem-denied even when the
+    // BOTMUX_READ_ISOLATION hint is absent (minimal subprocess env). Fall through
+    // to the own-cred file below; the live-wins branch above already prevents a
+    // stale cred from resurrecting authority when the live registry IS readable.
   }
   // A current hosted pane uses only the authenticated host relay. In particular,
   // do not fall through to a stale direct file when its hosted rewrite failed.

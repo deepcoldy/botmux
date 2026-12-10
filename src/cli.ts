@@ -11677,11 +11677,14 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
   const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
   const sd = process.env.SESSION_DATA_DIR?.trim();
-  const isolated = underReadIsolation();
-  const cred = isolated && appId && sd
+  // Read the own cred file whenever it is addressed: isolation may be enforced
+  // by the filesystem (bots.json denied) without the BOTMUX_READ_ISOLATION hint
+  // reaching a minimal subprocess env. The live-registry-wins rule lives in
+  // registerSelfFromCredFile; here the cred only decides direct vs host relay.
+  const cred = appId && sd
     ? readSendCredJsonWithRetry(sendCredFilePath(sd, appId))
     : undefined;
-  const hostedCredential = isolated && (process.env.BOTMUX_LARK_HOSTED === '1' || cred?.larkHosted === true);
+  const hostedCredential = process.env.BOTMUX_LARK_HOSTED === '1' || cred?.larkHosted === true;
   if (!relayDir) {
     if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
     return;
