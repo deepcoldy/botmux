@@ -84,32 +84,79 @@ describe('dashboard version status store', () => {
     expect(second.error).toBe('bad gateway');
   });
 
-  it('lets the newest request own the snapshot and settles every overlapping waiter', async () => {
+  it('resolves an earlier successful read even when a newer request hangs (P2-1)', async () => {
+    // 旧的「最新代统一扇出」会让已成功的旧调用被一直挂起的新请求接管；设置页
+    // 更新收尾 await refresh() 时会因此卡在 busy、进不了重启确认。
     let releaseFirst: () => void = () => {};
-    const firstHeld = new Promise<Response>(resolve => { releaseFirst = () => resolve(jsonResponse(validStatus({ current: '3.59.0' }))); });
+    const firstHeld = new Promise<Response>(resolve => {
+      releaseFirst = () => resolve(jsonResponse(validStatus({ current: '3.59.0' })));
+    });
+    let releaseSecond: () => void = () => {};
+    const secondHeld = new Promise<Response>(resolve => {
+      releaseSecond = () => resolve(jsonResponse(validStatus({ current: '3.60.0' })));
+    });
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => firstHeld)
+      .mockImplementationOnce(() => secondHeld);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = dashboardVersionStatus.refresh();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const second = dashboardVersionStatus.refresh();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    releaseFirst(); // 旧请求先成功，但它已不是最新代
+    const firstOutcome = await Promise.race([
+      first.then(value => ({ kind: 'resolved' as const, value })),
+      new Promise<{ kind: 'hung' }>(resolve => setTimeout(() => resolve({ kind: 'hung' }), 1000)),
+    ]);
+    expect(firstOutcome.kind).toBe('resolved');
+    if (firstOutcome.kind === 'resolved') expect(firstOutcome.value).toBe(true);
+
+    // 新请求仍挂起：其调用方自然继续等待自己的结果，不影响已结束的旧调用。
+    const secondRace = await Promise.race([
+      second.then(v => `resolved:${v}`),
+      new Promise<string>(resolve => setTimeout(() => resolve('pending'), 300)),
+    ]);
+    expect(secondRace).toBe('pending');
+
+    releaseSecond();
+    await expect(second).resolves.toBe(true);
+  });
+
+  it('keeps the newest snapshot when a stale response is processed late', async () => {
+    let releaseFirst: () => void = () => {};
+    let firstJsonConsumed: () => void = () => {};
+    const firstJson = new Promise<void>(resolve => { firstJsonConsumed = resolve; });
+    const firstHeld = new Promise<Response>(resolve => {
+      releaseFirst = () => {
+        const response = jsonResponse(validStatus({ current: '3.59.0' }));
+        const originalJson = response.json.bind(response);
+        response.json = async () => {
+          const body = await originalJson();
+          firstJsonConsumed();
+          return body;
+        };
+        resolve(response);
+      };
+    });
     const fetchMock = vi.fn()
       .mockImplementationOnce(() => firstHeld)
       .mockImplementationOnce(async () => jsonResponse(validStatus({ current: '3.60.0' })));
     vi.stubGlobal('fetch', fetchMock);
 
-    const firstWaiter = dashboardVersionStatus.refresh();
-    // 确保第一个请求已发出后再发第二个。
+    const first = dashboardVersionStatus.refresh();
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    const secondWaiter = dashboardVersionStatus.refresh();
+    const second = dashboardVersionStatus.refresh();
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-
-    const results = await Promise.all([
-      Promise.race([firstWaiter.then(v => v), new Promise<null>(r => setTimeout(() => r(null), 1000))]),
-      Promise.race([secondWaiter.then(v => v), new Promise<null>(r => setTimeout(() => r(null), 1000))]),
-    ]);
-    // 最新代结算时统一扇出：两个等待者都拿到最新代的结果。
-    expect(results).toEqual([true, true]);
+    await expect(second).resolves.toBe(true);
     expect(dashboardVersionStatus.getSnapshot().status?.current).toBe('3.60.0');
 
     releaseFirst();
-    // 过期响应晚到不得回写。
-    await vi.waitFor(() => {
-      expect(dashboardVersionStatus.getSnapshot().status?.current).toBe('3.60.0');
-    });
+    await firstJson; // 等旧响应体被消费
+    await expect(first).resolves.toBe(true);
+    // 再排空 read() 里 json() 之后到提交守卫之间的微任务，确保旧读真正走到守卫。
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(dashboardVersionStatus.getSnapshot().status?.current).toBe('3.60.0');
   });
 });

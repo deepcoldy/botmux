@@ -769,6 +769,12 @@ function TopbarVersionControl(props: {
   };
 
   useEffect(() => {
+    // 共享版本状态被设置页或后台读取刷新时 current/latest 可能变化；若此刻本
+    // 弹层的更新/回滚仍在进行（POST 未结算或正在 observe/reconnect），这不是
+    // 动作结束信号，不能清空 in-flight、停轮询、回到 idle——否则进度环消失、
+    // 主按钮提前恢复而更新 POST 仍在跑。动作自身的收尾与 reconnect 负责状态
+    // 切换；只有没有进行中动作时才响应版本变化做整体重置。
+    if (actionInFlightRef.current) return;
     actionInFlightRef.current = false;
     observingRef.current = false;
     stopPollingRef.current?.();
@@ -1038,8 +1044,9 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        const statusOk = await props.onRefresh();
-        setRefreshFailed(!statusOk);
+        // 失败提示以共享快照为准（readFailed / versionLookupOk）；不能用本次
+        // promise 的成败直接置位——它可能已是被更新请求取代的旧代结果。
+        await props.onRefresh();
         return;
       }
       if (!result.restarted) {
@@ -1137,10 +1144,10 @@ function TopbarVersionControl(props: {
     setRefreshing(true);
     setRefreshFailed(false);
     try {
-      const statusOk = await props.onRefresh();
-      // 失败标志先于回滚列表读取落地：回滚列表有自己的加载/失败状态，不应让
-      // 它的慢响应推迟版本刷新的失败提示（R3 review 非阻断观察；该顺序 base 既有）。
-      setRefreshFailed(!statusOk);
+      // 只等本次读取结束以停止转圈；失败提示由共享快照（readFailed /
+      // versionLookupOk）派生。不能用本次 promise 的成败直接置位——本次可能
+      // 已是被更新请求取代的旧代，旧失败会短暂盖掉更新代的成功（P2-1 同源）。
+      await props.onRefresh();
       if (rollbackOpen) await loadRollbackVersions(true);
     } finally {
       setRefreshing(false);

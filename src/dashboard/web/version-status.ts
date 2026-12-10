@@ -17,7 +17,6 @@ class DashboardVersionStatus {
   private snapshot: VersionSnapshot = { status: null, error: null };
   private requestSeq = 0;
   private listeners = new Set<() => void>();
-  private waiters = new Set<(ok: boolean) => void>();
 
   getSnapshot = (): VersionSnapshot => this.snapshot;
 
@@ -26,16 +25,20 @@ class DashboardVersionStatus {
     return () => { this.listeners.delete(listener); };
   };
 
+  /**
+   * Runs one status read and resolves with its own outcome when that read
+   * settles. State writes are still generation-guarded (only the newest request
+   * commits a snapshot), but the promise is per-call: an earlier successful
+   * caller must not stay pending behind a newer request that never returns
+   * (the settings update-tail awaits this, so a hung later refresh would wedge
+   * its restart confirmation).
+   */
   refresh(force = false): Promise<boolean> {
     const seq = ++this.requestSeq;
-    // A newer request settles all waiting refreshes, even if a superseded
-    // request hangs. Older responses cannot overwrite either consumer.
-    const result = new Promise<boolean>(resolve => { this.waiters.add(resolve); });
-    void this.read(seq, force);
-    return result;
+    return this.read(seq, force);
   }
 
-  private async read(seq: number, force: boolean): Promise<void> {
+  private async read(seq: number, force: boolean): Promise<boolean> {
     let status: VersionData | null = null;
     let error: string | null = null;
     try {
@@ -53,27 +56,26 @@ class DashboardVersionStatus {
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
-    if (seq !== this.requestSeq) return;
-    this.snapshot = {
-      status: status ?? (this.snapshot.status ? {
-        ...this.snapshot.status, readFailed: true, updateSupported: false, rollbackSupported: false,
-      } : null),
-      error,
-    };
     const ok = status !== null && status.versionLookupOk !== false;
-    // 先结算等待者：UI 监听器（顶部渲染）即使抛错也不能把 refresh() 调用方永久
-    // 挂住。重构前 runBadgeCheck 的结算位于渲染 try/catch 之后仍会执行，这里
-    // 必须保住同一条保证。
-    for (const resolve of this.waiters) resolve(ok);
-    this.waiters.clear();
-    // 顶部与设置页共用本 store；单个监听器抛错不能阻断其它消费者的通知。
-    for (const listener of this.listeners) {
-      try {
-        listener();
-      } catch (error) {
-        console.error('botmux dashboard version status listener failed', error);
+    // A superseded response must not overwrite the newest snapshot, but its own
+    // caller still gets its result below.
+    if (seq === this.requestSeq) {
+      this.snapshot = {
+        status: status ?? (this.snapshot.status ? {
+          ...this.snapshot.status, readFailed: true, updateSupported: false, rollbackSupported: false,
+        } : null),
+        error,
+      };
+      // 单个监听器抛错不能阻断其它消费者（顶部与设置页共用本 store）。
+      for (const listener of this.listeners) {
+        try {
+          listener();
+        } catch (listenerError) {
+          console.error('botmux dashboard version status listener failed', listenerError);
+        }
       }
     }
+    return ok;
   }
 }
 

@@ -464,14 +464,15 @@ describe('recovering from an unreadable version response', () => {
     } finally { releaseImplicit(); await page.close(); }
   });
 
-  // R3 阻断回归（R3 review 6209498549）：三代交叠时接力不能只在各代自身
-  // 结算后串联——A（手动）先结算并挂到中间代 B 的承诺上，B 一直挂起，最新代
-  // C 已结算（成功/失败）也无法把结果传回 A。等待者必须在最新代结算时被直接
-  // 扇出转接，中间代挂起不能阻塞旧等待者；两条用例全程不放行 B。
+  // 三代交叠（P2-1 修订）：A（手动）先发出、B（周期中间代）挂起不放行、
+  // C（最新代）随后结算。每个 refresh() 只等自己的读取结束，因此 A 以 502
+  // 结算后手动按钮立即恢复，不会被一直挂起的 B 接管；但状态仍只由最新代提交，
+  // A 的旧失败不得盖掉快照。最终 C 的成败决定提示（旧的「最新代统一扇出」会让
+  // 已成功/已失败的旧调用被挂起的新请求无限卡住，见 P2-1）。
   it.each([
     ['C fails with HTTP 502', 'c-fail'],
     ['C succeeds with unchanged versions', 'c-success'],
-  ] as const)('relays the newest generation outcome past a hung middle generation (%s)', async (_label, cKind) => {
+  ] as const)('lets the newest generation decide the outcome past a hung middle generation (%s)', async (_label, cKind) => {
     const page = await browser.newPage();
     page.setDefaultTimeout(4000);
     const errors: string[] = [], writes: string[] = [];
@@ -529,11 +530,13 @@ describe('recovering from an unreadable version response', () => {
       await expect.poll(() => statusReads).toBe(2); // A 已发出并挂在 gateA
       await page.clock.fastForward(30 * 60_000 + 1000);
       await bSeen; // B 已发出并挂在 gateB
-      releaseA(); // A 以 502 结算：旧 R3 接力在此挂到 B 的 pending 承诺
+      releaseA(); // A 以 502 结算：它已是旧代，不提交快照，也不再接管等待者
       await expect.poll(settled).toBe(2); // 初始读取 + A 的非 2xx 响应已消费
-      // 前置断言：C 发出前手动刷新仍在进行（A 的消费方未结束）。
-      await expect.poll(async () => refreshBtn.isDisabled()).toBe(true);
-      expect(await refreshBtn.evaluate(el => el.classList.contains('is-refreshing'))).toBe(true);
+      // P2-1：A 自己的读取结束后手动刷新即结束（按钮恢复），不被仍挂起的 B
+      // 无限接管；旧代 A 的失败也不得提前弹出告警（状态仍停留在初始好快照）。
+      await expect.poll(async () => refreshBtn.isEnabled()).toBe(true);
+      expect(await refreshBtn.evaluate(el => el.classList.contains('is-refreshing'))).toBe(false);
+      expect(await page.locator('.dashboard-version-message[role=alert]').count()).toBe(0);
       await page.clock.fastForward(30 * 60_000 + 1000);
       await cSeen; // C 已到达路由并结算
       await expect.poll(settled).toBe(3); // C 的响应已消费
@@ -646,4 +649,77 @@ describe('recovering from an unreadable version response', () => {
       } finally { await page.close(); }
     },
   );
+
+  // P2-2 回归：顶部更新 POST 进行中时，设置页的状态读取经共享 store 把 latest
+  // 从 3.60.0 改成 3.61.0，不得触发顶部弹层的版本变化重置（清空 in-flight、
+  // 停轮询、回到 idle），否则进度环消失、主按钮提前恢复而更新 POST 仍未结算。
+  // 本 e2e 构建把 CSS 置空，长设置页里坐标点击会错位，因此设置页检查按钮用
+  // DOM click 触发（只发 click、不发 pointerdown，弹层不会被外部点击关闭）。
+  it('keeps an in-flight topbar update alive when settings refreshes a newer latest', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [];
+    let releaseRun = () => {};
+    const runHeld = new Promise<void>(resolve => { releaseRun = resolve; });
+    let runStarted = false;
+    let latest = '3.60.0';
+    const behind = {
+      ...status, current: '3.59.20', latest: '3.60.0', behind: true,
+      updateSupported: true, rollbackSupported: true, localDevInstall: false,
+      node: { ok: true, version: '22', required: '22' },
+    };
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const path = url.pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/__selfcheck') return route.fulfill({ contentType: 'text/plain; charset=utf-8', body: 'instance-p22' });
+        if (path === '/api/update/run' && request.method() === 'POST') {
+          runStarted = true;
+          await runHeld;
+          return route.fulfill({ json: { ok: true, oldVersion: '3.59.20', newVersion: '3.61.0', changed: true, restarted: true } });
+        }
+        if (path === '/api/update/status') {
+          return route.fulfill({ json: { ...behind, latest } });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      await card.locator('.update-version strong').waitFor();
+      await page.locator('.dashboard-version-chip').click();
+      const popover = page.locator('.dashboard-version-popover');
+      const primary = popover.locator('.dashboard-version-primary');
+      await primary.waitFor();
+      await primary.click();
+      await popover.locator('.dashboard-version-ring').waitFor();
+      await expect.poll(() => runStarted).toBe(true);
+      await expect.poll(() => primary.isDisabled()).toBe(true);
+
+      // 设置页检查更新：服务端 latest 变为 3.61.0，共享快照提交到两个消费者。
+      latest = '3.61.0';
+      await page.$eval('#settings-update [data-up=check]', (el) => (el as HTMLButtonElement).click());
+      await expect.poll(() => card.locator('.update-badge-new').first().textContent(), { timeout: 3000 }).toContain('3.61.0');
+      // 排空顶部版本变化 effect，确保重置逻辑有机会执行。
+      await page.evaluate(() => new Promise<void>(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve();
+        channel.port2.postMessage(0);
+      }));
+
+      // 守卫生效：进行中的更新 UI 未被版本变化重置（进度环仍在、主按钮仍禁用）。
+      await expect.poll(() => popover.locator('.dashboard-version-ring').count(), { timeout: 3000 }).toBe(1);
+      await expect.poll(() => popover.locator('.dashboard-version-primary').isDisabled()).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      releaseRun();
+      await page.close();
+    }
+  });
 });
