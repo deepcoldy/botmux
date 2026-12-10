@@ -2803,6 +2803,31 @@ it('#4810 R20: cross-line PARTIAL private labels continue across line boundaries
   expect(scrubTraceArtifactText('BEGIN PRIVATE NOTE migration')).toBe('BEGIN PRIVATE NOTE migration');
 });
 
+it('#4810 R21: same-line converging private BEGIN anchors to earliest pending start', () => {
+  // review 6278595705: a glued loose candidate followed on the SAME line by a
+  // second eligible bare BEGIN must redact the whole span from the earliest
+  // pending anchor, not from the second BEGIN (which left `LEAKME`).
+  const sameLine = 'XBEGIN PRIVATE KEY LEAKME BEGIN PRIVATE KEY';
+  const out = scrubTraceArtifactText(sameLine);
+  expect(out).not.toContain('LEAKME');
+  expect(out).not.toContain('PRIVATE KEY');
+
+  // With a closing dash run the earlier key itself is marker-closed and converges.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY LEAKME2 BEGIN PRIVATE KEY-----')).not.toContain('LEAKME2');
+
+  // The dense same-line repeated deferred BEGIN words stay prose (R13/R18 guard).
+  const dense = 'BEGIN '.repeat(16_000) + 'PRIVATE KEY' + ' '.repeat(120_000) + 'X';
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+
+  // A later-line overlap still anchors earliest.
+  const laterLine = ['XBEGIN PRIVATE KEY', 'FIRST-SECRET', 'BEGIN PRIVATE KEY-----'].join('\n');
+  expect(scrubTraceArtifactText(laterLine)).not.toContain('FIRST-SECRET');
+  // Pure prose controls remain.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

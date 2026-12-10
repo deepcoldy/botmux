@@ -707,12 +707,8 @@ function scrubPemBlocks(text: string): string {
   // several loose candidates followed by one END redact the whole span, and a
   // later canonical block cannot discard an earlier unconfirmed candidate.
   let idlePendingStart: number | null = null;
-  let idlePendingLine = -1;
-  const noteIdlePending = (start: number, line: number): void => {
-    if (idlePendingStart === null || start < idlePendingStart) {
-      idlePendingStart = start;
-      idlePendingLine = line;
-    }
+  const noteIdlePending = (start: number): void => {
+    if (idlePendingStart === null || start < idlePendingStart) idlePendingStart = start;
   };
   // One linear pass to index every >=3-dash run for O(log D) lead lookup.
   const dashRuns: Array<[number, number]> = [];
@@ -854,35 +850,30 @@ function scrubPemBlocks(text: string): string {
     }
 
     if (activeLabel === null) {
-      // Once an earliest loose BEGIN is pending, a later private END confirms it
-      // on any line; a new private BEGIN only counts as overlapping block
-      // evidence when it is on a LATER physical line. Repeated BEGIN keywords on
-      // the same dense prose line (e.g. `BEGIN BEGIN … PRIVATE KEY …`) are the
-      // same candidate and must not trigger an early convergence.
-      if (marker.privateKey && idlePendingStart !== null) {
-        const isEnd = marker.kind === 'END';
-        const laterLine = marker.lineIndex > idlePendingLine;
-        if (isEnd || laterLine) return failClosed(idlePendingStart);
+      // A private END confirms the earliest loose BEGIN on any line.
+      if (marker.kind === 'END' && marker.privateKey) {
+        if (idlePendingStart !== null) return failClosed(idlePendingStart);
+        continue; // orphan END with no pending candidate
       }
-      // A private END with no pending candidate is an orphan END.
-      if (marker.kind === 'END' && marker.privateKey) continue;
-      // A deferred loose private BEGIN is recorded, not acted on until a
-      // confirming END or a later block; prose with no END stays untouched.
+      // Deferred loose private BEGINs (non-eligible trailing/prose KEY, or the
+      // repeated same-line BEGIN words of a dense prose line such as
+      // `BEGIN BEGIN … PRIVATE KEY …`) are recorded, not converged; prose with
+      // no confirming END stays untouched.
       if (marker.deferred) {
-        noteIdlePending(marker.start, marker.lineIndex);
+        noteIdlePending(marker.start);
         continue;
       }
-      // A letter-glued keyword (`XBEGIN`, `BEGINX`, `BEGINNING`) is ordinary
-      // prose while idle when there is no marker-form evidence: record it too so
-      // a later matching END can confirm a real block. A closing dash run
-      // (`XBEGIN PRIVATE KEY-----`) is complete malformed block evidence and
-      // must fail closed immediately. Inside an active block the nested-BEGIN /
-      // non-canonical checks below converge regardless.
+      // A letter-glued keyword with no marker-form close is ordinary prose while
+      // idle (e.g. `XBEGIN PRIVATE KEY`); record it so a later END can confirm.
       if (marker.wordGlued && !marker.markerClosed) {
-        noteIdlePending(marker.start, marker.lineIndex);
+        noteIdlePending(marker.start);
         continue;
       }
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
+      // Any private BEGIN that actually converges (eligible bare non-canonical,
+      // or a canonical header) must anchor to the EARLIEST pending candidate so a
+      // same-line `… LEAKME BEGIN PRIVATE KEY` cannot leave the earlier span.
+      if (idlePendingStart !== null) return failClosed(idlePendingStart);
       if (!marker.canonical) return failClosed(marker.start); // malformed private header
       activeLabel = marker.label;
       activeBegin = marker.start;
