@@ -190,7 +190,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'super-agent',
     tab: 'sessions',
     tile: 'session-mode',
-    titleKey: 'botDefaults.sectionSuperAgent',
+    titleKey: 'botDefaults.conversationArchTitle',
     fieldKeys: [
       'botDefaults.superAgentRouterSessionMode',
       'botDefaults.superAgentRouterHomeChat',

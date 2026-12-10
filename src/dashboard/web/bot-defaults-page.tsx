@@ -11800,7 +11800,7 @@ function SessionModeSection(props: {
       <p className="bd-session-mode-intro">{tr('botDefaults.sessionModeIntro')}</p>
 
       {superAgentEligible ? (
-        <div className="bd-mode-group" id={botDefaultsSectionDomId('super-agent')}>
+        <div className="bd-mode-group" id="bd-super-agent-mode">
           <div className="bd-mode-group-head">
             <div className="bd-mode-group-heading">
               <h4 className="bd-mode-group-title">{tr('botDefaults.conversationArchTitle')}</h4>
