@@ -60,8 +60,7 @@ function root(bridge: WecomBridge): string {
 export function peerAccepted(this: WecomBridge, peerId: string, operation: WecomPeerOperation): boolean {
   try {
     const own = this.policy();
-    if (own.trustSameOwnerBots === false
-      || (operation === 'mention' && own.botToBotMention !== true)) {
+    if (own.trustSameOwnerBots === false || (operation === 'mention' && own.botToBotMention === false)) {
       return false;
     }
     const target = readLocalWecomConnection(peerId, root(this));
