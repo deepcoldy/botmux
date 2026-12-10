@@ -302,14 +302,54 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(parseNativeSubagents([
       spawn, activity("started", "call_1"), activity("interrupted", "interrupt-1"), activity("completed", "completed-1"),
     ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
-    // A late interacted after completion must not reopen the settled row.
+    // An interacted after completion whose call id does NOT anchor to a
+    // send_message/followup_task call is uncorrelated/late and must not reopen.
     expect(parseNativeSubagents([
       spawn, activity("started", "call_1"), activity("completed", "completed-1"), activity("interacted", "late-1"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+    // An interacted anchored to a spawn call id (not a message tool) also must not reopen.
+    expect(parseNativeSubagents([
+      spawn, activity("started", "call_1"), activity("completed", "completed-1"), activity("interacted", "call_1"),
     ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
     // A late interrupted notice must not downgrade a row the completed event settled.
     expect(parseNativeSubagents([
       spawn, activity("started", "call_1"), activity("completed", "completed-1"), activity("interrupted", "interrupt-2"),
     ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+  });
+
+  it("reopens a completed Codex subagent for a correlated followup_task second turn", () => {
+    const threadId = "019f7f6f-af03-75e1-a29a-53e31de58424";
+    const activity = (kind: string, id: string) => ({
+      type: "event_msg",
+      payload: { type: "item_completed", item: {
+        type: "SubAgentActivity", kind, id, agent_thread_id: threadId, agent_path: "/root/multi_turn",
+      } },
+    });
+    const call = (name: string, callId: string) => ({
+      type: "response_item",
+      payload: { type: "function_call", name, call_id: callId, arguments: JSON.stringify({ task: "next round" }) },
+    });
+    const spawn = {
+      type: "response_item",
+      payload: { type: "function_call", call_id: "c1", name: "spawn_agent",
+        arguments: JSON.stringify({ task_name: "multi_turn", message: "m" }) },
+    };
+
+    // Turn 1 completes; a followup_task (TriggerTurn) + its correlated Interacted
+    // starts turn 2: the row must leave done and show running again.
+    const firstTurn = [spawn, activity("started", "c1"), activity("completed", "subagent-completed-1")];
+    expect(parseNativeSubagents(firstTurn, "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+    const resumed = [...firstTurn, call("followup_task", "fu1"), activity("interacted", "fu1")];
+    expect(parseNativeSubagents(resumed, "codex")).toMatchObject([{ id: threadId, state: "running" }]);
+    // Turn 2 completes -> done again.
+    expect(parseNativeSubagents([...resumed, activity("completed", "subagent-completed-2")], "codex"))
+      .toMatchObject([{ id: threadId, state: "done" }]);
+    // Turn 2 interrupted -> closed (the followup reopen makes the interrupt reachable).
+    expect(parseNativeSubagents([...resumed, activity("interrupted", "interrupt-2")], "codex"))
+      .toMatchObject([{ id: threadId, state: "closed" }]);
+    // send_message drives the same reopen path.
+    expect(parseNativeSubagents([...firstTurn, call("send_message", "sm1"), activity("interacted", "sm1")], "codex"))
+      .toMatchObject([{ id: threadId, state: "running" }]);
   });
 
   it("replays an interrupted-resumed-completed Codex sequence across incremental appends", () => {
@@ -342,6 +382,42 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
 
     // Resume and finish in later appends; the cached incremental fold must reopen then settle.
     writeFileSync(rollout, `${activity("interacted", "resume-1")}\n${activity("completed", "completed-1")}\n`, { flag: "a" });
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
+  });
+
+  it("reopens a completed Codex row across incremental appends for a followup second turn", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "10");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abcdf2";
+    const threadId = "01234567-89ab-4def-8123-456789abcdf3";
+    const rollout = join(day, `rollout-2026-12-10T03-00-00-${cliSessionId}.jsonl`);
+    const activity = (kind: string, id: string) => JSON.stringify({
+      type: "event_msg",
+      payload: { type: "item_completed", item: {
+        type: "SubAgentActivity", kind, id, agent_thread_id: threadId, agent_path: "/root/followup",
+      } },
+    });
+    const line = (obj: unknown) => JSON.stringify(obj);
+    const spawn = line({ type: "response_item", payload: { type: "function_call", name: "spawn_agent", call_id: "c1",
+      arguments: JSON.stringify({ task_name: "followup", message: "m" }) } });
+    const followupCall = line({ type: "response_item", payload: { type: "function_call", name: "followup_task",
+      call_id: "fu1", arguments: JSON.stringify({ task: "next" }) } });
+    mkdirSync(day, { recursive: true });
+    writeFileSync(rollout, [
+      line({ type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } }),
+      spawn,
+      activity("started", "c1"),
+      activity("completed", "subagent-completed-1"),
+    ].join("\n") + "\n");
+    const session = { sessionId: "botmux-session-followup", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
+
+    // The follow-up call and its correlated Interacted arrive in a later append;
+    // the cached fold must remember the call id and reopen the completed row.
+    writeFileSync(rollout, `${followupCall}\n${activity("interacted", "fu1")}\n`, { flag: "a" });
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "running" }]);
+    writeFileSync(rollout, `${activity("completed", "subagent-completed-2")}\n`, { flag: "a" });
     expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
   });
 

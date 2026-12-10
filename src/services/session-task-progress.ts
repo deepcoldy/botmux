@@ -167,6 +167,9 @@ interface NativeSubagentFoldState {
   items: Map<string, SubagentRecord>;
   byAgentId: Map<string, SubagentRecord>;
   codexSpawnCalls: Map<string, SubagentRecord>;
+  /** call_ids of send_message/followup_task calls; an Interacted activity whose
+   *  itemId matches one is a genuine parent-triggered new turn (multi-round). */
+  codexMessageCalls: Set<string>;
   agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
 }
 
@@ -176,6 +179,7 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
     items: new Map(),
     byAgentId: new Map(),
     codexSpawnCalls: new Map(),
+    codexMessageCalls: new Set(),
     agyPendingLaunches: [],
   };
 }
@@ -332,12 +336,20 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       return;
     }
     if (activity?.kind === 'interacted') {
-      // send_message/followup_task resumes an interrupted agent; upstream treats
-      // AgentStatus::Interrupted as non-final and the next turn returns to Running.
-      // Reopen only a row the interrupt closed; ordinary interaction while running
-      // is a no-op, and a settled row must never be reopened by a late event.
+      // send_message/followup_task resumes or extends a subagent. Upstream treats
+      // Interrupted as non-final and a follow-up on an idle/completed agent
+      // triggers a brand-new turn. Reopen an interrupt-closed row unconditionally
+      // (the resume path), but only reopen a completed row when this activity's
+      // call id anchors to a real send_message/followup_task call — otherwise it
+      // is an uncorrelated/late notice and the settled result must stand.
       const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
-      if (item?.state === 'closed') item.state = 'running';
+      if (!item) return;
+      if (item.state === 'closed') {
+        item.state = 'running';
+      } else if (item.state === 'done'
+        && activity.itemId !== undefined && state.codexMessageCalls.has(activity.itemId)) {
+        item.state = 'running';
+      }
       return;
     }
     if (activity?.kind === 'completed' || activity?.kind === 'interrupted') {
@@ -378,6 +390,10 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
               : typeof args?.task_name === 'string' ? args.task_name.trim() : '';
         const target = state.byAgentId.get(targetId);
         if (target && target.state === 'running') target.state = 'done';
+      } else if ((name === 'send_message' || name === 'followup_task') && callId) {
+        // The matching Interacted activity carries this same call id; record it so
+        // a completed row can reopen only for a real parent-triggered new turn.
+        state.codexMessageCalls.add(callId);
       }
     } else if (payload.type === 'function_call_output') {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
