@@ -36,6 +36,11 @@ export function validateCodexConfigHome(cfg: CodexConfigHomeLaunch): string | un
   if (cfg.cliId !== 'codex') return undefined;
   const dir = normalizeCliConfigDir(cfg.cliConfigDir);
   if (!dir) return undefined;
+  // Embedded NUL/CR/LF cannot be carried through CODEX_HOME or a child env
+  // line protocol; fail the launch clearly instead of routing to a corrupt root.
+  if (/[\0\r\n]/.test(dir)) {
+    throw new Error('Codex cliConfigDir contains unsupported control characters');
+  }
   if (cfg.codexInstancePool || hasCompetingInstanceBinding(cfg.cliInstanceBinding) || cfg.codexAuthSync === 'isolated'
       || (cfg.sandbox && cfg.sandbox !== 'off') || cfg.readIsolation
       || cfg.wrapperCli || cfg.cliLaunchMode || cfg.existingAppServer

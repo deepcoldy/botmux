@@ -218,7 +218,11 @@ export function resolveSessionFrozenCodexHome(carrier?: FrozenCodexHomeCarrier):
   const rawDir = typeof carrier.cliConfigDir === 'string' ? carrier.cliConfigDir.trim() : '';
   const rawProfile = typeof carrier.codexProfileHome === 'string' ? carrier.codexProfileHome.trim() : '';
   const raw = rawDir || rawProfile;
-  if (!raw || raw.includes('\0')) return undefined;
+  // NUL/CR/LF cannot be safely carried in CODEX_HOME or a log line. A frozen
+  // dir containing an embedded newline is not a usable routing target: return
+  // undefined so callers keep the binding/default resolution instead of
+  // throwing and aborting the whole store migration over one malformed row.
+  if (!raw || /[\0\r\n]/.test(raw)) return undefined;
   if (!(raw.startsWith('/') || raw === '~' || raw.startsWith('~/'))) return undefined;
   return resolve(expandHomePath(raw));
 }

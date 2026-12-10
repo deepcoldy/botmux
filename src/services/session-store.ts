@@ -1957,12 +1957,44 @@ function loadForWrite(): void {
 }
 
 /** Migrate all recoverable rows before first admission/restore, not just active ones. */
+function logLegacyBindingSkip(session: Session, error: unknown): void {
+  // Never log the path itself: it may contain control characters or user data.
+  logger.warn(`Codex legacy binding migration skipped for session ${session.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** One malformed historical row must not veto repair of the whole store or
+ *  block every write / startup restore. The durable row is left untouched and
+ *  runtime resolution keeps failing safe via effectiveCodexInstanceBinding. */
+function safeRepairLegacyCodexBinding(session: Session) {
+  try {
+    return repairLegacyCodexInstanceBinding(session);
+  } catch (error) {
+    logLegacyBindingSkip(session, error);
+    return undefined;
+  }
+}
+
+function safeLegacyCodexBinding(session: Session, bot: NonNullable<ReturnType<typeof configuredCodexInstanceBot>>, botHome: string) {
+  try {
+    return legacyCodexInstanceBinding(session, bot, botHome);
+  } catch (error) {
+    logLegacyBindingSkip(session, error);
+    return undefined;
+  }
+}
+
+function rollbackMigrationTransaction(db: OwnSqliteStore['db']): void {
+  // BEGIN IMMEDIATE itself can fail with SQLITE_BUSY, in which case no
+  // transaction is active; an unconditional ROLLBACK would mask the real error.
+  try { db.exec('ROLLBACK'); } catch { /* no active transaction */ }
+}
+
 function migrateCodexInstanceBindings(): void {
   if (!sqliteBootstrapAllowed || !ownStore) return;
   const bot = configuredCodexInstanceBot(currentAppId);
   if (!bot?.codexInstancePool) {
     if (repairedLegacyCodexBindings) return;
-    if (!readOwnStoreAllRows(ownStore).some(([, row]) => repairLegacyCodexInstanceBinding(row))) {
+    if (!readOwnStoreAllRows(ownStore).some(([, row]) => safeRepairLegacyCodexBinding(row) !== undefined)) {
       repairedLegacyCodexBindings = true;
       return;
     }
@@ -1970,13 +2002,13 @@ function migrateCodexInstanceBindings(): void {
     ownStore.db.exec('BEGIN IMMEDIATE');
     try {
       for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
-        const binding = repairLegacyCodexInstanceBinding(durable);
+        const binding = safeRepairLegacyCodexBinding(durable);
         if (!binding) continue;
         repairs.push({ ...durable, cliInstanceBinding: binding });
       }
       for (const next of repairs) persistRow(next, { legacyCodexInstanceBindingRepair: true });
       ownStore.db.exec('COMMIT');
-    } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
+    } catch (error) { rollbackMigrationTransaction(ownStore.db); throw error; }
     repairedLegacyCodexBindings = true;
     for (const next of repairs) {
       const cached = sessions.get(next.sessionId);
@@ -1991,7 +2023,7 @@ function migrateCodexInstanceBindings(): void {
   ownStore.db.exec('BEGIN IMMEDIATE');
   try {
    for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
-    const binding = legacyCodexInstanceBinding(durable, bot, botHomePath(dirname(config.session.dataDir), bot.larkAppId));
+    const binding = safeLegacyCodexBinding(durable, bot, botHomePath(dirname(config.session.dataDir), bot.larkAppId));
     if (!binding) continue;
     const cliId = durable.cliId ?? bot.cliId;
     const next: Session = { ...durable, cliInstanceBinding: binding, cliId, agentFrozen: true,
@@ -2004,7 +2036,7 @@ function migrateCodexInstanceBindings(): void {
    }
     for (const next of changes) persistRow(next, { legacyCodexInstanceBindingRepair: true });
     ownStore.db.exec('COMMIT');
-  } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
+  } catch (error) { rollbackMigrationTransaction(ownStore.db); throw error; }
   migratedCodexInstanceConfig = configKey;
   repairedLegacyCodexBindings = true;
   for (const next of changes) {

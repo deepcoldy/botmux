@@ -12,6 +12,7 @@ import {
   legacyCodexInstanceBinding,
   newSessionCodexInstanceState,
   normalizeCodexInstancePool,
+  resolveSessionFrozenCodexHome,
   selectWeightedCodexInstance,
   validateCodexGoalHome,
   validateCodexInstanceHome,
@@ -757,5 +758,74 @@ describe('A4/A5: actual durable session store', () => {
     expect(resolveSessionTranscriptPath({
       cliId: 'codex', sessionId: explicitRow.sessionId, cliSessionId, larkAppId: 'other-app', fresh: true,
     })).toBeNull();
+  });
+
+  it('keeps one malformed CR/LF frozen-home row from aborting the whole migration or blocking writes', () => {
+    // Embedded CR/LF is accepted by normalizeCliConfigDir but is unsafe in
+    // CODEX_HOME; the frozen-home resolver must refuse it rather than throw.
+    expect(resolveSessionFrozenCodexHome({ cliConfigDir: '/data/bad\nLF-home' })).toBeUndefined();
+    expect(resolveSessionFrozenCodexHome({ cliConfigDir: '/data/bad\rCR-home' })).toBeUndefined();
+
+    sessionStore.init('acceptance-app');
+    const defaultHome = join(homedir(), '.codex');
+    const healthyHome = join(root, 'healthy-frozen');
+    const malformedHome = join(root, 'bad\nLF-home');
+
+    const healthy = create('other');
+    healthy.cliId = 'codex';
+    healthy.larkAppId = 'acceptance-app';
+    healthy.cliConfigDir = healthyHome;
+    healthy.agentFrozen = true;
+    healthy.cliInstanceBinding = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+      codexHome: defaultHome, authMode: 'isolated',
+    };
+    sessionStore.updateSession(healthy);
+
+    const malformed = create('other');
+    malformed.cliId = 'codex';
+    malformed.larkAppId = 'acceptance-app';
+    malformed.cliConfigDir = malformedHome;
+    malformed.agentFrozen = true;
+    malformed.cliInstanceBinding = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+      codexHome: defaultHome, authMode: 'isolated',
+    };
+    sessionStore.updateSession(malformed);
+
+    // Re-init with NO pool: the repair-only branch must isolate the bad row
+    // instead of throwing on every load and wedging all writes/startup.
+    sessionStore.init('acceptance-app');
+    expect(() => sessionStore.listSessionsStrict()).not.toThrow();
+    const afterNoPool = sessionStore.listSessionsStrict();
+    expect(afterNoPool.find(r => r.sessionId === healthy.sessionId)?.cliInstanceBinding?.codexHome).toBe(healthyHome);
+    const badAfter = afterNoPool.find(r => r.sessionId === malformed.sessionId)!;
+    expect(badAfter.cliConfigDir).toBe(malformedHome);
+    expect(badAfter.cliInstanceBinding?.codexHome).toBe(defaultHome);
+    expect(badAfter.cliInstanceBinding?.authMode).toBe('isolated');
+
+    // Writes stay available after the bad row.
+    expect(() => sessionStore.createSession('oc_acceptance', 'om_after_bad', 'after', 'group', 'thread', { source: 'other' })).not.toThrow();
+    const healthyCached = sessionStore.getSession(healthy.sessionId);
+    expect(healthyCached?.cliInstanceBinding?.codexHome).toBe(healthyHome);
+    expect(() => sessionStore.updateSession({ ...healthyCached!, model: 'keep-writing' })).not.toThrow();
+
+    // The pool branch isolates the same row too and still migrates healthy rows.
+    // A wrapperCli session with no binding makes legacyCodexInstanceBinding
+    // throw "home is ambiguous"; one such row must not abort the pool migration.
+    const ambiguous = create('other');
+    ambiguous.cliId = 'codex';
+    ambiguous.larkAppId = 'acceptance-app';
+    ambiguous.wrapperCli = '/usr/local/bin/codex-wrapper';
+    ambiguous.agentFrozen = true;
+    sessionStore.updateSession(ambiguous);
+
+    registerCodexInstanceBot({ ...bot(), codexAuthSync: 'isolated' } as BotConfig);
+    sessionStore.init('acceptance-app');
+    expect(() => sessionStore.listSessionsStrict()).not.toThrow();
+    const afterPool = sessionStore.listSessionsStrict();
+    expect(afterPool.find(r => r.sessionId === malformed.sessionId)?.cliInstanceBinding?.codexHome).toBe(defaultHome);
+    expect(afterPool.find(r => r.sessionId === healthy.sessionId)?.cliInstanceBinding?.codexHome).toBe(healthyHome);
+    expect(afterPool.find(r => r.sessionId === ambiguous.sessionId)?.cliInstanceBinding).toBeUndefined();
   });
 });

@@ -1,5 +1,5 @@
 import { buildEffectiveChildEnv } from '../adapters/backend/mojo-types.js';
-import { applyCodexInstanceEnv, type SessionCliInstanceBindingV1 } from './codex-instance-pool.js';
+import { applyCodexInstanceEnv, resolveSessionFrozenCodexHome, type SessionCliInstanceBindingV1 } from './codex-instance-pool.js';
 
 /**
  * Environment for the worker's launch-time `codex debug models`, assembled the
@@ -16,13 +16,18 @@ export function codexLaunchCatalogEnv(input: {
 }): NodeJS.ProcessEnv {
   const env = buildEffectiveChildEnv({ base: input.base, botEnv: input.botEnv });
   if (input.isolatedCodexHome) env.CODEX_HOME = input.isolatedCodexHome;
+  // Re-resolve through the same gate so an embedded CR/LF in a corrupted frozen
+  // dir can never be written straight into CODEX_HOME here.
+  const safeFrozenHome = input.frozenCodexHome
+    ? resolveSessionFrozenCodexHome({ cliConfigDir: input.frozenCodexHome })
+    : undefined;
   applyCodexInstanceEnv(
     env,
     input.instanceBinding,
-    input.frozenCodexHome ? { cliConfigDir: input.frozenCodexHome } : undefined,
+    safeFrozenHome ? { cliConfigDir: safeFrozenHome } : undefined,
   );
-  if (input.frozenCodexHome && (!input.instanceBinding || input.instanceBinding.source === 'legacy')) {
-    env.CODEX_HOME = input.frozenCodexHome;
+  if (safeFrozenHome && (!input.instanceBinding || input.instanceBinding.source === 'legacy')) {
+    env.CODEX_HOME = safeFrozenHome;
   }
   return env;
 }

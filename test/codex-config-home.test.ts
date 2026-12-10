@@ -81,6 +81,23 @@ describe('managed Codex config directory', () => {
     }
   });
 
+  it('rejects embedded CR/LF control characters in a frozen cliConfigDir and never puts them in catalog CODEX_HOME', () => {
+    expect(() => validateCodexConfigHome({ cliId: 'codex', cliConfigDir: '/data/bad\nLF-home' })).toThrow(/control characters/);
+    expect(() => validateCodexConfigHome({ cliId: 'codex', cliConfigDir: '/data/bad\rCR-home' })).toThrow(/control characters/);
+
+    const staleLegacy: SessionCliInstanceBindingV1 = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: join(homedir(), '.codex'), authMode: 'global',
+    };
+    const catalogEnv = codexLaunchCatalogEnv({
+      base: {},
+      botEnv: {},
+      instanceBinding: staleLegacy,
+      frozenCodexHome: '/data/bad\nLF-home',
+    });
+    expect(catalogEnv.CODEX_HOME).toBe(staleLegacy.codexHome);
+    expect(catalogEnv.CODEX_HOME).not.toContain('\n');
+  });
+
   it('keeps frozenCodexHome in codexLaunchCatalogEnv over a stale legacy binding, while explicit bindings still win', () => {
     const staleLegacy: SessionCliInstanceBindingV1 = {
       version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: join(homedir(), '.codex'), authMode: 'global',
