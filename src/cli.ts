@@ -9747,6 +9747,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               为本轮发起人生成飞书授权链接，返回 JSON；单聊由 Agent 发给用户，群聊由 botmux 私聊发起人
   auth wait --request-id <id> [--json]
               等待当前授权请求就绪，最多 5 分钟；成功后可重试原操作
+  auth check --scope "<scope1 scope2,...>" [--json]
+              只读检查本轮发起人对本应用的飞书权限是否已就绪；不发起授权，退出码 0=就绪、1=缺失或无法核验
   mojo-containment list|revoke
               查看 / 显式撤销无法自证静止的 mojo containment handle（设备隔离
               blocker 的可审计操作员出口；revoke 需 --yes，存活证据需 --force）
@@ -18986,7 +18988,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
       const unattendedRequest = parsed.command === 'request' && parsed.unattended === true;
       const authBody = {
         ...(provider ? { provider, ...(tenant ? { tenant } : {}), ...(unattendedRequest ? { unattended: true } : {}) }
-          : parsed.command === 'request'
+          : parsed.command === 'request' || parsed.command === 'check'
             ? { scopes: parsed.scopes, ...(parsed.allowUnknown ? { allowUnknown: true } : {}) }
             : { requestId: parsed.requestId }),
         // The speaker this call acts for (see BOTMUX_AS); the daemon accepts only a speaker of the current turn.
@@ -18994,14 +18996,15 @@ async function cmdAuth(rest: string[]): Promise<void> {
       };
       // A request may start a device login, or ask the platform to send a card, before it answers.
       const requestTimeout = Math.min(parsed.command === 'request' ? PROVIDER_AUTH_REQUEST_CLIENT_TIMEOUT_MS : 10_000, Math.max(1, remaining));
-      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`;
+      const authSuffix = parsed.command === 'wait' ? 'status' : parsed.command === 'check' ? 'check' : 'request';
+      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${authSuffix}`;
       const response = toolBinding
         ? await loopbackFetch(`http://127.0.0.1:${toolBinding.ipcPort}${authPath}`, {
           method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': toolBinding.accessKey },
           body: JSON.stringify(authBody), signal: AbortSignal.timeout(requestTimeout),
         })
         : await postCurrentSessionDaemonRoute({
-          path: `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`,
+          path: authPath,
           sessionId: sid,
           larkAppId,
           ...(claim ? { originClaim: claim } : {}),
@@ -19031,7 +19034,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
         continue;
       }
       console.log(JSON.stringify(body));
-      if (!response.ok || body.ok !== true || parsed.command === 'wait' && body.status !== 'ready') {
+      if (!response.ok || body.ok !== true || ((parsed.command === 'wait' || parsed.command === 'check') && body.status !== 'ready')) {
         process.exitCode = 1;
       }
       return;
