@@ -10,7 +10,7 @@ const h = {
   jobs: new Map<string, WorktreeCleanupJob>(),
   remove: vi.fn(async () => {}),
   lock: vi.fn(async (_dir: string, fn: () => Promise<unknown>) => fn()),
-  safety: new Map<string, { dirty?: boolean; ahead?: number }>(),
+  safety: new Map<string, { dirty?: boolean; ahead?: number; aheadKnown?: boolean; omitAheadKnown?: boolean }>(),
 };
 vi.mock('node:fs', () => ({ existsSync: (dir: string) => dir !== '/gone' }));
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '/data' } } }));
@@ -30,6 +30,7 @@ vi.mock('../src/services/git-worktree.js', () => ({
       ignoredCount: 0,
       ignoredFiles: [],
       ahead: patch?.ahead ?? 0,
+      ...(patch?.omitAheadKnown ? {} : { aheadKnown: patch?.aheadKnown ?? true }),
       unpushedCommits: patch?.ahead ? ['abc123 local'] : [],
       fingerprint: h.fingerprint,
     };
@@ -152,6 +153,24 @@ describe('cleanupDismissWorktrees', () => {
         { dir: '/wt/a', reason: 'dirty' },
         { dir: '/wt/b', reason: 'unpushed' },
       ],
+    });
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when Git cannot establish a publication baseline', async () => {
+    h.safety.set('/wt/a', { aheadKnown: false });
+    expect(await cleanupDismissWorktrees(['/wt/a'])).toEqual({
+      worktreesRemoved: [],
+      worktreesSkipped: [{ dir: '/wt/a', reason: 'unpushed_unknown' }],
+    });
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+
+  it('does not interpret a missing aheadKnown field as proof of a clean publication state', async () => {
+    h.safety.set('/wt/a', { omitAheadKnown: true });
+    expect(await cleanupDismissWorktrees(['/wt/a'])).toEqual({
+      worktreesRemoved: [],
+      worktreesSkipped: [{ dir: '/wt/a', reason: 'unpushed_unknown' }],
     });
     expect(h.remove).not.toHaveBeenCalled();
   });

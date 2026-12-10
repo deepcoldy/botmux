@@ -35,6 +35,7 @@ type CheckedWorktreeRemoval =
   | { status: 'busy'; dir: string; activeCount: number }
   | { status: 'dirty'; dir: string }
   | { status: 'unpushed'; dir: string }
+  | { status: 'unpushed_unknown'; dir: string }
   | { status: 'dirty_and_unpushed'; dir: string }
   | { status: 'failed'; dir: string; error: string };
 
@@ -63,6 +64,7 @@ async function removeCheckedWorktree(
         if (safety.dirty && safety.ahead > 0) return { status: 'dirty_and_unpushed', dir };
         if (safety.dirty) return { status: 'dirty', dir };
         if (safety.ahead > 0) return { status: 'unpushed', dir };
+        if (safety.aheadKnown !== true) return { status: 'unpushed_unknown', dir };
       }
       await removeRepoWorktree(main!, dir);
       if ('afterRemoved' in policy) policy.afterRemoved?.();
@@ -87,7 +89,7 @@ export async function runWorktreeCleanupJob(larkAppId: string, id: string): Prom
     expectedFingerprint: job.safetyFingerprint,
     afterRemoved: () => { deleteWorktreeCleanupJob(config.session.dataDir, job.id); },
   });
-  return outcome.status === 'dirty' || outcome.status === 'unpushed' || outcome.status === 'dirty_and_unpushed'
+  return outcome.status === 'dirty' || outcome.status === 'unpushed' || outcome.status === 'unpushed_unknown' || outcome.status === 'dirty_and_unpushed'
     ? { status: 'changed', dir: outcome.dir }
     : outcome;
 }
@@ -95,7 +97,7 @@ export async function runWorktreeCleanupJob(larkAppId: string, id: string): Prom
 export interface DismissWorktreeSkip {
   dir: string;
   reason: 'not_found' | 'not_a_worktree' | 'main_worktree' | 'identity_changed'
-    | 'busy' | 'dirty' | 'unpushed' | 'dirty_and_unpushed' | 'failed';
+    | 'busy' | 'dirty' | 'unpushed' | 'unpushed_unknown' | 'dirty_and_unpushed' | 'failed';
   activeCount?: number;
   error?: string;
 }

@@ -75,6 +75,9 @@ describe('chat deletion creation fence', () => {
     );
     expect(guard).toBeDefined();
     try {
+      // Close replay remains legal under the marker; only new-active transitions are fenced.
+      expect(() => store.closeSession(session.sessionId)).not.toThrow();
+      expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');
       expect(() => store.createSession('chat-resume', 'root-resume-other', 'ordinary blocked')).toThrow(ChatDeletionInProgressError);
       expect(() => store.reactivateClosedSession(session.sessionId)).toThrow(ChatDeletionInProgressError);
       expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');

@@ -574,7 +574,20 @@ export async function proveLocalBotOnlyChat(larkAppId: string, chatId: string): 
     const known = knownBotAppIds({ dataDir: config.session.dataDir, strict: true });
     known.add(larkAppId);
     const online = listOnlineDaemons(config.session.dataDir, { strict: true });
-    const localPeers = online.filter(daemon => daemon.larkAppId !== larkAppId && known.has(daemon.larkAppId));
+    const relevant = online.filter(daemon => daemon.larkAppId === larkAppId || known.has(daemon.larkAppId));
+    const descriptorsByApp = new Map<string, OnlineDaemonInfo[]>();
+    for (const daemon of relevant) {
+      const rows = descriptorsByApp.get(daemon.larkAppId) ?? [];
+      rows.push(daemon);
+      descriptorsByApp.set(daemon.larkAppId, rows);
+    }
+    // A stale alias or a second live daemon is not another Bot. More
+    // importantly, two different endpoints for one app make ownership and the
+    // later disband executor ambiguous, so never cherry-pick one descriptor.
+    if ([...descriptorsByApp.values()].some(rows => rows.length !== 1)) {
+      return { ok: false, reason: 'multi_bot_unverified' };
+    }
+    const localPeers = relevant.filter(daemon => daemon.larkAppId !== larkAppId);
     const ownMembership = await botInChat(larkAppId, chatId);
     if (ownMembership !== true) return { ok: false, reason: 'multi_bot_unverified' };
 
@@ -591,9 +604,12 @@ export async function proveLocalBotOnlyChat(larkAppId: string, chatId: string): 
         return undefined;
       }
     }));
-    const onlinePeers = verified.filter((daemon): daemon is OnlineDaemonInfo => !!daemon);
-    return onlinePeers.length + 1 === botCount
-      ? { ok: true, multiBot: true, onlinePeers }
+    const onlinePeers = new Map(
+      verified.filter((daemon): daemon is OnlineDaemonInfo => !!daemon)
+        .map(daemon => [daemon.larkAppId, daemon]),
+    );
+    return onlinePeers.size + 1 === botCount
+      ? { ok: true, multiBot: true, onlinePeers: [...onlinePeers.values()] }
       : { ok: false, reason: 'multi_bot_unverified' };
   } catch {
     return { ok: false, reason: 'multi_bot_unverified' };

@@ -17,8 +17,9 @@ import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon, type OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 import { getSessionGroup, removeSessionGroup } from '../services/session-groups-store.js';
 import { listSessionsStrict, findActiveSessionsByChatStrict } from '../services/session-store.js';
-import { disbandChat, probeChatGone, proveLocalBotOnlyChat, type LocalBotOnlyChatProof } from '../services/groups-store.js';
-import { clearPendingDismiss, mergePendingDismiss } from '../services/pending-dismiss-store.js';
+import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
+import { disbandChat, probeChatGone, probeChatRetained, proveLocalBotOnlyChat, type LocalBotOnlyChatProof } from '../services/groups-store.js';
+import { clearPendingDismiss, mergePendingDismiss, type PendingDismissRecord } from '../services/pending-dismiss-store.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -229,12 +230,16 @@ async function finishDismissal(args: {
   newlyClosed: number;
   ordinaryGroup?: true;
   ownership?: Extract<LocalBotOnlyChatProof, { ok: true }>;
+  registrationUnchanged?: () => boolean;
   afterDisbanded?: () => void;
 }): Promise<DismissResult> {
   const { request, targets, newlyClosed, ordinaryGroup } = args;
   const currentDirs = [...new Set(targets.map(workingDirOf).filter((dir): dir is string => !!dir))];
   const hostFields = request.trustedHost ? { cleanupWorkingDirs: currentDirs } : {};
+  const inventorySettled = () => chatInventory(request.larkAppId, request.chatId, request.activeSessions).size === 0
+    && (args.registrationUnchanged?.() ?? true);
   if (request.disbandChat === false) {
+    if (!inventorySettled()) return { status: 'changed' };
     return {
       status: 'closed', workingDirs: currentDirs, closedSessionCount: newlyClosed,
       ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
@@ -242,13 +247,33 @@ async function finishDismissal(args: {
   }
 
   const dataDir = request.dataDir ?? config.session.dataDir;
-  let pending;
+  // The durable marker, not a repeated inventory read, closes the async window
+  // through pending writes, membership revalidation and peer disband fallback.
+  // Any creator that committed before this fence is visible to inventorySettled;
+  // later create/resume/transfer writes fail at the session-store boundary.
+  const deletionGuard = acquireChatDeletionGuardSync(dataDir, request.chatId, inventorySettled);
+  if (!deletionGuard) return { status: 'changed' };
+  const abortGuard = (): boolean => {
+    try { deletionGuard.abort(); return true; }
+    catch (error) {
+      logger.warn(`[dismiss] cannot release deletion guard: ${error}`);
+      return false;
+    }
+  };
+  const failed = (error: string): DismissResult => ({
+    status: 'disband_failed', error,
+    workingDirs: pending.workingDirs, closedSessionCount: pending.closedSessionCount,
+    ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
+  });
+
+  let pending: PendingDismissRecord;
   try {
     pending = mergePendingDismiss(dataDir, request.chatId, currentDirs, newlyClosed);
   } catch (error) {
     logger.warn(`[dismiss] cannot persist retry context: ${error}`);
+    const released = abortGuard();
     return {
-      status: 'disband_failed', error: 'pending_store_unavailable',
+      status: 'disband_failed', error: released ? 'pending_store_unavailable' : 'deletion_guard_abort_failed',
       workingDirs: currentDirs, closedSessionCount: newlyClosed,
       ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
     };
@@ -258,27 +283,35 @@ async function finishDismissal(args: {
   if (ownership?.multiBot) {
     const fresh = await proveLocalBotOnlyChat(request.larkAppId, request.chatId);
     if (!fresh.ok) {
-      return {
-        status: 'disband_failed', error: fresh.reason,
-        workingDirs: pending.workingDirs, closedSessionCount: pending.closedSessionCount,
-        ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
-      };
+      const released = abortGuard();
+      return failed(released ? fresh.reason : 'deletion_guard_abort_failed');
     }
     ownership = fresh;
   }
-  const disbanded = await disbandWithLocalPeers(
+  let disbanded: { ok: true; larkAppId?: string } | { ok: false; error: string } = await disbandWithLocalPeers(
     request.larkAppId,
     request.chatId,
     ordinaryGroup ? ownership?.onlinePeers ?? [] : [],
   );
   if (!disbanded.ok) {
     logger.warn(`[dismiss] group deletion failed: ${disbanded.error}`);
-    return {
-      status: 'disband_failed', error: disbanded.error,
-      workingDirs: pending.workingDirs, closedSessionCount: pending.closedSessionCount,
-      ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
-    };
+    // A missing/negative ACK is not proof that the group survived. Preserve the
+    // marker on an unknown outcome; reopen admissions only on positive read-back
+    // that the chat was retained (or this Bot was merely removed from it).
+    const gone = await probeChatGone(request.larkAppId, request.chatId);
+    if (gone === 'disbanded') {
+      disbanded = { ok: true };
+    } else {
+      const retained = gone === 'bot_removed' || await probeChatRetained(request.larkAppId, request.chatId) === true;
+      if (retained) {
+        const released = abortGuard();
+        return failed(released ? disbanded.error : 'deletion_guard_abort_failed');
+      }
+      return failed(disbanded.error);
+    }
   }
+  try { deletionGuard.complete(); }
+  catch (error) { logger.warn(`[dismiss] cannot finalize deletion tombstone: ${error}`); }
   args.afterDisbanded?.();
   try {
     clearPendingDismiss(dataDir, request.chatId);
@@ -290,7 +323,7 @@ async function finishDismissal(args: {
   return {
     status: 'dismissed', workingDirs: pending.workingDirs, closedSessionCount: pending.closedSessionCount,
     ...hostFields,
-    ...(request.trustedHost ? { disbandedByAppId: disbanded.larkAppId } : {}),
+    ...(request.trustedHost && disbanded.larkAppId ? { disbandedByAppId: disbanded.larkAppId } : {}),
     ...(ordinaryGroup ? { ordinaryGroup } : {}),
   };
 }
@@ -328,7 +361,6 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
   }
   const closeOutcome = await closeAll(args.larkAppId, targets, args.botName, args.cardVisibility);
   if (closeOutcome.failure) return closeOutcome.failure;
-  if (chatInventory(args.larkAppId, args.chatId, args.activeSessions).size > 0) return { status: 'changed' };
   return await finishDismissal({
     request: args,
     targets,
@@ -342,8 +374,8 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
  * Validate the current group and explicit confirmation, close every local
  * bot's session in it, and only then disband it. The caller authenticates the
  * human operator first. The bot mutation gate prevents same-bot
- * admission/resume during this sequence; peer admissions are caught by the
- * post-teardown inventory instead.
+ * admission/resume during this sequence; the cross-daemon deletion fence
+ * prevents peer admissions from the final inventory check through disband.
  */
 export async function dismissSessionGroup(args: DismissRequest): Promise<DismissResult> {
   try {
@@ -394,13 +426,6 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
       if (!closed.ok) return { status: 'close_failed', detail: [closed.error, closed.taskId].filter(Boolean).join(' · ') };
       if (!closed.known) return { status: 'close_failed' };
       if (closed.outcome !== 'closed') return { status: 'residual', detail: describeCloseResidual(closed.residual) };
-      // Re-read after teardown so a new or foreign session is not abandoned.
-      if (chatInventory(args.larkAppId, args.chatId, args.activeSessions).size > 0) return { status: 'changed' };
-      const current = getSessionGroup(args.chatId);
-      if (!current || current.lastSessionId !== session.sessionId
-        || current.ownerOpenId !== (args.trustedHost ? entry.ownerOpenId : args.senderId)) {
-        return { status: 'changed' };
-      }
       return await finishDismissal({
         request: args,
         targets: [
@@ -408,6 +433,11 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
           ...others,
         ],
         newlyClosed: othersOutcome.newlyClosed + (closed.alreadyClosed ? 0 : 1),
+        registrationUnchanged: () => {
+          const current = getSessionGroup(args.chatId);
+          return !!current && current.lastSessionId === session.sessionId
+            && current.ownerOpenId === (args.trustedHost ? entry.ownerOpenId : args.senderId);
+        },
         afterDisbanded: () => removeSessionGroup(args.chatId),
       });
     }));

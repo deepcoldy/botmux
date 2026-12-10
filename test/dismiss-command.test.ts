@@ -18,6 +18,8 @@ const h = vi.hoisted(() => ({
   peers: [] as Session[],
   close: vi.fn<(id: string) => Promise<CloseSessionResult>>(),
   disband: vi.fn(async (): Promise<{ ok: true } | { ok: false; error: string }> => ({ ok: true })),
+  gone: vi.fn(async (): Promise<'disbanded' | 'bot_removed' | undefined> => undefined),
+  retained: vi.fn(async (): Promise<true | undefined> => true),
   owns: vi.fn(async (): Promise<LocalBotOnlyChatProof> => ({ ok: true, multiBot: false, onlinePeers: [] })),
   inventory: vi.fn<() => Session[]>(),
   remove: vi.fn(),
@@ -33,12 +35,19 @@ vi.mock('../src/services/session-store.js', () => ({
   findActiveSessionsByChatStrict: h.inventory,
 }));
 vi.mock('../src/core/worker-pool.js', () => ({ closeSession: h.close }));
-vi.mock('../src/services/groups-store.js', () => ({ disbandChat: h.disband, proveLocalBotOnlyChat: h.owns }));
+vi.mock('../src/services/groups-store.js', () => ({
+  disbandChat: h.disband,
+  probeChatGone: h.gone,
+  probeChatRetained: h.retained,
+  proveLocalBotOnlyChat: h.owns,
+}));
 vi.mock('../src/utils/logger.js', () => ({ logger: { warn: vi.fn() } }));
 vi.mock('../src/utils/daemon-discovery.js', () => ({ findOnlineDaemon: h.online }));
 vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: h.ipc }));
 import { dismissSessionGroup } from '../src/core/dismiss-command.js';
 import { getPendingDismiss } from '../src/services/pending-dismiss-store.js';
+import { ChatDeletionInProgressError, withChatSessionCreationFenceSync } from '../src/services/chat-deletion-guard.js';
+import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 
 const APP = 'cli_test';
 const CHAT = 'oc_test';
@@ -63,6 +72,7 @@ const peer = (sessionId: string, larkAppId = 'cli_other'): Session =>
 beforeEach(() => {
   vi.clearAllMocks(); active.clear();
   rmSync(join(TEST_DATA_DIR, 'pending-dismiss.json'), { force: true });
+  rmSync(join(TEST_DATA_DIR, 'chat-deletion-guards'), { recursive: true, force: true });
   h.entry = { ownerOpenId: OWNER, lastSessionId: 's1', createdAt: 1, lastActiveAt: 1 };
   h.rows = [{ sessionId: 's1', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', status: 'active', createdAt: '2026-09-29T00:00:00Z', title: 'Test', larkAppId: APP }];
   h.peers = [];
@@ -82,6 +92,8 @@ beforeEach(() => {
     return peerReply(200, { ok: true, outcome: 'closed', alreadyClosed: false, known: true });
   });
   h.disband.mockResolvedValue({ ok: true });
+  h.gone.mockResolvedValue(undefined);
+  h.retained.mockResolvedValue(true);
   h.owns.mockResolvedValue({ ok: true, multiBot: false, onlinePeers: [] });
   h.remove.mockImplementation(() => { h.entry = undefined; });
 });
@@ -162,6 +174,19 @@ describe('dismissSessionGroup', () => {
     }));
     expect(h.disband).not.toHaveBeenCalled();
     expect(h.remove).not.toHaveBeenCalled();
+  });
+  it('fences peer admissions for resident and co-resident session groups too', async () => {
+    h.rows[0].workingDir = '/repo-wt-resident';
+    h.peers = [{ ...peer('s2'), workingDir: '/repo-wt-peer' }];
+    const state = await confirmation();
+    h.disband.mockImplementation(async () => {
+      expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'late-resident'))
+        .toThrow(ChatDeletionInProgressError);
+      return { ok: true };
+    });
+    expect(await dismissSessionGroup({ ...request, confirmedState: state })).toEqual({
+      status: 'dismissed', workingDirs: ['/repo-wt-resident', '/repo-wt-peer'], closedSessionCount: 2,
+    });
   });
   it('lists a group with only a closed resident as having nothing to close', async () => {
     h.rows[0].status = 'closed';
@@ -485,6 +510,7 @@ describe('dismissSessionGroup in an ordinary group', () => {
       status: 'disband_failed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 2,
     });
     expect(h.rows.every(r => r.status === 'closed')).toBe(true);
+    expect(withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'retained-retry')).toBe('retained-retry');
     const next = await groupConfirmed();
     expect(next.sessions).toEqual([]);
     expect(await dismissSessionGroup({ ...group, confirmedState: next.state })).toEqual({
@@ -492,6 +518,58 @@ describe('dismissSessionGroup in an ordinary group', () => {
     });
     expect(getPendingDismiss(TEST_DATA_DIR, CHAT)).toBeUndefined();
   });
+  it('keeps an uncertain disband outcome fail-closed for later admissions', async () => {
+    const { state } = await groupConfirmed();
+    h.disband.mockResolvedValue({ ok: false, error: 'timeout' });
+    h.retained.mockResolvedValue(undefined);
+    expect(await dismissSessionGroup({ ...group, confirmedState: state })).toMatchObject({
+      status: 'disband_failed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 2,
+    });
+    expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'unknown'))
+      .toThrow(ChatDeletionInProgressError);
+    expect(getPendingDismiss(TEST_DATA_DIR, CHAT)).toBeDefined();
+  });
+
+  it('completes the tombstone and merges the receipt when read-back proves disbanding', async () => {
+    const { state } = await groupConfirmed();
+    h.disband.mockResolvedValue({ ok: false, error: 'timeout' });
+    h.gone.mockResolvedValue('disbanded');
+    const result = await dismissSessionGroup({ ...group, confirmedState: state, trustedHost: true });
+    expect(result).toMatchObject({
+      status: 'dismissed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 2,
+    });
+    expect('disbandedByAppId' in result).toBe(false);
+    expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'completed'))
+      .toThrow(ChatDeletionInProgressError);
+    expect(getPendingDismiss(TEST_DATA_DIR, CHAT)).toBeUndefined();
+  });
+
+  it('holds the peer admission fence through membership revalidation and final disband', async () => {
+    let proofCalls = 0;
+    h.owns.mockImplementation(async () => {
+      proofCalls++;
+      if (proofCalls === 3) {
+        expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () =>
+          h.rows.push(topic('peer-after-final-check', '/wt/late')))).toThrow(ChatDeletionInProgressError);
+      }
+      return { ok: true, multiBot: true, onlinePeers: [] };
+    });
+    const { state } = await groupConfirmed();
+    h.disband.mockImplementation(async () => {
+      await withBotTurnAdmission('cli_peer', () => {
+        expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () =>
+          h.rows.push(topic('peer-during-disband', '/wt/disband')))).toThrow(ChatDeletionInProgressError);
+      });
+      return { ok: true };
+    });
+    expect(await dismissSessionGroup({ ...group, confirmedState: state })).toEqual({
+      status: 'dismissed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 2, ordinaryGroup: true,
+    });
+    expect(h.rows.some(row => row.sessionId.includes('peer-'))).toBe(false);
+    expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'completed'))
+      .toThrow(ChatDeletionInProgressError);
+  });
+
   it('falls back to a verified online peer owner after the current Bot cannot disband', async () => {
     h.owns.mockResolvedValue({
       ok: true,
@@ -501,7 +579,11 @@ describe('dismissSessionGroup in an ordinary group', () => {
     const { state } = await groupConfirmed();
     h.disband.mockResolvedValue({ ok: false, error: 'not_owner' });
     h.ipc.mockImplementation(async (_port: number, path: string) => {
-      if (path === `/api/groups/${CHAT}/disband`) return peerReply(200, { ok: true });
+      if (path === `/api/groups/${CHAT}/disband`) {
+        expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'late'))
+          .toThrow(ChatDeletionInProgressError);
+        return peerReply(200, { ok: true });
+      }
       throw new Error(`unexpected IPC ${path}`);
     });
     expect(await dismissSessionGroup({ ...group, confirmedState: state })).toEqual({
@@ -533,6 +615,7 @@ describe('dismissSessionGroup in an ordinary group', () => {
     expect(h.close).toHaveBeenCalledWith('t2', { cardVisibility: 'private' });
     expect(h.disband).not.toHaveBeenCalled();
     expect(getPendingDismiss(TEST_DATA_DIR, CHAT)).toBeUndefined();
+    expect(withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'close-only')).toBe('close-only');
   });
   it('serializes duplicate confirmations so the group is disbanded once', async () => {
     const { state } = await groupConfirmed();

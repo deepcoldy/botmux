@@ -196,6 +196,7 @@
   "test/group-create-card.test.ts",
   "test/group-join-shared-routing.test.ts",
   "test/group-task-admission-daemon.test.ts",
+  "test/groups-store-discovery-multi-bot.test.ts",
   "test/groups-store-multi-bot.test.ts",
   "test/guard-adequacy-start-signal.test.ts",
   "test/hc-backend-selection.test.ts",
