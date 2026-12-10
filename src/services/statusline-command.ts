@@ -180,34 +180,65 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
   };
   let killTimer: NodeJS.Timeout | undefined;
   const cleanupSignals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  let terminating = false;
+  let parentSignal: NodeJS.Signals | undefined;
+  const detachParentSignals = () => {
+    for (const sig of cleanupSignals) process.off(sig, onParentSignal);
+  };
   const cleanup = () => {
     clearTimeout(watchdog);
     if (killTimer) clearTimeout(killTimer);
-    for (const sig of cleanupSignals) process.off(sig, onParentSignal);
+    detachParentSignals();
   };
-  let terminating = false;
-  const onParentSignal = (sig: NodeJS.Signals) => {
-    if (terminating) return;
-    terminating = true;
-    // statuslineHookCommand() 在 POSIX 下通过 `exec` 顶替外层 sh，宿主取消时的
-    // SIGTERM/SIGHUP/SIGINT 会直达本进程；同步清理 detached 的 chain 进程组，
-    // 防止用户状态栏子进程沦为孤儿，再按原信号退出以保留信号退出语义。
-    killGroup(sig);
-    cleanup();
+  const reRaiseParentSignal = () => {
     try {
-      process.kill(process.pid, sig);
+      process.kill(process.pid, parentSignal ?? 'SIGTERM');
     } catch {
       process.exit(0);
     }
   };
+  // detached chain 独占一个进程组；kill(-pgid, 0) 探的是整组，能发现已退出的
+  // chain sh 之外仍抗信号的残留子孙。
+  const chainGroupAlive = () => {
+    if (!child.pid) return false;
+    try {
+      process.kill(-child.pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  };
+  // TERM 宽限后升级 SIGKILL：看门狗路径据此 exit 0；宿主信号路径在 KILL 后按原信号
+  // 自杀，保留宿主看到的信号退出语义。
+  const armKillEscalation = () => {
+    if (killTimer) clearTimeout(killTimer);
+    killTimer = setTimeout(() => {
+      killGroup('SIGKILL');
+      if (terminating) reRaiseParentSignal();
+      else {
+        cleanup();
+        process.exit(0);
+      }
+    }, STATUSLINE_CHAIN_KILL_GRACE_MS);
+  };
+  const onParentSignal = (sig: NodeJS.Signals) => {
+    if (terminating) return;
+    terminating = true;
+    parentSignal = sig;
+    // statuslineHookCommand() 在 POSIX 下通过 `exec` 顶替外层 sh，宿主取消时的
+    // SIGTERM/SIGHUP/SIGINT 会直达本进程。先向 detached 的 chain 进程组发同一信号；
+    // 合作型 chain 退出后在 child exit 里立即按原信号自杀。对忽略/捕获信号的 chain，
+    // 必须保留下面的 SIGKILL 升级定时器——若在这里清掉它就自杀，抗信号的 chain 会
+    // 带着继承的 stdout 管道残留为孤儿（宿主读不到 EOF）。
+    detachParentSignals();
+    clearTimeout(watchdog);
+    killGroup(sig);
+    armKillEscalation();
+  };
   for (const sig of cleanupSignals) process.on(sig, onParentSignal);
   const watchdog = setTimeout(() => {
     killGroup('SIGTERM');
-    killTimer = setTimeout(() => {
-      killGroup('SIGKILL');
-      cleanup();
-      process.exit(0);
-    }, STATUSLINE_CHAIN_KILL_GRACE_MS);
+    armKillEscalation();
   }, STATUSLINE_CHAIN_TIMEOUT_MS);
   const finish = (code: number) => {
     cleanup();
@@ -217,8 +248,16 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     statuslineDiagnostic(`chain failed: ${error instanceof Error ? error.message : String(error)}`);
     finish(0);
   });
-  // 被信号杀（含看门狗）⇒ 0；正常退出透传退出码。
-  child.once('exit', (code, signal) => finish(signal ? 0 : (code ?? 0)));
+  // 正常结束透传退出码；被信号杀（含看门狗）⇒ 0。
+  child.once('exit', (code, signal) => {
+    if (terminating) {
+      // 宿主信号路径：整组已空就立刻按原信号退出（合作型 chain 的快路径，不额外等宽限）；
+      // 组里还有抗 TERM 的残留进程时留给 SIGKILL 升级收口。
+      if (!chainGroupAlive()) reRaiseParentSignal();
+      return;
+    }
+    finish(signal ? 0 : (code ?? 0));
+  });
   // 用户命令可能不读 stdin 就退出 → EPIPE，吞掉即可。
   child.stdin?.on('error', () => { /* */ });
   child.stdin?.end(raw);

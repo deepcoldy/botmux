@@ -256,6 +256,55 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
   }, 30_000);
+
+  it('chain 忽略 SIGTERM 时，信号路径仍在宽限后 SIGKILL 整组并按原信号退出（不拆升级定时器）', async () => {
+    const dataDir = makeDir();
+    const pidFile = join(dataDir, 'chain-ignore.pid');
+    const env = baseEnv(dataDir, 'sess-sigterm-ignore');
+    env.BOTMUX_CHAIN_PID_FILE = pidFile;
+    // trap '' TERM 把 SIGTERM 置为忽略；exec 后忽略位跨 execve 保留，sleep 也不响应 TERM。
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 30';
+    const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'ignore', 'ignore'] });
+    let chainPid: number | undefined;
+    try {
+      child.stdin.end(JSON.stringify(PAYLOAD));
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = Number(readFileSync(pidFile, 'utf-8').trim());
+          if (Number.isInteger(parsed) && parsed > 0) { chainPid = parsed; break; }
+        } catch { /* wait for chain to start */ }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(chainPid).toBeGreaterThan(0);
+
+      const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (code, signal) => resolve({ code, signal }));
+        child.kill('SIGTERM');
+      });
+      // 保留信号退出语义：父进程最终仍死于 SIGTERM（宽限 KILL 兜底之后）。
+      expect(exitInfo.signal).toBe('SIGTERM');
+
+      let alive = true;
+      const reapDeadline = Date.now() + 5_000;
+      while (Date.now() < reapDeadline) {
+        try {
+          process.kill(chainPid!, 0);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') { alive = false; break; }
+          throw err;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (chainPid) {
+        try { process.kill(-chainPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 30_000);
 });
 
 describe('shouldSkipStatuslineWrite', () => {
