@@ -23684,6 +23684,59 @@ interface BotsInviteTurn {
   crossChatOrigin?: import('./core/reply-target.js').CrossChatTurnOrigin;
 }
 
+type BotsInviteProvenance = Pick<BotsInviteTurn,
+  'sessionId' | 'turnId' | 'larkAppId' | 'callerOpenId' | 'crossChatOrigin'>;
+
+function sameBotsInviteCrossChatOrigin(
+  a: BotsInviteTurn['crossChatOrigin'],
+  b: BotsInviteTurn['crossChatOrigin'],
+): boolean {
+  return !!a && !!b && a.sourceChatId === b.sourceChatId
+    && a.followedChatId === b.followedChatId
+    && a.followedRootMessageId === b.followedRootMessageId;
+}
+
+/** Project only the authority this command may use from a host-written proof.
+ *  A callerless cross-chat proof is usable solely through its bots-invite-scoped
+ *  field; it never becomes the generic current caller for other commands. */
+function botsInviteProvenanceFromManagedOrigin(
+  attested: ManagedOriginAttestation,
+): BotsInviteProvenance | null {
+  if (!attested.larkAppId) return null;
+  if (attested.callerOpenId) {
+    return {
+      sessionId: attested.sessionId, turnId: attested.turnId,
+      callerOpenId: attested.callerOpenId, larkAppId: attested.larkAppId,
+    };
+  }
+  const scoped = attested.botsInviteCrossChat;
+  if (!scoped) return null;
+  return {
+    sessionId: attested.sessionId, turnId: attested.turnId,
+    callerOpenId: scoped.callerOpenId, larkAppId: attested.larkAppId,
+    crossChatOrigin: scoped.crossChatOrigin,
+  };
+}
+
+function managedOriginMatchesBotsInviteProvenance(
+  attested: ManagedOriginAttestation,
+  provenance: BotsInviteProvenance,
+): boolean {
+  if (attested.sessionId !== provenance.sessionId || attested.turnId !== provenance.turnId
+    || attested.larkAppId !== provenance.larkAppId) return false;
+  const scoped = attested.botsInviteCrossChat;
+  if (provenance.crossChatOrigin) {
+    if (scoped) {
+      return scoped.callerOpenId === provenance.callerOpenId
+        && sameBotsInviteCrossChatOrigin(scoped.crossChatOrigin, provenance.crossChatOrigin);
+    }
+    // Legacy callerless proof: the visible marker + registry already proved
+    // this identity, and the operator gate still uses the local allowlist.
+    return attested.callerOpenId === undefined || attested.callerOpenId === provenance.callerOpenId;
+  }
+  return attested.callerOpenId === provenance.callerOpenId;
+}
+
 /**
  * Bridge the one-shot scheduled-task window for this command. A one-shot task
  * is marked `enabled:false / disabledReason:'once_completed'` as soon as its
@@ -23738,10 +23791,7 @@ async function proveLiveScheduledTurn(
 async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   const dataDir = resolveDataDir();
   let attested: ManagedOriginAttestation | undefined;
-  let provenance: {
-    sessionId: string; turnId: string; callerOpenId: string; larkAppId: string;
-    crossChatOrigin?: import('./core/reply-target.js').CrossChatTurnOrigin;
-  } | null;
+  let provenance: BotsInviteProvenance | null;
   try {
     // A human reply in a cross-chat followed thread is routed into this
     // session; accept it here (the operator gate below still applies and the
@@ -23765,33 +23815,24 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
       // Linux bwrap hides host ancestry; exchange this turn's managed-origin
       // capability for the daemon's proof instead.
       attested = await attestCurrentManagedOrigin(dataDir);
-      if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
-      provenance = {
-        sessionId: attested.sessionId,
-        turnId: attested.turnId,
-        callerOpenId: attested.callerOpenId,
-        larkAppId: attested.larkAppId,
-      };
+      const fromProof = attested ? botsInviteProvenanceFromManagedOrigin(attested) : null;
+      if (!fromProof) throw hostError;
+      provenance = fromProof;
     }
   }
   if (!provenance) {
     attested = await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
     if (!attested) return null;
-    if (!attested.callerOpenId || !attested.larkAppId) throw new Error('current turn caller is unknown');
-    provenance = {
-      sessionId: attested.sessionId,
-      turnId: attested.turnId,
-      callerOpenId: attested.callerOpenId,
-      larkAppId: attested.larkAppId,
-    };
+    const fromProof = botsInviteProvenanceFromManagedOrigin(attested);
+    if (!fromProof) throw new Error('current turn caller is unknown');
+    provenance = fromProof;
   }
   let s: { status?: string; larkAppId?: string; chatId?: string; chatType?: 'group' | 'p2p' } | undefined;
   try { s = loadSessions().get(provenance.sessionId); } catch { /* confined store: use the proof */ }
   if (!s) {
     attested ??= await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
     const location = attested?.session;
-    if (location && attested!.sessionId === provenance.sessionId && attested!.turnId === provenance.turnId
-      && attested!.larkAppId === provenance.larkAppId && attested!.callerOpenId === provenance.callerOpenId) {
+    if (location && managedOriginMatchesBotsInviteProvenance(attested!, provenance)) {
       s = { larkAppId: provenance.larkAppId, ...location };
     }
   }
@@ -23828,14 +23869,16 @@ async function assertBotsInviteCallerIsOperator(
     try { attested = await attestCurrentManagedOrigin(dataDir); } catch { attested = undefined; }
   }
   if (attested && turn.crossChatOrigin) {
-    // The daemon deliberately publishes no CLI principal for a cross-chat
-    // followed turn, so its proof carries no caller (and no operator verdict
-    // for one). It still pins the live turn; the caller read from the per-turn
-    // registry is then gated by the registry allowlist below.
-    if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
-      || attested.turnId !== turn.turnId
-      || (attested.callerOpenId !== undefined && attested.callerOpenId !== turn.callerOpenId)) {
+    // The daemon deliberately publishes no generic CLI principal for a
+    // cross-chat followed turn. Its scoped proof pins the live turn, the
+    // registry-derived human and the SAME bot allowlist verdict. A host-visible
+    // invocation with an older proof still falls through to the local registry.
+    if (!managedOriginMatchesBotsInviteProvenance(attested, turn)) {
       throw new Error('caller provenance changed during authorization');
+    }
+    if (attested.botsInviteCrossChat) {
+      requireScheduleOperatorAuthorization(attested.botsInviteCrossChat.operator);
+      return;
     }
   } else if (attested) {
     if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
@@ -23890,6 +23933,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   let proxyAppId: string;
   let chatId: string;
   let turn: BotsInviteTurn | null = null;
+  let beforeWrite: ((proxy: string, targetChat: string, appIds: string[]) => Promise<void>) | undefined;
   try {
     turn = await authenticateBotsInviteTurn();
   } catch (err: any) {
@@ -23903,7 +23947,6 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
         + '\n请让 owner 本人在群里提出，或在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
     }
     assertSessionTransportOrExit({ chatId: turn.chatId, larkAppId: turn.larkAppId }, 'bots invite');
-    if (turn.chatType === 'p2p') fail('私聊里不能补人：bots invite 只能往群里补 bot。');
     // A cross-chat followed turn: the human spoke in the followed chat, so that
     // chat (where this session's bot also is) is the natural target and the
     // only other chat allowed besides the session's own.
@@ -23915,12 +23958,47 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
     }
     proxyAppId = turn.larkAppId;
     chatId = mode.chatId ?? allowedChats[0];
+    // A p2p SOURCE session may follow a GROUP target. Refuse only when the
+    // selected target is that source p2p; runLocalInvite re-checks the actual
+    // followed target's live type before any Lark write.
+    if (turn.chatType === 'p2p' && chatId === turn.chatId) {
+      fail('私聊里不能补人：bots invite 只能往群里补 bot。');
+    }
     // Credentials only after authorization, and only for the session's own bot.
     const cfg = configs.find(c => c.larkAppId === proxyAppId);
     if (cfg) {
       try { registerBot(cfg); } catch { /* fall back to the cred file below */ }
     }
     if (process.env.BOTMUX_LARK_APP_ID === proxyAppId) await registerSelfFromCredFile();
+    const authorizedTurn = turn;
+    const authorizedTargetChat = chatId;
+    beforeWrite = async (writeProxy, writeTarget) => {
+      try {
+        if (writeProxy !== authorizedTurn.larkAppId || writeTarget !== authorizedTargetChat) {
+          throw new Error('invite target changed before write');
+        }
+        const fresh = await authenticateBotsInviteTurn();
+        const sameOrigin = authorizedTurn.crossChatOrigin
+          ? sameBotsInviteCrossChatOrigin(authorizedTurn.crossChatOrigin, fresh?.crossChatOrigin)
+          : fresh?.crossChatOrigin === undefined;
+        if (!fresh || fresh.sessionId !== authorizedTurn.sessionId || fresh.turnId !== authorizedTurn.turnId
+          || fresh.larkAppId !== authorizedTurn.larkAppId || fresh.chatId !== authorizedTurn.chatId
+          || fresh.callerOpenId !== authorizedTurn.callerOpenId || !sameOrigin) {
+          throw new Error('caller provenance changed before write');
+        }
+        // The first roster load may be minutes old by now. Re-read the SAME
+        // BOTS_CONFIG for a local fallback; a confined proof remains the
+        // authority inside assertBotsInviteCallerIsOperator, while a local read
+        // failure becomes an empty registry and therefore fails closed.
+        let writeConfigs: typeof configs = [];
+        try {
+          writeConfigs = loadBotConfigs().filter(c => c.apiOnly !== true);
+        } catch { /* proof may still authorize; the local fallback cannot */ }
+        await assertBotsInviteCallerIsOperator(fresh, writeConfigs);
+      } catch (err: any) {
+        fail(`补人前无法重新核验本会话授权，已取消本次写入（${err?.message ?? err}）。`);
+      }
+    };
   } else {
     const leaked = findBotsInviteSessionContextLeak(process.env);
     if (leaked.length > 0 || detectSandboxContext().inSandbox) {
@@ -24016,6 +24094,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
       };
     },
     addBots: addBotToChat,
+    ...(beforeWrite ? { beforeWrite } : {}),
     warn: msg => console.error(`⚠️  ${msg}`),
   });
   if ('refused' in result) {

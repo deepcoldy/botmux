@@ -96,7 +96,7 @@ export interface CurrentTurnProvenance {
    * Set only when the caller opted in with `allowCrossChatFollowedTurn` and
    * the turn was routed in from a cross-chat followed thread: the human spoke
    * in `followedChatId`, not in this session's `chatId`. A consumer that opts
-   * in must scope its effect to that chat and apply its own operator gate.
+   * in must scope its targets explicitly and apply its own operator gate.
    */
   crossChatOrigin?: CrossChatTurnOrigin;
 }
@@ -157,8 +157,8 @@ export interface ResolveCurrentTurnProvenanceOptions {
    * Accept a human turn routed in from a cross-chat followed thread (refused by
    * default, see registryTurnMayAuthenticateHuman). The result then carries
    * `crossChatOrigin`. Only for consumers that gate the caller themselves and
-   * act on the followed chat; never for credential borrowing or session-chat
-   * mutations.
+   * explicitly bound every target to the followed chat and/or this session's
+   * chat; never for credential borrowing or unconstrained session mutations.
    */
   allowCrossChatFollowedTurn?: boolean;
 }
@@ -323,8 +323,11 @@ export function resolveCurrentTurnProvenance(
     };
   }
 
+  // The marker can name a newer envelope while preserving the original
+  // execution principal. Authenticate that principal's turn, never the
+  // overtaking envelope's human, when the two ids differ.
   const crossChat = options.allowCrossChatFollowedTurn
-    ? registryCrossChatHumanSender(session, marker.turnId)
+    ? registryCrossChatHumanSender(session, marker.identityTurnId ?? marker.turnId)
     : undefined;
   const human = crossChat
     ? crossChatHumanProvenance(marker.sessionId, marker.turnId, session, crossChat)

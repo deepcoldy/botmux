@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,6 +10,8 @@ import type { FsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { ensureManagedOriginAttestationDirectory, RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
+import { MANAGED_ORIGIN_PROOF_DOMAIN, writeManagedOriginAttestationProof } from '../src/core/managed-origin-attestation.js';
+import { readRequestBodyJson } from './helpers/read-request-body.js';
 
 const linux = process.platform === 'linux';
 const hasBwrap = linux && spawnSync('bwrap', ['--version']).status === 0;
@@ -215,6 +218,100 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
       expect(result.stderr).toContain('无法验证本轮调用者');
       expect(existsSync(join(f.ownBotHome, 'schedules.json'))).toBe(false);
     } finally {
+      cleanup(f, plan);
+    }
+  }, 60_000);
+
+  it.skipIf(!canRunBwrap)('authenticates a callerless cross-chat bots invite through the host proof', async () => {
+    const f = fixture('canonical');
+    rmSync(join(f.dataDir, 'session-stores/app-a/sessions.db'));
+    const channelId = 'ab'.repeat(32);
+    const capability = 'cd'.repeat(32);
+    const turnId = 'om_cross_sandbox';
+    const followedChatId = 'oc_followed';
+    let plan: ReturnType<typeof prepareDirectSandbox> = null;
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST' || req.url !== '/api/session-origin/attest') {
+        res.writeHead(404);
+        res.end('{}');
+        return;
+      }
+      const body = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true }) ?? {};
+      if (body.sessionId !== 'session' || body.channelId !== channelId
+        || body.originCapability !== capability
+        || typeof body.nonce !== 'string' || !/^[a-f0-9]{64}$/.test(body.nonce)) {
+        res.writeHead(403);
+        res.end('{}');
+        return;
+      }
+      writeManagedOriginAttestationProof({ dataDir: f.dataDir, proof: {
+        domain: MANAGED_ORIGIN_PROOF_DOMAIN, version: 1, nonce: body.nonce, channelId,
+        sessionId: 'session', turnId, larkAppId: 'app-a', requiresCodexAppLedger: false,
+        // Deliberately no generic callerOpenId and no session row in the sandbox.
+        botsInviteCrossChat: {
+          callerOpenId: 'ou_owner',
+          crossChatOrigin: {
+            sourceChatId: 'oc_own', followedChatId, followedRootMessageId: 'om_followed_root',
+          },
+          operator: { ok: true },
+        },
+        session: {
+          status: 'active', chatId: 'oc_own', rootMessageId: 'om_own',
+          scope: 'chat', chatType: 'group', workingDir: f.workspace,
+        },
+        issuedAtMs: Date.now(),
+      } });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const port = (server.address() as { port: number }).port;
+      const attestationDir = ensureManagedOriginAttestationDirectory(f.dataDir, 'session', channelId);
+      f.policy.rules.push(
+        { path: join(f.dataDir, 'sandboxes/session/outbox'), access: 'readWrite', source: 'internal' },
+        { path: attestationDir, access: 'readOnly', source: 'internal' },
+      );
+      const { repoRoot, command, prefixArgs } = allowTestRuntime(f.policy);
+      plan = prepareDirectSandbox({
+        sessionId: 'session', dataDir: f.dataDir, policy: f.policy,
+        chdir: repoRoot, home: f.home, cliBin: command,
+        cliArgs: [...prefixArgs, join(repoRoot, 'src/cli.ts'),
+          'bots', 'invite', '--chat', followedChatId, '--bot', 'cli_target'],
+      });
+      expect(plan).not.toBeNull();
+      writeFileSync(join(plan!.outbox, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
+        sessionId: 'session', channelId, capability, turnId, larkAppId: 'app-a', ipcPort: port,
+      }), { mode: 0o600 });
+      const env = {
+        ...process.env,
+        NO_COLOR: '1',
+        SESSION_DATA_DIR: f.dataDir,
+        BOTMUX_SESSION_ID: 'session', BOTMUX_LARK_APP_ID: 'app-a',
+        BOTMUX_ORIGIN_CHANNEL_ID: channelId, BOTMUX_DAEMON_IPC_PORT: String(port),
+        BOTMUX_API_ONLY: '0', BOTMUX_READ_ISOLATION: '1', BOTMUX_WORKFLOW: '',
+      };
+      delete env.BOTMUX_OWNER_OPEN_ID;
+      delete env.__OWNER_OPEN_ID;
+      delete env.BOTMUX_TURN_ID;
+      const result = await new Promise<{ code: number | null; out: string }>((resolve, reject) => {
+        const child = spawn(plan!.bin, plan!.args, { cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        child.stdout.on('data', chunk => { out += chunk; });
+        child.stderr.on('data', chunk => { out += chunk; });
+        const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('bwrap invite timed out')); }, 45_000);
+        child.on('error', error => { clearTimeout(timer); reject(error); });
+        child.on('close', code => { clearTimeout(timer); resolve({ code, out }); });
+      });
+      expect(result.code, result.out).toBe(1);
+      expect(result.out).toContain('无法解析的 --bot 引用');
+      expect(result.out).not.toContain('无法核验本轮的发起人');
+      expect(result.out).not.toContain('会话内补人只允许');
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
       cleanup(f, plan);
     }
   }, 60_000);

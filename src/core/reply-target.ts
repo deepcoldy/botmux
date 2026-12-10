@@ -346,11 +346,13 @@ function asCrossChatTurnOrigin(value: unknown): CrossChatTurnOrigin | undefined 
  * DIFFERENT chat, so they must never be published as "the human of this
  * session" to consumers that act on the session's chat or borrow the sender's
  * credentials. A narrow consumer that applies its own operator gate (allowlist)
- * and scopes its effect to the followed chat may still need the sender's
- * identity: this returns it together with the followed-chat origin, and only
- * when the per-turn registry and reply context agree, the origin is the
- * session's own chat, the sender is a recorded non-bot participant, and the
- * turn is a fresh human inbound turn (no recovery clone / synthetic id).
+ * and explicitly bounds every target may still need the sender's identity:
+ * this returns it together with the followed-chat origin, and only when the
+ * registry origin is the session's own chat, any retained reply context agrees,
+ * the sender is a recorded non-bot participant, and the turn is a fresh human
+ * inbound turn (no recovery clone / synthetic id). A pruned/missing context
+ * does not erase an authoritative registry record; the source-chat anchor is
+ * still mandatory in that case.
  */
 export function registryCrossChatHumanSender(
   s: {
