@@ -350,6 +350,15 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     // send_message drives the same reopen path.
     expect(parseNativeSubagents([...firstTurn, call("send_message", "sm1"), activity("interacted", "sm1")], "codex"))
       .toMatchObject([{ id: threadId, state: "running" }]);
+    // A replayed/duplicate Interacted with the same consumed call id after turn 2
+    // settled must not reopen the row.
+    expect(parseNativeSubagents([...resumed, activity("completed", "subagent-completed-2"), activity("interacted", "fu1")], "codex"))
+      .toMatchObject([{ id: threadId, state: "done" }]);
+    // A stale replay of the same Interacted after a later second interrupt must
+    // not reopen the row either.
+    expect(parseNativeSubagents([
+      ...resumed, activity("interrupted", "interrupt-2"), activity("interacted", "fu1"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "closed" }]);
   });
 
   it("replays an interrupted-resumed-completed Codex sequence across incremental appends", () => {
@@ -418,6 +427,9 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     writeFileSync(rollout, `${followupCall}\n${activity("interacted", "fu1")}\n`, { flag: "a" });
     expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "running" }]);
     writeFileSync(rollout, `${activity("completed", "subagent-completed-2")}\n`, { flag: "a" });
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
+    // A later duplicate of the already-consumed follow-up Interacted must not reopen.
+    writeFileSync(rollout, `${activity("interacted", "fu1")}\n`, { flag: "a" });
     expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
   });
 

@@ -170,6 +170,9 @@ interface NativeSubagentFoldState {
   /** call_ids of send_message/followup_task calls; an Interacted activity whose
    *  itemId matches one is a genuine parent-triggered new turn (multi-round). */
   codexMessageCalls: Set<string>;
+  /** Interacted activity ids already folded, so a replayed/duplicate record is a
+   *  no-op instead of re-opening a row that has since settled or been re-interrupted. */
+  codexSeenInteracted: Set<string>;
   agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
 }
 
@@ -180,6 +183,7 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
     byAgentId: new Map(),
     codexSpawnCalls: new Map(),
     codexMessageCalls: new Set(),
+    codexSeenInteracted: new Set(),
     agyPendingLaunches: [],
   };
 }
@@ -338,16 +342,25 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
     if (activity?.kind === 'interacted') {
       // send_message/followup_task resumes or extends a subagent. Upstream treats
       // Interrupted as non-final and a follow-up on an idle/completed agent
-      // triggers a brand-new turn. Reopen an interrupt-closed row unconditionally
-      // (the resume path), but only reopen a completed row when this activity's
-      // call id anchors to a real send_message/followup_task call — otherwise it
-      // is an uncorrelated/late notice and the settled result must stand.
+      // triggers a brand-new turn. Each Interacted id is a unique tool call, so a
+      // replayed/duplicate record is a no-op (covers replay after the later turn
+      // settled or after a second interrupt).
       const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
       if (!item) return;
+      if (activity.itemId !== undefined) {
+        if (state.codexSeenInteracted.has(activity.itemId)) return;
+        state.codexSeenInteracted.add(activity.itemId);
+      }
+      // The call id is a one-shot reopen permission: consume it on the first
+      // Interacted so the same id cannot reopen a settled row on replay.
+      const correlated = activity.itemId !== undefined && state.codexMessageCalls.has(activity.itemId);
+      if (correlated && activity.itemId !== undefined) state.codexMessageCalls.delete(activity.itemId);
       if (item.state === 'closed') {
+        // Any first-time resume interaction reopens an interrupt-paused row (the
+        // call may be outside the folded window); the first move leaves closed.
         item.state = 'running';
-      } else if (item.state === 'done'
-        && activity.itemId !== undefined && state.codexMessageCalls.has(activity.itemId)) {
+      } else if (item.state === 'done' && correlated) {
+        // Only a genuine, not-yet-consumed follow-up call starts a new turn.
         item.state = 'running';
       }
       return;
