@@ -117,14 +117,46 @@ describe('extractHttpUrlSpans', () => {
       }
     });
 
-    it('separates adjacent links even when the degraded fallback is active', () => {
-      // Mixed pathological input: many unclosed brackets trigger the fallback,
-      // but adjacent inline links after them must not merge.
+    it('separates adjacent links even when the pathological block is neutralized', () => {
+      // Mixed pathological input: many unclosed brackets trigger neutralization,
+      // but adjacent inline links after them must stay exact and separate.
       const links = Array.from({ length: 5 }, (_, i) => `[l${i}](https://example.test/q${i})`).join('');
       const source = '['.repeat(4_001) + 'x ' + links;
       expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
       const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
       expect(urls).toEqual(['https://example.test/q0', 'https://example.test/q1', 'https://example.test/q2', 'https://example.test/q3', 'https://example.test/q4']);
+    });
+
+    it('does not cancel unmatched opens across a blank-line block boundary', () => {
+      // Markdown parses blocks independently; a later block of ']' must not
+      // close the earlier block's run of '['.
+      const source = '['.repeat(4_001) + '\n\n' + ']'.repeat(4_001) + '](https://example.test/path)';
+      expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
+      expect(extractHttpUrlSpans(source).map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
+    });
+
+    it('treats brackets in indented code and container fences as literal', () => {
+      const intro = '](https://example.test/path)';
+      const indented = '['.repeat(4_001) + '\n\n    ' + ']'.repeat(4_001) + intro;
+      expect(hasExcessiveUnmatchedBrackets(indented)).toBe(true);
+      const blockquoteFence = '['.repeat(4_001) + '\n\n> ~~~\n' + ']'.repeat(4_001) + '\n> ~~~\n' + intro;
+      expect(hasExcessiveUnmatchedBrackets(blockquoteFence)).toBe(true);
+      // A normal fenced code block is likewise masked.
+      const fence = '['.repeat(4_001) + '\n\n```\n' + ']'.repeat(4_001) + '\n```\n' + intro;
+      expect(hasExcessiveUnmatchedBrackets(fence)).toBe(true);
+    });
+
+    it('does not truncate a literal ")[" URL at the threshold', () => {
+      // The removed ")[ " boundary hack used to cut at every raw ")[" even when
+      // no real adjacent link follows. The literal URL must survive identically
+      // below and above the threshold.
+      const literal = 'https://example.test/p?x=1)[literal]';
+      for (const n of [4_000, 4_001]) {
+        const source = '['.repeat(n) + ' see ' + literal + ' [d](https://example.test/end)';
+        const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
+        expect(urls[0]).toBe(literal);
+        expect(urls).toContain('https://example.test/end');
+      }
     });
 
     it('bounds the escaped-pseudo-close bypass at 1MB', () => {

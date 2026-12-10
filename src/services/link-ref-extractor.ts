@@ -147,82 +147,134 @@ function lineAt(starts: readonly number[], offset: number): number {
 }
 
 // markdown-it 的链接规则会对每个 "[" 调 parseLinkLabel 向前扫描标签；二次方
-// 只来自大量「没有真实闭合 ]」的 "["（每个都扫到文末）。因此阈值按 Markdown
-// 语义下真正未闭合的 "[" 计数，而不是原始 "[" 总数：
-// - 转义的 "\]" 与行内/围栏代码区里的 "]" 是普通字符，不闭合标签，不能抵消；
-// - 平衡的相邻链接（如 4001 个无空格 [l](u) 相连）未闭合数为 0，必须继续走
-//   精确解析，否则回退的通用扫描会把相邻链接合并成一个 span，绕过
-//   final-link integrity 的逐 URL 比对。
+// 只来自大量「没有真实闭合 ]」的 "["（每个都扫到文末）。这里在线性扫描中按
+// Markdown block 范围维护未闭合 "[" 栈，并跳过反斜杠转义与行内/围栏代码区；
+// 某个 block 内未闭合 opener 超过阈值时，把这些 "[" 做 1:1 中性化（替换为等长
+// 全角字符，偏移不变），随后仍走原精确解析器。这样：
+// - 跨空行的净额抵消不会漏判（block 独立结算）；
+// - 转义 "\]"、缩进/围栏/容器内代码的 "]" 不闭合标签、也不会抵消；
+// - 平衡的 4001 个相邻链接未闭合数为 0，完全不改动、继续精确解析；
+// - 不再使用有损通用回退或猜测的 " )[" 边界，因此不会合并相邻 URL，也不会
+//   误切合法的字面量 " )[literal]"。
 // 在 1MiB 输入下，4000 个尽量散开的未闭合 "[" 实测最坏约 150ms。
 const INLINE_PARSE_MAX_UNMATCHED_BRACKETS = 4_000;
+const NEUTRAL_OPEN_BRACKET = '［'; // U+FF3B，单个 UTF-16 码元，非 ASCII 链接括号
 
-export function hasExcessiveUnmatchedBrackets(text: string): boolean {
-  const n = text.length;
-  let depth = 0;
-  let i = 0;
-  let fence: string | null = null;
-  let fenceRun = 0;
-  let codeTick = 0; // opener backtick-run length while inside an inline code span
-  while (i < n) {
-    const ch = text[i]!;
+function fenceInfo(line: string): { char: string; run: number } | null {
+  let s = line.replace(/^ {0,3}/, '');
+  // Strip up to a few container prefixes (blockquote markers / list markers).
+  for (let depth = 0; depth < 4; depth += 1) {
+    const prefix = /^(?:>[ ]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(s);
+    if (!prefix) break;
+    s = s.slice(prefix[0]!.length).replace(/^ {0,3}/, '');
+  }
+  const fence = /^(`{3,}|~{3,})/.exec(s);
+  return fence ? { char: fence[1]![0]!, run: fence[1]!.length } : null;
+}
+
+function isClosingFence(line: string, char: string, run: number): boolean {
+  let s = line.replace(/^ {0,3}/, '');
+  for (let depth = 0; depth < 4; depth += 1) {
+    const prefix = /^(?:>[ ]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(s);
+    if (!prefix) break;
+    s = s.slice(prefix[0]!.length).replace(/^ {0,3}/, '');
+  }
+  const fence = /^(`{3,}|~{3,})[ \t]*$/.exec(s);
+  return Boolean(fence && fence[1]![0] === char && fence[1]!.length >= run);
+}
+
+// Returns a same-length copy with pathological unclosed '[' neutralized, or null
+// when the input is within the safe workload (caller then parses the original).
+function neutralizePathologicalOpeners(text: string): string | null {
+  let rawOpens = 0;
+  for (let i = 0; i < text.length; i += 1) if (text[i] === '[') rawOpens += 1;
+  if (rawOpens <= INLINE_PARSE_MAX_UNMATCHED_BRACKETS) return null;
+
+  const lines = text.split('\n');
+  const lineStart: number[] = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') lineStart.push(i + 1);
+  }
+
+  const neutralizeOffsets = new Set<number>();
+  let blockStack: number[] = [];
+  let fence: { char: string; run: number } | null = null;
+  // Open backtick-run length of an inline code span that may cross soft lines.
+  let codeTick = 0;
+
+  const flushBlock = () => {
+    if (blockStack.length > INLINE_PARSE_MAX_UNMATCHED_BRACKETS) {
+      for (const offset of blockStack) neutralizeOffsets.add(offset);
+    }
+    blockStack = [];
+    codeTick = 0; // a blank line ends the block and any unclosed code span
+  };
+
+  for (let li = 0; li < lines.length; li += 1) {
+    const rawLine = lines[li]!;
+    const start = lineStart[li]!;
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
     if (fence) {
-      const lineEnd = text.indexOf('\n', i);
-      const end = lineEnd < 0 ? n : lineEnd;
-      const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(text.slice(i, end));
-      if (match && match[1]![0] === fence && match[1]!.length >= fenceRun) fence = null;
-      i = end < n ? end + 1 : n;
+      if (isClosingFence(line, fence.char, fence.run)) fence = null;
+      continue; // fence content is literal code
+    }
+    if (line.trim().length === 0) {
+      flushBlock();
       continue;
     }
-    if (i === 0 || text[i - 1] === '\n') {
-      const match = /^ {0,3}(`{3,}|~{3,})/.exec(text.slice(i, Math.min(n, i + 10)));
-      if (match) {
-        fence = match[1]![0]!;
-        fenceRun = match[1]!.length;
-        const lineEnd = text.indexOf('\n', i);
-        i = lineEnd < 0 ? n : lineEnd + 1;
+    // A line-start fence only opens a block fence when we are not inside a
+    // cross-line inline code span (whose closing run may sit at line start).
+    if (codeTick === 0) {
+      const opening = fenceInfo(line);
+      if (opening) {
+        fence = opening;
+        flushBlock();
         continue;
       }
+      // Indented code line (4 spaces / tab). Brackets here are literal; skip the
+      // line without popping the block stack (safe direction: keeps real openers
+      // unmatched rather than letting code ']' cancel them).
+      if (/^(?: {4}|\t)/.test(line)) continue;
     }
-    if (ch === '`') {
-      let run = 1;
-      while (i + run < n && text[i + run] === '`') run += 1;
-      if (codeTick === 0) codeTick = run;
-      else if (run === codeTick) codeTick = 0;
-      i += run;
-      continue;
+
+    for (let c = 0; c < line.length; c += 1) {
+      const ch = line[c]!;
+      if (ch === '`') {
+        let run = 1;
+        while (c + run < line.length && line[c + run] === '`') run += 1;
+        if (codeTick === 0) codeTick = run;
+        else if (run === codeTick) codeTick = 0;
+        c += run - 1;
+        continue;
+      }
+      if (codeTick > 0) continue;
+      if (ch === '\\' && c + 1 < line.length) { c += 1; continue; }
+      const offset = start + c;
+      if (ch === '[') blockStack.push(offset);
+      else if (ch === ']' && blockStack.length > 0) blockStack.pop();
     }
-    if (codeTick > 0) {
-      // Inside an inline code span: brackets and escapes are literal.
-      i += 1;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < n) { i += 2; continue; }
-    if (ch === '[') {
-      depth += 1;
-    } else if (ch === ']' && depth > 0) {
-      depth -= 1;
-    }
-    i += 1;
   }
-  // Decide on the final net depth, not the transient peak: a balanced run of
-  // 4001 '[' followed by 4001 ']' must stay on the precise parser.
-  return depth > INLINE_PARSE_MAX_UNMATCHED_BRACKETS;
+  flushBlock();
+
+  if (neutralizeOffsets.size === 0) return null;
+  const chars = text.split('');
+  for (const offset of neutralizeOffsets) chars[offset] = NEUTRAL_OPEN_BRACKET;
+  return chars.join('');
+}
+
+export function hasExcessiveUnmatchedBrackets(text: string): boolean {
+  return neutralizePathologicalOpeners(text) !== null;
 }
 
 function inlineLinkDestinations(text: string): { ends: Map<number, number>; boundaries: number[] } {
   const ends = new Map<number, number>();
   const boundaries = new Set<number>();
   if (!text.includes('](')) return { ends, boundaries: [] };
-  if (hasExcessiveUnmatchedBrackets(text)) {
-    // Degraded generic scan has no precise ends/boundaries. Keep adjacent inline
-    // links separated: ')[ ' introduces a new label, so cap the scan at that '['
-    // instead of merging neighbouring URLs into one candidate span.
-    const fallbackBoundaries: number[] = [];
-    for (let i = 1; i < text.length; i += 1) {
-      if (text[i] === '[' && text[i - 1] === ')') fallbackBoundaries.push(i);
-    }
-    return { ends, boundaries: fallbackBoundaries };
-  }
+  // Neutralize pathological unclosed openers (same length/offsets) so the
+  // precise parser below stays linear; balanced links are untouched.
+  const neutralized = neutralizePathologicalOpeners(text);
+  if (neutralized !== null) text = neutralized;
   const rawStarts = lineStarts(text);
   const env = {};
   let row: { text: string; offsets: number[]; cursor: number } | undefined;
