@@ -336,6 +336,13 @@ function structuredValueEnd(text: string, start: number): number {
   let wordAfterDot = false;
   let lastWordAfterDot = false;
   let dotPending = false;
+  // Kind of each open paren: true for a control-statement condition
+  // (`if/while/for/switch/catch/with (`), false for a call/grouping paren.
+  // A regex statement may follow a control `)` (`if (ok) /re/.test(x)`), but a
+  // call/grouping `)` still precedes division (`foo() / 2`, `(a+b) / 2`).
+  const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'catch', 'with']);
+  const parenControl: boolean[] = [];
+  let lastCloseParenControl = false;
   for (let i = start + 1; i < n; i++) {
     const c = text[i]!;
     if (mode === 'sq' || mode === 'dq') {
@@ -387,7 +394,8 @@ function structuredValueEnd(text: string, start: number): number {
     if (c === '/' && text[i + 1] === '/') { mode = 'line'; i++; continue; }
     if (c === '/' && text[i + 1] === '*') { mode = 'block'; i++; continue; }
     if (c === '/' && (regexCanStart(prevSig)
-      || (REGEX_INTRODUCING_KEYWORDS.has(lastWord) && !lastWordAfterDot))) {
+      || (REGEX_INTRODUCING_KEYWORDS.has(lastWord) && !lastWordAfterDot)
+      || (prevSig === ')' && lastCloseParenControl))) {
       mode = 'regex';
       continue;
     }
@@ -405,6 +413,8 @@ function structuredValueEnd(text: string, start: number): number {
       prevSig = c;
       continue;
     }
+    if (c === '(') parenControl.push(CONTROL_PAREN_KEYWORDS.has(lastWord));
+    if (c === ')') lastCloseParenControl = parenControl.pop() ?? false;
     if (!/\s/.test(c)) prevSig = c;
   }
   return n; // unbalanced/unclosed -> consume to EOF
@@ -447,7 +457,16 @@ function commaIntroducesSibling(
   assignmentList: boolean,
 ): boolean {
   const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
-  if (jsonStructural) return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*:/.test(head);
+  if (jsonStructural) {
+    // A JSON object key may be any quoted string, including spaces/punctuation
+    // (`"api key":`), or a bare identifier. Each quote may be preceded by one
+    // backslash for a serialization layer (`\"api key\":`, incl. the closing
+    // `\"`); an optional leading backslash is allowed before the opener too.
+    // review 6288148355 P1; the closing-quote backslash must not be swallowed
+    // as key content (double-stringify R31 regression).
+    const jsonKeyRe = /^\s*(?:\\?["'][^"']*?\\?["']|\\?["']?[A-Za-z_][\w.\-]*\\?["']?)\s*:/;
+    return jsonKeyRe.test(head);
+  }
   // A non-assignment comma item (`two`, `opaque`) is always a list member.
   if (!RAW_ASSIGN_SHAPE_RE.test(head)) return false;
   // List-valued current key: assignment-shaped items are members, quoted or not.
@@ -899,6 +918,11 @@ interface PemIndex {
    *  dash-adjacent). Excludes keyword substrings glued inside base64 tokens
    *  such as `AAABEGINCCC` / `AAABENDCCC`, which must not act as barriers. */
   structuralKeywordOffsets: ReadonlyArray<number>;
+  /** Keyword starts that are not alnum-glued on BOTH sides. Excludes a keyword
+   *  embedded inside a base64-looking token (`AAABENDCCC`, `AAABEGINCCC`) while
+   *  keeping real bare markers and single-side glue (`XBEGIN …`), which still
+   *  participate in candidate anchoring (review 6288148355 P4). */
+  boundaryKeywordOffsets: ReadonlyArray<number>;
   /** Boundary-valid label events sorted by `start`. */
   events: ReadonlyArray<LabelEvent>;
   /** Unresolved private/pgp prefixes sorted by `start`. */
@@ -945,7 +969,12 @@ function isMarkerLine(rawLine: string): boolean {
   const hasBegin = upper.includes('BEGIN');
   const hasEnd = upper.includes('END');
   if (!hasBegin && !hasEnd) return false;
-  if (rawLine.includes('---')) return true;
+  // NOTE: do NOT blanket-return on an arbitrary `---` substring. A line such as
+  // `AAABENDCCC---` contains an END inside a base64-looking token and a dash
+  // run glued to the token tail, neither adjacent to the keyword; treating it as
+  // a marker forged a barrier that hid a deeper PRIVATE KEY event
+  // (review 6288148355 P5). Only a keyword adjacent (modulo spaces/tabs) to a
+  // >=2 dash lead/closing run is a real marker, checked below.
   // Only 1-2 dash runs: require direct adjacency across spaces/tabs.
   const keywords: string[] = [];
   if (hasBegin) keywords.push('BEGIN');
@@ -1115,6 +1144,18 @@ function buildPemIndex(
   const structuralKeywordOffsets = keywordOffsets.filter(off =>
     markerLines.has(lineIndexAt(lineStarts, off)));
 
+  // Boundary-aware barriers for candidate anchoring: drop only a keyword that is
+  // alnum-glued on BOTH sides (unambiguously inside a base64 token). Single-side
+  // glue (`XBEGIN …`, `…ENDCCC`) stays because the glue parser handles it and
+  // removing it could reopen multi-BEGIN anchoring bugs.
+  const boundaryKeywordOffsets = keywordOffsets.filter((off) => {
+    const before = off > 0 ? text[off - 1]! : '';
+    const kwLen = text.slice(off, off + 5).toUpperCase() === 'BEGIN' ? 5 : 3;
+    const after = text[off + kwLen] ?? '';
+    const gluedBothSides = /[A-Za-z0-9]/.test(before) && /[A-Za-z0-9]/.test(after);
+    return !gluedBothSides;
+  });
+
   // Tier B: bridge a dangling PRIVATE/PUBLIC prefix to a boundary-valid KEY on
   // a following line within the shared budget. Computed once per prefix line.
   const trunc: TruncPrefix[] = [];
@@ -1132,8 +1173,8 @@ function buildPemIndex(
     const bridge = /^[\s_.\-]*KEY(?![A-Za-z0-9+/=])/i.exec(window);
     if (bridge) {
       const keyEnd = p.end + bridge[0].length;
-      const bi = lowerBoundNumber(keywordOffsets, p.end);
-      const barrier = bi < keywordOffsets.length ? keywordOffsets[bi]! : Number.POSITIVE_INFINITY;
+      const bi = lowerBoundNumber(boundaryKeywordOffsets, p.end);
+      const barrier = bi < boundaryKeywordOffsets.length ? boundaryKeywordOffsets[bi]! : Number.POSITIVE_INFINITY;
       if (keyEnd <= barrier) {
         const keyLine = lineIndexAt(lineStarts, keyEnd - 1);
         const [, keyLineEnd] = lineContentRange(text, lineStarts, keyLine);
@@ -1166,7 +1207,7 @@ function buildPemIndex(
 
   events.sort((a, b) => a.start - b.start);
   trunc.sort((a, b) => a.start - b.start);
-  return { lineStarts, dashRuns, keywordOffsets, structuralKeywordOffsets, events, trunc, markerLines, lineStructural, lineLastAlnum };
+  return { lineStarts, dashRuns, keywordOffsets, structuralKeywordOffsets, boundaryKeywordOffsets, events, trunc, markerLines, lineStructural, lineLastAlnum };
 }
 
 interface CandidateQuery {
@@ -1180,8 +1221,13 @@ interface CandidateQuery {
  *  `kwEnd`. A later BEGIN/END keyword is a barrier: a label past it belongs to
  *  that later candidate (fixes the embedded-base64-BEGIN anchor bypass). */
 function queryCandidate(index: PemIndex, kwEnd: number, li: number): CandidateQuery {
-  const bi = lowerBoundNumber(index.keywordOffsets as number[], kwEnd);
-  const barrier = bi < index.keywordOffsets.length ? index.keywordOffsets[bi]! : Number.POSITIVE_INFINITY;
+  // Barrier keywords exclude double-alnum-glued base64 substrings
+  // (`AAABENDCCC`) so they cannot hide a real PRIVATE KEY event, while keeping
+  // boundary-valid and single-side-glue markers for multi-BEGIN anchoring
+  // (review 6288148355 P4).
+  const kw = index.boundaryKeywordOffsets as number[];
+  const bi = lowerBoundNumber(kw, kwEnd);
+  const barrier = bi < kw.length ? kw[bi]! : Number.POSITIVE_INFINITY;
 
   let lo = 0;
   let hi = index.events.length;
@@ -1607,6 +1653,21 @@ function normalizePemLabel(label: string): string {
   return label.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 }
 
+/** Whether an END marker match is canonical enough to prove a close in the
+ *  serialized form: exactly five lead/closing dashes and no trailing token
+ *  glued to the closing run. `-----END PRIVATE KEY-----SECRET-TAIL` and a
+ *  six-dash close are malformed and must not settle the pre-pass (review
+ *  6288148355 P2); the caller then hands the region to the fail-closed main
+ *  state machine. A backslash (escaped `\n`/`\"`), quote, whitespace or
+ *  structural punctuation after the dashes is a legal boundary. */
+function escapedEndIsCanonical(text: string, mm: RegExpExecArray): boolean {
+  if (mm.index > 0 && text[mm.index - 1] === '-') return false; // longer lead dash run
+  const end = mm.index + mm[0]!.length;
+  const after = text[end];
+  if (after === undefined) return true;
+  return !/[A-Za-z0-9-]/.test(after); // trailing word char / extra dash
+}
+
 /** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
  *  escape sequence `\n` (one backslash) or `\\n` (two, double stringify) rather
  *  than real newlines. The line-oriented PEM state machine then rejects the END
@@ -1656,6 +1717,7 @@ function scrubEscapedPemBlocks(text: string): string {
       if (kind === 'BEGIN') { stack.push(label); continue; }
       const top = stack.pop();
       if (top === undefined || label !== top) break; // underflow / label mismatch
+      if (!escapedEndIsCanonical(text, mm)) break; // malformed tail/dashes -> fail closed
       if (stack.length === 0) { closeEnd = markerEnd; proven = true; break; }
       // Matched a nested block; the outer label is still on the stack.
     }

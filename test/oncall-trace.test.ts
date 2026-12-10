@@ -3804,6 +3804,78 @@ it('#4810 R40: regex-keyword context survives block/line comments', () => {
   expect(outPlain).toContain('PUBLIC-PL-R40');
 });
 
+it('#4810 R41: spaced JSON keys, malformed escaped END, control-paren regex, fake PEM barriers', () => {
+  // review 6288148355 P1: a quoted JSON key with spaces/punctuation is a real
+  // sibling key, not a list item; output must stay parseable and its secret scrubbed.
+  const spacedKey = '{"sessionId":123,"api key":"SECRET-JSON-SIBLING-R41"}';
+  const outSpaced = scrubTraceArtifactText(spacedKey);
+  expect(outSpaced).not.toContain('SECRET-JSON-SIBLING-R41');
+  expect(() => JSON.parse(outSpaced)).not.toThrow();
+  // Escaped (double-serialized) spaced key also works.
+  const spacedDbl = JSON.stringify(JSON.stringify({ sessionId: 123, 'api key': 'SECRET-DBL-R41' }));
+  const outSpacedDbl = scrubTraceArtifactText(spacedDbl);
+  expect(outSpacedDbl).not.toContain('SECRET-DBL-R41');
+  expect(() => JSON.parse(JSON.parse(outSpacedDbl))).not.toThrow();
+
+  // P2: an escaped END with trailing glued token or an extra dash is not a
+  // proven close; the tail must be sealed (fail closed), while a canonical END
+  // still settles and preserves the sibling.
+  const endTail = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nSECRET-ET-R41\n-----END PRIVATE KEY-----SECRET-TAIL-R41',
+    after: 'PUBLIC-ET-R41',
+  });
+  expect(scrubTraceArtifactText(endTail)).not.toContain('SECRET-TAIL-R41');
+  const endExtraDash = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nSECRET-ED-R41\n-----END PRIVATE KEY------\nLEAK-EXTRA-DASH-R41',
+  });
+  expect(scrubTraceArtifactText(endExtraDash)).not.toContain('LEAK-EXTRA-DASH-R41');
+  const endOk = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nSECRET-EO-R41\n-----END PRIVATE KEY-----',
+    after: 'PUBLIC-EO-R41',
+  });
+  const outEndOk = scrubTraceArtifactText(endOk);
+  expect(outEndOk).not.toContain('SECRET-EO-R41');
+  expect(outEndOk).toContain('PUBLIC-EO-R41');
+
+  // P3: regex statement after a control-statement paren closes correctly; a
+  // call/grouping paren still means division.
+  const controlRe = 'password={f:function(){if(ok) /}X/.test(x);},z:"SECRET-CR-R41"}\nPUBLIC-CR-R41';
+  const outControl = scrubTraceArtifactText(controlRe);
+  expect(outControl).not.toContain('SECRET-CR-R41');
+  expect(outControl).toContain('PUBLIC-CR-R41');
+  for (const kw of ['while', 'for', 'switch']) {
+    const t = `password={f:function(){${kw}(ok) /}X/.test(x);},z:"SECRET-${kw}-R41"}\nPUB-${kw}-R41`;
+    const o = scrubTraceArtifactText(t);
+    expect(o).not.toContain(`SECRET-${kw}-R41`);
+    expect(o).toContain(`PUB-${kw}-R41`);
+  }
+  const callDiv = 'password={v: foo() / 2, z:"SECRET-CD-R41"}\nPUBLIC-CD-R41';
+  const outCall = scrubTraceArtifactText(callDiv);
+  expect(outCall).not.toContain('SECRET-CD-R41');
+  expect(outCall).toContain('PUBLIC-CD-R41');
+
+  // P4: alnum-glued base64 keyword substrings on a bare declaration line must
+  // not forge a barrier over the real PRIVATE KEY event.
+  for (const [line, tag] of [
+    ['BEGIN AAABENDCCC PRIVATE KEY', 'END'],
+    ['BEGIN AAABEGINCCC PRIVATE KEY', 'BEGIN'],
+  ] as const) {
+    const t = `${line}\nSECRET-BARE-${tag}-R41`;
+    expect(scrubTraceArtifactText(t)).not.toContain(`SECRET-BARE-${tag}-R41`);
+  }
+  // The ordinary-glue control still converges.
+  expect(scrubTraceArtifactText('BEGIN ORDINARY PRIVATE KEY\nSECRET-ORD-R41')).toBe('<redacted>');
+
+  // P5: an unrelated `---` run glued to a base64-looking END token is not a
+  // marker line and must not hide the deeper PRIVATE KEY event.
+  const fakeDash = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9)
+    + 'AAABENDCCC---\nPRIVATE KEY-----\nSECRET-DEEP-DASHED-R41';
+  expect(scrubTraceArtifactText(fakeDash)).not.toContain('SECRET-DEEP-DASHED-R41');
+  const noFake = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9)
+    + 'PRIVATE KEY-----\nSECRET-NOFAKE-R41';
+  expect(scrubTraceArtifactText(noFake)).not.toContain('SECRET-NOFAKE-R41');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
