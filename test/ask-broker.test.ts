@@ -970,6 +970,32 @@ describe('自定义回复 findPendingAskByAnchor + submitCustomReply', () => {
     })).toBeUndefined();
   });
 
+  it('瘦话题卡片定位先做 deadline 裁决：到期但超时回调未跑的 ask 不参与恢复', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    void registerAsk(makeInput({ requestId: 'rootless-expired-card', timeoutMs: 5_000 }));
+    let cardMessageId: string | undefined;
+    for (let i = 0; i < 50; i += 1) {
+      await Promise.resolve();
+      const id = _allAskIds()[0];
+      cardMessageId = id ? _getPending(id)?.cardMessageId : undefined;
+      if (cardMessageId) break;
+    }
+    expect(cardMessageId).toBeTruthy();
+    const askId = _allAskIds()[0]!;
+    const deadlineAt = _getPending(askId)!.deadlineAt;
+    // Push the clock past the deadline but do NOT run the armed timeout callback,
+    // matching a event that arrives in the same window before the timer fires.
+    vi.setSystemTime(deadlineAt + 1);
+
+    expect(findPendingAskByCardForRootlessTopic({
+      larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: cardMessageId!,
+    })).toBeUndefined();
+    // The locator's adjudication settles it consistently with submit.
+    expect(_getPending(askId)?.settled).toBe(true);
+    expect(submitCustomReply({ askId, by: 'ou_owner', text: 'late' })).toBe('already_settled');
+  });
+
   it('在群外层 ask 卡片上直接开话题回复（messageRootId === cardMessageId）可精确命中对应外层 ask，且不波及无关话题', async () => {
     let seq = 0;
     const d = mockDispatcher();

@@ -837,6 +837,33 @@ describe('issue #4963 — rootless native topic session and ask recovery', () =>
     expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toBeNull();
   });
 
+  it('card recovery applies the same single-lane preference and multi-anchor fail-closed rule', async () => {
+    const ds = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    void registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: ROOT, originKind: 'explicit', requestId: 'rootless-card-lane',
+      questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+    // Source wrapper is inserted first under the visible chat key; the lane
+    // wrapper is a second registry row for the SAME sessionId.
+    const laneA = { ...ds, runtimeRoutingAnchor: 'om_issue_4963_card_lane_a' } as DaemonSession;
+    activeSessions.set(sessionKey('om_issue_4963_card_lane_a', APP), laneA);
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, APP)).toEqual({
+      scope: 'chat', anchor: CHAT, messageRootId: ROOT,
+      runtimeRoutingAnchor: 'om_issue_4963_card_lane_a',
+    });
+
+    activeSessions.set(
+      sessionKey('om_issue_4963_card_lane_b', APP),
+      { ...ds, runtimeRoutingAnchor: 'om_issue_4963_card_lane_b' } as DaemonSession,
+    );
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, APP)).toBeNull();
+  });
+
   it('uses an exact quoted pending card to recover its chat session, with strict app/chat isolation', async () => {
     const ds = seedLiveChatSession();
     let delivered = false;
@@ -902,6 +929,35 @@ describe('issue #4963 — rootless native topic session and ask recovery', () =>
     expect(mocks.createSession).not.toHaveBeenCalled();
     expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(activeSessions.has(sessionKey(messageId, APP))).toBe(false);
+  });
+
+  it('a substitute handoff context without recovered root does not settle the original ask', async () => {
+    const ds = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    const waiting = registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: ROOT, originKind: 'explicit', requestId: 'rootless-substitute',
+      answererOpenId: OWNER, questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+    const messageId = 'om_issue_4963_substitute_answer';
+    const data = makeEventData(messageId, '@Sub yes');
+    data.message.thread_id = THREAD;
+    data.message.parent_id = CARD;
+    // Exactly the context the fixed dispatcher emits for a substitute trigger:
+    // substituteTrigger present, no recoveredThreadRootId, replyRootId=messageId.
+    const ctx = {
+      ...makeCtx(CHAT, messageId), scope: 'chat', anchor: CHAT,
+      replyRootId: messageId,
+      substituteTrigger: { target: { openId: 'ou_sub' }, observedMention: { openId: 'ou_sub' } },
+    };
+    let settled = false;
+    waiting.then(() => { settled = true; });
+    await handleThreadReply(data, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
   });
 
   it('Case 1: a folded chat reply with root_id still settles the aliased topic ask', async () => {

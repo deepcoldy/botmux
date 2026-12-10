@@ -1328,6 +1328,10 @@ export function findPendingAskByCardForRootlessTopic(args: {
 }): PendingAsk | undefined {
   let match: PendingAsk | undefined;
   for (const ask of pending.values()) {
+    // Adjudicate the deadline first so an expired-but-timer-not-yet-fired ask
+    // cannot reroute a thin event and then be rejected at settlement. This keeps
+    // the routing locator and submit path on the same liveness verdict.
+    expireAskAtDeadline(ask);
     if (isUnclaimedHookAsk(ask)) continue;
     if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
       || ask.cardMessageId !== args.cardMessageId) continue;

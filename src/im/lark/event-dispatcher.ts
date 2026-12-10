@@ -8180,9 +8180,12 @@ export function createLarkEventDispatcherRuntime(
           }
         }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
+        // A substitute handoff must not be preempted by the recovered ask root,
+        // mirroring the human-path gate below.
+        const botRootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
         const routedCtx = {
           ...ctx,
-          ...(rootlessTopicRecoveryIsCurrent() ? {
+          ...(botRootlessRecoveryCarries ? {
             recoveredThreadRootId: rootlessTopicRecovery!.messageRootId,
             ...(rootlessTopicRecovery!.runtimeRoutingAnchor
               ? { runtimeRoutingAnchor: rootlessTopicRecovery!.runtimeRoutingAnchor }
@@ -8192,7 +8195,7 @@ export function createLarkEventDispatcherRuntime(
           messageId,
           chatType,
           larkAppId,
-          replyRootId: replyRootId ?? (rootlessTopicRecoveryIsCurrent() && ctx.scope === 'chat'
+          replyRootId: replyRootId ?? (botRootlessRecoveryCarries && ctx.scope === 'chat'
             ? rootlessTopicRecovery!.messageRootId
             : undefined),
           substituteTrigger,
@@ -9424,6 +9427,11 @@ export function createLarkEventDispatcherRuntime(
           `chat=${chatId.substring(0, 12)} kind=${summaryCommandMatch.chatKind}`,
         );
       }
+      // A configured substitute handoff addresses another actor: it must win over
+      // the recovered topic/ask root, otherwise the answer text is settled as the
+      // original ask before the substitute turn runs. Keep the recovered scope/
+      // anchor placement but drop the recovered-root metadata that drives ask match.
+      const rootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
       const ctx: RoutingContext = {
         ...hostedRoutingTurnSource(),
         chatId: crossChatFollowUp?.sourceChatId ?? chatId,
@@ -9431,7 +9439,7 @@ export function createLarkEventDispatcherRuntime(
         chatType,
         larkAppId,
         ...routing,
-        ...(rootlessTopicRecoveryIsCurrent() ? {
+        ...(rootlessRecoveryCarries ? {
           recoveredThreadRootId: rootlessTopicRecovery!.messageRootId,
           ...(rootlessTopicRecovery!.runtimeRoutingAnchor
             ? { runtimeRoutingAnchor: rootlessTopicRecovery!.runtimeRoutingAnchor }
@@ -9442,7 +9450,7 @@ export function createLarkEventDispatcherRuntime(
           : {}),
         ...(crossChatFollowUp ? { crossChatThreadFollowUp: crossChatFollowUp } : {}),
         regularGroupTopLevel: !crossChatFollowUp && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread'),
-        replyRootId: replyRootId ?? (rootlessTopicRecoveryIsCurrent() && routing.scope === 'chat'
+        replyRootId: replyRootId ?? (rootlessRecoveryCarries && routing.scope === 'chat'
           ? rootlessTopicRecovery!.messageRootId
           : undefined),
         promptOverride,

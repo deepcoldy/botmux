@@ -11611,6 +11611,33 @@ describe('issue #4963 — missing-root native topic recovery', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
+  it('a configured substitute handoff on a thin event does not carry recovered ask-root metadata', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupReplyMode: 'shared',
+      regularGroupMentionMode: 'always', soloGroupMentionBypass: true,
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    handlers.resolveRootlessTopicReply.mockReturnValue({ scope: 'chat', anchor: CHAT, messageRootId: ROOT });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === CHAT);
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@_sub please handle this' }),
+      mentions: [{ key: '@_sub', name: 'Sub', id: { open_id: 'ou_sub' } }],
+      threadId: THREAD, parentId: CARD,
+      messageId: 'om_issue_4963_substitute', chatId: CHAT, chatType: 'group',
+    });
+    await deliver(event);
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({ target: expect.objectContaining({ openId: 'ou_sub' }) }),
+    }));
+    const ctx = handlers.handleThreadReply.mock.calls[0]![1];
+    expect(ctx.recoveredThreadRootId).toBeUndefined();
+  });
+
   it('bot sender: cold-start sibling authorization completes before thin-topic recovery and fold', async () => {
     start('new-topic');
     mockResolveSiblingBot.mockResolvedValue({

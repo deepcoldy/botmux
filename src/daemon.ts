@@ -4701,6 +4701,19 @@ function rootlessAskMessageRootId(ask: PendingAsk): string {
     ?? ask.cardMessageId!;
 }
 
+/** Select the live wrapper for one session among its registry rows. One session
+ * can have several principal-lane wrappers under distinct runtime anchors. When
+ * two DISTINCT anchors coexist the locator cannot tell which lane the sender
+ * belongs to, so it fails closed; a single lane anchor is preferred over the
+ * un-anchored source wrapper. */
+function pickRootlessLiveWrapper(wrappers: DaemonSession[]): DaemonSession | null {
+  const anchors = new Set(
+    wrappers.map(ds => ds.runtimeRoutingAnchor).filter((a): a is string => typeof a === 'string' && a.length > 0),
+  );
+  if (anchors.size > 1) return null;
+  return wrappers.find(candidate => !!candidate.runtimeRoutingAnchor) ?? wrappers[0] ?? null;
+}
+
 function resolveRootlessTopicReply(
   topic: { threadId: string; parentMessageId?: string },
   chatId: string,
@@ -4720,17 +4733,8 @@ function resolveRootlessTopicReply(
   if (liveBySession.size > 1) return null;
   if (liveBySession.size === 1) {
     const wrappers = liveBySession.values().next().value!;
-    // One session may have multiple principal-lane wrappers under different
-    // runtime anchors. This locator cannot tell which lane the sender belongs
-    // to, so two DISTINCT anchors are ambiguous and fail closed. A single lane
-    // anchor alongside the un-anchored source wrapper is deterministic and the
-    // lane wrapper is preferred.
-    const anchors = new Set(
-      wrappers.map(ds => ds.runtimeRoutingAnchor).filter((a): a is string => typeof a === 'string' && a.length > 0),
-    );
-    if (anchors.size > 1) return null;
-    const ds = wrappers.find(candidate => !!candidate.runtimeRoutingAnchor) ?? wrappers[0]!;
-    return ds.session.rootMessageId ? rootlessTopicRouteFromLive(ds, ds.session.rootMessageId) : null;
+    const ds = pickRootlessLiveWrapper(wrappers);
+    return ds?.session.rootMessageId ? rootlessTopicRouteFromLive(ds, ds.session.rootMessageId) : null;
   }
   const storedThreads = sessionStore.listSessions().filter(s =>
     s.status === 'active' && s.larkAppId === larkAppId && s.chatId === chatId
@@ -4746,8 +4750,15 @@ function resolveRootlessTopicReply(
     larkAppId, chatId, cardMessageId: topic.parentMessageId,
   });
   if (!ask) return null;
-  const live = findActiveBySessionId(ask.sessionId);
-  if (live && live.larkAppId === larkAppId && live.chatId === chatId && live.session.status === 'active') {
+  // Apply the same wrapper/anchor selection as the thread-id branch so a card
+  // quote cannot pick an arbitrary principal-lane row by Map insertion order.
+  const liveWrappers = [...activeSessions.values()].filter(ds =>
+    ds.session.sessionId === ask.sessionId
+    && ds.larkAppId === larkAppId && ds.chatId === chatId
+    && ds.session.status === 'active');
+  if (liveWrappers.length > 0) {
+    const live = pickRootlessLiveWrapper(liveWrappers);
+    if (!live) return null;
     return rootlessTopicRouteFromLive(live, rootlessAskMessageRootId(ask));
   }
   const stored = sessionStore.listSessions().find(s =>
