@@ -20,6 +20,7 @@ import {
   traexModelProgressVisible,
   traexQueuedTypeAheadVisible,
 } from '../src/adapters/cli/traex.js';
+import type { WriteInputContext } from '../src/adapters/cli/types.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
@@ -627,7 +628,19 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     detector.adoptPromptReady();
     scope.isPromptReady = true;
 
-    scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    scope.cliAdapter.writeInput = vi.fn(async (
+      _be: unknown,
+      _content: string,
+      context?: WriteInputContext,
+    ) => {
+      context?.submitGuard?.beforeWrite?.();
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'beforeSubmit veto',
+      };
+      return { submitted: true };
+    });
 
     return {
       ...h,
@@ -907,6 +920,76 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     // it must retire the stale predecessor fence instead of keeping input held.
     expect(scope.postTerminalPromptFenceHolds('external', scope.backend)).toBe(true);
     expect(scope.postTerminalInputFence).toBeNull();
+  });
+
+  it('releases a timed-out custom-statusline startup only after a real native turn completes, then flushes once', async () => {
+    const customComposer = [
+      '─'.repeat(60),
+      '❯ Ask TRAE CLI to do anything',
+      '─'.repeat(60),
+      '  ✻ prompt-builtin.py · custom status line without native context cells',
+    ].join('\n');
+    const h = buildWorkerHarness({ reselectPerTurn: false, viewport: customComposer });
+    const { scope, detector, rolloutPath } = h;
+    Object.assign(scope, {
+      awaitingFirstPrompt: true,
+      isPromptReady: false,
+      traexNativeStartupInputPending: true,
+      traexFirstInputAdmissionPending: true,
+      traexFirstSubmitConfirmed: false,
+      traexNativeStartupTurnCompleted: false,
+      traexNativeStartupHoldLogged: false,
+      traexFirstPromptDeadlineAt: Date.now() - 1,
+      traexStartupRendererWebInputGeneration: -1,
+      traexStartupRendererScreenRevision: -1,
+      traexStartupWebRecheck: undefined,
+      webTerminalInputGenerationAtSpawn: 0,
+      READY_FLUSH_SETTLE_MS: 1_000,
+      hookReviewInputHold: false,
+      heldStuckPage: () => undefined,
+      stopStructuredStartGraceRecheck: vi.fn(),
+    });
+    scope.traexNativeStartupInputIsPending = loadWorkerFunction('traexNativeStartupInputIsPending', scope);
+    const readySources: string[] = [];
+    // Isolate the structured-completion transition from the unrelated generic
+    // ready-commit bookkeeping. The REAL startup gate must clear before this
+    // stand-in can publish ready and call the REAL queue writer.
+    scope.markPromptReady = vi.fn((source: string) => {
+      readySources.push(source);
+      if (scope.traexNativeStartupInputIsPending()) return;
+      scope.isPromptReady = true;
+      scope.awaitingFirstPrompt = false;
+      void scope.flushPending();
+    });
+    detector.reset({ inputCycle: true });
+    detector.onIdle((source) => {
+      // The production external-idle path proves the current post-terminal
+      // composer before markPromptReady; that safety gate remains unchanged.
+      if (scope.postTerminalPromptFenceHolds(source, scope.backend)) return;
+      scope.markPromptReady(source);
+    });
+    scope.pendingMessages.push({ content: 'queued behind cold-resume admission', turnId: 'om_queued' });
+
+    appendFileSync(
+      rolloutPath,
+      traexUserMessage('manual Web turn', 'native-manual', 'msg_manual', '2026-11-28T00:01:00.000Z'),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeStartupInputPending).toBe(true);
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-manual', 'manual turn done', '2026-11-28T00:01:01.000Z'),
+    );
+    scope.codexBridgeIngest();
+    await vi.waitFor(() => expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce());
+
+    expect(scope.pendingMessages).toEqual([]);
+    expect(scope.awaitingFirstPrompt).toBe(false);
+    expect(scope.traexNativeStartupInputPending).toBe(false);
+    expect(scope.traexFirstInputAdmissionPending).toBe(false);
+    expect(readySources).toEqual(['external']);
   });
 
   it('still holds post-terminal successors waiting for composer recovery when NOT in native continuation (reselectPerTurn on & off)', () => {

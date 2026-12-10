@@ -27,6 +27,21 @@ it('fails closed when a local token lacks a scope even though it is valid for ot
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it('does not throw when a stored scope is an inherited property name like __proto__', async () => {
+  // The shared scope predicate used to index a plain alias object; a corrupt
+  // scope row containing __proto__ read Object.prototype and threw before the
+  // credential resolver ran. The read-only check must fail closed, not crash.
+  const local = vi.fn(async () => ({ accessToken: 'fixture', scopes: ['__proto__', 'constructor', 'toString'] }));
+  const resolve: NonNullable<Parameters<typeof checkOncallImprovementCredential>[6]>['resolve'] = async () => ({ ok: false, reason: 'bot_app_missing' });
+  const fetch = vi.fn();
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 12, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('user_authorization_required');
+  // No required scope is satisfied by the inherited-key garbage, and the call
+  // reached the normal missing-scope result instead of throwing.
+  expect(result.readiness.missingScopes).toEqual(readyScopes);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('distinguishes local app permissions from an OAuth grant and verifies a one-message read', async () => {
   const local = vi.fn(async () => ({ accessToken: 'fixture', scopes: readyScopes }));
   const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });

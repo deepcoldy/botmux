@@ -76,6 +76,20 @@ const SERVER_BOOT_DEADLINE_MS = 5000;
 // agent still re-arms the watcher and we never accumulate an
 // indefinitely-orphaned subprocess on process teardown.
 const STATUS_WAIT_TIMEOUT_MS = 30_000;
+// A fully backed-off poll of an unchanged pane may skip its `agent list` exit
+// probe while an `agent wait` status watcher is live: that wait already returns
+// as soon as the CLI goes away and runs its own `agent list` check. The skip is
+// bounded so a stuck watcher can only delay exit detection, never hide it:
+// - the watcher counts as live only within one wait timeout (plus grace) of
+//   being armed, since it re-arms itself at least that often;
+// - `agent list` still runs at least once per IDLE_AGENT_LIST_MAX_SKIP_MS;
+// - a skipped poll that sees the screen change runs `agent list` before
+//   emitting, the same check a regular poll makes first.
+const STATUS_WATCHER_LIVE_GRACE_MS = 15_000;
+const IDLE_AGENT_LIST_MAX_SKIP_MS = 60_000;
+// Skip-window bookkeeping uses a monotonic clock: a wall-clock jump must not
+// stretch (or shrink) the bounds above.
+const monotonicNowMs = (): number => performance.now();
 // Bound automatic agent detection after explicitly running the launcher in a
 // new pane. Input readiness remains gated by the worker's onAgentStatus hook.
 // 60s rather than 30s: on a heavily loaded host a cold CLI start
@@ -616,6 +630,10 @@ export class HerdrBackend implements SessionBackend {
   /** Grid seen by the previous poll, to re-emit a frame when only it changed. */
   private polledExternalGrid: HerdrWebTerminalSize | null = null;
   private agentProbeFailures = 0;
+  /** Monotonic time of the last successful `agent list` (any caller); null = never. */
+  private agentListOkAtMs: number | null = null;
+  /** Monotonic time the current status watcher cohort was armed. */
+  private statusWatcherArmedAtMs = 0;
   /** Earliest wall-clock time a keep-alive `session list` confirmation may run
    *  again (backoff for sustained `agent list` failures; see
    *  SESSION_PROBE_CONFIRM_MIN_INTERVAL_MS). 0 = probe immediately. */
@@ -1680,7 +1698,9 @@ export class HerdrBackend implements SessionBackend {
 
   private listAgents(): any[] | null {
     const raw = tryJsonCommand(herdrSessionArgs(this.sessionName, ['agent', 'list']), { timeout: 5000 });
-    return raw.ok ? extractAgents(raw.value) : null;
+    if (!raw.ok) return null;
+    this.agentListOkAtMs = monotonicNowMs();
+    return extractAgents(raw.value);
   }
 
   private readVisibleAnsi(): string {
@@ -1774,8 +1794,34 @@ export class HerdrBackend implements SessionBackend {
     this.pollDelayMs = Math.min(this.pollDelayMs * 2, IDLE_POLL_MAX_MS);
   }
 
+  /** Whether this poll may read without the `agent list` exit probe (see
+   *  IDLE_AGENT_LIST_MAX_SKIP_MS). Only an unchanged, fully backed-off managed
+   *  pane whose `agent wait` watcher is live and recently re-armed qualifies. */
+  private canSkipIdleAgentList(now: number): boolean {
+    return this.started
+      && !this.opts.externalTarget
+      && this.unchangedPolls >= IDLE_POLLS_BEFORE_BACKOFF
+      && this.pollDelayMs >= IDLE_POLL_MAX_MS
+      && this.agentProbeFailures === 0
+      && agentWaitSupported === true
+      && this.statusWaitProcesses.length > 0
+      && now - this.statusWatcherArmedAtMs < STATUS_WAIT_TIMEOUT_MS + STATUS_WATCHER_LIVE_GRACE_MS
+      && this.agentListOkAtMs !== null
+      && now - this.agentListOkAtMs < IDLE_AGENT_LIST_MAX_SKIP_MS;
+  }
+
   private poll(): void {
     if (this.exited) return;
+    let prefetched: string | undefined;
+    if (this.canSkipIdleAgentList(monotonicNowMs())) {
+      const next = this.readRecentAnsi();
+      if (!next || next === this.lastText) {
+        this.noteUnchangedPoll();
+        return;
+      }
+      // Changed: confirm the agent is still listed before emitting, as below.
+      prefetched = next;
+    }
     const agents = this.listAgents();
     if (agents === null) {
       this.agentProbeFailures++;
@@ -1837,13 +1883,14 @@ export class HerdrBackend implements SessionBackend {
       return;
     }
 
-    this.readAndEmitDelta();
+    this.readAndEmitDelta(prefetched);
   }
 
-  /** Read herdr pane recent output and emit the delta vs. last snapshot. */
-  private readAndEmitDelta(): void {
+  /** Read herdr pane recent output (or use one the caller just read) and emit
+   *  the delta vs. last snapshot. */
+  private readAndEmitDelta(prefetched?: string): void {
     if (this.exited) return;
-    const next = this.readRecentAnsi();
+    const next = prefetched ?? this.readRecentAnsi();
     if (!next) {
       this.noteUnchangedPoll();
       return;
@@ -1902,6 +1949,7 @@ export class HerdrBackend implements SessionBackend {
     const watched = WATCHED_STATUSES.filter(status => status !== currentStatus);
     const cohort: ChildProcess[] = [];
     const armedAt = Date.now();
+    this.statusWatcherArmedAtMs = monotonicNowMs();
 
     const settle = (child: ChildProcess, code: number | null, status: WatchedStatus | undefined) => {
       // Only the first child to finish (across the cohort) drives the

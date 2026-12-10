@@ -2,6 +2,7 @@ import type { DaemonSession } from './types.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { SessionWaitReason, SessionWaiting } from './session-wait-state.js';
 import { classifyPreviousTurnDispatch } from './wait-dispatch.js';
+import { liveTypeAheadTurnIds } from './type-ahead-prompt-queue.js';
 import { hasStartingCardNativeAcceptance } from './starting-card-health.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 export type { SessionWaiting } from './session-wait-state.js';
@@ -73,7 +74,7 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
     waiting.dispatch = {
       state: classifyPreviousTurnDispatch({
         targetTurnId,
-        queuedTurnIds: ds.typeAheadPromptTurnIds,
+        queuedTurnIds: liveTypeAheadTurnIds(ds),
         delivery: targetTurnId ? ds.typeAheadDeliveryByTurnId?.get(targetTurnId) : undefined,
         cliId,
       }),

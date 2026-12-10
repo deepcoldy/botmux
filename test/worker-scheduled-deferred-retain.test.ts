@@ -327,6 +327,76 @@ describe('deferred scheduled input retired while its write-edge admission is pen
     }
   });
 
+  it.each(['coalesce', 'STOP'] as const)('TraeX picker early refusal after %s retirement adds no failure settlement', async retire => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'allow', 'allow', 'allow'], true);
+    h.scope.lastInitConfig.cliId = 'traex';
+    const authority = useRealTurnAuthority(h.scope);
+    Object.assign(h.scope, {
+      holdNativeInputForHardBlock: vi.fn(),
+      emitTurnTerminal: vi.fn(),
+      dropFailedBridgeMark: vi.fn(),
+    });
+    let releasePrecheck!: () => void;
+    let markParked!: () => void;
+    const parked = new Promise<void>(resolve => { markParked = resolve; });
+    const precheck = new Promise<void>(resolve => { releasePrecheck = resolve; });
+    const submittedTexts: string[] = [];
+    const submit = h.scope.cliAdapter.writeInput.getMockImplementation()!;
+    h.scope.cliAdapter.writeInput.mockImplementation(async (...args: any[]) => {
+      const result = await submit(...args);
+      if (result?.submitted === true) submittedTexts.push(args[1]);
+      return result;
+    });
+    h.scope.cliAdapter.writeInput.mockImplementationOnce(async () => {
+      markParked();
+      await precheck;
+      return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'picker refused before beforeSubmit',
+      };
+    });
+    const flushA = h.flush();
+    await parked;
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const turnB = scheduledTurnId('b');
+    const runB = {
+      content: 'run B', turnId: turnB, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'a1b2c3d4', runId: 'run-2', turnId: turnB, trigger: 'scheduler' },
+    };
+    if (retire === 'coalesce') {
+      h.scope.pendingMessages.push(runB);
+      loadWorkerFunction<() => void>('coalescePendingScheduledInputs', h.scope)();
+      expect(h.scope.pendingMessages).toEqual([runB]);
+    } else {
+      loadWorkerFunction<() => void>('discardScheduledBacklogForStop', h.scope)();
+      expect(h.scope.pendingMessages).toEqual([]);
+    }
+    expect(rejections(runA.turnId)).toBe(1);
+
+    releasePrecheck();
+    await flushA;
+    expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    expect(h.scope.holdNativeInputForHardBlock).not.toHaveBeenCalled();
+    expect(h.scope.send.mock.calls.filter(([event]: [any]) =>
+      event.type === 'user_notify' || event.type === 'turn_terminal')).toEqual([]);
+
+    if (retire === 'coalesce') {
+      expect(submittedTexts).toEqual(['run B']);
+      expect(preparedFor(h.scope, turnB)).toEqual(PREPARED_ONCE);
+      expect(authority.snapshot()).toMatchObject({ turnId: turnB, started: true });
+      expect(rejections(turnB)).toBe(0);
+    } else {
+      expect(submittedTexts).toEqual([]);
+      expect(authority.snapshot()).toBeUndefined();
+      expect(h.scope.cliGenerationTurnWrites).toBe(0);
+    }
+    expect(h.scope.pendingMessages).toEqual([]);
+  });
+
   it('an admitted deferred run that keeps its queue ownership is prepared once, at beforeSubmit', async () => {
     const { h, item: runA } = scheduledHarness(['allow', 'allow'], true);
     const authority = useRealTurnAuthority(h.scope);

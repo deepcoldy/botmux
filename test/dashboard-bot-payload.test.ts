@@ -227,6 +227,35 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, { herdr: ['split'] })).toMatchObject({ herdr: null });
   });
 
+  it('carries the saved herdr block through offline sparse recovery, normalized like the daemon projection', () => {
+    // #4994：daemon 离线时 /api/bots 的恢复行只从 bots.json 取 sparse overrides；
+    // 漏 herdr 会让离线行把已保存放置显示成空草稿。
+    const rawHerdr = {
+      sessionName: '  default  ',
+      placement: 'split',
+      workspace: 'ws-1',
+      tab: '3',
+      splitDirection: 'right',
+      chatTypes: ['group', 'group', 'bogus'],
+      unknownField: 'dropped',
+    };
+    const overrides = sparseOverridesFromRawBotConfig({ herdr: rawHerdr });
+    expect(overrides.herdr).toEqual({
+      sessionName: 'default',
+      placement: 'split',
+      workspace: 'ws-1',
+      tab: '3',
+      splitDirection: 'right',
+      chatTypes: ['group'],
+    });
+    expect(botDefaultsPayload({ larkAppId: 'app' }, overrides).herdr).toEqual(overrides.herdr);
+    // 缺省 / 空对象 / null / 非对象手改值都回 null，与在线缺省形状一致。
+    expect(sparseOverridesFromRawBotConfig({}).herdr).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ herdr: {} }).herdr).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ herdr: null }).herdr).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ herdr: 'split' }).herdr).toBeNull();
+  });
+
   it('round-trips the task-routing profile for the participation switch and drops malformed edits', () => {
     const taskRouting = { enabled: true, costTier: 'low', strengths: '小修', limitations: '不做迁移' };
     expect(botDefaultsPayload({ larkAppId: 'app' }, { taskRouting }).taskRouting).toEqual(taskRouting);
