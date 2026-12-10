@@ -151,6 +151,11 @@ function isAssignmentListKey(key: string, parts: string[] = normalizeKeyParts(ke
     // `sessionIDs` normalizes to session/id/s; `sidS` style to sid/s.
     if ((parts[i] === 'id' || parts[i] === 'sid') && parts[i + 1] === 's') return true;
   }
+  // Explicit `…IdList` / `…SidList` carriers (`sessionIdList`,
+  // `requestSidList`) are comma lists too. Gate on the trusted session/SID
+  // id-list classification so a bare non-credential `idList` is untouched and
+  // a singular `sessionId` (no `list` tail) stays scalar (review 6287726902).
+  if (parts[parts.length - 1] === 'list' && isIdListKey(key, parts)) return true;
   return parts.some(compactPartIsPluralSessionId);
 }
 
@@ -363,7 +368,7 @@ function structuredValueEnd(text: string, start: number): number {
     // code
     if (c === '/' && text[i + 1] === '/') { mode = 'line'; i++; continue; }
     if (c === '/' && text[i + 1] === '*') { mode = 'block'; i++; continue; }
-    if (c === '/' && regexCanStart(prevSig)) {
+    if (c === '/' && (regexCanStart(prevSig) || slashFollowsRegexKeyword(text, i))) {
       mode = 'regex';
       continue;
     }
@@ -384,6 +389,30 @@ function structuredValueEnd(text: string, start: number): number {
     if (!/\s/.test(c)) prevSig = c;
   }
   return n; // unbalanced/unclosed -> consume to EOF
+}
+
+/** Keywords after which a `/` starts a regex literal rather than division.
+ *  These introduce an expression position, so `return /}/` is a regex while
+ *  `return a / b` keeps `/` as division (the immediately preceding token is
+ *  `a`, not the keyword). */
+const REGEX_INTRODUCING_KEYWORDS = new Set([
+  'return', 'throw', 'typeof', 'instanceof', 'case', 'in', 'of',
+  'delete', 'void', 'yield', 'await', 'new', 'else', 'do',
+]);
+
+/** Whether the token immediately before the `/` at `slashIndex` (skipping
+ *  whitespace) is a regex-introducing keyword. A `.` directly before the word
+ *  means member access (`obj.in / 2`) and must stay division. Linear in the
+ *  surrounding token: each identifier char is scanned back at most once across
+ *  the slashes of a value. */
+function slashFollowsRegexKeyword(text: string, slashIndex: number): boolean {
+  let k = slashIndex - 1;
+  while (k >= 0 && /\s/.test(text[k]!)) k--;
+  const wordEnd = k + 1;
+  while (k >= 0 && /[A-Za-z0-9_$]/.test(text[k]!)) k--;
+  if (k >= 0 && text[k] === '.') return false; // `obj.key / x` is division
+  const word = text.slice(k + 1, wordEnd);
+  return REGEX_INTRODUCING_KEYWORDS.has(word);
 }
 
 /** Whether a `/` after `prevSig` begins a regex literal rather than division.
@@ -1589,8 +1618,11 @@ function normalizePemLabel(label: string): string {
  *  is likewise left to the main scanner. `<redacted>` has no quote/backslash
  *  so a precise replacement stays valid at every serialization layer. */
 function scrubEscapedPemBlocks(text: string): string {
+  // Only PRIVATE material is a secret candidate. A bare `PGP` prefix is not
+  // sufficient: `PGP PUBLIC KEY BLOCK` is public key material and must be kept
+  // (review 6287726902 P3); `PGP PRIVATE KEY BLOCK` still matches PRIVATE.
   // Capture the outer label so it can seed the exact-match stack.
-  const beginRe = /-{5}BEGIN[ \t]+([A-Z0-9 ]{0,120}?(?:PRIVATE|PGP)[A-Z0-9 ]{0,64}?)-{5}/gi;
+  const beginRe = /-{5}BEGIN[ \t]+([A-Z0-9 ]{0,120}?PRIVATE[A-Z0-9 ]{0,64}?)-{5}/gi;
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;

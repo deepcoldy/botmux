@@ -3694,6 +3694,69 @@ it('#4810 R38: escaped-PEM END must exactly match the normalized BEGIN label sta
   expect(() => JSON.parse(outNestedCross)).not.toThrow();
 });
 
+it('#4810 R39: IdList carriers, return-keyword regex, and escaped PGP PUBLIC', () => {
+  // review 6287726902 P2-1: `sessionIdList` / `requestSidList` are sensitive
+  // list carriers; a quoted assignment-shaped second item is a list member, not
+  // a scalar sibling.
+  expect(scrubTraceArtifactText('sessionIdList=one,two="SECRET-ID-LIST-R39"'))
+    .not.toContain('SECRET-ID-LIST-R39');
+  expect(scrubTraceArtifactText('requestSidList=one,two="SECRET-SID-LIST-R39"'))
+    .not.toContain('SECRET-SID-LIST-R39');
+  expect(scrubTraceArtifactText('sessionIdList="one",two="SECRET-ID-LIST2-R39"'))
+    .not.toContain('SECRET-ID-LIST2-R39');
+  expect(scrubTraceArtifactText('sessionIdList=one,two=SECRET-ID-UQ-R39'))
+    .not.toContain('SECRET-ID-UQ-R39');
+  // Singular scalar sessionId still releases the quoted common sibling.
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R39"'))
+    .toContain('after="PUBLIC-R39"');
+  // A bare non-credential `idList` is not classified as a secret key.
+  expect(scrubTraceArtifactText('idList=one,two=PUBLIC-IDLIST-R39'))
+    .toBe('idList=one,two=PUBLIC-IDLIST-R39');
+
+  // P2-2: `/}/` after `return` is a regex literal, so its `}` must not close
+  // the object early; the secret field and the independent PUBLIC line are
+  // handled correctly.
+  const fnObj = 'password={f: function(){ return /}/; }, foo: "SECRET-FOO-R39"}\nPUBLIC-LINE-R39';
+  const outFn = scrubTraceArtifactText(fnObj);
+  expect(outFn).not.toContain('SECRET-FOO-R39');
+  expect(outFn).toContain('PUBLIC-LINE-R39');
+  // Arrow function already worked; keep it as a control.
+  const arrowObj = 'password={f: ()=> /}/, foo:"SECRET-ARROW-R39"}\nPUBLIC-ARROW-R39';
+  const outArrow = scrubTraceArtifactText(arrowObj);
+  expect(outArrow).not.toContain('SECRET-ARROW-R39');
+  expect(outArrow).toContain('PUBLIC-ARROW-R39');
+  // Genuine division (including a member-access `obj.in / 2`) still balances
+  // and keeps the trailing public line.
+  const divObj = 'password={v: obj.in / 2, z:"SECRET-DIV-R39"}\nPUBLIC-DIV-R39';
+  const outDiv = scrubTraceArtifactText(divObj);
+  expect(outDiv).not.toContain('SECRET-DIV-R39');
+  expect(outDiv).toContain('PUBLIC-DIV-R39');
+  // Other regex-introducing keywords.
+  for (const kw of ['throw', 'typeof', 'case', 'yield', 'await']) {
+    const t = `password={f: function(){ ${kw} /}/; }, z:"SECRET-KW-R39"}\nPUB-KW-R39`;
+    const o = scrubTraceArtifactText(t);
+    expect(o).not.toContain('SECRET-KW-R39');
+    expect(o).toContain('PUB-KW-R39');
+  }
+
+  // P2-3: escaped PGP PUBLIC KEY BLOCK is public material and must survive in
+  // single and double JSON serialization; PGP PRIVATE is still scrubbed.
+  const pgpPublic = '-----BEGIN PGP PUBLIC KEY BLOCK-----\nPUBLICKEYMATERIAL-R39\n-----END PGP PUBLIC KEY BLOCK-----';
+  const pubOne = JSON.stringify({ pem: pgpPublic, after: 'PUBLIC-PGP-R39' });
+  const outPubOne = scrubTraceArtifactText(pubOne);
+  expect(outPubOne).toContain('PUBLICKEYMATERIAL-R39');
+  expect(outPubOne).toContain('PUBLIC-PGP-R39');
+  expect(() => JSON.parse(outPubOne)).not.toThrow();
+  const pubDbl = JSON.stringify(JSON.stringify({ pem: pgpPublic, after: 'P2-R39' }));
+  const outPubDbl = scrubTraceArtifactText(pubDbl);
+  expect(outPubDbl).toContain('PUBLICKEYMATERIAL-R39');
+  const pubOuter = JSON.parse(outPubDbl) as string;
+  expect(() => JSON.parse(pubOuter)).not.toThrow();
+  const pgpPrivate = '-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGPSECRET-R39\n-----END PGP PRIVATE KEY BLOCK-----';
+  const privOne = JSON.stringify({ pem: pgpPrivate, after: 'P-PRIV-R39' });
+  expect(scrubTraceArtifactText(privOne)).not.toContain('PGPSECRET-R39');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
