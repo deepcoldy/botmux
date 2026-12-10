@@ -12641,6 +12641,12 @@ export interface SessionRestartOptions {
    *  toward its "second restart in a row starts a new conversation" fallback;
    *  a launch that then fails still counts through the crash restart after it. */
   launchSettingChange?: true;
+  /** A single-setting in-place reload (the Claude reasoning-effort pick) must
+   *  leave the running process's Advisor launch untouched. The restart IPC then
+   *  omits the tri-state `claudeAdvisor` field so the worker keeps its snapshot
+   *  instead of clearing it when the Advisor picker switch is off (where
+   *  `latestClaudeAdvisorForRespawn` emits an explicit null). */
+  preserveClaudeAdvisor?: true;
 }
 
 export interface SessionRestartRequest {
@@ -12765,7 +12771,7 @@ export function requestSessionRestart(
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
             ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...latestClaudeAdvisorForRespawn(ds) }), model, codexModelPinApply,
+            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? {} : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),

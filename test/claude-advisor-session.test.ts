@@ -363,6 +363,38 @@ describe('applying a pick with an in-place reload', () => {
     expect(latestClaudeAdvisorForRespawn(ds)).toEqual({ claudeAdvisor: { mode: 'off' } });
   });
 
+  it('an effort-only reload with the picker off omits Advisor so the worker keeps its current launch', () => {
+    const ds = fixture();
+    setSessionClaudeAdvisor(ds, 'off');
+    noteClaudeAdvisorLaunch(ds, 'off');
+    // The live worker snapshot still carries what the running process started with.
+    const snapshot: any = { claudeAdvisor: { mode: 'off' } };
+    bot.claudeAdvisorButton = false;
+    // The Claude reasoning-effort apply-now reload is a single-setting restart.
+    requestSessionRestart(ds, { source: 'card', notify: vi.fn(async () => {}) }, { preserveClaudeAdvisor: true });
+    const msg = restarts(ds)[0]!;
+    expect(Object.prototype.hasOwnProperty.call(msg, 'claudeAdvisor')).toBe(false);
+    applyWorkerLaunchModel(snapshot, msg);
+    expect(snapshot.claudeAdvisor).toEqual({ mode: 'off' });
+    // The respawn therefore carries the running process's choice (the env var),
+    // not the global default the switch-off gate would otherwise resolve to.
+    expect(resolveClaudeAdvisorLaunch({ launch: snapshot.claudeAdvisor, adapterId: 'claude-code', cliVersion: V }).env)
+      .toEqual({ [DISABLE]: '1' });
+  });
+
+  it('a full restart with the picker off still explicitly clears Advisor (switch-off semantics)', () => {
+    const ds = fixture();
+    setSessionClaudeAdvisor(ds, 'off');
+    noteClaudeAdvisorLaunch(ds, 'off');
+    const snapshot: any = { claudeAdvisor: { mode: 'off' } };
+    bot.claudeAdvisorButton = false;
+    requestSessionRestart(ds, { source: 'slash', notify: vi.fn(async () => {}) });
+    const msg = restarts(ds)[0]!;
+    expect(msg.claudeAdvisor).toBeNull();
+    applyWorkerLaunchModel(snapshot, msg);
+    expect(snapshot.claudeAdvisor).toBeUndefined();
+  });
+
   it('the session edges apply a pending pick only when idle or at a turn end, and leave other sessions alone', async () => {
     const ds = fixture();
     const quiet = fixture();

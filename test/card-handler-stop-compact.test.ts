@@ -1579,6 +1579,9 @@ describe('Claude card effort with claudeEffortApplyNow', () => {
     expect(observer).toMatchObject({ source: 'card', notify: expect.any(Function) });
     // An effort reload must never replay unconfirmed input.
     expect(opts?.allowUnconfirmedActivationReplay).toBeUndefined();
+    // A single-setting reload preserves the running process's Advisor launch
+    // even when the Advisor picker switch is off (P2-1).
+    expect(opts?.preserveClaudeAdvisor).toBe(true);
     expect(result).toMatchObject({ toast: { type: 'success', content: text('card.effort.claude_restarting') }, card: { type: 'raw' } });
     expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
   });

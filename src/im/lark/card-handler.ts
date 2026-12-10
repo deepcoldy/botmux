@@ -4439,7 +4439,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               }),
               post: card => sessionReply(rootId, card, 'interactive'),
             }),
-          });
+          }, { preserveClaudeAdvisor: true });
           if (!restart || restart.startFailure || restart.joined) return 'claude_saved' as const;
           logger.info(`[${tag(ds)}] Claude session effort ${effort} saved; in-place reload requested`);
           return 'claude_restarting' as const;
