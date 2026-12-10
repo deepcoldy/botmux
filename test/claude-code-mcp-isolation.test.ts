@@ -104,6 +104,14 @@ describe('claude-code buildArgs MCP isolation', () => {
     expect(servers['__proto__']).toMatchObject({ command: '/usr/bin/weird' });
   });
 
+  it('fails closed when __proto__ is only inherited, not defined', () => {
+    // Empty mcpServers: installed["__proto__"] resolves to Object.prototype.
+    writeStateFile({});
+    expect(() => createClaudeCodeAdapter('/usr/bin/claude')
+      .buildArgs({ ...BASE, claudeCodeIsolation: { strictMcpConfig: true, allowedMcpServers: ['__proto__'] } }))
+      .toThrow(/__proto__/);
+  });
+
   it('keeps the process level settings and hooks untouched when strict', () => {
     const args = createClaudeCodeAdapter('/usr/bin/claude')
       .buildArgs({ ...BASE, claudeCodeIsolation: { strictMcpConfig: true } });

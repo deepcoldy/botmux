@@ -1159,7 +1159,11 @@ function strictMcpConfigArgs(
   // key instead of invoking Object.prototype's setter and vanishing from JSON.
   const servers: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const name of names) {
-    const entry = installed[name];
+    // Own-property check is required: reading installed["__proto__"] on a
+    // config without that server inherits Object.prototype (an object), which
+    // would otherwise look like a valid definition and emit a bogus entry
+    // instead of failing closed.
+    const entry = Object.hasOwn(installed, name) ? installed[name] : undefined;
     if (entry !== undefined) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         throw new Error(`claude-code MCP isolation: server "${name}" in ${stateJsonPath} is not an object`);
