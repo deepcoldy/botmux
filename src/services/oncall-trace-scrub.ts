@@ -362,9 +362,12 @@ function skipQuotedItem(text: string, i: number): number {
  *  (LF/CRLF/CR). Continues across a line break only when the prior item ended
  *  with a trailing `,`/`;` or the next line is indented (obs-fold). A scalar
  *  with no list delimiter ends at its first whitespace, so adjacent public
- *  fields (`sessionId=abc user=alice`) are preserved. Returns the exclusive end
- *  offset. */
-function listValueEnd(text: string, start: number): number {
+ *  fields (`sessionId=abc user=alice`) are preserved. When `jsonStructural` is
+ *  set (a quoted JSON key followed by `:`), `}`/`]` also terminate so a numeric
+ *  JSON scalar keeps its closing brace; in raw `=` context those chars may be
+ *  part of an opaque token (`abc)SECRET`) and are consumed. Returns the
+ *  exclusive end offset. */
+function listValueEnd(text: string, start: number, opts: { jsonStructural?: boolean } = {}): number {
   const n = text.length;
   let i = start;
   while (i < n) {
@@ -392,12 +395,12 @@ function listValueEnd(text: string, start: number): number {
       // Lone quoted scalar: end before its closing quote so the delimiter is kept.
       return closeQuote;
     }
-    // Unquoted item: run until a delimiter / horizontal ws / line break / JSON
-    // structural closer (so a numeric scalar `123}` keeps its closing brace).
+    // Unquoted item: run until a delimiter / horizontal ws / line break. JSON
+    // structural closers only stop in quoted-JSON-key context.
     while (i < n) {
       const c = text[i]!;
-      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r'
-        || c === '}' || c === ']' || c === ')') break;
+      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
+      if (opts.jsonStructural && (c === '}' || c === ']')) break;
       i++;
     }
     if (i >= n) return n;
@@ -441,8 +444,14 @@ function scrub(text: string, includeUrls: boolean): string {
       // Whitespace around the separator may span LF/CRLF (folded headers, pretty
       // JSON); use \s so a value on the next line is still redacted.
       start = scan(text, matches.lastIndex, /\s/);
-      if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /\s/);
+      const sepChar = text[start];
+      if (sepChar === '=' || sepChar === ':') start = scan(text, start + 1, /\s/);
       else if (start === matches.lastIndex || !match[1]) continue;
+      // A quoted JSON key with a ':' separator is a real structural context: a
+      // trailing `}`/`]` closes the enclosing JSON and must survive. A raw
+      // `key=value` token may contain those chars opaquely (`abc)SECRET`).
+      const quotedJsonKey = match[2] !== undefined && (head[0] === '"' || head[0] === "'");
+      const jsonStructural = quotedJsonKey && sepChar === ':';
       // Serialized JSON escapes the value quotes as one or more backslashes +
       // quote (\" for one layer, \\\" for two). Record the opener run length so
       // the matching-layer closer is distinguished from deeper inner quotes.
@@ -469,7 +478,7 @@ function scrub(text: string, includeUrls: boolean): string {
         // scanner; a plain scalar uses the normal run.
         const structured = structuredValueEnd(text, start);
         if (structured >= 0) end = structured;
-        else if (valueSpansList(keyName)) end = listValueEnd(text, start);
+        else if (valueSpansList(keyName)) end = listValueEnd(text, start, { jsonStructural });
         else end = assignmentEnd(text, start);
       } else if (valueSpansList(keyName)) {
         // Plain-quoted cookie/id list (`"a", "b"` / `"x"; y=z`): scan all items.

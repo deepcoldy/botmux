@@ -3333,6 +3333,26 @@ it('#4810 R31: numeric JSON closers preserved, escaped numeric siblings, dotted 
   expect(scrubTraceArtifactText('session.id=SECRET-DOT')).toBe('session.id=<redacted>');
 });
 
+it('#4810 R32: structural closers only in JSON context; raw opaque closers consumed', () => {
+  // review 6285605828: the R31 unconditional `}])` stop truncated raw tokens.
+  // Quoted JSON numeric scalars keep the closing brace...
+  for (const t of ['{"sessionId":123}', '{"Cookie":123}', '{"sessionIds":123}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(out.endsWith('}')).toBe(true);
+    expect(out).not.toContain('123');
+  }
+  // ...but in a raw `key=value` token those chars are opaque and the secret
+  // after the closer must still be erased, with the following field kept.
+  expect(scrubTraceArtifactText('sessionId=abc)SECRET-PAREN user=alice'))
+    .toBe('sessionId=<redacted> user=alice');
+  expect(scrubTraceArtifactText('sessionId=abc]SECRET-BRACKET user=alice'))
+    .toBe('sessionId=<redacted> user=alice');
+  expect(scrubTraceArtifactText('sessionId=abc}SECRET-BRACE user=alice'))
+    .toBe('sessionId=<redacted> user=alice');
+  expect(scrubTraceArtifactText('sessionIds=abc)SECRET-LIST')).not.toContain('SECRET-LIST');
+  expect(scrubTraceArtifactText('Cookie=abc}SECRET-COOKIE')).not.toContain('SECRET-COOKIE');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
