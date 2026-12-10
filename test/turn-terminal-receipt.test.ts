@@ -394,7 +394,7 @@ describe('independent turn terminal receipt', () => {
       expect(publishFinal).not.toHaveBeenCalled();
     });
 
-    it.each(['config', 'profile', 'tilde', 'instance'] as const)(
+    it.each(['config', 'profile', 'tilde', 'instance', 'legacy'] as const)(
       'passes the frozen %s home through the real empty-reply recovery IPC path', async kind => {
         const { ds, terminal } = incident('frozen_home_' + kind);
         Object.assign(botConfig, { cliConfigDir: '/new-bot-home' });
@@ -403,14 +403,21 @@ describe('independent turn terminal receipt', () => {
         if (kind === 'profile') ds.session.codexProfileHome = selected;
         else ds.session.cliConfigDir = selected;
         if (kind === 'instance') ds.session.cliInstanceBinding = {
+          version: 1, source: 'pool', instanceId: 'a', cliId: 'codex',
+          codexHome: join(dataDir, 'bound-home'), authMode: 'isolated',
+        };
+        if (kind === 'legacy') ds.session.cliInstanceBinding = {
           version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
-          codexHome: join(dataDir, 'bound-home'), authMode: 'global',
+          codexHome: join(dataDir, 'stale-bound-home'), authMode: 'global',
         };
         selectSummary.mockResolvedValue({ kind: 'blocked', reason: 'no_evidence' });
         await deliver(ds, terminal);
         await settle(ds);
+        // Explicit pool/default/goal bindings stay authoritative; a legacy
+        // migration binding yields to the session's real frozen directory.
         const expected = kind === 'instance' ? ds.session.cliInstanceBinding!.codexHome
-          : kind === 'tilde' ? join((await import('node:os')).homedir(), 'old-session-home') : frozen;
+          : kind === 'tilde' ? join((await import('node:os')).homedir(), 'old-session-home')
+          : frozen;
         expect(readEvidence).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
           codexHome: expected,
         }), readOrigin.mock.results[0].value);
