@@ -41,6 +41,7 @@ import {
 import { modelPinText } from '../../core/model-pin.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
+import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
@@ -1558,8 +1559,9 @@ export function buildStreamingCard(
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
-  // The Advisor note sits right under the row holding the Advisor button. Plain
-  // text: in the non-bare case it carries the CLI's own words.
+  // The Advisor note (latest `/advisor` result, shown while no picker choice
+  // is saved) sits right under the button row. Plain text: in the non-bare
+  // case it carries the CLI's own words.
   const advisorNote = !adoptMode && !isRemoteCliId(cliId) && usage?.advisorNote
     ? { tag: 'note', elements: [{ tag: 'plain_text', content: usage.advisorNote.kind === 'on'
       ? t('card.advisor.on', { name: usage.advisorNote.name }, locale)
@@ -1660,6 +1662,7 @@ export function buildStreamingCard(
   }
   const effortControl = !adoptMode && usage?.reasoningControl;
   const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
@@ -1677,7 +1680,7 @@ export function buildStreamingCard(
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
     if (advisorNote) elements.push(advisorNote);
-  } else if (morePanelButtons.length > 0 || hasEffortControl) {
+  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -1778,6 +1781,40 @@ export function buildStreamingCard(
     } else {
       elements.push({ tag: 'action', actions: [effortSelect] });
       elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+    }
+  }
+  // Advisor picker (bots.json claudeAdvisorButton): this session only, applied
+  // by an in-place reload. Same shape and placement as the effort picker.
+  if (advisorControl) {
+    const advisorTitle = t('card.advisor.select', undefined, locale);
+    const advisorLabel = (choice: string) => choice === 'default' ? t('card.advisor.option_default', undefined, locale)
+      : choice === 'off' ? t('card.advisor.option_off', undefined, locale)
+        : t('card.advisor.option_on', { name: claudeAdvisorModelDisplayName(choice.slice('on:'.length)) }, locale);
+    const advisorSelect = {
+      tag: 'select_static',
+      placeholder: { tag: 'plain_text', content: advisorTitle },
+      initial_option: advisorControl.selected,
+      options: advisorControl.choices.map(choice => ({
+        text: { tag: 'plain_text', content: `${advisorTitle}: ${advisorLabel(choice)}` },
+        value: choice,
+      })),
+      value: { action: 'set_claude_advisor', ...actionBase, expected_advisor: advisorControl.selected },
+    };
+    const advisorScope = t(!advisorControl.pending ? 'card.advisor.scope'
+      : advisorControl.nextStart ? 'card.advisor.pending_next_start' : 'card.advisor.pending_reload', undefined, locale);
+    if (foldedMorePanelElements) {
+      foldedMorePanelElements.push({
+        ...advisorSelect,
+        width: 'fill',
+        margin: '6px 0px 0px 0px',
+      }, {
+        tag: 'markdown',
+        text_size: 'notation',
+        content: advisorScope,
+      });
+    } else {
+      elements.push({ tag: 'action', actions: [advisorSelect] });
+      elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: advisorScope }] });
     }
   }
 

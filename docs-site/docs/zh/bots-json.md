@@ -596,8 +596,8 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
 | `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
-| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加「🧠 Advisor」按钮，点一下在会话里输入 `/advisor <claudeAdvisorButtonModel>`；Claude Code 回报设置成功后卡片显示「Advisor 已开启」。默认关闭。见[实时流式卡片](/cards#advisor-按钮) |
-| `claudeAdvisorButtonModel` | Advisor 按钮传给 `/advisor` 的模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
+| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加 Advisor 下拉框（跟随默认 / 开 / 关），只对当前会话生效，不改 Claude Code 的全局设置；选完后原地重载会话（对话保留）。默认关闭。见[实时流式卡片](/cards#advisor-选项) |
+| `claudeAdvisorButtonModel` | 下拉框里「开」用的 Advisor 模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
 | `streamingCardAutoTitle` | 实时卡片标题优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity、Claude Code / Aiden / Seed / Relay〔暂不含 Genius〕与 Codex），并随 CLI 最新总结动态更新；默认关闭。标题生成前回退为本轮用户输入，只读本地元数据、不产生额外模型调用。Codex adopt / 外部历史会话没有可重放的原生标题事件时继续显示回退标题，不补采既有标题。可在 Dashboard 卡片行为区、`/botconfig set streamingCardAutoTitle on` 或 `botmux setup add/edit --streaming-card-auto-title true` 配置 |
 | `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |

@@ -165,6 +165,11 @@ export interface DaemonSession {
    *  prompt is on its way to the worker; that one is cleared by its owner.
    *  Read by liveSessionAtTurnBoundary before the daemon types anything of
    *  its own. In-memory only. */
+  /** Launch key (`off` / `on:<model>` / `default`) of the saved Advisor choice
+   *  whose one in-place reload was already requested (core/claude-advisor-apply.ts).
+   *  A new pick, or the pending one picked again, clears it. In-memory only:
+   *  after a daemon restart a still-pending choice gets one reload again. */
+  claudeAdvisorReloadRequested?: string;
   rawInputFence?: {
     /** `cliReadyGeneration` when the input was handed to the worker. */
     readyGeneration: number;

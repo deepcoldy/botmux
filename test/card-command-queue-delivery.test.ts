@@ -58,7 +58,7 @@ import { __testOnly_setCascadeTiming, cascadeTiming } from '../src/core/cli-idle
 import { runDetachedBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import * as cardBuilder from '../src/im/lark/card-builder.js';
-import { claudeAdvisorCommandButton, streamingCardCommandDigest } from '../src/im/lark/streaming-card-buttons.js';
+import { streamingCardCommandDigest } from '../src/im/lark/streaming-card-buttons.js';
 import { resetClaudeAdvisorReceiptCache } from '../src/services/claude-advisor-note.js';
 import * as queuedActivationReconcile from '../src/services/queued-activation-reconcile.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -514,13 +514,15 @@ describe('queued status-card command, through the daemon runtime and worker IPC'
 
 describe('Advisor note on the live card (bots.json claudeAdvisorButton)', () => {
   const ON = { claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable' } as const;
-  const advisorButton = claudeAdvisorCommandButton(ON)!;
+  // The switch no longer adds a button (the Advisor picker replaced it); a
+  // bot can still configure one that types /advisor, and the note follows it.
+  const advisorButton = { label: '🧠 Advisor', command: '/advisor fable' };
   const noteText = () => t('card.advisor.on', { name: 'Fable 5.2' }, localeForBot(APP));
 
   function advisorBot(extra: Partial<BotConfig> = {}): void {
     registerBot({
       larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
-      allowedUsers: ['ou_owner', 'ou_clicker', 'ou_user'], ...ON, ...extra,
+      allowedUsers: ['ou_owner', 'ou_clicker', 'ou_user'], ...ON, streamingCardCommandButtons: [advisorButton], ...extra,
     } as BotConfig);
   }
   /** Live card + a config-profile transcript where the resolver looks. */
@@ -712,7 +714,7 @@ describe('Advisor note on the live card (bots.json claudeAdvisorButton)', () => 
     }
   });
 
-  it('an Advisor click whose result lands after the ready edge still reaches the card', async () => {
+  it('a configured /advisor button click whose result lands after the ready edge still reaches the card', async () => {
     advisorBot();
     const { ds, ran } = liveCard();
     try {
