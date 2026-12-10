@@ -810,6 +810,33 @@ describe('issue #4963 — rootless native topic session and ask recovery', () =>
     expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toBeNull();
   });
 
+  it('prefers the single principal-lane runtime anchor over the un-anchored source wrapper', () => {
+    const ds = seedThreadSession(ROOT, 'lane owner');
+    ds.session.larkThreadId = THREAD;
+    const lane = { ...ds, runtimeRoutingAnchor: 'om_issue_4963_lane_a' } as DaemonSession;
+    activeSessions.set(sessionKey('om_issue_4963_lane_a', APP), lane);
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toEqual({
+      scope: 'thread', anchor: ROOT, messageRootId: ROOT,
+      runtimeRoutingAnchor: 'om_issue_4963_lane_a',
+    });
+  });
+
+  it('fails closed when one session exposes two distinct principal-lane runtime anchors', () => {
+    const ds = seedThreadSession(ROOT, 'multi-lane owner');
+    ds.session.larkThreadId = THREAD;
+    activeSessions.set(
+      sessionKey('om_issue_4963_lane_a', APP),
+      { ...ds, runtimeRoutingAnchor: 'om_issue_4963_lane_a' } as DaemonSession,
+    );
+    activeSessions.set(
+      sessionKey('om_issue_4963_lane_b', APP),
+      { ...ds, runtimeRoutingAnchor: 'om_issue_4963_lane_b' } as DaemonSession,
+    );
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toBeNull();
+  });
+
   it('uses an exact quoted pending card to recover its chat session, with strict app/chat isolation', async () => {
     const ds = seedLiveChatSession();
     let delivered = false;

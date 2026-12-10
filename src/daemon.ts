@@ -4707,17 +4707,29 @@ function resolveRootlessTopicReply(
   larkAppId: string,
 ): RootlessTopicRoute | null {
   if (!isNativeTopicId(topic.threadId)) return null;
-  const liveThreads = new Map<string, DaemonSession>();
+  const liveBySession = new Map<string, DaemonSession[]>();
   for (const ds of activeSessions.values()) {
     if (ds.larkAppId !== larkAppId || ds.chatId !== chatId || ds.scope === 'chat'
       || ds.session.status !== 'active' || ds.session.larkThreadId !== topic.threadId) continue;
-    liveThreads.set(ds.session.sessionId, ds);
+    const wrappers = liveBySession.get(ds.session.sessionId);
+    if (wrappers) wrappers.push(ds);
+    else liveBySession.set(ds.session.sessionId, [ds]);
   }
   // A real thread owner wins over card recovery. Ambiguous ownership fails
   // closed instead of selecting whichever Map row happened to be visited first.
-  if (liveThreads.size > 1) return null;
-  if (liveThreads.size === 1) {
-    const ds = liveThreads.values().next().value!;
+  if (liveBySession.size > 1) return null;
+  if (liveBySession.size === 1) {
+    const wrappers = liveBySession.values().next().value!;
+    // One session may have multiple principal-lane wrappers under different
+    // runtime anchors. This locator cannot tell which lane the sender belongs
+    // to, so two DISTINCT anchors are ambiguous and fail closed. A single lane
+    // anchor alongside the un-anchored source wrapper is deterministic and the
+    // lane wrapper is preferred.
+    const anchors = new Set(
+      wrappers.map(ds => ds.runtimeRoutingAnchor).filter((a): a is string => typeof a === 'string' && a.length > 0),
+    );
+    if (anchors.size > 1) return null;
+    const ds = wrappers.find(candidate => !!candidate.runtimeRoutingAnchor) ?? wrappers[0]!;
     return ds.session.rootMessageId ? rootlessTopicRouteFromLive(ds, ds.session.rootMessageId) : null;
   }
   const storedThreads = sessionStore.listSessions().filter(s =>
