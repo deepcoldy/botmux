@@ -77,6 +77,7 @@ describe.skipIf(process.platform !== 'linux')('openLocalTerminalForSession spawn
     cp.spawnSync.mockImplementation((cmd: string, args: string[]) => {
       const target = String(args?.[args.length - 1] ?? '');
       if (cmd === 'test' && target === '/bin/echo') return { status: 0, stdout: '', stderr: '' };
+      if (cmd === 'test' && (target === 'ttadk' || target.endsWith('/ttadk'))) return { status: 0, stdout: '', stderr: '' };
       const found = target.endsWith('/xdg-terminal-exec') || target === 'xdg-terminal-exec';
       return { status: found ? 0 : 1, stdout: '', stderr: '' };
     });
@@ -89,7 +90,7 @@ describe.skipIf(process.platform !== 'linux')('openLocalTerminalForSession spawn
     vi.stubEnv(PM2_GRACEFUL_EXIT_CODE_ENV, '90');
     const { openLocalTerminalForSession } = await import('../src/core/local-terminal-opener.js');
 
-    const result = openLocalTerminalForSession(session());
+    const result = await openLocalTerminalForSession(session());
     expect(result.ok).toBe(true);
     expect(cp.spawn).toHaveBeenCalledOnce();
     const opts = cp.spawn.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv };
@@ -98,5 +99,19 @@ describe.skipIf(process.platform !== 'linux')('openLocalTerminalForSession spawn
     expect(opts.env[PM2_GRACEFUL_EXIT_CODE_ENV]).toBeUndefined();
     // Sanity: unrelated env still flows through (we didn't hand it an empty env).
     expect(opts.env.DISPLAY).toBe(':0');
+  });
+
+  it('does not apply a stale TTADK capability after the wrapper changes during the probe', async () => {
+    const { openLocalTerminalForSession } = await import('../src/core/local-terminal-opener.js');
+    let answer!: (supported: boolean) => void;
+    const ds = session({ wrapperCli: 'ttadk codex' });
+    const pending = openLocalTerminalForSession(ds, () => new Promise<boolean>(resolve => { answer = resolve; }));
+    ds.session.wrapperCli = '/opt/old/ttadk codex';
+    answer(true);
+
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(result.command).toContain('-m glm-5.1');
+    expect(result.command).not.toContain('--default-model');
   });
 });

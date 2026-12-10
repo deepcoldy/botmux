@@ -7,7 +7,8 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { FileCursor } from './log-tailer.js';
-import type { BugfixCategory, BugfixDisposition } from './protocol.js';
+import type { BugfixCategory, BugfixDisposition, BugfixIncident, BugfixRemediation } from './protocol.js';
+import { emptyRemediationState, type RemediationState } from './remediator.js';
 
 export interface SignatureRecord {
   signature: string;
@@ -29,6 +30,10 @@ export interface SignatureRecord {
   pendingDisposition?: BugfixDisposition;
   pendingSince?: number;
   dispatchAttempts?: number;
+  /** What bugfix-bot did or why a human is needed, sent with the pending incident. */
+  pendingRemediation?: BugfixRemediation;
+  /** A completed remediation reports with the snapshot it acted on. */
+  pendingReport?: BugfixIncident;
 }
 
 export interface BugfixWatcherState {
@@ -43,10 +48,11 @@ export interface BugfixWatcherState {
   /** Resumable cursors for draining a rotated `path.1` archive, keyed by the
    *  main log path. Lets a >1 MiB archive span ticks and survive restart. */
   rotationDrain: Record<string, FileCursor>;
+  remediation: RemediationState;
 }
 
 export function emptyBugfixState(): BugfixWatcherState {
-  return { version: 1, cursors: {}, signatures: {}, dispatchTimes: [], diagnoseTimes: [], stallSuspects: {}, rotationDrain: {} };
+  return { version: 1, cursors: {}, signatures: {}, dispatchTimes: [], diagnoseTimes: [], stallSuspects: {}, rotationDrain: {}, remediation: emptyRemediationState() };
 }
 
 export function bugfixStateDir(dataDir: string): string {
@@ -75,6 +81,13 @@ export function loadBugfixState(path: string): BugfixWatcherState {
       diagnoseTimes: numbers(raw.diagnoseTimes),
       stallSuspects: isRecord(raw.stallSuspects) ? raw.stallSuspects as Record<string, number> : {},
       rotationDrain: isRecord(raw.rotationDrain) ? raw.rotationDrain as Record<string, FileCursor> : {},
+      remediation: isRecord(raw.remediation)
+        ? {
+          tasks: isRecord((raw.remediation as RemediationState).tasks) ? (raw.remediation as RemediationState).tasks : {},
+          restarts: Array.isArray((raw.remediation as RemediationState).restarts) ? (raw.remediation as RemediationState).restarts : [],
+          codeFixes: Array.isArray((raw.remediation as RemediationState).codeFixes) ? (raw.remediation as RemediationState).codeFixes : [],
+        }
+        : emptyRemediationState(),
     };
   } catch {
     return emptyBugfixState();
@@ -92,7 +105,8 @@ const JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
 
 export interface JournalEntry {
   at: string;
-  event: 'dispatched' | 'dispatch_failed' | 'undeliverable' | 'suppressed_budget' | 'downgraded_budget' | 'dropped_overflow';
+  event: 'dispatched' | 'dispatch_failed' | 'undeliverable' | 'suppressed_budget' | 'downgraded_budget' | 'dropped_overflow'
+    | 'remediation_started' | 'no_action';
   incidentId?: string;
   signature?: string;
   category?: string;

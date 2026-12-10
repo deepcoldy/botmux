@@ -860,6 +860,41 @@ describe('buildWrappedLaunch', () => {
       const out = buildWrappedLaunch('ttadk claude', [], (b) => `/abs/${b}`, { ttadkModel: 'glm-5' });
       expect(out.bin).toBe('/abs/ttadk');
     });
+
+    it('uses --default-model when ttadkUseDefaultModelFlag is true and no explicit model is set', () => {
+      const out = buildWrappedLaunch('ttadk codex', ['--resume', 'cid'], (b) => b, {
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(out.args).toEqual(['codex', '--default-model', '--skip-check', '--resume', 'cid']);
+
+      const blank = buildWrappedLaunch('ttadk claude', ['--x'], (b) => b, {
+        ttadkModel: '   ',
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(blank.args).toEqual(['claude', '--default-model', '--skip-check', '--x']);
+    });
+
+    it('keeps explicit -m even when ttadkUseDefaultModelFlag is true, and skips both for CoCo', () => {
+      const explicit = buildWrappedLaunch('ttadk codex', ['--resume', 'cid'], (b) => b, {
+        ttadkModel: 'gpt-5.4',
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(explicit.args).toEqual(['codex', '-m', 'gpt-5.4', '--skip-check', '--resume', 'cid']);
+
+      const coco = buildWrappedLaunch('ttadk coco', ['--session-id', 'sid'], (b) => b, {
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(coco.args).toEqual(['coco', '--skip-check', '--session-id', 'sid']);
+    });
+
+    it('decorateResumeForWrapper honors ttadkUseDefaultModelFlag when model is unset', () => {
+      expect(decorateResumeForWrapper('codex resume cid', 'ttadk codex', { ttadkUseDefaultModelFlag: true }))
+        .toBe('ttadk codex --default-model --skip-check resume cid');
+      expect(decorateResumeForWrapper('codex resume cid', 'ttadk codex', {
+        ttadkModel: 'gpt-5.4',
+        ttadkUseDefaultModelFlag: true,
+      })).toBe('ttadk codex -m gpt-5.4 --skip-check resume cid');
+    });
   });
 });
 

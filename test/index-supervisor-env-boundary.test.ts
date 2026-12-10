@@ -2,6 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  DEFAULT_REMEDIATOR_LIMITS,
+  emptyRemediationState,
+  Remediator,
+} from '../src/services/bugfix-bot/remediator.js';
+import { RestartNotAllowedError } from '../src/services/bugfix-bot/remediation-policy.js';
+import type { BugfixIncident } from '../src/services/bugfix-bot/protocol.js';
 
 const H5_PREFIX = 'BOTMUX_DASHBOARD_FEISHU_H5_';
 const FUTURE_H5_KEY = `${H5_PREFIX}FUTURE_ENTRY_TEST`;
@@ -10,9 +17,14 @@ const KEEP_KEY = 'BOTMUX_SUPERVISOR_ENTRY_KEEP_TEST';
 const RESTART_MARKER = 'BOTMUX_INTERNAL_REFRESH_DAEMON_ENV';
 const RESTART_FALLBACK = 'BOTMUX_INTERNAL_RESTART_ENV_FALLBACK';
 
+type RestartBot = (botAppId: string, assertAutoAllowed: () => void) => Promise<void>;
+
 const boundary = vi.hoisted(() => ({
   envAtFleetModuleLoad: undefined as NodeJS.ProcessEnv | undefined,
   envAtFleetStart: undefined as NodeJS.ProcessEnv | undefined,
+  fleetBots: [] as { name: string; appId: string; botIndex: number }[],
+  drainCommands: undefined as ((commands: unknown[]) => Promise<void>) | undefined,
+  restartBot: undefined as RestartBot | undefined,
 }));
 
 // Keep the real supervisor entry and its env scrub. Replace only the live fleet
@@ -23,7 +35,10 @@ vi.mock('../src/core/fleet-supervisor.js', () => {
   return {
     FleetSupervisor: class {
       async stopAll(): Promise<void> {}
-      async drainCommands(): Promise<void> {}
+      async drainCommands(commands: unknown[]): Promise<void> {
+        await boundary.drainCommands?.(commands);
+      }
+      async reconcileGroup(): Promise<void> {}
       start(): boolean {
         boundary.envAtFleetStart = { ...process.env };
         return true;
@@ -38,7 +53,7 @@ vi.mock('../src/core/fleet-runtime.js', () => ({
   fleetLogDir: () => '/unused/logs',
   fleetCommandPath: () => '/unused/fleet-commands.json',
   fleetCommandResultsPath: () => '/unused/fleet-command-results.json',
-  resolveFleetBots: () => [],
+  resolveFleetBots: () => boundary.fleetBots,
   resolveFleetMembers: () => [],
   resolveFleetDaemonEnv: () => ({ ...process.env }),
   resolveWecomGroup: () => ({ members: [], indeterminate: [], notes: [] }),
@@ -49,6 +64,15 @@ vi.mock('../src/core/fleet-runtime.js', () => ({
 vi.mock('../src/core/fleet-command-queue.js', () => ({
   drainFleetCommands: () => [],
   recordFleetCommandResult: () => {},
+}));
+
+// Capture the real entry's restart callback without starting a watcher, timers,
+// IPC, or daemon processes. The tests below drive this callback directly.
+vi.mock('../src/services/bugfix-bot/supervisor.js', () => ({
+  startSupervisorBugfixWatcher: async (opts: { restartBot?: RestartBot }) => {
+    boundary.restartBot = opts.restartBot;
+    return { start: () => undefined, stop: async () => undefined };
+  },
 }));
 
 // Run from inside a bot session, the real one would move this test process
@@ -85,6 +109,11 @@ afterEach(() => {
     RESTART_MARKER,
     RESTART_FALLBACK,
   ]) delete process.env[key];
+  boundary.fleetBots = [];
+  boundary.drainCommands = undefined;
+  boundary.restartBot = undefined;
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe('index-supervisor environment boundary', () => {
@@ -130,5 +159,147 @@ describe('index-supervisor environment boundary', () => {
       vi.unstubAllEnvs();
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+async function bootRestartCallback(): Promise<RestartBot> {
+  vi.stubEnv('BOTMUX_BUGFIX_BOT', '1');
+  vi.stubEnv('BOTMUX_TOPIC_SEARCH', '1');
+  boundary.fleetBots = [{ name: 'botmux-0', appId: 'cli_stuck', botIndex: 0 }];
+  boundary.restartBot = undefined;
+  vi.resetModules();
+  await import('../src/index-supervisor.js');
+  await vi.waitFor(() => expect(boundary.restartBot).toBeTypeOf('function'));
+  return boundary.restartBot!;
+}
+
+describe('index-supervisor automatic restart serialization', () => {
+  it('honors auto off while a restart is waiting behind another fleet operation', async () => {
+    const drainCalls: unknown[][] = [];
+    let releaseFirst!: () => void;
+    const firstDrain = new Promise<void>(resolve => { releaseFirst = resolve; });
+    boundary.drainCommands = commands => {
+      drainCalls.push(commands);
+      return drainCalls.length === 1 ? firstDrain : Promise.resolve();
+    };
+    const restartBot = await bootRestartCallback();
+    let allowed = true;
+    const assertAutoAllowed = () => {
+      if (!allowed) throw new Error('auto off');
+    };
+
+    const first = restartBot('cli_stuck', assertAutoAllowed);
+    await vi.waitFor(() => expect(drainCalls).toHaveLength(1));
+    const second = restartBot('cli_stuck', assertAutoAllowed);
+    const secondOutcome = second.then(
+      () => ({ status: 'resolved' as const }),
+      (error: unknown) => ({ status: 'rejected' as const, error }),
+    );
+    // The second restart was admitted while enabled. Turning the switch off
+    // now must still prevent its stop/start commands when the queue reaches it.
+    allowed = false;
+    releaseFirst();
+    await first;
+
+    expect(await secondOutcome).toMatchObject({
+      status: 'rejected',
+      error: expect.objectContaining({ message: expect.stringContaining('auto off') }),
+    });
+    expect(drainCalls).toHaveLength(1);
+  });
+
+  it('rolls back restart budget for queued actions vetoed before execution', async () => {
+    const drainCalls: unknown[][] = [];
+    let releaseBlocker!: () => void;
+    const blockedDrain = new Promise<void>(resolve => { releaseBlocker = resolve; });
+    boundary.drainCommands = commands => {
+      drainCalls.push(commands);
+      return drainCalls.length === 1 ? blockedDrain : Promise.resolve();
+    };
+    const restartBot = await bootRestartCallback();
+    let allowed = true;
+    const assertAutoAllowed = () => {
+      if (!allowed) throw new RestartNotAllowedError('auto off');
+    };
+    // Hold the fleet queue with an operation outside this Remediator, then let
+    // two automatic restarts queue behind it and allocate their budget records.
+    const blocker = restartBot('cli_stuck', () => undefined);
+    await vi.waitFor(() => expect(drainCalls).toHaveLength(1));
+
+    const state = emptyRemediationState();
+    let persisted: ReturnType<typeof emptyRemediationState> | undefined;
+    const remediator = new Remediator({
+      now: () => Date.parse('2026-12-10T09:00:00Z'),
+      log: () => undefined,
+      restartBot: bot => restartBot(bot, assertAutoAllowed),
+      runCodeFix: async () => { throw new Error('not used'); },
+      onSettled: () => { persisted = structuredClone(state); },
+    }, DEFAULT_REMEDIATOR_LIMITS, new AbortController().signal);
+    const incident = (id: string): BugfixIncident => ({
+      id, category: 'daemon_stalled', disposition: 'notify', ruleId: 'daemon-stalled',
+      source: 'supervisor-liveness', botAppId: 'cli_stuck', firstSeenAt: '2026-12-10T09:00:00Z',
+      lastSeenAt: '2026-12-10T09:00:00Z', count: 1, samples: ['stalled'],
+    });
+    expect(remediator.start(state, { action: 'restart_bot', reason: '' }, incident('stall-00000001'), 'sig-1', Date.parse('2026-12-10T09:00:00Z'))).toEqual({ started: true });
+    expect(remediator.start(state, { action: 'restart_bot', reason: '' }, incident('stall-00000002'), 'sig-2', Date.parse('2026-12-10T09:00:00Z'))).toEqual({ started: true });
+    expect(state.restarts).toHaveLength(2);
+
+    allowed = false;
+    releaseBlocker();
+    await blocker;
+    await remediator.settle();
+    const deniedLedgerLength = state.restarts.length;
+    const persistedDeniedLedgerLength = persisted?.restarts.length;
+    expect(drainCalls).toHaveLength(1);
+
+    // Re-enable: a fresh incident must not trip the two-per-bot breaker on
+    // attempts that never issued any stop/start command.
+    allowed = true;
+    const third = remediator.start(state, { action: 'restart_bot', reason: '' }, incident('stall-00000003'), 'sig-3', Date.parse('2026-12-10T09:00:00Z'));
+    await remediator.settle();
+    expect(deniedLedgerLength).toBe(0);
+    expect(persistedDeniedLedgerLength).toBe(0);
+    expect(third).toEqual({ started: true });
+    expect(drainCalls).toHaveLength(2);
+  });
+
+  it('does not release the fleet queue when only the caller-facing 120s wait times out', async () => {
+    const drainCalls: unknown[][] = [];
+    let releaseFirst!: () => void;
+    const firstDrain = new Promise<void>(resolve => { releaseFirst = resolve; });
+    boundary.drainCommands = commands => {
+      drainCalls.push(commands);
+      return drainCalls.length === 1 ? firstDrain : Promise.resolve();
+    };
+    const restartBot = await bootRestartCallback();
+    vi.useFakeTimers();
+
+    const first = restartBot('cli_stuck', () => undefined);
+    const firstOutcome = first.then(
+      () => ({ status: 'resolved' as const }),
+      (error: unknown) => ({ status: 'rejected' as const, error }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drainCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await firstOutcome).toMatchObject({
+      status: 'rejected',
+      error: expect.objectContaining({ message: expect.stringContaining('restart timed out') }),
+    });
+
+    const second = restartBot('cli_stuck', () => undefined);
+    const secondOutcome = second.then(
+      () => ({ status: 'resolved' as const }),
+      (error: unknown) => ({ status: 'rejected' as const, error }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const callsBeforeRealDrainFinished = drainCalls.length;
+
+    // The timed-out caller no longer waits, but its real drain still owns the
+    // queue. Finishing it releases the second restart, which may then proceed.
+    releaseFirst();
+    await vi.waitFor(() => expect(drainCalls).toHaveLength(2));
+    expect(await secondOutcome).toEqual({ status: 'resolved' });
+    expect(callsBeforeRealDrainFinished).toBe(1);
   });
 });

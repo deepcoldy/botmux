@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -213,5 +213,50 @@ describe('Dashboard reasoning effort for Pi', () => {
     expect(effortPicker().props.value).toBe('');
     await save();
     expect(stored()).not.toHaveProperty('reasoningEffort');
+  });
+});
+
+describe('Dashboard reasoning effort save for TTADK Codex', () => {
+  it('accepts a TTADK-catalog-advertised effort (max) on save and rejects an unsupported one (ultra)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-ttadk-effort-save-'));
+    const fakeTtadk = join(dir, 'ttadk');
+    writeFileSync(fakeTtadk, `#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf '%s\\n' '{"defaultModel":"gateway/new-model","models":[{"id":"gateway/new-model","displayName":"New Gateway Model","supportedReasoningLevels":["high","max"]}]}'
+  exit 0
+fi
+exit 0
+`);
+    chmodSync(fakeTtadk, 0o755);
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    vi.stubEnv('PATH', `${dir}:${process.env.PATH ?? ''}`);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'fixture',
+      cliId: 'codex',
+      wrapperCli: 'ttadk codex',
+      model: 'gateway/new-model',
+    }]));
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+
+    const okRes = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'ttadk-x-codex', model: 'gateway/new-model', reasoningEffort: 'max' }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(stored()).toMatchObject({ cliId: 'codex', wrapperCli: 'ttadk codex', model: 'gateway/new-model', reasoningEffort: 'max' });
+
+    const badRes = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'ttadk-x-codex', model: 'gateway/new-model', reasoningEffort: 'ultra' }),
+    });
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toMatchObject({ error: 'reasoning_effort_not_supported_by_model' });
   });
 });
