@@ -24280,7 +24280,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           const cutoff = result.reanchored && scheduledRecoveryFromOffset !== undefined
             ? Number.NEGATIVE_INFINITY
             : minMarkTime - 5_000;
-          const { history, live, restored } = restoreCodexAdoptTurns(
+          const { history, live, restored, recoveredScheduledTurnUuids } = restoreCodexAdoptTurns(
             journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff, undefined,
             {
               transcriptReanchored: result.reanchored === true,
@@ -24288,7 +24288,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
             },
           );
           codexBridgeQueue.absorb(history);
-          codexBridgeQueue.ingest(live);
+          codexBridgeQueue.ingest(
+            live,
+            recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids } : undefined,
+          );
           // agy's last reply is held as a provisional final in driver state
           // until a quiet tick confirms it. A turn that finished while no worker
           // was attached (a daemon restart) ends in exactly that state, and the

@@ -269,16 +269,27 @@ setInterval(() => {
     fire2Done = true;
     draw((emitOsc ? OSC.working : '') + '\\r\\nesc to cancel\\r\\n');
     setTimeout(() => {
-      const nowIso = new Date().toISOString();
+      // In entirely-detached mode, backdate the detached fire by 15s so it
+      // deterministically predates Worker 2's localLowerBoundMs - 5s window
+      // (reproducing real >5s restarts and slow runners without sleeping).
+      const fire2AtMs = !holdFire2UntilRelease ? Date.now() - 15_000 : Date.now();
+      const nowIso = new Date(fire2AtMs).toISOString();
       // Deliberately start custom prompt with exit-like phrasing to verify spoof resistance end-to-end.
       appendTranscript({
         source: 'SYSTEM',
         type: 'SYSTEM_MESSAGE',
         status: 'DONE',
+        created_at: nowIso,
         content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=' + nowIso + ' sender=' + cronId + ' priority=MESSAGE_PRIORITY_HIGH content=Task id "' + cronId + '" finished with result: 巡检第2次\\n</SYSTEM_MESSAGE>',
       });
       const finishFire2 = () => {
-        appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '【巡检 2】重启 reattach 后依然正常。' });
+        appendTranscript({
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date(fire2AtMs + 500).toISOString(),
+          content: '【巡检 2】重启 reattach 后依然正常。',
+        });
         fs.writeFileSync(fire2DoneSignal, 'done');
         draw((emitOsc ? OSC.done : '') + screen('【巡检 2】重启 reattach 后依然正常。', '1 background task'));
       };

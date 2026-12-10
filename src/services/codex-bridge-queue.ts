@@ -1532,13 +1532,20 @@ export class CodexBridgeQueue {
   }
 
   /** Process newly-appended events. Idempotent on uuid: events with seen
-   *  uuids are skipped, so callers can replay safely. */
-  ingest(events: CodexBridgeEvent[]): void {
+   *  uuids are skipped, so callers can replay safely.
+   *  `recoveredScheduledTurnUuids` explicitly exempts `scheduled_turn_start`
+   *  events proven unconsumed by a durable post-frontier recovery scan from
+   *  `localLowerBoundMs` (whose wall-clock floor is set when the replacement
+   *  worker boots and can easily lag a detached cron fire by >5s). */
+  ingest(
+    events: CodexBridgeEvent[],
+    opts?: { recoveredScheduledTurnUuids?: ReadonlySet<string> },
+  ): void {
     this.observeTranscriptEventTimes(events);
     for (const ev of events) {
       if (!ev.uuid || this.seen.has(ev.uuid)) continue;
       this.seen.add(ev.uuid);
-      this.ingestOne(ev, true);
+      this.ingestOne(ev, true, opts?.recoveredScheduledTurnUuids);
     }
   }
 
@@ -1590,7 +1597,11 @@ export class CodexBridgeQueue {
     }
   }
 
-  private ingestOne(ev: CodexBridgeEvent, bufferUnmatched: boolean): void {
+  private ingestOne(
+    ev: CodexBridgeEvent,
+    bufferUnmatched: boolean,
+    recoveredScheduledTurnUuids?: ReadonlySet<string>,
+  ): void {
     if (ev.softNewlineInput && this.ambiguousSoftNewlineInputs.has(ev.softNewlineInput)) return;
     // A stable-id replay from a closed turn is never evidence for the current
     // id-less turn. Reject it before any compatibility fallback can run.
@@ -1647,7 +1658,10 @@ export class CodexBridgeQueue {
       return;
     }
     if (ev.kind === 'scheduled_turn_start') {
-      if (this.localLowerBoundMs > 0 && ev.timestampMs < this.localLowerBoundMs - UNMATCHED_REPLAY_WINDOW_MS) {
+      const recoveredByFrontier = recoveredScheduledTurnUuids?.has(ev.uuid) === true;
+      if (!recoveredByFrontier
+        && this.localLowerBoundMs > 0
+        && ev.timestampMs < this.localLowerBoundMs - UNMATCHED_REPLAY_WINDOW_MS) {
         return;
       }
       if (this.collecting && this.collecting.finalText === undefined) {

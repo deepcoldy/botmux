@@ -2557,4 +2557,29 @@ describe('CodexBridgeQueue native scheduled turns', () => {
     ]);
     expect(retired).toEqual(['cid/task-dead']);
   });
+
+  it('exempts frontier-recovered scheduled_turn_start UUIDs from localLowerBoundMs while keeping unrecovered historical wakes blocked', () => {
+    const queue = new CodexBridgeQueue(() => 100_000);
+    queue.setLocalTurns(true, 100_000);
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-1', 'om_origin']]));
+
+    // Unrecovered pre-attach wake (>5s older than localLowerBoundMs) is still dropped.
+    queue.ingest([
+      { uuid: 'stale-wake', timestampMs: 40_000, kind: 'scheduled_turn_start', text: '', scheduledTaskId: 'cid/task-1', scheduledFireId: 'cid/task-1@step-1' },
+      { uuid: 'stale-final', timestampMs: 40_100, kind: 'assistant_final', text: 'pre-adopt old report' },
+    ]);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    // Frontier-recovered detached wake (60s older than worker boot localLowerBoundMs) is accepted.
+    queue.ingest([
+      { uuid: 'detached-wake', timestampMs: 40_500, kind: 'scheduled_turn_start', text: '', scheduledTaskId: 'cid/task-1', scheduledFireId: 'cid/task-1@step-2' },
+      { uuid: 'detached-final', timestampMs: 40_600, kind: 'assistant_final', text: 'detached report after long restart' },
+    ], { recoveredScheduledTurnUuids: new Set(['detached-wake']) });
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'scheduled-cid/task-1@step-2',
+      isScheduled: true,
+      replyAnchorTurnId: 'om_origin',
+      finalText: 'detached report after long restart',
+    }]);
+  });
 });
