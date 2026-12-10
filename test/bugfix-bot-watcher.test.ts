@@ -7,6 +7,7 @@ import { tailNewLines } from '../src/services/bugfix-bot/log-tailer.js';
 import { emptyBugfixState, type BugfixWatcherState, type JournalEntry } from '../src/services/bugfix-bot/state.js';
 import { checkDaemonLiveness, type DaemonDescriptorSnapshot } from '../src/services/bugfix-bot/liveness.js';
 import { BugfixIncidentHandler, type BugfixDaemonDeps } from '../src/services/bugfix-bot/daemon-handler.js';
+import { postBugfixIncidentWithLegacyFallback } from '../src/services/bugfix-bot/supervisor.js';
 import type { BugfixIncident } from '../src/services/bugfix-bot/protocol.js';
 import type { FileCursor, TailResult } from '../src/services/bugfix-bot/log-tailer.js';
 import type { InvocationBackend } from '../src/services/model-proxy/backend.js';
@@ -504,6 +505,45 @@ const incident = (overrides: Partial<BugfixIncident> = {}): BugfixIncident => ({
   count: 2,
   samples: ['[ERROR] Unhandled promise rejection in daemon: TypeError: a is undefined'],
   ...overrides,
+});
+
+describe('supervisor incident wire compatibility', () => {
+  const withRemediation = () => incident({
+    remediation: { action: 'human', outcome: 'needs_human', detail: 'manual review' },
+  });
+
+  it('retries the same incident without remediation after an old daemon rejects the new field', async () => {
+    const original = withRemediation();
+    const payloads: BugfixIncident[] = [];
+    const response = await postBugfixIncidentWithLegacyFallback(original, async payload => {
+      payloads.push(payload);
+      return payloads.length === 1
+        ? Response.json({ ok: false, error: 'invalid_incident' }, { status: 400 })
+        : Response.json({ ok: true, delivered: true });
+    });
+    expect(response.status).toBe(200);
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0]).toBe(original);
+    expect(payloads[1]).not.toHaveProperty('remediation');
+    expect(payloads[1]?.id).toBe(original.id);
+  });
+
+  it.each([
+    { label: 'a different 400', status: 400, error: 'bad_request', remediation: true },
+    { label: 'invalid_incident without the new field', status: 400, error: 'invalid_incident', remediation: false },
+    { label: 'a transient conflict', status: 409, error: 'incident_in_flight', remediation: true },
+  ])('does not retry or consume the response for $label', async ({ status, error, remediation }) => {
+    const original = remediation ? withRemediation() : incident();
+    let calls = 0;
+    const expected = Response.json({ ok: false, error }, { status });
+    const response = await postBugfixIncidentWithLegacyFallback(original, async () => {
+      calls += 1;
+      return expected;
+    });
+    expect(calls).toBe(1);
+    expect(response).toBe(expected);
+    expect(await response.json()).toEqual({ ok: false, error });
+  });
 });
 
 function completed(output: unknown): InvocationResult {

@@ -14,7 +14,7 @@ const USAGE = [
   '  botmux bugfix-bot disable',
   '  botmux bugfix-bot auto on|off                      # all automatic remediation',
   '  botmux bugfix-bot autofix enable --repo <dir> --agent claude|codex|--agent-json \'["cmd",...]\'',
-  '      [--submit-json \'["cmd",...]\'] [--base origin/master] [--max-per-day 2]',
+  '      [--submit-json \'["cmd",...]\'] [--no-submit] [--base origin/master] [--max-per-day 2]',
   '  botmux bugfix-bot autofix disable',
 ].join('\n');
 
@@ -156,6 +156,8 @@ async function autofix(args: string[]): Promise<number> {
   const agentCommand = jsonArgv(flag(args, '--agent-json'), '--agent-json') ?? (preset ? AGENT_PRESETS[preset] : undefined);
   if (!agentCommand) throw new Error(`--agent ${Object.keys(AGENT_PRESETS).join('|')} or --agent-json is required`);
   const submitCommand = jsonArgv(flag(args, '--submit-json'), '--submit-json');
+  const noSubmit = args.includes('--no-submit');
+  if (noSubmit && submitCommand) throw new Error('--no-submit cannot be used with --submit-json');
   const maxPerDayRaw = flag(args, '--max-per-day');
   const maxPerDay = maxPerDayRaw === undefined ? undefined : Number(maxPerDayRaw);
   if (maxPerDay !== undefined && !(Number.isInteger(maxPerDay) && maxPerDay >= 0 && maxPerDay <= 20)) throw new Error('--max-per-day must be 0..20');
@@ -169,8 +171,12 @@ async function autofix(args: string[]): Promise<number> {
     ...(baseRef ? { baseRef } : {}),
     ...(maxPerDay !== undefined ? { maxPerDay } : {}),
   };
-  writeBugfixBotConfig({ ...current, autoRemediation: { ...current.autoRemediation, codeFix } });
-  process.stdout.write(`code auto-fix enabled in ${repo} with ${agentCommand[0]}; ${submitCommand ? 'passing fixes are submitted as PRs' : 'passing fixes stay on a local branch (no --submit-json)'}.\n`);
+  if (noSubmit) delete codeFix.submitCommand;
+  const saved = writeBugfixBotConfig({ ...current, autoRemediation: { ...current.autoRemediation, codeFix } });
+  // Omission preserves an existing submit command; --no-submit explicitly
+  // clears it. Report the effective saved mode, not just this invocation's argv.
+  const submits = !!saved.autoRemediation?.codeFix?.submitCommand?.length;
+  process.stdout.write(`code auto-fix enabled in ${repo} with ${agentCommand[0]}; ${submits ? 'passing fixes are submitted as PRs' : 'passing fixes stay on a local branch (--no-submit or no submit command)'}.\n`);
   if (current.autoRemediation?.enabled === false) {
     process.stdout.write('note: the global auto-remediation switch is off (`botmux bugfix-bot auto off`); code fixes stay blocked until you run `botmux bugfix-bot auto on`.\n');
   }

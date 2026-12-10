@@ -144,6 +144,19 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
   /** Agent that writes `script` (sh) in the worktree. */
   const agent = (script: string) => ['sh', '-c', script];
   const FIX = `printf 'export const value = "fixed";\\n' > src/a.ts; printf 'regression for value\\n' > test/a.test.ts; printf 'fix(a): 修复取值错误\\n' > .bugfix-bot-title`;
+  const referenceAgent = (atModuleLoad: boolean) => {
+    const failure = 'if (value !== "fixed") throw new ReferenceError("foo is not defined");';
+    const lines = [
+      'import { expect, it } from "bun:test";',
+      'import { value } from "../src/a";',
+      ...(atModuleLoad ? [failure] : []),
+      'it("fixed value", () => {',
+      ...(atModuleLoad ? [] : [failure]),
+      '  expect(value).toBe("fixed");',
+      '});',
+    ];
+    return agent(String.raw`printf 'export const value = "fixed";\n' > src/a.ts; printf '%s\n' ${lines.map(line => `'${line}'`).join(' ')} > test/a.test.ts; printf 'fix(a): reference regression\n' > .bugfix-bot-title`);
+  };
   // The "test" passes only when the source is fixed and the test file exists.
   const TEST = ['sh', '-c', 'test -f test/a.test.ts && grep -q fixed src/a.ts', 'gate', '{files}'];
   const config = (overrides: Partial<BugfixCodeFixConfig>): BugfixCodeFixConfig => ({
@@ -259,6 +272,26 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     const result = await run({ testCommand: signalTest });
     expect(result.outcome).toBe('gate_failed');
     expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: false });
+  }, SLOW_MS);
+
+  it('accepts a ReferenceError thrown by a red test body after a load-only probe', async () => {
+    const result = await run({ agentCommand: referenceAgent(false), testCommand: ['bun', 'test', '{files}'] });
+    expect(result.outcome).toBe('pr_opened');
+    expect(result.gates.find(gate => gate.name === 'red-load')).toMatchObject({ ok: true });
+    expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: true });
+  }, SLOW_MS);
+
+  it('rejects a ReferenceError at module load even when it appears only in the red source state', async () => {
+    const result = await run({ agentCommand: referenceAgent(true), testCommand: ['bun', 'test', '{files}'] });
+    expect(result.outcome).toBe('gate_failed');
+    expect(result.gates).toEqual(expect.arrayContaining([
+      { name: 'agent', ok: true },
+      { name: 'static', ok: true },
+      { name: 'green', ok: true },
+      { name: 'typecheck', ok: true },
+    ]));
+    expect(result.gates.find(gate => gate.name === 'red-load')).toMatchObject({ ok: false });
+    expect(result.gates.some(gate => gate.name === 'red')).toBe(false);
   }, SLOW_MS);
 
   it('reports an abstaining agent without producing a branch commit', async () => {
@@ -416,9 +449,23 @@ describe('reference submit script (local mode, fake gh)', () => {
     expect(execFileSync('git', ['--git-dir', remote, 'rev-parse', '--verify', 'bugfix-bot/x'], { encoding: 'utf8' }).trim()).toBe(git('rev-parse', 'HEAD').trim());
     expect(readFileSync(join(root, 'create-args'), 'utf8')).toContain('--head me:bugfix-bot/x');
     rmSync(join(root, 'create-args'));
+    // A reviewer may add a corrective commit after the automatic PR opens.
+    // An idempotent retry must return that PR without rewinding their work.
+    const human = join(root, 'human');
+    execFileSync('git', ['init', '-q', human]);
+    const humanGit = (...args: string[]) => execFileSync('git', args, { cwd: human, encoding: 'utf8' });
+    humanGit('config', 'user.name', 'reviewer'); humanGit('config', 'user.email', 'reviewer@example.com');
+    humanGit('remote', 'add', 'origin', remote);
+    humanGit('fetch', '-q', 'origin', 'bugfix-bot/x');
+    humanGit('checkout', '-q', 'bugfix-bot/x');
+    writeFileSync(join(human, 'reviewer.txt'), 'keep this correction\n');
+    humanGit('add', '-A'); humanGit('commit', '-q', '-m', 'reviewer correction');
+    const humanHead = humanGit('rev-parse', 'HEAD').trim();
+    humanGit('push', '-q', 'origin', 'bugfix-bot/x');
     const second = execFileSync('bash', [script, '--repo', 'owner/botmux', '--head-owner', 'me'], { env, encoding: 'utf8' }).trim();
     expect(second).toBe('https://example.test/pr/9');
     expect(existsSync(join(root, 'create-args'))).toBe(false);
+    expect(execFileSync('git', ['--git-dir', remote, 'rev-parse', 'bugfix-bot/x'], { encoding: 'utf8' }).trim()).toBe(humanHead);
   }, SLOW_MS);
   it('ssh mode: a hostile title is data on the jump host, never executed', () => {
     // Fake ssh/scp with real remote-shell semantics: ssh joins its arguments
@@ -437,7 +484,7 @@ describe('reference submit script (local mode, fake gh)', () => {
     git('checkout', '-q', '-b', 'bugfix-bot/y');
     writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nwhile [ "$1" = "-o" ]; do shift 2; done\nshift\nexec sh -c "$*"\n', { mode: 0o755 });
     writeFileSync(join(bin, 'scp'), '#!/bin/sh\n[ "$1" = "-q" ] && shift\nfor last; do :; done\nn=$#; i=0; for f; do i=$((i+1)); [ $i -lt $n ] && cp "$f" "${last#*:}"; done; exit 0\n', { mode: 0o755 });
-    writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncase "$1 $2" in\n  "pr list") exit 0 ;;\n  "pr create") shift 2; while [ $# -gt 0 ]; do [ "$1" = "--title" ] && printf '%s' "$2" > "${root}/seen-title"; shift; done; echo https://example.test/pr/11 ;;\nesac\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncase "$1 $2" in\n  "pr list") [ -f "${root}/pr-url" ] && cat "${root}/pr-url"; exit 0 ;;\n  "pr create") shift 2; while [ $# -gt 0 ]; do [ "$1" = "--title" ] && printf '%s' "$2" > "${root}/seen-title"; shift; done; echo https://example.test/pr/11 > "${root}/pr-url"; echo https://example.test/pr/11 ;;\nesac\n`, { mode: 0o755 });
     writeFileSync(join(root, 'body.md'), 'body');
     const hostile = `fix(a): $(touch ${root}/pwned) \`touch ${root}/pwned2\` "; touch ${root}/pwned3`;
     const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, BUGFIX_WORKTREE: work, BUGFIX_BRANCH: 'bugfix-bot/y', BUGFIX_PR_TITLE: hostile, BUGFIX_PR_BODY_FILE: join(root, 'body.md') };
@@ -446,5 +493,18 @@ describe('reference submit script (local mode, fake gh)', () => {
     expect(existsSync(join(root, 'pwned')) || existsSync(join(root, 'pwned2')) || existsSync(join(root, 'pwned3'))).toBe(false);
     expect(readFileSync(join(root, 'seen-title'), 'utf8')).toBe(hostile);
     expect(execFileSync('git', ['--git-dir', remote, 'rev-parse', '--verify', 'bugfix-bot/y'], { encoding: 'utf8' }).trim()).toBe(git('rev-parse', 'HEAD').trim());
+
+    const remoteWork = join(home, 'botmux');
+    const humanGit = (...args: string[]) => execFileSync('git', args, { cwd: remoteWork, encoding: 'utf8' });
+    humanGit('config', 'user.name', 'reviewer'); humanGit('config', 'user.email', 'reviewer@example.com');
+    humanGit('fetch', '-q', 'origin', 'bugfix-bot/y');
+    humanGit('checkout', '-q', 'bugfix-bot/y');
+    writeFileSync(join(remoteWork, 'reviewer.txt'), 'keep this SSH-side correction\n');
+    humanGit('add', '-A'); humanGit('commit', '-q', '-m', 'reviewer correction');
+    const humanHead = humanGit('rev-parse', 'HEAD').trim();
+    humanGit('push', '-q', 'origin', 'bugfix-bot/y');
+    const second = execFileSync('bash', [join(process.cwd(), 'scripts/bugfix-bot-submit.sh'), '--repo', 'owner/botmux', '--ssh', 'jump', '--remote-dir', '~/botmux'], { env, encoding: 'utf8' }).trim();
+    expect(second).toBe('https://example.test/pr/11');
+    expect(execFileSync('git', ['--git-dir', remote, 'rev-parse', 'bugfix-bot/y'], { encoding: 'utf8' }).trim()).toBe(humanHead);
   }, SLOW_MS);
 });

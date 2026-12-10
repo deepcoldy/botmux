@@ -26,6 +26,30 @@ export function isTransientDispatchFailure(status: number, error: string): boole
   return status === 429 || status === 502 || status === 503;
 }
 
+/** A daemon from the notify-only generation has a strict incident schema and
+ * rejects the later `remediation` field. Retry that exact incident once without
+ * the optional field; its stable id still deduplicates delivery. Other 400s and
+ * all other statuses return unchanged for the normal retry policy to classify. */
+export async function postBugfixIncidentWithLegacyFallback(
+  incident: BugfixIncident,
+  post: (payload: BugfixIncident) => Promise<Response>,
+): Promise<Response> {
+  const response = await post(incident);
+  if (response.status !== 400 || !incident.remediation) return response;
+  let detail = '';
+  try {
+    // Clone so a non-fallback 400 remains readable by the caller's normal error
+    // classification; consuming the original here would erase its reason.
+    detail = String(((await response.clone().json()) as { error?: unknown }).error ?? '');
+  } catch {
+    return response;
+  }
+  if (detail !== 'invalid_incident') return response;
+  const legacy: BugfixIncident = { ...incident };
+  delete legacy.remediation;
+  return post(legacy);
+}
+
 export interface SupervisorBugfixOptions {
   logDir: string;
   dataDir: string;
@@ -96,12 +120,14 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
     }
     let response: Response;
     try {
-      response = await fetchDaemonIpc(daemon.ipcPort, BUGFIX_INCIDENT_PATH, {
+      response = await postBugfixIncidentWithLegacyFallback(incident, payload => fetchDaemonIpc(daemon.ipcPort, BUGFIX_INCIDENT_PATH, {
         method: 'POST',
-        body: JSON.stringify(incident),
+        body: JSON.stringify(payload),
         headers: { 'content-type': 'application/json' },
+        // Each compatibility attempt gets its own bounded I/O timeout; the
+        // watcher-wide abort still cuts off both attempts immediately.
         signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      });
+      }));
     } catch (error) {
       return { ok: false, reason: `transport: ${error instanceof Error ? error.message : String(error)}`, transient: true };
     }

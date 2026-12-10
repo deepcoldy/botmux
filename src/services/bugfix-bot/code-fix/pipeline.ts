@@ -10,7 +10,7 @@
 // else (agent abstained, gate failed, no submit command) is reported to a
 // human with the branch that holds the attempt.
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { BugfixCodeFixConfig } from '../../../global-config.js';
 import type { BugfixIncident } from '../protocol.js';
 import { addedLinesFromDiff, checkStaticGates, DEFAULT_GATE_LIMITS, parseChangedFiles, parseUnsafeModes, type GateLimits } from './gates.js';
@@ -90,6 +90,16 @@ export function buildAgentPrompt(job: CodeFixJob, testCommand: readonly string[]
 
 function expand(argv: readonly string[], files: readonly string[]): string[] {
   return argv.flatMap(arg => (arg === '{files}' ? [...files] : [arg]));
+}
+
+/** Bun still loads test modules when every test name is filtered out, but does
+ *  not execute their bodies. That gives red a real load/syntax phase instead of
+ *  guessing from exception text printed by an assertion. Custom runners keep
+ *  the legacy conservative output check because they may reject these flags. */
+function bunRedLoadProbe(argv: readonly string[]): string[] | undefined {
+  const executable = argv[0] ? basename(argv[0]).replace(/\.exe$/i, '') : '';
+  if (executable !== 'bun' || argv[1] !== 'test') return undefined;
+  return [...argv, '--test-name-pattern=a^', '--pass-with-no-tests'];
 }
 
 function tail(text: string, max = 600): string {
@@ -190,7 +200,7 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
     // and no inherited secrets.
     const gateHome = join(job.workRoot, `${id}.home`);
     mkdirSync(gateHome, { recursive: true });
-    const runGate = async (name: string, argv: readonly string[], expectSuccess = true) => {
+    const runGate = async (name: string, argv: readonly string[], expectSuccess = true, loadProven = false) => {
       if (deps.stillEnabled && !deps.stillEnabled()) {
         gates.push({ name, ok: false, detail: 'auto-fix disabled during the run' });
         return false;
@@ -203,7 +213,7 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
       const failedForRealReason = typeof result.code === 'number'
         && result.code !== 0
         && !result.timedOut
-        && !NOT_AN_ASSERTION.test(output);
+        && (loadProven || !NOT_AN_ASSERTION.test(output));
       const ok = expectSuccess ? result.code === 0 && !result.timedOut : failedForRealReason;
       const why = result.timedOut ? 'timeout'
         : !expectSuccess && result.code === null ? 'red run was killed by a signal, not an assertion failure'
@@ -229,9 +239,18 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
     const modified = statics.sourceFiles.filter(path => !added.includes(path));
     if (modified.length > 0) await must(['checkout', base, '--', ...modified]);
     for (const path of added) rmSync(join(worktree, path), { force: true });
-    const red = await runGate('red', expand(testCommand, statics.testFiles), false);
+    const redArgv = expand(testCommand, statics.testFiles);
+    const loadProbeArgv = bunRedLoadProbe(redArgv);
+    const loadProven = loadProbeArgv !== undefined;
+    const loadOk = loadProbeArgv ? await runGate('red-load', loadProbeArgv) : true;
+    const red = loadOk ? await runGate('red', redArgv, false, loadProven) : false;
     await must(['checkout', 'HEAD', '--', '.']);
-    if (!red) return { outcome: 'gate_failed', detail: '去掉修复后测试仍然通过：测试没有复现该缺陷。', branch, gates };
+    if (!red) return {
+      outcome: 'gate_failed',
+      detail: loadOk ? '去掉修复后测试仍然通过：测试没有复现该缺陷。' : '去掉修复后回归测试存在加载/语法错误。',
+      branch,
+      gates,
+    };
 
     if (deps.stillEnabled && !deps.stillEnabled()) {
       return { outcome: 'ready_for_review', detail: '门禁已通过，但运行期间自动修复被关闭，未提交。', branch, gates };

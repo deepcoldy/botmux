@@ -65,6 +65,8 @@ supervisor（检测）                         通知 Bot 的 daemon（投递）
 
 `<data>/bugfix-bot/state.json` 保存读位置（设备号、inode、偏移，外加文件头指纹，用来识别原地截断）、每个签名的窗口与冷却，以及待派发事件 ID。派发前先落盘认领，崩溃重启后用同一个 ID 重发。daemon 按 ID 去重，私信也用该 ID 作为飞书消息 uuid。关闭功能时清空读位置，重新开启从文件尾开始，不回放关闭期间的日志。
 
+通知 IPC 保留升级窗口兼容：旧 notify-only daemon 的 strict schema 不认识后续可选的 `remediation` 字段。新 supervisor 仅在带该字段的事件收到 400/`invalid_incident` 时，以同一事件 ID 去掉该字段重试一次；其他错误仍走原有重试/熔断分类，不用兼容性回退掩盖配置或投递故障。
+
 ### 安全
 
 - 证据样本脱敏：open_id、chat_id、邮箱、token、用户目录一律替换，单条不超过 400 字符。
@@ -124,8 +126,8 @@ Agent 只负责改文件。是否提交由流水线的确定性门禁决定，Ag
 3. **静态门禁**：只允许改 `src/`、`test/`、`docs/`；禁止改 `package.json`、锁文件、`.github/`、`scripts/`、tsconfig、vitest 配置和 `src/skills/`；最多 8 个文件、400 行；必须同时包含源码改动和新的 `test/*.test.ts`；新增行不能像密钥。
 4. **green**：修复后，改动涉及的测试必须通过。
 5. **typecheck** 和可选的附加门禁命令。
-6. **red**：保留新测试、撤掉 `src` 改动后，测试必须失败。这证明测试确实复现了缺陷，而不是一个本来就会通过的测试。
-7. **提交**：调用 `submitCommand` 推送分支并开 PR，标准输出最后一行是 PR 链接。仓库提供参考脚本 `scripts/bugfix-bot-submit.sh`，可在本机或经 ssh 跳板机提交，重复执行会复用已有 PR。没有配置提交命令时，停在本地分支并转人工。
+6. **red**：保留新测试、撤掉 `src` 改动后，测试必须失败。这证明测试确实复现了缺陷，而不是一个本来就会通过的测试。Bun 测试先以不可能匹配的测试名做一次只加载探针，再执行真正 red；这样测试体抛出的 `ReferenceError` 等异常是有效 red，模块加载阶段的同名异常仍拒绝。无法提供该探针的自定义 runner 保留保守的加载错误文本判定。
+7. **提交**：调用 `submitCommand` 推送分支并开 PR，标准输出最后一行是 PR 链接。仓库提供参考脚本 `scripts/bugfix-bot-submit.sh`，可在本机或经 ssh 跳板机提交，重复执行会复用已有 PR。已有 PR 在任何 push 前直接复用；没有 PR 时也只允许普通非强制 push，远端分歧交人，绝不覆盖人工追加的提交。没有配置提交命令时，停在本地分支并转人工。
 
 同一缺陷签名 7 天内只尝试一次，每天最多 2 次，同时只运行一个修复任务。PR 描述包含脱敏证据、改动文件和每道门禁的结果。
 
@@ -149,9 +151,11 @@ Agent 本身带写文件工具，提示词注入的风险由“只改文件、�
 botmux bugfix-bot auto on|off          # 自动重启总开关；缺省 off，需显式 auto on
 botmux bugfix-bot autofix enable --repo <BotMux checkout> --agent claude|codex \
   [--submit-json '["bash","<repo>/scripts/bugfix-bot-submit.sh","--repo","owner/botmux","--head-owner","me"]'] \
-  [--base origin/master] [--max-per-day 2]
+  [--base origin/master] [--max-per-day 2] [--no-submit]
 botmux bugfix-bot autofix disable
 ```
+
+重复执行 `autofix enable` 是部分更新：省略 `--submit-json` 会保留已有提交命令；只有显式 `--no-submit` 才清除它、回到本地分支模式。两个参数互斥，成功提示以写入后的有效配置为准。
 
 ## 后续
 

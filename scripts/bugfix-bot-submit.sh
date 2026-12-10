@@ -36,9 +36,13 @@ head="${head_owner:+$head_owner:}$BUGFIX_BRANCH"
 open_pr() {
   # $1 = directory holding the branch
   cd "$1"
-  git push -q -f -u "$push_remote" "$BUGFIX_BRANCH"
+  # Reusing an existing PR must not rewrite its branch: a reviewer may already
+  # have added corrective commits. Return before any push or local ref update.
   existing=$(gh pr list --repo "$repo" --head "$BUGFIX_BRANCH" --state open --json url --jq '.[0].url // empty')
   if [ -n "$existing" ]; then echo "$existing"; return 0; fi
+  # A diverged pre-existing branch without an open PR is left for a human too:
+  # this automation never force-overwrites commits it does not contain.
+  git push -q -u "$push_remote" "$BUGFIX_BRANCH"
   gh pr create --repo "$repo" --base "$base" --head "$head" --title "$BUGFIX_PR_TITLE" --body-file "$PR_BODY"
 }
 
@@ -68,9 +72,11 @@ case "$dir" in "~") dir="$HOME" ;; "~/"*) dir="$HOME/${dir#\~/}" ;; esac
 trap 'rm -rf "$tmp"' EXIT
 title=$(cat "$tmp/title.txt")
 cd "$dir"
-git fetch -q -f "$tmp/fix.bundle" "$branch:refs/bugfix-bot/$branch"
-git push -q -f "$remote" "refs/bugfix-bot/$branch:refs/heads/$branch"
+# An existing PR is returned before fetching into the automation ref or pushing
+# its branch, so retries cannot rewind reviewer commits in either SSH or local mode.
 existing=$(gh pr list --repo "$repo" --head "$branch" --state open --json url --jq '.[0].url // empty')
 if [ -n "$existing" ]; then echo "$existing"; exit 0; fi
+git fetch -q -f "$tmp/fix.bundle" "$branch:refs/bugfix-bot/$branch"
+git push -q "$remote" "refs/bugfix-bot/$branch:refs/heads/$branch"
 gh pr create --repo "$repo" --base "$base" --head "$head" --title "$title" --body-file "$tmp/body.md"
 REMOTE
