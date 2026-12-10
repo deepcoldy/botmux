@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, linkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -23,6 +23,20 @@ describe('isSameRolloutFile', () => {
     const f = fixture();
     expect(isSameRolloutFile(f.real, f.alias)).toBe(true);
     expect(isSameRolloutFile(f.alias, f.real)).toBe(true);
+  });
+
+  it('treats two hard-link spellings of one inode as the same file', () => {
+    const f = fixture();
+    const hard = join(f.root, 'rollout-hardlink.jsonl');
+    try {
+      linkSync(f.real, hard);
+    } catch {
+      // Some filesystems / unprivileged Windows volumes reject hard links;
+      // the symlink cases above still pin the primary realpath identity.
+      return;
+    }
+    expect(isSameRolloutFile(f.real, hard)).toBe(true);
+    expect(isSameRolloutFile(hard, f.real)).toBe(true);
   });
 
   it('still reports a genuinely rotated generation file as different', () => {
