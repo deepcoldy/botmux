@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   computePeerForwardTimeoutMs,
+  parsePeerTriggerForwardPayload,
   createPeerNonceCache,
   createPeerTriggerForwardHandler,
   forwardTriggerToPeer,
@@ -74,6 +75,22 @@ function samplePayload(overrides?: Partial<PeerTriggerForwardPayload>): PeerTrig
     ...overrides,
   };
 }
+
+describe('verified webhook connector scope over peer forwarding', () => {
+  it.each([{ chatScope: [] }, { chatScope: ['oc_one'] }, { chatScope: ['oc_two', 'oc_one'] }])('preserves the complete scope $chatScope', ({ chatScope }) => {
+    const webhookUser = { email: 'person@example.com', credentialProof: 'bound-proof', chatScope };
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser }))?.webhookUser).toEqual(webhookUser);
+  });
+
+  it.each([null, 'oc_one', [1], [''], ['oc_one', false]].map(scope => ({ scope })))('rejects malformed scope $scope', ({ scope }) => {
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser: { email: 'person@example.com', chatScope: scope as any } }))).toBeUndefined();
+  });
+
+  it('leaves an old peer without scope on legacy admission', () => {
+    const webhookUser = { email: 'person@example.com' };
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser }))?.webhookUser).toEqual(webhookUser);
+  });
+});
 
 describe('signed single-hop peer trigger forwarding transport', () => {
   it('forwards and verifies a signed trigger request end-to-end', async () => {
@@ -429,6 +446,141 @@ describe('signed single-hop peer trigger forwarding transport', () => {
       expect(denied.body.errorCode).toBe('actor_not_allowed');
     }
     expect(dispatchCount).toBe(0);
+  });
+
+  it('admits the genuine verified-webhook payload over the signed peer hop and preserves its scope', async () => {
+    const dispatched: Array<{ request: TriggerRequest; webhookUser?: PeerTriggerForwardPayload['webhookUser'] }> = [];
+    const webhookUser = {
+      email: 'person@example.com',
+      credentialProof: 'bound-proof',
+      chatScope: ['oc_fixed'] as string[],
+    };
+    const handler = createPeerTriggerForwardHandler({
+      enabled: true,
+      secret: SECRET,
+      localReplicaId: 'replica-b',
+      isShuttingDown: () => false,
+      isDraining: () => false,
+      hasLocalLiveSession: () => false,
+      dispatchLocal: async (request, _logContext, receivedWebhookUser) => {
+        dispatched.push({ request, webhookUser: receivedWebhookUser });
+        return {
+          status: 200,
+          body: { ok: true, triggerId: 'trg_peer_webhook', action: 'delivered' },
+        };
+      },
+    });
+    const { port } = await startServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (await handler.handle(req, res, url)) return;
+      res.writeHead(404).end();
+    });
+
+    // The real webhook edge sends a runAs-less trigger; the verified caller
+    // identity travels in the signed webhookUser envelope and dispatchLocal
+    // (dispatchTriggerRequest) injects runAs from webhookUser.email.
+    const request: TriggerRequest = {
+      source: { type: 'webhook', connectorId: 'conn-1', requestId: 'req-wh' },
+      target: { kind: 'turn', botId: 'cli_bot_a', chatId: 'oc_fixed' },
+      envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false, payload: { alert: 'ci-red' } },
+    };
+    const result = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload({ request, webhookUser }),
+    });
+
+    expect(result.kind).toBe('responded');
+    if (result.kind === 'responded') {
+      expect(result.status).toBe(200);
+      expect(result.body.ok).toBe(true);
+      expect(result.body.triggerId).toBe('trg_peer_webhook');
+    }
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]?.webhookUser).toEqual(webhookUser);
+    // The handler validates the normalized shape; the validated request carries
+    // the verified email as runAs before dispatchLocal re-applies the same value.
+    expect(dispatched[0]?.request.runAs).toBe('person@example.com');
+  });
+
+  it('still refuses a peer webhook payload whose raw request claims runAs', async () => {
+    let dispatchCount = 0;
+    const handler = createPeerTriggerForwardHandler({
+      enabled: true,
+      secret: SECRET,
+      localReplicaId: 'replica-b',
+      isShuttingDown: () => false,
+      isDraining: () => false,
+      hasLocalLiveSession: () => false,
+      dispatchLocal: async () => {
+        dispatchCount += 1;
+        return { status: 200, body: { ok: true } };
+      },
+    });
+    const { port } = await startServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      await handler.handle(req, res, url);
+    });
+
+    const denied = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload({
+        request: sampleTriggerRequest({ runAs: 'ou_attacker' }),
+        webhookUser: { email: 'person@example.com', chatScope: ['oc_fixed'] },
+      }),
+    });
+    expect(denied.kind).toBe('responded');
+    if (denied.kind === 'responded') {
+      expect(denied.status).toBe(403);
+      expect(denied.body.errorCode).toBe('actor_not_allowed');
+    }
+    expect(dispatchCount).toBe(0);
+  });
+
+  it.each([true, false])('forwards request env only with signed host authority (%s)', async allowOwnerActor => {
+    const dispatched: TriggerRequest[] = [];
+    const handler = createPeerTriggerForwardHandler({
+      enabled: true,
+      secret: SECRET,
+      localReplicaId: 'replica-b',
+      isShuttingDown: () => false,
+      isDraining: () => false,
+      hasLocalLiveSession: () => false,
+      dispatchLocal: async request => {
+        dispatched.push(request);
+        return { status: 200, body: { ok: true } };
+      },
+    });
+    const { port } = await startServer(async (req, res) => {
+      await handler.handle(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'));
+    });
+    const env = { PROVIDER_API_KEY: 'request-key' };
+    const result = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload({
+        allowOwnerActor,
+        request: sampleTriggerRequest({
+          target: { kind: 'turn', botId: 'cli_bot_a' },
+          options: { asyncReturnSessionId: true, env },
+        }),
+      }),
+    });
+    expect(result.kind).toBe('responded');
+    if (result.kind !== 'responded') throw new Error('peer did not return a signed response');
+    if (allowOwnerActor) {
+      expect(result.status).toBe(200);
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.options?.env).toEqual(env);
+    } else {
+      expect(result.status).toBe(403);
+      expect(result.body.errorCode).toBe('trigger_env_not_allowed');
+      expect(dispatched).toHaveLength(0);
+    }
   });
 
   it('classifies pre-connect ECONNREFUSED as unreachable, and timeout/reset/oversize as ambiguous', async () => {

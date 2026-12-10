@@ -112,6 +112,7 @@ import {
 import { pickCreatorForGroup } from './dashboard/operator-selector.js';
 import { buildTeamGroupCreatePayload, planGroupCreator } from './dashboard/team-group.js';
 import { jsonRes } from './dashboard/http.js';
+import { installBufferedCompression, sendStaticAsset } from './utils/http-compression.js';
 import { handleCustomizationApi } from './dashboard/customization-api.js';
 import { handleV3RunsApi } from './dashboard/v3-runs-api.js';
 import { handleWorkflowSidebar } from './dashboard/workflow-sidebar-api.js';
@@ -140,6 +141,7 @@ import {
   isApiTokenLive,
   parseApiTokenAuthSessionId,
   resolveApiTokenRequestGate,
+  resolveApiTokenRequestGateAsync,
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
@@ -162,8 +164,9 @@ import {
 } from './dashboard/public-redact.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
+import { handleHostedLarkRoute } from './dashboard/hosted-lark-route.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
-import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
+import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
@@ -395,14 +398,14 @@ import {
   enrichPacksForDashboard,
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
-import { createDetachedLarkClient, effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
+import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
-import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, listFeedGroups } from './dashboard/feed-groups.js';
+import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, isFeedGroupUserAuthError, listFeedGroups } from './dashboard/feed-groups.js';
 import { generateAuthUrl, handleCallbackUrl, handleCallbackUrlDetailed, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
 import { answerOAuthLoopbackCallback, dashboardOAuthCallbackBody } from './utils/oauth-loopback-page.js';
 import { findEntryIndex, readRawConfig, requireConfigPath, rmwBotEntry, writeRawConfigAtomic } from './services/config-store.js';
@@ -479,8 +482,13 @@ import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAE
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
-import { larkHosts, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
-import { raceDeadline } from './im/lark/client-assertion.js';
+import { normalizeBrand } from './im/lark/lark-runtime-hosts.js';
+import {
+  classifyLarkRequestError,
+  createLarkRequestExecutor,
+  credentialPreparationError,
+  larkRequestIdentityFromBot,
+} from './im/lark/hosted/request-executor.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
@@ -509,6 +517,11 @@ import {
 } from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
+import {
+  createDurableApiTokenStore,
+  migrateLocalApiTokensIntoDurable,
+  type DurableApiTokenStore,
+} from './services/durable-api-token-store.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -615,6 +628,7 @@ const dashboardSessions = new DashboardSessionStore({
   acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
 });
 let durableDashboardSessionSync: DurableDashboardSessionSync | undefined;
+let durableApiTokenStore: DurableApiTokenStore | undefined;
 const dashboardH5Auth = createDashboardH5AuthController({
   config: dashboardH5AuthConfig,
   sessions: dashboardSessions,
@@ -702,7 +716,11 @@ function terminalAuthSessionLive(authSessionId: string): boolean {
   if (dashboardSessions.isRevoked(authSessionId)) return false;
   if (revokedLegacyPlatformAuthSessions.has(authSessionId)) return false;
   const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
-  if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
+  if (apiTokenId) {
+    return durableApiTokenStore
+      ? durableApiTokenStore.isCachedTokenLive(apiTokenId)
+      : isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
+  }
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
   const activeToken = currentDashboardToken();
   if (activeToken && authSessionId === legacyDashboardAuthSessionId(activeToken)) return true;
@@ -795,6 +813,10 @@ const controlCsrfTokens = new ControlCsrfTokens();
  * P1-11 作废该会话签出的 CSRF 票据）。
  */
 function endDashboardAuthSession(authSessionId: string): void {
+  const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+  if (apiTokenId) {
+    durableApiTokenStore?.markRevokedLocally(apiTokenId);
+  }
   terminalControl.releaseByAuthSession(authSessionId);
   wecom.releaseAuthSession(authSessionId);
   previewInteraction.relockAuthSession(authSessionId);
@@ -1301,6 +1323,48 @@ durableDashboardSessionSync = dashboardCoordinationRuntime?.mode === 'primary'
     })
   : undefined;
 durableDashboardSessionSync?.startPolling();
+durableApiTokenStore = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableApiTokenStore({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `api-token-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      sourceReplicaId: replicaPoolConfig.replicaId,
+      onWarn: message => logger.warn(`[api-token-store] ${message}`),
+    })
+  : undefined;
+if (durableApiTokenStore && dashboardCoordinationRuntime) {
+  // Upgrade path for primary deployments that already issued tokens through the
+  // per-host ~/.botmux/.api-tokens.json store (the pre-PR primary wiring still
+  // used the local file). Idempotent and create-only; each replica imports its
+  // own host's file into the shared namespace. Failure is logged and does not
+  // block startup (the request gate fails closed on durable outages; the CLI
+  // runs the same migration on invocation).
+  try {
+    const migration = await migrateLocalApiTokensIntoDurable({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `api-token-migration:${replicaPoolConfig.replicaId}:${process.pid}`,
+      tokensPath: API_TOKENS_PATH,
+      onWarn: message => logger.warn(`[api-token-store] ${message}`),
+    });
+    if (migration.total > 0) {
+      logger.info(
+        `[api-token-store] local token migration: total=${migration.total} imported=${migration.imported} existing=${migration.existing} failed=${migration.failed}`,
+      );
+    }
+  } catch (error) {
+    logger.warn(`[api-token-store] local API token migration failed; durable store remains authoritative: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+durableApiTokenStore?.startPolling({
+  listActiveTokenIds: () => {
+    const ids: string[] = [];
+    for (const authSessionId of authSessionConnections.authSessionIds()) {
+      const tokenId = parseApiTokenAuthSessionId(authSessionId);
+      if (tokenId) ids.push(tokenId);
+    }
+    return ids;
+  },
+  onInactive: tokenId => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
+});
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -2092,48 +2156,25 @@ async function broadcastOpenApiTransportReload(): Promise<void> {
  * Used after automateOpenPlatformSetup to verify that VC meeting scopes were
  * actually applied (not just "requested").
  */
-async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
-  // Core-only (apiOnly) bots have no real Feishu credentials — refuse the raw
-  // token/application fetch outright rather than dialing the open platform with
-  // a synthetic/empty secret. (Belt-and-suspenders: apiOnly is already excluded
-  // from listener options, but a pre-existing VC config could still reach here.)
+async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
+  // Core-only (apiOnly) bots have no real Feishu credentials — refuse the
+  // application fetch outright rather than dialing with a synthetic identity.
   if (bot.apiOnly === true) {
     return { ok: false, error: 'api_only_bot_has_no_feishu_credentials' };
   }
-  const brand = bot.brand === 'lark' ? 'lark' : 'feishu';
-  const openApi = larkHosts(brand, bot.openApiBaseUrl).openApi;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 10_000);
+  const executor = createLarkRequestExecutor(larkRequestIdentityFromBot(bot));
   try {
-    let tenantAccessToken: string | undefined;
-    if (bot.clientAssertion) {
-      // The SDK token call takes no AbortSignal; bound it with the same 10s
-      // budget as the raw fetches below so a stalled assertion provider cannot
-      // outlive the scope-check deadline.
-      tenantAccessToken = await raceDeadline(
-        (createDetachedLarkClient(bot) as any).tokenManager.getTenantAccessToken() as Promise<string>,
-        10_000,
-        'client assertion token',
-      );
-    } else {
-      const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }),
-        signal: ac.signal,
-      });
-      const tokenData = await tokenRes.json() as any;
-      if (tokenData?.code !== 0 || typeof tokenData?.tenant_access_token !== 'string') {
-        return { ok: false, error: `invalid_credentials: code=${tokenData?.code ?? '?'} msg=${tokenData?.msg ?? ''}` };
-      }
-      tenantAccessToken = tokenData.tenant_access_token;
+    const prepared = await executor.prepare({ signal: ac.signal, timeoutMs: 10_000 });
+    if (!prepared.ok) {
+      return { ok: false, error: credentialPreparationError(prepared) ?? 'tenant_access_token unavailable' };
     }
-    if (!tenantAccessToken) return { ok: false, error: 'tenant_access_token unavailable' };
-    const infoRes = await fetch(
-      `${openApi}/open-apis/application/v6/applications/${bot.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: ac.signal },
-    );
-    const infoData = await infoRes.json() as any;
+    const infoData = await executor.requestJson<any>({
+      path: `/open-apis/application/v6/applications/${encodeURIComponent(bot.larkAppId)}`,
+      params: { lang: 'zh_cn' },
+      signal: ac.signal,
+    });
     if (infoData?.code === 99991672) {
       return { ok: false, error: 'missing application:application:self_manage' };
     }
@@ -2150,9 +2191,14 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
     );
     return { ok: true, granted };
   } catch (err: any) {
+    const classified = classifyLarkRequestError(err);
     return {
       ok: false,
-      error: ac.signal.aborted ? 'timeout' : `${err?.message ?? err}`,
+      error: ac.signal.aborted
+        ? 'timeout'
+        : classified.proxyError
+          ? `hosted_proxy_error: ${classified.proxyError}`
+          : `${err?.message ?? err}`,
     };
   } finally {
     clearTimeout(timer);
@@ -2166,7 +2212,7 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
  * VC_MEETING_REALTIME_VOICE_SCOPES. On Lark, scopes its developer console does not
  * offer are reported as a platform limit (`larkUnavailable`), not as missing.
  */
-async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string; larkUnavailable?: true }> {
+async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent' | 'openApiBaseUrl' | 'larkTransport'>): Promise<{ ok: true } | { ok: false; error: string; larkUnavailable?: true }> {
   const result = await fetchGrantedScopesForBot(bot);
   if (!result.ok) return { ok: false, error: result.error };
   return checkVcMeetingPreflightScopes(
@@ -3286,29 +3332,27 @@ function serveStatic(
     // 注入 CSRF 票据的壳是每次请求现生成的：ETag 只反映磁盘文件，走 304 会让浏览
     // 器复用上一次（可能已随认证结束作废）的票据，所以这条路径不缓存、不 304。
     const dynamicIndex = devIndex || (isIndex && !!options.injectHtml);
-    const headers: Record<string, string> = {
-      'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
-      'cache-control': dynamicIndex ? 'no-store' : immutableChunk ? 'public, max-age=31536000, immutable' : 'no-cache',
-      etag,
-    };
-    if (!dynamicIndex && req.headers['if-none-match'] === etag) {
-      res.writeHead(304, headers);
-      res.end();
-      return true;
-    }
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') {
-      res.end();
-      return true;
-    }
-    if (dynamicIndex) {
-      let html = readFileSync(fp, 'utf8');
-      if (options.injectHtml) html = options.injectHtml(html);
-      if (devIndex) html = injectDevReload(html);
-      res.end(html);
-    } else {
-      res.end(readFileSync(fp));
-    }
+    const contentType = MIME[extname(fp)] ?? 'application/octet-stream';
+    const cacheControl = dynamicIndex
+      ? 'no-store'
+      : immutableChunk ? 'public, max-age=31536000, immutable' : 'no-cache';
+    sendStaticAsset({
+      req,
+      res,
+      relPath: relToRoot,
+      baseEtag: etag,
+      contentType,
+      cacheControl,
+      size: st.size,
+      dynamic: dynamicIndex,
+      loadRaw: () => {
+        if (!dynamicIndex) return readFileSync(fp);
+        let html = readFileSync(fp, 'utf8');
+        if (options.injectHtml) html = options.injectHtml(html);
+        if (devIndex) html = injectDevReload(html);
+        return Buffer.from(html, 'utf8');
+      },
+    });
     return true;
   } catch {
     return false;
@@ -4790,6 +4834,8 @@ const companionApi = (() => {
 })();
 
 const server = createServer(async (req, res) => {
+  // 完整缓冲 JSON/文本响应的统一压缩兜底（静态资源在 sendStaticAsset 内自行处理并标记）。
+  installBufferedCompression(req, res);
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -4941,6 +4987,14 @@ const server = createServer(async (req, res) => {
     if (terminalFrontProxy.handleHttp(req, res, url)) return;
 
     if (await pluginWebhookRoutes.handle(req, res, url)) {
+      return;
+    }
+
+    if (await handleHostedLarkRoute(req, res, url, {
+      getDaemon: appId => registry.getByAppId(appId),
+      getBotConfig: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+      proxyToDaemon,
+    })) {
       return;
     }
 
@@ -5115,21 +5169,40 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/__cli/sync-api-tokens') {
       const gate = verifyCliRequest(req, url.pathname);
       if (!gate.ok) return jsonRes(res, gate.status, gate.body);
-      for (const authSessionId of authSessionConnections.authSessionIds()) {
-        const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
-        if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
-          endDashboardAuthSession(authSessionId);
+      if (durableApiTokenStore) {
+        await durableApiTokenStore.pollNow();
+      } else {
+        for (const authSessionId of authSessionConnections.authSessionIds()) {
+          const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+          if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
+            endDashboardAuthSession(authSessionId);
+          }
         }
       }
       return jsonRes(res, 200, { ok: true });
     }
 
-    const apiTokenGate = resolveApiTokenRequestGate({
-      method: req.method ?? 'GET',
-      pathname: url.pathname,
-      authorizationHeader: req.headers.authorization,
-      tokensPath: API_TOKENS_PATH,
-    });
+    const apiTokenGate = durableApiTokenStore
+      ? await resolveApiTokenRequestGateAsync({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          authorizationHeader: req.headers.authorization,
+          backend: durableApiTokenStore,
+        })
+      : resolveApiTokenRequestGate({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          authorizationHeader: req.headers.authorization,
+          tokensPath: API_TOKENS_PATH,
+        });
+    if (apiTokenGate.kind === 'deny503') {
+      res.writeHead(503, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: false, error: apiTokenGate.error }));
+      return;
+    }
     if (apiTokenGate.kind === 'deny401') {
       res.writeHead(401, {
         'content-type': 'application/json; charset=utf-8',
@@ -5271,6 +5344,7 @@ const server = createServer(async (req, res) => {
     if (await handleDashboardApiTokensRoute(req, res, url, {
       legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      backend: durableApiTokenStore,
       tokensPath: API_TOKENS_PATH,
       onRevoked: async (tokenId) => {
         const authSessionId = apiTokenAuthSessionId(tokenId);
@@ -5441,7 +5515,7 @@ const server = createServer(async (req, res) => {
     if (await handleSubstituteRoutesApi(req, res, url, {
       isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       dataDir: config.session.dataDir,
-      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && (!!bot.larkAppSecret || !!bot.clientAssertion)),
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && canUseSubstituteRouteBot(bot)),
     })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {
@@ -8511,13 +8585,34 @@ const server = createServer(async (req, res) => {
     }
 
     // ─── Message listeners (proxy to daemon) ───────────────────────────────
+    const rejectDashboardPrecheckWrite = (rawBody: string): boolean => {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+        const obj = parsed as Record<string, unknown>;
+        const nested = obj.listener && typeof obj.listener === 'object' && !Array.isArray(obj.listener)
+          ? obj.listener as Record<string, unknown>
+          : undefined;
+        if (Object.prototype.hasOwnProperty.call(obj, 'precheck')
+            || (nested && Object.prototype.hasOwnProperty.call(nested, 'precheck'))) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'precheck_local_config_only' }));
+          return true;
+        }
+      } catch {
+        // Malformed JSON continues to daemon's 400 bad_json handler.
+      }
+      return false;
+    };
     const mGlobalListener = url.pathname.match(/^\/api\/global-message-listener\/([^/]+)$/);
     if (mGlobalListener && (req.method === 'GET' || req.method === 'PUT')) {
       const larkAppId = decodeURIComponent(mGlobalListener[1]);
       const chunks: Buffer[] = [];
       if (req.method === 'PUT') for await (const c of req) chunks.push(c as Buffer);
+      const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
+      if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, '/api/global-message-listener', req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks).toString('utf8') || '{}' }
+        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8527,8 +8622,10 @@ const server = createServer(async (req, res) => {
       const chatId = mGroupListener[2] ? `/${encodeURIComponent(decodeURIComponent(mGroupListener[2]))}` : '';
       const chunks: Buffer[] = [];
       if (req.method === 'PUT') for await (const c of req) chunks.push(c as Buffer);
+      const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
+      if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, `/api/group-message-listeners${chatId}`, req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks).toString('utf8') || '{}' }
+        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8561,6 +8658,7 @@ const server = createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
         const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}/${op}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -8584,6 +8682,7 @@ const server = createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
         const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
@@ -9372,25 +9471,60 @@ const server = createServer(async (req, res) => {
         ? [...bots.filter(bot => bot.larkAppId === requestedAppId), ...bots.filter(bot => bot.larkAppId !== requestedAppId)]
         : bots;
       let loginRequired = false;
+      // 第一个真正需要用户 OAuth 的 bot：多 bot 混合失败时（如 A 是应用 scope
+      // 错误 99991672、B 是 user token 过期 99991677），前端必须拿这个 id 去
+      // 请求 auth-url，否则 auth-url 默认选配置顺序第一的 bot（A），给修不好的
+      // 应用配置问题重复发起 OAuth。
+      let loginAppId = '';
+      let lastUpstreamError: FeedGroupApiError | undefined;
       for (const bot of ordered) {
         try {
           const groups = await listFeedGroups(withFeedGroupOwner(bot));
           return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, groups });
         } catch (error) {
-          if (error instanceof FeedGroupApiError && error.code === 'user_login_required') {
+          // 只有「owner 用户授权失效/不足、重新走用户 OAuth 可修复」的错误才归一
+          // 为 user_login_required（99991677/99991679/20005/条件性 99991668/
+          // 直接 401/本地无 token）。应用 scope 未开通（99991672/20027）、
+          // HTTP 403 资源权限、畸形目录等不进此分支。
+          if (isFeedGroupUserAuthError(error)) {
             loginRequired = true;
+            if (!loginAppId) loginAppId = bot.larkAppId;
             continue;
           }
+          if (error instanceof FeedGroupApiError) lastUpstreamError = error;
           if (requestedAppId && bot.larkAppId === requestedAppId) {
             const e = error as FeedGroupApiError;
-            return jsonRes(res, e.status ?? 502, { ok: false, error: e.code ?? 'feed_group_list_failed', message: e.message });
+            // 非用户授权类的上游 401/403 不能原样透传成 Dashboard 401：SPA 全局
+            // fetch 包装会把未标记 scope 的 401 判成 Dashboard 登录失效并弹遮罩。
+            // 这类上游权限/网关失败统一映射 502，原始 code/message 保留在体里。
+            const upstreamStatus = e.status === 401 || e.status === 403 ? 502 : (e.status ?? 502);
+            return jsonRes(res, upstreamStatus, {
+              ok: false,
+              error: e.code ?? 'feed_group_list_failed',
+              message: e.message,
+            });
           }
         }
       }
-      return jsonRes(res, loginRequired ? 401 : 503, {
+      // 这个 401 是「飞书标签的 owner 用户授权」缺失/失效，Dashboard 登录本身
+      // 有效；打 scope 让 SPA 全局 fetch 包装不要弹 Dashboard 登录失效遮罩
+      // （见 fetch-auth-guard）。loginAppId 供前端把 auth-url 指向正确的 bot。
+      if (loginRequired) {
+        res.setHeader('x-botmux-auth-scope', 'feishu-user');
+        return jsonRes(res, 401, {
+          ok: false,
+          error: 'user_login_required',
+          message: '尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。',
+          ...(loginAppId ? { loginAppId } : {}),
+        });
+      }
+      // 非用户授权类失败（应用 scope 配置 99991672/20027、资源权限 403、
+      // 上游响应异常等）保留原始 code/message，前端如实展示原因 + 重试，
+      // 不误导成「立即授权」。
+      return jsonRes(res, 503, {
         ok: false,
-        error: loginRequired ? 'user_login_required' : 'feed_group_api_unavailable',
-        message: loginRequired ? '尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。' : '没有可用于读取标签的飞书机器人。',
+        error: lastUpstreamError?.code ?? 'feed_group_api_unavailable',
+        message: lastUpstreamError?.message || '没有可用于读取标签的飞书机器人。',
       });
     }
 
@@ -10140,6 +10274,7 @@ async function shutdown(): Promise<void> {
   replicaReadinessProbe.invalidate();
   triggerPeerRouter?.invalidate();
   durableDashboardSessionSync?.stop();
+  durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();

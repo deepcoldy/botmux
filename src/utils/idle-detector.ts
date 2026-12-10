@@ -150,6 +150,11 @@ export class IdleDetector {
   private programStatusFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private programStatusBlockInfo: ProgramStatusBlock | null = null;
   private programStatusErrorMsg: string | undefined;
+  /** True when the root record was retracted via `clearRootProgramStatus()`
+   *  while active child records or `evictedBusyIds` remained. Once those
+   *  children finish (with no new root record), exit OSC authority cleanly
+   *  instead of stranding `programStatusAuthority = true` with zero busy records. */
+  private rootClearedAwaitingChildren = false;
   /** Wall clock of the last accepted OSC 7501 report (0 = none yet). */
   private programStatusLastAtMs = 0;
   /** Exact transcript completion in the current input cycle. Screen idle is
@@ -572,6 +577,7 @@ export class IdleDetector {
       this.predecessorHold = undefined;
     }
     if (event.id === undefined) {
+      this.rootClearedAwaitingChildren = false;
       // A changed summary can re-publish the previous turn's root done.
       // The owning write decides synchronously whether it is still pending.
       if (previous && event.state === 'done' && event.app === previous.report.app
@@ -639,6 +645,46 @@ export class IdleDetector {
     this.programStatusRecords.set(id, this.programStatusRecordFrom(event));
     if (event.state === 'working' || event.state === 'blocked') this.submitBusyDeadlineMs = 0;
     this.evictProgramStatusRecords();
+    this.programStatusAuthority = true;
+    this.clearProgramStatusFallback();
+    this.applyProgramStatus();
+  }
+
+  /**
+   * Retract ONLY the root (`''`) program-status record without disturbing any
+   * child/subtask records (`id !== ''`) or `evictedBusyIds`.
+   *
+   * Used when an adapter normalizes a non-modal root `blocked` report (such as
+   * Antigravity's `Approve plan` artifact-review hint):
+   * - If no busy child records or `evictedBusyIds` remain, drops OSC authority
+   *   and hands turn settlement back to the screen/transcript path.
+   * - If any child `working` or `blocked` record (or `evictedBusyIds`) remains,
+   *   preserves those records and keeps OSC authority active until they settle,
+   *   then exits authority once the last busy child closes (unless a new root
+   *   report has arrived in the meantime).
+   */
+  clearRootProgramStatus(opts?: { app?: string }): void {
+    const clearReport: ProgramStatusEvent = {
+      state: 'clear',
+      ...(opts?.app ? { app: opts.app } : {}),
+    };
+    this.lastRootReport = clearReport;
+    this.rootDoneAvailableForWrite = false;
+    this.previousClaudeDone = undefined;
+    if (this.followsInputCycle) {
+      if (!this.inputCycleStarted) return;
+      if (this.awaitingCycleBusy) return;
+    }
+    this.programStatusLastAtMs = Date.now();
+    this.programStatusRecords.delete('');
+    if (!this.hasBusyProgramStatus()) {
+      this.rootClearedAwaitingChildren = false;
+      this.programStatusBlockInfo = null;
+      this.programStatusErrorMsg = undefined;
+      if (!this.armSubmitBusyFallback()) this.exitProgramStatusAuthority();
+      return;
+    }
+    this.rootClearedAwaitingChildren = true;
     this.programStatusAuthority = true;
     this.clearProgramStatusFallback();
     this.applyProgramStatus();
@@ -960,6 +1006,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.rootClearedAwaitingChildren = false;
     this.predecessorHold = undefined;
     this.idleCallback = null;
     this.busyCallback = null;
@@ -1192,6 +1239,11 @@ export class IdleDetector {
       this.markStartupComplete();
       if (this.holdTerminalForSubmitBusy()) return;
       if (!this.isIdle) this.markIdle('program-status');
+      return;
+    }
+    if (this.rootClearedAwaitingChildren && !this.programStatusRecords.has('')) {
+      this.rootClearedAwaitingChildren = false;
+      if (!this.armSubmitBusyFallback()) this.exitProgramStatusAuthority();
     }
   }
 
@@ -1282,6 +1334,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.rootClearedAwaitingChildren = false;
     this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
     // reset() only rehydrates busy roots. Preserve terminal reports as native
@@ -1301,6 +1354,7 @@ export class IdleDetector {
     this.evictedBusyIds.clear();
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
+    this.rootClearedAwaitingChildren = false;
     this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
     if (!wasActive || this.isIdle) return;

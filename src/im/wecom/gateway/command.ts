@@ -8,6 +8,7 @@ import { FileLockTimeoutError, withFileLock } from '../../../utils/file-lock.js'
 import { WecomBridge, type WecomSessionActionResult, type WecomSessionOperation } from './bridge.js';
 import { removeStaleWecomStateTemps } from './bridge/state-store.js';
 import { WecomHttpCore } from './core-client.js';
+import { wecomCoreAttachmentsDir } from './media.js';
 import { closeResidualClause, parseCloseResidual } from '../../../core/close-residual.js';
 import { startWecomGatewayControl } from './gateway-control.js';
 import { fetchDaemonIpc } from '../../../core/daemon-ipc-auth.js';
@@ -20,7 +21,7 @@ import {
   type NativeGatewaySourceIdentity,
 } from '../../../core/native-gateway-contract.js';
 import { createWecomCoreProfileSync, WECOM_CORE_PROFILE_PUSH_TIMEOUT_MS } from './core-profile-sync.js';
-import { WecomTransport, type WecomTransportOptions } from '../protocol/transport.js';
+import { WecomTransport, wecomRequestRefusal, type WecomTransportOptions } from '../protocol/transport.js';
 import type { WecomTerminalReason } from '../protocol/transport.js';
 
 import { defaultWecomConfigFile, registerWecomConfig, wecomConfigId } from '../config/discovery.js';
@@ -69,7 +70,7 @@ botmux wecom [--config <JSON文件>] 在前台运行一个网关，fleet 为每�
 Secret 可从0600本地凭据文件读取，无需每次 export。一个 BotID 仅允许运行一个实例。
 私聊、群内 @ 的文字对话按会话和真实 userid 隔离；群内回复公开。
 网关控制命令: /status、/stop、/restart（下一条消息创建新会话）。
-当前仅支持文字；图片/文件输入、话题及飞书专属能力尚未接入。
+支持文字、图片和文件（图片/文件需专用本机 core；群里要在 @ 的同一条消息里带图，或引用图片/文件）；话题及飞书专属能力尚未接入。
 完整配置与启动方式: docs/wecom.md`;
 
 /**
@@ -306,9 +307,11 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         ...(deps.socketFactory ? { socketFactory: deps.socketFactory } : {}),
         onCardEvent: event => bridge.receiveCardEvent(event),
         // A poisoned bridge retries nothing; its one line was logged when the state write failed.
-        onError: () => {
+        // A platform refusal keeps its code, so a rejected card or frame can be told from a dropped connection.
+        onError: error => {
           if (!bridge.poisoned) {
-            console.error('[wecom] 连接或投递失败，等待重试');
+            const refusal = wecomRequestRefusal(error);
+            console.error(`[wecom] 连接或投递失败，等待重试${refusal ? `：${refusal}` : ''}`);
           }
         },
         onConnectionState: connection => runtime.update({ connection }),
@@ -426,6 +429,9 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
             coreIdentity: createHash('sha256')
               .update(JSON.stringify([resolve(config.managedCore.stateDir), config.managedCore.botId]))
               .digest('hex'),
+            // The managed core's data dir is its state dir (index-core-only.ts):
+            // inbound media go into its host-only per-bot attachment bucket.
+            media: { dir: wecomCoreAttachmentsDir(config.managedCore.stateDir, config.managedCore.botId) },
           }
           : {}),
         stateFile,
@@ -568,7 +574,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         } catch {
           console.error('[wecom] 连接已建立，但Dashboard状态证据暂不可写');
         }
-        console.log('[wecom] 已连接。当前支持文字对话；群聊回复对群成员公开。');
+        console.log(`[wecom] 已连接。当前支持${config.managedCore ? '文字、图片和文件' : '文字'}对话；群聊回复对群成员公开。`);
         if (!stopping) {
           tick();
         }

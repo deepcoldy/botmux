@@ -148,7 +148,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.oncallImproveEnabled', 'botDefaults.oncallV2Time', 'botDefaults.oncallImproveTimezone',
     'botDefaults.oncallV2Scope', 'botDefaults.oncallV2Targets', 'botDefaults.oncallV2SkillName',
     'botDefaults.oncallImproveAnalyzer', 'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
-  ] },
+  ], aliasKeys: ['botDefaults.oncallV2Frequency', 'botDefaults.oncallV2ReviewPrompt', 'botDefaults.oncallImproveCurrentBotCli'] },
   { id: 'role', tab: 'common', titleKey: 'botDefaults.sectionRole', fieldKeys: ['botDefaults.profileRoles', 'roles.injectModeLabel'] },
   {
     id: 'session-mode',
@@ -165,7 +165,15 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'steward',
     tab: 'sessions',
     titleKey: 'botDefaults.sectionSteward',
-    fieldKeys: ['botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDispatchChat', 'botDefaults.stewardWorker', 'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard', 'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints', 'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective'],
+    fieldKeys: [
+      'botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDispatchChat', 'botDefaults.stewardWorker',
+      'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard',
+      'botDefaults.boardCardSettings', 'botDefaults.boardCardLayout', 'botDefaults.boardCardColumns', 'botDefaults.boardCardCollapsed', 'botDefaults.boardCardSort',
+      'botDefaults.boardCardThreadJump', 'botDefaults.boardCardStats', 'botDefaults.boardCardAll',
+      'botDefaults.boardCard.headerTip', 'botDefaults.boardCard.footerTip',
+      'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints',
+      'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective',
+    ],
   },
   {
     id: 'task-routing',
@@ -241,6 +249,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
     'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
+    'botDefaults.larkBotDocumentDeliveryToggle',
   ], legacyFieldKeys: [
     // Keep legacy field links pointing at this section.
     'botDefaults.triggerUserAuthToggle',
@@ -685,6 +694,8 @@ export type BotDefaultsRow = {
   } | null;
   /** lark-cli 应用绑定开关（默认开启）。默认开启以当前 Bot 应用凭证调用并支持 --profile 透传；设为 false 显式关闭。 */
   larkToolBinding?: boolean;
+  /** Default off; remains saved while its mixed-mode eligibility is dormant. */
+  larkBotDocumentDelivery?: boolean;
   /** 没有发起人时 lark-cli --as user 用主人的飞书身份（默认开启）；false 回到只认发起人的严格行为。 */
   larkUserOwnerFallback?: boolean;
   /** 飞书开放平台预判卡审批时草稿态自动二分跳过需审权限（默认开启；设为 false 关闭）。 */
@@ -986,7 +997,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['network-policy', fields(bot.sandboxNetworkPolicy)],
     ['sandbox-paths', bot.sandboxPaths?.readWrite.length || bot.sandboxPaths?.readOnly.length || bot.sandboxPaths?.deny.length],
     ['codex-auth', bot.codexAuthSync === 'isolated'],
-    ['trigger-user-auth', bot.triggerUserAuth?.enabled],
+    ['trigger-user-auth', bot.triggerUserAuth?.enabled || bot.larkBotDocumentDelivery],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false],
     ['approval-compat', bot.autoAvoidApproval === false],
     ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates

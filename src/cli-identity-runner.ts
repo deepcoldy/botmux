@@ -57,7 +57,8 @@ await main().catch(error => {
   // The wrapper exits 77 on any failure here; these lines are all the person
   // and their agent get, so name the failing step and what to do about it.
   const lines = error instanceof CurrentExecutionIdentityError
-    ? identityRefusalLines(requestedTool, error.code, error.reason)
+    ? identityRefusalLines(requestedTool, error.code, error.reason,
+      error.authorizeUrl ? { authorizeUrl: error.authorizeUrl } : undefined)
     : [`botmux: ${error instanceof Error ? error.message : 'current_execution_unverified'}`];
   process.stderr.write(`${lines.join('\n')}\n`);
   process.exitCode = 77;

@@ -2131,6 +2131,53 @@ describe('GET /api/bot-default-oncall — oncall chat counts', () => {
     }
   });
 
+  it('counts live input held behind native rename in pendingTurnCount without changing residency', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-rename-backlog-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-rename-backlog-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const worker = { killed: false, connected: true } as any;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      process.env.SESSION_DATA_DIR = dir;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'traex',
+      }]));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      const ds = {
+        session: {
+          sessionId: 'rename-hold', rootMessageId: 'om_root', chatId: 'oc_chat',
+          title: 'A/B、C', status: 'active', createdAt: new Date().toISOString(), cliId: 'traex',
+        },
+        worker, workerPort: null, workerToken: null, larkAppId: appId,
+        chatId: 'oc_chat', chatType: 'group', scope: 'thread', spawnedAt: Date.now(),
+        lastMessageAt: Date.now(), hasHistory: true, lastScreenStatus: 'idle',
+      } as any;
+      workerPool.setActiveSessionsRegistry(new Map([['rename-hold', ds]]));
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: true });
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+      const read = async () => (await (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json());
+      expect(await read()).toMatchObject({ pendingTurnCount: 1, residentSessionCount: 1 });
+
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: false });
+      expect(await read()).toMatchObject({ pendingTurnCount: 0, residentSessionCount: 1 });
+    } finally {
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: false });
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('marks the advice inputs localSandboxApplies=false for a riff backend even with BOTMUX_SANDBOX on', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-riff-advice-'));
     const configPath = join(dir, 'bots.json');
@@ -15341,6 +15388,14 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     envelope: { sourceName: 'Example client', format: 'text', trusted: false },
   });
 
+  const envTriggerBody = JSON.stringify({
+    source: { type: 'webhook' },
+    target: { kind: 'turn', botId: 'local_smoke' },
+    instruction: 'Run the analysis',
+    envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+    options: { asyncReturnSessionId: true, env: { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' } },
+  });
+
   it('refuses runAs on the unauthenticated core-only public trigger route', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -15381,6 +15436,7 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
   it.each([
     ['workingDir', workingDirTriggerBody, 'working_dir_not_allowed'],
     ['runAs', runAsTriggerBody, 'run_as_not_allowed'],
+    ['env', envTriggerBody, 'trigger_env_not_allowed'],
   ] as const)('rejects %s on the legacy ordinary route even with a trusted-host signature', async (_field, body, errorCode) => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -15395,6 +15451,31 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
       });
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({ errorCode });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('rejects an invalid options.env map on the trusted-host trigger route with 400', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...trustedHostHeaders('POST', '/api/trigger/host', handle.port) },
+        body: JSON.stringify({
+          source: { type: 'webhook' },
+          target: { kind: 'turn', botId: 'local_smoke' },
+          instruction: 'Run the analysis',
+          envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+          options: { asyncReturnSessionId: true, env: { CODEX_HOME: '/invalid' } },
+        }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ errorCode: 'bad_request' });
     } finally {
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }
@@ -15426,6 +15507,55 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     } finally {
       admission.mockRestore();
       inChat.mockRestore();
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { endpoint: 'webhook-user', scope: '["oc_runas_chat"]', signed: true, expected: 403, identityOnly: true, errorCode: 'run_as_unresolved' },
+    { endpoint: 'webhook-user', scope: undefined, signed: true, expected: 403, identityOnly: false, errorCode: 'run_as_not_allowed' },
+    { endpoint: 'host', scope: '[]', signed: true, expected: 403, identityOnly: false, errorCode: 'run_as_not_allowed' },
+    { endpoint: 'webhook-user', scope: '[]', signed: false, expected: 401, identityOnly: false, errorCode: undefined },
+    { endpoint: 'webhook-user', scope: '[1]', signed: true, expected: 400, identityOnly: false, errorCode: 'bad_request' },
+    { endpoint: 'webhook-user', scope: '["oc_elsewhere"]', signed: true, expected: 403, identityOnly: false, errorCode: 'chat_not_allowed' },
+  ])('keeps connector admission on the authenticated scoped webhook route ($endpoint, $scope, $signed)', async ({ endpoint, scope, signed, expected, identityOnly, errorCode }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const ordinary = vi.spyOn(runAsModule, 'resolveRunAs').mockResolvedValue({ ok: false, reason: 'not_allowed' });
+    const webhook = vi.spyOn(runAsModule, 'resolveWebhookUserIdentity').mockResolvedValue({ ok: false, reason: 'unresolved' });
+    const inChat = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    const ds: any = { larkAppId: 'local_smoke', chatId: 'oc_runas_chat', chatType: 'group', scope: 'thread',
+      session: { sessionId: 'runas-session', status: 'active', chatId: 'oc_runas_chat' } };
+    workerPool.setActiveSessionsRegistry(new Map([['oc_runas_chat:thread', ds]]));
+    const path = `/api/trigger/${endpoint}`;
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST', headers: {
+          'content-type': 'application/json',
+          ...(signed ? trustedHostHeaders('POST', path, handle.port) : {}),
+          ...(scope === undefined ? {} : { 'x-botmux-daemon-webhook-chat-scope': scope }),
+        },
+        body: JSON.stringify({ ...JSON.parse(runAsTriggerBody), source: { type: 'webhook', connectorId: 'conn_verified' },
+          envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false },
+          target: { kind: 'turn', botId: 'local_smoke', sessionId: 'runas-session' } }),
+      });
+      expect(response.status).toBe(expected);
+      const result = await response.json();
+      if (errorCode) expect(result).toMatchObject({ errorCode });
+      else expect(result).toMatchObject({ error: 'unauthorized' });
+      if (identityOnly) {
+        expect(webhook).toHaveBeenCalledWith('local_smoke', 'ou_person');
+        expect(ordinary).not.toHaveBeenCalled();
+      } else {
+        expect(webhook).not.toHaveBeenCalled();
+        if (errorCode === 'run_as_not_allowed') expect(ordinary).toHaveBeenCalledTimes(1);
+        else expect(ordinary).not.toHaveBeenCalled();
+      }
+    } finally {
+      ordinary.mockRestore(); webhook.mockRestore(); inChat.mockRestore();
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }
   });

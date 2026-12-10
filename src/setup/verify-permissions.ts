@@ -17,8 +17,12 @@
  * - Secret 永远不进 console / 日志 / 错误链
  * - 网络/接口错误一律返回结构化结果, 不抛
  */
-import * as Lark from '@larksuiteoapi/node-sdk';
-import { type Brand, larkHosts, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
+import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
+import {
+  classifyLarkRequestError,
+  createLarkRequestExecutor,
+  type LarkRequestTransportOptions,
+} from '../im/lark/hosted/request-executor.js';
 import { LARK_UNSUPPORTED_IMPORT_SCOPES, scopeImportFileNameForBrand } from '../utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
@@ -303,6 +307,7 @@ export function buildAppHomeDeepLink(appId: string, brand: Brand = 'feishu'): st
 
 export type CredentialValidation =
   | { ok: true; tenantAccessToken: string; tokenExpiresIn: number }
+  | { ok: true; credentialKind: 'hosted' }
   | { ok: false; error: 'invalid_credentials' | 'network' | 'unknown'; message: string };
 
 /**
@@ -318,10 +323,16 @@ export async function validateCredentials(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } = {},
+  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
 ): Promise<CredentialValidation> {
   const budgetMs = opts.budgetMs ?? 10_000;
-  const url = `${larkHosts(brand, opts.openApiBaseUrl).openApi}/open-apis/auth/v3/tenant_access_token/internal`;
+  const hosted = opts.larkTransport?.mode === 'hosted';
+  const executor = createLarkRequestExecutor({
+    appId, appSecret, brand,
+    openApiBaseUrl: opts.openApiBaseUrl,
+    larkTransport: opts.larkTransport,
+    hostedTransport: opts.hostedTransport,
+  });
 
   // 自家 AbortController 控制总超时; 同时把上层传进来的 signal 也接上.
   const ac = new AbortController();
@@ -331,27 +342,43 @@ export async function validateCredentials(
     else opts.signal.addEventListener('abort', () => ac.abort(), { once: true });
   }
 
-  // Codex review v2 follow-up: timer 必须覆盖 res.json() 阶段, 否则飞书极端半挂
-  // (body 半 chunk 后服务端不再发) 仍会卡住. clearTimeout 推迟到 JSON 解析之后.
-  let res: Response;
   let body: any;
+  let directToken: string | undefined;
+  let tokenExpiresIn = 7200;
   try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // 注意: 这是飞书唯一接受 appSecret 的端点; 其它端点全部用 token. 不要把
-      // secret 拼到 query string 或日志里.
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-      signal: ac.signal,
-    });
-    body = await res.json();
+    if (hosted) {
+      // Hosted setup proves reachability and Bot identity through the proxy. It
+      // never submits appSecret and never returns even an opaque SDK token here.
+      body = await executor.requestJson({
+        path: '/open-apis/bot/v3/info/', signal: ac.signal, timeoutMs: budgetMs,
+      });
+      if (body?.code === 0) {
+        clearTimeout(timer);
+        return { ok: true, credentialKind: 'hosted' };
+      }
+    } else {
+      const credential = await executor.readDirectCredential({ signal: ac.signal, timeoutMs: budgetMs });
+      body = credential.body;
+      directToken = credential.token;
+      tokenExpiresIn = credential.tokenExpiresIn;
+    }
   } catch (err: any) {
     clearTimeout(timer);
-    // AbortError (fetch / json() 内部 / 我们自己 timeout) 全部归到 network
     const isAbort = err?.name === 'AbortError' || ac.signal.aborted;
+    if (hosted) {
+      const classified = classifyLarkRequestError(err);
+      const invalid = classified.status === 401 || classified.status === 403;
+      return {
+        ok: false,
+        error: invalid ? 'invalid_credentials' : 'network',
+        message: classified.proxyError
+          ? `hosted proxy error: ${classified.proxyError}`
+          : isAbort ? `请求超时 (> ${budgetMs}ms)` : `hosted request failed: ${err?.code ?? err?.message ?? 'unknown'}`,
+      };
+    }
     // JSON 解析错 (非 abort) 归 unknown, 保留旧行为
     if (!isAbort && err instanceof SyntaxError) {
-      return { ok: false, error: 'unknown', message: `HTTP ${res!?.status ?? '?'} 响应非 JSON` };
+      return { ok: false, error: 'unknown', message: `HTTP ${(err as any)?.httpStatus ?? '?'} 响应非 JSON` };
     }
     return {
       ok: false,
@@ -363,8 +390,8 @@ export async function validateCredentials(
   }
   clearTimeout(timer);
 
-  if (body?.code === 0 && typeof body.tenant_access_token === 'string') {
-    return { ok: true, tenantAccessToken: body.tenant_access_token, tokenExpiresIn: body.expire ?? 7200 };
+  if (!hosted && typeof directToken === 'string') {
+    return { ok: true, tenantAccessToken: directToken, tokenExpiresIn };
   }
 
   // 飞书常见错误码:
@@ -388,31 +415,30 @@ export async function readCriticalScopesFromApplicationInfo(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; openApiBaseUrl?: string } = {},
+  opts: { budgetMs?: number; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
 ): Promise<CriticalScopeReadbackResult> {
-  const openApi = larkHosts(brand, opts.openApiBaseUrl).openApi;
+  const executor = createLarkRequestExecutor({
+    appId, appSecret, brand,
+    openApiBaseUrl: opts.openApiBaseUrl,
+    larkTransport: opts.larkTransport,
+    hostedTransport: opts.hostedTransport,
+  });
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.budgetMs ?? 10_000);
   try {
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-      signal: ac.signal,
-    });
-    const tokenData = await tokenRes.json() as any;
-    if (tokenData?.code !== 0 || typeof tokenData?.tenant_access_token !== 'string') {
+    const prepared = await executor.prepare({ signal: ac.signal, timeoutMs: opts.budgetMs ?? 10_000 });
+    if (!prepared.ok) {
       return {
         ok: false,
         error: 'invalid_credentials',
-        message: `tenant_access_token failed: code=${tokenData?.code ?? '?'} msg=${tokenData?.msg ?? ''}`,
+        message: `tenant_access_token failed: code=${prepared.code ?? '?'} msg=${prepared.msg ?? ''}`,
       };
     }
-    const infoRes = await fetch(
-      `${openApi}/open-apis/application/v6/applications/${appId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` }, signal: ac.signal },
-    );
-    const infoData = await infoRes.json() as any;
+    const infoData = await executor.requestJson<any>({
+      path: `/open-apis/application/v6/applications/${encodeURIComponent(appId)}`,
+      params: { lang: 'zh_cn' },
+      signal: ac.signal,
+    });
     if (infoData?.code === 99991672) {
       return { ok: false, error: 'need_self_manage', message: 'missing application:application:self_manage' };
     }
@@ -493,9 +519,11 @@ export async function checkRequiredScopes(
   appSecret: string,
   brand: Brand = 'feishu',
   openApiBaseUrl?: string,
+  transport: LarkRequestTransportOptions = {},
 ): Promise<ScopeCheckResult> {
-  const domain = sdkDomain(brand, openApiBaseUrl);
-  const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
+  const executor = createLarkRequestExecutor({
+    appId, appSecret, brand, openApiBaseUrl, ...transport,
+  });
 
   let resp: any;
   try {
@@ -504,7 +532,9 @@ export async function checkRequiredScopes(
     // trips gateway 411s — same root cause as the IM read fixes. Inlined here
     // (rather than importing larkGet) to keep setup code decoupled from the
     // runtime IM client module. Resolves to { code, msg, data }, unchanged.
-    resp = await (client as any).request({ method: 'GET', url: '/open-apis/application/v6/scopes' });
+    resp = await executor.withClient(client => (client as any).request({
+      method: 'GET', url: '/open-apis/application/v6/scopes',
+    }));
   } catch (err: any) {
     return { ok: false, error: 'network', message: `scope.list 调用失败: ${err?.code ?? err?.message ?? 'unknown'}` };
   }
@@ -572,12 +602,16 @@ export interface ApplyScopesResult {
 export async function applyScopesUnverified(
   appId: string,
   appSecret: string,
-  opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } = {},
+  opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
 ): Promise<ApplyScopesResult> {
   const brand = opts.brand ?? 'feishu';
   const budgetMs = opts.budgetMs ?? 15_000;
-  const domain = sdkDomain(brand, opts.openApiBaseUrl);
-  const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
+  const executor = createLarkRequestExecutor({
+    appId, appSecret, brand,
+    openApiBaseUrl: opts.openApiBaseUrl,
+    larkTransport: opts.larkTransport,
+    hostedTransport: opts.hostedTransport,
+  });
 
   const timeout = new Promise<ApplyScopesResult>((resolve) => {
     const timer = setTimeout(() => resolve({ status: 'timeout', msg: `> ${budgetMs}ms` }), budgetMs);
@@ -593,7 +627,7 @@ export async function applyScopesUnverified(
 
   const call = (async (): Promise<ApplyScopesResult> => {
     try {
-      const resp: any = await client.application.scope.apply();
+      const resp: any = await executor.withClient(client => client.application.scope.apply());
       const code = resp?.code;
       const msg = resp?.msg;
       if (code === 0) return { status: 'submitted', code, msg };

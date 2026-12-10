@@ -5,6 +5,7 @@
  * else can only be served by the platform, because a bot app's availability
  * range normally excludes them. `platform` mode never uses the bot-app grant.
  */
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   boundLarkPlatformPolicy,
@@ -12,11 +13,18 @@ import {
   platformIncrementalAuthorizeUrl,
   resolveBoundLarkUserCredential,
 } from '../src/core/lark-tool-platform-credential.js';
-import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
+import { __setPlatformCredentialDepsForTest, resolvePlatformIdentity } from '../src/core/platform-credential-source.js';
+import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 
 const BINDING = { platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' };
 const PAGE = 'https://platform.example.test/credentials';
+const turnGolden = JSON.parse(readFileSync(new URL('./fixtures/hosted-turn-proof-golden.json', import.meta.url), 'utf8')) as {
+  iat: number;
+  payloadJson: string;
+  token: string;
+};
+const turnClaims = JSON.parse(turnGolden.payloadJson) as Record<string, unknown>;
 let bound: boolean;
 let grantCalls: any[];
 let grantResponse: any;
@@ -100,6 +108,38 @@ describe('resolveBoundLarkUserCredential', () => {
     expect(result).toEqual({ ok: true, appId: 'cli_platform', credential: 'platform-user-token', issuer: 'platform' });
     expect(grantCalls.map(call => call.unionId)).toEqual(['on_dispatch_person']);
     expect(lookups).toEqual([]);
+  });
+
+  it('hosted: forwards the daemon-memory source and keeps consent_missing hostedTurn', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(turnGolden.iat * 1000 + 1000);
+    const sessionId = 's-hosted';
+    const turnId = turnClaims.messageId as string;
+    try {
+      const sourceRef = hostedTurnProvenance.capture({
+        appId: 'cli_example', eventId: turnClaims.eventId as string, eventType: turnClaims.eventType as string,
+        messageId: turnId, bodySha256: turnClaims.bodySha256 as string,
+        generation: 42, incarnation: 7, turnProof: turnGolden.token, turnGrantId: turnClaims.turnGrantId as string,
+      });
+      hostedTurnProvenance.bind(sourceRef, { appId: 'cli_example', sessionId, turnId, dispatchAttempt: 1 });
+      const hostedTurn = {
+        turnGrantId: turnClaims.turnGrantId as string,
+        authorizeUrl: `${PAGE}?hostedTurn=grant-2026-0001`, expiresAt: 2_000_000,
+      };
+      grantResponse = { ok: false, reason: 'consent_missing', error: 'consent_missing',
+        authorizeUrl: hostedTurn.authorizeUrl, hostedTurn };
+      const config = { ...bot({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }),
+        larkAppId: 'cli_example', larkTransport: { mode: 'hosted' as const, platformUrl: BINDING.platformUrl } };
+      const resolution = await resolvePlatformIdentity({ botConfig: config, tool: 'lark-cli', unionId: 'on_alice', sessionId, turnId });
+      expect(resolution).toEqual({ state: 'not_authorized', authorizeUrl: hostedTurn.authorizeUrl, consent: true, hostedTurn });
+      expect(grantCalls[0]).toMatchObject({
+        hostedTurn: { turnProof: turnGolden.token, turnGrantId: hostedTurn.turnGrantId,
+          requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+    } finally {
+      hostedTurnProvenance.clearSession(sessionId);
+      vi.useRealTimers();
+    }
   });
 
   it('auto: a person with a bot-app grant keeps it and the platform is not asked', async () => {

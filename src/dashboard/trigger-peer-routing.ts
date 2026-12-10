@@ -1,3 +1,4 @@
+import { type VerifiedWebhookUser } from '../platform/webhook-user.js';
 import { requiresTemplateProtocol } from '../core/agent-template-selector.js';
 import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { DurablePeerEndpoint, createDurablePeerEndpointRegistry } from '../services/durable-peer-endpoint.js';
@@ -35,7 +36,7 @@ export interface TriggerPeerRouterDeps {
   dispatchLocal: (
     request: TriggerRequest,
     logContext?: TriggerDispatchLogContext,
-    webhookUser?: { email: string; credentialProof?: string },
+    webhookUser?: VerifiedWebhookUser,
     connectorAgent?: ConnectorAgent,
   ) => Promise<{ status: number; body: TriggerResponse }>;
   snapshotCacheTtlMs?: number;
@@ -49,7 +50,7 @@ export interface TriggerPeerDispatchInput {
   request: TriggerRequest;
   allowOwnerActor: boolean;
   logContext?: TriggerDispatchLogContext;
-  webhookUser?: { email: string; credentialProof?: string };
+  webhookUser?: VerifiedWebhookUser;
   connectorAgent?: ConnectorAgent;
   signal?: AbortSignal;
 }

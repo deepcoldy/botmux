@@ -20,7 +20,8 @@ const managedCoreEnv = wecomManagedCoreEnvironment({
   },
 }, { PATH: '/usr/bin' });
 
-const liveTurn = { turnOrigin: { turnId: 'trg_turn', dispatchAttempt: 2 }, workerGeneration: 3 };
+/** A live turn whose gateway declared it shows the turn's asks (a WeCom task). */
+const liveTurn = { turnOrigin: { turnId: 'trg_turn', dispatchAttempt: 2 }, workerGeneration: 3, gatewayShowsAsks: true };
 
 /** A core-only service without the native gateway mark: `serve --api-only`,
  * riff, or an external core a WeCom configuration points at. */
@@ -63,6 +64,20 @@ describe('resolveAskDeliveryRoute', () => {
   it('native gateway core: routes a live turn to the gateway under its exact origin', () => {
     const route = resolveAskDeliveryRoute({ nativeGatewayCore: isNativeGatewayCoreEnv(managedCoreEnv), larkTransport: false, ...liveTurn });
     expect(route).toEqual({ kind: 'native_gateway', origin: { turnId: 'trg_turn', workerGeneration: 3, dispatchAttempt: 2 } });
+  });
+
+  it('native gateway core: a live turn whose gateway does not show asks is unsupported at once', () => {
+    // A DingTalk turn, or a WeCom turn handed over from another bot: nothing
+    // polls its asks, so an ask must not wait out its delivery window.
+    const gateway = isNativeGatewayCoreEnv(managedCoreEnv);
+    for (const gatewayShowsAsks of [false, undefined]) {
+      expect(resolveAskDeliveryRoute({ nativeGatewayCore: gateway, larkTransport: false, ...liveTurn, gatewayShowsAsks }))
+        .toEqual({ kind: 'unsupported' });
+    }
+    // A caller from an execution that already ended is still told so.
+    expect(resolveAskDeliveryRoute({
+      nativeGatewayCore: gateway, larkTransport: false, ...liveTurn, gatewayShowsAsks: false, claimedTurnId: 'trg_other',
+    })).toMatchObject({ kind: 'ended', result: { kind: 'invalidated', failureCode: 'execution_ended' } });
   });
 
   it('native gateway core without a live turn: a caller naming its turn is told that turn ended', () => {

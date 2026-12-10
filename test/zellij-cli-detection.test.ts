@@ -7,6 +7,8 @@ describe('cliIdFromCommArgv', () => {
     expect(cliIdFromCommArgv('claude', ['claude'])).toBe('claude-code');
     expect(cliIdFromCommArgv('cursor-agent', ['cursor-agent'])).toBe('cursor');
     expect(cliIdFromCommArgv('mimo', ['mimo'])).toBe('mimocode');
+    expect(cliIdFromCommArgv('agy-real', ['/home/u/.local/bin/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('agy-real', ['/home/u/.local/bin/agy-real'], 'codex')).toBeUndefined();
   });
 
   it('detects a node-wrapped CLI by argv (fnm shim: comm is "node")', () => {
@@ -14,6 +16,33 @@ describe('cliIdFromCommArgv', () => {
     expect(cliIdFromCommArgv('node', ['node', '/run/user/0/fnm_multishells/x/bin/codex'])).toBe('codex');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/claude'])).toBe('claude-code');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/cursor-agent'])).toBe('cursor');
+    expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('node', ['node', '--max-old-space-size=4096', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'], 'codex')).toBeUndefined();
+    // Node 24 reports the main thread as MainThread while argv[0] is node.
+    expect(cliIdFromCommArgv('MainThread', ['node', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['/usr/local/bin/node', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['node', '--max-old-space-size=4096', '/path/to/agy-real'])).toBe('antigravity');
+    // Node 24 shebang `#!/usr/bin/env -S node --no-warnings` keeps the node
+    // flag arity even though comm is the thread name MainThread.
+    expect(cliIdFromCommArgv('MainThread', ['node', '--no-warnings', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['/usr/local/bin/node', '--no-warnings', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['node-v24.22.2', '/path/to/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('MainThread', ['node', '/srv/unrelated.js', 'agy-real'])).toBeUndefined();
+    // argv[0] 自身就是线程名 MainThread（不是解释器）时维持旧的排除边界；
+    // 前导点归一化（.MainThread）也不能绕过该边界。
+    expect(cliIdFromCommArgv('MainThread', ['MainThread', '/path/to/agy-real'])).toBeUndefined();
+    expect(cliIdFromCommArgv('MainThread', ['/opt/MainThread', '/path/to/agy-real'])).toBeUndefined();
+    expect(cliIdFromCommArgv('MainThread', ['.MainThread', '/path/to/agy-real'])).toBeUndefined();
+    expect(cliIdFromCommArgv('MainThread', ['/opt/.MainThread', '/path/to/agy-real'])).toBeUndefined();
+    // agy-real 仅允许出现在受限可执行槽位，绝不能因无关脚本的普通参数误入 /adopt
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', 'agy-real'], 'antigravity')).toBeUndefined();
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', '/tmp/agy-real'], 'antigravity')).toBeUndefined();
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', 'agy-real'])).toBeUndefined();
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', '.agy-real'], 'antigravity')).toBeUndefined();
+    // MainThread 下的 Cursor 原生进程携带 agy-real 业务参数时，仍须保持识别为 cursor
+    expect(cliIdFromCommArgv('MainThread', ['/opt/cursor-agent', 'agy-real'], 'cursor')).toBe('cursor');
+    expect(cliIdFromCommArgv('MainThread', ['/opt/cursor-agent', 'agy-real'])).toBe('cursor');
   });
 
   it('detects Agent Local by native comm and by constrained MainThread executable argv', () => {

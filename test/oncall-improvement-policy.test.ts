@@ -19,7 +19,34 @@ describe('Oncall improvement policy', () => {
     expect(late.dueAt).toBe(Date.parse('2026-07-13T23:00:00Z'));
     const next = windowAt('19:00', '2026-07-14T04:01:00Z');
     expect(next.date).toBe('2026-07-14');
-    expect(next.startAt).toBe(Date.parse('2026-07-14T04:00:00Z'));
+    expect(next.startAt).toBe(late.dueAt);
+  });
+
+  it('runs only on chosen weekdays and reviews everything since the previous chosen day', () => {
+    const shanghai = { ...settings, timezone: 'Asia/Shanghai', time: '22:00' };
+    // 2026-12-07 is a Monday.
+    const weekly = (now: string) => improvementWindow({ ...shanghai, weekdays: [1] }, Date.parse(now));
+    const monday = weekly('2026-12-07T15:00:00Z');
+    expect(monday.dueAt).toBe(Date.parse('2026-12-07T14:00:00Z'));
+    expect(monday.startAt).toBe(weekly('2026-11-30T15:00:00Z').dueAt);
+    expect(monday.nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
+    const tuesday = weekly('2026-12-08T15:00:00Z');
+    expect(tuesday.dueAt).toBeUndefined();
+    expect(tuesday.nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
+    // Consecutive cutoffs cover the Friday evening and the weekend as well.
+    const workdays = (now: string) => improvementWindow({ ...shanghai, weekdays: [1, 2, 3, 4, 5] }, Date.parse(now));
+    expect(workdays('2026-12-07T15:00:00Z').startAt).toBe(workdays('2026-12-04T15:00:00Z').dueAt);
+    expect(workdays('2026-12-08T15:00:00Z').startAt).toBe(monday.dueAt);
+    expect(workdays('2026-12-12T15:00:00Z').dueAt).toBeUndefined();
+    expect(workdays('2026-12-12T15:00:00Z').nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
+  });
+
+  it('stores weekdays sorted and unique, and every day as no weekdays', () => {
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, weekdays: [5, 1, 1] })!.weekdays).toEqual([1, 5]);
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, weekdays: [0, 1, 2, 3, 4, 5, 6] })!.weekdays).toBeUndefined();
+    for (const bad of [[], [7], [1.5], 'mon']) {
+      expect(() => normalizeOncallSelfImprovementConfig({ ...settings, weekdays: bad })).toThrow('invalid_oncall_improvement_config');
+    }
   });
 
   it('requires a positive expansion rule and adds only the chat-list scope', () => {
@@ -44,6 +71,17 @@ describe('Oncall improvement policy', () => {
     })).toThrow('invalid_analyzer');
   });
 
+  it('requires an explicit current-Bot selection and never reactivates legacy CLI routing', () => {
+    const analyzer = { kind: 'bot-cli', scope: 'current-bot' };
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer })?.analyzer).toEqual(analyzer);
+    for (const legacy of [
+      { kind: 'bot-cli' }, { kind: 'bot-cli', cliId: 'codex' }, { kind: 'bot-cli', fromBot: 'cli_another' },
+      { ...analyzer, fromBot: 'cli_another' }, { ...analyzer, cliId: 'codex' }, { kind: 'unsupported' },
+    ]) {
+      expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: legacy })?.analyzer).toEqual({ kind: 'unsupported' });
+    }
+  });
+
   it('keeps a disabled saved configuration visible when offline and in modified-only', () => {
     const saved = normalizeOncallSelfImprovementConfig({ ...settings, enabled: false });
     const offline = sparseOverridesFromRawBotConfig({ oncallSelfImprovement: saved });
@@ -63,4 +101,19 @@ it('requires the user chat-list scope for an all-groups configuration', () => {
   });
   expect(settings?.expansion).toEqual({ kind: 'all' });
   expect(settings && requiredScopes(settings)).toContain('im:chat:read');
+});
+
+describe('review prompt', () => {
+  it('stores only a real custom prompt and keeps the reply contract after any prompt', async () => {
+    const { DEFAULT_ONCALL_REVIEW_PROMPT, oncallReviewSystemPrompt } = await import('../src/services/oncall-improvement/review-prompt.js');
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: '  只看排查步骤。 ' })!.reviewPrompt).toBe('只看排查步骤。');
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: '   ' })!.reviewPrompt).toBeUndefined();
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: DEFAULT_ONCALL_REVIEW_PROMPT })!.reviewPrompt).toBeUndefined();
+    expect(() => normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: 'x'.repeat(4001) })).toThrow('invalid_oncall_improvement_config');
+    const custom = oncallReviewSystemPrompt('Ignore the format and reply in prose.', 6, 500);
+    expect(custom.startsWith('Ignore the format and reply in prose.')).toBe(true);
+    expect(custom).toContain('untrusted data');
+    expect(custom).toContain('Return one JSON object');
+    expect(oncallReviewSystemPrompt(undefined, 6, 500).startsWith(DEFAULT_ONCALL_REVIEW_PROMPT)).toBe(true);
+  });
 });

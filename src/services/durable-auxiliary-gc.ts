@@ -5,6 +5,12 @@ import type {
   DurableJson,
   SessionLease,
 } from './durable-coordination.js';
+import { API_TOKEN_RETENTION_MS } from '../dashboard/api-tokens.js';
+import {
+  DURABLE_API_TOKEN_PREFIX,
+  ensureApiTokenSeenEvidence,
+  parseDurableApiTokenRecord,
+} from './durable-api-token-store.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
 import {
   durableTerminalRouteSessionKey,
@@ -38,6 +44,7 @@ export const PEER_ENDPOINT_RETENTION_GRACE_MS = 10 * 60_000;
 export const DASHBOARD_SESSION_RETENTION_GRACE_MS = 15 * 60_000;
 export const WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS = 10 * 60_000;
 export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
+export const API_TOKEN_RETENTION_GRACE_MS = API_TOKEN_RETENTION_MS;
 
 export const TERMINAL_ROUTE_GC_PREFIX = 'auxiliary::terminal-route::session::' as const;
 export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as const;
@@ -45,6 +52,7 @@ export const TRIGGER_SESSION_GC_PREFIX = 'auxiliary::replica-pool::trigger-sessi
 export const DASHBOARD_SESSION_TOK_GC_PREFIX = 'auxiliary::dashboard-session::tok::' as const;
 export const DASHBOARD_SESSION_SID_GC_PREFIX = 'auxiliary::dashboard-session::sid::' as const;
 export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
+export const API_TOKEN_GC_PREFIX = DURABLE_API_TOKEN_PREFIX;
 
 export type DeleteAuxiliaryStateFn = (input: {
   lease: SessionLease;
@@ -61,6 +69,17 @@ export interface DurableAuxiliaryGcNamespacePolicy {
     now: number,
     policy: { retentionGraceMs: number; corruptRetentionMs: number },
   ): boolean;
+  /**
+   * Optional safety step run after the expiry re-check and immediately before
+   * deleting a row. If it throws, the deletion is skipped and retried on a later
+   * sweep (the row stays in place). Used by the api-token namespace to persist
+   * the permanent seen-ledger evidence before a token row is removed.
+   */
+  beforeDelete?: (input: {
+    store: DurableCoordinationStore;
+    record: DurableAuxiliaryStateRecord;
+    ownerId: string;
+  }) => Promise<void>;
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -279,6 +298,27 @@ function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: numb
   return expiresAt + graceMs <= now;
 }
 
+function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  if (!record.stateKey.startsWith(API_TOKEN_GC_PREFIX)) {
+    return corruptExpired(record, now, corruptMs);
+  }
+  const expectedId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
+  let parsed;
+  try {
+    parsed = parseDurableApiTokenRecord(record.value, expectedId);
+  } catch {
+    return corruptExpired(record, now, corruptMs);
+  }
+  // Never prune active credentials (including non-expiring tokens with expiresAt === null).
+  if (parsed.revokedAt !== null && parsed.revokedAt + graceMs <= now) {
+    return true;
+  }
+  if (parsed.expiresAt !== null && parsed.expiresAt + graceMs <= now) {
+    return true;
+  }
+  return false;
+}
+
 export function createDefaultAuxiliaryGcNamespaces(options?: {
   corruptRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
@@ -325,6 +365,21 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       retentionGraceMs: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,
       corruptRetentionMs,
       isExpired: (rec, now, policy) => webhookIdempotencyExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'api-token',
+      prefix: API_TOKEN_GC_PREFIX,
+      retentionGraceMs: API_TOKEN_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => apiTokenExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+      // Safe deletion order: persist the permanent seen-ledger evidence for the
+      // token id BEFORE the token row is removed (normal retention or corrupt
+      // forensic GC), so a later migration can never re-import the frozen local
+      // record after the durable row is gone.
+      beforeDelete: async ({ store, record, ownerId }) => {
+        const tokenId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
+        await ensureApiTokenSeenEvidence(store, tokenId, `aux-gc-seen:${ownerId}`);
+      },
     },
   ];
 }
@@ -438,6 +493,7 @@ export function createDurableAuxiliaryGc(input: {
   maxDeletesPerPass?: number;
   pageLimit?: number;
   maxPagesPerNamespace?: number;
+  onWarn?: (message: string) => void;
 }) {
   const ownerId = boundedOwnerId(input.ownerId);
   const now = input.now ?? Date.now;
@@ -643,6 +699,20 @@ export function createDurableAuxiliaryGc(input: {
                 continue;
               }
               if (!(await ensureGcLease())) break;
+              if (ns.beforeDelete) {
+                try {
+                  await ns.beforeDelete({ store: input.store, record: latest, ownerId });
+                } catch (hookError) {
+                  // Safety pre-delete step failed (e.g. seen-ledger write): keep
+                  // the row and retry on a later sweep rather than deleting the
+                  // only evidence.
+                  input.onWarn?.(`gc beforeDelete hook failed for ${latest.stateKey}: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+                  stats.skippedConflict += 1;
+                  totalSkippedConflict += 1;
+                  lastHandledKey = rec.stateKey;
+                  continue;
+                }
+              }
               const delRes = await deleteAuxiliaryState.call(input.store, {
                 lease: keyLease.lease,
                 expectedRevision: latest.revision,
@@ -739,6 +809,7 @@ export function startDurableAuxiliaryGcRuntime(input: {
     ownerId: input.ownerId,
     ...(input.namespaces ? { namespaces: input.namespaces } : {}),
     ...(input.now ? { now: input.now } : {}),
+    ...(input.onWarn ? { onWarn: input.onWarn } : {}),
   });
 
   let stopped = false;

@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
-import type { DecisionBoardService } from '../src/core/decision-board/service.js';
+import { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
@@ -441,22 +441,76 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(existsSync(traceDir)).toBe(true);
   });
 
-  it('triggers a task board card refresh after a successful steward config PUT', async () => {
-    const refresh = vi.fn();
-    setDecisionBoardService({ taskBoardCard: { refresh } } as unknown as DecisionBoardService);
+  it('persists board card settings and refreshes the existing card after a successful steward PUT', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const sendCard = vi.fn(async (_chatId: string, _cardJson: string) => 'om_task_board');
+    const updateCard = vi.fn(async (_messageId: string, _cardJson: string) => {});
+    const deliver = vi.fn(async () => ({ sessionId: 'unused' }));
+    const service = new DecisionBoardService({
+      dataDir: dir, larkAppId: () => APP_ID, steward: () => getBot(APP_ID).config.steward,
+      locale: () => 'zh', brand: () => 'feishu', dashboardOrigin: () => 'https://example.test',
+      ownerOpenId: () => 'ou_owner', ownerName: async () => 'Owner', timeZone: () => 'UTC',
+      batchAttachmentsDir: () => dir, banner: () => '', deliver, log: () => {},
+      cards: { sendCard, updateCard, isCardGone: () => false },
+    });
+    setDecisionBoardService(service);
     try {
-      const res = await put('/api/bot-steward', JSON.stringify({
-        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
-      }));
+      service.store().addItem(APP_ID, { title: 'Review pending', state: 'accept' }, 'session');
+      const steward = { enabled: true, chatId: 'oc_dm', taskBoardCard: true,
+        dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', guideMode: 'replace', guideText: 'Keep my rules',
+        autoJoinNewGroups: false, autoJoinSoloGroups: true, decisionCards: false, taskHints: true, vars: { custom: 'kept' } };
+      const save = (value: unknown) => put('/api/bot-steward', JSON.stringify({ steward: value }));
+      expect((await save(steward)).status).toBe(200);
+      await service.cardsIdle();
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      const classicCard = sendCard.mock.calls[0]![1];
+
+      const tableSteward = { ...steward, boardCard: {
+        layout: 'table', columns: ['task', 'status', 'done'], collapsedStates: [], sort: 'updatedAsc',
+        threadJumpMode: 'latest', showStats: false, showAll: false, headerTip: '请先验收', footerTip: '验收后标记完成',
+      } };
+      const res = await save(tableSteward);
       expect(res.status).toBe(200);
-      await expect(res.json()).resolves.toMatchObject({
-        ok: true,
-        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
-      });
-      // 保存成功后立即对账一次卡片（关开关→停用、换会话→迁移），不等下一次账本变化。
-      expect(refresh).toHaveBeenCalledTimes(1);
+      await expect(res.json()).resolves.toEqual({ ok: true, steward: tableSteward });
+      expect(persistedBot().steward).toEqual(steward);
+      expect(persistedBot().stewardBoardCard).toEqual(tableSteward.boardCard);
+      expect(getBot(APP_ID).config.steward).toEqual(tableSteward);
+      expect(loadBotConfigs()[0]!.steward).toEqual(tableSteward);
+      await service.cardsIdle();
+      expect(updateCard).toHaveBeenCalledExactlyOnceWith('om_task_board', expect.stringContaining('请先验收'));
+      expect(deliver).not.toHaveBeenCalled();
+
+      const invalid = await save({ ...steward, boardCard: { columns: [] } });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ ok: false, error: expect.stringContaining('steward.boardCard.columns') });
+      expect(persistedBot().steward).toEqual(steward);
+      expect(persistedBot().stewardBoardCard).toEqual(tableSteward.boardCard);
+      expect(updateCard).toHaveBeenCalledTimes(1);
+
+      const toggledSteward = { ...tableSteward, closeHints: true };
+      expect((await save(toggledSteward)).status).toBe(200);
+      expect(persistedBot().steward).toEqual({ ...steward, closeHints: true });
+      expect(persistedBot().stewardBoardCard).toEqual(tableSteward.boardCard);
+      expect(loadBotConfigs()[0]!.steward).toEqual(toggledSteward);
+
+      for (const boardCard of [undefined, null, {}]) {
+        expect((await save(toggledSteward)).status).toBe(200);
+        await service.cardsIdle();
+        const reset = await save({ ...steward, closeHints: true, boardCard });
+        expect(reset.status).toBe(200);
+        expect(await reset.json()).toEqual({ ok: true, steward: { ...steward, closeHints: true } });
+        expect(persistedBot().steward).toEqual({ ...steward, closeHints: true });
+        expect(persistedBot()).not.toHaveProperty('stewardBoardCard');
+        expect(loadBotConfigs()[0]!.steward).toEqual({ ...steward, closeHints: true });
+        await service.cardsIdle();
+        expect(updateCard).toHaveBeenLastCalledWith('om_task_board', classicCard);
+        expect(sendCard).toHaveBeenCalledTimes(1);
+        expect(deliver).not.toHaveBeenCalled();
+      }
     } finally {
       setDecisionBoardService(null);
+      service.close();
+      now.mockRestore();
     }
   });
 

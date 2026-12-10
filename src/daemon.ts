@@ -12,8 +12,10 @@ import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
-import { renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { buildInboundMessageLocation, renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { larkThreadReply } from './im/lark/thread-placement.js';
 import {
+  crossChatFollowCandidateRoots,
   resolveCrossChatFollowedThread,
   type CrossChatCandidateSession,
   type CrossChatFollowedThreadMatch,
@@ -51,7 +53,7 @@ import { createPrStateLookup } from './core/decision-board/github-pr-state.js';
 import { lookupChatAcrossBots } from './core/decision-board/chat-lookup.js';
 import { createBoardChatProbes, sameOwnerAs } from './services/board-chat-probes.js';
 import { resolveDashboardOrigin } from './core/workbench-link.js';
-import { getAttachmentsDir } from './core/attachment-path.js';
+import { attachmentsRoot, getHostAttachmentsDir, hostAttachmentsRoot } from './core/attachment-path.js';
 import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
@@ -82,7 +84,7 @@ import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskO
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
-import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, recordSharedReport, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
 import { acceptedDispatchBotAppIds } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -104,7 +106,7 @@ import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/c
 import { SecretaryV2Error } from './secretary-v2/types.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
 import { createBotProfileRefresher } from './services/bot-profile-refresh.js';
-import { lastKnownBotName } from './services/bot-display-name.js';
+import { createBotDisplayNameLookup, lastKnownBotName } from './services/bot-display-name.js';
 import { parseBotSteerDirective } from './core/bot-steer-directive.js';
 import {
   parseBotSessionDirective, findLatestClosedTopicSession, topicResumeBlockReason,
@@ -192,7 +194,7 @@ import { SESSION_STORE_PROTOCOL } from './utils/daemon-version-display.js';
 import { readSupervisorProcessStartIdentity } from './core/process-start-identity.js';
 import { statSync } from 'node:fs';
 import { deliverWelcomeMessageOnce, planStartupWelcomeMessages } from './services/welcome-message.js';
-import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
 import { GROUP_JOIN_ANCHOR_SCAN_LIMIT, pickGroupJoinAnchorMessageId, resolveGroupJoinPrompt, waitForAllowedUserInChat } from './core/auto-start.js';
 import {
   hotReloadBotConfigSnapshot,
@@ -880,6 +882,8 @@ import type { IdentityStorageModel } from './core/lark-tool-binding.js';
 import { getLarkToolDelegation, rememberLarkToolDelegation } from './core/lark-tool-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
+import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
+import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
 import { dispatchConsentCardAvailable } from './im/lark/client.js';
@@ -1094,6 +1098,7 @@ import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
+import { getCardActionProvenanceStore, stageCardResponseRebind } from './core/plugins/card-action-provenance.js';
 import { createInputCaptureStore } from './core/plugins/input-capture/store.js';
 import { createInputCaptureRuntime, setInputCaptureRuntime, stopInputCaptureRuntimes } from './core/plugins/input-capture/runtime.js';
 import { deliverCapturedInput } from './core/plugins/input-capture/gateway.js';
@@ -4811,6 +4816,25 @@ async function resolveGroupChatNameForNativeTitle(
     if (timer) clearTimeout(timer);
   }
 }
+/**
+ * The group's name for an oncall chat whose sessions are traced: the trace
+ * directory is named after it, so it should not depend on whether the native
+ * title lookup above happened to run. Bounded like that lookup.
+ */
+async function resolveGroupChatNameForOncallTrace(
+  larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
+): Promise<string | undefined> {
+  if (chatType !== 'group' || !chatId || !getBot(larkAppId).config.defaultOncall?.traceDir
+    || !findOncallChat(larkAppId, chatId)) return undefined;
+  let timer: number | undefined;
+  const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
+  try {
+    return await Promise.race([getChatNameAndMode(larkAppId, chatId).then(info => info.name ?? undefined, () => undefined), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Cache last /repo scan results per chat for /repo <number> fallback.
 // Bounded: this is a transient picker cache keyed by chatId (unbounded over a
 // long-lived daemon's chat set), so cap it instead of retaining one
@@ -4953,6 +4977,7 @@ export async function noteTurnReceived(
   _sender?: { name?: string },
   _turnId?: string,
   receivedReactionEmoji?: string,
+  turnSourceRef?: string,
 ): Promise<void> {
   const bot = getBot(ds.larkAppId).config;
   registerOncallTurn(ds, _turnId ?? triggerMessageId);
@@ -5012,6 +5037,7 @@ export async function noteTurnReceived(
     // 每个入口都先完成本轮身份准备，再把消息交给 worker。
     // 表情先展示；登记待完成表情时身份已就绪，完成状态与本轮执行保持一致。
     if (triggerUserAuthEnabledFor(ds)) {
+      bindHostedTurnSource(ds, _turnId ?? triggerMessageId, turnSourceRef);
       await refreshTurnCliIdentity(ds, _turnId ?? triggerMessageId);
     }
   }
@@ -5036,6 +5062,29 @@ export async function noteTurnReceived(
 function triggerUserAuthEnabledFor(ds: DaemonSession): boolean {
   try { return getBot(ds.larkAppId).config.triggerUserAuth?.enabled === true; }
   catch { return false; }
+}
+
+function bindHostedTurnSource(ds: DaemonSession, turnId: string, sourceRef?: string): void {
+  const origin = ds.managedTurnOrigin?.turnId === turnId ? ds.managedTurnOrigin : undefined;
+  const highWater = ds.turnDispatchAttemptHighWater?.turnId === turnId ? ds.turnDispatchAttemptHighWater : undefined;
+  const binding = {
+    appId: ds.larkAppId,
+    sessionId: ds.session.sessionId,
+    turnId,
+    dispatchAttempt: origin?.dispatchAttempt ?? highWater?.dispatchAttempt ?? 1,
+    ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+  };
+  // RoutingContext is the explicit authority; the hosted ALS carries the same
+  // opaque ref through existing receipt/preparation entry points. Never select
+  // a first/last grant after several interactions shared one card messageId.
+  const candidateRef = sourceRef ?? hostedIngressTurnSourceRef() ?? ds.hostedTurnSourceRefs?.get(turnId);
+  try {
+    const boundRef = hostedTurnProvenance.bindForDispatch(binding, candidateRef);
+    if (boundRef) rememberHostedTurnSource(ds, turnId, boundRef);
+  } catch {
+    // A conflicting source stays without credential authority; ordinary direct
+    // routing and hosted UI handling must not be taken down by provenance GC.
+  }
 }
 
 function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> | undefined {
@@ -5114,6 +5163,7 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
     return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId));
   }
   if (!triggerUserAuthEnabledFor(ds)) return;
+  bindHostedTurnSource(ds, turnId);
   const botActorOwnerOrigin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
     ? ds.managedTurnOrigin : undefined;
   const botActorOwnerCaller = botActorOwnerOrigin?.trustedCaller
@@ -8641,7 +8691,24 @@ async function executePluginSlashCommand(input: {
     canOperate: () => canOperateBotSender(larkAppId, chatId, input.senderOpenId, input.teamTrustUnionId, input.teamTrustAppId),
     onAdmitted: () => markIngressAdmitted(input.ctx),
     execute: pluginCommandGateway.execute,
-    reply: (content, msgType) => deps.sessionReply(anchor, content, msgType, larkAppId),
+    reply: async (content, msgType) => {
+      const replyResult = await deps.sessionReply(anchor, content, msgType, larkAppId);
+      // Record card-sender provenance for plugin command reply cards so the
+      // legacy action.name channel can be bound back to this plugin at click.
+      if (msgType === 'interactive' && typeof decision.pluginId === 'string') {
+        const messageId = typeof replyResult === 'string' ? replyResult.trim() : '';
+        if (messageId.startsWith('om_')) {
+          try {
+            getCardActionProvenanceStore().record({
+              messageId, larkAppId, pluginId: decision.pluginId, source: 'plugin-command',
+            });
+          } catch (err) {
+            logger.warn(`[card-provenance] plugin-command record failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        }
+      }
+      return replyResult;
+    },
     text: key => tr(key, { cmd: decision.cmd }, locale),
   });
 }
@@ -8809,7 +8876,7 @@ const workflowNodeDaemon = createWorkflowNodeDaemon({
   deliverSelfTurn: (input) => withBotTurnAdmission(input.larkAppId,
     () => deliverWorkflowNodeTurn(input, activeSessions, refreshCliVersion)),
   prepareTurnIdentity: (ds, turnId) => prepareTurnCliIdentity(ds, turnId),
-  attachmentsDir: getAttachmentsDir,
+  attachmentsDir: getHostAttachmentsDir,
   loadRun: workflowLoadBotRun,
   // The executing bot's directory configuration as this daemon runs it now
   // (design §15.4); a bot this daemon does not host has none to offer.
@@ -9740,6 +9807,7 @@ const cardDeps: CardHandlerDeps = {
 // Plugin routing is resolved from the persistent registry and current Bot
 // bindings for every callback. A service restart or Lark reconnect therefore
 // requires no process-local handler registration and no second WS connection.
+const cardActionProvenanceStore = getCardActionProvenanceStore();
 const cardActionPluginGateway = createPluginCardActionGateway({
   resolvePluginIds: (larkAppId) => resolveEffectivePluginIds(
     getBot(larkAppId).config,
@@ -9749,6 +9817,12 @@ const cardActionPluginGateway = createPluginCardActionGateway({
   // Identity comes only from the SDK-verified envelope operator and the
   // callback context's chat; card values never feed this decision.
   resolvePrivileges: resolvePluginCardPrivileges,
+  // Bind legacy action.name routing to the plugin that sent the card message.
+  readProvenance: messageId => cardActionProvenanceStore.get(messageId),
+  recordProvenance: input => cardActionProvenanceStore.record(input),
+  // Two-phase cross-plugin rebind: stage at HTTP-ack time; the event
+  // dispatcher commits after the real Lark card update succeeds.
+  stageResponseRebind: input => stageCardResponseRebind(input),
 });
 
 const LEGACY_WORKFLOW_API_RETIRED = {
@@ -10706,6 +10780,16 @@ async function freezeV3RevisionArtifacts(
 function sharedDispatchStore() {
   return { dir: config.session.dataDir, secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir) };
 }
+/** Shared-card row names must follow the same priority as the rest of the UI:
+ *  bots.json displayName over the persisted Feishu name (the daemon has no
+ *  dashboard live-descriptor registry; profile refresh keeps bots-info current). */
+function sharedBotNameResolver(): (appId: string) => string | undefined {
+  try {
+    return createBotDisplayNameLookup({ configs: loadBotConfigsCached(), liveName: () => undefined, dataDir: config.session.dataDir });
+  } catch {
+    return () => undefined;
+  }
+}
 
 ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
   let body: any;
@@ -10747,6 +10831,7 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
         return { reportId: report.id, status: report.status, publication: report.publish.id ?? (report.publish.unknown ? 'unknown' : 'pending') };
       }
       if (run.sourceApp !== ds.larkAppId || run.sourceSession !== ds.session.sessionId || run.chat !== ds.chatId) throw new Error('source_mismatch');
+      if (body.op === 'read-report') return readSharedReport(run, body.row, body.reportId);
       if (!run.root.id && initial) {
         const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
         run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
@@ -10772,16 +10857,21 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
             isWorkerAlive: isWorkflowWorkerAlive }).includes(row.target);
           row.timedOut = !row.accepted;
         }
-        if (typeof body.error === 'string') row.error = body.error.slice(0, 200);
-        else if (row.kickoff?.id) delete row.error;
+        if (typeof body.error === 'string') {
+          const errorText = normalizeObservedError(body.error);
+          const merged = mergeSharedErrorObservation(row, errorText, normalizeSharedFailure(body.failure, errorText));
+          row.error = merged.error;
+          row.failure = merged.failure;
+        } else if (row.kickoff?.id) {
+          delete row.error;
+          delete row.failure;
+        }
+        row.updatedAt = Date.now();
         save();
       } else if (!initial && body.op !== 'show') throw new Error('unknown_shared_operation');
-      return { runId: run.id, root: run.root.id, card: isDispatchTaskTreeCardEnabled() ? run.card?.id ?? 'pending' : 'disabled',
-        rows: run.rows.map(row => ({ target: row.target, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id, accepted: row.accepted, timedOut: row.timedOut,
-          status: row.reports.at(-1)?.status, summary: row.reports.at(-1)?.content.slice(0, 200),
-          publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })), error: row.error })) };
+      return sharedView(run, isDispatchTaskTreeCardEnabled(), turn);
     }, initial);
-    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
+    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand, undefined, sharedBotNameResolver()).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (e) { return jsonRes(res, 409, { ok: false, error: e instanceof Error ? e.message : 'shared_dispatch_failed' }); }
 });
@@ -13695,7 +13785,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   // an interactive Lark card and blocks the turn on a human click — impossible
   // without a real Feishu chat. The one exception is a native gateway core,
   // whose gateway delivers the ask itself (native gateway asks, polled over host
-  // HMAC) for a turn it dispatched. Everything else — including a bare
+  // HMAC) for a turn it dispatched and declared it shows asks for
+  // (options.nativeGatewayShowsAsks: a WeCom task, not a DingTalk turn or a
+  // turn handed over from another bot). Everything else — including a bare
   // core-only service with no gateway — fails fast with `unsupported` instead
   // of hanging the agent on a card that can never render. On a native gateway
   // core an ask whose turn is no longer live (no live turn, or the caller names
@@ -13709,13 +13801,17 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       workerGeneration: askSession.workerGeneration,
       claimedTurnId: typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined,
       claimedDispatchAttempt: typeof body.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined,
+      gatewayShowsAsks: !!askSession.managedTurnOrigin?.turnId
+        && askSession.asyncTriggerResults?.get(askSession.managedTurnOrigin.turnId)?.nativeGatewayShowsAsks === true,
     })
     : undefined;
   if (askRoute?.kind === 'unsupported') {
     return jsonRes(res, 400, {
       ok: false,
       error: 'unsupported',
-      detail: 'botmux ask requires a Feishu chat; this session has no Lark transport (apiOnly / HTTP virtual session)',
+      detail: isNativeGatewayCoreProcess()
+        ? 'botmux ask is not available in this turn: its gateway does not show asks (DingTalk, or a turn handed over from another bot)'
+        : 'botmux ask requires a Feishu chat; this session has no Lark transport (apiOnly / HTTP virtual session)',
     });
   }
   // A Codex App asynchronous question is answered after its turn moved on, and
@@ -30851,7 +30947,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     forwardSeedContent = resolvedSeed.content;
     forwardSeedResources = resolvedSeed.resources;
   }
-  await resolveNonsupportMessage(data, larkAppId);
+  if (ctx.precheckCardResolved !== 'resolved') {
+    await resolveNonsupportMessage(data, larkAppId);
+  }
   const { parsed, resources } = parseEventMessage(data, numberer);
   const followupMentions = parsed.mentions;
 
@@ -31343,6 +31441,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
+  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -31512,7 +31611,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, newTopicSender);
   const groupChatName = await groupChatNamePromise;
-  if (groupChatName) session.chatDisplayName = groupChatName;
+  const displayName = groupChatName ?? await traceChatNamePromise;
+  if (displayName) session.chatDisplayName = displayName;
   session.larkAppId = larkAppId;
   // Foreign-bot senders own nothing (see isForeignBotSender above); owner stays
   // undefined so footers don't --mention-back the bot. creator/quoteTarget keep
@@ -31756,7 +31856,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const availableBots = await getAvailableBots(larkAppId, chatId);
     // Ack reaction targets the ORIGINAL inbound message (2nd arg); the turn id
     // (5th arg) is the reply anchor so provenance holds on session-group births.
-    await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
+    await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
     const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
     primaryAdmission?.markForkReturned();
@@ -31841,7 +31941,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const availableBots = await getAvailableBots(larkAppId, chatId);
     // Ack reaction targets the ORIGINAL inbound message (2nd arg); the turn id
     // (5th arg) is the reply anchor so provenance holds on session-group births.
-    await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
+    await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
     const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
     primaryAdmission?.markForkReturned();
@@ -32751,6 +32851,9 @@ async function handleBotAdded(
 
     const session = sessionStore.createSession(chatId, anchor, title, chatType, undefined, { freezeCreator: true });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
+    // The join already fetched the group's name; keep it (trace directory, Dashboard rows).
+    const joinedChatName = chatType === 'group' ? chatContext.name?.trim() : undefined;
+    if (joinedChatName) session.chatDisplayName = joinedChatName;
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.ownerOpenId = humanOperatorOpenId;
@@ -33817,11 +33920,13 @@ async function handleThreadReplyAdmittedInner(
         followedRootMessageId: ctx.crossChatThreadFollowUp.followedRootMessageId,
       }
     : undefined;
-  const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => ({
+  const inboundThreadReply = larkThreadReply({ root_id: parsed.rootId, thread_id: parsed.threadId, parent_id: parsed.parentId });
+  const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => buildInboundMessageLocation({
     messageId: parsed.messageId,
-    ...(crossChatOrigin
-      ? { rootMessageId: crossChatOrigin.followedRootMessageId, crossChatOrigin }
-      : (targetDs.scope === 'thread' || parsed.threadId ? { rootMessageId: parsed.rootId || parsed.messageId } : {})),
+    threadReply: inboundThreadReply,
+    opensTopic: !!parsed.threadId && !parsed.rootId,
+    sessionTopicRootId: targetDs.scope === 'thread' ? (targetDs.session.rootMessageId || parsed.messageId) : undefined,
+    crossChatOrigin,
   });
 
   // `let` (not const): the v3 grill gate below may replace this with a
@@ -34546,6 +34651,9 @@ async function handleThreadReplyAdmittedInner(
     {
       senderAppId: threadTeamTrustAppId,
       oncallPrivateIntake: ctx.oncallPrivateIntake,
+      // A listener subscription authorizes every matched message, including
+      // follow-ups routed to an existing (or suspended) session.
+      listenerAuthorized: !!ctx.messageListener,
       promptContent: parsed.content,
       promptAttachments: resources.map(r => ({ type: r.type, name: r.name })),
       ...(ctx.crossChatThreadFollowUp
@@ -35200,6 +35308,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       parsed.mentions,
     );
+    const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
     logger.info(`No active session for ${scope}-scope ${anchor}, auto-creating new session...`);
     refreshCliVersion(botCfg);
     const senderOId = data.sender?.sender_id?.open_id;
@@ -35266,7 +35375,8 @@ async function handleThreadReplyAdmittedInner(
       getBot(larkAppId).config.dispatchLaunchPolicy,
     );
     const groupChatName = await groupChatNamePromise;
-    if (groupChatName) session.chatDisplayName = groupChatName;
+    const displayName = groupChatName ?? await traceChatNamePromise;
+    if (displayName) session.chatDisplayName = displayName;
     session.nativeSessionTitle = buildBotmuxLarkNativeSessionTitle(
       threadTurnTitleText,
       parsed.mentions,
@@ -35416,7 +35526,7 @@ async function handleThreadReplyAdmittedInner(
       if (await replyInvalidWorkingDirs(anchor, larkAppId, newDs)) return;
       ensureSessionWhiteboard(newDs);
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
-      await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
+      await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
       const forkAccepted = forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
       primaryAdmission?.markForkReturned();
@@ -35485,7 +35595,7 @@ async function handleThreadReplyAdmittedInner(
       newDs.pendingRepo = false;
       ensureSessionWhiteboard(newDs);
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
-      await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
+      await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
       const forkAccepted = forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
       primaryAdmission?.markForkReturned();
@@ -35524,7 +35634,7 @@ async function handleThreadReplyAdmittedInner(
     messageQueue.appendMessage(anchor, parsed);
     publishSessionMessagePreviewPatch(ds);
     if (!ctx.effortTaskReentry) markIngressAdmitted(ctx);
-    await noteTurnReceived(ds, parsed.messageId, parsed.content, sender, parsed.messageId);
+    await noteTurnReceived(ds, parsed.messageId, parsed.content, sender, parsed.messageId, undefined, ctx.turnSourceRef);
     if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
     await stageCrossPrincipalInterruption({
       ds,
@@ -35678,7 +35788,7 @@ async function handleThreadReplyAdmittedInner(
         ...(traexRpcContext ? { traexRpcContext } : {}),
         });
     if (!ctx.completionProposalContinuation) {
-      await noteTurnReceived(ds, parsed.messageId, parsed.content, turnSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
+      await noteTurnReceived(ds, parsed.messageId, parsed.content, turnSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     }
     if (threadTrustedCaller) {
       cliInput.rerouteEnvelope = {
@@ -35966,6 +36076,7 @@ async function handleThreadReplyAdmittedInner(
         await getThreadSender(),
         parsed.messageId,
         substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined,
+        ctx.turnSourceRef,
       );
     };
     // Codex App may retain an ACK journal/FIFO head after its worker dies. A
@@ -36177,7 +36288,7 @@ async function handleThreadReplyAdmittedInner(
       }
     }
     if (!queuedHasDurableTail && !ctx.completionProposalContinuation) {
-      await noteTurnReceived(ds, parsed.messageId, parsed.content, reforkSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
+      await noteTurnReceived(ds, parsed.messageId, parsed.content, reforkSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     }
     // A dead worker must not let a newly-arrived turn jump ahead of a durable
     // principal-lane follower. Append this exact rebuilt input and wake the
@@ -38456,7 +38567,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     projectingSharedRuns = true;
     try {
       for (const id of listSharedRuns(config.session.dataDir, cfg.larkAppId)) {
-        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand); }
+        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand, undefined, sharedBotNameResolver()); }
         catch (error) { logger.warn(`[shared-dispatch:${id}] projection: ${error}`); }
       }
     } catch (error) { logger.warn(`[shared-dispatch] recovery: ${error}`); } finally { projectingSharedRuns = false; }
@@ -40525,14 +40636,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 的会话库里，会话被无限期保护、可能 14 天后才被继续——这些目录即使超龄也
   // 跳过。保护集合来自上面刚完成首次加载的本 bot 会话库；读不出来就跳过本轮，
   // 不在缺保护集合时删除。只扫本桶：别的 bot 的桶由它自己的 daemon 回收。
-  const attachmentPrune = pruneBotAttachments({
-    attachmentsRoot: join(config.session.dataDir, 'attachments'),
-    appId: cfg.larkAppId,
-  });
-  if (attachmentPrune.status === 'skipped') {
-    logger.warn(`[attachments] startup prune skipped: ${attachmentPrune.error}`);
-  } else if (attachmentPrune.removedDirs > 0) {
-    logger.info(`[attachments] startup prune removed ${attachmentPrune.removedDirs} old message dirs`);
+  // Both storage areas expire by the same TTL: the legacy shared writable bucket
+  // and the host-only read-only download area. A relay override can make them
+  // equal, so de-duplicate before sweeping.
+  for (const root of new Set([attachmentsRoot(), hostAttachmentsRoot()])) {
+    const attachmentPrune = pruneBotAttachments({
+      attachmentsRoot: root,
+      appId: cfg.larkAppId,
+    });
+    if (attachmentPrune.status === 'skipped') {
+      logger.warn(`[attachments] startup prune skipped: ${attachmentPrune.error}`);
+    } else if (attachmentPrune.removedDirs > 0) {
+      logger.info(`[attachments] startup prune removed ${attachmentPrune.removedDirs} old message dirs`);
+    }
   }
   let occupancyState: sessionStore.OccupancyClaimResult | 'error' | undefined;
   const claimOccupancy = (): void => {
@@ -41049,7 +41165,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ctx.larkAppId,
       ))?.session,
       resolveReplyThreadAlias: (rootId, chatId, appId) => findChatReplyAlias(rootId, chatId, appId),
-      resolveCrossChatFollowedThread: (rootIds, chatId, appId) => findCrossChatFollowedThread(rootIds, chatId, appId),
+      resolveCrossChatFollowedThread: (topicReply, chatId, appId) => findCrossChatFollowedThread(
+        crossChatFollowCandidateRoots(topicReply), chatId, appId,
+      ),
       chatSessionAnsweredRootAtTopLevel: (rootId, chatId, appId) => {
         for (const ds of activeSessions.values()) {
           if (ds.larkAppId !== appId || ds.scope !== 'chat' || ds.chatId !== chatId) continue;
@@ -43078,7 +43196,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return owner ? (await resolveSender(cfg.larkAppId, owner, 'user'))?.name : undefined;
     },
     timeZone: () => scheduleTimeZone(),
-    batchAttachmentsDir: batchId => getAttachmentsDir(cfg.larkAppId, `board-${batchId}`),
+    batchAttachmentsDir: batchId => getHostAttachmentsDir(cfg.larkAppId, `board-${batchId}`),
     banner: ({ batchId, count, locale }) => tr('decisionBoard.batch_banner', { id: batchId, count }, locale),
     deliver: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
@@ -43095,6 +43213,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     })),
     log: (level, message) => (level === 'warn' ? logger.warn(message) : logger.info(message)),
     lookupChat: (chatId, opts) => lookupChatAcrossBots(chatId, boardChatProbes(), { deadline: opts.deadline }),
+    threadPositions: { load: getLatestThreadPosition },
     // 管家群里的拍板卡片（steward.decisionCards，默认开）：发卡 / 原地更新，卡已失效时才另发。
     cards: {
       sendCard: (chatId, card, uuid) => sendMessage(cfg.larkAppId, chatId, card, 'interactive', uuid),

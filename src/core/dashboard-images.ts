@@ -2,7 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { LarkAttachment } from '../types.js';
-import { getAttachmentsDir } from './attachment-path.js';
+import { getHostAttachmentsDir } from './attachment-path.js';
 
 export const DASHBOARD_IMAGE_MAX_COUNT = 8;
 export const DASHBOARD_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
@@ -100,9 +100,10 @@ export function parseDashboardUploads(value: unknown, allowFiles: boolean): Dash
   return { ok: true, images };
 }
 
-/** Persist validated uploads inside this bot's read-isolation attachment
- * bucket. Each target daemon writes its own copy, so no bot needs access to a
- * sibling appId's files. */
+/** Persist validated uploads inside this bot's host-only attachment bucket.
+ * The sandbox reads it but cannot replace entries while the host writes them.
+ * Each target daemon writes its own copy, so no bot needs access to a sibling
+ * appId's files. */
 export function materializeDashboardImages(
   larkAppId: string,
   images: DashboardImageUpload[],
@@ -110,7 +111,7 @@ export function materializeDashboardImages(
 ): LarkAttachment[] {
   if (images.length === 0) return [];
   const messageId = `dashboard-${randomUUID()}`;
-  const dir = getAttachmentsDir(larkAppId, messageId, assistantOwnerOpenId);
+  const dir = getHostAttachmentsDir(larkAppId, messageId, assistantOwnerOpenId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     return images.map((image, index) => {
@@ -132,7 +133,7 @@ export function cleanupMaterializedDashboardImages(
   attachments: readonly LarkAttachment[],
 ): void {
   if (attachments.length === 0) return;
-  const bucket = resolve(getAttachmentsDir(larkAppId, '.'));
+  const bucket = resolve(getHostAttachmentsDir(larkAppId, '.'));
   const dirs = new Set(attachments.map(attachment => resolve(dirname(attachment.path))));
   for (const dir of dirs) {
     if (dirname(dir) !== bucket || !basename(dir).startsWith('dashboard-')) continue;

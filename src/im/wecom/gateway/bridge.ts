@@ -18,6 +18,7 @@ import type { TriggerResponse } from '../../../services/trigger-types.js';
 import { WecomReminderController } from './reminders.js';
 import type { WecomInboundMessage, WecomTemplateCard, WecomCardEvent } from '../protocol/types.js';
 import type { WecomAdmissionEvent, WecomAdmissionOutcome } from '../contract/dashboard-dto.js';
+import type { WecomMediaOptions } from './media.js';
 import type { WecomTerminalAuthorization } from '../contract/gateway-control.js';
 import type { WecomStateWriteFailure } from '../contract/state-write-failure.js';
 import type {
@@ -50,6 +51,17 @@ export type {
   WecomBridgePolicy,
 } from './bridge/types.js';
 
+/** A media message queued or downloading before its task exists (see WecomBridge.mediaAdmissions). */
+export interface WecomInflightMediaAdmission {
+  userId: string;
+  chatType: string;
+  conversationId: string;
+  /** Aborts the current download as soon as a matching `/stop` arrives. */
+  controller: AbortController;
+  /** Key of the `/stop` message that cancelled this admission, once one did. */
+  stopKey?: string;
+}
+
 export class WecomBridge {
   state: State;
   readonly reminders: WecomReminderController;
@@ -65,6 +77,16 @@ export class WecomBridge {
   savedState: string | undefined = undefined;
   /** When this bridge last pruned its state (bridge/prune.ts); unset until the first prune. Memory only. */
   lastPruneAt: number | undefined = undefined;
+  /** Every media admission received but not yet saved as a task, including ones
+   * still queued behind another lane job. A matching `/stop` marks and aborts
+   * all of them before a queued tick can dispatch. Entries are removed when the
+   * task is saved or the receive job settles. Memory-only: a restart kills the
+   * download and the message is redelivered. */
+  readonly mediaAdmissions = new Set<WecomInflightMediaAdmission>();
+  /** Keys of the `/stop` messages that cancelled a media admission before its
+   *  task existed. Each is consumed by that same `/stop` in the lane for its
+   *  reply, so the receipt reaches the requester and nobody else. Memory only. */
+  readonly stopCancelledAdmissions = new Set<string>();
 
   constructor(readonly options: {
     botId: string;
@@ -90,6 +112,12 @@ export class WecomBridge {
     /** Tests only. Production signs a new client for every terminal link, at the
      *  Dashboard port `.dashboard-port` names at that moment (bridge/terminal-mint.ts). */
     terminalMintClient?: TerminalMintClient;
+    /**
+     * Where inbound images and files go (gateway/media.ts): the managed core's
+     * attachment bucket. Unset (an external core, whose data directory the
+     * gateway does not know) keeps refusing messages that carry media.
+     */
+    media?: WecomMediaOptions;
   }) {
     this.state = existsSync(options.stateFile)
       ? stateStore.readWecomStateFile(options.stateFile)
@@ -275,8 +303,8 @@ export class WecomBridge {
     return outbound.sendCard.call(this, recipient, card);
   }
 
-  updateCard(event: WecomCardEvent, card: WecomTemplateCard): Promise<void> {
-    return outbound.updateCard.call(this, event, card);
+  updateCard(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void> {
+    return outbound.updateCard.call(this, event, card, options);
   }
 
   peerAccepted(peerId: string, operation: WecomPeerOperation): boolean {

@@ -7,11 +7,13 @@ import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
 import { cliModelSupportsReasoningEffort, reasoningEffortsForCliModel } from '../src/services/codex-reasoning-effort.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 
-const supportedModels = ['MiniMax-M3.1-Flash', 'minimax/MiniMax-M3.1-Flash',
+const supportedModels = ['MiniMax-M4', 'minimax/MiniMax-M4', 'minimax/MiniMax-M4#thinking',
+  'MiniMax-M3.1-Flash', 'minimax/MiniMax-M3.1-Flash',
   'MiniMax-M3.1-Flash#thinking', 'minimax/MiniMax-M3.1-Flash#thinking'];
-const unsupportedModels = [undefined, '', 'minimax/MiniMax-M3', 'MiniMax-M3.1-Flash-Preview',
+const unsupportedModels = ['MiniMax-M4#none-thinking', 'other/MiniMax-M4', undefined, '', 'minimax/MiniMax-M3', 'MiniMax-M3.1-Flash-Preview',
   'other/MiniMax-M3.1-Flash', 'minimax/another-m3.1-flash-model',
-  'minimax/MiniMax-M3.1-Flash#none-thinking', 'm:minimax:MiniMax-M3.1-Flash:v:thinking'];
+  'MiniMax-M3.1-Flash#none-thinking', 'minimax/MiniMax-M3.1-Flash#none-thinking',
+  'm:minimax:MiniMax-M3.1-Flash:v:thinking'];
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });

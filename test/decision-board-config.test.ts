@@ -19,6 +19,7 @@ import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/bot-config-store.js';
 import * as sessionManager from '../src/core/session-manager.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { rmwBotEntry } from '../src/services/config-store.js';
 
 let dir: string;
 let configPath: string;
@@ -51,6 +52,103 @@ async function loaded(entries: Array<Record<string, unknown>>) {
 }
 
 describe('bots.json steward', () => {
+  const classicSteward = { enabled: true, chatId: 'oc_s', taskBoardCard: true,
+    dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', guideText: 'Keep my rules',
+    guideMode: 'replace' as const, autoJoinNewGroups: false, autoJoinSoloGroups: true,
+    decisionCards: false, closeHints: true, taskHints: true, vars: { custom: 'kept' } };
+
+  it.each([undefined, null, {}])('loads default card settings %j without rewriting disk or other steward fields', async boardCard => {
+    const steward = boardCard === undefined ? classicSteward : { ...classicSteward, boardCard };
+    writeBots([{ larkAppId: 'app_a', steward }]);
+    const before = readFileSync(configPath, 'utf8');
+    expect(registry.loadBotConfigs()[0]!.steward).toEqual(classicSteward);
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+  });
+
+  // 对象行：数组行在 Bun（展开为参数）与 Vitest（混合表按行值传递）下对嵌套空数组的
+  // 展开语义不一致（[[]] 在 Bun 收到 []、在 Vitest 收到 [[]]）；统一用 { boardCard }
+  // 对象行，两个引擎都把整行作为第一个参数，且保留 boardCard: [] 的空数组覆盖。
+  it.each([
+    { boardCard: true },
+    { boardCard: [] },
+    { boardCard: { layout: 'future' } },
+    { boardCard: { layout: 'table', foreign: true } },
+    { boardCard: { columns: [] } },
+  ])('ignores unreadable nested or sibling card settings %j without disabling the steward', async ({ boardCard }) => {
+      writeBots([
+        { larkAppId: 'app_nested', steward: { ...classicSteward, boardCard } },
+        { larkAppId: 'app_sibling', steward: classicSteward, stewardBoardCard: boardCard },
+      ]);
+      const before = readFileSync(configPath, 'utf8');
+      registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+      expect(registry.getBot('app_nested').config.steward).toEqual(classicSteward);
+      expect(registry.getBot('app_sibling').config.steward).toEqual(classicSteward);
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    },
+  );
+
+  it('reads legacy nested settings only when the canonical sibling is absent', async () => {
+    const nested = { layout: 'table' };
+    const sibling = { layout: 'compact', footerTip: 'Canonical' };
+    await loaded([
+      { larkAppId: 'app_nested', steward: { ...classicSteward, boardCard: nested } },
+      { larkAppId: 'app_both', steward: { ...classicSteward, boardCard: nested }, stewardBoardCard: sibling },
+      { larkAppId: 'app_null', steward: { ...classicSteward, boardCard: nested }, stewardBoardCard: null },
+      { larkAppId: 'app_invalid', steward: { ...classicSteward, boardCard: nested }, stewardBoardCard: { layout: 'future' } },
+    ]);
+    expect(registry.getBot('app_nested').config.steward).toEqual({ ...classicSteward, boardCard: nested });
+    expect(registry.getBot('app_both').config.steward).toEqual({ ...classicSteward, boardCard: sibling });
+    expect(registry.getBot('app_null').config.steward).toEqual(classicSteward);
+    expect(registry.getBot('app_invalid').config.steward).toEqual(classicSteward);
+  });
+
+  it('canonicalizes card storage only on steward writes and preserves the sibling across shared RMW', async () => {
+    const boardCard = { layout: 'table', columns: ['task', 'status'], footerTip: 'Keep me' };
+    await loaded([{ larkAppId: 'app_a', steward: { ...classicSteward, boardCard }, displayName: 'Kept' }]);
+    expect(await store.applyConfigField('app_a', store.findConfigField('taskProgressInCard')!, true)).toMatchObject({ ok: true });
+    const legacy = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+    expect(legacy.steward.boardCard).toEqual(boardCard);
+    expect(legacy).not.toHaveProperty('stewardBoardCard');
+
+    const expected = { ...classicSteward, decisionCards: true, boardCard };
+    expect(await store.applyConfigField('app_a', store.findConfigField('steward')!, expected)).toMatchObject({ ok: true });
+    const diskSteward = { ...classicSteward };
+    delete (diskSteward as Partial<typeof diskSteward>).decisionCards;
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({
+      steward: diskSteward, stewardBoardCard: boardCard, displayName: 'Kept', taskProgressInCard: true,
+    });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).not.toHaveProperty('boardCard');
+    expect(registry.loadBotConfigs()[0]!.steward).toEqual({ ...diskSteward, boardCard });
+    expect(await rmwBotEntry('app_a', entry => { entry.displayName = 'Changed'; return { write: true, result: null }; })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].stewardBoardCard).toEqual(boardCard);
+    expect(registry.loadBotConfigs()[0]!.steward).toEqual({ ...diskSteward, boardCard });
+    expect(await store.applyConfigField('app_a', store.findConfigField('steward')!, null)).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('steward');
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('stewardBoardCard');
+  });
+
+  it.each([undefined, null, {}])('clears either persisted card format with %j and preserves remaining fields', async boardCard => {
+    await loaded([{ larkAppId: 'app_a', steward: { ...classicSteward, boardCard: { layout: 'table' } },
+      stewardBoardCard: { layout: 'table', footerTip: 'Saved' }, displayName: 'Kept' }]);
+    expect(await store.applyConfigField('app_a', store.findConfigField('steward')!, { ...classicSteward, boardCard })).toMatchObject({ ok: true });
+    const entry = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+    expect(entry.steward).toEqual(classicSteward);
+    expect(entry).not.toHaveProperty('stewardBoardCard');
+    expect(entry.displayName).toBe('Kept');
+    expect(registry.getBot('app_a').config.steward).toEqual(classicSteward);
+    expect(registry.loadBotConfigs()[0]!.steward).toEqual(classicSteward);
+  });
+
+  it('keeps explicit steward writes strict even when called without coercion', async () => {
+    await loaded([{ larkAppId: 'app_a', steward: classicSteward, stewardBoardCard: { layout: 'table' } }]);
+    const before = readFileSync(configPath, 'utf8');
+    expect(await store.applyConfigField('app_a', store.findConfigField('steward')!, {
+      ...classicSteward, boardCard: { layout: 'table', foreign: true },
+    })).toMatchObject({ ok: false, reason: expect.stringContaining('steward.boardCard') });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+    expect(registry.getBot('app_a').config.steward).toEqual({ ...classicSteward, boardCard: { layout: 'table' } });
+  });
+
   it('合法配置原样加载；非法配置按关处理，不阻断 bot 启动', async () => {
     const { registry } = await loaded([
       { larkAppId: 'app_ok', steward: { enabled: true, chatId: 'oc_s', guideText: '只催不合' } },

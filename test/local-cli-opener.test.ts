@@ -123,6 +123,40 @@ describe('local-cli-opener', () => {
     });
   });
 
+  it('executes the instance-bound Codex Home when the ambient home is different', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-bound-home-cli-'));
+    try {
+      const bin = join(root, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(root, "pool home' with quote");
+      const result = buildLocalCliOpenCommand(ds({
+        workingDir: root,
+        session: {
+          ...ds().session,
+          cliPathOverride: bin,
+          cliConfigDir: '/wrong-frozen-home',
+          cliInstanceBinding: {
+            version: 1,
+            source: 'pool',
+            instanceId: 'instance-a',
+            cliId: 'codex',
+            codexHome: home,
+            authMode: 'isolated',
+          },
+        },
+      }), { mode: 'resume' });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const output = execFileSync('/bin/sh', ['-c', result.command], {
+        encoding: 'utf8',
+        env: { ...process.env, CODEX_HOME: '/wrong-ambient-home' },
+      });
+      expect(output).toBe(`${home}|resume native'id`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps a Pi resume command that points at the session\'s own dir, and nothing looser', () => {
     const session = ds({ session: { ...ds().session, cliId: 'pi', cliSessionId: undefined } });
     const open = (raw: string) => buildLocalCliOpenCommand(session, {

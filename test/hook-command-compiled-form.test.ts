@@ -88,11 +88,13 @@ describe('hook-command — compiled binary form', () => {
     expect(sessionReadyHookCommand()).toBe(`'${process.execPath}' session-ready`);
     expect(userPromptHookCommand()).toBe(`'${process.execPath}' user-prompt-hook`);
     expect(claudeStopFailureHookCommand()).toBe(`'${process.execPath}' __claude-stop-failure-v1`);
-    // statusLine.command 走进程级 --settings，同样由 Claude 经 shell 执行。
-    // 编译态由 standalone-entry 在加载 cli.js 前分流 statusline；Bun 下带 JSC 线程限制前缀。
-    expect(statuslineHookCommand(true, undefined, false)).toBe(`'${process.execPath}' statusline`);
+    // statusLine.command 走进程级 --settings，同样由 Claude / Antigravity 经 shell 执行。
+    // 编译态由 standalone-entry 在加载 cli.js 前分流 statusline；POSIX 下加 `exec` 顶替外层 sh
+    // 防孤儿，Bun 下带 JSC 线程限制前缀，Windows 不带。
+    expect(statuslineHookCommand(true, undefined, false, 'linux')).toBe(`exec '${process.execPath}' statusline`);
     expect(statuslineHookCommand(true, undefined, true, 'linux'))
-      .toBe(`BUN_JSC_numberOfGCMarkers=1 BUN_JSC_useConcurrentJIT=false '${process.execPath}' statusline`);
+      .toBe(`BUN_JSC_numberOfGCMarkers=1 BUN_JSC_useConcurrentJIT=false exec '${process.execPath}' statusline`);
+    expect(statuslineHookCommand(true, undefined, true, 'win32')).toBe(`'${process.execPath}' statusline`);
     expect(cursorUsageHookCommand()).toContain(`'${process.execPath}' __cursor-usage-v1`);
     expect(nativeSubagentRuntimeHookCommand()).toMatch(
       /^".+[/\\]\.botmux[/\\]bin[/\\]botmux-native-subagent-runtime-hook(?:\.cmd)?"$/,

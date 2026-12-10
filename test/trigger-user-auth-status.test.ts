@@ -14,6 +14,9 @@ const statuses = new Map<string, { code: number; stdout?: string }>();
 const spawned: string[][] = [];
 
 vi.mock('node:child_process', () => ({
+  // The lark transport graph now pulls in git-worktree, which promisifies
+  // execFile at module top level; the auth paths under test only use spawn.
+  execFile: vi.fn(),
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
     spawned.push(args);
     const reply = statuses.get(opts?.env?.HOME ?? '') ?? { code: 0, stdout: '{"status":"success","data":{"authenticated":false}}\n' };

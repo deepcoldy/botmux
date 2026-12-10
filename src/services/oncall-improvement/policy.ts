@@ -1,5 +1,6 @@
 import { isAbsolute, normalize } from 'node:path';
 import { isValidTimeZone, zonedDateParts } from '../../utils/timezone.js';
+import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from './review-prompt.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 
 export type AnalyzerConfig = { kind: 'isolated-cli' } | {
@@ -7,7 +8,7 @@ export type AnalyzerConfig = { kind: 'isolated-cli' } | {
   endpoint: string;
   model: string;
   apiKeyEnv?: string;
-};
+} | { kind: 'bot-cli'; scope: 'current-bot' } | { kind: 'unsupported' };
 
 export function validatePlaybookSkillName(name: string): boolean {
   return /^[a-z0-9][a-z0-9-]{0,47}$/.test(name);
@@ -17,6 +18,14 @@ export interface OncallSelfImprovementConfig {
   enabled: boolean;
   time: string;
   timezone: string;
+  /**
+   * Days of the week the scheduled run happens on (0 = Sunday ... 6 =
+   * Saturday). Absent means every day. Each run reviews everything since the
+   * previous scheduled time, so a weekly run covers the whole week.
+   */
+  weekdays?: number[];
+  /** The owner's review instructions; absent means the built-in default. */
+  reviewPrompt?: string;
   analyzer: AnalyzerConfig;
   teamRole: boolean;
   skillPaths: string[];
@@ -36,9 +45,29 @@ function record(raw: unknown, keys: readonly string[]): Record<string, unknown> 
   return raw as Record<string, unknown>;
 }
 
+/** Trimmed custom instructions; blank or the default text is stored as absent. */
+function normalizeReviewPrompt(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || raw.length > MAX_ONCALL_REVIEW_PROMPT_CHARS) throw new Error('invalid_oncall_improvement_config');
+  const text = raw.trim();
+  return text && text !== DEFAULT_ONCALL_REVIEW_PROMPT ? text : undefined;
+}
+
+/** Sorted, unique weekdays; every day is stored as absent so both spellings mean the same config. */
+function normalizeWeekdays(raw: unknown): number[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || !raw.length || raw.some(day => !Number.isInteger(day) || day < 0 || day > 6)) {
+    throw new Error('invalid_oncall_improvement_config');
+  }
+  const days = [...new Set(raw as number[])].sort((a, b) => a - b);
+  return days.length === 7 ? undefined : days;
+}
+
 export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfImprovementConfig | undefined {
   if (raw == null) return undefined;
-  const value = record(raw, ['enabled', 'time', 'timezone', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
+  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'reviewPrompt', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
+  const weekdays = normalizeWeekdays(value.weekdays);
+  const reviewPrompt = normalizeReviewPrompt(value.reviewPrompt);
   const { enabled, time, timezone, teamRole, skillPaths, playbookSkillName } = value;
   if (typeof enabled !== 'boolean' || typeof teamRole !== 'boolean'
     || typeof time !== 'string' || !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(time)
@@ -58,10 +87,19 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
   }
   if (enabled && !teamRole && !paths.length && !playbookSkillName) throw new Error('target_required');
 
-  const a = record(value.analyzer ?? { kind: 'isolated-cli' }, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
+  const rawAnalyzer = value.analyzer ?? { kind: 'isolated-cli' };
+  // The preview could route through another Bot or a host-wide CLI selection.
+  // Only an explicit opt-in to the current Bot enables the isolated successor.
+  const requestedBotCli = typeof rawAnalyzer === 'object' && !Array.isArray(rawAnalyzer)
+    && (rawAnalyzer as Record<string, unknown>).kind === 'bot-cli';
+  const a = requestedBotCli ? rawAnalyzer as Record<string, unknown>
+    : record(rawAnalyzer, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
   let analyzer: AnalyzerConfig;
-  if (a.kind === 'isolated-cli' && Object.keys(a).length === 1) {
-    analyzer = { kind: 'isolated-cli' };
+  if (requestedBotCli) {
+    analyzer = a.scope === 'current-bot' && Object.keys(a).every(key => key === 'kind' || key === 'scope')
+      ? { kind: 'bot-cli', scope: 'current-bot' } : { kind: 'unsupported' };
+  } else if ((a.kind === 'isolated-cli' || a.kind === 'unsupported') && Object.keys(a).length === 1) {
+    analyzer = { kind: a.kind };
   } else if (a.kind === 'openai-compatible' && typeof a.endpoint === 'string' && a.endpoint.length <= 2048
     && typeof a.model === 'string' && a.model.trim().length > 0 && a.model.length <= 150
     && (a.apiKeyEnv === undefined || (typeof a.apiKeyEnv === 'string' && /^BOTMUX_ONCALL_MODEL_[A-Z0-9_]+$/.test(a.apiKeyEnv)))) {
@@ -86,7 +124,7 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
       expansion = { kind: 'rules', rules };
     } else throw new Error('invalid_expansion');
   }
-  return { enabled, time, timezone, analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
+  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), ...(reviewPrompt ? { reviewPrompt } : {}), analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
 }
 
 const minute = 60_000;
@@ -120,17 +158,25 @@ function instantForWall(timezone: string, target: number): number | undefined {
 
 export interface ImprovementWindow { date: string; startAt: number; dueAt?: number; nextAt: number }
 
-export function improvementWindow(config: Pick<OncallSelfImprovementConfig, 'timezone' | 'time'>, now: number): ImprovementWindow {
+export function improvementWindow(
+  config: Pick<OncallSelfImprovementConfig, 'timezone' | 'time' | 'weekdays'>, now: number,
+): ImprovementWindow {
   const { timezone, time } = config;
+  const scheduled = (wallMidnight: number) => !config.weekdays || config.weekdays.includes(new Date(wallMidnight).getUTCDay());
   const { year, month, day: date } = zonedDateParts(timezone, now);
   const localMidnight = Date.UTC(year, month - 1, date);
   const [hour, min] = time.split(':').map(Number);
   const target = localMidnight + (hour! * 60 + min!) * minute;
-  const dueAt = instantForWall(timezone, target);
+  // No scheduled run today: dueAt stays undefined, so only a manual run fires.
+  const dueAt = scheduled(localMidnight) ? instantForWall(timezone, target) : undefined;
   let nextAt = dueAt;
   for (let offset = 1; nextAt === undefined || nextAt <= now; offset++) {
-    nextAt = instantForWall(timezone, target + offset * day);
+    nextAt = scheduled(localMidnight + offset * day) ? instantForWall(timezone, target + offset * day) : undefined;
+  }
+  let startAt: number | undefined;
+  for (let offset = 1; startAt === undefined; offset++) {
+    if (scheduled(localMidnight - offset * day)) startAt = instantForWall(timezone, target - offset * day);
   }
   return { date: new Date(localMidnight).toISOString().slice(0, 10),
-    startAt: instantForWall(timezone, localMidnight) ?? now, dueAt, nextAt };
+    startAt, dueAt, nextAt };
 }

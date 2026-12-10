@@ -95,7 +95,7 @@ export async function resolveMachineLarkUserCredential(options: {
     options.signal?.throwIfAborted();
     if (token.expiresAt! <= Date.now() + 60_000) throw loginRequired();
     return { appId: snapshot.app.appId, brand: snapshot.app.brand === 'lark' ? 'lark' as const : 'feishu' as const,
-      credential: token.accessToken!,
+      credential: token.accessToken!, userOpenId: snapshot.user.userOpenId,
       userName: (snapshot.user.userName ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, 64) };
   } catch (error) {
     if (error instanceof MachineLarkCredentialError) throw error;

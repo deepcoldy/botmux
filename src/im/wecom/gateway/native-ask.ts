@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import type { NativeGatewayAskCallback, NativeGatewayAskSnapshot } from '../../../core/native-gateway-contract.js';
 import type { WecomCardEvent, WecomTemplateCard, WecomInboundMessage } from '../protocol/types.js';
 import { isAskExecutionStale } from './core-client.js';
+import { wecomNoticeCard } from './presentation.js';
 
 export interface NativeAskCore {
   asks(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;
-  answerAsk(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string }>;
+  answerAsk(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }>;
 }
 
 interface AskReceipt {
@@ -16,6 +17,14 @@ interface AskReceipt {
   chatType: 'single' | 'group';
   status: 'sending' | 'sent' | 'uncertain';
   eventIds: Record<string, true>;
+  /**
+   * The answer a click on this card got accepted, so a later click on it shows
+   * that answer again. `[]` when the core did not say which answer it settled
+   * (a core older than the gateway): the card then claims no choice.
+   */
+  answer?: string[][];
+  /** Whether the everyone-visible "answer submitted" card update was confirmed by the platform. */
+  answerEveryoneConfirmed?: boolean;
 }
 
 export interface NativeAskState {
@@ -24,18 +33,51 @@ export interface NativeAskState {
 
 /** Option buttons on one page of an ask card; the page's other buttons are next-page and submit. */
 const WECOM_ASK_OPTIONS_PER_PAGE = 4;
+/** Suffix of a page key on the empty-answer confirmation: `ask:page:<n>:confirm`. */
+const WECOM_ASK_PAGE_CONFIRM = 'confirm';
+
+/** The most options one vote card lists (the platform's limit). */
+const WECOM_VOTE_MAX_OPTIONS = 20;
+/** The vote card's question key, the event key of its submit button and of the button confirming an empty answer. */
+const WECOM_VOTE_QUESTION_KEY = 'q0';
+const WECOM_VOTE_SUBMIT_KEY = 'ask:vote';
+const WECOM_VOTE_CONFIRM_EMPTY_KEY = 'ask:vote:empty';
+/** The key of a button that does nothing (a card the platform only takes with a button). */
+const WECOM_INERT_BUTTON_KEY = 'notice:ok';
+
+/** The vote card's option id for option `index`, and back. */
+const voteOptionId = (index: number) => `o${index}`;
+function voteOptionIndex(id: string): number | undefined {
+  const match = /^o(\d{1,3})$/.exec(id);
+  return match ? Number(match[1]) : undefined;
+}
 
 /** Told to whoever answers by text an ask that can no longer be answered. */
 const WECOM_ASK_STALE_TEXT = '这个提问已失效：对应的会话或任务已结束，无法再回答。';
 
-/** What an ask card becomes when a click finds the ask can no longer be answered: no buttons left. */
+/** What an ask card becomes when a click finds the ask can no longer be answered: no choices left. */
 function staleAskCard(taskId: string): WecomTemplateCard {
-  return {
-    card_type: 'text_notice',
-    task_id: taskId,
-    main_title: { title: '提问已失效' },
-    sub_title_text: '对应的会话或任务已结束，无法再回答。',
-  };
+  return wecomNoticeCard(taskId, '提问已失效', '对应的会话或任务已结束，无法再回答。');
+}
+
+/** What an ask card becomes once its answer is accepted: each question with what was chosen. */
+function answeredAskCard(
+  taskId: string,
+  ask: NativeGatewayAskSnapshot['ask'],
+  selections: ReadonlyArray<ReadonlyArray<string>>,
+): WecomTemplateCard {
+  // An answer not known to the gateway names the questions and nothing chosen.
+  if (selections.length !== ask.questions.length) {
+    const prompts = ask.questions.map((question, index) => `${ask.questions.length > 1 ? `${index + 1}. ` : ''}${question.prompt}`);
+    return wecomNoticeCard(taskId, '答案已提交', prompts.join('\n').slice(0, 2000), '已提交');
+  }
+  const lines = ask.questions.map((question, index) => {
+    const labels = question.options
+      .filter(option => selections[index]?.includes(option.key))
+      .map(option => option.label);
+    return `${ask.questions.length > 1 ? `${index + 1}. ` : ''}${question.prompt}\n已选：${labels.length ? labels.join('、') : '（未选择）'}`;
+  });
+  return wecomNoticeCard(taskId, '答案已提交', lines.join('\n').slice(0, 2000), '已提交');
 }
 
 /**
@@ -47,7 +89,7 @@ async function answerOrStale(
   core: NativeAskCore,
   sessionId: string,
   body: NativeGatewayAskCallback,
-): Promise<{ outcome: string } | 'stale'> {
+): Promise<AskAnswer> {
   try {
     return await core.answerAsk(sessionId, body);
   } catch (error) {
@@ -58,19 +100,79 @@ async function answerOrStale(
   }
 }
 
+/**
+ * An ask of one choice question (no form) as a vote card: each option on a
+ * row of its own, the full card width, then one submit button — buttons sit
+ * side by side and fold any longer label. Undefined for any other ask, which
+ * keeps the button card.
+ */
+function wecomVoteCard(snapshot: NativeGatewayAskSnapshot, taskId: string, hint?: string): WecomTemplateCard | undefined {
+  const ask = snapshot.ask;
+  const question = ask.questions[0];
+  if (ask.questions.length !== 1 || !question || question.input
+    || !question.options.length || question.options.length > WECOM_VOTE_MAX_OPTIONS) {
+    return undefined;
+  }
+  const selected = ask.selections?.[0] ?? [];
+  return {
+    card_type: 'vote_interaction',
+    task_id: taskId,
+    main_title: {
+      title: question.prompt.length > 120 ? `${question.prompt.slice(0, 119)}…` : question.prompt,
+      desc: hint ?? (question.multiSelect ? '可多选，选好后点「提交」' : '选好后点「提交」'),
+    },
+    checkbox: {
+      question_key: WECOM_VOTE_QUESTION_KEY,
+      mode: question.multiSelect ? 1 : 0,
+      option_list: question.options.map((option, index) => ({
+        id: voteOptionId(index),
+        text: option.label.slice(0, 60),
+        ...(selected.includes(option.key) ? { is_checked: true } : {}),
+      })),
+    },
+    submit_button: { text: '提交', key: WECOM_VOTE_SUBMIT_KEY },
+  };
+}
+
+/** The card a vote shows when nothing was chosen: confirm the empty answer, or go back to the choices. */
+function voteEmptyConfirmCard(taskId: string, prompt: string): WecomTemplateCard {
+  return {
+    card_type: 'button_interaction',
+    task_id: taskId,
+    main_title: { title: '确认提交空答案？', desc: '一个选项都没选' },
+    sub_title_text: prompt.slice(0, 2000),
+    button_list: [
+      { text: '重新选择', key: 'ask:page:0' },
+      { text: '确认提交空答案', key: WECOM_VOTE_CONFIRM_EMPTY_KEY, style: 1 },
+    ],
+  };
+}
+
+/**
+ * The card of an ask. `confirmEmpty`: the card asks to confirm an empty
+ * answer — every page shows nothing ticked, whatever the copy of the draft
+ * holds, and paging stays on the confirmation. `hint` replaces the card's
+ * subtitle line: what was wrong with the last answer.
+ */
 export function buildWecomAskCard(
   snapshot: NativeGatewayAskSnapshot,
   page = 0,
   confirmEmpty = false,
+  hint?: string,
 ): WecomTemplateCard {
   const ask = snapshot.ask;
+  const taskId = `ask_${createHash('sha256').update(JSON.stringify([ask.askId, ask.nonce, snapshot.origin])).digest('hex').slice(0, 48)}`;
+  const vote = confirmEmpty ? undefined : wecomVoteCard(snapshot, taskId, hint);
+  if (vote) {
+    return vote;
+  }
   const hasForm = ask.questions.some(q => !!q.input);
   const choices = (hasForm ? [] : ask.questions)
     .flatMap((q, qi) => q.options.map((option, oi) => ({ qi, oi, option, q })));
   const perPage = WECOM_ASK_OPTIONS_PER_PAGE;
   const pages = Math.max(1, Math.ceil(choices.length / perPage));
   page = Math.min(Math.max(page, 0), pages - 1);
-  const selected = ask.selections ?? [];
+  const selected = confirmEmpty ? [] : ask.selections ?? [];
   const buttons: NonNullable<WecomTemplateCard['button_list']> = choices
     .slice(page * perPage, (page + 1) * perPage)
     .map(({ qi, oi, option }) => ({
@@ -78,7 +180,7 @@ export function buildWecomAskCard(
       key: `ask:toggle:${qi}:${oi}`,
     }));
   if (pages > 1) {
-    buttons.push({ text: '下一页', key: `ask:page:${(page + 1) % pages}` });
+    buttons.push({ text: '下一页', key: `ask:page:${(page + 1) % pages}${confirmEmpty ? `:${WECOM_ASK_PAGE_CONFIRM}` : ''}` });
   }
   if (choices.length) {
     buttons.push({
@@ -86,11 +188,15 @@ export function buildWecomAskCard(
       key: confirmEmpty ? 'ask:confirm' : 'ask:submit',
       style: 1,
     });
+  } else {
+    // A form is answered by text. The card still needs a button: a notice
+    // card without a link is refused by the platform.
+    buttons.push({ text: '知道了', key: WECOM_INERT_BUTTON_KEY });
   }
   return {
-    card_type: buttons.length ? 'button_interaction' : 'text_notice',
-    task_id: `ask_${createHash('sha256').update(JSON.stringify([ask.askId, ask.nonce, snapshot.origin])).digest('hex').slice(0, 48)}`,
-    main_title: { title: '请回答 CLI 提问', desc: `${page + 1}/${pages}` },
+    card_type: 'button_interaction',
+    task_id: taskId,
+    main_title: { title: '请回答 CLI 提问', desc: hint ?? `${page + 1}/${pages}` },
     sub_title_text: ask.questions
       .map((q, i) => `${i + 1}. ${q.prompt}${q.multiSelect ? '（可多选）' : ''}`)
       .join('\n')
@@ -101,7 +207,7 @@ export function buildWecomAskCard(
           q.input ? (q.input.type === 'number' ? '数字' : '文字') : (q.multiSelect ? [] : q.options[0]?.key ?? ''),
         ])))}（选项及输入均按原问题校验）`
         : `\n文字回答：/ask ${ask.askId} 你的答案`),
-    ...(buttons.length ? { button_list: buttons } : {}),
+    button_list: buttons,
     card_action: { type: 0 },
   };
 }
@@ -165,8 +271,12 @@ export async function dispatchWecomAsks(ctx: {
  * A button on an ask card. Who clicked, in which chat, and whether this
  * callback is new are checked first; any of those failing stays silent. Past
  * them, an ask that can no longer be answered — its task ended as far as the
- * gateway knows (`current` false), or the core definitely refused the answer
- * as stale — turns the card into a notice without buttons.
+ * gateway knows (`current` false), or the core no longer has it open — turns
+ * the card into a notice without choices, for the whole chat.
+ *
+ * An answer is submitted whole (`choose`): what the vote card ticked, or what
+ * the button card showed. Only that answer and the notice that the ask ended
+ * are shown to the whole chat; every other update goes to the clicker alone.
  */
 export async function wecomAskCardEvent(ctx: {
   state: NativeAskState;
@@ -175,7 +285,8 @@ export async function wecomAskCardEvent(ctx: {
   event: WecomCardEvent;
   save(): void;
   allowed(user: string): boolean;
-  update(card: WecomTemplateCard): Promise<void>;
+  /** Replace the clicked card for the clicker, or with `everyone` for the whole chat. */
+  update(card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
 }): Promise<boolean> {
   if (!ctx.event.taskId.startsWith('ask_')) {
     return false;
@@ -201,54 +312,168 @@ export async function wecomAskCardEvent(ctx: {
   }
   row.eventIds[event.messageId] = true;
   ctx.save();
+  // An answer this card already got accepted is the chat's final state: a
+  // later click — a repeat, a late or redelivered callback (a new message id),
+  // a click after the task stopped or after the core ended the execution —
+  // shows the recorded answer before anything that could turn the card into an
+  // invalidation for everyone. If the original everyone update was not
+  // confirmed (platform rejection or the 5s window), replay the same answer
+  // card to the whole chat once; otherwise answer the clicker alone.
+  if (row.answer) {
+    if (!row.answerEveryoneConfirmed) {
+      try {
+        await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
+        row.answerEveryoneConfirmed = true;
+        ctx.save();
+        return true;
+      } catch { /* fall through to the clicker-only view */ }
+    }
+    await ctx.update(answeredAskCard(event.taskId, ask, row.answer));
+    return true;
+  }
   if (ctx.current?.(snapshot.origin) === false) {
-    await ctx.update(staleAskCard(event.taskId));
+    await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
   if (parts[1] === 'page') {
-    await ctx.update(buildWecomAskCard(snapshot, Number(parts[2]) || 0));
+    await ctx.update(buildWecomAskCard(snapshot, Number(parts[2]) || 0, parts[3] === WECOM_ASK_PAGE_CONFIRM));
     return true;
   }
-  const questionIndex = Number(parts[2]);
-  const optionIndex = Number(parts[3]);
-  const option = ask.questions[questionIndex]?.options[optionIndex];
-  if (!['toggle', 'submit', 'confirm'].includes(parts[1]) || parts[1] === 'toggle' && !option) {
-    return true;
+  const answer = (body: Pick<NativeGatewayAskCallback, 'action' | 'questionIndex' | 'key' | 'selections' | 'confirmEmpty'>) =>
+    answerOrStale(ctx.core, snapshot.origin.sessionId, {
+      origin: snapshot.origin,
+      askId: ask.askId,
+      nonce: ask.nonce,
+      by: event.userId,
+      ...body,
+    });
+  if (event.eventKey === WECOM_VOTE_SUBMIT_KEY || event.eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY) {
+    const question = ask.questions[0];
+    if (ask.questions.length !== 1 || !question) {
+      return true;
+    }
+    const confirmEmpty = event.eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY;
+    const selections = confirmEmpty ? [[]] : votedSelections(event, question);
+    return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty }), selections, question.prompt);
   }
-  const result = await answerOrStale(ctx.core, snapshot.origin.sessionId, {
-    origin: snapshot.origin,
-    askId: ask.askId,
-    nonce: ask.nonce,
-    by: event.userId,
-    action: parts[1] === 'toggle' ? 'toggle' : 'submit',
-    ...(option ? { questionIndex, key: option.key } : {}),
-    confirmEmpty: parts[1] === 'confirm',
-  });
+  if (parts[1] === 'toggle') {
+    const questionIndex = Number(parts[2]);
+    const option = ask.questions[questionIndex]?.options[Number(parts[3])];
+    return option ? settleAskClick(ctx, row, await answer({ action: 'toggle', questionIndex, key: option.key })) : true;
+  }
+  if (parts[1] === 'confirm') {
+    // The confirm button promises an EMPTY answer. Commit explicit empty slots
+    // rather than re-reading the shared draft: another click may have toggled an
+    // option after the empty-answer card was armed.
+    const empty = ask.questions.map(() => [] as string[]);
+    return settleAskClick(ctx, row, await answer({ action: 'choose', selections: empty, confirmEmpty: true }), empty);
+  }
+  if (parts[1] === 'submit') {
+    // Commit the core's current draft atomically with `submit`: a gateway
+    // read-then-`choose` could interleave with a concurrent toggle and overwrite
+    // it with a stale snapshot. The draft is what the broker validates and
+    // settles, so the CLI always gets one consistent answer — and the core
+    // returns that answer, so the card shows it too (a read before the submit
+    // can miss a toggle landing in between, or fail).
+    return settleAskClick(ctx, row, await answer({ action: 'submit' }));
+  }
+  return true;
+}
+
+/**
+ * What a vote card ticked for its question, as the ask's whole answer: the
+ * options the card carried (ids it never had are dropped). Whether it is a
+ * valid answer (a single choice is exactly one option) is the core's to say.
+ */
+function votedSelections(
+  event: WecomCardEvent,
+  question: NativeGatewayAskSnapshot['ask']['questions'][number],
+): string[][] {
+  const ids = (event.selectedItems ?? [])
+    .filter(item => item.questionKey === WECOM_VOTE_QUESTION_KEY)
+    .flatMap(item => item.optionIds);
+  const keys = [...new Set(ids
+    .map(id => question.options[voteOptionIndex(id) ?? -1]?.key)
+    .filter((key): key is string => !!key))];
+  return [keys];
+}
+
+/** The core's word on an answer (with the answer it settled, once accepted), or 'stale' for a 409 stale_execution. */
+type AskAnswer = { outcome: string; answers?: string[][] } | 'stale';
+
+/**
+ * Show on the clicked card what the core made of the click. An accepted answer
+ * is shown as the core settled it; `submitted` (the whole answer a `choose`
+ * sent, which is what the core keeps when it accepts) stands in for a core
+ * that does not return it. A `submit` of the draft has no such stand-in: the
+ * gateway's copy of the draft may be stale, so the card claims no choice.
+ * `votePrompt`: the click came from a vote card with this question.
+ */
+async function settleAskClick(
+  ctx: Parameters<typeof wecomAskCardEvent>[0],
+  row: AskReceipt,
+  result: AskAnswer,
+  submitted?: ReadonlyArray<ReadonlyArray<string>>,
+  votePrompt?: string,
+): Promise<true> {
+  const { event } = ctx;
+  const { ask, origin } = row.snapshot;
   if (result === 'stale') {
-    await ctx.update(staleAskCard(event.taskId));
+    await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
-  if (result.outcome === 'toggled') {
-    const latest = await ctx.core.asks(snapshot.origin.sessionId, snapshot.origin.turnId);
-    const next = latest.find(item => item.ask.askId === ask.askId);
-    if (next) {
-      row.snapshot = next;
+  const outcome = result.outcome;
+  if (outcome === 'accepted') {
+    row.answer = (result.answers ?? submitted ?? []).map(keys => [...keys]);
+    row.answerEveryoneConfirmed = false;
+    ctx.save();
+    // The answer is settled in core; the group card is best-effort. A failed
+    // everyone update (platform rejection / 5s window) is marked so a later
+    // click replays the same answer card to the whole chat.
+    try {
+      await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
+      row.answerEveryoneConfirmed = true;
+    } catch {
+      row.answerEveryoneConfirmed = false;
     }
     ctx.save();
-    await ctx.update(buildWecomAskCard(row.snapshot));
     return true;
   }
-  // Someone already answered this ask (a double click, or a second person):
-  // the card already shows the submitted answer, so leave it as it is.
-  if (result.outcome === 'already_settled') {
+  // Answered before this click (a double click, a second person, a text
+  // answer): the clicker sees the answer when it came through this card, else
+  // that the ask is answered.
+  if (outcome === 'already_settled') {
+    await ctx.update(row.answer
+      ? answeredAskCard(event.taskId, ask, row.answer)
+      : wecomNoticeCard(event.taskId, '这个提问已经回答过了', '以最先提交的答案为准。'));
     return true;
   }
-  if (result.outcome === 'needs_empty_confirm') {
-    await ctx.update(buildWecomAskCard(snapshot, 0, true));
+  // The draft was empty when the core asked for this confirmation: the card
+  // shows nothing ticked, whatever the gateway's copy last held.
+  if (outcome === 'needs_empty_confirm') {
+    await ctx.update(votePrompt !== undefined
+      ? voteEmptyConfirmCard(event.taskId, votePrompt)
+      : buildWecomAskCard(row.snapshot, 0, true));
     return true;
   }
-  const title = result.outcome === 'accepted' ? '答案已提交' : '提问已失效或答案不完整';
-  await ctx.update({ card_type: 'text_notice', task_id: event.taskId, main_title: { title } });
+  // A toggle, or an answer not taken: show the ask as the core holds it now.
+  // An answer can be refused while the ask stays open (a single choice left
+  // empty, a person the ask does not take answers from); only an ask the
+  // core no longer lists is over.
+  const latest = (await ctx.core.asks(origin.sessionId, origin.turnId)).find(item => item.ask.askId === ask.askId);
+  if (!latest) {
+    await ctx.update(outcome === 'toggled'
+      ? buildWecomAskCard(row.snapshot)
+      : staleAskCard(event.taskId), outcome === 'toggled' ? undefined : { everyone: true });
+    return true;
+  }
+  row.snapshot = latest;
+  ctx.save();
+  await ctx.update(buildWecomAskCard(latest, 0, false, outcome === 'toggled'
+    ? undefined
+    : outcome === 'stale' ? '答案不完整：单选题要选一项'
+      : outcome === 'unauthorized' ? '这个回答没有被接受：你不能这样回答这个提问'
+        : '答案没有被接受，请检查后重新提交'));
   return true;
 }
 

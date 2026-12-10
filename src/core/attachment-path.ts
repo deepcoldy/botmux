@@ -13,6 +13,18 @@ export function attachmentsRoot(env: NodeJS.ProcessEnv = process.env, dataDir = 
   return override && isAbsolute(override) ? resolve(override) : join(resolve(dataDir), 'attachments');
 }
 
+/**
+ * Host-written downloads live outside the CLI-writable `attachments` tree. The
+ * sandbox exposes this root read-only, so a CLI cannot swap a message directory
+ * between the host's validation and open/rename. The existing relay override
+ * deliberately covers both roots: relayed `quoted` already uses a host-private
+ * sibling of the outbox and must keep its containment checks on that same root.
+ */
+export function hostAttachmentsRoot(env: NodeJS.ProcessEnv = process.env, dataDir = config.session.dataDir): string {
+  const override = env[ATTACHMENTS_ROOT_ENV]?.trim();
+  return override && isAbsolute(override) ? resolve(override) : join(resolve(dataDir), 'host-attachments');
+}
+
 /** A Lark-supplied file name as one path segment inside the message directory:
  *  never a traversal (`../x`, `..`), never empty. */
 export function safeAttachmentFileName(name: string | undefined, fallback: string): string {
@@ -20,7 +32,17 @@ export function safeAttachmentFileName(name: string | undefined, fallback: strin
   return base === '' || base === '.' || base === '..' ? fallback : base;
 }
 
-/** Per-bot attachment bucket shared by Lark downloads and Dashboard uploads. */
+/** Per-bot bucket for host-written downloads; the sandbox gets it read-only. */
+export function getHostAttachmentsDir(larkAppId: string, messageId: string, assistantOwnerOpenId?: string): string {
+  const bucket = join(hostAttachmentsRoot(), assertSafeAppId(larkAppId));
+  if (assistantOwnerOpenId !== undefined) {
+    if (!/^ou_[a-f0-9]{32}$/.test(assistantOwnerOpenId)) throw new Error('attachments: invalid assistant owner open_id');
+    return join(bucket, 'u', assistantOwnerOpenId, messageId);
+  }
+  return join(bucket, messageId);
+}
+
+/** Per-bot attachment bucket writable by in-sandbox tools such as `quoted`. */
 export function getAttachmentsDir(larkAppId: string, messageId: string, assistantOwnerOpenId?: string): string {
   const bucket = join(attachmentsRoot(), assertSafeAppId(larkAppId));
   // 个人助理模式：按 owner 分桶（attachments/<appId>/u/<open_id>/<messageId>），沙盒只授

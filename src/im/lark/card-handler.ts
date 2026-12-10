@@ -8,6 +8,8 @@ import { modelPinText } from '../../core/model-pin.js';
 import { resolveSessionModelPinView } from '../../core/session-model.js';
 import { sessionContractPrimary } from '../../core/session-contract-primary.js';
 import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
+import { rememberHostedTurnSource } from '../../core/hosted-turn-provenance.js';
+import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
@@ -69,6 +71,7 @@ import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsente
 import { requireMeegoConsentForPublishedIdentities } from '../../core/cli-identity.js';
 import { noteSenderUnionId } from '../../core/platform-credential-source.js';
 import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
+import { meegoAuthorizationContinuation } from '../../core/meego-authorization-continuation.js';
 import {
   checkNonce,
   claimPendingGrant,
@@ -143,7 +146,7 @@ import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '.
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
-import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting } from '../../core/reply-target.js';
+import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting, voiceSummarySourceTurnId } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
 import { stuckPageOptionAt, type StuckPageOption } from '../../core/stuck-page-catalog.js';
 import { decideStuckKeyClick } from '../../core/stuck-warning-card.js';
@@ -161,12 +164,14 @@ import { withCodexAppContext } from '../../utils/codex-app-context.js';
 import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
 import {
   GROUP_CREATE_DIR_ACTION,
+  GROUP_CREATE_MODE_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
   buildGroupCreatedCard,
   claimGroupCreateForm,
   getGroupCreateForm,
   releaseGroupCreateForm,
   selectGroupCreateDir,
+  selectGroupCreateMode,
 } from '../../core/group-create-card.js';
 import {
   DISMISS_CLEANUP_WT_ACTION,
@@ -299,6 +304,9 @@ export interface CardActionData {
   };
   context?: { open_message_id?: string; open_chat_id?: string; [key: string]: unknown };
   open_message_id?: string;
+  /** Flat `card.action.trigger` envelopes may carry the message id only here
+   *  (the dispatcher's `cardActionMessageId` falls back to this third tier). */
+  message_id?: string;
 }
 
 /** Resolved operator identity returned by `resolveCardOperatorUnionId`. */
@@ -2016,8 +2024,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
       }
       requireMeegoConsentForPublishedIdentities(config.session.dataDir, operatorOpenId);
+      return JSON.parse(sharedLoginConsentResultCard('denied', 'Meego', loc));
     }
-    return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
+    const continuing = meegoAuthorizationContinuation.consentGranted(larkAppId, operatorOpenId) > 0;
+    return JSON.parse(sharedLoginConsentResultCard(continuing ? 'continuing' : 'allowed', 'Meego', loc));
   }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────
   // 不绑定 session，必须在 session 解析之前处理。owner 强闸门 + nonce 校验。
@@ -2784,6 +2794,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!accepted) {
       return { toast: { type: 'error', content: t('card.quote.toast_busy', undefined, loc) } };
     }
+    // The picker can deliver search/page/select and confirm on ONE messageId.
+    // Preserve the exact confirmed interaction; all earlier captures stay
+    // unbound and cannot replace its grant. The later origin publication binds it.
+    rememberHostedTurnSource(ds, turnId, hostedIngressTurnSourceRef());
     // Turn bookkeeping — the same set retry_last_task arms. Without it this
     // injected turn is invisible to the card lifecycle: no fresh streaming card
     // (the first screen_update PATCHes the PREVIOUS turn's card), a stale
@@ -2833,8 +2847,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return;
   }
 
-  // ─── /g 建群卡片：下拉选目录（记录在表单内存态） / 提交建群 ──────────────
-  if (larkAppId && (value?.action === GROUP_CREATE_DIR_ACTION || value?.action === GROUP_CREATE_SUBMIT_ACTION)) {
+  // ─── /g 建群卡片：下拉选目录和群类型（记录在表单内存态） / 提交建群 ──────────────
+  if (larkAppId && (value?.action === GROUP_CREATE_DIR_ACTION || value?.action === GROUP_CREATE_MODE_ACTION || value?.action === GROUP_CREATE_SUBMIT_ACTION)) {
     const loc = localeForBot(larkAppId);
     const opened = getGroupCreateForm(value.form, operatorOpenId);
     if (!opened.ok) {
@@ -2865,6 +2879,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!dir.ok) return { toast: { type: 'error', content: dir.error } };
       selectGroupCreateDir(form, dir.resolvedPath);
       return { toast: { type: 'success', content: t('card.group_create.dir_selected', { dir: dir.resolvedPath }, loc) } };
+    }
+    if (value.action === GROUP_CREATE_MODE_ACTION) {
+      const mode = action?.option;
+      if (mode !== 'group' && mode !== 'topic') {
+        return { toast: { type: 'error', content: t('card.group_create.mode_invalid', undefined, loc) } };
+      }
+      selectGroupCreateMode(form, mode);
+      return { toast: { type: 'success', content: t(`card.group_create.mode_${mode}`, undefined, loc) } };
     }
     const fv: Record<string, unknown> = (action as any)?.form_value ?? {};
     const name = String(fv.group_name ?? '').trim();
@@ -2916,6 +2938,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           larkAppIdsForGroup: form.larkAppIdsForGroup,
           appIdToName: new Map(Object.entries(form.appIdToName)),
           loc,
+          chatMode: form.chatMode,
           logTag: 'group-create-card',
         });
         // A v1 form card cannot be patched into another card, so the result goes
@@ -3898,6 +3921,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] voice_summary blocked for unauthorized user: ${operatorOpenId ?? '?'}`);
         return { toast: { type: 'warning', content: t('card.voice.toast_need_auth', undefined, locDs) } };
       }
+      // The summary covers the session's latest reply and goes where that reply
+      // went (see voiceSummarySourceTurnId). The button carries the same source
+      // as it stood when `botmux send` sent the card; a different one means an
+      // input was recorded after the card, so its reply is not the one that
+      // would be summarised, and the voice could land in another thread. Refuse
+      // it before the dedupe read, so a card voiced earlier gets this answer
+      // too. The stamp travels with the card and the source is persisted, so a
+      // restart changes nothing. Cards without one (sent before the button
+      // carried it, or into another session) keep the previous behaviour.
+      const voiceRoutingSourceTurnId = voiceSummarySourceTurnId(ds);
+      const cardSourceTurnId = typeof value?.source_turn_id === 'string' ? value.source_turn_id : undefined;
+      if (cardSourceTurnId && voiceRoutingSourceTurnId && cardSourceTurnId !== voiceRoutingSourceTurnId) {
+        logger.info(`[${tag(ds)}] voice_summary refused for a card sent before input ${voiceRoutingSourceTurnId}: ${cardSourceTurnId}`);
+        return { toast: { type: 'warning', content: t('card.voice.toast_stale', undefined, locDs) } };
+      }
       // Dedupe read BEFORE the busy guard: a card whose voice is already being
       // generated will have its worker back in `working`, so the busy guard would
       // otherwise shadow the "already on the way" hint with a misleading
@@ -3926,13 +3964,31 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           'application',
         ),
       };
+      // The voice summary is a turn of its own, opened like retry_last_task:
+      // runner-framed CLIs (Antigravity ACP) refuse input without a turn id.
+      // It summarises the last reply, so it takes that turn's destination
+      // (the source retry_last_task replays). The latest chat turn is not a
+      // substitute: a scheduled fire does not move it, so it can still name
+      // an older thread than the reply being summarised.
+      const voiceTurnId = `voice-${randomUUID()}`;
+      const rollbackReplyRouting = inheritTurnReplyRouting(ds, voiceRoutingSourceTurnId, voiceTurnId);
+      // `botmux send --voice` reads the turn's destination from the session
+      // file: save it before the worker can act on the turn, and admit nothing
+      // when that save fails.
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        rollbackReplyRouting();
+        logger.warn(
+          `[${tag(ds)}] voice_summary could not save its reply routing: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+        return { toast: { type: 'warning', content: t('card.voice.toast_worker_busy', undefined, locDs) } };
+      }
       let accepted = false;
       try {
-        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, voiceInput);
-        else {
-          forkWorker(ds, voiceInput, ds.hasHistory);
-          accepted = true;
-        }
+        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, voiceInput, voiceTurnId);
+        else accepted = forkManualTurn(ds, voiceInput, voiceTurnId, forkWorker);
       } catch (err) {
         logger.warn(
           `[${tag(ds)}] voice_summary failed before acceptance: `
@@ -3940,6 +3996,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         );
       }
       if (!accepted) {
+        rollbackReplyRouting();
+        // Best effort: a row left behind only names a turn that never ran.
+        try { sessionStore.updateSession(ds.session); }
+        catch (err) {
+          logger.warn(
+            `[${tag(ds)}] voice_summary could not drop the refused turn's reply routing: `
+            + `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         return { toast: { type: 'warning', content: t('card.voice.toast_worker_busy', undefined, locDs) } };
       }
       // Burn the replay key only after live IPC or the durable activation tail

@@ -1,9 +1,8 @@
-import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
-import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
+import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
 import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
@@ -20,8 +19,13 @@ import {
   boundQoderAvailableCommands,
   sanitizeQoderRuntimeMode,
 } from '../../src/services/qoder-live-notifications.js';
+import { rememberHostedTurnSource } from '../../src/core/hosted-turn-provenance.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
+// Compiled wrapper factories are cached by their generated clause code (see
+// worker-pool-function-harness.ts for the parse-cache rationale).
+const messageHandlerFactories = new Map<string, (scope: Record<string, unknown>) => any>();
+
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
   if (!('config' in scope)) scope.config = { terminalEffortWriteback: false };
   if (!('collectSessionTurnGarbage' in scope)) scope.collectSessionTurnGarbage = () => {};
@@ -140,7 +144,22 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sanitizeQoderRuntimeMode' in scope)) scope.sanitizeQoderRuntimeMode = sanitizeQoderRuntimeMode;
   if (!('boundQoderAvailableCommands' in scope)) scope.boundQoderAvailableCommands = boundQoderAvailableCommands;
   if (!('clearQoderLiveMetadata' in scope)) scope.clearQoderLiveMetadata = loadWorkerPoolFunction('clearQoderLiveMetadata', scope);
-  const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+  // Hosted Edge M4's turn_terminal / origin-publication clauses call the
+  // daemon-memory turn provenance store. Sliced clauses run under `with(scope)`
+  // and cannot see worker-pool's module import; reply-card fixtures do not model
+  // hosted turn authority, so inert defaults keep terminal settlement executable
+  // (the production singleton is covered by hosted-turn-provenance tests).
+  if (!('hostedTurnProvenance' in scope)) {
+    scope.hostedTurnProvenance = {
+      bind: () => undefined,
+      bindForDispatch: () => undefined,
+      bindMessage: () => undefined,
+      boundSourceRefForTurn: () => undefined,
+      releaseTurn: () => false,
+    };
+  }
+  if (!('rememberHostedTurnSource' in scope)) scope.rememberHostedTurnSource = rememberHostedTurnSource;
+  const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {
     if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
@@ -151,6 +170,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   const code = ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
-  return new Function('scope', `with (scope) { ${code}; return handle; }`)(scope);
+  // The generated wrapper is deterministic for a given clause set; reuse the
+  // compiled factory across calls while still invoking it per scope so the
+  // returned handler closes over that call's fixture scope.
+  let handlerFactory = messageHandlerFactories.get(code);
+  if (!handlerFactory) {
+    handlerFactory = new Function('scope', `with (scope) { ${code}; return handle; }`) as (scope: Record<string, unknown>) => any;
+    messageHandlerFactories.set(code, handlerFactory);
+  }
+  return handlerFactory(scope);
 }
 

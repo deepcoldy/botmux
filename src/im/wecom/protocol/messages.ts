@@ -27,15 +27,48 @@ export function normalizeWecomMessage(raw: unknown, requestId: string): WecomInb
   const parsed = content(body);
   const quote = object(body.quote);
   return {messageId, userId, conversationId, chatType, ...parsed, replyContext: {requestId},
-    ...(string(quote.msgtype) ? {quote: {type: string(quote.msgtype), text: content(quote).text}} : {})};
+    ...(string(quote.msgtype) ? {quote: quoteOf(quote)} : {})};
 }
 
+function quoteOf(quote: ObjectValue): NonNullable<WecomInboundMessage['quote']> {
+  const parsed = content(quote);
+  return {type: string(quote.msgtype), text: parsed.text, ...(parsed.attachments.length ? {attachments: parsed.attachments} : {})};
+}
+
+/**
+ * A template card click. The platform's callback documentation nests the click
+ * in `event.template_card_event` (`task_id`, `event_key`, and for a vote /
+ * multiple-choice card `selected_items.selected_item[]`) next to
+ * `event.eventtype`; the official Node SDK's types put `task_id` and
+ * `event_key` on `event` itself. Either is read, the nested one first.
+ */
 export function normalizeWecomCardEvent(raw: unknown, requestId: string, botId: string, now = Date.now()): WecomCardEvent | undefined {
   const body = object(raw), event = object(body.event);
   if (event.eventtype !== 'template_card_event' || body.aibotid !== botId) return;
-  const messageId = string(body.msgid), userId = string(object(body.from).userid), taskId = string(event.task_id), eventKey = string(event.event_key);
+  const nested = object(event.template_card_event);
+  const click = string(nested.task_id) ? nested : event;
+  const messageId = string(body.msgid), userId = string(object(body.from).userid), taskId = string(click.task_id), eventKey = string(click.event_key);
   const chatType = body.chattype ?? 'single';
   const conversationId = chatType === 'single' ? userId : string(body.chatid);
   if (!messageId || !userId || !taskId || !eventKey || !requestId || !conversationId || (chatType !== 'single' && chatType !== 'group')) return;
-  return { messageId, botId, userId, taskId, eventKey, requestId, chatType, conversationId, receivedAt: now };
+  const selectedItems = selectedCardItems(click.selected_items ?? nested.selected_items ?? event.selected_items);
+  return { messageId, botId, userId, taskId, eventKey, requestId, chatType, conversationId, receivedAt: now,
+    ...(selectedItems.length ? { selectedItems } : {}) };
+}
+
+/** A list field that XML-to-JSON conversion may give as a single value when it holds one item. */
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+}
+
+function selectedCardItems(raw: unknown): NonNullable<WecomCardEvent['selectedItems']> {
+  return list(object(raw).selected_item).flatMap(rawItem => {
+    const item = object(rawItem);
+    const questionKey = string(item.question_key);
+    // The platform's field tables spell it `optionids.optionid`, its JSON
+    // examples `option_ids.option_id`.
+    const ids = object(item.option_ids ?? item.optionids);
+    const optionIds = list(ids.option_id ?? ids.optionid).filter((id): id is string => typeof id === 'string');
+    return questionKey ? [{ questionKey, optionIds }] : [];
+  });
 }

@@ -14,9 +14,8 @@
  *      TOCTOU). Fixed by ALWAYS masking a reachable deny (worker pre-creates
  *      the mountpoint so the empty mask always binds).
  *  (c) 0755/0644 masks were themselves listable (`ls`/`cat` succeeded on the
- *      empty mask). Fixed with mode 000 → for a NON-root uid the access command
- *      fails; a root uid (CAP_DAC_OVERRIDE) can still list, but the mask is empty
- *      so no real content leaks either way (emptiness is the guarantee).
+ *      empty mask). Fixed with mode 000 + dropping CAP_DAC_OVERRIDE in every
+ *      direct sandbox, so even namespace-root cannot traverse the mask.
  *
  * This runs the compiler exactly as the worker does: resolve symlinks, split
  * file- vs dir-shaped denies, mode-000 the empty sources, pre-create missing
@@ -122,6 +121,16 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
   // the measurements (root hides it; Node and Bun fail alike).
   afterAll(() => rmSandboxScratch(S));
 
+  it('host attachments cannot be remounted writable inside the sandbox', () => {
+    const bucket = join(S, 'botmux-home/data/host-attachments/cli_e2e');
+    const escaped = join(S, 'escaped-host-write');
+    mkdirSync(bucket, { recursive: true });
+    const { args } = build({});
+    const result = run(args, `mount -o remount,rw,bind ${JSON.stringify(bucket)} && ln -s ${JSON.stringify(bucket)} ${JSON.stringify(escaped)}`);
+    expect(result.status).not.toBe(0);
+    expect(existsSync(escaped)).toBe(false);
+  });
+
   it('readWrite: reads AND writes the project', () => {
     const { args } = build({});
     expect(run(args, `cat ${JSON.stringify(join(S, 'proj/readme.md'))}`).status).toBe(0);
@@ -132,6 +141,20 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     const { args } = build({});
     expect(run(args, `cat ${JSON.stringify(join(S, 'ref/doc.md'))}`).status).toBe(0);
     expect(run(args, `echo x > ${JSON.stringify(join(S, 'ref/hack'))}`).status).not.toBe(0);
+  });
+
+  it('keeps document delivery evidence private and immutable under a broad data grant', () => {
+    const data = join(S, 'botmux-home/data');
+    const root = join(data, 'lark-document-delivery-v1');
+    const record = join(root, 'request.json');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(record, 'HOST-CREATION-PROVENANCE');
+    const { args } = build({ readWrite: [data, join(root, 'nested')] });
+    expect(run(args, `cat ${JSON.stringify(record)}`).out).not.toContain('HOST-CREATION-PROVENANCE');
+    expect(run(args, `echo forged > ${JSON.stringify(record)}`).status).not.toBe(0);
+    expect(run(args, `mkdir -p ${JSON.stringify(join(root, 'nested'))}`).status).not.toBe(0);
+    expect(readFileSync(record, 'utf8')).toBe('HOST-CREATION-PROVENANCE');
+    expect(run(args, `echo ordinary > ${JSON.stringify(join(data, 'ordinary.txt'))}`).status).toBe(0);
   });
 
   it('per-session ready-signal trail: OWN file is writable at the kernel level, a sibling trail is not', () => {
@@ -245,24 +268,18 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     expect(out).toContain('LIVE-V1');
   });
 
-  it('deny DIR (existing): real content unreadable, and mask empty/unlistable for non-root (root may list but sees nothing real)', () => {
+  it('deny DIR (existing): real content unreadable, and the empty mask is unlistable after capabilities are dropped', () => {
     const dir = join(S, 'proj/secrets');
     const { args } = build({ deny: [dir] });
     const read = run(args, `cat ${JSON.stringify(join(dir, 'key.txt'))}`);
     expect(read.status).not.toBe(0);
     expect(read.out).not.toContain('TOPSECRET');
-    // The mask is a mode-000 empty tmpfs. For a NON-root uid the kernel's DAC check
-    // makes `ls` itself fail; but root bypasses DAC (CAP_DAC_OVERRIDE) and can still
-    // traverse a 000 dir — and the sandboxed process here is root (no uid drop). The
-    // real guarantee in BOTH cases is that no real entry leaks: the mask replaced the
-    // host dir with an empty one, so key.txt must be absent regardless of ls status.
+    // The mask is a mode-000 empty directory. Every direct sandbox drops ALL
+    // capabilities (including CAP_DAC_OVERRIDE), so root can no longer traverse
+    // it either. Independently of ls status, no real entry may ever be visible.
     const ls = run(args, `ls -A ${JSON.stringify(dir)}`);
-    if (process.getuid?.() === 0) {
-      expect(ls.status).toBe(0);            // root traverses the 000 mask…
-      expect(ls.out).not.toContain('key.txt'); // …but the mask is empty — no real content
-    } else {
-      expect(ls.status).not.toBe(0);        // non-root: DAC blocks listing the 000 dir
-    }
+    expect(ls.status).not.toBe(0);
+    expect(ls.out).not.toContain('key.txt');
   });
 
   it('deny DIR (existing): NOT writable — regression guard for the writable-tmpfs bug', () => {

@@ -37,7 +37,7 @@ function setup(withCred: boolean, served = true) {
   return { root, dataDir, outbox };
 }
 
-function run(args: string[], s: { root: string; dataDir: string; outbox: string }) {
+function run(args: string[], s: { root: string; dataDir: string; outbox: string; botsConfig?: string }, extraEnv: NodeJS.ProcessEnv = {}) {
   return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawnTsScript(CLI_PATH, args, {
       env: {
@@ -49,6 +49,8 @@ function run(args: string[], s: { root: string; dataDir: string; outbox: string 
         BOTMUX_LARK_APP_ID: APP,
         BOTMUX_CHAT_ID: 'oc_relay',
         BOTMUX_HOST_RELAY_AUTHORIZED: '',
+        ...(s.botsConfig ? { BOTS_CONFIG: s.botsConfig } : {}),
+        ...extraEnv,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -146,5 +148,43 @@ describe('history / quoted through the outbox when send-cred is withheld', () =>
       expect(host.request()).toBeUndefined();
       expect(existsSync(s.outbox)).toBe(true);
     } finally { host.stop(); }
+  }, 60_000);
+
+  // A hosted sandbox leaves a `larkHosted:true` descriptor behind; after the bot
+  // switches back to a readable direct live config, that stale descriptor must
+  // not force history/quoted onto the relay or reject them before live resolves.
+  function setupStaleHostedSwitchedDirect() {
+    const s = setup(true);
+    const botsConfig = join(s.root, 'bots.json');
+    writeFileSync(botsConfig, JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'live-direct-secret', cliId: 'claude-code',
+    }]));
+    // Overwrite the direct cred from setup() with a stale hosted descriptor.
+    writeFileSync(join(s.dataDir, '..', 'bots', APP, 'send-cred.json'), JSON.stringify({
+      larkAppId: APP, larkHosted: true, brand: 'feishu',
+    }));
+    return { ...s, botsConfig };
+  }
+
+  it.each([
+    ['history', ['history', '--limit', '7']],
+    ['quoted', ['quoted', 'om_quoted1']],
+  ])('stale hosted descriptor after switch to direct keeps %s on the direct path', async (_name, args) => {
+    const s = setupStaleHostedSwitchedDirect();
+    const host = mockHost(s.outbox, { code: 0, stdout: `HOST-${_name.toUpperCase()}`, stderr: '' });
+    try {
+      const res = await run(args, s, { BOTMUX_LARK_HOSTED: '' });
+      expect(res.stdout).not.toBe(`HOST-${_name.toUpperCase()}`);
+      expect(host.request()).toBeUndefined();
+    } finally { host.stop(); }
+  }, 60_000);
+
+  it.each([
+    ['history', ['history', '--session-id', 'missing-session', '--limit', '1']],
+    ['quoted', ['quoted', 'om_quoted1']],
+  ])('stale hosted descriptor with no relay does not reject %s as hosted before live resolves', async (_name, args) => {
+    const s = setupStaleHostedSwitchedDirect();
+    const res = await run(args, s, { BOTMUX_SEND_RELAY: '', BOTMUX_LARK_HOSTED: '' });
+    expect(`${res.stdout}\n${res.stderr}`).not.toContain('托管凭据不可用');
   }, 60_000);
 });

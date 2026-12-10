@@ -33,7 +33,7 @@ import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
+import { isHookPermissionAsk, isPermissionApprovalAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
 import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
@@ -120,20 +120,20 @@ let dispatcher: AskCardDispatcher | null = null;
 /** The row predicate and the event payload deliberately use the same pending-set
  *  derivation. Never toggle the boolean per ask: two permission cards can overlap
  *  on one session, so settling one must not clear the other's needs-you signal. */
-function hasPendingHookPermissionAsk(larkAppId: string, sessionId: string): boolean {
+function hasPendingPermissionApprovalAsk(larkAppId: string, sessionId: string): boolean {
   return listPendingAsks().some(ask =>
-    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isHookPermissionAsk(ask));
+    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isPermissionApprovalAsk(ask));
 }
 
 /** Publish only at a permission ask's actual pending-state edges. The bus catches
  *  subscriber failures, so dashboard delivery cannot interrupt broker settlement. */
 function publishPermissionPromptActive(ask: InternalPending): void {
-  if (!isHookPermissionAsk(ask)) return;
+  if (!isPermissionApprovalAsk(ask)) return;
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
       sessionId: ask.sessionId,
-      patch: { permissionPromptActive: hasPendingHookPermissionAsk(ask.larkAppId, ask.sessionId) },
+      patch: { permissionPromptActive: hasPendingPermissionApprovalAsk(ask.larkAppId, ask.sessionId) },
     },
   });
 }
@@ -280,6 +280,8 @@ export function answerNativeGatewayAsk(input: {
   questionIndex?: number;
   key?: string;
   text?: string;
+  /** `choose`: the whole answer, submitted as it is (never the draft). */
+  selections?: ReadonlyArray<ReadonlyArray<string>>;
   confirmEmpty?: boolean;
 }): AskClickOutcome {
   if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
@@ -291,12 +293,18 @@ export function answerNativeGatewayAsk(input: {
   if (target && isHookPermissionAsk(target)) {
     if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
     if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+    if (input.action === 'choose' && input.selections?.some(keys => keys.includes(PERMISSION_ALLOW_ALWAYS_KEY))) return 'unauthorized';
   }
   if (input.action === 'toggle') {
     return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
   }
   if (input.action === 'submit') {
     return submitAskWith({ askId, nonce, by, confirmEmpty: input.confirmEmpty }, authority);
+  }
+  if (input.action === 'choose') {
+    // Without a whole answer there is nothing to submit: the draft is never a fallback here.
+    if (!input.selections) return 'stale';
+    return submitAskWith({ askId, nonce, by, selections: input.selections, confirmEmpty: input.confirmEmpty }, authority);
   }
   const ask = pending.get(askId);
   // A text answer carries no nonce of its own downstream; bind it to this ask

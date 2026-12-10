@@ -36,6 +36,44 @@ function ownerRequest() {
   };
 }
 
+describe('trigger environment overrides at the Dashboard edge', () => {
+  const env = { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' };
+
+  async function post({ allowed = true, overrides = env as unknown } = {}) {
+    const body = request();
+    body.target = { kind: 'turn', botId: 'app1' };
+    body.options = { asyncReturnSessionId: true, env: overrides as Record<string, string> };
+    const req = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage;
+    const writeHead = vi.fn();
+    const end = vi.fn();
+    const proxyToDaemon = vi.fn<Parameters<typeof handleDashboardTriggerApi>[2]['proxyToDaemon']>(async () => Response.json({ ok: true }));
+    await handleDashboardTriggerApi(req, { writeHead, end } as unknown as ServerResponse, { proxyToDaemon }, allowed);
+    return { status: writeHead.mock.calls[0]?.[0], body: JSON.parse(end.mock.calls[0]?.[0]), proxyToDaemon };
+  }
+
+  it('forwards a validated map from the trigger API to the existing host IPC route', async () => {
+    const result = await post();
+    expect(result).toMatchObject({ status: 200, body: { ok: true } });
+    expect(result.proxyToDaemon).toHaveBeenCalledTimes(1);
+    const [botId, path, init] = result.proxyToDaemon.mock.calls[0]!;
+    expect([botId, path]).toEqual(['app1', '/api/trigger/host']);
+    expect(JSON.parse(String(init.body)).options.env).toEqual(env);
+    expect(JSON.stringify(vi.mocked(appendTriggerLog).mock.calls)).not.toContain(env.PROVIDER_API_KEY);
+  });
+
+  it('refuses unauthorized callers and invalid maps', async () => {
+    for (const [input, status] of [
+      [{ allowed: false }, 403], [{ overrides: {} }, 400],
+      [{ overrides: { CODEX_HOME: '/invalid' } }, 400], [{ overrides: { 'invalid-name': 'x' } }, 400],
+      [{ overrides: { PROVIDER_REGION: false } }, 400],
+    ] as const) {
+      const result = await post(input);
+      expect(result.status).toBe(status);
+      expect(result.proxyToDaemon).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe('owner actor at the dashboard edge', () => {
   const token = 'fixture-admin-token';
   const gateInput = { method: 'POST', pathname: '/api/trigger', hasTokenParam: false, publicReadOnly: true, activeToken: token };
@@ -790,6 +828,16 @@ describe('dispatchTriggerRequest', () => {
     const res = await dispatchTriggerRequest(runAsRequest() as TriggerRequest, { proxyToDaemon });
     expect(res.status).toBe(503);
     expect(res.body).toMatchObject({ ok: false, errorCode: 'daemon_upgrade_required' });
+  });
+
+  it.each([{ chatScope: [] }, { chatScope: ['oc_one', 'oc_two'] }])('sends connector scope only on the trusted webhook IPC hop $chatScope', async ({ chatScope }) => {
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true }));
+    await dispatchTriggerRequest(request(), { proxyToDaemon }, undefined, { email: 'person@example.com', chatScope });
+    const [, path, init] = proxyToDaemon.mock.calls[0] as unknown as [string, string, RequestInit];
+    expect(path).toBe('/api/trigger/webhook-user');
+    expect(new Headers(init.headers).get('x-botmux-daemon-webhook-chat-scope')).toBe(JSON.stringify(chatScope));
+    expect(JSON.parse(String(init.body)).envelope).toEqual(request().envelope);
+    expect(JSON.parse(String(init.body)).runAs).toBe('person@example.com');
   });
 
   it('reports an unsupported verified webhook route without retrying anonymously', async () => {

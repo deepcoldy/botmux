@@ -70,6 +70,15 @@ function sandboxPathsSnapshot(
   return Object.keys(out).length ? out : undefined;
 }
 
+export function workflowLarkSecretById(
+  bots: readonly Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport'>[],
+): Map<string, string | undefined> {
+  return new Map(bots.map(bot => [
+    bot.larkAppId,
+    bot.larkTransport?.mode === 'hosted' ? undefined : bot.larkAppSecret,
+  ]));
+}
+
 /** BotConfig → BotSnapshot (the runtime-frozen, secret-free per-node identity). */
 export function botToSnapshot(bot: BotConfig, workingDirOverride?: string): BotSnapshot {
   if (bot.codexProfile) throw new Error('Codex profile is not supported by v3 workflow; choose a Bot without a profile');
@@ -89,6 +98,7 @@ export function botToSnapshot(bot: BotConfig, workingDirOverride?: string): BotS
   return {
     ...(instance.cliInstanceBinding ? { cliInstanceBinding: instance.cliInstanceBinding, cliRuntime: instance.cliRuntime } : {}),
     larkAppId: bot.larkAppId,
+    ...(bot.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
     ...(bot.envPolicy ? { envPolicy: normalizeEnvPolicy(bot.envPolicy) } : {}),
     cliId: bot.cliId,
     ...((instance.cliPathOverride ?? bot.cliPathOverride) ? { cliPathOverride: instance.cliPathOverride ?? bot.cliPathOverride } : {}),
@@ -174,6 +184,7 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
   }
   const allowed = new Set([
     'larkAppId',
+    'larkHosted',
     'cliInstanceBinding',
     'cliRuntime',
     'cliId',
@@ -204,6 +215,9 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
     }
     const obj = value as Record<string, unknown>;
     if (obj.envPolicy !== undefined) normalizeEnvPolicy(obj.envPolicy);
+    if (obj.larkHosted !== undefined && obj.larkHosted !== true) {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].larkHosted must be true when present`);
+    }
     if (obj.sandboxWithholdBotSecret !== undefined && obj.sandboxWithholdBotSecret !== true) {
       throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].sandboxWithholdBotSecret must be true when present`);
     }
@@ -338,6 +352,7 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
       ...(obj.cliInstanceBinding ? { cliInstanceBinding: obj.cliInstanceBinding as SessionCliInstanceBindingV1,
         cliRuntime: obj.cliRuntime as BotSnapshot['cliRuntime'] } : {}),
       larkAppId: obj.larkAppId,
+      ...(obj.larkHosted === true ? { larkHosted: true as const } : {}),
       ...(obj.envPolicy ? { envPolicy: normalizeEnvPolicy(obj.envPolicy) } : {}),
       cliId: obj.cliId as BotSnapshot['cliId'],
       ...(obj.cliPathOverride !== undefined ? { cliPathOverride: obj.cliPathOverride as string } : {}),

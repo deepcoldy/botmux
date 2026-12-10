@@ -124,6 +124,8 @@ import {
 } from '../src/core/idle-worker-sweeper.js';
 import { botLocale, t as tr } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { sessionWaiting } from '../src/core/session-waiting.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
 
 const now = Date.UTC(2026, 10, 7, 12, 30, 0);
 const WAKE_TURN = 'om_wake_message_0001';
@@ -216,6 +218,32 @@ describe('a session whose CLI has not taken its message yet', () => {
     expect(sweepIdleWorkers(sessions, {})).toEqual([{ sessionId: 'woken', reason: 'live_worker_cap' }]);
     expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
     expect(woken.worker).toBe(null);
+  });
+
+  it('publishes an idle input backlog as a visible wait and clears both projections on drain', () => {
+    const { worker, woken } = overCapWithOnlyTheWokenSessionIdle();
+
+    worker.emit('message', { type: 'cli_input_backlog', pending: true });
+
+    expect(sessionWaiting(woken, now)).toMatchObject({ reason: 'cli_input' });
+    expect(dashboardEventBus.publish).toHaveBeenLastCalledWith({
+      type: 'session.update',
+      body: {
+        sessionId: woken.session.sessionId,
+        patch: { waiting: expect.objectContaining({ reason: 'cli_input' }), inputPending: true },
+      },
+    });
+
+    worker.emit('message', { type: 'cli_input_backlog', pending: false });
+
+    expect(sessionWaiting(woken, now + 1000)).toBeUndefined();
+    expect(dashboardEventBus.publish).toHaveBeenLastCalledWith({
+      type: 'session.update',
+      body: {
+        sessionId: woken.session.sessionId,
+        patch: { waiting: null, inputPending: false },
+      },
+    });
   });
 
   it('is re-checked right before the kill: a report landing during the async sweep saves it', async () => {

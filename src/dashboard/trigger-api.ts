@@ -1,5 +1,6 @@
+import { type VerifiedWebhookUser } from '../platform/webhook-user.js';
 import { requiresTemplateProtocol } from '../core/agent-template-selector.js';
-import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { webhookCredentialProofHeader, webhookChatScopeHeader } from '../platform/webhook-user.js';
 import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -113,7 +114,7 @@ export async function dispatchTriggerRequest(
   body: TriggerRequest,
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
-  webhookUser?: { email: string; credentialProof?: string },
+  webhookUser?: VerifiedWebhookUser,
   connectorAgent?: ConnectorAgent,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
@@ -128,7 +129,8 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined;
+  const hasEnv = body.options?.env !== undefined;
+  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv;
   const ownerUnion = body.actorUnionId !== undefined;
   let daemonPath = '/api/trigger';
   if (webhookUser) daemonPath = '/api/trigger/webhook-user';
@@ -144,6 +146,7 @@ export async function dispatchTriggerRequest(
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        ...(webhookUser?.chatScope !== undefined ? { [webhookChatScopeHeader]: JSON.stringify(webhookUser.chatScope) } : {}),
         ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
       },
       // Connector configuration travels outside the public request and its durable retry hash.
@@ -154,7 +157,7 @@ export async function dispatchTriggerRequest(
       ok: false,
       triggerId: newTriggerId(),
       errorCode: 'daemon_offline',
-      error: error?.message ?? 'target daemon is unavailable',
+      error: hasEnv ? 'target daemon is unavailable' : error?.message ?? 'target daemon is unavailable',
     }), { status: 502, headers: { 'content-type': 'application/json' } });
   }
   const text = await upstream.text();
@@ -238,7 +241,7 @@ export async function handleDashboardTriggerApi(
   if (!allowOwnerActor && (hasTriggerIdentityClaim(raw) || hasTriggerHostOption(raw))) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope' });
   }
-  const valid = validateTriggerRequest(raw);
+  const valid = validateTriggerRequest(raw, false, allowOwnerActor);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
 
   const body = valid.request;

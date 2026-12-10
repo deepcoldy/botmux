@@ -3,6 +3,7 @@
  * state document (state.json; the Dashboard reads the same shape), host control
  * results and the live policy snapshot.
  */
+import type { WecomLocalAttachment } from '../media.js';
 import type { NativeAskState } from '../native-ask.js';
 import type {
   NativeGatewayAskSnapshot,
@@ -35,12 +36,12 @@ export interface BridgeTransport {
   reply(message: WecomInboundMessage, text: string, options?: { streamId?: string; finish?: boolean }): Promise<void>;
   send(conversationId: string, text: string): Promise<void>;
   sendCard?(conversationId: string, card: WecomTemplateCard): Promise<void>;
-  updateCard?(event: WecomCardEvent, card: WecomTemplateCard): Promise<void>;
+  updateCard?(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
 }
 
 export interface WecomCore {
   asks?(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;
-  answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string }>;
+  answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }>;
   trigger(request: TriggerRequest): Promise<TriggerResponse>;
   result(sessionId: string, triggerId: string): Promise<TriggerResponse>;
   interrupt(sessionId: string, triggerId: string): Promise<void>;
@@ -61,6 +62,9 @@ export interface Task {
   triggerId?: string;
   /** Frozen before dispatch: retries must never change fresh/continuation semantics. */
   request: TriggerRequest;
+  /** The message's images and files, downloaded at admission (gateway/media.ts).
+   *  Kept so a new-session rebuild (bridge/tick.ts) lists the same files. */
+  attachments?: WecomLocalAttachment[];
   /**
    * The quota-limit hand-over this task was moved to: the peer connection and
    * the turn it runs there. Peer trust is judged again at every step; a record

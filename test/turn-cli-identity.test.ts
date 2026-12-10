@@ -736,6 +736,8 @@ describe('target daemon consumes signed message authority', () => {
       botActorOwnerAuditLine,
       sameVerifiedBotActorOwner,
       hasConfiguredBotOwnerAttestation,
+      // Direct-mode identity fixtures have no hosted turn source to bind.
+      bindHostedTurnSource: () => {},
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
       + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);

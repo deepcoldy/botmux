@@ -1,3 +1,5 @@
+import { validTriggerEnv } from './trigger-env.js';
+
 /** Connector kinds a Trigger request may arrive from. This runtime list is
  *  the single source of truth: TriggerSourceType is derived from it,
  *  validateTriggerRequest rejects every other string, and the turn-origin
@@ -112,6 +114,14 @@ export interface TriggerRequest {
      * The wire name predates the native gateway naming and is kept: the gateway
      * persists each frozen request in its state file and replays it on retry. */
     connectorWorkingDirectory?: string;
+    /** A native gateway declares that it shows this turn's `botmux ask` cards
+     * (it polls the turn's native gateway asks). Without it, an ask from the
+     * turn on a native gateway core fails at once as unsupported instead of
+     * waiting for a card nobody shows (a DingTalk gateway, a turn handed over
+     * from another WeCom bot). Not authenticated, like the rest of core-only
+     * `/api/trigger`: it grants nothing — answering an ask still takes the
+     * gateway's credential. Turn-local. */
+    nativeGatewayShowsAsks?: true;
     /** Permit explicit botmux send for messages authorized by this request in the
      * existing real group. The caller determines message content and timing.
      * Final output still returns to the caller. Defaults to false; turn-local.
@@ -161,6 +171,8 @@ export interface TriggerRequest {
      *  only from trusted-host callers, never on the unauthenticated core-only
      *  loopback route. */
     workingDir?: string;
+    /** Environment overrides for a local harness launch submitted by a trusted host. */
+    env?: Record<string, string>;
   };
 }
 
@@ -168,6 +180,8 @@ export type TriggerErrorCode =
   | 'bad_json'
   | 'bad_request'
   | 'actor_not_allowed'
+  | 'trigger_env_not_allowed'
+  | 'trigger_env_mismatch'
   | 'working_dir_not_allowed'
   | 'run_as_not_allowed'
   | 'run_as_unresolved'
@@ -315,7 +329,7 @@ export function hasTriggerHostOption(raw: unknown): boolean {
   return Object.hasOwn(raw.options, 'workingDir') && raw.options.workingDir !== undefined;
 }
 
-export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
+export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, allowEnv = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };
   }
@@ -378,6 +392,12 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
     return { ok: false, status: 400, body: { ok: false, errorCode: 'target_required', error: 'target.kind must be turn or workflow' } };
   }
   const options = isRecord(raw.options) ? raw.options : {};
+  if (options.env !== undefined) {
+    if (!allowEnv) return { ok: false, status: 403, body: { ok: false, errorCode: 'trigger_env_not_allowed' } };
+    if (!validTriggerEnv(options.env)) {
+      return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'options.env must be a non-empty map of permitted environment names to strings' } };
+    }
+  }
   // Strict boolean typing for the mode/gate flags. The validator derives these
   // with `=== true` but triggerSessionTurn consumes some with truthiness; a
   // non-boolean (e.g. "false" / 1) would pass a scope gate here yet take a

@@ -4,6 +4,19 @@ import type { IncomingHttpHeaders } from 'node:http';
 export const userWebhookPrefix = '/__botmux/webhook-user/v1';
 export const webhookAssertionHeader = 'x-botmux-daemon-webhook-identity';
 export const webhookCredentialProofHeader = 'x-botmux-daemon-webhook-tool-proof';
+export const webhookChatScopeHeader = 'x-botmux-daemon-webhook-chat-scope';
+
+export interface VerifiedWebhookUser {
+  email: string;
+  credentialProof?: string;
+  /** Empty means the connector permits any chat; absent is a legacy caller. */
+  chatScope?: string[];
+}
+
+export function isWebhookChatScope(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(chat => typeof chat === 'string' && chat.length > 0);
+}
+
 const protectedHeader = Buffer.from('{"alg":"EdDSA","typ":"botmux-webhook+jwt"}').toString('base64url');
 const routingHeaders = [
   'authorization', 'x-botmux-token', 'x-botmux-chat-id', 'x-botmux-session-id', 'x-botmux-root-message-id',

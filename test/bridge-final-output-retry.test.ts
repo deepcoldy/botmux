@@ -36,6 +36,12 @@ import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
+import {
+  decideFailureDispatcherMention,
+  recordFailureDispatcherMention,
+  FAILURE_DISPATCHER_MENTION_COOLDOWN_MS,
+  type FailureDispatcherMentionInput,
+} from '../src/core/failure-notice-dispatcher-mention.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
 const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
@@ -1062,19 +1068,22 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const durable = vi.fn(async () => ({ kind: 'delivered' as const, messageId: 'om_durable' }));
     setDurableBridgeFinalOutputHandler(durable);
     const ds = makeDs();
+    const turnId = 'om_ordinary_durable';
+    ds.managedTurnOrigin = { turnId, capability: 'ordinary-capability', preexistingProcessIdentities: [] };
     const onComplete = vi.fn();
 
-    deliver(ds, finalOutputMsg(), 'tag', 0, onComplete, () => true,
+    deliver(ds, { ...finalOutputMsg(), turnId }, 'tag', 0, onComplete, () => true,
       { mode: 'thread', rootMessageId: 'om_root' });
     await vi.advanceTimersByTimeAsync(10);
 
     expect(durable).toHaveBeenCalledWith(expect.objectContaining({
       daemonSession: ds,
-      turnId: 'turn-1',
+      turnId,
       providerUuid: expect.stringMatching(/^bf_/),
       target: { kind: 'reply', messageId: 'om_root', replyInThread: true },
       msgType: 'interactive',
     }));
+    expect(durable.mock.calls[0][0]).not.toHaveProperty('frozenScheduledTurnId');
     expect(sessionReply).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_durable'));
   });
@@ -1725,6 +1734,282 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const sent = String(sessionReply.mock.calls[0][1]);
     expect(sent).not.toContain('ou_admin_human');
     expect(sent).toContain('<at id=ou_session_owner></at>');
+  });
+
+  describe('failure notice wakes the dispatching bot', () => {
+    // A bot @-dispatched this turn. When it fails, the dispatcher only wakes on
+    // an @, so the failure card must address it (rate-limited per session).
+    const failedTurn = (turnId: string) => ({
+      ...finalOutputMsg(), turnId, lastUuid: `uuid-${turnId}`, content: '⚠️ 模型网关故障', turnFailed: true,
+    });
+    const seedRequester = (ds: DaemonSession, turnId: string, openId: string, isBot: boolean) => {
+      ds.session.replyTargets = { ...(ds.session.replyTargets ?? {}), [turnId]: {
+        updatedAt: new Date().toISOString(), rootMessageId: 'om_root', senderOpenId: openId,
+        participants: [{ openId, isBot }],
+      } };
+    };
+    const mentions = (card: unknown) => [...String(card).matchAll(/<at id=(ou_\w+)><\/at>/g)].map(m => m[1]);
+
+    beforeEach(async () => {
+      const { resetFailureDispatcherMentionsForTest } = await import('../src/core/failure-notice-dispatcher-mention.js');
+      resetFailureDispatcherMentionsForTest();
+      vi.mocked(getOwnerOpenId).mockReturnValue('ou_admin_human');
+    });
+
+    it('@mentions the dispatching bot alongside the admin', async () => {
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      seedRequester(ds, 'om_dispatch_1', 'ou_dispatcher_bot', true);
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, failedTurn('om_dispatch_1'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(mentions(card)).toEqual(expect.arrayContaining(['ou_dispatcher_bot', 'ou_admin_human']));
+      expectBodyOnlyMention(card, 'ou_dispatcher_bot');
+    });
+
+    it('does not @mention a human requester as a dispatcher', async () => {
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      seedRequester(ds, 'om_human_1', 'ou_human_requester', false);
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, failedTurn('om_human_1'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mentions(sessionReply.mock.calls[0][1])).not.toContain('ou_admin_human');
+      expect(mentions(sessionReply.mock.calls[0][1]).filter(id => id === 'ou_human_requester')).toHaveLength(1);
+    });
+
+    it('never @mentions the dispatcher on a successful final', async () => {
+      const sessionReply = vi.fn(async () => 'om_ok');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      seedRequester(ds, 'om_dispatch_ok', 'ou_dispatcher_bot', true);
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_dispatch_ok', lastUuid: 'uuid-ok' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mentions(sessionReply.mock.calls[0][1])).not.toContain('ou_dispatcher_bot');
+    });
+
+    it('@mentions the same dispatcher at most once per 30 minutes in one session', async () => {
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      for (const turnId of ['om_dispatch_a', 'om_dispatch_b']) {
+        seedRequester(ds, turnId, 'ou_dispatcher_bot', true);
+        deliver(ds, failedTurn(turnId), 'tag', 0);
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      seedRequester(ds, 'om_dispatch_c', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dispatch_c'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      const perCard = sessionReply.mock.calls.map(call => mentions(call[1]).includes('ou_dispatcher_bot'));
+      expect(perCard).toEqual([true, false, true]);
+      // The admin is still told about every failure.
+      expect(sessionReply.mock.calls.every(call => mentions(call[1]).includes('ou_admin_human'))).toBe(true);
+    });
+
+    it('a failure card that never got a message id does not consume the cooldown', async () => {
+      // Turn a's card is rejected on every attempt; turn b inside the same
+      // 30-minute window must still wake the dispatcher.
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[4] === 'om_dispatch_lost') throw new Error('lark 500');
+        return 'om_failed_notice';
+      });
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      seedRequester(ds, 'om_dispatch_lost', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dispatch_lost'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const lostCalls = sessionReply.mock.calls.length;
+      expect(lostCalls).toBeGreaterThan(0);
+
+      seedRequester(ds, 'om_dispatch_next', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dispatch_next'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const next = sessionReply.mock.calls.slice(lostCalls).find(call => call[4] === 'om_dispatch_next');
+      expect(next).toBeDefined();
+      expect(mentions(next![1])).toContain('ou_dispatcher_bot');
+    });
+
+    it('serializes overlapping failed turns so only the first card wakes the dispatcher', async () => {
+      const pending: Array<{ turnId: string; card: string; resolve: (messageId: string) => void }> = [];
+      const sessionReply = vi.fn(async (...args: unknown[]) => await new Promise<string>(resolve => {
+        pending.push({ turnId: String(args[4]), card: String(args[1]), resolve });
+      }));
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_setupWorkerHandlers: setup } = await import('../src/core/worker-pool.js') as any;
+      setup(ds, ds.worker);
+      seedRequester(ds, 'om_overlap_a', 'ou_dispatcher_bot', true);
+      seedRequester(ds, 'om_overlap_b', 'ou_dispatcher_bot', true);
+
+      ds.worker!.emit('message', { ...failedTurn('om_overlap_a'), sessionId: ds.session.sessionId });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']);
+
+      // The second failure arrives while the first provider send is unresolved.
+      ds.worker!.emit('message', { ...failedTurn('om_overlap_b'), sessionId: ds.session.sessionId });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']);
+
+      pending[0]!.resolve('om_overlap_a_sent');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a', 'om_overlap_b']);
+      expect(mentions(pending[0]!.card)).toContain('ou_dispatcher_bot');
+      expect(mentions(pending[1]!.card)).not.toContain('ou_dispatcher_bot');
+      expect(mentions(pending[1]!.card)).toContain('ou_admin_human');
+      pending[1]!.resolve('om_overlap_b_sent');
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    it('releases dispatcher ownership after terminal failure so a waiting turn can still wake', async () => {
+      let rejectFirst!: (error: Error) => void;
+      let firstAttempt = true;
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[4] === 'om_overlap_lost') {
+          if (firstAttempt) {
+            firstAttempt = false;
+            return new Promise<string>((_resolve, reject) => { rejectFirst = reject; });
+          }
+          throw new Error('lark 500');
+        }
+        return 'om_waiting_sent';
+      });
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      const lostComplete = vi.fn();
+      seedRequester(ds, 'om_overlap_lost', 'ou_dispatcher_bot', true);
+      seedRequester(ds, 'om_overlap_waiting', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_overlap_lost'), 'tag', 0, lostComplete);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(sessionReply).toHaveBeenCalledOnce();
+
+      deliver(ds, failedTurn('om_overlap_waiting'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(sessionReply.mock.calls.some(call => call[4] === 'om_overlap_waiting')).toBe(false);
+
+      rejectFirst(new Error('lark 500'));
+      await vi.advanceTimersByTimeAsync(60_000);
+      const lostCalls = sessionReply.mock.calls.filter(call => call[4] === 'om_overlap_lost');
+      expect(lostCalls).toHaveLength(3);
+      // Retries of the original turn keep its ownership and original wakeup.
+      expect(lostCalls.every(call => mentions(call[1]).includes('ou_dispatcher_bot'))).toBe(true);
+      expect(lostComplete).toHaveBeenCalledExactlyOnceWith(false);
+      const waiting = sessionReply.mock.calls.find(call => call[4] === 'om_overlap_waiting');
+      expect(waiting).toBeDefined();
+      expect(mentions(waiting![1])).toContain('ou_dispatcher_bot');
+    });
+
+    it('does not @mention the dispatcher inside a signed dispatch-report topic', async () => {
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+      const { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } = await import('../src/core/dispatch-report-binding.js');
+      const reportBinding = createDispatchReportBinding(loadOrCreateDispatchReportBindingSecret(config.session.dataDir), {
+        dispatchRoot: 'om_root', targetLarkAppId: 'cli_orchestrator', targetSessionId: 'session-orchestrator',
+        targetChatId: 'oc_orchestrator', targetScope: 'chat', sourceName: 'review', issuedAt: new Date().toISOString(),
+      });
+      writeFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), JSON.stringify({ om_root: { reportBinding } }));
+      try {
+        const sessionReply = vi.fn(async () => 'om_failed_notice');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        seedRequester(ds, 'om_dispatch_bound', 'ou_dispatcher_bot', true);
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        deliver(ds, failedTurn('om_dispatch_bound'), 'tag', 0);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(sessionReply).toHaveBeenCalledOnce();
+        expect(mentions(sessionReply.mock.calls[0][1])).not.toContain('ou_dispatcher_bot');
+        expect(mentions(sessionReply.mock.calls[0][1])).toContain('ou_admin_human');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+    it('dedupes the admin fallback when it targets the dispatching bot and never bypasses cooldown', async () => {
+      vi.mocked(getOwnerOpenId).mockReturnValue('ou_dispatcher_bot');
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      seedRequester(ds, 'om_dedup_1', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dedup_1'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const card1 = String(sessionReply.mock.calls[0][1]);
+      expect(mentions(card1).filter(id => id === 'ou_dispatcher_bot')).toHaveLength(1);
+      seedRequester(ds, 'om_dedup_2', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dedup_2'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const card2 = String(sessionReply.mock.calls[1][1]);
+      expect(mentions(card2)).not.toContain('ou_dispatcher_bot');
+    });
+
+    const pureInput = (over: Partial<FailureDispatcherMentionInput> = {}): FailureDispatcherMentionInput => ({
+      turnFailed: true,
+      managedReceiver: false,
+      reportInsteadOfAt: false,
+      dispatchReportBound: false,
+      requesterOpenId: 'ou_dispatcher',
+      requesterEvidence: 'bot',
+      selfBotOpenId: 'ou_self',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      nowMs: 1_000_000,
+      ...over,
+    });
+
+    it('pure decision rejects every non-wake condition and only accepts an ou_ bot id', () => {
+      expect(decideFailureDispatcherMention(pureInput({ turnFailed: false }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ managedReceiver: true }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ reportInsteadOfAt: true }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ dispatchReportBound: true }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterEvidence: 'human' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterEvidence: 'unknown' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterOpenId: undefined }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterOpenId: 'on_unionid_xyz' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterOpenId: 'ou_self', selfBotOpenId: 'ou_self' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput())).toBe('ou_dispatcher');
+    });
+
+    it('pure cooldown reuses the id for the same turn, suppresses other turns, expires at the boundary', () => {
+      const t0 = 1_000_000;
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0, turnId: 'A' }))).toBe('ou_dispatcher');
+      recordFailureDispatcherMention('sess-1', 'ou_dispatcher', 'A', t0);
+      // Same-turn delivery retry reuses the id; the record does not refresh the window.
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0 + 5_000, turnId: 'A' }))).toBe('ou_dispatcher');
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0 + 1_000, turnId: 'B' }))).toBeUndefined();
+      // A duplicate registration for the same turn (redelivery) must not push the window forward.
+      recordFailureDispatcherMention('sess-1', 'ou_dispatcher', 'A', t0 + 100_000);
+      // Strict `<` window measured from the FIRST record: at exactly the cooldown length it expires.
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0 + FAILURE_DISPATCHER_MENTION_COOLDOWN_MS, turnId: 'B' }))).toBe('ou_dispatcher');
+    });
+
+    it('pure cooldown keys are isolated by session and open id and expired entries are pruned', () => {
+      recordFailureDispatcherMention('sess-1', 'ou_a', 'A', 0);
+      recordFailureDispatcherMention('sess-1', 'ou_b', 'A', 0);
+      expect(decideFailureDispatcherMention(pureInput({ sessionId: 'sess-2', requesterOpenId: 'ou_a', nowMs: 1_000, turnId: 'B' }))).toBe('ou_a');
+      expect(decideFailureDispatcherMention(pureInput({ sessionId: 'sess-1', requesterOpenId: 'ou_b', nowMs: 1_000, turnId: 'B' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ sessionId: 'sess-1', requesterOpenId: 'ou_a', nowMs: 1_000, turnId: 'B' }))).toBeUndefined();
+      recordFailureDispatcherMention('sess-1', 'ou_c', 'C', FAILURE_DISPATCHER_MENTION_COOLDOWN_MS + 1);
+      expect(decideFailureDispatcherMention(pureInput({
+        sessionId: 'sess-1', requesterOpenId: 'ou_a',
+        nowMs: FAILURE_DISPATCHER_MENTION_COOLDOWN_MS + 2, turnId: 'D',
+      }))).toBe('ou_a');
+    });
   });
 
   it('ordinary (non-failed) final_output never adds the admin fallback mention', async () => {
@@ -5081,6 +5366,58 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }
 
     const ats = (card: string) => [...card.matchAll(/<at id=([^>]+)><\/at>/g)].map(m => m[1]);
+
+    it.each([false, true])(
+      'keeps the initiating peer bot @ on an ordinary om_* reply (managed origin retained=%s)',
+      async retained => {
+        const turnId = 'om_peer_review_turn';
+        const ds = zeroPromptDs({ openId: 'ou_peer_bot', isBot: true });
+        ds.session.turnReplyContexts = { [turnId]: ds.session.turnReplyContexts!['turn-1'] };
+        if (retained) {
+          ds.managedTurnOrigin = { turnId, capability: 'ordinary-turn-capability', preexistingProcessIdentities: [] };
+        }
+
+        const { card, onZeroPromptFinal } = await deliver(ds, '复审完成，请继续。', { turnId });
+
+        expect(ats(card)).toEqual(['ou_peer_bot']);
+        expect(card).toContain('<at id=ou_peer_bot></at> 复审完成，请继续。');
+        expect(onZeroPromptFinal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('keeps the ordinary peer bot @ across a retry after the live origin is revoked', async () => {
+      const turnId = 'om_peer_retry_turn';
+      const sessionReply = vi.fn()
+        .mockRejectedValueOnce(new Error('transient'))
+        .mockResolvedValueOnce('om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = zeroPromptDs({ openId: 'ou_peer_bot', isBot: true });
+      ds.session.turnReplyContexts = { [turnId]: ds.session.turnReplyContexts!['turn-1'] };
+      ds.managedTurnOrigin = { turnId, capability: 'ordinary-turn-capability', preexistingProcessIdentities: [] };
+      const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+
+      __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), turnId, content: '复审完成，请继续。' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      ds.managedTurnOrigin = undefined;
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+      for (const call of sessionReply.mock.calls) {
+        expect(ats(String(call[1]))).toEqual(['ou_peer_bot']);
+      }
+    });
+
+    it.each([
+      'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000000',
+      'scheduled-fire-1',
+    ])('does not turn a genuine scheduled final into an ordinary zero-prompt reply: %s', async turnId => {
+      const replyTurnId = 'om_scheduled_anchor';
+      const ds = zeroPromptDs({ openId: 'ou_peer_bot', isBot: true });
+      ds.session.turnReplyContexts = { [replyTurnId]: ds.session.turnReplyContexts!['turn-1'] };
+      ds.managedTurnOrigin = { turnId, capability: 'scheduled-turn-capability', preexistingProcessIdentities: [] };
+      const { card } = await deliver(ds, '定时任务已完成。', { turnId, replyTurnId });
+      expect(ats(card)).toEqual([]);
+    });
 
     it('@s the named bot where it is written instead of the human who started the turn', async () => {
       seedPeerBots();

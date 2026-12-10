@@ -91,6 +91,8 @@ export type TurnTerminalCarrier = {
  *  in the ImAdapter implementation (e.g. Map<string, ImRenderState>
  *  inside LarkImAdapter), NOT on this type. */
 export interface DaemonSession {
+  /** In-memory environment overrides supplied by the authenticated trigger client. */
+  triggerEnv?: Record<string, string>;
   session: Session;
   /** Last session-tag sequence whose compact related-topic catalog was offered.
    * In-memory only: a daemon restart may show the catalog once more. */
@@ -747,6 +749,9 @@ export interface DaemonSession {
    * generation change: it grants no authority, it only lets the screenshot
    * fence reject a frame from an older attempt of the same turn. In-memory. */
   turnDispatchAttemptHighWater?: { turnId: string; dispatchAttempt: number };
+  /** Exact authenticated hosted interaction for each live turn. Opaque refs only;
+   * proof/grant material stays in HostedTurnProvenanceStore. In-memory only. */
+  hostedTurnSourceRefs?: Map<string, string>;
   lastScreenContent?: string;    // last screen_update content — used to freeze card at idle
   lastScreenStatus?: StreamStatus;  // last screen_update status
   /** 最近一次忙碌 screen_update 绑定的实际执行回合及其 worker 代际（内存态）。
@@ -1350,6 +1355,9 @@ export interface DaemonSession {
     terminalErrorCode?: string;
     /** Fresh virtual HTTP admission has deferred, and no worker owns the input yet. */
     awaitingWorkerAdmission?: true;
+    /** The native gateway that dispatched this turn shows its asks
+     *  (options.nativeGatewayShowsAsks). In memory only. */
+    nativeGatewayShowsAsks?: true;
     /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
     hostMemoryRejectedAt?: number;
     /** A deferred worker launch failure (marginal re-entry throw or refusal)
@@ -1437,6 +1445,25 @@ export interface DaemonSession {
   revokedManagedOriginCapabilities?: {
     workerGeneration: number;
     tokens: Set<string>;
+  };
+  /** Authenticated managed-origin publication/revoke order for one worker
+   * generation. The session-contract sequence is worker-wide, so the global
+   * publication high-water also fences delayed older turns. Per-execution
+   * publication/revoke evidence distinguishes a current revoke from an old-token
+   * revoke; eviction promotes that evidence into the global fail-closed fence. */
+  managedTurnOriginContractOrder?: {
+    workerGeneration: number;
+    highestSequence: number;
+    /** Latest publication observed for an execution before primary-flush
+     * admission, plus its newest proven live-revoke boundary. The global
+     * high-water preserves the ordering guarantee when this map evicts. */
+    publications: Map<string, { capability: string; sequence: number; revokedSequence?: number }>;
+    current?: {
+      capability: string;
+      turnId?: string;
+      dispatchAttempt?: number;
+      sequence: number;
+    };
   };
   /** Turns the worker typed behind the running turn (type-ahead), oldest
    *  first. Prompt-context claims evaluate them together with the managed

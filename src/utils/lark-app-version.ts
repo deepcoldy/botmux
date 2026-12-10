@@ -16,7 +16,11 @@
  * 退回「只列缺失权限」，绝不能因为这一步失败让授权结果变得更糟。
  */
 import { t, type Locale } from '../i18n/index.js';
-import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
+import { type Brand } from '../im/lark/lark-runtime-hosts.js';
+import {
+  createLarkRequestExecutor,
+  type LarkRequestTransportOptions,
+} from '../im/lark/hosted/request-executor.js';
 
 /** 公开 API `app_versions[].status`：0 未知、1 审核通过（已上线）、2 审核拒绝、3 审核中、4 未提交审核。 */
 export const APP_VERSION_STATUS_IN_REVIEW = 3;
@@ -85,28 +89,27 @@ export async function lookupAppVersionReview(
   appId: string,
   appSecret: string,
   brand: Brand,
-  opts: { signal?: AbortSignal; budgetMs?: number; openApiBaseUrl?: string } = {},
+  opts: { signal?: AbortSignal; budgetMs?: number; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
 ): Promise<AppVersionReviewLookup> {
   const budget = AbortSignal.timeout(opts.budgetMs ?? 5_000);
   const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
-  const openApi = larkHosts(brand, opts.openApiBaseUrl).openApi;
+  const executor = createLarkRequestExecutor({
+    appId, appSecret, brand,
+    openApiBaseUrl: opts.openApiBaseUrl,
+    larkTransport: opts.larkTransport,
+    hostedTransport: opts.hostedTransport,
+  }, { inheritRegisteredTransport: true });
   try {
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+    const prepared = await executor.prepare({ signal });
+    if (!prepared.ok) {
+      return { state: 'unknown', reason: `tenant_access_token code=${String(prepared.code ?? '?')}` };
+    }
+    const payload = await executor.requestJson({
+      path: `/open-apis/application/v6/applications/${encodeURIComponent(appId)}/app_versions`,
+      params: { lang: 'zh_cn', page_size: 1, order: 0 },
       signal,
     });
-    const tokenBody = asRecord(await tokenRes.json());
-    const tenantToken = nonEmptyString(tokenBody.tenant_access_token);
-    if (tokenBody.code !== 0 || !tenantToken) {
-      return { state: 'unknown', reason: `tenant_access_token code=${String(tokenBody.code ?? '?')}` };
-    }
-    const versionsRes = await fetch(
-      `${openApi}/open-apis/application/v6/applications/${encodeURIComponent(appId)}/app_versions?lang=zh_cn&page_size=1&order=0`,
-      { headers: { Authorization: `Bearer ${tenantToken}` }, signal },
-    );
-    return parseLatestAppVersionReview(await versionsRes.json());
+    return parseLatestAppVersionReview(payload);
   } catch (err) {
     return { state: 'unknown', reason: signal.aborted ? 'timeout' : (err instanceof Error ? err.message : String(err)) };
   }

@@ -57,13 +57,21 @@ describe('downloadResources — needLogin gating', () => {
     expect(attachments[0]).toMatchObject({ type: 'image', name: 'k.jpg' });
   });
 
-  it('saves into the per-appId bucket (attachments/<appId>/<messageId>/) for the read-isolation carve-out', async () => {
-    // Read isolation wholesale-denies attachments/ and re-allows only
-    // attachments/<own appId>/ — the storage layout must match the carve-out key.
+  it('saves host downloads into the read-only host-attachments/<appId>/<messageId>/ area', async () => {
+    // Host-written attachments must not share the CLI-writable bucket: that bucket
+    // can be swapped concurrently by a sandboxed CLI.
     (downloadMessageResource as any).mockResolvedValue(undefined);
     const { attachments } = await downloadResources('app', 'om_1', [img]);
-    expect(attachments[0].path).toMatch(/\/attachments\/app\/om_1\/k\.jpg$/);
-    expect((downloadMessageResource as any).mock.calls[0][4]).toMatch(/\/attachments\/app\/om_1\/k\.jpg$/);
+    expect(attachments[0].path).toMatch(/\/host-attachments\/app\/om_1\/k\.jpg$/);
+    expect((downloadMessageResource as any).mock.calls[0][4]).toMatch(/\/host-attachments\/app\/om_1\/k\.jpg$/);
+    expect((downloadMessageResource as any).mock.calls[0][6].withinRoot).toMatch(/\/host-attachments$/);
+  });
+
+  it('keeps quoted tool writes in the existing shared attachments bucket when explicitly requested', async () => {
+    (downloadMessageResource as any).mockResolvedValue(undefined);
+    const { attachments } = await downloadResources('app', 'om_quoted', [img], undefined, undefined, 'shared');
+    expect(attachments[0].path).toMatch(/\/attachments\/app\/om_quoted\/k\.jpg$/);
+    expect((downloadMessageResource as any).mock.calls[0][6].withinRoot).toMatch(/\/attachments$/);
   });
 
   it('soft-fails (no throw) on a path-unsafe appId — text still processes, no download attempted', async () => {
@@ -104,7 +112,7 @@ describe('video attachments and CLI media hints', () => {
     ], 'ou_sender');
     expect(needLogin).toBe(false);
     expect(attachments).toMatchObject([{ type: 'video', name: 'clip.mp4', resourceKey: 'video_body' }]);
-    expect(attachments[0].path).toMatch(/\/attachments\/app\/om_video\/clip\.mp4$/);
+    expect(attachments[0].path).toMatch(/\/host-attachments\/app\/om_video\/clip\.mp4$/);
     expect(vi.mocked(downloadMessageResource).mock.calls[0].slice(0, 4)).toEqual(['app', 'om_video', 'video_body', 'video']);
   });
 
@@ -141,13 +149,13 @@ describe('downloadResources: Lark file names stay inside the message directory',
       { type: 'file', key: 'file_k3', name: 'report.pdf' },
     ] as any);
     const paths = (downloadMessageResource as any).mock.calls.map((c: any[]) => c[4] as string);
-    expect(paths[0]).toMatch(/\/attachments\/app\/om_1\/botmux$/);
-    expect(paths[1]).toMatch(/\/attachments\/app\/om_1\/file_k2$/);
-    expect(paths[2]).toMatch(/\/attachments\/app\/om_1\/report\.pdf$/);
+    expect(paths[0]).toMatch(/\/host-attachments\/app\/om_1\/botmux$/);
+    expect(paths[1]).toMatch(/\/host-attachments\/app\/om_1\/file_k2$/);
+    expect(paths[2]).toMatch(/\/host-attachments\/app\/om_1\/report\.pdf$/);
     for (const p of paths) expect(p).not.toContain('..');
     // and the downloader is told which root the directory must resolve under
     for (const call of (downloadMessageResource as any).mock.calls) {
-      expect(call[6]).toMatchObject({ withinRoot: expect.stringMatching(/\/attachments$/) });
+      expect(call[6]).toMatchObject({ withinRoot: expect.stringMatching(/\/host-attachments$/) });
     }
   });
 });

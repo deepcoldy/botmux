@@ -62,10 +62,11 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
     let awaitingFirstPrompt = false;
     let apiOnlyForUpload = false;
     let larkAppIdForUpload = 'app';
-    let larkAppSecretForUpload = 'secret';
+    let larkAppSecretForUpload = deps.larkAppSecretForUpload ?? 'secret';
+    let larkHostedForUpload = deps.larkHostedForUpload === true;
     let larkBrandForUpload = 'feishu';
     // 与 src/worker.ts 的模块级上传身份变量保持一致：captureAndUpload 的上传
-    // 调用会把它作为第 5 参传给 uploadImageBuffer；源码切片求值时该自由变量
+    // 调用会把它作为第 6 参传给 uploadImageBuffer；源码切片求值时该自由变量
     // 必须在 harness 作用域内声明（测试默认 undefined，等价于未配置自定义基址）。
     // 注意：这里是 new Function 的原始 JS 函数字符串，不能写 TS 类型标注。
     let larkOpenApiBaseUrlForUpload;
@@ -104,6 +105,25 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
 afterEach(() => vi.useRealTimers());
 
 describe('worker screenshot upload hardening', () => {
+  it('uses host upload with an empty hosted app secret instead of skipping the frame', async () => {
+    const uploadImageBuffer = vi.fn(async () => 'img_hosted');
+    const send = vi.fn();
+    const harness = executeProductionCapture({
+      logScreenshotSkip: vi.fn(),
+      snapshotToPng: vi.fn(async () => ({ ansi: 'hosted-frame', png: Buffer.from('png'), content: 'hosted-frame' })),
+      backend: {}, renderCols: 80, renderRows: 24, renderer: null,
+      createHash: vi.fn(), clamp: vi.fn(), captureToPng: vi.fn(), uploadImageBuffer,
+      logError: vi.fn(), log: vi.fn(), projectedRuntimeScreenStatus: () => 'working', send,
+      classifyScreenUsageLimit: () => ({ status: 'working' }),
+      larkHostedForUpload: true, larkAppSecretForUpload: '',
+    });
+    await harness.captureAndUpload();
+    expect(uploadImageBuffer).toHaveBeenCalledOnce();
+    expect(uploadImageBuffer.mock.calls[0]?.[1]).toBe('');
+    expect(uploadImageBuffer.mock.calls[0]?.[5]).toBe(true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'screenshot_uploaded', imageKey: 'img_hosted' }));
+  });
+
   it('delivers an unchanged-pixel recovery edge once without continuously reuploading it', async () => {
     let usageLimitRecovery: 'antigravity-ready-composer' | undefined;
     const send = vi.fn();
@@ -762,6 +782,39 @@ describe('V3 capture await boundaries (sequence 8)', () => {
     expect(t.uploadImageBuffer).not.toHaveBeenCalled();
     expect(t.send).not.toHaveBeenCalled();
     expect(t.snapshotToPng).toHaveBeenCalledTimes(1);
+  });
+
+  it('fallback hash binds the renderer grid: identical text after a resize is a new frame', async () => {
+    // rawSnapshot() trims trailing spaces, so a grid resize that leaves the
+    // visible text unchanged still must not be deduped away. The pipe snapshot
+    // path already prefixes cols x rows; the long-lived renderer path must match.
+    const { createHash } = await import('node:crypto');
+    const send = vi.fn();
+    const uploadImageBuffer = vi.fn(async () => 'img_grid');
+    const term = { cols: 80, rows: 24, buffer: { active: { baseY: 0 } } };
+    const harness = executeProductionCapture({
+      logScreenshotSkip: vi.fn(),
+      snapshotToPng: vi.fn(async () => null),
+      backend: {}, renderCols: 80, renderRows: 24,
+      renderer: { xterm: term, rawSnapshot: () => 'same visible text' },
+      createHash, clamp: (v: number) => v,
+      captureToPng: vi.fn(async () => Buffer.from('png')),
+      uploadImageBuffer, logError: vi.fn(), log: vi.fn(),
+      projectedRuntimeScreenStatus: () => 'working', send,
+      classifyScreenUsageLimit: () => ({ status: 'working' }),
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+    });
+
+    await harness.captureAndUpload();
+    expect(uploadImageBuffer).toHaveBeenCalledTimes(1);
+    expect(harness.lastHash()).toContain('80x24:');
+
+    // A writable web resize syncs the headless renderer to the wider grid while
+    // the trimmed snapshot text is identical; the resized frame must upload.
+    term.cols = 211;
+    await harness.captureAndUpload();
+    expect(uploadImageBuffer).toHaveBeenCalledTimes(2);
+    expect(harness.lastHash()).toContain('211x24:');
   });
 
   it('an old upload failing after an identity change neither restores its key over the new one nor blocks the new frame', async () => {

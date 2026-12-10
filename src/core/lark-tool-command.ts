@@ -1,5 +1,9 @@
 export interface LarkToolInvocation {
   args: string[];
+  command: string[];
+  usage: string;
+  flags: Record<string, string | boolean>;
+  positional: string[];
   mode: 'bot' | 'user';
   sawAs: boolean;
   offline: boolean;
@@ -67,7 +71,8 @@ export function parseLarkToolInvocation(
   binding: { appId: string; defaultAs: 'bot' | 'user' },
   readHelp: (command: readonly string[]) => string,
 ): LarkToolInvocation {
-  const output: string[] = [], command: string[] = [];
+  const output: string[] = [], command: string[] = [], positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
   let metadata = parseHelp(readHelp(command));
   // Root flags stay available on every child command; only root-local
   // help/version stop at the root. Bound CLI help omits them on children.
@@ -116,6 +121,7 @@ export function parseLarkToolInvocation(
         if (flag.takesValue && inlineValue === undefined) output.push(value);
         continue;
       }
+      flags[flag.name.slice(2)] = value ?? true;
       if (flag.name === '--help') showHelp = value !== 'false';
       if (flag.name === '--version') version = value !== 'false';
       if (flag.name === '--offline') doctorOffline = value !== 'false';
@@ -136,6 +142,7 @@ export function parseLarkToolInvocation(
         if (!metadata.flags.has(hidden.name)) metadata.flags.set(hidden.name, hidden);
       }
     }
+    else positional.push(arg);
     output.push(arg);
   }
   const root = command[0], sub = command[1];
@@ -157,7 +164,7 @@ export function parseLarkToolInvocation(
     && !(root === 'auth' && ['status', 'scopes', 'check'].includes(sub))) {
     throw new Error('Managed lark-cli cannot change accounts. For this application authorization use botmux auth request --scope "<required scopes>" --json');
   }
-  return { args: output, mode, sawAs, offline, supportsAs, showHelp, literalIndex, passthroughProfile };
+  return { args: output, command, usage: metadata.usage, flags, positional, mode, sawAs, offline, supportsAs, showHelp, literalIndex, passthroughProfile };
 }
 
 export function larkToolExecutionArgs(invocation: LarkToolInvocation): string[] {

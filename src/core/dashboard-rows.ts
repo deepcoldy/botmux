@@ -47,7 +47,8 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 import { listPendingAsks } from './ask-broker.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isPermissionApprovalAsk } from './ask-hook/types.js';
+import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 
 export interface SessionRow extends SessionMessagePreview {
   waiting?: SessionWaiting | null;
@@ -158,6 +159,9 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  /** The live worker owns input that its CLI has not accepted yet (for example,
+   * behind native /rename). Unlike `queued`, this never means parked/not-running. */
+  inputPending?: boolean;
   executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
@@ -594,11 +598,12 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    ...(hasReportedCliInputBacklog(ds) ? { inputPending: true as const } : {}),
     executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     permissionPromptActive: listPendingAsks().some(ask =>
-      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isHookPermissionAsk(ask)),
+      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isPermissionApprovalAsk(ask)),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,

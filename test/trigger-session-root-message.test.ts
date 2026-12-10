@@ -861,6 +861,28 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(mockSendMessage).not.toHaveBeenCalled();
     });
 
+    it.each([{ scope: [CHAT] }, { scope: [] }])('admits an existing session inside the trusted connector scope $scope', async ({ scope }) => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: scope,
+      });
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((send.mock.calls[0]![0] as PendingCliInput).trustedCaller?.requestUserOpenId).toBe(PERSON);
+    });
+
+    it('rejects a sessionId outside the connector scope even when the supplied chatId is allowed', async () => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ chatId: 'oc_allowed', sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: ['oc_allowed'],
+      });
+      expect(result).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+      expect(admit).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it('keeps the verified person and the untrusted webhook event on the same turn', async () => {
       const req = runAsRequest({ chatId: undefined, sessionId: 'sess_existing' });
       req.envelope = { format: 'botmux.webhook.v1', sourceName: 'alerts', trusted: false, payload: { event: 'ci-red' } };

@@ -52,6 +52,9 @@ export interface ExternalAuthorizationContinuationDeps {
   callerOf(ds: DaemonSession, turnId: string): TrustedCaller | undefined;
   mayTalk(ds: DaemonSession, caller: TrustedCaller): boolean;
   transferring(ds: DaemonSession): boolean;
+  /** Backends whose CLI keeps the blocked turn's context. Defaults to Remote Runner. */
+  supportsBackend?(ds: DaemonSession): boolean;
+  prompt?(turnIds: readonly string[]): string;
 }
 
 function defaultExternalAuthorizationCaller(ds: DaemonSession, turnId: string): TrustedCaller | undefined {
@@ -91,8 +94,12 @@ function resolveExternalAuthorizationCaller(
   return {
     kind: 'continue',
     caller,
-    prompt: externalAuthorizationContinuationPrompt(completion.wait.turnIds),
+    prompt: (deps.prompt ?? externalAuthorizationContinuationPrompt)(completion.wait.turnIds),
   };
+}
+
+function isRemoteRunner(ds: DaemonSession): boolean {
+  return (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner';
 }
 
 export function decideExternalAuthorizationContinuation(
@@ -102,14 +109,14 @@ export function decideExternalAuthorizationContinuation(
 ): ExternalAuthorizationContinuationDecision {
   const skip = (reason: ExternalAuthorizationContinuationOutcome): ExternalAuthorizationContinuationDecision => ({ kind: 'skip', reason });
   if (ds.session.status !== 'active') return skip('session_not_active');
-  if ((ds.initConfig?.backendType ?? ds.session.backendType) !== 'remote-runner') return skip('not_remote_runner');
+  if (!(deps.supportsBackend ?? isRemoteRunner)(ds)) return skip('not_remote_runner');
   if (!ds.worker || ds.worker.killed || ds.worker.connected === false || ds.workerReady === false) return skip('worker_not_ready');
   if (deps.transferring(ds) || remoteRetirementAdmissionPhase(ds)) return skip('transferring');
   if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return skip('turn_in_progress');
   return resolveExternalAuthorizationCaller(ds, completion, deps);
 }
 
-const productionDeps: ExternalAuthorizationContinuationDeps = {
+export const externalAuthorizationContinuationDeps: ExternalAuthorizationContinuationDeps = {
   callerOf: defaultExternalAuthorizationCaller,
   // This continuation was already admitted as the original actor. A group
   // mention requirement must not swallow it; an explicit block still does.
@@ -163,7 +170,7 @@ export interface ExternalAuthorizationContinuationDispatch {
 export async function continueAfterExternalAuthorization(
   ds: DaemonSession,
   completion: ExternalAuthorizationCompletion,
-  deps: ExternalAuthorizationContinuationDeps = productionDeps,
+  deps: ExternalAuthorizationContinuationDeps = externalAuthorizationContinuationDeps,
   dispatch?: ExternalAuthorizationContinuationDispatch,
 ): Promise<ExternalAuthorizationContinuationOutcome> {
   const initialFence = dispatch?.fence();

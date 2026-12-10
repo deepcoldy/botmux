@@ -411,6 +411,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // form state as a half-shaped policy the toggle would misrender.
     triggerUserAuth: normalizeTriggerUserAuthForClient(j?.triggerUserAuth),
     larkToolBinding: j?.larkToolBinding !== false,
+    larkBotDocumentDelivery: j?.larkBotDocumentDelivery === true,
     larkUserOwnerFallback: j?.larkUserOwnerFallback !== false,
     autoAvoidApproval: j?.autoAvoidApproval !== false,
     skillInjection: (j?.skillInjection === 'global' || j?.skillInjection === 'prompt' || j?.skillInjection === 'off') ? j.skillInjection : null,
@@ -464,6 +465,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoInviteOwnerOnGroupAdd: any;
   apiOnly: boolean;
   larkToolBinding: boolean | undefined;
+  larkBotDocumentDelivery: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
   allowArbitraryMention: boolean;
@@ -496,6 +498,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,
     apiOnly: rawEntry?.apiOnly === true,
     larkToolBinding: typeof rawEntry?.larkToolBinding === 'boolean' ? rawEntry.larkToolBinding : undefined,
+    larkBotDocumentDelivery: typeof rawEntry?.larkBotDocumentDelivery === 'boolean' ? rawEntry.larkBotDocumentDelivery : undefined,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,

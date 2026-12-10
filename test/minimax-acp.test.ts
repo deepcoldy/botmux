@@ -274,6 +274,15 @@ describe('mcode ACP wire client', () => {
     await runMinimaxAcp({ ...f.options, model: 'custom_provider:test/model' }, bounded());
     expect(f.calls().some(c => c.message?.params?.configId === 'model')).toBe(false);
   });
+  it('chooses the thinking variant for a bare model when effort is requested from a current none-thinking variant', async () => {
+    const f = fixture(); f.options.env.MCODE_ACP_SCENARIO = 'none-thinking-current-bare-effort';
+    await runMinimaxAcp({ ...f.options, model: 'custom_provider:test/model', effort: 'high' }, bounded());
+    const calls = f.calls();
+    expect(calls.find(c => c.message?.params?.configId === 'model')?.message.params.value)
+      .toBe('custom_provider:test/model#thinking');
+    expect(calls.find(c => c.message?.params?.configId === 'thinkingEffort')?.message.params.value)
+      .toBe('high');
+  });
   it.each(['unknown', ''])('rejects an unavailable or empty explicit model variant: %s', async variant => {
     const f = fixture();
     const onSession = vi.fn();
@@ -638,7 +647,7 @@ it.each(['permission', 'permission-hang'])('pauses the runner budget for a human
     expect(pendingAsk!.res.destroyed).toBe(false);
     const key = pendingAsk!.body.questions[0].options[1].key;
     pendingAsk!.res.setHeader('content-type', 'application/json');
-    pendingAsk!.res.end(JSON.stringify({ kind: 'answered', answers: [[key]] }));
+    pendingAsk!.res.end(JSON.stringify({ kind: 'answered', by: 'budget-tester', answers: [[key]] }));
     await waitFor(() => finals().length === 1);
     expect(finals()[0].turnId).toBe('human');
     if (content === 'permission-hang') {

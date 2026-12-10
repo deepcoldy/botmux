@@ -38,6 +38,8 @@ vi.mock('../src/bot-registry.js', () => ({
   getBot: () => undefined,
   getAllBots: () => [],
   getBotClient: () => undefined,
+  // M3 起 client.ts 静态导入该名；Bun 整模块 mock 缺绑定会在加载期 SyntaxError。
+  createDetachedLarkClient: () => undefined,
   getOwnerOpenId: () => undefined,
 }));
 

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
 import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
@@ -11,18 +13,19 @@ import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
-import { buildOncallImprovementCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
+import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
-import { analyzeImprovement, analyzerFor, prepareImprovementTargets } from './analyzer.js';
+import { analyzeImprovement, analyzerFor, prepareImprovementTargets, currentBotCliConfigReason, currentBotCliUnavailableReason, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
-import { ImprovementStore, sha256, type ImprovementProposal } from './store.js';
+import { ImprovementStore, sha256, type ImprovementProposal, type ImprovementRun } from './store.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from './playbook-skill.js';
 import { repairOncallPermissions } from './permission-repair.js';
 import { oncallAuthorizationDiagnostics } from './authorization-diagnostics.js';
@@ -138,12 +141,19 @@ type RuntimeDeps = {
   refreshCard?: (proposal: ImprovementProposal, current: () => boolean) => Promise<void>;
   pair?: (owner: string, nonce: string, code: string) => Promise<string>;
   notify: (proposal: ImprovementProposal, current: () => boolean) => Promise<string>;
+  /** Tell the owner why the isolated analyzer cannot run and direct them to settings. */
+  notifyFailure?: (owner: string, error: string, runId: string, current: () => boolean) => Promise<unknown>;
+  notifyManualFailure?: (owner: string, error: string, runId: string, current: () => boolean) => Promise<unknown>;
+  notifyStarted?: (owner: string, runId: string, current: () => boolean, signal: AbortSignal) => Promise<unknown>;
 };
 
 function stableFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
   return /^[a-z][a-z0-9_]{0,64}$/.test(message) ? message : 'run_failed';
 }
+
+// Feishu deduplicates message UUIDs for one hour. Replay only within that window.
+const noticeUuidWindowMs = 60 * 60_000;
 
 function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
   const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
@@ -162,6 +172,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   let closed = false;
   let controller: AbortController | undefined;
   let notifying = false;
+  const manualFailuresInFlight = new Set<string>();
   let pairing: { browser: string; owner: string; nonce: string; code: string; until: number; messageId?: string } | undefined;
   let paired: { browser: string; owner: string; until: number } | undefined;
 
@@ -177,7 +188,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const old = store.read();
     if (!current.config && !old.authority) return { ...current, state: old };
     const config = current.config;
-    const activeSchedule = current.available && config?.enabled ? `${config.time}:${config.timezone}` : '';
+    const activeSchedule = current.available && config?.enabled
+      ? `${config.time}:${config.timezone}${config.weekdays ? ':' + config.weekdays.join(',') : ''}` : '';
     const state = store.syncAuthority(current.fingerprint, activeSchedule, deps.now());
     if (state.configEpoch !== old.configEpoch || readiness && readinessEpoch !== state.configEpoch) {
       readiness = undefined;
@@ -191,6 +203,48 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     return !closed && ctx.available && ctx.config?.enabled === true && ctx.owner === owner
       && ctx.fingerprint === state.authority && epoch === state.configEpoch;
   };
+  const currentRun = (id: string, epoch: number, owner: string, expected: ImprovementRun['state']) => {
+    if (!valid(epoch, owner)) return undefined;
+    const run = store.read().run;
+    return run?.id === id && run.epoch === epoch && run.state === expected ? run : undefined;
+  };
+  async function deliverManualFailure(id: string, epoch: number, owner: string) {
+    if (!deps.notifyManualFailure || manualFailuresInFlight.has(id)) return;
+    const pending = () => {
+      const run = currentRun(id, epoch, owner, 'failed');
+      const receipt = run?.manualFailureNotice;
+      return run?.startedNoticeSent && (!receipt || !receipt.sent && deps.now() - receipt.attemptedAt < noticeUuidWindowMs)
+        ? run : undefined;
+    };
+    const run = pending();
+    if (!run) return;
+    manualFailuresInFlight.add(id);
+    try {
+      await deps.notifyManualFailure(owner, run.error ?? 'run_failed', id, () => {
+        if (!pending()) return false;
+        return store.transaction(state => {
+          const run = state.run;
+          if (run?.id !== id || run.state !== 'failed' || state.configEpoch !== epoch) {
+            return { value: false, changed: false };
+          }
+          if (run.manualFailureNotice) {
+            return { value: !run.manualFailureNotice.sent
+              && deps.now() - run.manualFailureNotice.attemptedAt < noticeUuidWindowMs, changed: false };
+          }
+          run.manualFailureNotice = { attemptedAt: deps.now() };
+          return { value: true };
+        });
+      });
+      store.transaction(state => {
+        const receipt = state.run?.manualFailureNotice;
+        if (state.run?.id !== id || state.run.state !== 'failed' || !receipt || receipt.sent) {
+          return { value: undefined, changed: false };
+        }
+        receipt.sent = true;
+        return { value: undefined };
+      });
+    } finally { manualFailuresInFlight.delete(id); }
+  }
   const draftAuthority = () => {
     const current = scope(), bot = current.bot;
     // 草稿诊断 / 补权 / 授权是在未落盘配置上跑的长链路异步操作。首次配置时没有已保存的
@@ -334,7 +388,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const initial = reconcile();
         controller = cancel;
         if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
-        const window = improvementWindow(initial.config, deps.now());
+        const settings = initial.config;
+        const window = improvementWindow(settings, deps.now());
         const dueAt = window.dueAt;
         const oldRun = initial.state.run;
         const resume = oldRun?.state === 'running' && oldRun.date === window.date && oldRun.epoch === initial.state.configEpoch;
@@ -343,12 +398,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             if (state.run?.id === oldRun.id && state.run?.state === 'running') state.run.state = 'failed';
             return { value: undefined };
           });
+          void deliverManualFailure(oldRun.id, oldRun.epoch, initial.owner).catch(() => {});
         }
         if (!key && !resume && (dueAt === undefined || dueAt > deps.now()
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
           respond({ status: 'not_due' }); return;
         }
-        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(150_000 + 90_000 * initial.config.skillPaths.length)]);
+        const budget = 150_000 + 90_000 * settings.skillPaths.length;
+        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const check = await permission(initial, signal);
         if (!check.read) { respond({ status: check.readiness.state }); return; }
         const current = reconcile();
@@ -363,21 +420,61 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
         if (claimed.status !== 'claimed' || !claimed.id) return;
         const runId = claimed.id;
+        const manual = currentResume ? initial.state.daily[oldRun.date] !== oldRun.id : key !== undefined;
+        const progress = (next: NonNullable<ImprovementRun['progress']>) => {
+          try {
+            store.transaction(state => {
+              if (state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
+              state.run.progress = next;
+              return { value: undefined };
+            });
+          } catch { /* Progress is display only; never fail the run over it. */ }
+        };
+        let startWriteAttempted = false;
+        let startDelivery: Promise<unknown> | undefined;
+        // An interrupted start can reuse the same UUID while the run is still active.
+        if (manual && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
+          startDelivery = deps.notifyStarted?.(owner, runId, () => {
+            const run = currentRun(runId, epoch, owner, 'running');
+            const allowed = !!run && !run.startedNoticeSent && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
+            if (allowed) startWriteAttempted = true;
+            return allowed;
+          }, signal).then(() => {
+            store.transaction(state => {
+              if (state.run?.id !== runId || state.configEpoch !== epoch
+                || state.run.state !== 'running') {
+                return { value: undefined, changed: false };
+              }
+              state.run.startedNoticeSent = true;
+              return { value: undefined };
+            });
+          }).catch(() => {});
+        }
+        progress({ stage: 'reading' });
         try {
-          const settings = initial.config;
           const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
           const targets = readImprovementTargets(appId, dataDir, settings.teamRole, settings.skillPaths.filter(path => applyOptions.allowedSkills().has(path)));
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
+          // The next automatic window owns the scheduled boundary itself.
+          const end = !manual && dueAt !== undefined ? dueAt - 1 : deps.now();
           const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
-            to: deps.now(), groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
+            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
             read: check.read, protection, signal });
           if (!valid(epoch, owner)) throw new Error('authority_changed');
+          const dropped: DroppedEdit[] = [];
           const edits = await analyzeImprovement({
             analyze: (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
-              return analyzer.analyze(system, payload, analysisSignal);
+              // This mode follows the Bot's live launch configuration. Eligibility
+              // can change while evidence is collected or during a multi-part review.
+              const provider = settings.analyzer.kind === 'bot-cli'
+                ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
+                  if (!valid(epoch, owner)) throw new Error('authority_changed');
+                  return deps.bot();
+                }) : analyzer;
+              return provider.analyze(system, payload, analysisSignal);
             },
-          }, targets, evidence, signal);
+          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), settings.reviewPrompt);
           signal.throwIfAborted();
           store.transaction(state => {
             if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
@@ -385,23 +482,60 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             }
             state.run.state = 'done';
             state.run.coverage = coverage;
+            delete state.run.progress;
+            delete state.failureNotice;
             if (edits.length) {
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
                 evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
-                notification: { state: 'pending' } });
+                notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
             }
             return { value: undefined };
           });
           void deliver().catch(() => {});
         } catch (error) {
-          store.transaction(state => {
+          // If the start card already reached the send path, settle its receipt
+          // first. A restart during that send can then still resume the run.
+          if (startWriteAttempted) await startDelivery;
+          const failure = stableFailure(error);
+          const output = (error as { analyzerOutput?: unknown } | undefined)?.analyzerOutput;
+          if (typeof output === 'string') {
+            try {
+              atomicWriteFileSync(`${store.path}.last-rejected-output.json`,
+                JSON.stringify({ runId, at: deps.now(), error: failure, output: output.slice(0, 250_000) }, null, 1), { mode: 0o600 });
+            } catch { /* Diagnostics must never change the run outcome. */ }
+          }
+          const noticeId = store.transaction(state => {
             if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
-            state.run.error = stableFailure(error);
-            return { value: undefined };
+            state.run.error = failure;
+            if (state.run.state !== 'failed' || manual) return { value: undefined };
+            // bot-cli runs the same native isolated analyzer and emits the same
+            // isolated_cli_* recovery causes (e.g. an expired native login).
+            const nativeIsolatedAnalyzer = settings.analyzer.kind === 'isolated-cli'
+              || settings.analyzer.kind === 'bot-cli';
+            if (!nativeIsolatedAnalyzer || !failure.startsWith('isolated_cli_')) {
+              delete state.failureNotice;
+              return { value: undefined };
+            }
+            if (state.failureNotice?.epoch !== epoch || state.failureNotice.error !== failure) {
+              state.failureNotice = { epoch, error: failure, runId };
+            }
+            return { value: state.failureNotice.sent ? undefined : state.failureNotice.runId };
           });
+          if (manual) void deliverManualFailure(runId, epoch, owner).catch(() => {});
+          // Reuse the delivery ID on retry. A failed send must not silence later runs.
+          if (noticeId) {
+            void deps.notifyFailure?.(owner, failure, noticeId, () => !!currentRun(runId, epoch, owner, 'failed')).then(() => {
+              store.transaction(state => {
+                const notice = state.failureNotice;
+                if (notice?.runId !== noticeId || notice.sent) return { value: undefined, changed: false };
+                notice.sent = true;
+                return { value: undefined };
+              });
+            }).catch(() => { /* A later refusal can retry the same delivery. */ });
+          }
         }
       }, { maxWaitMs: 20, minStaleAgeMs: 1000 }).catch(error => {
         respond({ status: error instanceof FileLockTimeoutError ? 'busy' : 'temporarily_unavailable' });
@@ -443,20 +577,24 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 
   function status(owner: string, before?: string) {
     const ctx = reconcile();
+    const run = ctx.state.run;
     const owned = ctx.state.proposals.filter(p => p.owner === owner).reverse();
     const offset = before ? owned.findIndex(p => p.id === before) + 1 : 0;
     const page = owned.slice(offset, offset + 6);
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
+    const botCliUnavailableReason = currentBotCliUnavailableReason(ctx.bot, dataDir);
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
+      botCliEligible: !botCliUnavailableReason, botCliUnavailableReason,
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
-      candidates: candidates(), run: ctx.state.run ?? null,
+      candidates: candidates(), run: run ?? null,
+      ...(run?.id ? { runHasProposal: owned.some(entry => entry.id === run.id) } : {}),
       cursorExpired: !!before && offset === 0,
       nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
       proposals: visible.map(p => ({
         id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
-        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected,
+        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected, dropped: p.dropped,
         snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
           existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
         edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
@@ -614,6 +752,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }
       void deliver().catch(() => {});
       if (ctx.available && ctx.owner && ctx.config?.enabled) {
+        if (ctx.state.run?.state === 'failed') {
+          void deliverManualFailure(ctx.state.run.id, ctx.state.run.epoch, ctx.owner).catch(() => {});
+        }
         const due = improvementWindow(ctx.config, deps.now());
         const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
           && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
@@ -644,11 +785,8 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     recover();
     return { stop() { clearTimeout(timer); } };
   }
-  const card = (proposal: ImprovementProposal) => {
-    const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&section=oncall-self-improve`;
-    const url = buildPlatformDashboardLoginUrl(path);
-    return buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', url?.startsWith('https://') ? url : undefined);
-  };
+  const card = (proposal: ImprovementProposal) =>
+    buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', improvementDashboardUrl(appId));
   const runtime = createOncallImprovementRuntime(appId, dataDir, {
     bot: () => getBot(appId).config, owner: () => getStrictOwnerOpenId(appId),
     groups: () => listOncallChats(appId).map(chat => chat.chatId),
@@ -676,6 +814,17 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     notify: (proposal, current) => sendUserMessage(appId, proposal.owner,
       card(proposal), 'interactive',
       proposal.id, undefined, { beforeWrite: () => { if (!current()) throw new Error('stale_proposal'); } }),
+    notifyStarted: (owner, runId, current, signal) => sendUserMessage(appId, owner,
+      buildOncallImprovementStartedCard(localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
+      'interactive', `started-${runId}`, { signal }, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
+    notifyFailure: (owner, error, runId, current) => {
+      return sendUserMessage(appId, owner,
+        buildOncallImprovementFailureCard(error, localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
+        'interactive', `failure-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } });
+    },
+    notifyManualFailure: (owner, error, runId, current) => sendUserMessage(appId, owner,
+      buildOncallImprovementFailureCard(error, localeForBot(appId) === 'en', improvementDashboardUrl(appId), 'manual'),
+      'interactive', `failed-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
   });
   runtimes.set(appId, runtime);
   const tick = () => { void runtime.tick().catch(() => logger.warn('[oncall-improvement] background operation unavailable')); };
@@ -704,6 +853,13 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+    if (draft?.analyzer.kind === 'bot-cli') {
+      // A disk owner change can precede hot reload of the registry.
+      if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
+        || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
+      const reason = draft.enabled && currentBotCliConfigReason({ ...bot.config, ...entry }, config.session.dataDir);
+      if (reason) throw new Error(reason);
+    }
     // The allowlist was scanned against this entry's original workspace. Never mix
     // project paths from that stale draft with a newer working directory published while waiting for the config lock.
     if (projectSkillSelected && entry.defaultOncall?.workingDir !== scannedWorkingDir) throw new Error('configuration_changed');
@@ -734,4 +890,19 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
   const runtime = getOncallImprovementRuntime(appId);
   runtime?.configChanged();
   return runtime?.check();
+}
+
+/**
+ * Where the card buttons open this bot's self-improvement section. The central
+ * platform's login link when remote access is on; otherwise the Dashboard's
+ * own address (LAN, Devbox or reverse proxy). Neither carries the Dashboard
+ * token: the browser's existing login or the platform's SSO lets the owner in.
+ */
+export function improvementDashboardUrl(appId: string,
+  platform = buildPlatformDashboardLoginUrl, origin = resolveDashboardOrigin): string | undefined {
+  const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&section=oncall-self-improve`;
+  const login = platform(path);
+  if (login?.startsWith('https://')) return login;
+  const base = origin();
+  return base && /^https?:\/\//.test(base) ? base + path : undefined;
 }

@@ -31,7 +31,7 @@ const CLAUDE_ALL_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'm
 /** Exported for the adapter's arg filter: the widest set any Claude model takes. */
 export const CLAUDE_REASONING_EFFORTS = CLAUDE_ALL_REASONING_EFFORTS;
 
-/** MCode's thinkingEffort option advertises these levels for M3.1-Flash.
+/** MCode's thinkingEffort option advertises these levels for M4 and M3.1-Flash.
  * `default` means no BotMux override; `ultra` is not an advertised level. */
 const MINIMAX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** AtomCode's ACP reasoning_effort select accepts off (unset), high, and max. */
@@ -433,7 +433,14 @@ export function reasoningEffortsForCliModel(
     // Match only launchable names of the verified model/variant. An omitted
     // model follows the user's MCode default, which may be M3 or a custom
     // provider; neither an alias nor a substring proves effort support.
-    return /^(?:minimax\/)?MiniMax-M3\.1-Flash(?:#thinking)?$/.test(model?.trim() ?? '')
+    // The `#variant` suffix is part of the launchable name: new ACP ad values
+    // are `provider/model[#variant]`, and `#thinking` is the verified
+    // thinking variant for M4 and M3.1-Flash (see minimax-acp model selection).
+    // `#none-thinking` is deliberately not matched: upstream
+    // @minimax-ai/code@0.8.4 declares variants["none-thinking"].thinking as
+    // disabled, so ACP offers no thinkingEffort for it and a level selected
+    // here would never take effect.
+    return /^(?:minimax\/)?MiniMax-(?:M4|M3\.1-Flash)(?:#thinking)?$/.test(model?.trim() ?? '')
       ? MINIMAX_REASONING_EFFORTS : [];
   }
   return [];

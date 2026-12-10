@@ -1,3 +1,4 @@
+import { type VerifiedWebhookUser, isWebhookChatScope } from '../platform/webhook-user.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
@@ -314,7 +315,7 @@ export interface PeerTriggerForwardPayload {
   type: 'botmux.peer.trigger';
   request: TriggerRequest;
   allowOwnerActor: boolean;
-  webhookUser?: { email: string; credentialProof?: string };
+  webhookUser?: VerifiedWebhookUser;
   connectorAgent?: ConnectorAgent;
   logContext?: TriggerDispatchLogContext;
 }
@@ -325,7 +326,7 @@ export function parsePeerTriggerForwardPayload(raw: unknown): PeerTriggerForward
   if (typeof raw.allowOwnerActor !== 'boolean') return undefined;
   if (!isRecord(raw.request)) return undefined;
 
-  let webhookUser: { email: string; credentialProof?: string } | undefined;
+  let webhookUser: VerifiedWebhookUser | undefined;
   if (raw.webhookUser !== undefined) {
     if (!isRecord(raw.webhookUser) || typeof raw.webhookUser.email !== 'string' || !raw.webhookUser.email.trim()) {
       return undefined;
@@ -333,8 +334,10 @@ export function parsePeerTriggerForwardPayload(raw: unknown): PeerTriggerForward
     if (raw.webhookUser.credentialProof !== undefined && typeof raw.webhookUser.credentialProof !== 'string') {
       return undefined;
     }
+    if (raw.webhookUser.chatScope !== undefined && !isWebhookChatScope(raw.webhookUser.chatScope)) return undefined;
     webhookUser = {
       email: raw.webhookUser.email,
+      ...(raw.webhookUser.chatScope !== undefined ? { chatScope: raw.webhookUser.chatScope } : {}),
       ...(raw.webhookUser.credentialProof !== undefined ? { credentialProof: raw.webhookUser.credentialProof } : {}),
     };
   }
@@ -789,7 +792,7 @@ export interface PeerTriggerForwardHandlerDeps {
   dispatchLocal: (
     request: TriggerRequest,
     logContext?: TriggerDispatchLogContext,
-    webhookUser?: { email: string; credentialProof?: string },
+    webhookUser?: VerifiedWebhookUser,
     connectorAgent?: ConnectorAgent,
   ) => Promise<{ status: number; body: TriggerResponse }>;
   queryLocalTriggerResult?: (input: {
@@ -969,7 +972,15 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
         return true;
       }
 
-      // Defense in depth: re-check actor/host privilege boundary & request shape.
+      // Defense in depth: re-check actor/host privilege boundary & request shape
+      // on the RAW signed request. A verified webhook peer payload carries the
+      // caller identity in the signed `webhookUser` envelope; the edge's trigger
+      // deliberately has no `runAs` yet — the receiving dispatchLocal
+      // (dispatchTriggerRequest) injects it from webhookUser.email, matching the
+      // Dashboard→daemon hop (trigger-api.ts). Normalize to that same shape
+      // before the strict verified-webhook validation so the genuine payload is
+      // not rejected for missing runAs; a raw request that already claims an
+      // identity is still refused by the check above.
       if (!payload.allowOwnerActor && (hasTriggerIdentityClaim(payload.request) || hasTriggerHostOption(payload.request))) {
         replySigned(403, {
           ok: false,
@@ -979,7 +990,10 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
         return true;
       }
 
-      const valid = validateTriggerRequest(payload.request, Boolean(payload.webhookUser));
+      const validationRequest = payload.webhookUser
+        ? { ...payload.request, runAs: payload.webhookUser.email, payloadTrusted: undefined }
+        : payload.request;
+      const valid = validateTriggerRequest(validationRequest, Boolean(payload.webhookUser), payload.allowOwnerActor);
       if (!valid.ok) {
         replySigned(valid.status, valid.body);
         return true;

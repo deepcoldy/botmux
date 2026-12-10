@@ -12,6 +12,7 @@ import { nativePolicyRevision, type NativeCoreState } from '../native-core.js';
 import { scanWecomRepositories, wecomRepositoryStillValid, type WecomRepository, type WecomRepositoryScan } from '../native-repos.js';
 import { wecomTurnChannelInstruction } from '../presentation.js';
 import { wecomPromptLine } from '../prompt-lines.js';
+import { wecomAttachmentsBlock, type WecomLocalAttachment } from '../media.js';
 import { wecomReplyDelivery } from '../../config/message-config.js';
 import type { TriggerRequest } from '../../../../services/trigger-types.js';
 import type { WecomInboundMessage } from '../../protocol/types.js';
@@ -108,9 +109,11 @@ export function wecomTurnRequest(
     policy: WecomBridgePolicy;
     sessionId?: string;
     selected?: SelectedRepository;
+    /** Downloaded by the gateway (gateway/media.ts): listed in the trusted task, never in the user's text. */
+    attachments?: readonly WecomLocalAttachment[];
   },
 ): { request: TriggerRequest; workingDirectory?: string; model?: string } {
-  const { message, key, envelope, policy, sessionId, selected } = input;
+  const { message, key, envelope, policy, sessionId, selected, attachments } = input;
   const role = wecomRoleBlock(policy.role && (policy.role.injectMode !== 'once' || !sessionId) ? policy.role.content : '');
   const request: TriggerRequest = {
     source: { type: 'webhook', connectorId: `wecom:${this.options.botId}`, requestId: message.messageId },
@@ -123,11 +126,15 @@ export function wecomTurnRequest(
       // gateway post the turn's output.
       wecomPromptLine(wecomReplyDelivery(policy) === 'send' ? 'wecom.task.delivery_self_send' : 'wecom.task.delivery_auto'),
       wecomTurnChannelInstruction(message.chatType),
+      attachments?.length ? `${wecomPromptLine('wecom.task.attachments')}\n${wecomAttachmentsBlock(attachments)}` : '',
       role,
     ].filter(Boolean).join('\n\n'),
     presentation: { thinking: 'hidden', topicMessage: null },
     options: {
       asyncReturnSessionId: true,
+      // The gateway shows this turn's `botmux ask` cards (bridge/running-turn.ts
+      // dispatchAsks). A turn handed over to another bot (bridge/peer.ts) does not.
+      nativeGatewayShowsAsks: true,
       ...(!sessionId && selected ? { connectorWorkingDirectory: selected.directory } : {}),
       ...(sessionId ? { turnIdempotencyKey: key } : { idempotencyKey: key }),
     },
