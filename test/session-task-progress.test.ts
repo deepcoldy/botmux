@@ -230,6 +230,71 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     ]);
   });
 
+  it("settles Codex subagents closed through the canonical close_agent target field", () => {
+    const entries = [
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call_1",
+          name: "spawn_agent",
+          arguments: JSON.stringify({ agent_type: "explorer", message: "Review the branch" }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: JSON.stringify({ agent_id: "agent_target_1", nickname: "Faraday" }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call_2",
+          name: "close_agent",
+          arguments: JSON.stringify({ target: "agent_target_1" }),
+        },
+      },
+    ];
+    expect(parseNativeSubagents(entries, "codex")).toMatchObject([
+      { id: "agent_target_1", state: "done" },
+    ]);
+  });
+
+  it("treats Codex interrupted activities as closed and ignores interacted pings", () => {
+    const threadId = "019f7f6f-af03-75e1-a29a-53e31de58423";
+    const activity = (kind: string, id: string) => ({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: {
+          type: "SubAgentActivity", kind, id, agent_thread_id: threadId, agent_path: "/root/named_task",
+        },
+      },
+    });
+    const spawn = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        call_id: "call_1",
+        name: "spawn_agent",
+        arguments: JSON.stringify({ task_name: "named_task", message: "protected prompt" }),
+      },
+    };
+
+    expect(parseNativeSubagents([spawn, activity("started", "call_1"), activity("interacted", "ping-1")], "codex"))
+      .toMatchObject([{ id: threadId, title: "named_task", state: "running" }]);
+    expect(parseNativeSubagents([spawn, activity("started", "call_1"), activity("interrupted", "interrupt-1")], "codex"))
+      .toMatchObject([{ id: threadId, state: "closed" }]);
+    // A late interrupted notice must not downgrade a row the completed event settled.
+    expect(parseNativeSubagents([
+      spawn, activity("started", "call_1"), activity("completed", "completed-1"), activity("interrupted", "interrupt-2"),
+    ], "codex")).toMatchObject([{ id: threadId, state: "done" }]);
+  });
+
   it("reads Codex App plans and tracks native subagent completion from the original rollout", () => {
     process.env.SESSION_DATA_DIR = join(root, "data");
     process.env.CODEX_HOME = join(root, "codex-home");

@@ -331,9 +331,11 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       }
       return;
     }
-    if (activity?.kind === 'completed') {
-      const item = state.items.get(activity.threadId);
-      if (item?.state === 'running') item.state = 'done';
+    if (activity?.kind === 'completed' || activity?.kind === 'interrupted') {
+      // Completed only follows AgentStatus::Completed; an explicit interrupt is
+      // terminal too and must not leave the row spinning forever.
+      const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
+      if (item?.state === 'running') item.state = activity.kind === 'completed' ? 'done' : 'closed';
       return;
     }
     if (entry?.type !== 'response_item') return;
@@ -351,9 +353,12 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         state.codexSpawnCalls.set(callId, item);
         state.items.set(item.id, item);
       } else if (name === 'close_agent') {
-        const targetId = typeof args?.id === 'string' ? args.id.trim()
-          : typeof args?.agent_id === 'string' ? args.agent_id.trim()
-            : typeof args?.task_name === 'string' ? args.task_name.trim() : '';
+        // Current Codex serializes the target as `target`; older records used
+        // `id`/`agent_id`, and named collaboration agents may carry task_name.
+        const targetId = typeof args?.target === 'string' ? args.target.trim()
+          : typeof args?.id === 'string' ? args.id.trim()
+            : typeof args?.agent_id === 'string' ? args.agent_id.trim()
+              : typeof args?.task_name === 'string' ? args.task_name.trim() : '';
         const target = state.byAgentId.get(targetId);
         if (target && target.state === 'running') target.state = 'done';
       }
