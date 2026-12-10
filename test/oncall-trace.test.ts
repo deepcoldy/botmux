@@ -2573,6 +2573,43 @@ it('#4810 R14: letter-glued BEGIN is prose while idle but a nested declaration i
   expect(scrubTraceArtifactText('BEGIN2 PRIVATE KEY')).not.toContain('PRIVATE KEY');
 });
 
+it('#4810 R15: a non-eligible first KEY must not preempt a later marker-closed KEY', () => {
+  // review 6276929164: binding the first PRIVATEKEY after the keyword leaked when
+  // that first KEY was prose (not terminal, no closing dash) but a later KEY had a
+  // clear closing run. The cache keeps the precomputed ELIGIBLE sequence and the
+  // parser binary-searches it, so the later closed KEY binds.
+  const forms = [
+    'BEGIN PRIVATE KEY migration PRIVATE KEY----- trailing',
+    'BEGIN PRIVATE KEY; PRIVATE KEY-----',
+    'BEGIN PRIVATE KEY PRIVATE KEY-----',
+  ];
+  forms.forEach((bare, i) => {
+    const secret = `LEAK-R15-${i}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bare,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      secret,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  });
+  // Idle dash-less prose with a non-eligible first KEY stays intact.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+
+  // Many non-eligible KEYs before one eligible closed KEY stay linear: the parser
+  // binary-searches the eligible sequence instead of skipping each occurrence.
+  const many = 'BEGIN ' + 'PRIVATE KEY words '.repeat(20_000) + 'PRIVATE KEY-----';
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\n' + many + '\n-----END PRIVATE KEY-----');
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).not.toContain('words');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

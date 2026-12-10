@@ -367,18 +367,18 @@ function isAsciiLetter(c: string | undefined): boolean {
  *  same line before the keyword supplies the lead dashes and any glue.
  *  `lineStarts` (offset of every line's first char) makes the same-line test
  *  O(log n) instead of slicing/scanning the whole preceding prefix.
- *  `linePrivateKeys[i]` lists every compact PRIVATEKEY occurrence on line i
- *  (each line scanned once by the caller), so a dash-less keyword whose
- *  terminal/marker-closed private label sits behind arbitrarily long glue is
- *  recognized only when it is a standalone word and an eligible label follows.
- *  The forward label scan is cursor-consumed by the caller, so total work is
- *  linear even for overlapping dash-keyword runs. */
+ *  `lineEligibleKeys[i]` is the per-line sequence of terminal/marker-closed
+ *  PRIVATEKEY labels (each line scanned once by the caller), so a dash-less
+ *  keyword whose eligible private label sits behind arbitrarily long glue or a
+ *  non-eligible first KEY is recognized via binary search. The forward label
+ *  scan is cursor-consumed by the caller, so total work is linear even for
+ *  overlapping dash-keyword runs. */
 function parsePemMarker(
   text: string,
   kw: RegExpExecArray,
   dashRuns: ReadonlyArray<readonly [number, number]>,
   lineStarts: ReadonlyArray<number>,
-  linePrivateKeys: ReadonlyArray<ReadonlyArray<PrivateKeyOccurrence>>,
+  lineEligibleKeys: ReadonlyArray<ReadonlyArray<PrivateKeyOccurrence>>,
 ): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
@@ -438,8 +438,11 @@ function parsePemMarker(
     // active private block such a recognizable private declaration must still
     // converge closed; the state machine decides via `wordGlued`.
     const wordGlued = isAsciiLetter(text[kwStart - 1]) || isAsciiLetter(text[kwEnd]);
-    // Bind the first PRIVATEKEY occurrence at or after this keyword.
-    const keys = linePrivateKeys[lineIndex]!;
+    // Bind the first ELIGIBLE PRIVATE KEY at or after this keyword. Eligibility
+    // (terminal or marker-closed) is precomputed per line, so a non-eligible
+    // first KEY does not preempt a later closed one, and we never scan forward
+    // occurrence-by-occurrence in the parser.
+    const keys = lineEligibleKeys[lineIndex]!;
     let loK = 0;
     let hiK = keys.length;
     while (loK < hiK) {
@@ -447,13 +450,7 @@ function parsePemMarker(
       if (keys[mid]!.keyAt < kwEnd) loK = mid + 1;
       else hiK = mid;
     }
-    const priv = loK < keys.length ? keys[loK] : undefined;
-    if (!priv) return null;
-    // A closing dash run puts the label in marker form: even with malformed
-    // trailing content (`BEGIN PRIVATE KEY----- comment`) it fails closed.
-    // Without one, trailing words make it prose (`… key was rotated`). The
-    // terminal/marker properties were computed once per line by the caller.
-    if (!priv.markerClosed && !priv.terminal) return null;
+    if (loK >= keys.length) return null;
     return {
       kind,
       start: kwStart,
@@ -571,12 +568,15 @@ function scrubPemBlocks(text: string): string {
     }
   }
   // Position-aware bare-declaration cache. A dash-less keyword is only a
-  // private declaration when it is a standalone word (not the `BEGIN` inside
-  // `BEGINNING`/`beginner`) and a PRIVATE KEY label follows it in terminal or
-  // marker-closed form. Every PRIVATEKEY occurrence per line is recorded once
-  // (the line is compacted in O(n)); the parser binds the first occurrence at or
-  // after the keyword via binary search, so dense bare keywords stay O(log K).
-  const linePrivateKeys: PrivateKeyOccurrence[][] = lineStarts.map(() => []);
+  // private declaration when it is a standalone/state-appropriate word and an
+  // ELIGIBLE PRIVATE KEY label follows it: eligible = terminal (KEY ends the
+  // line) or marker-closed (a >=3 dash run follows). A non-eligible first KEY
+  // (`BEGIN PRIVATE KEY migration PRIVATE KEY-----`) must not preempt a later
+  // eligible KEY, so we keep the filtered eligible sequence (not just the first
+  // occurrence). Each line is compacted once in O(n); the parser binary-searches
+  // the first eligible key at/after the keyword in O(log E), never skipping
+  // occurrences one by one (which would be quadratic).
+  const lineEligibleKeys: PrivateKeyOccurrence[][] = lineStarts.map(() => []);
   for (let li = 0; li < lineStarts.length; li++) {
     const s = lineStarts[li]!;
     const e = lineStarts[li + 1] ?? text.length;
@@ -611,7 +611,7 @@ function scrubPemBlocks(text: string): string {
         if (/[A-Za-z0-9]/.test(text[p]!)) { terminal = false; break; }
       }
       lastOcc.terminal = terminal;
-      linePrivateKeys[li] = occurrences;
+      lineEligibleKeys[li] = occurrences.filter(o => o.markerClosed || o.terminal);
     }
   }
   pemKeywordPattern.lastIndex = 0;
@@ -624,7 +624,7 @@ function scrubPemBlocks(text: string): string {
 
   let markerMatch: RegExpExecArray | null;
   while ((markerMatch = pemKeywordPattern.exec(text))) {
-    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, linePrivateKeys);
+    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys);
     if (!marker) continue;
     // Consume this whole header so overlapping keywords inside its label are
     // not re-parsed (that overlap made the label scan O(n^2)). A later marker
