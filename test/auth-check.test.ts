@@ -124,6 +124,63 @@ describe('checkUserTokenScopes (pure read-only local store check)', () => {
     expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_expired', ['im:chat.members:write_only']))
       .toEqual({ state: 'needs_login', grantedScopes: [], missingScopes: ['im:chat.members:write_only'] });
   });
+
+  it('fails closed as needs_login when expiry timestamps exist but no credential material', () => {
+    // A hand-edited/partial file can carry future expiries and scope but no
+    // token strings; resolveUserToken() yields null and the check must not say ready.
+    writeTokenFile('ou_no_material', {
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_no_material', ['im:chat:read']))
+      .toMatchObject({ state: 'needs_login', grantedScopes: [], missingScopes: ['im:chat:read'] });
+
+    writeTokenFile('ou_empty_access', {
+      access_token: '',
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_empty_access', ['im:chat:read']))
+      .toMatchObject({ state: 'needs_login' });
+
+    // A future refresh_expires_at must not validate an empty refresh_token.
+    writeTokenFile('ou_empty_refresh', {
+      access_token: 'tok',
+      refresh_token: '',
+      expires_at: new Date(Date.now() - 3600_000).toISOString(),
+      refresh_expires_at: new Date(Date.now() + 86400_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_empty_refresh', ['im:chat:read']))
+      .toMatchObject({ state: 'needs_login' });
+  });
+
+  it('accepts legacy broad im:chat as satisfying im:chat:read, but never the reverse or a prefix overreach', () => {
+    writeTokenFile('ou_legacy_chat', {
+      access_token: 'tok',
+      refresh_token: 'ref',
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      refresh_expires_at: new Date(Date.now() + 86400_000).toISOString(),
+      scope: 'im:chat',
+    });
+    const legacyRead = tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_legacy_chat', ['im:chat:read']);
+    expect(legacyRead).toMatchObject({ state: 'ready', grantedScopes: ['im:chat:read'], missingScopes: [] });
+
+    // A broad grant must not cover newer granular write/member scopes.
+    for (const required of ['im:chat:create', 'im:chat.members:read', 'im:chat.members:write_only']) {
+      expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_legacy_chat', [required]).state).toBe('missing');
+    }
+
+    // The reverse direction: a narrow im:chat:read grant does not satisfy broad im:chat.
+    writeTokenFile('ou_narrow_chat', {
+      access_token: 'tok',
+      refresh_token: 'ref',
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    const reverse = tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_narrow_chat', ['im:chat']);
+    expect(reverse).toMatchObject({ state: 'missing', grantedScopes: [], missingScopes: ['im:chat'] });
+  });
 });
 
 describe('POST /api/sessions/:sessionId/auth-check IPC route', () => {

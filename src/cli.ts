@@ -9735,6 +9735,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               为本轮发起人生成飞书授权链接，返回 JSON；单聊由 Agent 发给用户，群聊由 botmux 私聊发起人
   auth wait --request-id <id> [--json]
               等待当前授权请求就绪，最多 5 分钟；成功后可重试原操作
+  auth check --scope "<scope1 scope2,...>" [--json]
+              只读检查本轮发起人对本应用的飞书权限是否已就绪；不发起授权，退出码 0=就绪、1=缺失或无法核验
   mojo-containment list|revoke
               查看 / 显式撤销无法自证静止的 mojo containment handle（设备隔离
               blocker 的可审计操作员出口；revoke 需 --yes，存活证据需 --force）

@@ -19,6 +19,7 @@ import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
 import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
+import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
@@ -79,8 +80,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   const policy = boundLarkPlatformPolicy(bot);
   const local = policy === 'platform-only' ? null
     : await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal);
-  const missing = scopes.filter(scope => !local?.scopes?.includes(scope)
-    && !(scope === 'im:chat:read' && local?.scopes?.includes('im:chat')));
+  const missing = scopes.filter(scope => !(local?.scopes ?? []).some(granted => larkScopeSatisfies(scope, granted)));
   const credential = await deps.resolve({ bot, openId: owner, delegated: false,
     sessionId: `oncall-improvement:${bot.larkAppId}`, botAppToken: async () => missing.length ? null : local?.accessToken ?? null });
   signal.throwIfAborted();

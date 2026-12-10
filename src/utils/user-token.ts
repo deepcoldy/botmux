@@ -32,6 +32,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
 import { ON_DEMAND_USER_SCOPES, RESOURCE_DOWNLOAD_OAUTH_SCOPES } from './lark-scope-catalog.js';
+import { larkScopeSatisfies } from './lark-scope-match.js';
 import { isUsableOpenId } from './open-id.js';
 import {
   hostedOAuthAppMarked,
@@ -489,15 +490,22 @@ export function checkUserTokenScopes(
       return { state: 'needs_login', grantedScopes: [], missingScopes: required };
     }
     const { token } = loaded;
-    const accessValid = isValid(token.expires_at);
-    const refreshValid = isValid(token.refresh_expires_at) || (!token.refresh_expires_at && !!token.refresh_token);
+    // Expiry timestamps alone are not enough: a hand-edited or partially
+    // written file can carry a future expires_at with no credential material.
+    // resolveUserToken() then yields null, so reporting ready would make the
+    // CLI exit 0 for a token that cannot be used.
+    const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
+    const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
+    const accessValid = hasAccessToken && isValid(token.expires_at);
+    const refreshValid = hasRefreshToken
+      && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
     if (!accessValid && !refreshValid) {
       return { state: 'needs_login', grantedScopes: [], missingScopes: required };
     }
     const expiresAt = reportedExpiry(token.expires_at);
     const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
-    const storedScopes = new Set(splitScopes(token.scope));
-    if (storedScopes.size === 0) {
+    const storedScopes = splitScopes(token.scope);
+    if (storedScopes.length === 0) {
       return {
         state: 'unknown',
         grantedScopes: [],
@@ -506,8 +514,9 @@ export function checkUserTokenScopes(
         ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
       };
     }
-    const grantedScopes = required.filter(scope => storedScopes.has(scope));
-    const missingScopes = required.filter(scope => !storedScopes.has(scope));
+    const isGranted = (scope: string) => storedScopes.some(granted => larkScopeSatisfies(scope, granted));
+    const grantedScopes = required.filter(isGranted);
+    const missingScopes = required.filter(scope => !isGranted(scope));
     return {
       state: missingScopes.length === 0 ? 'ready' : 'missing',
       grantedScopes,
