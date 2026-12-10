@@ -25,9 +25,11 @@ import {
   backgroundTurn,
   claudeHarnessRunnable,
   cleanUpClaudeHarnesses,
+  coldRestart,
   promptReadyCount,
   restart,
   setupFakeClaude,
+  type Generation,
 } from './helpers/claude-worker-harness.js';
 
 let dataDir: string | undefined;
@@ -46,14 +48,23 @@ const advisorArg = (launch: Launch) => {
   return i >= 0 ? launch.args[i + 1] : undefined;
 };
 
-/** Wait for the refused+retry launch pair without treating the original
- *  worker's exit as an immediate failure. Under heavy parallel `bun test`
- *  load the worker's fatal pane-death path can win the race with the
- *  claude_exit drop and the daemon supervises a replacement; the launch log is
- *  shared, so either convergence path satisfies the count. Returns whether the
- *  original worker was superseded (exited) before the pair appeared. */
-async function waitForRetryPair(
-  g: { child: { exitCode: number | null } },
+/** Poll the shared launch log until it reaches `target` launches. */
+async function waitForLaunchCount(launches: () => Launch[], target: number, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (launches().length >= target) return;
+    await new Promise(done => setTimeout(done, 250));
+  }
+  throw new Error(`timed out waiting for ${target} launches (got ${launches().length})`);
+}
+
+/** Wait for the refused+retry pair, returning as soon as the original worker
+ *  exits if the pair is not yet present. Under heavy parallel `bun test` load
+ *  the fatal pane-death path can supersede the worker; the caller then drives
+ *  an explicit resumed replacement via the harness restart helper. The launch
+ *  log is shared, so a replacement from either source satisfies the count. */
+async function waitForRetryPairOrExit(
+  g: Generation,
   launches: () => Launch[],
   target: number,
   timeoutMs = 60_000,
@@ -178,43 +189,53 @@ describe.skipIf(!claudeHarnessRunnable)('per-session Advisor through a real work
     const dropped = t('card.advisor.startup_dropped', { model: 'bogus' }, 'zh');
     const notices = () => reply.mock.calls.filter(call => (call as unknown[])[1] === dropped).length;
     // Under heavy parallel `bun test` load the worker's fatal pane-death path
-    // can win the race and exit before the in-process retry; the structured
-    // advisor-rejection error then drives the same drop and a supervisor
-    // replacement converges. Accept that handoff instead of hard-failing on the
-    // dead child; the deterministic handler test covers exactly-once cleanup.
-    let handoff = false;
-    // Picked twice within a minute: each refusal costs one retry, never the
-    // conversation and never the session.
+    // can win the race and exit before the in-process retry. The structured
+    // advisor-rejection error still drives the daemon drop; in that case the
+    // harness explicitly drives a resumed replacement with the restart helper
+    // (the minimal pool init does not run the real daemon supervisor), and we
+    // validate the same refused+default-resume pair from the shared launch log.
+    let gen: Generation = g;
+    let tookOver = false;
+    // Picked twice within a minute in the in-process path: each refusal costs
+    // one retry, never the conversation and never the session.
     for (const round of [1, 2]) {
       const before = launches().length;
-      const readyBefore = promptReadyCount(g);
-      await g.waitFor(() => pool.liveSessionAtTurnBoundary(ds), `round ${round}: a settled turn boundary`, 45_000);
+      const readyBefore = promptReadyCount(gen);
+      await gen.waitFor(() => pool.liveSessionAtTurnBoundary(ds), `round ${round}: a settled turn boundary`, 45_000);
       // The card's pick, applied the way the handler does after the save.
       ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
       forgetClaudeAdvisorApplyAttempt(ds);
       expect(applyPendingClaudeAdvisor(ds, { postCard: async () => 'om_card' })).toBe('restarting');
-      const convergence = await waitForRetryPair(g, launches, before + 2, 60_000);
-      if (convergence.exited) {
-        handoff = true;
+      const convergence = await waitForRetryPairOrExit(gen, launches, before + 2, 60_000);
+      if (!convergence.reached && convergence.exited) {
+        tookOver = true;
         // The fatal structured-error path must have cleared the choice before
-        // the supervisor replacement relaunches.
+        // the replacement relaunches.
         expect(ds.session.claudeAdvisor).toBeUndefined();
         await vi.waitFor(() => expect(notices()).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
-        break;
+        // Explicit supervisor act: a fresh resumed worker using the same
+        // advisor-aware launcher (the cleared record means no --advisor).
+        gen = await coldRestart(h, gen, {
+          cliPathOverride: join(h.root, 'claude-advisor'),
+          cliVersion: '2.1.305',
+        });
+        await waitForLaunchCount(launches, before + 2, 60_000);
+      } else {
+        expect(convergence.reached).toBe(true);
       }
-      expect(convergence.reached).toBe(true);
       const [refused, retry] = launches().slice(before);
       expect(advisorArg(refused!)).toBe('bogus');
       expect(advisorArg(retry!)).toBeUndefined();
       // The flag failed, not the conversation: the retry resumes it.
       expect(retry!.args).toEqual(expect.arrayContaining(['--resume', h.sessionId]));
       expect(ds.session.claudeAdvisor).toBeUndefined();
-      await g.waitFor(() => promptReadyCount(g) > readyBefore, `round ${round}: the retry ready`, 45_000);
+      if (tookOver) break; // replacement is not wired to this ds/handler; the pair is the assertion
+      await gen.waitFor(() => promptReadyCount(gen) > readyBefore, `round ${round}: the retry ready`, 45_000);
       await vi.waitFor(() => expect(notices()).toBe(round));
-      await g.waitFor(() => ds.session.claudeAdvisorLaunch === 'default', `round ${round}: the retry reported`);
+      await gen.waitFor(() => ds.session.claudeAdvisorLaunch === 'default', `round ${round}: the retry reported`);
     }
-    if (handoff) {
-      // The supervisor handoff is the load-induced path; exact claude_exit
+    if (tookOver) {
+      // The helper-driven takeover is the load-induced path; exact claude_exit
       // counts and total launches are only meaningful for the in-process path.
       expect(ds.cliStartupFailureReason).toBeUndefined();
       return;
