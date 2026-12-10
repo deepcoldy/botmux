@@ -43680,7 +43680,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       attachments: [],
       ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
       sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
-      threadRootId: input.threadRootId,
+      ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
     })),
@@ -43721,6 +43721,54 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
       const body = await resp.json().catch(() => ({})) as Record<string, unknown>;
       return { ok: resp.ok && body.ok === true, status: resp.status, body };
+    },
+    listPeerSessions: async (opts) => {
+      const daemons = listOnlineDaemons(config.session.dataDir).filter(
+        d => !opts?.botAppId || d.larkAppId === opts.botAppId,
+      );
+      const settled = await Promise.allSettled(
+        daemons.map(async (d) => {
+          const resp = await fetchDaemonIpc(d.ipcPort, '/api/sessions', {
+            method: 'GET',
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (!resp.ok) return [];
+          const body = await resp.json().catch(() => ({})) as { sessions?: Array<Record<string, unknown>> };
+          const rows = Array.isArray(body.sessions) ? body.sessions : [];
+          return rows
+            .filter(r => typeof r.sessionId === 'string' && typeof r.chatId === 'string')
+            .filter(r => opts?.includeClosed || r.status === 'active')
+            .map(r => {
+              const rawRoot = typeof r.rootMessageId === 'string' && /^om_[A-Za-z0-9_-]+$/.test(r.rootMessageId)
+                ? r.rootMessageId
+                : undefined;
+              const rawChatType: 'p2p' | 'group' | undefined = r.chatType === 'p2p'
+                ? 'p2p'
+                : (r.chatType === 'group' ? 'group' : undefined);
+              const rawScope: 'thread' | 'chat' | undefined = r.scope === 'thread'
+                ? 'thread'
+                : (r.scope === 'chat' ? 'chat' : undefined);
+              const lastActiveAt = typeof r.lastMessageAt === 'number'
+                ? r.lastMessageAt
+                : (typeof r.createdAt === 'number' ? r.createdAt : undefined);
+              return {
+                sessionId: String(r.sessionId),
+                larkAppId: typeof r.larkAppId === 'string' && r.larkAppId ? r.larkAppId : d.larkAppId,
+                botName: (typeof r.botName === 'string' && r.botName) || d.botName || undefined,
+                chatId: String(r.chatId),
+                chatName: typeof r.chatName === 'string' && r.chatName ? r.chatName : undefined,
+                chatType: rawChatType,
+                scope: rawScope,
+                rootMessageId: rawRoot,
+                title: typeof r.title === 'string' && r.title ? r.title : undefined,
+                workingDir: typeof r.workingDir === 'string' && r.workingDir ? r.workingDir : undefined,
+                status: typeof r.status === 'string' ? r.status : undefined,
+                lastActiveAt,
+              };
+            });
+        }),
+      );
+      return settled.flatMap(r => (r.status === 'fulfilled' ? r.value : []));
     },
     log: (level, message) => (level === 'warn' ? logger.warn(message) : logger.info(message)),
   });

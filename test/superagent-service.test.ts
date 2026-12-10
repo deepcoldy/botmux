@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SuperAgentConfig } from '../src/core/superagent/model.js';
+import type { SuperAgentConfig, SuperAgentDiscoverableSession } from '../src/core/superagent/model.js';
 import {
   SuperAgentError,
   createSuperAgentService,
@@ -31,7 +31,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
   const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
   const repliedTexts: Array<{ targetMessageId: string; text: string; replyInThread?: boolean; messageId: string }> = [];
   const repliedCards: Array<{ targetMessageId: string; cardJson: string; replyInThread?: boolean; messageId: string }> = [];
-  const localWorkerTurns: Array<{ chatId: string; threadRootId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
+  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string }> = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
   const createdGroups: Array<{ name: string; workerAppId: string; ownerOpenId?: string; chatMode?: 'group' | 'topic'; chatId: string }> = [];
@@ -43,6 +43,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
   let resolvedThreadIds: Record<string, string> = {};
   let dmOpenToEveryone = false;
   let workerGate: { promise: Promise<void>; resolve: () => void } | null = null;
+  let peerSessions: SuperAgentDiscoverableSession[] = [];
 
   const service: SuperAgentService = createSuperAgentService({
     larkAppId: 'cli_router',
@@ -115,8 +116,11 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
     },
     deliverPeerWorkerTurn: async (targetAppId, payload) => {
       peerDeliveries.push({ targetAppId, payload });
-      return { ok: true, sessionId: `sess_peer_${peerDeliveries.length}` };
+      return { ok: true, sessionId: payload.workerSessionId ?? `sess_peer_${peerDeliveries.length}` };
     },
+    listPeerSessions: async (opts) => peerSessions.filter(
+      s => (!opts?.botAppId || s.larkAppId === opts.botAppId) && (opts?.includeClosed || s.status === 'active'),
+    ),
     now: () => currentNow,
   });
 
@@ -141,6 +145,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       return { release: () => { workerGate = null; resolve(); } };
     },
     setResolvedThreadId: (msgId: string, threadId: string) => { resolvedThreadIds[msgId] = threadId; },
+    setPeerSessions: (rows: SuperAgentDiscoverableSession[]) => { peerSessions = rows; },
     failNextLocalWorkerOnce: () => { failNextLocalWorker = true; },
     failNextSendTextOnce: (chatId: string) => { failNextSendTextInChat = chatId; },
     failNextCreateGroupOnce: () => { failNextCreateGroup = true; },
@@ -1302,6 +1307,194 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         text: '彻底断开后发新消息',
       });
       expect(afterClosedInbound.path).toBe('router_eval');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('跨 Bot 活跃会话发现与中途认领桥接：支持非 Super-Agent 老会话无损接管、复用与权限隔离', async () => {
+    const h = setupHarness();
+    try {
+      h.setPeerSessions([
+        {
+          sessionId: 'sess_router_main',
+          larkAppId: 'cli_router',
+          botName: 'RouterBot',
+          chatId: 'oc_dm_user',
+          chatType: 'p2p',
+          title: 'Global Router',
+          status: 'active',
+          lastActiveAt: 90_000,
+        },
+        {
+          sessionId: 'sess_dev_billing',
+          larkAppId: 'cli_dev_worker',
+          botName: 'DevWorker',
+          chatId: 'oc_dev_group_a',
+          chatName: '商业化需求开发群',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: 'om_dev_root_1',
+          title: '优惠券计费重构',
+          workingDir: '/repo/billing',
+          status: 'active',
+          lastActiveAt: 80_000,
+        },
+        {
+          sessionId: 'sess_chat_scope_oncall',
+          larkAppId: 'cli_dev_worker',
+          botName: 'DevWorker',
+          chatId: 'oc_dev_group_chat_scope',
+          chatName: '网关热修群',
+          chatType: 'group',
+          scope: 'chat',
+          title: '网关 502 热修',
+          workingDir: '/repo/gateway',
+          status: 'active',
+          lastActiveAt: 70_000,
+        },
+      ]);
+
+      const ownerCaller = {
+        sessionId: 'sess_router_main',
+        larkAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p' as const,
+        callerOpenId: 'ou_owner',
+        ownerOpenId: 'ou_owner',
+      };
+
+      // 1. 非 Owner 严禁枚举跨 Bot 会话或中途认领
+      await expect(
+        h.service.handleCli(
+          { action: 'sessions', query: '计费' },
+          { ...ownerCaller, callerOpenId: 'ou_colleague', ownerOpenId: 'ou_colleague' },
+        ),
+      ).rejects.toMatchObject({ code: 'superagent_owner_required' });
+      await expect(
+        h.service.handleCli(
+          { action: 'route', adoptSessionId: 'sess_dev_billing', brief: '排查问题' },
+          { ...ownerCaller, callerOpenId: 'ou_colleague', ownerOpenId: 'ou_colleague' },
+        ),
+      ).rejects.toMatchObject({ code: 'superagent_owner_required' });
+
+      // 2. Owner 关键词搜索：过滤掉 Router 自身会话，精准命中目标开发群会话
+      const found = await h.service.handleCli({ action: 'sessions', query: '商业化' }, ownerCaller);
+      const foundSessions = found.sessions as SuperAgentDiscoverableSession[];
+      expect(foundSessions).toHaveLength(1);
+      expect(foundSessions[0]?.sessionId).toBe('sess_dev_billing');
+      expect(foundSessions[0]?.boundTicketId).toBeUndefined();
+
+      // 3. 禁止认领 Router 自身会话
+      await expect(
+        h.service.handleCli({ action: 'route', adoptSessionId: 'sess_router_main', brief: 'self' }, ownerCaller),
+      ).rejects.toMatchObject({ code: 'cannot_adopt_router_session' });
+
+      // 4. 从外部排查群 B 发起请求 → 中途认领开发群 A 的老会话（不新建线程），并绑定外部订阅与请求 ID
+      await h.service.handleExternalInbound({
+        requestId: 'req_bridge_1',
+        externalChatId: 'ext_troubleshoot_group_b',
+        externalThreadId: 'ext_thread_b1',
+        senderName: '排查同事',
+        text: '刚上线的优惠券计费报错了，帮忙查一下',
+      });
+      const adopted = await h.service.handleCli(
+        {
+          action: 'route',
+          adoptSessionId: 'sess_dev_billing',
+          workerAppId: 'cli_dev_worker',
+          brief: '排查群 B 反馈优惠券计费上线报错，请结合当前开发上下文定位根因。',
+          externalChatId: 'ext_troubleshoot_group_b',
+          externalRefId: 'ext_thread_b1',
+          externalRequestId: 'req_bridge_1',
+        },
+        ownerCaller,
+      );
+      expect(adopted.mode).toBe('adopt');
+      expect(adopted.reusedTicket).toBe(false);
+      expect((adopted.ticket as { ticketId: string }).ticketId).toBe('T-1');
+      // 必须直接投递给开发群 A 的原 Bot 与原话题根，不发新种子消息
+      expect(h.peerDeliveries).toHaveLength(1);
+      expect(h.peerDeliveries[0]?.targetAppId).toBe('cli_dev_worker');
+      expect(h.peerDeliveries[0]?.payload.workerChatId).toBe('oc_dev_group_a');
+      expect(h.peerDeliveries[0]?.payload.workerThreadRoot).toBe('om_dev_root_1');
+      expect(h.peerDeliveries[0]?.payload.workerSessionId).toBe('sess_dev_billing');
+
+      // 5. 再次查询 sessions 应标注已绑定 T-1；重复 adopt 同一会话应复用 T-1 而非建重复工单
+      const listedAgain = await h.service.handleCli({ action: 'sessions', query: '商业化' }, ownerCaller);
+      expect((listedAgain.sessions as SuperAgentDiscoverableSession[])[0]?.boundTicketId).toBe('T-1');
+      const adoptedAgain = await h.service.handleCli(
+        {
+          action: 'route',
+          adoptSessionId: 'sess_dev_billing',
+          workerAppId: 'cli_dev_worker',
+          brief: '补充排查日志 ID',
+        },
+        ownerCaller,
+      );
+      expect(adoptedAgain.reusedTicket).toBe(true);
+      expect((adoptedAgain.ticket as { ticketId: string }).ticketId).toBe('T-1');
+
+      // 6. 跨 Bot 老会话回合结束未手动 relay，Worker 侧宿主兜底自动回传经 forwardRouterCallback 自动结算外部请求 req_bridge_1
+      const peerWorkerService = createSuperAgentService({
+        larkAppId: 'cli_dev_worker',
+        dataDir: h.dataDir,
+        getConfig: () => ({ enabled: false }),
+        sendText: async () => 'om_peer_unused',
+        replyText: async () => 'om_peer_reply_unused',
+        deliverLocalWorkerTurn: async () => ({ sessionId: 'sess_dev_billing', created: false }),
+        deliverLocalRouterTurn: async () => ({ sessionId: 'sess_unused', created: false }),
+        forwardRouterCallback: async (_routerAppId, payload) => ({
+          ok: true,
+          status: 200,
+          body: await h.service.handleRouterCallback(payload),
+        }),
+        now: () => 60_000,
+      });
+      try {
+        await peerWorkerService.onWorkerTurnSettled({
+          sessionId: 'sess_dev_billing',
+          chatId: 'oc_dev_group_a',
+          rootMessageId: 'om_dev_root_1',
+          turnId: 'turn_adopted_1',
+          outcome: 'delivered',
+          startedAt: 50_000,
+          settledAt: 60_000,
+          finalText: '已定位：满减券精度截断导致 NPE，已提交修复 MR。',
+        });
+      } finally {
+        peerWorkerService.close();
+      }
+      const settledExt = await h.service.handleExternalInbound({
+        requestId: 'req_bridge_1',
+        externalChatId: 'ext_troubleshoot_group_b',
+        externalThreadId: 'ext_thread_b1',
+        text: 'idempotent check',
+      });
+      expect(settledExt.status).toBe('completed');
+      expect(settledExt.turn.replyText).toBe('已定位：满减券精度截断导致 NPE，已提交修复 MR。');
+
+      // 7. 支持认领无 rootMessageId 的 chat-scope 普通群会话，并支持后续同话题零成本直通
+      const adoptedChatScope = await h.service.handleCli(
+        {
+          action: 'route',
+          adoptSessionId: 'sess_chat_scope_oncall',
+          workerAppId: 'cli_dev_worker',
+          brief: '排查网关 502 突刺',
+          externalChatId: 'ext_gateway_group',
+          externalRefId: 'ext_gateway_thread',
+        },
+        ownerCaller,
+      );
+      expect((adoptedChatScope.ticket as { ticketId: string }).ticketId).toBe('T-2');
+      const followChatScope = await h.service.handleExternalInbound({
+        requestId: 'req_gw_follow',
+        externalChatId: 'ext_gateway_group',
+        externalThreadId: 'ext_gateway_thread',
+        text: '再看下灰度节点指标',
+      });
+      expect(followChatScope.path).toBe('passthrough_external');
+      expect(followChatScope.ticketId).toBe('T-2');
     } finally {
       h.service.close();
     }
