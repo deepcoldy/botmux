@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import type { BotConfig } from '../src/bot-registry.js';
-import { collectImprovementEvidence, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
+import { collectImprovementEvidence, evidenceText, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 import { sha256 } from '../src/services/oncall-improvement/store.js';
@@ -682,6 +682,13 @@ describe('Oncall analyzer boundary', () => {
     const content = '运行 `larkdev fg diagnose --app Feishu --feature-key <KEY> --id-type lark_user_id --id-value <UID>`';
     const [prepared] = prepareImprovementTargets([{ id: 'skill-fg', kind: 'skill', content }]);
     expect(JSON.parse(prepared!.json).content).toBe(content);
+  });
+
+  it('blocks a bracketed AWS-style credential in skill targets and scrubs it from evidence', () => {
+    const content = 'AWS_SECRET_ACCESS_KEY=<ExampleAccessKeyMaterialForTests01234567>';
+    expect(() => prepareImprovementTargets([{ id: 'skill-credential', kind: 'skill', content }]))
+      .toThrow(SensitiveTargetContentError);
+    expect(evidenceText(content)).toBe('AWS_SECRET_ACCESS_KEY=<redacted>');
   });
 
   it('blocks unknown concatenated *key credentials at the target gate but keeps ordinary -key words (R2 P2-1)', () => {

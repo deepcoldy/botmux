@@ -90,7 +90,9 @@ const IDENT_CORE = `[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48}`;
 const ASSIGN_CANDIDATE_PATTERN = new RegExp(`\\b(${IDENT_CORE})\\s*([=:])\\s*`, 'gi');
 const FLAG_CANDIDATE_PATTERN = new RegExp(`(--?${IDENT_CORE})(\\s+)`, 'gi');
 const EXPLICIT_ENV_PATTERN = /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g;
-const PLACEHOLDER_VALUE = /^<[\p{L}\p{N}_.-]+>$/u;
+// Long unbroken ASCII alphanumerics can be opaque credentials, including
+// AWS secret access keys. Keep masking them even inside angle brackets.
+const PLACEHOLDER_VALUE = /^<(?![A-Za-z0-9]{20,}>$)[\p{L}\p{N}_.-]+>$/u;
 const URL_QUERY_PATTERN = /(https?:\/\/[^\s?]+)\?([^\s]+)/gi;
 
 /** Scan key=value / --flag value candidates linearly. `valueIsDelimiter`

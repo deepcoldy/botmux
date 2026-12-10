@@ -16,6 +16,7 @@ describe('insight scrub', () => {
   it.each([
     'token=<KEY>',
     '--token <KEY>',
+    '--token <your_token>',
     'api_key=<FG名称>',
     '--api-key <FG名称>',
     'OPENAI_API_KEY=<KEY>',
@@ -35,6 +36,16 @@ describe('insight scrub', () => {
     ['token=<sk-fixture123456>', 'token=<redacted>'],
   ])('still redacts credentials in %s', (text, expected) => {
     expect(scrubSecrets(text)).toBe(expected);
+  });
+
+  it.each([
+    ['AWS_SECRET_ACCESS_KEY=', 'ExampleAccessKeyMaterialForTests01234567'],
+    ['LARK_APP_SECRET=', '0123456789abcdef0123456789abcdef'],
+    ['OPENAI_API_KEY=', 'abcdefghijklmnop123456'],
+    ['BOTMUX_CUSTOM=', 'abcdefghijklmnop123456'],
+    ['--token ', 'abcdefghijklmnop123456'],
+  ])('still redacts an opaque credential wrapped in angle brackets after %s', (prefix, value) => {
+    expect(scrubSecrets(`${prefix}<${value}>`)).toBe(`${prefix}<redacted>`);
   });
 
   it.each(['feature-key', 'feature_key', 'featureKey'])('preserves public FG names under %s', name => {
