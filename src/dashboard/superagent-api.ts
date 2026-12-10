@@ -78,6 +78,15 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/** 安全解码路径段：畸形百分号编码返回 null（由调用方回 400，而不是让 URIError 变 500）。 */
+function safeDecodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function buildJumpUrl(ticket: SuperAgentTicket, brand: Brand): string | undefined {
   if (!ticket.workerChatId) return undefined;
   if (ticket.workerThreadId) return threadAppLink(ticket.workerChatId, ticket.workerThreadId, brand);
@@ -230,10 +239,11 @@ export async function handleSuperAgentApi(
   // POST /api/superagent/tickets/:appId/:ticketId/close|reopen
   const ticketActionMatch = /^\/api\/superagent\/tickets\/([^/]+)\/([^/]+)\/(close|reopen)$/.exec(url.pathname);
   if (method === 'POST' && ticketActionMatch) {
-    const appId = decodeURIComponent(ticketActionMatch[1]);
-    const ticketId = normalizeTicketId(decodeURIComponent(ticketActionMatch[2]));
+    const appId = safeDecodePathSegment(ticketActionMatch[1]!);
+    const rawTicketId = safeDecodePathSegment(ticketActionMatch[2]!);
+    const ticketId = rawTicketId ? normalizeTicketId(rawTicketId) : null;
     const action = ticketActionMatch[3];
-    if (!isValidAppId(appId) || !ticketId) {
+    if (!appId || !isValidAppId(appId) || !ticketId) {
       json(res, 400, { ok: false, error: 'invalid_ticket_target' });
       return true;
     }
@@ -266,9 +276,10 @@ export async function handleSuperAgentApi(
   // POST|DELETE /api/superagent/tickets/:appId/:ticketId/subscriptions
   const subMatch = /^\/api\/superagent\/tickets\/([^/]+)\/([^/]+)\/subscriptions$/.exec(url.pathname);
   if ((method === 'POST' || method === 'DELETE') && subMatch) {
-    const appId = decodeURIComponent(subMatch[1]);
-    const ticketId = normalizeTicketId(decodeURIComponent(subMatch[2]));
-    if (!isValidAppId(appId) || !ticketId) {
+    const appId = safeDecodePathSegment(subMatch[1]!);
+    const rawTicketId = safeDecodePathSegment(subMatch[2]!);
+    const ticketId = rawTicketId ? normalizeTicketId(rawTicketId) : null;
+    if (!appId || !isValidAppId(appId) || !ticketId) {
       json(res, 400, { ok: false, error: 'invalid_ticket_target' });
       return true;
     }
@@ -340,7 +351,8 @@ export async function handleSuperAgentApi(
   // GET /api/superagent/external/turns/:requestId（查询通用外部渠道请求状态与最终回复）
   const extTurnMatch = /^\/api\/superagent\/external\/turns\/([^/]+)$/.exec(url.pathname);
   if (method === 'GET' && extTurnMatch) {
-    const requestId = decodeURIComponent(extTurnMatch[1]).trim();
+    const decodedRequestId = safeDecodePathSegment(extTurnMatch[1]!);
+    const requestId = decodedRequestId?.trim() ?? '';
     if (!requestId) {
       json(res, 400, { ok: false, error: 'invalid_request_id' });
       return true;

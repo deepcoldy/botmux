@@ -548,6 +548,39 @@ export class SuperAgentStore {
     });
   }
 
+  /**
+   * 投递成功后刷新路由时间/会话，并仅在工单仍活跃时把 `open` 推进为 `running`。
+   * 条件更新避免「投递期间人工关单」被投递后的旧快照写回成 running（关单被复活）。
+   * 返回更新后的工单；工单已终态（closed/done）或不存在时返回 undefined。
+   */
+  markRoutedIfActive(
+    routerAppId: string,
+    ticketId: string,
+    patch: { workerSessionId?: string; now?: number },
+  ): SuperAgentTicket | undefined {
+    const now = patch.now ?? Date.now();
+    return this.runInTx(() => {
+      const result = this.db
+        .prepare(`
+          UPDATE sa_tickets
+          SET status = CASE WHEN status = 'open' THEN 'running' ELSE status END,
+              worker_session_id = COALESCE(?, worker_session_id),
+              last_routed_at = ?, updated_at = ?
+          WHERE router_app_id = ? AND ticket_id = ?
+            AND status IN ('open', 'running', 'waiting')
+        `)
+        .run(
+          patch.workerSessionId ?? null,
+          now,
+          now,
+          routerAppId,
+          ticketId,
+        );
+      if (Number(result.changes ?? 0) === 0) return undefined;
+      return this.getTicket(routerAppId, ticketId);
+    });
+  }
+
   listTickets(
     routerAppId: string,
     opts?: { activeOnly?: boolean; limit?: number },

@@ -41,12 +41,15 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
   let failNextCreateGroup = false;
   let groupSeq = 1;
   let resolvedThreadIds: Record<string, string> = {};
+  let dmOpenToEveryone = false;
+  let workerGate: { promise: Promise<void>; resolve: () => void } | null = null;
 
   const service: SuperAgentService = createSuperAgentService({
     larkAppId: 'cli_router',
     dataDir,
     getConfig: () => config,
     isOwnerOpenId: openId => openId === 'ou_owner',
+    isDmOpenToEveryone: () => dmOpenToEveryone,
     sendText: async (chatId, text) => {
       if (failNextSendTextInChat === chatId) {
         failNextSendTextInChat = null;
@@ -92,6 +95,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       return messageId;
     },
     deliverLocalWorkerTurn: async (input) => {
+      if (workerGate) await workerGate.promise;
       if (failNextLocalWorker) {
         failNextLocalWorker = false;
         throw new Error('worker_busy_timeout');
@@ -129,6 +133,13 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
     createdGroups,
     setNow: (ms: number) => { currentNow = ms; },
     setConfig: (next: SuperAgentConfig | undefined) => { config = next; },
+    setDmOpen: (open: boolean) => { dmOpenToEveryone = open; },
+    blockNextWorker: (): { release: () => void } => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(r => { resolve = r; });
+      workerGate = { promise, resolve };
+      return { release: () => { workerGate = null; resolve(); } };
+    },
     setResolvedThreadId: (msgId: string, threadId: string) => { resolvedThreadIds[msgId] = threadId; },
     failNextLocalWorkerOnce: () => { failNextLocalWorker = true; },
     failNextSendTextOnce: (chatId: string) => { failNextSendTextInChat = chatId; },
@@ -629,6 +640,117 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         scope: 'chat',
         senderOpenId: 'ou_owner',
       })).toBe('');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('开放私聊（p2pOpen/无白名单）下非 Owner 私聊不得进入 Router 面、看不到工单表、不能调管理 CLI', async () => {
+    const h = setupHarness();
+    h.setDmOpen(true);
+    try {
+      // Owner 先建一张工单
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'OWNER 私密任务', brief: '仅 Owner 可见' },
+        { sessionId: 's_owner', larkAppId: 'cli_router', chatId: 'oc_owner_dm', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+
+      // 非 Owner 私聊：决策不是 router_eval/passthrough，而是 not_surface（回落普通会话）
+      const strangerInbound = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_stranger_dm',
+        chatType: 'p2p',
+        messageId: 'om_stranger_1',
+        text: '帮我看下全局任务',
+        senderOpenId: 'ou_stranger',
+        isSlashCommand: false,
+      });
+      expect(strangerInbound.handled).toBe(false);
+      if (!strangerInbound.handled) expect(strangerInbound.decision.kind).toBe('not_surface');
+
+      // 注入给普通会话的 Router 上下文块不得包含工单标题/摘要
+      const strangerBlock = h.service.renderContextBlock({
+        chatId: 'oc_stranger_dm', chatType: 'p2p', scope: 'chat', senderOpenId: 'ou_stranger',
+      });
+      expect(strangerBlock).not.toContain('OWNER 私密任务');
+      expect(strangerBlock).not.toContain('<botmux_superagent_router>');
+
+      // 管理类 CLI（list/show/close/route）对开放私聊的非 Owner 一律 403
+      await expect(h.service.handleCli(
+        { action: 'list', all: true },
+        { sessionId: 's_stranger', larkAppId: 'cli_router', chatId: 'oc_stranger_dm', chatType: 'p2p', callerOpenId: 'ou_stranger' },
+      )).rejects.toMatchObject({ status: 403, code: 'superagent_owner_required' });
+      await expect(h.service.handleCli(
+        { action: 'close', ticketId: 'T-1' },
+        { sessionId: 's_stranger', larkAppId: 'cli_router', chatId: 'oc_stranger_dm', chatType: 'p2p', callerOpenId: 'ou_stranger' },
+      )).rejects.toMatchObject({ status: 403 });
+
+      // Owner 本人在开放私聊下仍可正常使用 Router
+      const ownerBlock = h.service.renderContextBlock({
+        chatId: 'oc_owner_dm', chatType: 'p2p', scope: 'chat', senderOpenId: 'ou_owner',
+      });
+      expect(ownerBlock).toContain('OWNER 私密任务');
+      const ownerList = await h.service.handleCli(
+        { action: 'list', all: true },
+        { sessionId: 's_owner', larkAppId: 'cli_router', chatId: 'oc_owner_dm', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      expect((ownerList as { tickets: unknown[] }).tickets).toHaveLength(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('投递进行中人工关单：投递完成后不得把工单从 closed 复活成 running（丢失更新）', async () => {
+    const h = setupHarness();
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '中途关单', brief: '验证 TOCTOU' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+
+      const gate = h.blockNextWorker();
+      const inbound = h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_midflight',
+        text: '#T-1 继续处理',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      // 等认领落库并进入被阻塞的投递
+      await new Promise(r => setTimeout(r, 50));
+
+      // 投递 await 期间人工关单
+      await h.service.handleCli(
+        { action: 'close', ticketId: 'T-1' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      gate.release();
+      const result = await inbound;
+      expect(result.handled).toBe(true);
+
+      const shown = await h.service.handleCli(
+        { action: 'show', ticketId: 'T-1' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      ) as { ticket: { status: string } };
+      expect(shown.ticket.status).toBe('closed');
+
+      // route --new 首轮 + 本次在途直通各一次（共 2）
+      expect(h.localWorkerTurns).toHaveLength(2);
+
+      // 关单后的旧锚点/标签不再产生新投递
+      const again = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_after_close2',
+        text: '#T-1 再来一次',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(again.handled).toBe(false);
+      expect(h.localWorkerTurns).toHaveLength(2);
     } finally {
       h.service.close();
     }

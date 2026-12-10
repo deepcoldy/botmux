@@ -388,6 +388,9 @@ function SuperAgentPage() {
   const [chatNames, setChatNames] = useState<Map<string, string>>(() => new Map());
   const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  // 概览请求代际：切换 Bot 后旧请求（可能因飞书原文回补而延迟）不得覆盖新选择，
+  // 否则页面会显示 A 的工单却用 B 的 appId 发起关闭/订阅，造成跨 Bot 误改。
+  const loadGenRef = useRef(0);
 
   // 新增订阅表单状态（高级调试抽屉内）
   const [subKind, setSubKind] = useState<SuperAgentSubscriptionKind>('thread');
@@ -413,6 +416,7 @@ function SuperAgentPage() {
   }, []);
 
   const load = useCallback(async (appIdOverride?: string) => {
+    const gen = ++loadGenRef.current;
     setError(null);
     try {
       const resp = await fetchSuperAgentOverview({
@@ -420,6 +424,8 @@ function SuperAgentPage() {
         includeClosed: true,
         eventLimit: 50,
       });
+      // 已有更新的请求（典型：快速切换 Bot）发出时，丢弃本次过期响应。
+      if (gen !== loadGenRef.current) return;
       setData(resp);
       if (resp.selectedAppId && resp.selectedAppId !== selectedAppId) {
         setSelectedAppId(resp.selectedAppId);
@@ -429,9 +435,10 @@ function SuperAgentPage() {
         return resp.tickets[0]?.ticketId ?? '';
       });
     } catch (err) {
+      if (gen !== loadGenRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (gen === loadGenRef.current) setLoading(false);
     }
   }, [selectedAppId]);
 
