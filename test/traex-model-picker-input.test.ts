@@ -89,6 +89,19 @@ describe('TraeX ordinary input after /model', () => {
     expect(pty.captureInputState).not.toHaveBeenCalled();
   });
 
+  it('honors a beforeSubmit veto after asynchronous picker recovery with zero paste or Enter', async () => {
+    const { pty, submissions } = terminal([model, composer]);
+    const beforeSubmit = vi.fn(() => false);
+    const result = await createTraexAdapter('/bin/traex').writeInput(pty, 'keep this queued', { beforeSubmit });
+
+    expect(result).toMatchObject({ submitted: false, submissionDisposition: 'untouched' });
+    expect(beforeSubmit).toHaveBeenCalledOnce();
+    expect(pty.sendSpecialKeys).toHaveBeenCalledWith('Escape');
+    expect(pty.sendSpecialKeys).not.toHaveBeenCalledWith('Enter');
+    expect(pty.pasteText).not.toHaveBeenCalled();
+    expect(submissions).toEqual([]);
+  });
+
   it('fails before pasting when asynchronous viewport reads fail during recovery', async () => {
     const { pty, submissions } = terminal([model, composer]);
     let reads = 0;
@@ -97,7 +110,7 @@ describe('TraeX ordinary input after /model', () => {
       throw new Error('viewport unavailable');
     });
     expect(await createTraexAdapter('/bin/traex').writeInput(pty, 'do not lose this'))
-      .toMatchObject({ submitted: false, failureReason: expect.any(String) });
+      .toMatchObject({ submitted: false, submissionDisposition: 'untouched', failureReason: expect.any(String) });
     expect(pty.pasteText).not.toHaveBeenCalled();
     expect(pty.sendSpecialKeys).not.toHaveBeenCalledWith('Enter');
     expect(submissions).toEqual([]);
@@ -111,7 +124,7 @@ describe('TraeX ordinary input after /model', () => {
   ] as const)('fails before pasting when %s, without an ambiguous-submit retry', async (_label, screens, reject) => {
     const { pty, submissions } = terminal([...screens], reject);
     const result = await createTraexAdapter('/bin/traex').writeInput(pty, 'do not lose this');
-    expect(result).toMatchObject({ submitted: false, failureReason: expect.any(String) });
+    expect(result).toMatchObject({ submitted: false, submissionDisposition: 'untouched', failureReason: expect.any(String) });
     expect(result).not.toHaveProperty('recheck');
     expect(pty.pasteText).not.toHaveBeenCalled();
     expect(pty.sendSpecialKeys).not.toHaveBeenCalledWith('Enter');
