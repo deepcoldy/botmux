@@ -49,6 +49,8 @@ interface DashboardSettings {
   groupOwnerNotice: boolean;
   /** Machine-wide default for the #4583 bot-to-bot serial queue (default ON). */
   botToBotSerialInput: boolean;
+  /** Machine-wide bot↔Bot loop breaker (default ON, 100/30min, sender-isolated). */
+  botLoopBreaker: { enabled: boolean; limit: number };
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
@@ -251,6 +253,14 @@ export function parseSettings(s: any): DashboardSettings {
     groupOwnerNotice: s?.groupOwnerNotice !== false,
     // default ON — only an explicit persisted false disables (server snapshot)
     botToBotSerialInput: s?.botToBotSerialInput !== false,
+    botLoopBreaker: {
+      enabled: s?.botLoopBreaker?.enabled !== false,
+      limit: typeof s?.botLoopBreaker?.limit === 'number'
+        && Number.isSafeInteger(s.botLoopBreaker.limit)
+        && s.botLoopBreaker.limit >= 1 && s.botLoopBreaker.limit <= 10000
+        ? s.botLoopBreaker.limit
+        : 100,
+    },
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
     larkOpenApiBaseUrls: {
       feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
@@ -1223,6 +1233,17 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'botToBotSerialInput'}
             dataAction="toggle-bot-to-bot-serial-input"
             onChange={value => saveBoolean('botToBotSerialInput', value)}
+          />
+          <BotLoopBreakerRow
+            value={settings.botLoopBreaker}
+            disabled={dis || savingKey === 'botLoopBreaker'}
+            onSave={patch => {
+              void props.onSave(
+                'botLoopBreaker',
+                { botLoopBreaker: patch },
+                s => ({ ...s, botLoopBreaker: { ...s.botLoopBreaker, ...patch } }),
+              );
+            }}
           />
         </SettingsBlock>
         <SettingsBlock id="settings-experimental" title={tr('settings.sectionExperimental')}>
@@ -2402,8 +2423,53 @@ function SessionCleanupRow(props: {
   );
 }
 
-export function GroupNamePrefixRow(props: {
-  value: string;
+function BotLoopBreakerRow(props: {
+  value: { enabled: boolean; limit: number };
+  disabled: boolean;
+  onSave(patch: { enabled?: boolean; limit?: number }): void;
+}) {
+  const tr = useT();
+  const [limitDraft, setLimitDraft] = useState(String(props.value.limit));
+  useEffect(() => setLimitDraft(String(props.value.limit)), [props.value.limit]);
+  const parsedLimit = Number(limitDraft);
+  const limitValid = Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 10_000;
+  const limitDirty = limitValid && parsedLimit !== props.value.limit;
+  return (
+    <div className="settings-bot-loop-breaker">
+      <ToggleRow
+        title={tr('settings.botLoopBreaker')}
+        help={tr('settings.botLoopBreakerHelp')}
+        checked={props.value.enabled}
+        disabled={props.disabled}
+        dataAction="toggle-bot-loop-breaker"
+        onChange={value => props.onSave({ enabled: value })}
+      />
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.botLoopBreakerLimitHelp')}>
+          {tr('settings.botLoopBreakerLimit')}
+        </FieldTitle>
+        <input
+          type="number"
+          min={1}
+          max={10000}
+          step={1}
+          inputMode="numeric"
+          value={limitDraft}
+          disabled={props.disabled || !props.value.enabled}
+          aria-label={tr('settings.botLoopBreakerLimit')}
+          onChange={e => setLimitDraft(e.currentTarget.value)}
+          onBlur={() => {
+            if (limitDirty) props.onSave({ limit: parsedLimit });
+            else setLimitDraft(String(props.value.limit));
+          }}
+          onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function GroupNamePrefixRow(props: {  value: string;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {

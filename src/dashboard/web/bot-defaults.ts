@@ -212,7 +212,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.commandTriggerChats', 'botDefaults.commandTriggerExcludedChats',
     ],
   },
-  { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir', 'botDefaults.botToBotSerialInput'] },
+  { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir', 'botDefaults.botToBotSerialInput', 'botDefaults.botLoopBreaker', 'botDefaults.botLoopBreakerEnabled', 'botDefaults.botLoopBreakerLimit'] },
   { id: 'session-cap', tab: 'sessions', titleKey: 'botDefaults.sectionSessionCap', fieldKeys: ['botDefaults.maxLiveWorkers', 'botDefaults.idleSuspendMinutes'] },
   { id: 'execution-concurrency', tab: 'sessions', titleKey: 'botDefaults.sectionExecutionConcurrency', fieldKeys: [
     'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
@@ -773,6 +773,8 @@ export type BotDefaultsRow = {
   botToBotSerialInput?: boolean | null;
   /** Resolved global effective value used by the inherit option label. */
   botToBotSerialInputDefault?: boolean;
+  /** Per-bot bot↔Bot loop breaker override; null/absent = inherit global. */
+  botLoopBreaker?: { enabled?: boolean; limit?: number } | null;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;

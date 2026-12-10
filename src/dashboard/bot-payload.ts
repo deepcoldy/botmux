@@ -374,6 +374,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     executionConcurrency: j?.executionConcurrency && typeof j.executionConcurrency === 'object' ? j.executionConcurrency : null,
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
     providerRecovery: j?.providerRecovery && typeof j.providerRecovery === 'object' ? j.providerRecovery : null,
+    botLoopBreaker: j?.botLoopBreaker && typeof j.botLoopBreaker === 'object' ? j.botLoopBreaker : null,
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
@@ -487,6 +488,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   taskProgressInCard: boolean | undefined;
   taskProgressMinSteps: number | undefined;
   botToBotSerialInput: boolean | undefined;
+  botLoopBreaker: { enabled?: boolean; limit?: number } | null;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
@@ -544,6 +546,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     botToBotSerialInput: typeof rawEntry?.botToBotSerialInput === 'boolean'
       ? rawEntry.botToBotSerialInput
       : undefined,
+    // 离线 bot 也带回已保存的 Bot↔Bot 熔断覆盖，缺省保持 null（跟随全局）。
+    botLoopBreaker: rawEntry?.botLoopBreaker && typeof rawEntry.botLoopBreaker === 'object'
+      ? rawEntry.botLoopBreaker
+      : null,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),

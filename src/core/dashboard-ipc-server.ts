@@ -16838,6 +16838,19 @@ botConfigPutRoute<{ providerRecovery?: unknown }>('/api/bot-provider-recovery', 
   respond: value => ({ ok: true, providerRecovery: value ?? null }),
 });
 
+// Per-bot Bot↔Bot loop breaker override. Body `{ botLoopBreaker?: { enabled?,
+// limit? } | null }`: null/空 → 删除本 bot 覆盖、回落全局 config.json。实时读取。
+botConfigPutRoute<{ botLoopBreaker?: unknown }>('/api/bot-bot-loop-breaker', 'botLoopBreaker', {
+  notBound: NOT_BOUND_BODY.okFalse,
+  normalize: (body, spec) => {
+    if (body.botLoopBreaker === null || body.botLoopBreaker === undefined) return fieldOk(null);
+    const parsed = coerceConfigValue(spec, JSON.stringify(body.botLoopBreaker));
+    if (!parsed.ok && parsed.reason === 'empty') return fieldOk(null);
+    return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
+  },
+  respond: value => ({ ok: true, botLoopBreaker: value ?? null }),
+});
+
 // Per-bot execution admission overrides. null/缺省/空对象 → 删除本 bot 层并继承
 // config.json；共享 normalizer 拒绝非法阈值，写盘后由容量 tick/准入实时读取。
 botConfigPutRoute<{ executionConcurrency?: unknown }>('/api/bot-execution-concurrency', 'executionConcurrency', {

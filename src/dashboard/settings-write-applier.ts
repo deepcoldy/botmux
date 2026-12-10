@@ -39,6 +39,11 @@ import {
   type SessionCleanupHours,
 } from '../global-config.js';
 import {
+  BOT_LOOP_BREAKER_LIMIT_MAX,
+  BOT_LOOP_BREAKER_LIMIT_MIN,
+  type BotLoopBreakerConfig,
+} from '../core/bot-loop-breaker-config.js';
+import {
   installCodexNotifierHook,
   isCodexNotifierHookInstalled,
 } from '../features/codex-notifier/index.js';
@@ -393,6 +398,9 @@ export type ApplySettingsWriteError =
   | 'invalid_sessionCleanup_archiveCodex'
   | 'invalid_sessionCleanup_olderThanHours'
   | 'invalid_sessionCleanup_intervalMinutes'
+  | 'invalid_botLoopBreaker'
+  | 'invalid_botLoopBreaker_enabled'
+  | 'invalid_botLoopBreaker_limit'
   | 'invalid_scheduleTimeZone'
   | 'invalid_oauthRedirectBase'
   | 'invalid_httpProxy'
@@ -996,6 +1004,44 @@ export async function applySettingsWrite(
     }
     deps.mergeGlobalConfig({ sessionCleanup: next });
     touched = true;
+  }
+
+  if ('botLoopBreaker' in obj) {
+    // null clears the machine-wide block (back to resolver defaults). Otherwise
+    // merge over the existing block so a partial patch keeps the other field.
+    if (obj.botLoopBreaker === null) {
+      deps.mergeGlobalConfig({ botLoopBreaker: null });
+      touched = true;
+    } else {
+      const raw = obj.botLoopBreaker;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: 'invalid_botLoopBreaker' };
+      }
+      const blb = raw as Record<string, unknown>;
+      const next: BotLoopBreakerConfig = { ...(deps.readGlobalConfig().botLoopBreaker ?? {}) };
+      if ('enabled' in blb) {
+        if (typeof blb.enabled !== 'boolean') {
+          return { ok: false, error: 'invalid_botLoopBreaker_enabled' };
+        }
+        next.enabled = blb.enabled;
+      }
+      if ('limit' in blb) {
+        if (
+          typeof blb.limit !== 'number'
+          || !Number.isSafeInteger(blb.limit)
+          || blb.limit < BOT_LOOP_BREAKER_LIMIT_MIN
+          || blb.limit > BOT_LOOP_BREAKER_LIMIT_MAX
+        ) {
+          return { ok: false, error: 'invalid_botLoopBreaker_limit' };
+        }
+        next.limit = blb.limit;
+      }
+      if (!('enabled' in blb) && !('limit' in blb)) {
+        return { ok: false, error: 'invalid_botLoopBreaker' };
+      }
+      deps.mergeGlobalConfig({ botLoopBreaker: next });
+      touched = true;
+    }
   }
 
   if ('promptCache' in obj) {

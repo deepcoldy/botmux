@@ -3,6 +3,7 @@ import { DAEMON_ENV_KEYS, resolveDaemonEnv } from '../src/cli/daemon-lifecycle-e
 import { DASHBOARD_H5_ENV_KEYS, DASHBOARD_H5_ENV_PREFIX } from '../src/utils/child-env.js';
 import { resolveDashboardH5AuthConfig } from '../src/dashboard/h5-auth.js';
 import { resolveWorktreeCreateTimeoutMs } from '../src/config.js';
+import { BOT_LOOP_BREAKER_DEFAULT_LIMIT, resolveBotLoopLimit } from '../src/core/bot-loop-breaker-config.js';
 
 it('reloads final-output handoff and clears a removed switch on managed restart', () => {
   expect(resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', BOTMUX_FINAL_OUTPUT_HANDOFF: '0' }, 'BOTMUX_FINAL_OUTPUT_HANDOFF=1'))
@@ -205,6 +206,30 @@ describe('resolveDaemonEnv()', () => {
     ].join('\n'));
     expect(removed).toMatchObject({ BOTMUX_WORKTREE_CREATE_TIMEOUT_MS: '' });
     expect(resolveWorktreeCreateTimeoutMs(removed)).toBe(60_000);
+  });
+
+  it('re-reads the bot-loop limit from .env on a session-origin restart, including rollback', () => {
+    // Same lifecycle gap as the sender/worktree budgets: the breaker resolves
+    // BOTMUX_BOT_LOOP_LIMIT inside the daemon, and a restart from inside a
+    // session inherits the OLD daemon's value while dotenv never overrides an
+    // inherited key. The snapshot must re-read the file so raising the cap
+    // takes effect and deleting the key restores the new high default.
+    const inheritedWithStaleValue = {
+      BOTMUX_SESSION_ID: 'session-1',
+      BOTMUX_BOT_LOOP_LIMIT: String(BOT_LOOP_BREAKER_DEFAULT_LIMIT),
+    };
+
+    const edited = resolveDaemonEnv(inheritedWithStaleValue, [
+      'BOTMUX_BOT_LOOP_LIMIT=20',
+    ].join('\n'));
+    expect(edited).toMatchObject({ BOTMUX_BOT_LOOP_LIMIT: '20' });
+    expect(resolveBotLoopLimit(edited)).toBe(20);
+
+    const removed = resolveDaemonEnv(inheritedWithStaleValue, [
+      'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS=1500',
+    ].join('\n'));
+    expect(removed).toMatchObject({ BOTMUX_BOT_LOOP_LIMIT: '' });
+    expect(resolveBotLoopLimit(removed)).toBe(BOT_LOOP_BREAKER_DEFAULT_LIMIT);
   });
 
   it('keeps ordinary shell overrides ahead of .env', () => {

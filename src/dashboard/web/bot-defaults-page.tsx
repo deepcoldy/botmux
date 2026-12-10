@@ -2127,7 +2127,7 @@ export function BotDefaultsCard(props: {
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
-              <CrossBotSection bot={bot} putCardPref={putCardPref} />
+              <CrossBotSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} />
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-cap')}><SessionCapSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('execution-concurrency')}><ExecutionConcurrencySection bot={bot} patchBot={patchBot} /></section>
@@ -11328,7 +11328,7 @@ export function LocalAddressSection(props: { bot: BotDefaultsRow; patchBot: Patc
   );
 }
 
-function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
+function CrossBotSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const [sameDir, setSameDir] = useState(props.bot.botToBotSameDir !== false);
   const toSerialChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
@@ -11398,8 +11398,96 @@ function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPr
           />
         </div>
       </div>
+      <BotLoopBreakerControl bot={props.bot} patchBot={props.patchBot} />
       <div className="actions"><StatusSpan status={status} attr={{ 'data-crossbot-status': '' }} /></div>
     </section>
+  );
+}
+
+function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const override = props.bot.botLoopBreaker ?? null;
+  const effectiveEnabled = override?.enabled ?? true;
+  const effectiveLimit = typeof override?.limit === 'number' ? override.limit : 100;
+  const [enabled, setEnabled] = useState(effectiveEnabled);
+  const [limitDraft, setLimitDraft] = useState(String(effectiveLimit));
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setEnabled(override?.enabled ?? true);
+    setLimitDraft(String(typeof override?.limit === 'number' ? override.limit : 100));
+  }, [override?.enabled, override?.limit]);
+
+  async function persist(next: { enabled: boolean; limit: number } | null): Promise<void> {
+    setBusy(true);
+    try {
+      const res = await sendJson(
+        'PUT',
+        `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/bot-loop-breaker`,
+        { botLoopBreaker: next },
+      );
+      if (!res.ok) throw new Error((res.body as { error?: string })?.error ?? `HTTP ${res.status}`);
+      props.patchBot(props.bot.larkAppId, { botLoopBreaker: next });
+      setStatus({ text: tr('botDefaults.cardPrefSaved'), ok: true });
+    } catch (err) {
+      setStatus({ text: err instanceof Error ? err.message : String(err), ok: false });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const parsedLimit = Number(limitDraft);
+  const limitValid = Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 10000;
+
+  return (
+    <div className="bd-row" style={{ marginTop: 10 }}>
+      <div className="bd-field">
+        <FieldTitle help={tr('botDefaults.botLoopBreakerHelp')}>{tr('botDefaults.botLoopBreaker')}</FieldTitle>
+        <ToggleRow
+          checked={enabled}
+          disabled={busy}
+          dataAction="toggle-bot-loop-breaker"
+          title={tr('botDefaults.botLoopBreakerEnabled')}
+          onChange={value => {
+            setEnabled(value);
+            void persist({ enabled: value, limit: limitValid ? parsedLimit : effectiveLimit });
+          }}
+        />
+        <div style={{ marginTop: 6 }}>
+          <FieldTitle help={tr('botDefaults.botLoopBreakerLimitHelp')}>{tr('botDefaults.botLoopBreakerLimit')}</FieldTitle>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+            <input
+              type="number"
+              min={1}
+              max={10000}
+              step={1}
+              inputMode="numeric"
+              className="settings-text-input"
+              style={{ width: 110 }}
+              aria-label={tr('botDefaults.botLoopBreakerLimit')}
+              value={limitDraft}
+              disabled={busy || !enabled}
+              onChange={e => setLimitDraft(e.currentTarget.value)}
+              onBlur={() => {
+                if (limitValid && parsedLimit !== effectiveLimit) {
+                  void persist({ enabled, limit: parsedLimit });
+                } else {
+                  setLimitDraft(String(effectiveLimit));
+                }
+              }}
+              onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+            />
+            <span className="bd-section-note">{tr('botDefaults.botLoopBreakerUnit')}</span>
+            {override ? (
+              <button type="button" className="bd-btn" disabled={busy} onClick={() => void persist(null)}>
+                {tr('botDefaults.botLoopBreakerReset')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <StatusSpan status={status} />
+      </div>
+    </div>
   );
 }
 

@@ -2,6 +2,7 @@ import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-p
 import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
+import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
@@ -398,6 +399,10 @@ export interface GlobalConfig {
    *  聚合进程周期性调用与手动「清理空闲」按钮完全相同的判定/关闭逻辑
    *  （dashboard/session-cleanup.ts），无人值守地关掉空闲超过阈值的会话。 */
   sessionCleanup?: SessionCleanupGlobalConfig;
+  /** Bot↔Bot 互@熔断的机器级默认（高阈值兜底，默认开启、上限 100/30 分钟）。
+   *  单个 Bot 的 `botLoopBreaker`（bots.json）逐字段覆盖；缺省值见
+   *  core/bot-loop-breaker-config.ts。关闭用 enabled:false，不用 limit:0。 */
+  botLoopBreaker?: BotLoopBreakerConfig;
   /** Claude Code prompt-cache defaults (TTL + idle keep-alive) for every bot.
    *  Machine-level, default OFF, managed from the Dashboard; a bot's own
    *  `promptCache` in bots.json overrides it field by field
@@ -1067,6 +1072,12 @@ function readSessionCleanup(raw: unknown): SessionCleanupGlobalConfig | undefine
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Parse `botLoopBreaker` from config. Whitelist keys; drop invalid values so a
+ *  hand-edited config degrades to the resolver defaults instead of crashing. */
+function readBotLoopBreaker(raw: unknown): BotLoopBreakerConfig | undefined {
+  return normalizeBotLoopBreakerConfig(raw);
+}
+
 /**
  * 只做结构层解析（是不是数组 / defaultMode 枚举 / id 是不是非空串），字段级
  * 权威校验留给 bot-registry 的严格 normalizer——它在目录被合进某个 bot 时运行，
@@ -1352,6 +1363,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (hostOverloadAlert) out.hostOverloadAlert = hostOverloadAlert;
   const sessionCleanup = readSessionCleanup(raw.sessionCleanup);
   if (sessionCleanup) out.sessionCleanup = sessionCleanup;
+  const botLoopBreaker = readBotLoopBreaker(raw.botLoopBreaker);
+  if (botLoopBreaker) out.botLoopBreaker = botLoopBreaker;
   const promptCache = readPromptCacheConfig(raw.promptCache);
   if (promptCache) out.promptCache = promptCache;
   const providerRecovery = readProviderRecoveryConfig(raw.providerRecovery);
