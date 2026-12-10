@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FleetSupervisor, pidAlive, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
@@ -155,7 +154,7 @@ describe('fleet orphan retirement with a failed durable write', () => {
     const distDir = join(root, 'dist'); mkdirSync(distDir);
     const script = join(distDir, 'hold.js');
     writeFileSync(script, 'setInterval(() => {}, 1000);\n');
-    const orphan = spawn(process.execPath, [script], { stdio: 'ignore' });
+    const orphan = spawnTsScript(script, [], { stdio: 'ignore' });
     const name = 'botmux-stop-final';
     const spec: FleetBotSpec = {
       name, appId: '', botIndex: -1,
@@ -197,6 +196,61 @@ describe('fleet orphan retirement with a failed durable write', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('shares a later explicit-stop intent with an in-flight start retirement so completion is stopped even if the final write fails (#4996 R3)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-dedup-intent-'));
+    const statePath = join(root, 'fleet.json');
+    const distDir = join(root, 'dist'); mkdirSync(distDir);
+    // SIGTERM-trapped orphan: the start-path retirement stays in its poll loop
+    // until the test SIGKILLs it after stopOneBot has joined the shared promise.
+    const script = join(distDir, 'trap.js');
+    writeFileSync(script, "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n");
+    const name = 'botmux-dedup-intent';
+    const spec: FleetBotSpec = {
+      name, appId: '', botIndex: -1,
+      external: { command: process.execPath, args: [script], killTimeoutMs: 60_000 },
+    };
+    const orphan = spawnTsScript(script, [], { stdio: 'ignore' });
+    const orphanPid = orphan.pid!;
+    const sup = new FleetSupervisor({
+      statePath, distDir, cwd: root, daemonEnv: {}, log: () => {}, killTimeoutMs: 60_000,
+    });
+    try {
+      const aliveDeadline = Date.now() + 3000;
+      while (Date.now() < aliveDeadline) {
+        try { process.kill(orphanPid, 0); break; } catch { await new Promise(r => setTimeout(r, 20)); }
+      }
+      writeFleetState(statePath, {
+        supervisorPid: 0, supervisorStartedAt: 'prior',
+        procs: [freshProc(name, '', orphanPid, 'T')],
+      });
+      // Writes after this arming point: claim(1), retire first(2), reconcile(3),
+      // retire completion(4), stopOneBot re-assert(5). Fail the last one.
+      Object.assign(fault, {
+        path: statePath, transition: 'stop-last', failed: false, calls: 0, failOnCall: 5,
+        capture: false, captured: [],
+      });
+      sup.start([spec]);
+      // Joins the in-flight start-intent retirement and records explicit intent.
+      const stopP = sup.stopOneBot(name);
+      await Promise.resolve();
+      try { process.kill(orphanPid, 'SIGKILL'); } catch { /* already gone */ }
+      await expect(stopP).rejects.toThrow('injected final stop write failure');
+
+      // The shared retirement's completion write must already be 'stopped'
+      // thanks to the joined explicit-stop intent, so the failed re-assert does
+      // not leave a false 'launching' with no pending timer.
+      const row = readFleetState(statePath)!.procs.find(p => p.name === name);
+      expect(row?.status).toBe('stopped');
+      expect(row?.pid ?? 0).toBe(0);
+    } finally {
+      fault.path = '';
+      if (orphan.pid && pidAlive(orphan.pid)) { try { process.kill(orphan.pid, 'SIGKILL'); } catch { /* gone */ } }
+      orphan.kill('SIGKILL');
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
 
   it('pins the reconcile dead-PID call site to launching for a configured row (#4996 P3)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fleet-reconcile-write-'));

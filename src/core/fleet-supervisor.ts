@@ -280,6 +280,13 @@ export class FleetSupervisor {
   private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Keep orphan rows addressable until their exact process generation exits. */
   private readonly orphanStops = new Map<string, Promise<void>>();
+  /**
+   * Latest stop intent for an in-flight orphan retirement. A stop-bot that joins
+   * a start-reconcile retirement (deduped onto the same promise) flips this so
+   * the completion write records 'stopped' even though the original closure was
+   * start-intent (#4996 review R3). Cleared when the retirement settles.
+   */
+  private readonly orphanStopExplicit = new Map<string, boolean>();
   /** Names an operator explicitly stopped (stop-bot). Their SIGTERM would look
    *  like a crash to onChildExit, so we suppress the restart for exactly one exit
    *  and mark them stopped. Cleared when the bot is explicitly started again. */
@@ -516,11 +523,20 @@ export class FleetSupervisor {
 
   private stopUnowned(proc: FleetProcState, spec: FleetBotSpec, retireOnly = false, explicitStop = false): Promise<void> {
     const pending = this.orphanStops.get(proc.name);
-    if (pending) return pending;
+    if (pending) {
+      // A later explicit stop joins the in-flight retirement; record the newer
+      // intent so its completion write (which runs after this join) is 'stopped'.
+      if (explicitStop) this.orphanStopExplicit.set(proc.name, true);
+      return pending;
+    }
+    this.orphanStopExplicit.set(proc.name, explicitStop);
     const stop = this.retireUnowned(proc, spec, retireOnly, explicitStop).catch(error => {
       this.log(`${error.message}; leaving this member untouched`);
       throw error;
-    }).finally(() => this.orphanStops.delete(proc.name));
+    }).finally(() => {
+      this.orphanStops.delete(proc.name);
+      this.orphanStopExplicit.delete(proc.name);
+    });
     this.orphanStops.set(proc.name, stop);
     return stop;
   }
@@ -571,11 +587,14 @@ export class FleetSupervisor {
       const row = cur.procs.find(p => p.name === proc.name && p.pid === proc.pid && p.generation === proc.generation);
       if (row) {
         const namedSpec = this.knownSpecs.has(row.name);
-        if (explicitStop) {
+        // Consult the live marker too: a stop-bot may have joined this same
+        // retirement after the start-path closure was created.
+        const wantStopped = explicitStop || this.orphanStopExplicit.get(row.name) === true;
+        if (wantStopped) {
           // An operator stop is the authoritative terminal intent: persist
           // 'stopped' in this same completion write. Relying on a second write
           // from stopOneBot would leave a false 'launching' if that write fails
-          // after the process is gone and its timer was cancelled (#4996 R2).
+          // after the process is gone and its timer was cancelled (#4996 R2/R3).
           row.status = 'stopped';
         } else {
           // A start() reconciliation is about to respawn a configured member, so
@@ -586,7 +605,7 @@ export class FleetSupervisor {
         row.pid = 0;
         // Unconfigured rows are retired and dropped only on the start path; an
         // explicit stop keeps the row as a durable stopped record.
-        if (!namedSpec && !explicitStop) cur.procs = cur.procs.filter(p => p !== row);
+        if (!namedSpec && !wantStopped) cur.procs = cur.procs.filter(p => p !== row);
       }
       return cur;
     });

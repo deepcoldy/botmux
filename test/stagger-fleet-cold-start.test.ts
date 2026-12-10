@@ -1,9 +1,9 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { FleetSupervisor, pidAlive, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
 import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import {
@@ -522,7 +522,7 @@ describe('fleet cold-start staggering', () => {
       const targetName = resolved.name;
 
       // A legacy/partial row whose recorded pid is STILL a live process.
-      const original = spawn(process.execPath, [holdScript], { stdio: 'ignore' });
+      const original = spawnTsScript(holdScript, [], { stdio: 'ignore' });
       const originalPid = original.pid!;
       try {
         await waitFor(() => pidAlive(originalPid), 3000);
