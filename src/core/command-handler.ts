@@ -66,7 +66,7 @@ import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
 import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
-import { scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
+import { attachedWorktreePath, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
 import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
 import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
@@ -5108,7 +5108,7 @@ export async function handleCommand(
               });
               await recordCreatedWorktree(ds.larkAppId, creation);
             } catch (e) {
-              await wtReply(t('cmd.repo.worktree_failed', { error: e instanceof Error ? e.message : String(e) }, loc));
+              await wtReply(t('cmd.repo.worktree_failed', { error: e instanceof Error ? e.message : String(e) }, loc), attachedWorktreePath(e), repoPath);
               break;
             }
             if (wtSessionChanged()) {
@@ -5129,7 +5129,7 @@ export async function handleCommand(
               } catch (e) {
                 const errMsg = e instanceof Error ? e.message : String(e);
                 logger.warn(`[${logTag}] riff worktree branch push failed (${creation.branch}): ${errMsg}`);
-                await wtReply(t('card.repo.riff_worktree_push_failed', { branch: creation.branch, error: errMsg }, loc));
+                await wtReply(t('card.repo.riff_worktree_push_failed', { branch: creation.branch, error: errMsg }, loc), creation.path, attachedWorktreePath(e));
               }
             }
             await wtReply(t('cmd.repo.worktree_created', {

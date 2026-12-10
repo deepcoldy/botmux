@@ -8150,6 +8150,28 @@ describe('handleCommand', () => {
       }
     });
 
+    it('masks a space-containing generated target in /repo wt failure receipts via error path (Kimi R2 P2-1)', async () => {
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ pendingRepo: false, chatType: 'group' });
+        const deps = makeDeps(ds);
+        deps.lastRepoScan.set(CHAT_ID, SCAN as any);
+        const wtPath = '/data00/Secret Team/project-a-wt-1';
+        const err = Object.assign(new Error(`worktree target already exists: ${wtPath}`), { worktreePath: wtPath });
+        vi.mocked(createRepoWorktree).mockRejectedValueOnce(err);
+
+        await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo wt 1'), deps, LARK_APP_ID);
+
+        const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join('\n');
+        expect(replies).toContain('worktree');
+        expect(replies).not.toContain('Secret Team');
+        expect(replies).not.toContain('project-a-wt-1');
+        expect(replies).not.toMatch(/Team\/project-a/);
+      } finally {
+        restoreResolver();
+      }
+    });
+
     it('keeps raw /repo wt paths for a strict admin in a private chat (#4961)', async () => {
       const restoreResolver = setHideLocalAddressesResolver(() => true);
       vi.mocked(getBot).mockImplementation(((id: string = LARK_APP_ID) => ({

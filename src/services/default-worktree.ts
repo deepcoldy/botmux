@@ -47,7 +47,7 @@ import type { Session } from '../types.js';
 import { createRepoWorktree, createRepoWorktreeAndCommit, isGitWorkTree, pushWorktreeBranch, type WorktreeCreation } from './git-worktree.js';
 import { recordCreatedWorktree } from './botmux-worktree-store.js';
 import { worktreeSlugFromContextAI } from './worktree-slug-ai.js';
-import { scrubWorktreeNoticeText } from './worktree-notice-privacy.js';
+import { attachedWorktreePath, scrubWorktreeNoticeText } from './worktree-notice-privacy.js';
 import { t } from '../i18n/index.js';
 import type { Locale } from '../i18n/types.js';
 import { logger } from '../utils/logger.js';
@@ -63,9 +63,11 @@ import { logger } from '../utils/logger.js';
  * and surfaces `reason` to the chat.
  */
 export class AutoWorktreeFailClosedError extends Error {
-  constructor(public readonly reason: string) {
+  readonly worktreePath?: string;
+  constructor(public readonly reason: string, worktreePath?: string) {
     super(reason);
     this.name = 'AutoWorktreeFailClosedError';
+    this.worktreePath = worktreePath;
   }
 }
 
@@ -213,8 +215,8 @@ export async function maybeCreateDefaultWorktree(
   // local-address policy plus an absolute-path backstop; template choices below
   // omit paths entirely. Logs further down still print the raw paths/errors.
   const redactPaths = ctx.redactPaths === true;
-  const scrubError = (raw: string) => (redactPaths
-    ? scrubWorktreeNoticeText(larkAppId, raw, baseDir, ctx.locale, [baseDir])
+  const scrubError = (raw: string, ...extraPaths: Array<string | undefined>) => (redactPaths
+    ? scrubWorktreeNoticeText(larkAppId, raw, baseDir, ctx.locale, [baseDir, ...extraPaths])
     : raw);
   const notify = async (msg: string) => {
     if (!ctx.notify) return;
@@ -274,7 +276,7 @@ export async function maybeCreateDefaultWorktree(
         const perr = pe instanceof Error ? pe.message : String(pe);
         logger.warn(`[auto-worktree:${larkAppId}] riff branch push failed (${creation.branch}): ${perr}`);
         await notify(t('card.repo.riff_worktree_push_failed', {
-          branch: creation.branch, error: scrubError(perr),
+          branch: creation.branch, error: scrubError(perr, creation.path, attachedWorktreePath(pe)),
         }, ctx.locale));
       }
     }
@@ -288,18 +290,19 @@ export async function maybeCreateDefaultWorktree(
     return { dir: creation.path };
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
+    const errPath = attachedWorktreePath(e);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree creation failed for ${baseDir}: ${error}`);
-      await notify(scrubError(error));
+      await notify(scrubError(error, errPath));
       throw e;
     }
     if (failClosed) {
       logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir} (oncall sandbox → fail-closed, refusing base dir): ${error}`);
-      throw new AutoWorktreeFailClosedError(error);
+      throw new AutoWorktreeFailClosedError(error, errPath);
     }
     logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir}, falling back to base dir: ${error}`);
     await notify(redactPaths
-      ? t('worktree.auto_fallback_safe', { error: scrubError(error) }, ctx.locale)
+      ? t('worktree.auto_fallback_safe', { error: scrubError(error, errPath) }, ctx.locale)
       : t('worktree.auto_fallback', { dir: baseDir, error }, ctx.locale));
     return { dir: baseDir };
   }

@@ -133,7 +133,7 @@ import { retryCooldownRemaining, markRetryAttempt } from '../../services/failed-
 import { holdPurgeClickRollback } from '../../services/image-purge-recovery.js';
 import { buildTurnContinuePrompt } from '../../services/turn-failure-notice.js';
 import { AutoWorktreeFailClosedError } from '../../services/default-worktree.js';
-import { scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
+import { attachedWorktreePath, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
 import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-store.js';
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
 import { cliHasNoRawPassthroughSurface, cliSupportsCompactAction } from '../../core/passthrough-commands.js';
@@ -1334,9 +1334,10 @@ export async function runAutoWorktreeCommit(deps: {
   // boundary for notices composed in this function (fail-closed / force
   // failure); the service additionally picks path-free templates.
   const redactPaths = worktreeNoticeRedacted(larkAppId, ds.chatType, operatorOpenId);
-  const scrubForAudience = (message: string): string =>
-    redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir) : message;
-  const notifyForAudience = async (message: string): Promise<unknown> => notify(scrubForAudience(message));
+  const scrubForAudience = (message: string, ...literalPaths: Array<string | undefined>): string =>
+    redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir, undefined, literalPaths) : message;
+  const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
+    notify(scrubForAudience(message, ...literalPaths));
   // Freeze the worker's sandbox decision on the session BEFORE the first
   // git/notice await: the fail-closed gate below and the later fork must consume
   // ONE snapshot. A dashboard `PUT /api/bot-sandbox` toggle landing during the
@@ -1455,7 +1456,8 @@ export async function runAutoWorktreeCommit(deps: {
       try {
         await notifyForAudience(redactPaths
           ? t('worktree.auto_fail_closed_safe', { error: e.reason }, localeForBot(larkAppId))
-          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)));
+          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)),
+          e.worktreePath);
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)
@@ -1491,7 +1493,7 @@ export async function runAutoWorktreeCommit(deps: {
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
       // （不提示「重发 /tw」：thread 入口不识别生命周期别名，那样发会被当普通输入暂存。）
       try {
-        await notifyForAudience(t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)));
+        await notifyForAudience(t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)), attachedWorktreePath(e));
         await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }
@@ -7092,7 +7094,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           }
           await replyWt(rolledBack > 0
             ? t('card.repo.worktree_rolled_back', { repo: pathBasename(failedRepo), error: errMsg, count: rolledBack }, locTarget)
-            : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget));
+            : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget), attachedWorktreePath(e), failedRepo, ...created.map(c => c.result.path));
           return;
         }
         if (sessionChanged()) return notSwitched(creation, 'mid-flight');
@@ -7106,7 +7108,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
               logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${c.result.branch}): ${errMsg}`);
-              await replyWt(t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget));
+              await replyWt(t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget), c.result.path);
             }
           }
         }

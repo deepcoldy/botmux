@@ -1044,9 +1044,22 @@ describe('worktree notice text scrubber (#4961)', () => {
     const restart = '也可以用 `/cd <路径>` 换目录';
     expect(scrubWorktreeNoticeText('app_wt', opening)).toBe(opening);
     expect(scrubWorktreeNoticeText('app_wt', restart)).toBe(restart);
+    // Lifecycle aliases are commands too.
+    expect(scrubWorktreeNoticeText('app_wt', '用 /tw 显式创建')).toBe('用 /tw 显式创建');
     // A real multi-segment path is still backstopped even without literalPaths.
     const out = scrubWorktreeNoticeText('app_wt', 'see /zz-custom-root/wt/.git now');
     expect(out).not.toContain('/zz-custom-root/wt/.git');
+  });
+
+  it('masks a one-segment generated target while protecting the /repo command token (Kimi R2 P2-2)', async () => {
+    await loadWithBot('/repo', true, { hideLocalAddresses: true });
+    // `/repo-wt-1` is a generated one-segment path at the filesystem root and
+    // must be masked even though it starts with the protected command `/repo`.
+    const pathOut = scrubWorktreeNoticeText('app_wt', 'worktree created: `/repo-wt-1` branch wt/1');
+    expect(pathOut).not.toContain('/repo-wt-1');
+    expect(pathOut).toContain('【内部文件】');
+    // The bare command example is preserved (boundary: `-` continues the name).
+    expect(scrubWorktreeNoticeText('app_wt', '发送 `/repo <路径|项目名>`')).toContain('/repo <路径|项目名>');
   });
 });
 
@@ -1148,6 +1161,25 @@ describe('maybeCreateDefaultWorktree privacy copy (#4961)', () => {
     expect(fallback).not.toContain(repo);
     expect(fallback).not.toContain('/zz-secret-root/priv-fallback-wt');
     expect(fallback).toContain('Permission denied');
+  });
+
+  it('group fallback masks a space-containing generated target attached to the error (Kimi R2 P2-1)', async () => {
+    const repo = makeRepo('priv-space-target');
+    await loadWithBot(repo, true, { hideLocalAddresses: true });
+    const wtPath = '/data00/Secret Team/proj-feat-taken';
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(
+      new worktrees.WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath),
+    );
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    expect(result.dir).toBe(repo);
+    const fallback = notices.find(n => n.includes('回退'))!;
+    expect(fallback).toBeTruthy();
+    expect(fallback).not.toContain('Secret Team');
+    expect(fallback).not.toContain('proj-feat-taken');
+    expect(fallback).not.toMatch(/Team\/proj/);
   });
 
   it('group non-git fallback omits the base directory', async () => {

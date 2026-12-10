@@ -22,6 +22,7 @@
  */
 import { hostname as osHostname, networkInterfaces } from 'node:os';
 import { getBot } from '../bot-registry.js';
+import { DAEMON_COMMANDS, FORCE_TOPIC_COMMANDS } from '../core/command-schema.js';
 import { hideLocalAddressesFor } from '../im/lark/local-address-switch.js';
 import { sanitizeLocalAddressNode, sanitizeLocalAddressText, type LocalAddressContext } from '../im/lark/local-address-policy.js';
 import { localeForBot, t } from '../i18n/index.js';
@@ -69,21 +70,29 @@ export function worktreeNoticeRedacted(
  * policy's prose token boundaries so punctuation and CJK text stay outside.
  */
 const PATH_BODY = String.raw`[^\s<>"'` + '`' + String.raw`，。、；！？()\[\]{}]`;
-/** One path segment: like PATH_BODY but excludes `/` so a generic backstop can
- *  require a real multi-segment path. A bare single-segment `/cd` or `/repo`
- *  in instructional prose is a bot command, not a host path. */
-const PATH_SEGMENT = String.raw`[^\s<>"'` + '`' + String.raw`，。、；！？()\[\]{}/]`;
 /**
  * Absolute filesystem path token for the host-notice backstop. The shared
  * policy already masks the standard roots (/home, /root, /tmp, /data*, …) and
- * the workspace root; this catches any OTHER absolute POSIX path. It requires at
- * least two segments (`/root/wt/x`) so a slash-command example (`/cd <路径>`,
- * `/repo <路径|项目名>`) is not mistaken for a one-segment host path.
- * Delimiters mirror the policy's prose token boundaries so punctuation and
- * CJK text stay outside.
+ * the workspace root; this catches any OTHER absolute POSIX path, including a
+ * one-segment generated target such as `/repo-wt-1`. Delimiters mirror the
+ * policy's prose token boundaries so punctuation and CJK text stay outside.
+ * Slash-command examples (`/cd <路径>`, `/repo <路径|项目名>`) are protected
+ * separately by {@link COMMAND_TOKEN_RE} before this runs.
  */
 const ABSOLUTE_PATH_TOKEN = new RegExp(
-  String.raw`(?:[A-Za-z]:[\\/]${PATH_BODY}*|(?<![\w./@-])/${PATH_SEGMENT}+(?:/${PATH_SEGMENT}+)+)`,
+  String.raw`(?:[A-Za-z]:[\\/]${PATH_BODY}*|(?<![\w./@-])/${PATH_BODY}+)`,
+  'g',
+);
+/**
+ * Whole bot slash-command tokens (the schema is the single source of truth)
+ * that must survive the path backstop in instructional prose. A trailing
+ * boundary keeps `/repo` from protecting the longer path `/repo-wt-1`
+ * (the `-` is a path-name continuation), so generated one-segment targets are
+ * still masked.
+ */
+const COMMAND_NAMES = [...new Set([...DAEMON_COMMANDS, ...FORCE_TOPIC_COMMANDS])].sort((a, b) => b.length - a.length);
+const COMMAND_TOKEN_RE = new RegExp(
+  `(?<![\\w./@-])(?:${COMMAND_NAMES.map(escapeRegExp).join('|')})(?![\\w./-])`,
   'g',
 );
 /** Quoted absolute paths may contain spaces (git stderr wraps them in quotes).
@@ -134,6 +143,18 @@ function maskPathToken(token: string, label: string): string {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Read a target path structurally attached to a caught worktree error
+ *  (`WorktreePathError.worktreePath`). Kept here rather than imported from
+ *  git-worktree so the many narrow vi.mock factories of that module do not
+ *  need to expose the symbol. */
+export function attachedWorktreePath(e: unknown): string | undefined {
+  if (e && typeof e === 'object') {
+    const p = (e as { worktreePath?: unknown }).worktreePath;
+    if (typeof p === 'string' && p.length > 0) return p;
+  }
+  return undefined;
 }
 
 /**
@@ -226,8 +247,16 @@ export function scrubWorktreeNoticeText(
   });
 
   // 4) Backstop: empty-host scheme URLs, then any remaining absolute token.
+  //    Protect whole bot command examples first so `/cd <路径>` survives while
+  //    `/repo-wt-1` (a path-name continuation) is still masked.
+  const commands: string[] = [];
+  work = work.replace(COMMAND_TOKEN_RE, cmd => {
+    commands.push(cmd);
+    return `\u0000BMCMD${commands.length - 1}\u0000`;
+  });
   work = work.replace(EMPTY_HOST_SCHEME_PATH, () => label);
   work = work.replace(ABSOLUTE_PATH_TOKEN, token => maskPathToken(token, label));
+  work = work.replace(/\u0000BMCMD(\d+)\u0000/g, (_m, index: string) => commands[Number(index)] ?? '');
 
   // 5) Restore remote URLs.
   return work.replace(/\u0000BMURL(\d+)\u0000/g, (_m, index: string) => urls[Number(index)] ?? '');
