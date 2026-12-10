@@ -12643,9 +12643,11 @@ export interface SessionRestartOptions {
   launchSettingChange?: true;
   /** A single-setting in-place reload (the Claude reasoning-effort pick) must
    *  leave the running process's Advisor launch untouched. The restart IPC then
-   *  omits the tri-state `claudeAdvisor` field so the worker keeps its snapshot
-   *  instead of clearing it when the Advisor picker switch is off (where
-   *  `latestClaudeAdvisorForRespawn` emits an explicit null). */
+   *  carries the explicit value last confirmed by the worker
+   *  (`preservedClaudeAdvisorForRespawn`) instead of the switch-gated
+   *  `latestClaudeAdvisorForRespawn`, which emits null when the picker is off.
+   *  With no live worker the reload is aborted as startFailure rather than
+   *  falling through to a switch-gated fork. */
   preserveClaudeAdvisor?: true;
 }
 
@@ -12771,7 +12773,7 @@ export function requestSessionRestart(
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
             ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? {} : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
+            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
@@ -12813,6 +12815,14 @@ export function requestSessionRestart(
         return;
       }
       if (opts.applyModelPinNow) throw new Error('Codex model pin worker changed before restart');
+      if (opts.preserveClaudeAdvisor) {
+        // A single-setting reload must preserve the running Advisor launch, but
+        // there is no live worker to receive the explicit tri-state. The workerless
+        // fork below is switch-gated and would relaunch default with the picker
+        // off, so abort before tearing the pane down; the saved effort applies on
+        // the next launch and the caller maps this startFailure to saved-for-later.
+        throw new Error('preserve_claude_advisor_requires_live_worker');
+      }
       // No live worker but the persistent pane may still be alive (e.g. after a
       // daemon restart). Tear it down first so forkWorker → spawnCli spawns a
       // fresh CLI instead of reattaching the old one and falsely reporting a
@@ -16239,6 +16249,24 @@ export function claudeAdvisorLaunchFor(ds: DaemonSession): ClaudeAdvisorLaunch |
  *  snapshot carried); absent for other CLIs. */
 export function latestClaudeAdvisorForRespawn(ds: DaemonSession): { claudeAdvisor?: ClaudeAdvisorLaunch | null } {
   return sessionUsesClaudeCode(ds) ? { claudeAdvisor: claudeAdvisorLaunchFor(ds) ?? null } : {};
+}
+
+/** The explicit launch a single-setting reload (e.g. reasoning effort) must
+ *  preserve. It is reconstructed from the last launch the worker confirmed and
+ *  persisted (`session.claudeAdvisorLaunch`), which survives a daemon restart
+ *  and a tmux reattach — unlike the worker's in-memory snapshot, which a
+ *  switch-off init does not seed. Returning the value explicitly (rather than
+ *  omitting the field) keeps a reattached worker's respawn on the same Advisor
+ *  the live pane runs. `null` means confirmed default. Absent for other CLIs. */
+export function preservedClaudeAdvisorForRespawn(ds: DaemonSession): { claudeAdvisor?: ClaudeAdvisorLaunch | null } {
+  if (!sessionUsesClaudeCode(ds)) return {};
+  const key = ds.session.claudeAdvisorLaunch;
+  if (key === 'off') return { claudeAdvisor: { mode: 'off' } };
+  if (key && key.startsWith('on:')) {
+    const model = normalizeClaudeAdvisorButtonModel(key.slice('on:'.length));
+    if (model) return { claudeAdvisor: { mode: 'on', model } };
+  }
+  return { claudeAdvisor: null };
 }
 
 /** The version the next launch is gated on: a live worker respawns in place

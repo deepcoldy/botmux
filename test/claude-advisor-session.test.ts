@@ -40,6 +40,8 @@ import {
   forgetClaudeAdvisorApplyAttempt,
 } from '../src/core/claude-advisor-apply.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import { RestartCoordinator } from '../src/core/restart-coordinator.js';
 
 /** A Claude Code version that has both the flag and the disable variable. */
 const V = '2.1.339';
@@ -363,23 +365,48 @@ describe('applying a pick with an in-place reload', () => {
     expect(latestClaudeAdvisorForRespawn(ds)).toEqual({ claudeAdvisor: { mode: 'off' } });
   });
 
-  it('an effort-only reload with the picker off omits Advisor so the worker keeps its current launch', () => {
+  it('an effort-only reload with the picker off carries the confirmed launch so a live snapshot keeps Off', () => {
     const ds = fixture();
     setSessionClaudeAdvisor(ds, 'off');
     noteClaudeAdvisorLaunch(ds, 'off');
-    // The live worker snapshot still carries what the running process started with.
+    // The live worker snapshot carries what the running process started with.
     const snapshot: any = { claudeAdvisor: { mode: 'off' } };
     bot.claudeAdvisorButton = false;
     // The Claude reasoning-effort apply-now reload is a single-setting restart.
     requestSessionRestart(ds, { source: 'card', notify: vi.fn(async () => {}) }, { preserveClaudeAdvisor: true });
     const msg = restarts(ds)[0]!;
-    expect(Object.prototype.hasOwnProperty.call(msg, 'claudeAdvisor')).toBe(false);
+    expect(msg.claudeAdvisor).toEqual({ mode: 'off' });
     applyWorkerLaunchModel(snapshot, msg);
     expect(snapshot.claudeAdvisor).toEqual({ mode: 'off' });
     // The respawn therefore carries the running process's choice (the env var),
     // not the global default the switch-off gate would otherwise resolve to.
     expect(resolveClaudeAdvisorLaunch({ launch: snapshot.claudeAdvisor, adapterId: 'claude-code', cliVersion: V }).env)
       .toEqual({ [DISABLE]: '1' });
+  });
+
+  it('preserve seeds an empty reattach snapshot from the persisted launch receipt (daemon restart)', () => {
+    // After a daemon restart + tmux reattach with the picker off, the new worker
+    // init omits Advisor and no launch report is re-sent, so its snapshot is empty
+    // even though the live pane runs Off. The effort reload must still restore it.
+    const ds = fixture();
+    ds.initConfig = { cliId: 'claude-code', backendType: 'tmux', cliVersion: V }; // no claudeAdvisor seed
+    ds.session.claudeAdvisor = { mode: 'off', setAt: new Date().toISOString() };
+    ds.session.claudeAdvisorLaunch = 'off';
+    const emptySnapshot: any = {};
+    bot.claudeAdvisorButton = false;
+    requestSessionRestart(ds, { source: 'card', notify: vi.fn(async () => {}) }, { preserveClaudeAdvisor: true });
+    const msg = restarts(ds)[0]!;
+    expect(msg.claudeAdvisor).toEqual({ mode: 'off' });
+    applyWorkerLaunchModel(emptySnapshot, msg);
+    expect(emptySnapshot.claudeAdvisor).toEqual({ mode: 'off' });
+
+    // An On receipt reconstructs the model too.
+    const onDs = fixture();
+    onDs.session.claudeAdvisorLaunch = 'on:fable';
+    const onSnapshot: any = {};
+    requestSessionRestart(onDs, { source: 'card', notify: vi.fn(async () => {}) }, { preserveClaudeAdvisor: true });
+    applyWorkerLaunchModel(onSnapshot, restarts(onDs)[0]!);
+    expect(onSnapshot.claudeAdvisor).toEqual({ mode: 'on', model: 'fable' });
   });
 
   it('a full restart with the picker off still explicitly clears Advisor (switch-off semantics)', () => {
@@ -393,6 +420,47 @@ describe('applying a pick with an in-place reload', () => {
     expect(msg.claudeAdvisor).toBeNull();
     applyWorkerLaunchModel(snapshot, msg);
     expect(snapshot.claudeAdvisor).toBeUndefined();
+  });
+
+  it('a preserve reload with no live worker aborts as startFailure instead of switch-gated fork', () => {
+    // Worker died after the handler's liveness check but before the deferred
+    // execute: the workerless branch must not tear down/fork to a default launch.
+    const destroyLivePaneBeforeRestart = vi.fn();
+    const forkWorker = vi.fn(() => true);
+    const scope: any = {
+      restartCoordinator: new RestartCoordinator({ timeoutMs: 5000 }),
+      findActiveBySessionId: () => undefined,
+      controllerForSession: () => undefined,
+      sessionContractPrimary: () => false,
+      isSessionTransferring: () => false,
+      isSessionRestartInFlight: () => false,
+      isSessionLaunchModelBlockedError: () => false,
+      topicEffortRestartReadiness: new Map(),
+      untouchedRestartReadiness: new Map(),
+      restartIpcReason: () => ({}),
+      restartSessionEnvFields: () => ({}),
+      latestModelForRespawn: () => undefined,
+      latestTraexAutoModelForRespawn: () => undefined,
+      latestCodexRpcInputForRespawn: () => undefined,
+      latestLarkToolBindingForRespawn: () => undefined,
+      latestReplyDeliveryForRespawn: () => undefined,
+      latestTriggerUserAuthForRespawn: () => undefined,
+      latestPinEffortForRespawn: () => ({}),
+      latestLaunchCommandsForRespawn: () => ({}),
+      latestClaudeAdvisorForRespawn: () => ({ claudeAdvisor: null }),
+      preservedClaudeAdvisorForRespawn: () => ({ claudeAdvisor: { mode: 'off' } }),
+      destroyLivePaneBeforeRestart,
+      forkWorker,
+      callbacks: { getSessionWorkingDir: () => undefined, onSessionRestartAborted: vi.fn() },
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      tag: () => 'test',
+    };
+    const restart = loadWorkerPoolFunction<(ds: any, observer: any, opts?: any) => any>('requestSessionRestart', scope);
+    const ds: any = { session: { sessionId: 's1', hasHistory: true, cliSessionId: 'n1' }, worker: null, larkAppId: app };
+    const result = restart(ds, { source: 'card', notify: vi.fn() }, { preserveClaudeAdvisor: true });
+    expect(result?.startFailure).toBeTruthy();
+    expect(destroyLivePaneBeforeRestart).not.toHaveBeenCalled();
+    expect(forkWorker).not.toHaveBeenCalled();
   });
 
   it('the session edges apply a pending pick only when idle or at a turn end, and leave other sessions alone', async () => {
