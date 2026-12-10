@@ -3757,6 +3757,53 @@ it('#4810 R39: IdList carriers, return-keyword regex, and escaped PGP PUBLIC', (
   expect(scrubTraceArtifactText(privOne)).not.toContain('PGPSECRET-R39');
 });
 
+it('#4810 R40: regex-keyword context survives block/line comments', () => {
+  // review 6287949430: `return` then a comment then `/}/` must still be parsed as
+  // a regex so the brace inside it does not close the object early and swallow
+  // the independent PUBLIC line.
+  const blockComment = 'password={f: function(){ return /*c*/ /}/; }, foo: "SEC-BC-R40"}\nPUBLIC-BC-R40';
+  const outBlock = scrubTraceArtifactText(blockComment);
+  expect(outBlock).not.toContain('SEC-BC-R40');
+  expect(outBlock).toContain('PUBLIC-BC-R40');
+
+  const lineComment = 'password={f: function(){ return //c\n\n/}/; }, foo: "SEC-LC-R40"}\nPUBLIC-LC-R40';
+  const outLine = scrubTraceArtifactText(lineComment);
+  expect(outLine).not.toContain('SEC-LC-R40');
+  expect(outLine).toContain('PUBLIC-LC-R40');
+
+  // Multiple / nested comments between keyword and regex.
+  const multi = 'password={f: ()=>{ return /*a*/ /*b*/ /}/; }, z:"SEC-MC-R40"}\nPUBLIC-MC-R40';
+  const outMulti = scrubTraceArtifactText(multi);
+  expect(outMulti).not.toContain('SEC-MC-R40');
+  expect(outMulti).toContain('PUBLIC-MC-R40');
+
+  // A variable token after the keyword still makes the slash division even with
+  // a comment in between; structure and the trailing line survive.
+  const divAfterIdent = 'password={v: return?0: a /* c */ / b, z:"SEC-DI-R40"}\nPUBLIC-DI-R40';
+  const outDiv = scrubTraceArtifactText(divAfterIdent);
+  expect(outDiv).not.toContain('SEC-DI-R40');
+  expect(outDiv).toContain('PUBLIC-DI-R40');
+
+  // Member access across a comment stays division.
+  const member = 'password={v: obj.in /*x*/ / 2, z:"SEC-MA-R40"}\nPUBLIC-MA-R40';
+  const outMember = scrubTraceArtifactText(member);
+  expect(outMember).not.toContain('SEC-MA-R40');
+  expect(outMember).toContain('PUBLIC-MA-R40');
+
+  // A string containing `//` earlier on the same line must not be mistaken for a
+  // line comment that drops the `return` keyword context.
+  const stringSlash = 'password={u:"http://x", f:function(){ return /}/; }, z:"SEC-SS-R40"}\nPUBLIC-SS-R40';
+  const outString = scrubTraceArtifactText(stringSlash);
+  expect(outString).not.toContain('SEC-SS-R40');
+  expect(outString).toContain('PUBLIC-SS-R40');
+
+  // No-comment control still works.
+  const plain = 'password={f:function(){ return /}/; }, z:"SEC-PL-R40"}\nPUBLIC-PL-R40';
+  const outPlain = scrubTraceArtifactText(plain);
+  expect(outPlain).not.toContain('SEC-PL-R40');
+  expect(outPlain).toContain('PUBLIC-PL-R40');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

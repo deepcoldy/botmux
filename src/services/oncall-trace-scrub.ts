@@ -327,6 +327,15 @@ function structuredValueEnd(text: string, start: number): number {
   // Last significant code char, used to tell a regex literal (`= /}/`) from
   // division (`a / b`).
   let prevSig = '';
+  // Forward token tracking so a regex-introducing keyword stays in scope across
+  // whitespace/comments (`return /*c*/ /}/`, review 6287949430). `lastWord` is
+  // the most recent completed identifier; `lastWordAfterDot` marks a property
+  // access (`obj.in / 2` stays division).
+  let word = '';
+  let lastWord = '';
+  let wordAfterDot = false;
+  let lastWordAfterDot = false;
+  let dotPending = false;
   for (let i = start + 1; i < n; i++) {
     const c = text[i]!;
     if (mode === 'sq' || mode === 'dq') {
@@ -365,10 +374,20 @@ function structuredValueEnd(text: string, start: number): number {
       }
       continue;
     }
-    // code
+    // code — track the current identifier token (strings/comments are in other
+    // modes and never update this, so a keyword survives intervening comments).
+    if (/[A-Za-z0-9_$]/.test(c)) {
+      if (word === '') wordAfterDot = dotPending;
+      word += c;
+    } else {
+      if (word !== '') { lastWord = word; lastWordAfterDot = wordAfterDot; word = ''; }
+      if (c === '.') dotPending = true;
+      else if (!/\s/.test(c)) dotPending = false;
+    }
     if (c === '/' && text[i + 1] === '/') { mode = 'line'; i++; continue; }
     if (c === '/' && text[i + 1] === '*') { mode = 'block'; i++; continue; }
-    if (c === '/' && (regexCanStart(prevSig) || slashFollowsRegexKeyword(text, i))) {
+    if (c === '/' && (regexCanStart(prevSig)
+      || (REGEX_INTRODUCING_KEYWORDS.has(lastWord) && !lastWordAfterDot))) {
       mode = 'regex';
       continue;
     }
@@ -400,24 +419,11 @@ const REGEX_INTRODUCING_KEYWORDS = new Set([
   'delete', 'void', 'yield', 'await', 'new', 'else', 'do',
 ]);
 
-/** Whether the token immediately before the `/` at `slashIndex` (skipping
- *  whitespace) is a regex-introducing keyword. A `.` directly before the word
- *  means member access (`obj.in / 2`) and must stay division. Linear in the
- *  surrounding token: each identifier char is scanned back at most once across
- *  the slashes of a value. */
-function slashFollowsRegexKeyword(text: string, slashIndex: number): boolean {
-  let k = slashIndex - 1;
-  while (k >= 0 && /\s/.test(text[k]!)) k--;
-  const wordEnd = k + 1;
-  while (k >= 0 && /[A-Za-z0-9_$]/.test(text[k]!)) k--;
-  if (k >= 0 && text[k] === '.') return false; // `obj.key / x` is division
-  const word = text.slice(k + 1, wordEnd);
-  return REGEX_INTRODUCING_KEYWORDS.has(word);
-}
-
 /** Whether a `/` after `prevSig` begins a regex literal rather than division.
  *  A regex starts after an operator/punctuation/keyword position; after an
- *  identifier, digit or closing bracket it is division. */
+ *  identifier, digit or closing bracket it is division. The keyword case is
+ *  handled separately via `REGEX_INTRODUCING_KEYWORDS` + the forward-tracked
+ *  previous word, which stays correct across comments and inside strings. */
 function regexCanStart(prevSig: string): boolean {
   if (prevSig === '') return true;
   return !/[A-Za-z0-9_$\])]/.test(prevSig);
