@@ -2057,6 +2057,73 @@ it('#4810 R1: PEM nesting/mismatch/malformed headers fail closed, Cookie= and es
   }
 });
 
+it('#4810 R2: same-line markers, END trailing token, apostrophe passwords, compound cookies and plural IDs', () => {
+  // Same-line nested BEGIN: the whole ambiguous region fails closed.
+  const sameLineNested = '-----BEGIN PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\nouter1\n-----END PRIVATE KEY-----\nouter2\n-----END PRIVATE KEY-----';
+  for (const secret of ['outer1', 'outer2']) expect(scrubTraceArtifactText(sameLineNested)).not.toContain(secret);
+
+  // A later complete block whose BEGIN shares the previous END line is scrubbed.
+  const adjacentBlocks = '-----BEGIN PRIVATE KEY-----\nfirst-secret\n-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\nsecond-secret\n-----END PRIVATE KEY-----';
+  const adjacentOut = scrubTraceArtifactText(adjacentBlocks);
+  expect(adjacentOut).not.toContain('first-secret');
+  expect(adjacentOut).not.toContain('second-secret');
+
+  // A private BEGIN on the same line after a non-private decoy END is still found.
+  const decoySameLine = '-----END CERTIFICATE----- -----BEGIN PRIVATE KEY-----\nsecret-after-decoy\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(decoySameLine)).not.toContain('secret-after-decoy');
+
+  // Trailing material directly appended to a private END is malformed -> fail closed.
+  const endTrailing = '-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----SECRETMATERIAL';
+  const endTrailingOut = scrubTraceArtifactText(endTrailing);
+  expect(endTrailingOut).not.toContain('secret');
+  expect(endTrailingOut).not.toContain('SECRETMATERIAL');
+
+  // Apostrophe is a legal RFC 3986 userinfo character and may be in a password.
+  expect(scrubTraceArtifactText("ssh://user:pa'ss@example.com/repo")).toBe("ssh://user:<redacted>@example.com/repo");
+  expect(scrubTraceArtifactText("ssh://user:'pass@example.com/repo")).toBe("ssh://user:<redacted>@example.com/repo");
+
+  // Compound cookie keys span every ';'-separated pair (raw and escaped JSON).
+  expect(scrubTraceArtifactText('requestCookie=foo=secret; bar=hidden')).toBe('requestCookie=<redacted>');
+  expect(scrubTraceArtifactText('setCookie=foo=secret; bar=hidden')).toBe('setCookie=<redacted>');
+  expect(scrubTraceArtifactText('--cookie=foo=secret; bar=hidden')).toBe('--cookie=<redacted>');
+  const escapedCompound = String.raw`{\"requestCookie\":\"foo=secret; bar=hidden\"}`;
+  const escapedCompoundOut = scrubTraceArtifactText(escapedCompound);
+  expect(escapedCompoundOut).not.toContain('foo=secret');
+  expect(escapedCompoundOut).not.toContain('bar=hidden');
+  const escapedFlag = String.raw`{\"--cookie\":\"foo=secret; bar=hidden\"}`;
+  expect(scrubTraceArtifactText(escapedFlag)).not.toContain('bar=hidden');
+
+  // Plural session/SID keys classify and their comma lists are fully redacted.
+  for (const key of ['sessionIds', 'sessionIDs', 'requestSessionIds', 'sids', 'requestSids']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(scrubTraceArtifactText('sessionIds=opaque-a,opaque-b')).toBe('sessionIds=<redacted>');
+  expect(scrubTraceArtifactText('sid=opaque-a,opaque-b')).toBe('sid=<redacted>');
+  // Precision preserved.
+  expect(isTraceSecretKey('resid')).toBe(false);
+  expect(isTraceSecretKey('sessionName')).toBe(false);
+});
+
+it('#4810 R2: PEM marker and scheme scans stay linear on long separator/token runs', () => {
+  // The old `-{3,}*(BEGIN|END)` and unbounded scheme regex were quadratic
+  // (~2.3s / ~0.7s at 32KB). The rewritten scanners stay linear with a wide
+  // margin; generous budgets only trip a quadratic regression.
+  for (const hostile of ['-'.repeat(64_000), 'a'.repeat(64_000)]) {
+    const t0 = Date.now();
+    const out = scrubTraceArtifactText(hostile);
+    const ms = Date.now() - t0;
+    expect(out).toBe(hostile);
+    expect(ms).toBeLessThan(1500);
+  }
+  // Many markers on one line must not trigger per-marker line rescans.
+  const manySameLine = Array.from({ length: 3000 }, () =>
+    '-----BEGIN PRIVATE KEY-----body-----END PRIVATE KEY-----').join(' ');
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(manySameLine + ' ZZSECRETZZ');
+  expect(Date.now() - t0).toBeLessThan(1500);
+  expect(out).not.toContain('ZZSECRETZZ');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

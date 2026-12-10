@@ -12,23 +12,27 @@ const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|s
 // Bearer/Basic credentials may follow on the next line (LF/CRLF), matching the
 // pre-#4805 scrubTraceText \s+ semantics.
 const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
-const assignment = /(?<![\w-])(?:--?([\w-]{1,128})(?=[\s=:])|["']?([a-zA-Z][\w-]{0,127})["']?(?=\s{0,64}[=:]))/;
+// The trailing `\\?["']?` also consumes the escaped quote in double-serialized
+// JSON (`\"key\":\"value\"`) so the separator lookahead still lines up.
+const assignment = /(?<![\w-])(?:--?([\w-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z][\w-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
 const urlPrefix = /https?:\/\//;
 const authPrefix = /^(?:bearer|basic)\s/i;
-const anySchemePrefix = /[a-z][a-z0-9+.-]*:\/\//gi;
+// Authority delimiters for the arbitrary-scheme userinfo pass. Apostrophe is a
+// legal RFC 3986 userinfo sub-delim and may appear in a password (pa'ss), so it
+// is intentionally NOT a terminator. Whitespace/markup chars and / ? # end it.
+const uriAuthorityEnd = /[\s<>"`/?#]/;
 // The trailing label is optional so PGP armor (`PGP PRIVATE KEY BLOCK`) is
 // covered too. Case-insensitive: PEM headers are uppercase by convention, but a
 // lowercased copy in a trace is still key material. All label quantifiers are
 // bounded so a long marker cannot backtrack.
-const pemBeginPattern = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY(?: [A-Z0-9 ]{0,64})?-----/yi;
-const pemEndPattern = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY(?: [A-Z0-9 ]{0,64})?-----/yi;
-// Broad, linear marker walker used to order BEGIN/END markers. It tolerates
-// malformed dash counts so a malformed private header is classified and fails
-// closed instead of being ignored. The strict patterns decide canonical shape.
-const pemMarkerPattern = /-{3,}[ \t]*(BEGIN|END)\b/gi;
+// Linear keyword scan for PEM markers. The old `-{3,}*(BEGIN|END)` pattern
+// backtracked quadratically on long dash runs (32KB ~2.3s); here the regex is
+// literal alternation with no quantifier, and dash shape is validated locally
+// by parsePemMarker.
+const pemKeywordPattern = /\b(BEGIN|END)\b/gi;
 // Cookie/Set-Cookie whole-value header. Accept ':' (HTTP header) or '='
 // (assignment/query form) and an optional backslash before the closing quote
 // so double-serialized JSON (`\"Cookie\":\"...\"`) is still caught. The value
@@ -48,22 +52,49 @@ const traceSecretSegments = new Set([
   // these segments and must classify too. `session` alone is deliberately NOT
   // here (sessionName/sessionCount are not credentials); the session-id family
   // is matched as an adjacent session+id pair below.
-  'cookie', 'cookies', 'sid',
+  'cookie', 'cookies', 'sid', 'sids',
 ]);
 
-function hasTraceSecretSegment(key: string): boolean {
-  const normalized = key
+/** Normalize an identifier to lower-case `[-_]` segments, splitting
+ *  camelCase / acronyms / digit boundaries. */
+function normalizeKeyParts(key: string): string[] {
+  return key
     .replace(/^-+/, '')
     .replace(/([a-z])([A-Z])/g, '$1_$2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
     .replace(/([A-Za-z])([0-9])/g, '$1_$2')
-    .replace(/([0-9])([A-Za-z])/g, '$1_$2');
-  const parts = normalized.split(/[-_]+/).filter(Boolean).map(part => part.toLowerCase());
-  if (parts.some(part => traceSecretSegments.has(part))) return true;
-  // requestSessionId / session_id / xSessionID: the adjacent session+id pair.
+    .replace(/([0-9])([A-Za-z])/g, '$1_$2')
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map(part => part.toLowerCase());
+}
+
+/** Cookie-carrier keys whose unquoted value may contain ';'-separated pairs. */
+function isCookieFamilyKey(key: string): boolean {
+  return normalizeKeyParts(key).some(part => part === 'cookie' || part === 'cookies');
+}
+
+/** Session/SID keys whose value may be a comma-separated list of IDs. */
+function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
+  if (parts.includes('sid') || parts.includes('sids')) return true;
   for (let i = 0; i + 1 < parts.length; i++) {
-    if (parts[i] === 'session' && parts[i + 1] === 'id') return true;
+    if (parts[i] === 'session' && (parts[i + 1] === 'id' || parts[i + 1] === 'ids')) return true;
   }
+  // Acronym casing (sessionIDs -> session_I_Ds) can split "id".
+  return /sessionids?$/.test(key.toLowerCase().replace(/[-_]+/g, ''));
+}
+
+/** Whether an unquoted value may itself contain separator-delimited items
+ *  (';'-pairs for cookies, comma lists for IDs), so the whole run is redacted. */
+function valueSpansList(key: string): boolean {
+  return isCookieFamilyKey(key) || isIdListKey(key);
+}
+
+function hasTraceSecretSegment(key: string): boolean {
+  const parts = normalizeKeyParts(key);
+  if (parts.some(part => traceSecretSegments.has(part))) return true;
+  // requestSessionId / session_id / sessionIds: the adjacent session+id(s) pair.
+  if (isIdListKey(key, parts)) return true;
   return false;
 }
 
@@ -109,6 +140,26 @@ function assignmentEnd(text: string, start: number): number {
   return scan(text, start, /[^\s&,"'`\])}<>;]/);
 }
 
+/** Unquoted list value (cookie ';'-pairs or comma-separated IDs): the run may
+ *  contain separators and spaces, so it extends to end of line plus folded
+ *  continuation lines. Linear. */
+function listValueEnd(text: string, start: number): number {
+  let nl = text.indexOf('\n', start);
+  if (nl === -1) return text.length;
+  // Include obs-fold continuation lines: the line after an LF (or CRLF) that
+  // begins with a space/tab. nl always points at the '\n'.
+  for (;;) {
+    const after = nl + 1;
+    if (after < text.length && (text[after] === ' ' || text[after] === '\t')) {
+      const nextNl = text.indexOf('\n', after);
+      if (nextNl === -1) return text.length;
+      nl = nextNl;
+    } else {
+      return nl;
+    }
+  }
+}
+
 function scrub(text: string, includeUrls: boolean): string {
   const matches = new RegExp((includeUrls ? urlPrefix.source + '|' : '') + direct.source + '|' + assignment.source, 'gi');
   const parts: string[] = [];
@@ -122,14 +173,18 @@ function scrub(text: string, includeUrls: boolean): string {
       end = urlEnd(text, matches.lastIndex);
       substitute = scrubUrl(text.slice(start, end), head.length);
     } else if (match[1] || match[2]) {
-      if (!isTraceSecretKey(match[1] ?? match[2]!)) continue;
+      const keyName = match[1] ?? match[2]!;
+      if (!isTraceSecretKey(keyName)) continue;
       // Whitespace around the separator may span LF/CRLF (folded headers, pretty
       // JSON); use \s so a value on the next line is still redacted.
       start = scan(text, matches.lastIndex, /\s/);
       if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /\s/);
       else if (start === matches.lastIndex || !match[1]) continue;
-      end = assignmentEnd(text, start);
-      if (text[start] === '"' || text[start] === "'") start++;
+      const quoted = text[start] === '"' || text[start] === "'";
+      // Cookie values carry ';'-pairs and ID lists carry commas; span the whole
+      // run so a later item cannot survive. Quoted values end at the quote.
+      end = !quoted && valueSpansList(keyName) ? listValueEnd(text, start) : assignmentEnd(text, start);
+      if (quoted) start++;
     } else {
       end = directEnd(text, head, matches.lastIndex);
       if (end === matches.lastIndex && authPrefix.test(head)) continue;
@@ -190,26 +245,78 @@ function scrubCookieHeaders(text: string): string {
   );
 }
 
-function pemNormalizeLabel(header: string): string {
-  return header
-    .replace(/^-{2,}[ \t]*(?:BEGIN|END)[ \t]+/i, '')
-    .replace(/[ \t]*-{2,}[ \t]*$/i, '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, ' ')
-    .trim();
+interface PemMarker {
+  kind: 'BEGIN' | 'END';
+  /** Offset of the first leading dash. */
+  start: number;
+  /** Offset just after the closing dash run. */
+  end: number;
+  label: string;
+  privateKey: boolean;
+  /** Exact `-----LABEL-----` shape with no trailing non-whitespace. */
+  canonical: boolean;
+}
+
+/** Parse a PEM marker whose BEGIN/END keyword match starts at kw.index.
+ *  All scans are bounded to the marker header; total work across markers is
+ *  linear in the input (no per-marker scan to a shared newline). */
+function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
+  const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
+  const kwStart = kw.index;
+  const kwEnd = kwStart + kw[0].length;
+
+  // Leading dash run (allow horizontal whitespace between dashes and keyword).
+  let p = kwStart;
+  while (p > 0 && (text[p - 1] === ' ' || text[p - 1] === '\t')) p--;
+  const leadEnd = p;
+  let leadStart = p;
+  while (leadStart > 0 && text[leadStart - 1] === '-') leadStart--;
+  const leadDashes = leadEnd - leadStart;
+  if (leadDashes < 3) return null; // prose keyword, not a marker
+
+  // Label runs from after the keyword to the first closing dash/newline.
+  let f = kwEnd;
+  while (f < text.length && (text[f] === ' ' || text[f] === '\t')) f++;
+  const labelStart = f;
+  while (f < text.length && text[f] !== '-' && text[f] !== '\n' && text[f] !== '\r') f++;
+  const labelRaw = text.slice(labelStart, f);
+
+  let closeEnd = f;
+  while (closeEnd < text.length && text[closeEnd] === '-') closeEnd++;
+  const closeDashes = closeEnd - f;
+
+  // The END header is clean only if nothing but horizontal/CR whitespace follows
+  // its closing dash run on the line. A directly appended token
+  // (`-----END PRIVATE KEY-----SECRET`) is malformed and must fail closed.
+  let tail = closeEnd;
+  while (tail < text.length && (text[tail] === ' ' || text[tail] === '\t' || text[tail] === '\r')) tail++;
+  const tailClean = tail >= text.length || text[tail] === '\n';
+
+  const label = labelRaw.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+  const canonical = leadDashes === 5 && closeDashes === 5
+    && /^[A-Z0-9 ]*$/i.test(labelRaw) && tailClean;
+
+  return {
+    kind,
+    start: leadStart,
+    end: closeEnd,
+    label,
+    privateKey: label.includes('PRIVATE KEY'),
+    canonical,
+  };
 }
 
 function scrubPemBlocks(text: string): string {
   // output holds finalized prefixes; last is the offset just after the last
   // cleanly closed block. Any structural ambiguity inside a private-key block
-  // (nested BEGIN, label mismatch, malformed header/END, truncation) converges
-  // to one redaction spanning the active block through EOF, so no key material
-  // can survive on a trailing segment.
+  // (nested BEGIN, label mismatch, malformed header/END or trailing material,
+  // truncation) converges to one redaction spanning the active block through
+  // EOF, so no key material can survive on a trailing segment.
   let output = '';
   let last = 0;
   let activeBegin = -1;
   let activeLabel: string | null = null;
-  pemMarkerPattern.lastIndex = 0;
+  pemKeywordPattern.lastIndex = 0;
 
   const failClosed = (badMarker: number): string => {
     const start = activeLabel !== null ? activeBegin : badMarker;
@@ -217,43 +324,29 @@ function scrubPemBlocks(text: string): string {
     return output;
   };
 
-  let marker: RegExpExecArray | null;
-  while ((marker = pemMarkerPattern.exec(text))) {
-    const at = marker.index;
-    const kind = marker[1]!.toUpperCase();
-    const newline = text.indexOf('\n', at);
-    const lineEnd = newline === -1 ? text.length : newline;
-    const header = text.slice(at, lineEnd);
-    const isPrivateKey = /PRIVATE[ \t]+KEY/i.test(header);
-    pemMarkerPattern.lastIndex = lineEnd;
+  let markerMatch: RegExpExecArray | null;
+  while ((markerMatch = pemKeywordPattern.exec(text))) {
+    const marker = parsePemMarker(text, markerMatch);
+    if (!marker) continue;
 
     if (activeLabel === null) {
-      if (kind !== 'BEGIN' || !isPrivateKey) continue;
-      pemBeginPattern.lastIndex = at;
-      const beginMatch = pemBeginPattern.exec(text);
-      if (!beginMatch || beginMatch.index !== at) {
-        // A recognizable private-key declaration with a malformed or oversized
-        // header has an untrustworthy extent; redact through EOF.
-        return failClosed(at);
-      }
-      activeLabel = pemNormalizeLabel(beginMatch[0]);
-      activeBegin = at;
+      if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
+      if (!marker.canonical) return failClosed(marker.start); // malformed private header
+      activeLabel = marker.label;
+      activeBegin = marker.start;
       continue;
     }
 
     // Inside an active block, a nested BEGIN precedes any valid close.
-    if (kind === 'BEGIN') return failClosed(at);
+    if (marker.kind === 'BEGIN') return failClosed(marker.start);
     // A non-private END (PUBLIC/CERTIFICATE/decoy) does not close a private block.
-    if (!isPrivateKey) continue;
+    if (!marker.privateKey) continue;
 
-    pemEndPattern.lastIndex = at;
-    const endMatch = pemEndPattern.exec(text);
-    if (!endMatch || endMatch.index !== at) return failClosed(at); // malformed private END
-    if (pemNormalizeLabel(endMatch[0]) !== activeLabel) return failClosed(at); // label mismatch
+    if (!marker.canonical) return failClosed(marker.start); // malformed END / trailing token
+    if (marker.label !== activeLabel) return failClosed(marker.start); // label mismatch
 
-    const blockEnd = at + endMatch[0].length;
     output += text.slice(last, activeBegin) + redacted;
-    last = blockEnd;
+    last = marker.end;
     activeLabel = null;
     activeBegin = -1;
   }
@@ -265,38 +358,48 @@ function scrubPemBlocks(text: string): string {
 function scrubUriUserInfo(text: string): string {
   let output = '';
   let last = 0;
-  anySchemePrefix.lastIndex = 0;
+  // Linear search for '://' instead of an unbounded `[a-z0-9+.-]*://` regex,
+  // which backtracked quadratically on long scheme-like tokens.
+  let from = 0;
 
-  for (let match; (match = anySchemePrefix.exec(text));) {
-    const schemeEnd = match.index + match[0].length;
-    let authorityEnd = schemeEnd;
-    while (
-      authorityEnd < text.length
-      && !/[\s<>"'`]/.test(text[authorityEnd]!)
-      && text[authorityEnd] !== '/'
-      && text[authorityEnd] !== '?'
-      && text[authorityEnd] !== '#'
-    ) {
-      authorityEnd++;
+  for (;;) {
+    const colon = text.indexOf('://', from);
+    if (colon === -1) break;
+    const schemeEnd = colon + 3;
+
+    // Validate the scheme token immediately before the colon.
+    let schemeStart = colon;
+    while (schemeStart > 0 && /[A-Za-z0-9+.-]/.test(text[schemeStart - 1]!)) schemeStart--;
+    if (schemeStart === colon || !/[A-Za-z]/.test(text[schemeStart]!)) {
+      from = schemeEnd;
+      continue;
     }
 
-    // Search only inside the authority segment. A global lastIndexOf('@', pos)
-    // with no '@' in the text scans all the way back to index 0, so across many
-    // scheme matches it is O(n^2) (measured ~11s at 800KB on Node). The
-    // authority slices are disjoint and bounded by the first delimiter, which
-    // keeps the whole pass linear.
+    let authorityEnd = schemeEnd;
+    while (authorityEnd < text.length && !uriAuthorityEnd.test(text[authorityEnd]!)) authorityEnd++;
+
+    // Search only inside the authority segment (bounded, disjoint slices keep
+    // this linear; a global lastIndexOf over the whole prefix was O(n^2)).
     const authority = text.slice(schemeEnd, authorityEnd);
     const atRel = authority.lastIndexOf('@');
-    if (atRel === -1) continue;
+    if (atRel === -1) {
+      from = schemeEnd;
+      continue;
+    }
     const at = schemeEnd + atRel;
 
     const colonRel = authority.indexOf(':');
-    if (colonRel === -1 || colonRel >= atRel) continue;
-    const colon = schemeEnd + colonRel;
+    if (colonRel === -1 || colonRel >= atRel) {
+      from = schemeEnd;
+      continue;
+    }
+    const pwColon = schemeEnd + colonRel;
 
-    output += text.slice(last, colon + 1) + redacted;
+    output += text.slice(last, pwColon + 1) + redacted;
     last = at;
-    anySchemePrefix.lastIndex = at;
+    // Skip past the whole userinfo so a '://' inside the password is not
+    // re-parsed.
+    from = at + 1;
   }
 
   return last === 0 ? text : output + text.slice(last);
