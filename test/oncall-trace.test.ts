@@ -2222,6 +2222,11 @@ it('#4810 R6: an outside END must not swallow an adjacent private BEGIN', () => 
   // A space before the END run but none between the run and BEGIN.
   const malformed = '-----END CERTIFICATE -----BEGIN PRIVATE KEY-----\n\nSECRET-MALFORMED\n\n-----END PRIVATE KEY-----';
   expect(scrubTraceArtifactText(malformed)).not.toContain('SECRET-MALFORMED');
+  // Glued keyword suffixes (`2BEGIN`/`_BEGIN`) must not be swallowed either.
+  expect(scrubTraceArtifactText('-----END CERT-----2BEGIN PRIVATE KEY-----\nSECRET-2\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-2');
+  expect(scrubTraceArtifactText('-----END CERT-----_BEGIN PRIVATE KEY-----\nSECRET-U\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-U');
   // Legitimate whitespace-separated adjacent markers still redact the private block
   // while keeping the non-private CERT prefix.
   const legit = '-----END CERTIFICATE----- -----BEGIN PRIVATE KEY-----\nSECRET-OK\n-----END PRIVATE KEY-----';

@@ -346,7 +346,6 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
   while (f < text.length && (text[f] === ' ' || text[f] === '\t')) f++;
   const labelStart = f;
   let closeStart = -1;
-  let adjacentKeyword = false;
   while (f < text.length && text[f] !== '\n' && text[f] !== '\r') {
     if (text[f] === '-') {
       const runStart = f;
@@ -354,9 +353,8 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
       while (runEnd < text.length && text[runEnd] === '-') runEnd++;
       const after = text[runEnd];
       if (after !== undefined && /[A-Za-z0-9_]/.test(after)) {
-        // A dash run directly glued to another keyword means two markers were
-        // crammed together (e.g. `...CERT----------BEGIN PRIVATE KEY-----`).
-        if (/^(?:BEGIN|END)\b/i.test(text.slice(runEnd))) adjacentKeyword = true;
+        // A dash run glued to a label character is an intra-label hyphen
+        // (e.g. `BEGIN-PRIVATE`, or a run separating an adjacent marker).
         f = runEnd;
         continue;
       }
@@ -370,6 +368,9 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
   const labelRaw = text.slice(labelStart, closeStart);
   const closeEnd = f;
   const closeDashes = closeEnd - closeStart;
+  // The label swallowed another marker keyword (possibly with `2`/`_` glue,
+  // e.g. `CERT-----2BEGIN PRIVATE KEY`); that signals adjacent crammed markers.
+  const adjacentKeyword = /BEGIN|END/i.test(labelRaw);
 
   // The END header is clean only if nothing but horizontal/CR whitespace follows
   // its closing dash run on the line. A directly appended token
