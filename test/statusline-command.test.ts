@@ -305,6 +305,58 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
   }, 30_000);
+
+  it('宽限期内收到第二次终止信号时立即 KILL 整组，父进程仍按原信号退出且 stdout EOF', async () => {
+    const dataDir = makeDir();
+    const pidFile = join(dataDir, 'chain-double.pid');
+    const env = baseEnv(dataDir, 'sess-double-signal');
+    env.BOTMUX_CHAIN_PID_FILE = pidFile;
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 30';
+    const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+    let chainPid: number | undefined;
+    let stdoutEnded = false;
+    child.stdout?.on('end', () => { stdoutEnded = true; });
+    try {
+      child.stdin.end(JSON.stringify(PAYLOAD));
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = Number(readFileSync(pidFile, 'utf-8').trim());
+          if (Number.isInteger(parsed) && parsed > 0) { chainPid = parsed; break; }
+        } catch { /* wait for chain to start */ }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(chainPid).toBeGreaterThan(0);
+
+      const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (code, signal) => resolve({ code, signal }));
+        child.kill('SIGTERM');
+        // 100ms 后再发一次：此时首次信号的 1s SIGKILL 宽限仍 pending。
+        setTimeout(() => child.kill('SIGTERM'), 100);
+      });
+      expect(exitInfo.signal).toBe('SIGTERM');
+      expect(stdoutEnded).toBe(true);
+
+      let alive = true;
+      const reapDeadline = Date.now() + 5_000;
+      while (Date.now() < reapDeadline) {
+        try {
+          process.kill(chainPid!, 0);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') { alive = false; break; }
+          throw err;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (chainPid) {
+        try { process.kill(-chainPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 30_000);
 });
 
 describe('shouldSkipStatuslineWrite', () => {

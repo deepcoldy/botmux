@@ -197,6 +197,11 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
       process.exit(0);
     }
   };
+  // 必须先摘除本函数的监听再自杀：否则 self-signal 会重入 onParentSignal。
+  const finishWithParentSignal = () => {
+    detachParentSignals();
+    reRaiseParentSignal();
+  };
   // detached chain 独占一个进程组；kill(-pgid, 0) 探的是整组，能发现已退出的
   // chain sh 之外仍抗信号的残留子孙。
   const chainGroupAlive = () => {
@@ -214,7 +219,7 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     if (killTimer) clearTimeout(killTimer);
     killTimer = setTimeout(() => {
       killGroup('SIGKILL');
-      if (terminating) reRaiseParentSignal();
+      if (terminating) finishWithParentSignal();
       else {
         cleanup();
         process.exit(0);
@@ -222,15 +227,22 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     }, STATUSLINE_CHAIN_KILL_GRACE_MS);
   };
   const onParentSignal = (sig: NodeJS.Signals) => {
-    if (terminating) return;
+    if (terminating) {
+      // 宽限期内的第二次终止信号：不能在此之前摘监听让它走默认处置——否则父进程会
+      // 在 SIGKILL 升级定时器触发前被第二个信号杀死，定时器随进程消失，抗信号 chain
+      // 仍成孤儿并握着 stdout。改为立即 KILL 整组，再按首个信号退出。
+      killGroup('SIGKILL');
+      if (killTimer) clearTimeout(killTimer);
+      finishWithParentSignal();
+      return;
+    }
     terminating = true;
     parentSignal = sig;
     // statuslineHookCommand() 在 POSIX 下通过 `exec` 顶替外层 sh，宿主取消时的
     // SIGTERM/SIGHUP/SIGINT 会直达本进程。先向 detached 的 chain 进程组发同一信号；
     // 合作型 chain 退出后在 child exit 里立即按原信号自杀。对忽略/捕获信号的 chain，
-    // 必须保留下面的 SIGKILL 升级定时器——若在这里清掉它就自杀，抗信号的 chain 会
-    // 带着继承的 stdout 管道残留为孤儿（宿主读不到 EOF）。
-    detachParentSignals();
+    // 保留 SIGKILL 升级定时器；监听也保留到真正自杀前，使宽限期内的重复信号走上面
+    // 的强杀分支而不是 Node 默认终止。
     clearTimeout(watchdog);
     killGroup(sig);
     armKillEscalation();
@@ -253,7 +265,7 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     if (terminating) {
       // 宿主信号路径：整组已空就立刻按原信号退出（合作型 chain 的快路径，不额外等宽限）；
       // 组里还有抗 TERM 的残留进程时留给 SIGKILL 升级收口。
-      if (!chainGroupAlive()) reRaiseParentSignal();
+      if (!chainGroupAlive()) finishWithParentSignal();
       return;
     }
     finish(signal ? 0 : (code ?? 0));
