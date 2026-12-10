@@ -3267,6 +3267,44 @@ it('#4810 R29: structured comments/templates, PGP BLOCK label, JSON cookie sibli
   expect(bsOut).toContain('PUBLICLINE-R29');
 });
 
+it('#4810 R30: bounded later-private barrier, KEY /+ cross, regex literal, double-stringify cookie and cross-line PGP', () => {
+  // review 6285141466 P2-1: a later INDEPENDENT canonical private block must
+  // not pollute the preceding PUBLIC truncation; its own secret is redacted
+  // but PUBLIC-TAIL and AFTER-LATER-BLOCK survive.
+  const independent = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL\n'
+    + '-----BEGIN PRIVATE KEY-----\nSECRET-LATER-BLOCK\n-----END PRIVATE KEY-----\nAFTER-LATER-BLOCK';
+  const indOut = scrubTraceArtifactText(independent);
+  expect(indOut).toContain('PUBLIC-TAIL');
+  expect(indOut).toContain('AFTER-LATER-BLOCK');
+  expect(indOut).not.toContain('SECRET-LATER-BLOCK');
+  // The deep PRIVATE KEY inside the same truncated region still fails closed.
+  const deep = `-----BEGIN PUBLIC\n${'GLUELINE\n'.repeat(12)}PRIVATE KEY-----\nSECRET-DEEP-R30`;
+  expect(scrubTraceArtifactText(deep)).not.toContain('SECRET-DEEP-R30');
+
+  // P2-2: cross-line KEY/ KEY+ converge; only KEY= (base64 padding) is exempt.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nKEY/\nSECRET-CROSS-SLASH')).not.toContain('SECRET-CROSS-SLASH');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nKEY+\nSECRET-CROSS-PLUS')).not.toContain('SECRET-CROSS-PLUS');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nAAABEGINCCCAA\nPRIVATE\nKEY=\n-----END PRIVATE KEY-----\nAFTER-EQ-R30',
+  )).toContain('AFTER-EQ-R30');
+
+  // P2-3: regex literal braces are not structural closes.
+  expect(scrubTraceArtifactText('password={\nconst r=/}/;\nSECRET-REGEX-R30\n}')).not.toContain('SECRET-REGEX-R30');
+  expect(scrubTraceArtifactText('note={\nconst r=/}/;\nKEEP-REGEX-R30\n}')).toContain('KEEP-REGEX-R30');
+
+  // P2-4: double-stringified escaped Cookie keeps siblings.
+  const dblCookie = JSON.stringify(JSON.stringify({ Cookie: 'SECRET-DC-R30', after: 'PUBLIC-DC-R30' }));
+  const dcOut = scrubTraceArtifactText(dblCookie);
+  expect(dcOut).not.toContain('SECRET-DC-R30');
+  expect(dcOut).toContain('PUBLIC-DC-R30');
+  expect(dcOut).toContain('after');
+
+  // P2-5: cross-line PGP BLOCK is part of the label (LF and CR-only).
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\nKEY BLOCK\nPGP-CROSS-R30')).not.toContain('PGP-CROSS-R30');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\rKEY BLOCK\rPGP-CROSS-CR-R30')).not.toContain('PGP-CROSS-CR-R30');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\nKEY BLOCK-----\nPGP-DASH-R30')).not.toContain('PGP-DASH-R30');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

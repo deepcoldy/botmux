@@ -241,7 +241,10 @@ function structuredValueEnd(text: string, start: number): number {
   const n = text.length;
   // Bracket stack; `tplExpr` marks a `{` opened by a template `${`.
   const stack: Array<{ ch: string; tplExpr: boolean }> = [{ ch: open, tplExpr: false }];
-  let mode: 'code' | 'sq' | 'dq' | 'line' | 'block' | 'tpl' = 'code';
+  let mode: 'code' | 'sq' | 'dq' | 'line' | 'block' | 'tpl' | 'regex' = 'code';
+  // Last significant code char, used to tell a regex literal (`= /}/`) from
+  // division (`a / b`).
+  let prevSig = '';
   for (let i = start + 1; i < n; i++) {
     const c = text[i]!;
     if (mode === 'sq' || mode === 'dq') {
@@ -257,9 +260,22 @@ function structuredValueEnd(text: string, start: number): number {
       if (c === '*' && text[i + 1] === '/') { mode = 'code'; i++; }
       continue;
     }
+    if (mode === 'regex') {
+      if (c === '\\') { i++; continue; }
+      if (c === '[') { let k = i + 1; while (k < n && text[k] !== ']') { if (text[k] === '\\') k++; k++; } i = k; continue; }
+      if (c === '/') {
+        mode = 'code';
+        // Consume regex flags.
+        let k = i + 1;
+        while (k < n && /[a-z]/i.test(text[k]!)) k++;
+        i = k - 1;
+        prevSig = '/';
+      }
+      continue;
+    }
     if (mode === 'tpl') {
       if (c === '\\') { i++; continue; }
-      if (c === '`') { mode = 'code'; continue; }
+      if (c === '`') { mode = 'code'; prevSig = '`'; continue; }
       if (c === '$' && text[i + 1] === '{') {
         stack.push({ ch: '{', tplExpr: true });
         mode = 'code';
@@ -270,10 +286,14 @@ function structuredValueEnd(text: string, start: number): number {
     // code
     if (c === '/' && text[i + 1] === '/') { mode = 'line'; i++; continue; }
     if (c === '/' && text[i + 1] === '*') { mode = 'block'; i++; continue; }
-    if (c === "'") { mode = 'sq'; continue; }
-    if (c === '"') { mode = 'dq'; continue; }
+    if (c === '/' && regexCanStart(prevSig)) {
+      mode = 'regex';
+      continue;
+    }
+    if (c === "'") { mode = 'sq'; prevSig = c; continue; }
+    if (c === '"') { mode = 'dq'; prevSig = c; continue; }
     if (c === '`') { mode = 'tpl'; continue; }
-    if (c === '[' || c === '{') { stack.push({ ch: c, tplExpr: false }); continue; }
+    if (c === '[' || c === '{') { stack.push({ ch: c, tplExpr: false }); prevSig = c; continue; }
     if (c === ']' || c === '}') {
       const top = stack[stack.length - 1];
       if (!top || (c === ']' && top.ch !== '[') || (c === '}' && top.ch !== '{')) return n;
@@ -281,9 +301,20 @@ function structuredValueEnd(text: string, start: number): number {
       // Closing a template `${...}` expression returns to template literal mode.
       if (top.tplExpr) mode = 'tpl';
       if (stack.length === 0) return i + 1;
+      prevSig = c;
+      continue;
     }
+    if (!/\s/.test(c)) prevSig = c;
   }
   return n; // unbalanced/unclosed -> consume to EOF
+}
+
+/** Whether a `/` after `prevSig` begins a regex literal rather than division.
+ *  A regex starts after an operator/punctuation/keyword position; after an
+ *  identifier, digit or closing bracket it is division. */
+function regexCanStart(prevSig: string): boolean {
+  if (prevSig === '') return true;
+  return !/[A-Za-z0-9_$\])]/.test(prevSig);
 }
 
 /** Whether a comma at `commaIndex` separates a JSON object sibling
@@ -514,11 +545,15 @@ function scrubCookieHeaders(text: string): string {
     const name = m[2]!;
     const nameStart = m.index + prefix.length;
     const nameEnd = nameStart + name.length;
-    // A plain quoted JSON object key (`{"Cookie":"…","after":…}`) is handled by
-    // the generic assignment scrub with balanced quote/sibling boundaries; the
+    // A quoted JSON object key (`{"Cookie":"…","after":…}`) is handled by the
+    // generic assignment scrub with balanced quote/sibling boundaries; the
     // header-oriented cookie pass must not span the JSON comma into siblings.
-    // Escaped keys (`\"Cookie\"`) have a backslash at nameEnd and stay below.
-    if ((prefix === '"' || prefix === "'") && text[nameEnd] === prefix) continue;
+    // Both plain (`"Cookie"`) and escaped (`\"Cookie\"`, incl. double
+    // stringify) key forms are skipped; the generic escaped-value scanner pairs
+    // the layer delimiter and crosses literal newlines.
+    const plainQuotedKey = (prefix === '"' || prefix === "'") && text[nameEnd] === prefix;
+    const escapedQuotedKey = text[nameEnd] === '\\' && (text[nameEnd + 1] === '"' || text[nameEnd + 1] === "'");
+    if (plainQuotedKey || escapedQuotedKey) continue;
     let p = nameEnd;
     // Faithful to the old `(\\?["']?)` key-quote group: at most one backslash
     // then at most one quote immediately after the name.
@@ -748,6 +783,12 @@ function dashClosedAfter(
   return !!run && run[0] < lineEnd && run[1] > keyEnd;
 }
 
+/** Whether the remainder after KEY on its line is only the PGP `BLOCK` label
+ *  word plus optional closing dashes (`PRIVATE KEY BLOCK` / `… BLOCK-----`). */
+function pgpBlockTail(text: string, keyEnd: number, lineEnd: number): boolean {
+  return /^\s*BLOCK\s*-*$/i.test(text.slice(keyEnd, lineEnd));
+}
+
 /** Build the O(n) boundary-aware label/barrier index once per scrub. Every
  *  candidate query is then O(log E), so 100 BEGINs over one huge continuation
  *  line never rescan the same text (the R26 perf amplification). */
@@ -863,14 +904,16 @@ function buildPemIndex(
         const [, keyLineEnd] = lineContentRange(text, lineStarts, keyLine);
         const terminal = (lineLastAlnum[keyLine] ?? -1) < keyEnd;
         const closed = dashClosedAfter(text, keyEnd, keyLineEnd, dashRuns);
-        events.push({ kind: p.kind, start: p.start, end: keyEnd, line: keyLine, complete: true, eligible: terminal || closed, closed, cross: true });
+        // Cross-line `PRIVATE\nKEY BLOCK`: BLOCK stays part of the PGP label.
+        const pgpBlock = p.kind === 'private' && pgpBlockTail(text, keyEnd, keyLineEnd);
+        events.push({ kind: p.kind, start: p.start, end: keyEnd, line: keyLine, complete: true, eligible: terminal || closed || pgpBlock, closed, cross: true });
         continue;
       }
     }
-    // A near-KEY token with a base64 padding/alphabet suffix (`KEY=`, `KEY/`,
-    // `KEY+`) means the PRIVATE/KEY fragments are likely one base64 token split
-    // across lines, not a declaration: do not fail closed on the body.
-    if (/^[\s_.\-]*KEY[+/=]/i.test(window)) continue;
+    // A near-KEY token ending in base64 padding `=` (`KEY=`) means the
+    // PRIVATE/KEY fragments are likely one base64 token split across lines;
+    // `/`/`+` are mere base64 alphabet chars and must still fail closed.
+    if (/^[\s_.\-]*KEY=/i.test(window)) continue;
     const capped = scanEnd < text.length && (scanEnd >= charEnd || scanEnd >= lineEndCap);
     if (capped) {
       trunc.push({ start: p.start, line: p.line, cap: true });
@@ -1255,6 +1298,13 @@ function parsePemMarker(
   // with no later private event is still preserved.
   let hasLaterPrivateEvent = false;
   if (splitTruncated && definiteNonPrivate) {
+    // Bound the search to the current truncated candidate: the next BEGIN/END
+    // keyword is a structural barrier. A deep `PRIVATE KEY-----` inside this same
+    // malformed region (no intervening marker) proves the cap hid a private label;
+    // a later independent canonical block (its own BEGIN) must not pollute this
+    // PUBLIC truncation and swallow its tail/AFTER.
+    const barrierIdx = lowerBoundNumber(index.keywordOffsets as number[], kwStart + 1);
+    const barrier = barrierIdx < index.keywordOffsets.length ? index.keywordOffsets[barrierIdx]! : Number.POSITIVE_INFINITY;
     let lo = 0;
     let hi = index.events.length;
     while (lo < hi) {
@@ -1264,6 +1314,7 @@ function parsePemMarker(
     }
     for (let i = lo; i < index.events.length; i++) {
       const ev = index.events[i]!;
+      if (ev.start >= barrier) break;
       if (ev.kind === 'private' && ev.complete) { hasLaterPrivateEvent = true; break; }
     }
   }
