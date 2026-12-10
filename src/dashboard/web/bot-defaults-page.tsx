@@ -1,3 +1,4 @@
+import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
@@ -6551,6 +6552,7 @@ interface ImprovementView {
   config: OncallSelfImprovementConfig | null;
   available: boolean;
   botCliEligible?: boolean;
+  botCliUnavailableReason?: string;
   readiness: ImprovementReadiness | null;
   nextAt: number | null;
   diagnostics?: AuthorizationDiagnostics;
@@ -6637,7 +6639,6 @@ function runningLabel(tr: (key: string, vars?: Record<string, string | number>) 
 
 const improvementRunErrorLabels = {
   isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
-  isolated_cli_native_required: 'botDefaults.oncallImproveRunError.isolated_cli_native_required',
   isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
   isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
   isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
@@ -6670,7 +6671,6 @@ const improvementRunErrorLabels = {
 
 const isolatedCliRunErrors = new Set([
   'isolated_cli_unsupported',
-  'isolated_cli_native_required',
   'isolated_cli_no_tool_mode_unverified',
   'isolated_cli_unavailable',
   'isolated_cli_login_required',
@@ -6685,6 +6685,7 @@ function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string)
 
 function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
   const code = error?.trim() || 'run_failed';
+  if (isCurrentBotCliFailure(code)) return tr(`botDefaults.oncallImproveRunError.${code}`);
   const key = improvementRunErrorLabels[code as keyof typeof improvementRunErrorLabels];
   return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
 }
@@ -6773,6 +6774,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   onSummary?(value: OncallSummaryState | undefined): void;
 }) {
   const tr = useT();
+  const analyzerReasonId = useId();
   const sendJson = useContext(BotProfileRequestContext);
   const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/oncall-self-improvement`;
   const [browser] = useState(oncallBrowserId);
@@ -7079,7 +7081,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : latestRun?.date ?? '';
   const canSwitchToHttp = Boolean(
     latestRun?.state === 'failed'
-    && isolatedCliRunErrors.has(latestRun.error ?? '')
+    && (isolatedCliRunErrors.has(latestRun.error ?? '') || isCurrentBotCliFailure(latestRun.error ?? ''))
     && (draft.analyzer.kind === 'isolated-cli' || draft.analyzer.kind === 'bot-cli'),
   );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
@@ -7309,7 +7311,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled} onChange={event => setDraft({ ...draft, timezone: event.currentTarget.value })} /></label>
           <datalist id="oncall-improvement-timezones">{Array.from(new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])).map(zone => <option key={zone} value={zone} />)}</datalist>
           <label><FieldTitle>{tr('botDefaults.oncallImproveAnalyzer')}</FieldTitle>
-            <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
+            <select value={draft.analyzer.kind} disabled={disabled}
+              aria-describedby={view?.botCliUnavailableReason ? analyzerReasonId : undefined} onChange={event => {
               const kind = event.currentTarget.value;
               setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
                 : kind === 'bot-cli' ? { kind: 'bot-cli', scope: 'current-bot' }
@@ -7322,7 +7325,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
               </option>}
               <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
             </select>
-            {draft.analyzer.kind === 'bot-cli' && <small>{tr('botDefaults.oncallImproveCurrentBotCliHelp')}</small>}
+            {view?.botCliUnavailableReason
+              ? <small id={analyzerReasonId} className="oncall-cli-unavailable-reason">
+                {formatImprovementRunError(tr, view.botCliUnavailableReason)}
+              </small>
+              : draft.analyzer.kind === 'bot-cli' && <small>{tr('botDefaults.oncallImproveCurrentBotCliHelp')}</small>}
           </label>
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">

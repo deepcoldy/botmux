@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
-import { ANALYZER_TIMEOUT_MS, analyzerFor, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
 const deps = vi.hoisted(() => ({ spawn: vi.fn(), locate: vi.fn(), managedSettings: [] as string[] }));
 vi.mock('node:child_process', async importOriginal => ({
@@ -105,15 +105,52 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   });
 
   it.each([
-    { cliId: 'traex' }, { cliId: 'opencode' }, { cliId: 'antigravity' },
-    { wrapperCli: '/test/wrapper' }, { credentialsSourceDir: '/test/separate' }, { cliLaunchMode: 'forge-traex' },
-    { codexProfile: 'alternate' }, { codexInstancePool: { enabled: false } },
-    { readIsolation: true }, { cliConfigDir: undefined, existingAppServer: { endpoint: 'unix:///fixture/server.sock' } },
-    { cliConfigDir: undefined, backendType: 'remote-runner' }, { cliConfigDir: undefined, backendType: 'riff' },
-    { cliConfigDir: undefined, backendType: 'mojo' }, { cliConfigDir: undefined, backendType: 'orca' },
-    { cliConfigDir: undefined, remoteRunner: {} }, { codexRpcInput: true },
-  ])('rejects unsupported launch configuration before starting a CLI (%j)', overrides => {
-    expect(() => analyzerFor(settings, fixture('codex', overrides as Partial<BotConfig>), root)).toThrow('isolated_cli_unsupported');
+    [{ cliId: 'traex' }, 'isolated_cli_adapter'],
+    [{ cliId: 'opencode' }, 'isolated_cli_adapter'],
+    [{ cliId: 'antigravity' }, 'isolated_cli_adapter'],
+    [{ wrapperCli: '/test/wrapper' }, 'isolated_cli_native_required'],
+    [{ credentialsSourceDir: '/test/separate' }, 'isolated_cli_custom_login'],
+    [{ cliLaunchMode: 'forge-traex' }, 'isolated_cli_launch_config'],
+    [{ codexProfile: 'alternate' }, 'isolated_cli_launch_config'],
+    [{ codexInstancePool: { enabled: false } }, 'isolated_cli_launch_config'],
+    [{ readIsolation: true }, 'isolated_cli_sandbox'],
+    [{ cliConfigDir: undefined, existingAppServer: { endpoint: 'unix:///fixture/server.sock' } }, 'isolated_cli_backend'],
+    [{ cliConfigDir: undefined, backendType: 'remote-runner' }, 'isolated_cli_backend'],
+    [{ cliConfigDir: undefined, backendType: 'riff' }, 'isolated_cli_backend'],
+    [{ cliConfigDir: undefined, backendType: 'mojo' }, 'isolated_cli_backend'],
+    [{ cliConfigDir: undefined, backendType: 'orca' }, 'isolated_cli_backend'],
+    [{ cliConfigDir: undefined, remoteRunner: {} }, 'isolated_cli_backend'],
+    [{ codexRpcInput: true }, 'isolated_cli_backend'],
+  ] as const)('reports why a launch configuration is unsupported (%j)', (overrides, reason) => {
+    const bot = fixture('codex', overrides as Partial<BotConfig>);
+    expect(currentBotCliUnavailableReason(bot, root)).toBe(reason);
+    expect(() => analyzerFor(settings, bot, root)).toThrow(reason);
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it('reports the unsupported platform before checking the executable', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      expect(currentBotCliUnavailableReason(fixture('codex'), root)).toBe('isolated_cli_platform');
+      expect(() => analyzerFor(settings, fixture('codex'), root)).toThrow('isolated_cli_platform');
+    } finally { Object.defineProperty(process, 'platform', platform); }
+    expect(deps.locate).not.toHaveBeenCalled();
+  });
+
+  it('reports the first blocker when a wrapper also has an active proxy', () => {
+    vi.stubEnv('HTTPS_PROXY', 'http://proxy.example.test');
+    expect(currentBotCliUnavailableReason(fixture('codex', { wrapperCli: '/test/wrapper' }), root))
+      .toBe('isolated_cli_native_required');
+  });
+
+  it('allows the configured Codex shell wrapper and diagnoses the same wrapper for isolated Claude', async () => {
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+    expect(currentBotCliUnavailableReason(fixture('codex', { cliPathOverride: binary }), root)).toBeUndefined();
+    const claude = fixture('claude-code', { cliPathOverride: binary });
+    expect(currentBotCliUnavailableReason(claude, root)).toBe('isolated_cli_native_required');
+    await expect(analyzerFor(settings, claude, root).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_native_required');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
@@ -167,8 +204,9 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
         if (setup === 'global auth symlink') symlinkSync(globalAuth, ownAuth);
         else linkSync(globalAuth, ownAuth);
       }
-      await expect(analyzerFor(settings, bot, dataDir).analyze('Review', 'fixture evidence', signal))
-        .rejects.toThrow(setup.endsWith('directory') ? 'isolated_cli_unsupported' : 'isolated_cli_login_required');
+      const reason = setup.endsWith('directory') ? 'isolated_cli_profile_unreadable' : 'isolated_cli_isolated_login_required';
+      expect(currentBotCliUnavailableReason(bot, dataDir)).toBe(reason);
+      await expect(analyzerFor(settings, bot, dataDir).analyze('Review', 'fixture evidence', signal)).rejects.toThrow(reason);
       expect(deps.spawn).not.toHaveBeenCalled();
     },
   );
@@ -204,7 +242,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
 
   it('does not fall back to native Claude OAuth for a Bot configured with Bedrock', () => {
     const bot = fixture('claude-code', { env: { CLAUDE_CODE_USE_BEDROCK: '1' } });
-    expect(() => analyzerFor(settings, bot, root)).toThrow('isolated_cli_unsupported');
+    expect(() => analyzerFor(settings, bot, root)).toThrow('isolated_cli_custom_login');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
@@ -212,15 +250,37 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     writeFileSync(join(profile, 'settings.json'), '{"apiKeyHelper":"/fixture/helper"}');
     const probe = childReturning(claudeHelp);
     deps.spawn.mockReturnValueOnce(probe.child);
+    expect(currentBotCliUnavailableReason(fixture('claude-code'), root)).toBe('isolated_cli_custom_login');
     await expect(analyzerFor(settings, fixture('claude-code'), root).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_unsupported');
+      .rejects.toThrow('isolated_cli_custom_login');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks).toEqual([]);
   });
 
-  it.each(['HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])('keeps the isolated Claude restriction on %s', key => {
-    vi.stubEnv(key, '/fixture/network');
-    expect(() => analyzerFor(settings, fixture('claude-code'), root)).toThrow('isolated_cli_unsupported');
+  it.each(['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])(
+    'refuses and explains the effective Claude %s override', key => {
+      vi.stubEnv('NO_PROXY', 'localhost');
+      vi.stubEnv(key, '/fixture/network');
+      const reason = key.toLowerCase().endsWith('_proxy') ? 'isolated_cli_proxy' : 'isolated_cli_environment';
+      const bot = fixture('claude-code');
+      expect(currentBotCliUnavailableReason(bot, root)).toBe(reason);
+      expect(() => analyzerFor(settings, bot, root)).toThrow(reason);
+      expect(deps.spawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['no_proxy', 'NO_PROXY'])('allows Claude with %s and no active proxy', key => {
+    vi.stubEnv(key, 'localhost,127.0.0.1');
+    expect(currentBotCliUnavailableReason(fixture('claude-code'), root)).toBeUndefined();
+  });
+
+  it('diagnoses invalid Codex configuration before launching the sandboxed review', async () => {
+    const { bot, dataDir, own } = isolatedFixture();
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'config.toml'), 'model_provider = [');
+    expect(currentBotCliUnavailableReason(bot, dataDir)).toBe('isolated_cli_profile_unreadable');
+    await expect(analyzerFor(settings, bot, dataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_profile_unreadable');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
@@ -241,7 +301,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     const probe = childReturning(claudeHelp);
     deps.spawn.mockReturnValueOnce(probe.child);
     const bot = fixture('claude-code', { defaultOncall: { enabled: true, workingDir: checkout } });
-    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal)).rejects.toThrow('isolated_cli_unsupported');
+    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal)).rejects.toThrow('isolated_cli_custom_login');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks.join('')).toBe('');
     expect(probe.credentials).toEqual([]);
@@ -266,7 +326,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       defaultOncall: { enabled: true, workingDir: oncallCheckout },
     });
     await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_unsupported');
+      .rejects.toThrow('isolated_cli_custom_login');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks.join('')).toBe('');
     expect(run.chunks).toEqual([]);
@@ -279,7 +339,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       return probe.child;
     });
     await expect(analyzerFor(settings, fixture('claude-code'), root).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_unsupported');
+      .rejects.toThrow('isolated_cli_custom_login');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks.join('')).toBe('');
     expect(probe.credentials).toEqual([]);
@@ -300,11 +360,11 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   });
 
   it.each([
-    [{ readIsolation: true }, 'isolated_cli_unsupported'],
+    [{ readIsolation: true }, 'isolated_cli_sandbox'],
     [{ sandboxNetwork: false }, 'analyzer_network_policy_unsupported'],
     [{ model: 'new-model' }, 'authority_changed'],
-    [{ cliConfigDir: undefined, backendType: 'remote-runner' }, 'isolated_cli_unsupported'],
-    [{ codexRpcInput: true }, 'isolated_cli_unsupported'],
+    [{ cliConfigDir: undefined, backendType: 'remote-runner' }, 'isolated_cli_backend'],
+    [{ codexRpcInput: true }, 'isolated_cli_backend'],
     [{ backendType: 'tmux' }, 'authority_changed'],
   ] as const)('rechecks current Bot eligibility and identity after the CLI capability probe (%j)', async (updated, error) => {
     const { bot, dataDir, own } = isolatedFixture();
@@ -349,6 +409,24 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    { auth_mode: 'chatgpt', OPENAI_API_KEY: 'apikey-A', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
+    { auth_mode: 'chatgpt', OPENAI_API_KEY: 'apikey-A' },
+    { auth_mode: 'apikey', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
+    // No explicit auth mode: field presence alone must not pick one of two accounts.
+    { OPENAI_API_KEY: 'apikey-A', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
+  ])('refuses ambiguous or contradictory Codex stored login before sending evidence', async stored => {
+    writeFileSync(join(profile, 'auth.json'), JSON.stringify(stored));
+    const probe = childReturning(codexHelp);
+    const run = childReturning(codexEvents);
+    deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
+    await expect(analyzerFor({ kind: 'isolated-cli' }, fixture('codex'), root).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_login_conflict');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.chunks.join('')).toBe('');
+    expect(run.chunks).toEqual([]);
   });
 
   it('leaves the existing isolated mode on its default model', async () => {

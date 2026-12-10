@@ -1,3 +1,4 @@
+import { currentBotCliFailureMessages, isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import { basename, dirname } from 'node:path';
 import { chatAppLink, threadAppLink } from './lark-hosts.js';
 import type { EvidenceRef, ImprovementProposal } from '../../services/oncall-improvement/store.js';
@@ -96,11 +97,10 @@ const failureReasons: Record<string, [zh: string, en: string]> = {
     'The analyzer did not finish this batch within 10 minutes (analyzer_timeout).',
   ],
   isolated_cli_unsupported: [
-    '这个 Bot 的配置不在隔离模式的支持范围内（比如用了独立 Codex 登录、包装脚本、实例池，或者不是 Linux 上的 Codex / Claude Code）。',
-    'This bot\'s setup is outside what isolated mode supports (for example a private Codex login, a wrapper, an instance pool, or not Codex / Claude Code on Linux).'],
-  isolated_cli_native_required: [
-    '当前 CLI 是包装脚本，隔离模式需要原生二进制。',
-    'The configured CLI is a wrapper script. Isolated mode requires a native binary.'],
+    '当前 Bot 的配置不支持所选的隔离 CLI 分析器。',
+    'This Bot’s configuration does not support the selected isolated CLI analyzer.'],
+  analyzer_network_policy_unsupported: [
+    '当前 Bot 的网络策略不支持此分析器。', 'This analyzer cannot run under the Bot’s network policy.'],
   isolated_cli_no_tool_mode_unverified: [
     '本机这个 CLI 版本没有隔离模式需要的「无工具」参数。',
     'This CLI version lacks the no-tools flags isolated mode needs.'],
@@ -118,7 +118,8 @@ const failureReasons: Record<string, [zh: string, en: string]> = {
 export function buildOncallImprovementFailureCard(
   error: string, english: boolean, dashboardUrl?: string, mode: 'scheduled' | 'manual' = 'scheduled',
 ): string {
-  const reason = failureReasons[error]?.[english ? 1 : 0];
+  const messages = isCurrentBotCliFailure(error) ? currentBotCliFailureMessages[error] : failureReasons[error];
+  const reason = messages?.[english ? 1 : 0];
   const manual = mode === 'manual';
   const body = manual
     ? reason ?? (english ? `The review could not finish (error code: ${error}).` : `本次复盘未能完成（错误码：${error}）。`)

@@ -1,6 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { getBot } from '../bot-registry.js';
 import { getChatContext } from '../im/lark/client.js';
+import { config } from '../config.js';
+import { hostedChatSigningKey } from './signed-chat-key.js';
 
 // A self-service creator may supply a narrowly scoped default, never talk or
 // operation grants. Bind both app and chat: copied descriptions confer nothing.
@@ -79,12 +81,25 @@ export async function ensureSignedChatDefault(appId: string, chatId: string, cha
     const context = await getChatContext(appId, chatId);
     // Fail closed and briefly back off instead of amplifying an upstream outage.
     if (context.fetchStatus !== 'ok') { writeCache(key, false, FAILURE_TTL_MS); return; }
-    let ambient = context.mode === 'group'
-      && verifySignedChatDefault(context.description, appId, chatId, cfg.larkAppSecret);
+    let ambient = false;
+    let signingSecret = cfg.larkAppSecret;
+    if (cfg.larkTransport?.mode === 'hosted') {
+      try {
+        // Hosted proof and registry MACs use only the independent per-bot key;
+        // a residual direct secret is deliberately not a compatibility fallback.
+        signingSecret = hostedChatSigningKey(config.session.dataDir, appId).toString('base64url');
+      } catch {
+        writeCache(key, false, FAILURE_TTL_MS);
+        return;
+      }
+    }
+    if (context.mode === 'group') {
+      ambient = verifySignedChatDefault(context.description, appId, chatId, signingSecret);
+    }
     if (!ambient && context.mode === 'group' && cfg.signedChatDefaultsRegistryUrl) {
       // On outages retain the global mention gate, never infer trust from a name.
       try {
-        ambient = await fetchRegisteredChatDefault(cfg.signedChatDefaultsRegistryUrl, appId, chatId, cfg.larkAppSecret);
+        ambient = await fetchRegisteredChatDefault(cfg.signedChatDefaultsRegistryUrl, appId, chatId, signingSecret);
       } catch (err) {
         writeCache(key, false, FAILURE_TTL_MS);
         throw err;

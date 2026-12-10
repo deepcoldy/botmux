@@ -71,6 +71,8 @@ export function marshalHostedTestEnvelope(envelope: HostedLarkEnvelope, eventByt
     ['receivedAt', envelope.receivedAt],
     ['deadlineAt', envelope.deadlineAt],
     ['bodySha256', envelope.bodySha256],
+    ['turnProof', envelope.turnProof],
+    ['turnGrantId', envelope.turnGrantId],
   ];
   const encoded = fields
     .filter((field): field is readonly [string, string | number] => field[1] !== undefined)

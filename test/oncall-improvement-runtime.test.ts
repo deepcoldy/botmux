@@ -770,14 +770,16 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
     f.bot.codexAuthSync = 'isolated';
     f.bot.envPolicy = { mode: 'strict' };
     f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
-    expect(f.runtime.status(owner).botCliEligible).toBe(true);
     const collection = f.blockCollection();
     await claimRun(f.runtime, 'cli-changed-during-collection');
     await vi.waitFor(() => expect(f.collectionWindows).toHaveLength(1));
     f.bot.wrapperCli = '/fixture/wrapper';
     collection.complete();
     await waitForRunToSettle(f.runtime);
-    expect(f.runtime.status(owner).run).toMatchObject({ state: 'failed', error: 'isolated_cli_unsupported' });
+    expect(f.runtime.status(owner)).toMatchObject({
+      botCliEligible: false, botCliUnavailableReason: 'isolated_cli_native_required',
+      run: { state: 'failed', error: 'isolated_cli_native_required' },
+    });
     expect(analyze).not.toHaveBeenCalled();
   } finally {
     f.dispose();
@@ -830,15 +832,16 @@ it('records and delivers the analyzer timeout code on manual reviews', async () 
   } finally { f.dispose(); }
 });
 
-it('notifies the owner for a scheduled current-Bot CLI failure with an isolated recovery cause', async () => {
+it.each(['isolated_cli_login_required', 'isolated_cli_model_provider'])(
+  'notifies the owner with the reason for a scheduled current-Bot CLI failure (%s)', async error => {
   const f = fixture();
   try {
     f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
     await f.runtime.check();
-    f.failAnalysis(new Error('isolated_cli_login_required'));
+    f.failAnalysis(new Error(error));
     await scheduledRun(f, 0);
-    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'isolated_cli_login_required' });
-    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:isolated_cli_login_required`]));
+    expect(f.store.read().run).toMatchObject({ state: 'failed', error });
+    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:${error}`]));
     expect(f.manualFailureNotices).toEqual([]);
   } finally {
     f.dispose();

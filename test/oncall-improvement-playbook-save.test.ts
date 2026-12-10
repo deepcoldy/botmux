@@ -237,7 +237,7 @@ it.skipIf(process.platform !== 'linux').each(['owner', 'launch'] as const)('chec
     pending = saveOncallImprovementConfig(appId, owner, draft);
     writeFileSync(configPath, JSON.stringify([lockedEntry]));
   });
-  await expect(pending).rejects.toThrow(change === 'owner' ? 'owner_required' : 'isolated_cli_unsupported');
+  await expect(pending).rejects.toThrow(change === 'owner' ? 'owner_required' : 'isolated_cli_native_required');
   expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual([lockedEntry]);
 });
 
