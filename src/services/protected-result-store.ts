@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { parseScheduledTurnId } from '../core/scheduled-turn-id.js';
 import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -34,6 +35,7 @@ interface ChatIndex {
   deliveries: Record<string, ProtectedResultRecord>;
 }
 const MESSAGE_ID = /^om_[A-Za-z0-9_-]{1,200}$/;
+const isSourceTurnId = (turnId: string) => MESSAGE_ID.test(turnId) || parseScheduledTurnId(turnId) !== null;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,200}$/;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERIES = 2_000;
@@ -41,7 +43,7 @@ export const PROTECTED_RESULT_PLACEHOLDER = '[受保护的查询结果：仅可�
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function validateContext(context: ProtectedResultContext): void {
-  if (!CHAT_ID.test(context.chatId) || !MESSAGE_ID.test(context.turnId)
+  if (!CHAT_ID.test(context.chatId) || !isSourceTurnId(context.turnId)
     || !/^cli_[A-Za-z0-9_-]{1,100}$/.test(context.appId)
     || !/^[a-z0-9][a-z0-9._-]{0,100}$/.test(context.pluginId)
     || !/^[A-Za-z0-9._-]{1,200}$/.test(context.sessionId)
@@ -112,7 +114,7 @@ export class ProtectedResultStore {
             || !record.objects?.some(object => object.kind === 'document' && object.id === id))
           || record.status === 'aborted')
         || !Array.isArray(record.acknowledgedTurns) || record.acknowledgedTurns.length > 256
-        || record.acknowledgedTurns.some(turn => !MESSAGE_ID.test(turn))
+        || record.acknowledgedTurns.some(turn => !isSourceTurnId(turn))
         || record.resources.some(resource => typeof resource !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(resource))) {
         throw new Error('protected_result_invalid_index');
       }
