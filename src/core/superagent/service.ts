@@ -156,6 +156,9 @@ export interface SuperAgentServiceDeps {
   resolveThreadId?: (messageId: string) => Promise<string | undefined>;
   /** 当前 Bot 所属飞书/Lark 品牌（决定 applink 域名）。 */
   getBrand?: () => Brand;
+  /** unified home 的话题形态与 regularGroupReplyMode，用于拒绝不确定的 thread 归属。 */
+  getChatMode?: (chatId: string) => Promise<'group' | 'topic' | 'p2p' | 'unknown'>;
+  getRegularGroupMode?: (chatId: string) => 'chat' | 'new-topic' | 'shared' | 'chat-topic' | undefined;
   /** 按语义新建专属飞书跟进群（拉入 Owner 与目标 Worker Bot），返回新建 chatId。 */
   createWorkerGroup?: (input: {
     name: string;
@@ -223,6 +226,7 @@ export type SuperAgentInboundHandleResult =
   | { handled: true; outcome: 'duplicate'; event: SuperAgentRoutingEvent }
   | { handled: true; outcome: 'access_denied'; reason: string }
   | { handled: true; outcome: 'superseded'; reason: 'lease_lost' }
+  | { handled: true; outcome: 'router_home_unsupported'; homeChatId: string; reason: string }
   | {
       handled: true;
       outcome: 'passthrough_delivered';
@@ -502,6 +506,23 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ?? fallbackChatId;
   }
 
+  /** 话题群/new-topic 的真人消息归属与合成 chat-scope Router 不确定，显式拒绝而不是静默错配。 */
+  async function isUnsupportedUnifiedHome(
+    cfg: SuperAgentConfig,
+    chatId: string,
+    chatType?: 'group' | 'p2p',
+  ): Promise<boolean> {
+    if (!isUnifiedRouterMode(cfg) || chatType === 'p2p') return false;
+    if (deps.getRegularGroupMode?.(chatId) === 'new-topic') return true;
+    if (!deps.getChatMode) return false;
+    try {
+      return (await deps.getChatMode(chatId)) === 'topic';
+    } catch (error) {
+      log('warn', `unified home chat mode probe failed for ${chatId}, rejecting home: ${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+  }
+
   /** 只在已有数据库或开启配置时才触碰 SQLite，保证未启用 Super-Agent 的 bot 零落盘。 */
   function getEnabledConfigOrThrow(): SuperAgentConfig {
     const cfg = deps.getConfig();
@@ -600,6 +621,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (decision.kind === 'router_eval' && isUnifiedRouterMode(cfg)) {
       const existingState = db.getRouterState(deps.larkAppId);
       const resolvedHomeChatId = resolveUnifiedHomeChatId(cfg, existingState, message.chatId, message.chatType);
+      if (await isUnsupportedUnifiedHome(cfg, resolvedHomeChatId, message.chatType)) {
+        const reason = 'unified Router 主会话不支持话题群或 new-topic 群，请改用 Owner 私聊或普通群，避免真人与合成会话落点不一致';
+        await deps.replyText(message.messageId, `⚠️ ${reason}。`, false).catch(() => undefined);
+        return { handled: true, outcome: 'router_home_unsupported', homeChatId: resolvedHomeChatId, reason };
+      }
       db.upsertRouterState(
         deps.larkAppId,
         {
@@ -1648,6 +1674,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const handbackTargetChatId = unified
       ? resolveUnifiedHomeChatId(cfg, db.getRouterState(deps.larkAppId), ticket.originChatId)
       : ticket.originChatId;
+    if (await isUnsupportedUnifiedHome(cfg, handbackTargetChatId, unified ? 'group' : undefined)) {
+      throw new SuperAgentError(409, 'router_home_mode_unsupported', 'Handback 目标 unified Router 主会话为话题群或 new-topic 群，请改用 Owner 私聊或普通群。');
+    }
 
     const delivered = await deps.deliverLocalRouterTurn({
       chatId: handbackTargetChatId,
@@ -2239,6 +2268,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
     if (cfg.excludedChatIds?.includes(homeChatId)) {
       throw new SuperAgentError(409, 'router_home_excluded', '统一 Router 主会话已被 excludedChatIds 排除，请先修正配置。');
+    }
+    if (await isUnsupportedUnifiedHome(cfg, homeChatId, 'group')) {
+      throw new SuperAgentError(409, 'router_home_mode_unsupported', '统一 Router 主会话不支持话题群或 new-topic 群，请改用 Owner 私聊或普通群。');
     }
     const routerOwnerOpenId = deps.getRouterOwnerOpenId?.();
     const ownerGateRequired = isExternalAllChatsGroup(cfg, homeChatId, 'group') || dmOpenToEveryone();

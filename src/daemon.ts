@@ -43654,6 +43654,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     sendText: (chatId, text, uuid) => sendMessage(cfg.larkAppId, chatId, text, 'text', uuid),
     sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
     getBrand: () => getBotBrand(cfg.larkAppId),
+    getChatMode: chatId => getChatMode(cfg.larkAppId, chatId),
+    getRegularGroupMode: chatId => resolveRegularGroupMode(cfg.larkAppId, chatId),
     createWorkerGroup: async input => {
       const ownerOpenId = input.ownerOpenId || getDashboardAdminOpenIds(cfg.larkAppId)[0];
       const created = await createChatWithUuid(cfg.larkAppId, {

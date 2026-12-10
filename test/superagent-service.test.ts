@@ -49,6 +49,8 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   let groupSeq = 1;
   let resolvedThreadIds: Record<string, string> = {};
   let dmOpenToEveryone = false;
+  const chatModes = new Map<string, 'group' | 'topic' | 'p2p' | 'unknown'>();
+  const regularGroupModes = new Map<string, 'chat' | 'new-topic' | 'shared' | 'chat-topic'>();
   let workerGate: { promise: Promise<void>; resolve: () => void } | null = null;
   let threadResolveGate: { promise: Promise<void>; resolve: () => void } | null = null;
   let peerSessions: SuperAgentDiscoverableSession[] = [];
@@ -60,6 +62,8 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     isOwnerOpenId: openId => openId === 'ou_owner',
     getRouterOwnerOpenId: () => 'ou_owner',
     isDmOpenToEveryone: () => dmOpenToEveryone,
+    getChatMode: async chatId => chatModes.get(chatId) ?? 'group',
+    getRegularGroupMode: chatId => regularGroupModes.get(chatId),
     sendText: async (chatId, text) => {
       if (relaySendFailuresLeft > 0 && chatId === 'oc_dm_user') {
         relaySendFailuresLeft--;
@@ -176,6 +180,8 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     setNow: (ms: number) => { currentNow = ms; },
     setConfig: (next: SuperAgentConfig | undefined) => { config = next; },
     setDmOpen: (open: boolean) => { dmOpenToEveryone = open; },
+    setChatMode: (chatId: string, mode: 'group' | 'topic' | 'p2p' | 'unknown') => { chatModes.set(chatId, mode); },
+    setRegularGroupMode: (chatId: string, mode: 'chat' | 'new-topic' | 'shared' | 'chat-topic') => { regularGroupModes.set(chatId, mode); },
     blockNextWorker: (): { release: () => void } => {
       let resolve!: () => void;
       const promise = new Promise<void>(r => { resolve = r; });
@@ -2493,6 +2499,75 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         store.close();
       }
       expect(h.peerDeliveries).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('unified home 为话题群/new-topic 时 fail closed，普通群与 DM 保持原语义', async () => {
+    const h = setupHarness({
+      enabled: true, routerSessionMode: 'unified', routerHomeChatId: 'oc_topic_home', globalScope: 'all_chats',
+      includeDm: true, defaultWorkerChatId: 'oc_worker_pool', maxHandbacksPerMessage: 2,
+    });
+    h.setChatMode('oc_topic_home', 'topic');
+    try {
+      const native = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_topic_home', chatType: 'group', messageId: 'om_topic_native',
+        text: '话题群里的新任务', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(native).toMatchObject({ handled: true, outcome: 'router_home_unsupported', homeChatId: 'oc_topic_home' });
+      expect(h.localRouterTurns).toHaveLength(0);
+      const cross = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_other_group', chatType: 'group', messageId: 'om_topic_cross',
+        text: '跨群汇聚也不允许', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(cross).toMatchObject({ handled: true, outcome: 'router_home_unsupported' });
+      const state = h.rawStore();
+      try {
+        expect(state.getRouterState('cli_router')).toBeUndefined();
+      } finally {
+        state.close();
+      }
+      await expect(h.service.handleExternalInbound({ requestId: 'req_topic_home', externalChatId: 'ec', externalThreadId: 'et', text: '外部慢路径' }))
+        .rejects.toMatchObject({ status: 409, code: 'router_home_mode_unsupported' });
+
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '普通群可建单', brief: '普通群语义保留' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      await expect(h.service.handleCli(
+        { action: 'handback', ticketId: 'T-1', reason: '话题 home 不能投递', message: '原文' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: String(routed.threadRoot) },
+      )).rejects.toMatchObject({ status: 409, code: 'router_home_mode_unsupported' });
+      const store = h.rawStore();
+      try {
+        expect(store.getRoutingEvent('cli_router', 'handback:T-1')).toMatchObject({ status: 'failed', handbackCount: 0 });
+        expect(store.getTicket('cli_router', 'T-1')?.handbackCount).toBe(0);
+      } finally {
+        store.close();
+      }
+
+      const dm = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_topic_home', chatType: 'p2p', messageId: 'om_dm_allowed',
+        text: 'DM 不受话题形态限制', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(dm.handled).toBe(false);
+      if (!dm.handled) expect(dm.decision.kind).toBe('router_eval');
+      h.setChatMode('oc_topic_home', 'group');
+      const normalGroup = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_topic_home', chatType: 'group', messageId: 'om_normal_group',
+        text: '普通群继续使用原管线', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(normalGroup.handled).toBe(false);
+      if (!normalGroup.handled) expect(normalGroup.decision.kind).toBe('router_eval');
+
+      h.setChatMode('oc_topic_home', 'group');
+      h.setRegularGroupMode('oc_topic_home', 'new-topic');
+      const newTopic = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_topic_home', chatType: 'group', messageId: 'om_new_topic_home',
+        text: 'new-topic 同样拒绝', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(newTopic).toMatchObject({ handled: true, outcome: 'router_home_unsupported' });
     } finally {
       h.service.close();
     }
