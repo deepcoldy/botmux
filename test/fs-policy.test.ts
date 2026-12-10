@@ -1338,6 +1338,15 @@ describe('compileToSeatbelt', () => {
 describe('compileToBwrap', () => {
   const opts = { emptyDir: '/sbx/empty', emptiesDir: '/sbx/empties', chdir: '/home/u/proj' };
 
+  it('默认封堵嵌套 userns；seccomp 接管时仍移除全部 capabilities', () => {
+    const policy = { rules: [], net: true, writeRegexes: [] };
+    const native = compileToBwrap(policy, opts).args;
+    expect(native.slice(native.indexOf('--cap-drop'), native.indexOf('--cap-drop') + 3))
+      .toEqual(['--cap-drop', 'ALL', '--disable-userns']);
+    const compat = compileToBwrap(policy, { ...opts, disableUserns: false }).args;
+    expect(compat).toEqual(native.filter(arg => arg !== '--disable-userns'));
+  });
+
   it('tmpfs root + primitives + ordered binds', () => {
     const p = buildFsPolicy(ctx({ platform: 'linux', homeDir: '/home/u', botHome: '/home/u/.botmux/bots/cli_self', botmuxHome: '/home/u/.botmux', sessionDataDir: '/home/u/.botmux/data', workingDir: '/home/u/proj' }));
     const { args } = compileToBwrap(p, opts);
