@@ -804,8 +804,8 @@ export async function commitRepoSelection(
   // ephemeral attempt stays raw (private to the operator), only the visible
   // reply fallback is scrubbed at its call site.
   const repoRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, operatorOpenId);
-  const scrubRepoText = (s: string): string =>
-    repoRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, ds.session.workingDir, locTarget) : s;
+  const scrubRepoText = (s: string, ...literalPaths: Array<string | undefined>): string =>
+    repoRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, ds.session.workingDir, locTarget, literalPaths) : s;
   const scrubRepoCard = (cardJson: string): string =>
     scrubWorktreeCardForAudience(ds.larkAppId, ds.chatType, operatorOpenId, cardJson, ds.session.workingDir, locTarget);
   // `/close` deletes the active-map entry without touching sessionId or
@@ -874,7 +874,7 @@ export async function commitRepoSelection(
         opts?.suppressConfirmReply ? 'card.repo.recovery_resend_hint' : 'card.repo.recovery_switched',
         { path: dirPath },
         locTarget,
-      )));
+      ), dirPath));
       logger.info(`[${tag(ds)}] Working directory recovered: session moved to ${dirPath}`);
     }
     return moved;
@@ -6646,8 +6646,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // #4961: rebuild receipts echo the restored worktree absolute path;
       // apply the same audience gate as the rest of the recovery flow.
       const rebuildRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, operatorOpenId);
-      const scrubRebuildText = (s: string): string =>
-        rebuildRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, getSessionWorkingDir(ds), locDs) : s;
+      const scrubRebuildText = (s: string, ...literalPaths: Array<string | undefined>): string =>
+        rebuildRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, getSessionWorkingDir(ds), locDs, literalPaths) : s;
       const recovery = ds.workingDirRecovery;
       if (!cardMessageId || !isActiveRepoCard(ds, cardMessageId) || recovery?.cardMessageId !== cardMessageId) {
         return { toast: { type: 'info', content: t('cmd.repo.card_already_consumed', undefined, locDs) } };
@@ -6682,7 +6682,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           } catch (e) {
             const errMsg = e instanceof Error ? e.message : String(e);
             logger.warn(`[${tag(ds)}] Rebuilding deleted worktree ${recovery.path} failed: ${errMsg}`);
-            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuild_failed', { error: errMsg }, locDs)));
+            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuild_failed', { error: errMsg }, locDs), recovery.path));
             return;
           }
           // A `/cd` while git ran already moved the session; leave it there.
@@ -6694,7 +6694,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             });
             if (started) logger.info(`[${tag(ds)}] Rebuilt deleted worktree ${creation.path} on ${creation.branch}; first message starting there`);
           } else if (await moveSessionForRecovery(commitCtx, creation.path)) {
-            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuilt', { path: creation.path, branch: creation.branch }, locDs)));
+            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuilt', { path: creation.path, branch: creation.branch }, locDs), creation.path));
             logger.info(`[${tag(ds)}] Rebuilt deleted worktree ${creation.path} on ${creation.branch}`);
           }
         } catch (e) {
@@ -7046,11 +7046,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // same group/topic anchor; apply the audience gate (group → redact even for
     // an admin; private admin → raw; switch off → raw).
     const wtRedact = worktreeNoticeRedacted(targetDs.larkAppId, targetDs.chatType, operatorOpenId);
-    const replyWt = (content: string) =>
-      sessionReply(rootId, wtRedact ? scrubWorktreeNoticeText(targetDs.larkAppId, content, undefined, locTarget) : content);
+    const replyWt = (content: string, ...literalPaths: Array<string | undefined>) =>
+      sessionReply(rootId, wtRedact ? scrubWorktreeNoticeText(targetDs.larkAppId, content, undefined, locTarget, literalPaths) : content);
     const notSwitched = async (creation: { path: string; branch: string }, when: string) => {
       logger.info(`[${tag(targetDs)}] Worktree ${creation.path} created but session changed ${when} — not switching`);
-      await replyWt(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget));
+      await replyWt(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget), creation.path);
     };
     void (async () => {
       try {
@@ -7112,7 +7112,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         await replyWt(t('cmd.repo.worktree_created', {
           path: creation.path, branch: creation.branch, base: creation.baseRef,
-        }, locTarget));
+        }, locTarget), creation.path);
         // The reply above awaited a Lark round-trip — a plain switch (which is
         // NOT gated by worktreeCreating) can land in that window. Re-check
         // right before committing, or we'd kill the session it just spawned.
@@ -7131,7 +7131,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // Don't report it as a creation failure, or the user retries and
           // trips over "worktree target already exists".
           logger.warn(`[${tag(targetDs)}] Worktree ${creation.path} created but switching failed: ${e instanceof Error ? e.message : e}`);
-          await replyWt(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget));
+          await replyWt(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget), creation.path);
         }
       } finally {
         targetDs.worktreeCreating = false;

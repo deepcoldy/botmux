@@ -7084,6 +7084,66 @@ describe('handleCommand', () => {
       }
     });
 
+    it('masks an unquoted space-containing path whole in /cd success for a group (#4961, Kimi P2-1)', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ chatType: 'group' });
+        const deps = makeDeps(ds);
+        const secret = '/data00/Secret Team/private-project';
+
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd ${secret}`), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('工作目录已切换');
+        expect(replyContent).not.toContain('Secret Team');
+        expect(replyContent).not.toContain('private-project');
+        // No trailing segment may survive the whitespace truncation.
+        expect(replyContent).not.toMatch(/Team\/private-project/);
+      } finally {
+        restoreResolver();
+      }
+    });
+
+    it('masks an unquoted space-containing path whole in /cd auto-create for a group (#4961, Kimi P2-1)', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ chatType: 'group' });
+        const deps = makeDeps(ds);
+        const secret = '/data00/Secret Team/new-proj';
+
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd ${secret}`), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('已自动创建并切换');
+        expect(replyContent).not.toContain('Secret Team');
+        expect(replyContent).not.toContain('new-proj');
+      } finally {
+        restoreResolver();
+      }
+    });
+
+    it('masks an unquoted space-containing path whole in /cd validation errors for a group (#4961, Kimi P2-1)', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      vi.mocked(mkdirSync).mockImplementationOnce(() => { throw new Error('EACCES: permission denied'); });
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ chatType: 'group' });
+        const deps = makeDeps(ds);
+        const secret = '/data00/Secret Team/denied-dir';
+
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd ${secret}`), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('无法创建目录');
+        expect(replyContent).not.toContain('Secret Team');
+        expect(replyContent).not.toContain('denied-dir');
+      } finally {
+        restoreResolver();
+      }
+    });
+
     it('should cold-suspend a persistent worker so cwd-scoped history can resume', async () => {
       vi.mocked(existsSync).mockReturnValue(true);
       vi.mocked(suspendWorker).mockReturnValueOnce(true);

@@ -69,8 +69,21 @@ export function worktreeNoticeRedacted(
  * policy's prose token boundaries so punctuation and CJK text stay outside.
  */
 const PATH_BODY = String.raw`[^\s<>"'` + '`' + String.raw`，。、；！？()\[\]{}]`;
+/** One path segment: like PATH_BODY but excludes `/` so a generic backstop can
+ *  require a real multi-segment path. A bare single-segment `/cd` or `/repo`
+ *  in instructional prose is a bot command, not a host path. */
+const PATH_SEGMENT = String.raw`[^\s<>"'` + '`' + String.raw`，。、；！？()\[\]{}/]`;
+/**
+ * Absolute filesystem path token for the host-notice backstop. The shared
+ * policy already masks the standard roots (/home, /root, /tmp, /data*, …) and
+ * the workspace root; this catches any OTHER absolute POSIX path. It requires at
+ * least two segments (`/root/wt/x`) so a slash-command example (`/cd <路径>`,
+ * `/repo <路径|项目名>`) is not mistaken for a one-segment host path.
+ * Delimiters mirror the policy's prose token boundaries so punctuation and
+ * CJK text stay outside.
+ */
 const ABSOLUTE_PATH_TOKEN = new RegExp(
-  String.raw`(?:[A-Za-z]:[\\/]${PATH_BODY}*|(?<![\w./@-])/${PATH_BODY}+)`,
+  String.raw`(?:[A-Za-z]:[\\/]${PATH_BODY}*|(?<![\w./@-])/${PATH_SEGMENT}+(?:/${PATH_SEGMENT}+)+)`,
   'g',
 );
 /** Quoted absolute paths may contain spaces (git stderr wraps them in quotes).
@@ -119,6 +132,54 @@ function maskPathToken(token: string, label: string): string {
   return `${label}${trailing}`;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Replace exact known host-path values with the label, including paths that
+ * contain whitespace (the regex tokenizers truncate at spaces). Longest first;
+ * a trailing boundary refuses a value that is only a prefix of a longer path
+ * name so sibling paths (`/repo` vs `/repo-wt-x`) are left whole for the
+ * backstop. Returns the text unchanged when there is nothing to replace.
+ */
+function replaceKnownPaths(text: string, literalPaths: readonly (string | undefined | null)[], label: string): string {
+  const known = literalPaths
+    .filter((p): p is string => !!p && p.length > 0)
+    .sort((a, b) => b.length - a.length);
+  let work = text;
+  for (const knownPath of known) {
+    // A `.` counts as a continuation only when it starts a file extension
+    // (`.old`); a sentence period followed by whitespace still terminates.
+    const re = new RegExp(
+      `(?<![\\w./@-])${escapeRegExp(knownPath)}`
+      + '(?![\\w/\\\\-])(?!\\.[A-Za-z0-9_-])',
+      'g',
+    );
+    work = work.replace(re, () => label);
+  }
+  return work;
+}
+
+/** Card callback subtrees that are execution inputs and must stay byte-identical.
+ *  Mirrors the policy's OPAQUE_SUBTREES wire keys. */
+const CARD_OPAQUE_KEYS = new Set(['value', 'confirm_value', 'form_value']);
+
+/** Literal-redact known paths in rendered card strings, descending everywhere
+ *  except opaque callback subtrees (so resume/rebuild actions keep their
+ *  cwd values). */
+function literalRedactCardNode(node: unknown, literalPaths: readonly string[], label: string): unknown {
+  if (typeof node === 'string') return replaceKnownPaths(node, literalPaths, label);
+  if (Array.isArray(node)) return node.map(item => literalRedactCardNode(item, literalPaths, label));
+  if (node && typeof node === 'object') {
+    return Object.fromEntries(Object.entries(node).map(([key, value]) => [
+      key,
+      CARD_OPAQUE_KEYS.has(key) ? value : literalRedactCardNode(value, literalPaths, label),
+    ]));
+  }
+  return node;
+}
+
 /**
  * Scrub a composed host notice for a redacted audience. No-op when the bot has
  * the switch off. `baseDir` is added as a workspace root so paths inside the
@@ -131,13 +192,20 @@ export function scrubWorktreeNoticeText(
   text: string,
   baseDir?: string,
   locale?: Locale,
+  literalPaths?: readonly (string | undefined | null)[],
 ): string {
   if (!text || !hideLocalAddressesFor(larkAppId)) return text;
   const label = internalLabel(larkAppId, locale);
 
+  // 0) Structured known-path values are interpolated UNQUOTED into templates
+  //    (e.g. `/cd /data00/Secret Team/x`). Replace each exact value as a
+  //    literal BEFORE any regex pass so spaces/newlines stay inside the path
+  //    and the surrounding command template (`/cd <路径>`) is untouched.
+  let work = replaceKnownPaths(text, literalPaths ?? [], label);
+
   // 1) Quoted absolute paths can contain spaces; handle before the policy
   //    tokenizer truncates them at whitespace.
-  let work = text.replace(QUOTED_ABS_PATH, (_m, quote: string, inner: string) =>
+  work = work.replace(QUOTED_ABS_PATH, (_m, quote: string, inner: string) =>
     `${quote}${maskPathToken(inner, label)}${quote}`);
 
   // 2) Run the shared deterministic policy (standard roots, workspace-relative
@@ -179,15 +247,21 @@ export function scrubWorktreeCardForAudience(
   cardJson: string,
   workingDir?: string,
   locale?: Locale,
+  literalPaths?: readonly (string | undefined | null)[],
 ): string {
   if (!worktreeNoticeRedacted(larkAppId, chatType, senderOpenId)) return cardJson;
   let node: unknown;
   try {
     node = JSON.parse(cardJson);
   } catch {
-    return scrubWorktreeNoticeText(larkAppId, cardJson, workingDir, locale);
+    return scrubWorktreeNoticeText(larkAppId, cardJson, workingDir, locale, literalPaths ?? [workingDir]);
   }
   const label = internalLabel(larkAppId, locale);
+  // Literal-redact the known path in rendered prose first so a path containing
+  // spaces is removed whole (the policy tokenizer truncates at whitespace),
+  // while opaque callback subtrees are left intact.
+  const knownPaths = literalPaths && literalPaths.length > 0 ? literalPaths : [workingDir];
+  node = literalRedactCardNode(node, knownPaths.filter((p): p is string => !!p), label);
   const context: LocalAddressContext = {
     ...(workingDir ? { workspaceRoots: [workingDir] } : {}),
     internalFileLabel: label,
@@ -199,6 +273,6 @@ export function scrubWorktreeCardForAudience(
   try {
     return JSON.stringify(sanitizeLocalAddressNode(node, context));
   } catch {
-    return scrubWorktreeNoticeText(larkAppId, cardJson, workingDir, locale);
+    return scrubWorktreeNoticeText(larkAppId, cardJson, workingDir, locale, knownPaths);
   }
 }

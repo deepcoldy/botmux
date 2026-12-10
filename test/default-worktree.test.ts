@@ -1005,6 +1005,49 @@ describe('worktree notice text scrubber (#4961)', () => {
     expect(out).toContain('/dev/null');
     expect(out).not.toContain('/zz-root/wt/x');
   });
+
+  it('replaces a known unquoted space-containing path whole via literalPaths (Kimi P2-1)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const secret = '/data00/Secret Team/private-project';
+    const out = scrubWorktreeNoticeText(
+      'app_wt',
+      `工作目录已切换到 ${secret}，下次恢复。`,
+      undefined,
+      'zh',
+      [secret],
+    );
+    expect(out).not.toContain('Secret Team');
+    expect(out).not.toContain('private-project');
+    expect(out).not.toMatch(/Team\/private-project/);
+    expect(out).toContain('【内部文件】');
+  });
+
+  it('does not let a short literal path corrupt a longer sibling path (prefix boundary)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText(
+      'app_wt',
+      'base /data00/repo ok; sibling /data00/repo-wt-x bad; dot /data00/repo.old too',
+      undefined,
+      'zh',
+      ['/data00/repo'],
+    );
+    expect(out).not.toContain('/data00/repo-wt-x');
+    expect(out).not.toContain('repo-wt-x');
+    expect(out).not.toContain('repo.old');
+    // The exact base value is still masked.
+    expect(out).not.toContain('base /data00/repo');
+  });
+
+  it('preserves single-segment slash-command examples in instructional prose (Kimi P2-2)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const opening = '在本话题发送 `/repo <路径|项目名>` 选一个目录';
+    const restart = '也可以用 `/cd <路径>` 换目录';
+    expect(scrubWorktreeNoticeText('app_wt', opening)).toBe(opening);
+    expect(scrubWorktreeNoticeText('app_wt', restart)).toBe(restart);
+    // A real multi-segment path is still backstopped even without literalPaths.
+    const out = scrubWorktreeNoticeText('app_wt', 'see /zz-custom-root/wt/.git now');
+    expect(out).not.toContain('/zz-custom-root/wt/.git');
+  });
 });
 
 describe('scrubWorktreeCardForAudience (#4961)', () => {
@@ -1036,6 +1079,26 @@ describe('scrubWorktreeCardForAudience (#4961)', () => {
   it('returns non-JSON input as scrubbed text instead of throwing', async () => {
     await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
     expect(scrubWorktreeCardForAudience('app_wt', 'group', 'ou_x', '/data00/wt text')).not.toContain('/data00/wt');
+  });
+
+  it('masks a space-containing path whole in card prose while keeping opaque callback values', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    const secret = '/data00/Secret Team/card-wt';
+    const card = JSON.stringify({
+      elements: [
+        { tag: 'div', text: { tag: 'lark_md', content: `会话的工作目录已不存在：**${secret}**` } },
+        { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '恢复' }, value: { action: 'resume', cwd: secret } }] },
+      ],
+    });
+    const out = scrubWorktreeCardForAudience('app_wt', 'group', 'ou_admin', card, secret);
+    const parsed = JSON.parse(out);
+    // The rendered markdown prose is masked whole (no space-path tail)...
+    const prose = parsed.elements[0].text.content as string;
+    expect(prose).toContain('【内部文件】');
+    expect(prose).not.toContain('Secret Team');
+    expect(prose).not.toContain('card-wt');
+    // ...while the opaque callback cwd stays byte-identical so the action works.
+    expect(parsed.elements[1].actions[0].value.cwd).toBe(secret);
   });
 });
 

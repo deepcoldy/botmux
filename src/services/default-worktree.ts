@@ -214,7 +214,7 @@ export async function maybeCreateDefaultWorktree(
   // omit paths entirely. Logs further down still print the raw paths/errors.
   const redactPaths = ctx.redactPaths === true;
   const scrubError = (raw: string) => (redactPaths
-    ? scrubWorktreeNoticeText(larkAppId, raw, baseDir, ctx.locale)
+    ? scrubWorktreeNoticeText(larkAppId, raw, baseDir, ctx.locale, [baseDir])
     : raw);
   const notify = async (msg: string) => {
     if (!ctx.notify) return;

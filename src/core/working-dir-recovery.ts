@@ -128,8 +128,11 @@ export async function answerRestartWithoutWorkingDir(
   // the same audience gate as publishWorkingDirRecovery so a group anchor never
   // receives the raw host path; the caller keeps its own ephemeral/visible split.
   const redact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, ds.session.ownerOpenId);
-  const scrub = (text: string, baseDir?: string): string =>
-    redact ? scrubWorktreeNoticeText(ds.larkAppId, text, baseDir, loc) : text;
+  // The path arguments are the exact interpolated values: literal replacement
+  // keeps space-containing paths whole and preserves the `/cd` / `/repo`
+  // command examples in the template.
+  const scrub = (text: string, ...literalPaths: Array<string | undefined>): string =>
+    redact ? scrubWorktreeNoticeText(ds.larkAppId, text, undefined, loc, literalPaths) : text;
   if (onlyUnstartedOpeningHolds(ds)) {
     const openingPath = getSessionWorkingDir(ds);
     await reply(scrub(t('worker.working_dir_missing_opening_text', { path: openingPath }, loc), openingPath));
@@ -184,7 +187,7 @@ export async function publishWorkingDirRecovery(
   // absolute path. Group/topic audiences must not see it; p2p owner keeps it.
   const redact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, ds.session.ownerOpenId);
   const scrubText = (s: string): string =>
-    redact ? scrubWorktreeNoticeText(ds.larkAppId, s, path, loc) : s;
+    redact ? scrubWorktreeNoticeText(ds.larkAppId, s, path, loc, [path]) : s;
   const scrubCard = (cardJson: string): string =>
     scrubWorktreeCardForAudience(ds.larkAppId, ds.chatType, ds.session.ownerOpenId, cardJson, path, loc);
   const missingText = (): string => scrubText(t(

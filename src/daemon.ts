@@ -29243,7 +29243,7 @@ async function replyInvalidWorkingDirs(
   // path for troubleshooting (the server log below always retains it).
   const redactDirs = worktreeNoticeRedacted(larkAppId, ds.chatType, ds.session.ownerOpenId);
   const dirsText = invalid
-    .map(d => `\`${redactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, locale) : d}\``)
+    .map(d => `\`${redactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, locale, [d]) : d}\``)
     .join(', ');
   const msg = tr('cmd.repo.working_dir_not_exist', { dirs: dirsText }, locale);
   await sessionReply(anchor, msg, 'text', larkAppId);
@@ -31623,7 +31623,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       await sessionReply(
         anchor,
         tr('cmd.repo.working_dir_not_exist', {
-          dirs: invalidDirs.map(d => `\`${tRedactDirs ? scrubWorktreeNoticeText(larkAppId, d) : d}\``).join(', '),
+          dirs: invalidDirs.map(d => `\`${tRedactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, undefined, [d]) : d}\``).join(', '),
         }, localeForBot(larkAppId)),
         'text',
         larkAppId,

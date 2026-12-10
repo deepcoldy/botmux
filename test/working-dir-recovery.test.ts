@@ -307,9 +307,11 @@ describe('onlyUnstartedOpeningHolds', () => {
 });
 
 describe('answerRestartWithoutWorkingDir privacy (#4961)', () => {
-  const GONE_RESTART = '/data00/pr4992-no-such-restart-dir';
+  // Unquoted space-containing configured dir: the whitespace truncation that
+  // leaked a tail in Kimi's P2-1 probe must be fully removed.
+  const GONE_RESTART = '/data00/Secret Team/pr4992-restart';
 
-  it('redacts the repeat-restart missing-dir line for a group when the switch is on', async () => {
+  it('redacts the repeat-restart missing-dir line whole and keeps the /cd example', async () => {
     const restore = setHideLocalAddressesResolver(() => true);
     try {
       const ds = makeDs({ workingDir: GONE_RESTART, workingDirRecovery: { path: GONE_RESTART } as any });
@@ -321,14 +323,18 @@ describe('answerRestartWithoutWorkingDir privacy (#4961)', () => {
       expect(handled).toBe(true);
       const text = String(reply.mock.calls[0]?.[0] ?? '');
       expect(text).toContain('工作目录已不存在');
-      expect(text).not.toContain(GONE_RESTART);
+      expect(text).not.toContain('Secret Team');
+      expect(text).not.toContain('pr4992-restart');
+      expect(text).not.toMatch(/Team\/pr4992/);
       expect(text).toContain('【内部文件】');
+      // Kimi P2-2: the recovery command example must survive the scrub.
+      expect(text).toContain('`/cd <路径>`');
     } finally {
       restore();
     }
   });
 
-  it('redacts the unstarted-opening restart line for a group when the switch is on', async () => {
+  it('redacts the unstarted-opening restart line whole and keeps the /repo example', async () => {
     const restore = setHideLocalAddressesResolver(() => true);
     try {
       const ds = makeDs({ pendingRepo: false, initialStartPending: true, workingDir: GONE_RESTART });
@@ -342,8 +348,11 @@ describe('answerRestartWithoutWorkingDir privacy (#4961)', () => {
       await answerRestartWithoutWorkingDir(ds, reply, deps);
 
       const text = String(reply.mock.calls[0]?.[0] ?? '');
-      expect(text).not.toContain(GONE_RESTART);
+      expect(text).not.toContain('Secret Team');
+      expect(text).not.toContain('pr4992-restart');
       expect(text).toContain('【内部文件】');
+      // Kimi P2-2: the /repo command example must survive intact.
+      expect(text).toContain('`/repo <路径|项目名>`');
     } finally {
       restore();
     }
