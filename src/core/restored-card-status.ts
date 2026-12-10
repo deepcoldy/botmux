@@ -61,6 +61,11 @@ export function streamingCardTitleClaimsWork(title: string | undefined): boolean
   return workingStatusLabels().has(title.slice(sep + ' — '.length).trim());
 }
 
+export function groupJoinCardTitleClaimsWork(title: string | undefined): boolean {
+  return title !== undefined && SUPPORTED_LOCALES.some(locale =>
+    title === t('card.group_join.working', undefined, locale));
+}
+
 /** The message was sent by this bot. Lark labels a bot sender `app` in message
  *  lists, but other surfaces of the same API have said `bot`; accept either, or
  *  an app_id-typed id (as deferred-topic-claim does). The fence that matters is

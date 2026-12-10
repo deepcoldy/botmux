@@ -40,6 +40,7 @@ import {
   parkStreamCard,
   postFreshStreamingCard,
   postTurnStartingCard,
+  reconcileRestoredStreamingCardStatus,
   scheduleCardPatch,
   setActiveSessionsRegistry,
   streamingCardDisabled,
@@ -47,7 +48,7 @@ import {
 import { publishGroupJoinStatus, settleGroupJoinStatus } from '../src/core/group-join-status-card.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
@@ -332,6 +333,7 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
               message_id: id,
               chat_id: CHAT,
               deleted: sim.withdrawnTargets.has(id) || stored?.deleted === true,
+              ...(stored ? { msg_type: 'interactive', body: { content: stored.content } } : {}),
             }],
           },
         };
@@ -428,6 +430,87 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     const regularCards = sim.liveMessages().filter(card => extractCardNonce(card.content));
     expect(regularCards).toHaveLength(disableStreamingCard ? 0 : 1);
     expect(sim.liveMessages().map(card => card.messageId)).toContain(joinCard!.messageId);
+  });
+
+  it.each(['worker gone', 'reattached', 'already completed', 'failed update', 'not sent'] as const)('recovers a join card without posting after restart: %s', async scenario => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_opening';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    if (scenario !== 'not sent') {
+      publishGroupJoinStatus(ds, turnId);
+      await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    }
+    const message = sim.liveMessages()[0];
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+      .toEqual(message ? { turnId, messageId: message.messageId } : undefined);
+    if (scenario === 'already completed' || scenario === 'failed update') {
+      sim.nextPatchMode = () => scenario === 'failed update' ? '500_fail' : 'ok';
+      await settleGroupJoinStatus(ds, turnId, 'completed');
+      sim.nextPatchMode = () => 'ok';
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+        .toEqual(scenario === 'failed update' ? { turnId, messageId: message!.messageId, outcome: 'completed' } : undefined);
+    }
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.set(activeSessionKey(restored), restored);
+    if (scenario === 'reattached' || scenario === 'not sent') {
+      const worker = createFakeWorker();
+      restored.worker = worker as any;
+      setupWorkerHandlers(restored, worker as any, undefined, 1);
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+      await flush();
+      expect(sim.patches).toEqual([]);
+      worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle' });
+    } else {
+      await reconcileRestoredStreamingCardStatus(APP);
+    }
+    const result = scenario === 'worker gone' || scenario === 'reattached' ? /未完成|Incomplete/
+      : scenario === 'failed update' || scenario === 'already completed' ? /已完成|Completed/ : undefined;
+    await vi.waitFor(() => expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined());
+    expect(sim.wireAttempts).toHaveLength(message ? 1 : 0);
+    expect(sim.patches).toEqual(result ? [{ messageId: message!.messageId, content: expect.stringMatching(result) }] : []);
+  });
+
+  it('updates the restored join card if a new turn arrives during the provider read', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_opening';
+    ds.groupJoinStatusCard = { turnId };
+    getBot(APP).config.groupJoinStatusCardBody = 'Original welcome message';
+    publishGroupJoinStatus(ds, turnId);
+    const messageId = await ds.groupJoinStatusCard.delivery;
+    expect(messageId).toBeTruthy();
+    ds.session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    getBot(APP).config.groupJoinStatusCardBody = 'New welcome message';
+    ds.groupJoinStatusCard = undefined;
+    ds.suppressRecoveryCard = true;
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const request = mocks.request.getMockImplementation()!;
+    const { promise: reading, resolve: readStarted } = Promise.withResolvers<void>();
+    const { promise: release, resolve: finishRead } = Promise.withResolvers<void>();
+    mocks.request.mockImplementation(async input => {
+      if (input.method === 'GET' && input.url.endsWith(`/messages/${messageId}`)) {
+        readStarted();
+        await release;
+      }
+      return request(input);
+    });
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle' });
+    await reading;
+    ds.suppressRecoveryCard = undefined;
+    ds.currentTurnId = 'om_followup';
+    ds.lastScreenStatus = 'working';
+    finishRead();
+    await vi.waitFor(() => expect(sim.patches).toEqual([
+      { messageId, content: expect.stringMatching(/未完成|Incomplete/) },
+    ]));
+    expect(sim.patches[0].content).toContain('Original welcome message');
+    expect(sim.patches[0].content).not.toContain('New welcome message');
+    expect(sim.wireAttempts).toHaveLength(1);
   });
 
   it('marks an unfinished join card incomplete only on exit of its current worker', async () => {
