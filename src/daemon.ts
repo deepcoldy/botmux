@@ -34623,6 +34623,9 @@ async function handleThreadReplyAdmittedInner(
     {
       senderAppId: threadTeamTrustAppId,
       oncallPrivateIntake: ctx.oncallPrivateIntake,
+      // A listener subscription authorizes every matched message, including
+      // follow-ups routed to an existing (or suspended) session.
+      listenerAuthorized: !!ctx.messageListener,
       promptContent: parsed.content,
       promptAttachments: resources.map(r => ({ type: r.type, name: r.name })),
       ...(ctx.crossChatThreadFollowUp
