@@ -61,11 +61,19 @@ export interface AdoptWorkerBindingInput extends CreateTicketInput {
   workerAppId: string;
   workerChatId: string;
   workerSessionId: string;
+  externalRequestId?: string;
+  externalChatId?: string;
+  externalThreadId?: string;
+  workerTurnId?: (ticketId: string) => string;
 }
 
 export type AdoptWorkerBindingResult =
   | { ok: true; ticket: SuperAgentTicket; reused: boolean }
-  | { ok: false; reason: 'worker_bound_elsewhere' | 'worker_binding_conflict'; ticketId?: string; routerAppId?: string };
+  | { ok: false; reason: 'worker_bound_elsewhere' | 'worker_binding_conflict' | 'external_turn_not_pending'; ticketId?: string; routerAppId?: string };
+
+export type CreateTicketWithExternalBindingResult =
+  | { ok: true; ticket: SuperAgentTicket }
+  | { ok: false; reason: 'external_turn_not_pending'; ticketId?: string };
 
 export interface UpdateTicketInput {
   title?: string;
@@ -558,11 +566,11 @@ export class SuperAgentStore {
     }
   }
 
-  private runInTx<T>(fn: () => T): T {
+  private runInTx<T>(fn: () => T, shouldCommit: (result: T) => boolean = () => true): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
-      this.db.exec('COMMIT');
+      this.db.exec(shouldCommit(result) ? 'COMMIT' : 'ROLLBACK');
       return result;
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -740,8 +748,11 @@ export class SuperAgentStore {
         return { ok: false, reason: 'worker_binding_conflict', ticketId: [...distinct].join(',') };
       }
       const existing = active[0];
+      let ticket: SuperAgentTicket;
+      let reused = false;
       if (existing) {
-        const updated = this.updateTicketInTx(input.routerAppId, existing.ticketId, {
+        reused = true;
+        ticket = this.updateTicketInTx(input.routerAppId, existing.ticketId, {
           status: 'running',
           summary: input.summary,
           workerAppId: input.workerAppId,
@@ -755,13 +766,37 @@ export class SuperAgentStore {
           now,
         })!;
         for (const sub of input.initialSubscriptions ?? []) {
-          this.upsertSubscriptionInTx(input.routerAppId, updated.ticketId, sub.kind, sub.chatId, sub.refId, now);
+          this.upsertSubscriptionInTx(input.routerAppId, ticket.ticketId, sub.kind, sub.chatId, sub.refId, now);
         }
-        return { ok: true, ticket: updated, reused: true };
+      } else {
+        ticket = this.createTicketInTx({ ...input, status: 'running', now });
       }
-      const ticket = this.createTicketInTx({ ...input, status: 'running', now });
-      return { ok: true, ticket, reused: false };
-    });
+      if (input.externalRequestId) {
+        const workerTurnId = input.workerTurnId?.(ticket.ticketId);
+        const bound = this.bindExternalTurnTicketInTx(input.routerAppId, input.externalRequestId, ticket.ticketId, now, workerTurnId, {
+          externalChatId: input.externalChatId,
+          externalThreadId: input.externalThreadId,
+        });
+        if (!bound) return { ok: false, reason: 'external_turn_not_pending', ticketId: ticket.ticketId };
+      }
+      return { ok: true, ticket, reused };
+    }, result => result.ok);
+  }
+
+  createTicketWithExternalBinding(
+    input: CreateTicketInput & Pick<AdoptWorkerBindingInput, 'externalRequestId' | 'externalChatId' | 'externalThreadId' | 'workerTurnId'>,
+  ): CreateTicketWithExternalBindingResult {
+    return this.runInTx(() => {
+      const ticket = this.createTicketInTx(input);
+      if (!input.externalRequestId) return { ok: true, ticket };
+      const now = input.now ?? Date.now();
+      const bound = this.bindExternalTurnTicketInTx(input.routerAppId, input.externalRequestId, ticket.ticketId, now, input.workerTurnId?.(ticket.ticketId), {
+        externalChatId: input.externalChatId,
+        externalThreadId: input.externalThreadId,
+      });
+      if (!bound) return { ok: false, reason: 'external_turn_not_pending', ticketId: ticket.ticketId };
+      return { ok: true, ticket };
+    }, result => result.ok);
   }
 
   /**
@@ -1606,18 +1641,38 @@ export class SuperAgentStore {
     now = Date.now(),
     workerTurnId?: string,
   ): SuperAgentExternalTurn | undefined {
-    return this.runInTx(() => {
-      const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
-      if (!storageId) return undefined;
-      const result = this.db
-        .prepare(`
-          UPDATE sa_external_turns
-          SET ticket_id = ?, worker_turn_id = COALESCE(?, worker_turn_id), updated_at = ?
-          WHERE request_id = ? AND status = 'pending'
-        `)
-        .run(ticketId, workerTurnId ?? null, now, storageId);
-      return Number(result.changes ?? 0) > 0 ? this.getExternalTurn(routerAppId, requestId) : undefined;
-    });
+    return this.runInTx(() => this.bindExternalTurnTicketInTx(routerAppId, requestId, ticketId, now, workerTurnId));
+  }
+
+  private bindExternalTurnTicketInTx(
+    routerAppId: string,
+    requestId: string,
+    ticketId: string,
+    now: number,
+    workerTurnId?: string,
+    coordinates?: { externalChatId?: string; externalThreadId?: string },
+  ): SuperAgentExternalTurn | undefined {
+    const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+    if (!storageId) return undefined;
+    const result = this.db
+      .prepare(`
+        UPDATE sa_external_turns
+        SET ticket_id = ?, worker_turn_id = COALESCE(?, worker_turn_id), updated_at = ?
+        WHERE request_id = ? AND status = 'pending'
+          AND (? IS NULL OR external_chat_id = ?)
+          AND (? IS NULL OR external_thread_id = ?)
+      `)
+      .run(
+        ticketId,
+        workerTurnId ?? null,
+        now,
+        storageId,
+        coordinates?.externalChatId ?? null,
+        coordinates?.externalChatId ?? null,
+        coordinates?.externalThreadId ?? null,
+        coordinates?.externalThreadId ?? null,
+      );
+    return Number(result.changes ?? 0) > 0 ? this.getExternalTurn(routerAppId, requestId) : undefined;
   }
 
   settleExternalTurn(

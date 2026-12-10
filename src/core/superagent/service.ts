@@ -1056,6 +1056,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         workerSessionId: target.sessionId,
         workingDir: req.workingDir ?? target.workingDir ?? caller.workingDir,
         initialSubscriptions: initialSubs,
+        ...(req.externalRequestId?.trim() ? { externalRequestId: req.externalRequestId.trim() } : {}),
+        ...(req.externalChatId?.trim() ? { externalChatId: req.externalChatId.trim() } : {}),
+        ...(req.externalRefId?.trim() ? { externalThreadId: req.externalRefId.trim() } : {}),
+        workerTurnId: ticketId => `sa-adopt:${ticketId}:${ts}`,
         now: ts,
       });
       if (!adopted.ok) {
@@ -1064,15 +1068,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           adopted.reason,
           adopted.reason === 'worker_bound_elsewhere'
             ? `该 Worker 已绑定到 Router ${adopted.routerAppId} 的 ${adopted.ticketId}，拒绝跨 Router 重复认领`
-            : `该 Worker 存在多个活跃工单绑定（${adopted.ticketId}），请先人工消解`,
+            : adopted.reason === 'external_turn_not_pending'
+              ? '外部请求在认领期间已结算，已回滚本次工单与订阅'
+              : `该 Worker 存在多个活跃工单绑定（${adopted.ticketId}），请先人工消解`,
         );
       }
       const ticket = adopted.ticket;
       const reusedTicket = adopted.reused;
       const adoptTurnId = `sa-adopt:${ticket.ticketId}:${ts}`;
-      if (req.externalRequestId?.trim()) {
-        bindExternalRequestOrThrow(req, ticket.ticketId, ts, adoptTurnId);
-      }
 
       const workerPrompt = [
         renderSuperAgentWorkerContextBlock(ticket),
@@ -1225,7 +1228,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
 
       // 2. 原子建单 + 写初始订阅
-      const ticket = db.createTicket({
+      const created = db.createTicketWithExternalBinding({
         routerAppId: deps.larkAppId,
         title,
         summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
@@ -1239,12 +1242,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ...(workerThreadId ? { workerThreadId } : {}),
         workingDir: req.workingDir ?? caller.workingDir,
         initialSubscriptions: initialSubs,
+        ...(req.externalRequestId?.trim() ? { externalRequestId: req.externalRequestId.trim() } : {}),
+        ...(req.externalChatId?.trim() ? { externalChatId: req.externalChatId.trim() } : {}),
+        ...(req.externalRefId?.trim() ? { externalThreadId: req.externalRefId.trim() } : {}),
+        workerTurnId: ticketId => `sa-init:${ticketId}:${ts}`,
         now: ts,
       });
-      const initialWorkerTurnId = `sa-init:${ticket.ticketId}:${ts}`;
-      if (req.externalRequestId?.trim()) {
-        bindExternalRequestOrThrow(req, ticket.ticketId, ts, initialWorkerTurnId);
+      if (!created.ok) {
+        throw new SuperAgentError(409, created.reason, '外部请求在建单期间已结算，已回滚本次工单与订阅');
       }
+      const ticket = created.ticket;
+      const initialWorkerTurnId = `sa-init:${ticket.ticketId}:${ts}`;
 
       // 3. 投递首轮任务给 Worker Thread
       const workerPrompt = [

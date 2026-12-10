@@ -211,4 +211,23 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
       second.close();
     }
   });
+
+  it('createTicketWithExternalBinding 绑定失败时整体回滚工单与订阅', () => {
+    const { store } = createTempStore();
+    try {
+      store.createExternalTurn({ requestId: 'req_done', routerAppId: 'cli_r', externalChatId: 'ec', externalThreadId: 'et', path: 'router_eval', now: 1 });
+      store.settleExternalTurn('cli_r', 'req_done', 'completed', { replyText: '已完成', now: 2 });
+      const result = store.createTicketWithExternalBinding({
+        routerAppId: 'cli_r', title: '不得残留', status: 'running', originChatId: 'oc_dm',
+        workerAppId: 'cli_r', workerChatId: 'oc_w', workerThreadRoot: 'om_w', now: 3,
+        externalRequestId: 'req_done', externalChatId: 'ec', externalThreadId: 'et',
+        initialSubscriptions: [{ kind: 'external', chatId: 'ec', refId: 'et' }],
+        workerTurnId: ticketId => `sa-init:${ticketId}:3`,
+      });
+      expect(result).toMatchObject({ ok: false, reason: 'external_turn_not_pending' });
+      expect(store.listTickets('cli_r', { activeOnly: false, limit: 10 })).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
 });

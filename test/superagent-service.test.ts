@@ -50,6 +50,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   let resolvedThreadIds: Record<string, string> = {};
   let dmOpenToEveryone = false;
   let workerGate: { promise: Promise<void>; resolve: () => void } | null = null;
+  let threadResolveGate: { promise: Promise<void>; resolve: () => void } | null = null;
   let peerSessions: SuperAgentDiscoverableSession[] = [];
 
   const service: SuperAgentService = createSuperAgentService({
@@ -85,7 +86,10 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
       sentCards.push({ chatId, cardJson, messageId });
       return messageId;
     },
-    resolveThreadId: async (messageId) => resolvedThreadIds[messageId],
+    resolveThreadId: async (messageId) => {
+      if (threadResolveGate) await threadResolveGate.promise;
+      return resolvedThreadIds[messageId];
+    },
     createWorkerGroup: async (input) => {
       if (failNextCreateGroup) {
         failNextCreateGroup = false;
@@ -177,6 +181,12 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
       const promise = new Promise<void>(r => { resolve = r; });
       workerGate = { promise, resolve };
       return { release: () => { workerGate = null; resolve(); } };
+    },
+    blockNextThreadResolution: (): { release: () => void } => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(r => { resolve = r; });
+      threadResolveGate = { promise, resolve };
+      return { release: () => { threadResolveGate = null; resolve(); } };
     },
     setResolvedThreadId: (msgId: string, threadId: string) => { resolvedThreadIds[msgId] = threadId; },
     setPeerSessions: (rows: SuperAgentDiscoverableSession[]) => { peerSessions = rows; },
@@ -2452,6 +2462,39 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       }
     } finally {
       h2.service.close();
+    }
+  });
+
+  it('adopt 在途被 external-reply 抢先结算时绑定整体回滚，不留 running 工单或订阅', async () => {
+    const h = setupHarness();
+    try {
+      await h.service.handleExternalInbound({ requestId: 'req_adopt_bind_race', externalChatId: 'ec', externalThreadId: 'et', text: '先发起任务' });
+      h.setPeerSessions([{
+        sessionId: 'sess_target', larkAppId: 'cli_dev', chatId: 'oc_dev', chatType: 'group', scope: 'thread',
+        rootMessageId: 'om_adopt_root', title: '待认领', status: 'idle',
+      }]);
+      const gate = h.blockNextThreadResolution();
+      const adopting = h.service.handleCli(
+        { action: 'route', adoptSessionId: 'sess_target', brief: '首轮 brief 必须送达', externalRequestId: 'req_adopt_bind_race', externalChatId: 'ec', externalRefId: 'et' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner', ownerOpenId: 'ou_owner' },
+      );
+      await new Promise(resolve => setTimeout(resolve, 50));
+      await h.service.handleCli(
+        { action: 'external-reply', externalRequestId: 'req_adopt_bind_race', message: '人工已经答复' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      gate.release();
+      await expect(adopting).rejects.toMatchObject({ status: 409, code: 'external_turn_not_pending' });
+      const store = h.rawStore();
+      try {
+        expect(store.listTickets('cli_router', { activeOnly: false, limit: 10 })).toHaveLength(0);
+        expect(store.getExternalTurn('cli_router', 'req_adopt_bind_race')).toMatchObject({ status: 'completed', replyText: '人工已经答复' });
+      } finally {
+        store.close();
+      }
+      expect(h.peerDeliveries).toHaveLength(0);
+    } finally {
+      h.service.close();
     }
   });
 });
