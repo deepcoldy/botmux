@@ -269,7 +269,7 @@ import {
   recordExternalAuthorizationWaitCard,
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
-import { buildClosedSessionCard } from './closed-session-card.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
@@ -18496,19 +18496,49 @@ async function closeSessionBody(
       const botCfg = getBot(ds.larkAppId).config;
       if (!botCfg.privateCard && !streamingCardDisabled(ds)
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
-        pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
-        ds.pendingCardId = ds.streamCardId;
-        ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
-        // The closed card replaces any waiting screen patch. Settle that
-        // renderer separately so its callback cannot consume the close receipt.
+        const cardId = ds.streamCardId;
+        const closeFence = captureStreamingCardPatchFence(ds, cardId);
+        const locale = localeForBot(ds.larkAppId);
+        const cachedTtadkDefaultModelFlag = cachedClosedCardTtadkDefaultModelFlag(ds);
+        // The closed card replaces any waiting screen patch immediately —
+        // even when a cold TTADK capability probe completes asynchronously —
+        // so closeSessionBody keeps its zero-await synchronous preamble through
+        // identity/reaction cleanup and no stale screen patch can land after close.
+        ds.pendingCardJson = undefined;
+        ds.pendingCardId = undefined;
+        pendingStreamingCardPatchFence.delete(ds);
         pendingStreamingCardPatchSettlement.get(ds)?.(false);
         pendingStreamingCardPatchSettlement.delete(ds);
         pendingStreamingCardPatchVisibleStatus.delete(ds);
+        let settleReceipt: ((delivered: boolean) => void) | undefined;
         if (opts?.onClosedCardQueued) {
-          const receipt = new Promise<boolean>(resolve => pendingStreamingCardPatchSettlement.set(ds, resolve));
+          const receipt = new Promise<boolean>(resolve => { settleReceipt = resolve; });
           opts.onClosedCardQueued(receipt, ds.streamCardReplyTargetKey);
         }
-        if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        const enqueueClosedCard = (cardJson: string) => {
+          if (!closeFence()) {
+            settleReceipt?.(false);
+            return;
+          }
+          pendingStreamingCardPatchFence.set(ds, closeFence);
+          ds.pendingCardId = cardId;
+          ds.pendingCardJson = cardJson;
+          if (settleReceipt) pendingStreamingCardPatchSettlement.set(ds, settleReceipt);
+          if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        };
+        if (cachedTtadkDefaultModelFlag !== undefined) {
+          enqueueClosedCard(buildClosedSessionCard(ds, locale, undefined, {
+            ttadkUseDefaultModelFlag: cachedTtadkDefaultModelFlag,
+          }));
+        } else {
+          void buildClosedSessionCardAsync(ds, locale).then(
+            enqueueClosedCard,
+            error => {
+              settleReceipt?.(false);
+              logger.warn(`[${sessionId.slice(0, 8)}] Could not freeze closed session card: ${error}`);
+            },
+          );
+        }
       }
     } catch (error) {
       logger.warn(`[${sessionId.slice(0, 8)}] Could not freeze closed session card: ${error}`);
