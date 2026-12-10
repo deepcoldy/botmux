@@ -60,6 +60,8 @@ export interface SuperAgentApiDeps {
   dataDir: string;
   bots: () => SuperAgentBotSummary[];
   readJsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<unknown>;
+  /** 可选：为缺少 sourcePreview 的历史路由事件从飞书回补可读消息摘要。 */
+  resolveMessagePreview?: (appId: string, chatId: string, messageId: string) => Promise<string | undefined>;
 }
 
 const PREFIX = '/api/superagent';
@@ -173,6 +175,45 @@ export async function handleSuperAgentApi(
           },
         };
       });
+
+      if (deps.resolveMessagePreview && payload.events.length > 0) {
+        const missing = payload.events
+          .filter(ev => !ev.sourcePreview && ev.sourceChatId && ev.sourceMessageId.startsWith('om_'))
+          .slice(0, 15);
+        if (missing.length > 0) {
+          const resolver = deps.resolveMessagePreview;
+          const deadline = Date.now() + 2500;
+          const resolvedPairs: Array<{ messageId: string; preview: string }> = [];
+          let cursor = 0;
+          const workers = Math.min(4, missing.length);
+          await Promise.all(Array.from({ length: workers }, async () => {
+            while (cursor < missing.length && Date.now() < deadline) {
+              const ev = missing[cursor++]!;
+              try {
+                const preview = await resolver(selectedAppId, ev.sourceChatId, ev.sourceMessageId);
+                if (preview && preview.trim()) {
+                  ev.sourcePreview = preview.trim();
+                  resolvedPairs.push({ messageId: ev.sourceMessageId, preview: ev.sourcePreview });
+                }
+              } catch {
+                // Best-effort backfill; never fail the overview endpoint.
+              }
+            }
+          }));
+          if (resolvedPairs.length > 0) {
+            try {
+              withStore(deps.dataDir, store => {
+                for (const item of resolvedPairs) {
+                  store.setRoutingEventPreview(selectedAppId, item.messageId, item.preview);
+                }
+              });
+            } catch {
+              // Ignore backfill persistence errors; in-memory response already carries the previews.
+            }
+          }
+        }
+      }
+
       json(res, 200, payload);
     } catch (error) {
       json(res, 500, { ok: false, error: 'superagent_overview_failed', message: error instanceof Error ? error.message : String(error) });

@@ -27,7 +27,7 @@ import {
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export interface SuperAgentRouterState {
   routerAppId: string;
@@ -73,6 +73,7 @@ export interface ClaimRoutingEventInput {
   routerAppId: string;
   sourceChatId: string;
   sourceMessageId: string;
+  sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
   path: SuperAgentRoutingPath;
@@ -130,6 +131,7 @@ interface RoutingEventRow {
   router_app_id: string;
   source_chat_id: string;
   source_message_id: string;
+  source_preview: string | null;
   parent_message_id: string | null;
   root_message_id: string | null;
   path: string;
@@ -189,6 +191,7 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
     routerAppId: row.router_app_id,
     sourceChatId: row.source_chat_id,
     sourceMessageId: row.source_message_id,
+    ...(row.source_preview ? { sourcePreview: row.source_preview } : {}),
     ...(row.parent_message_id ? { parentMessageId: row.parent_message_id } : {}),
     ...(row.root_message_id ? { rootMessageId: row.root_message_id } : {}),
     path: row.path as SuperAgentRoutingPath,
@@ -286,6 +289,7 @@ export class SuperAgentStore {
           router_app_id TEXT NOT NULL,
           source_chat_id TEXT NOT NULL,
           source_message_id TEXT NOT NULL,
+          source_preview TEXT,
           parent_message_id TEXT,
           root_message_id TEXT,
           path TEXT NOT NULL,
@@ -330,6 +334,12 @@ export class SuperAgentStore {
             updated_at INTEGER NOT NULL
           );
         `);
+      }
+      if (version < 4) {
+        const cols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+        if (!cols.some(c => c.name === 'source_preview')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN source_preview TEXT;');
+        }
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     }
@@ -670,6 +680,7 @@ export class SuperAgentStore {
           .prepare(`
             UPDATE sa_routing_events
             SET path = ?, ticket_id = ?, target_app_id = ?, target_chat_id = ?, target_thread_root = ?,
+                source_preview = COALESCE(?, source_preview),
                 status = 'admitted', detail = ?, updated_at = ?
             WHERE router_app_id = ? AND source_message_id = ?
           `)
@@ -679,6 +690,7 @@ export class SuperAgentStore {
             input.targetAppId ?? null,
             input.targetChatId ?? null,
             input.targetThreadRoot ?? null,
+            input.sourcePreview ?? null,
             input.detail ?? null,
             now,
             input.routerAppId,
@@ -691,15 +703,16 @@ export class SuperAgentStore {
       this.db
         .prepare(`
           INSERT INTO sa_routing_events (
-            router_app_id, source_chat_id, source_message_id, parent_message_id, root_message_id,
+            router_app_id, source_chat_id, source_message_id, source_preview, parent_message_id, root_message_id,
             path, ticket_id, target_app_id, target_chat_id, target_thread_root,
             status, handback_count, detail, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', 0, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', 0, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
           input.sourceChatId,
           input.sourceMessageId,
+          input.sourcePreview ?? null,
           input.parentMessageId ?? null,
           input.rootMessageId ?? null,
           input.path,
@@ -751,6 +764,20 @@ export class SuperAgentStore {
         );
       return this.getRoutingEvent(routerAppId, sourceMessageId);
     });
+  }
+
+  setRoutingEventPreview(routerAppId: string, sourceMessageId: string, preview: string): boolean {
+    const clean = truncateField(preview, 160);
+    if (!clean) return false;
+    const result = this.db
+      .prepare(`
+        UPDATE sa_routing_events
+        SET source_preview = ?
+        WHERE router_app_id = ? AND source_message_id = ?
+          AND (source_preview IS NULL OR source_preview = '')
+      `)
+      .run(clean, routerAppId, sourceMessageId);
+    return Number(result.changes ?? 0) > 0;
   }
 
   /**

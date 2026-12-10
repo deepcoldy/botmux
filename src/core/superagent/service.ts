@@ -49,6 +49,13 @@ export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
 export const SUPERAGENT_ROUTER_CALLBACK_ROUTE = '/api/superagent/router-callback';
 export const SUPERAGENT_IPC_MAX_BYTES = 256 * 1024;
 
+function formatRoutingSourcePreview(senderName: string | undefined, text: string | undefined): string {
+  const cleanText = (text ?? '').replace(/\s+/g, ' ').trim();
+  const body = cleanText || '[附件/多媒体消息]';
+  const sender = senderName?.trim();
+  return truncateField(sender ? `${sender}：${body}` : body, 140);
+}
+
 export interface SuperAgentWorkerDeliverPayload {
   routerAppId: string;
   ticketId: string;
@@ -400,6 +407,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         routerAppId: deps.larkAppId,
         sourceChatId: message.chatId,
         sourceMessageId: message.messageId,
+        sourcePreview: formatRoutingSourcePreview(message.senderName, message.text),
         parentMessageId: message.parentId,
         rootMessageId: message.rootId,
         path: 'router_converge',
@@ -456,6 +464,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       routerAppId: deps.larkAppId,
       sourceChatId: message.chatId,
       sourceMessageId: message.messageId,
+      sourcePreview: formatRoutingSourcePreview(message.senderName, decision.strippedText || message.text),
       parentMessageId: message.parentId,
       rootMessageId: message.rootId,
       path: decision.path,

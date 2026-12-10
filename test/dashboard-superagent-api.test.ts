@@ -120,13 +120,23 @@ describe('Dashboard Super-Agent API (/api/superagent/*)', () => {
       store.close();
     }
 
-    // 1. overview 返回工单、订阅、飞书直达深链与统计
+    // 1. overview 返回工单、订阅、飞书直达深链、统计，并懒回补缺失的 sourcePreview
+    const resolveCalls: string[] = [];
     const ovRes = makeRes();
     await handleSuperAgentApi(
       makeReq('GET').req,
       ovRes.res,
       new URL('http://localhost/api/superagent/overview?appId=cli_router'),
-      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: async () => ({}) },
+      {
+        canManageHost: true,
+        dataDir,
+        bots: () => sampleBots,
+        readJsonBody: async () => ({}),
+        resolveMessagePreview: async (_appId, _chatId, messageId) => {
+          resolveCalls.push(messageId);
+          return '请帮我看一下这条导出报错';
+        },
+      },
     );
     expect(ovRes.status()).toBe(200);
     const ov = ovRes.json();
@@ -140,6 +150,28 @@ describe('Dashboard Super-Agent API (/api/superagent/*)', () => {
     });
     expect(ov.tickets[0].jumpUrl).toContain('open_thread_id=omt_topic_1');
     expect(ov.tickets[0].subscriptions).toHaveLength(2);
+    expect(ov.events[0].sourcePreview).toBe('请帮我看一下这条导出报错');
+    expect(resolveCalls).toHaveLength(1);
+
+    // 二次查询应直接命中已回补落盘的 sourcePreview，不再重复调用 resolver
+    const ovRes2 = makeRes();
+    await handleSuperAgentApi(
+      makeReq('GET').req,
+      ovRes2.res,
+      new URL('http://localhost/api/superagent/overview?appId=cli_router'),
+      {
+        canManageHost: true,
+        dataDir,
+        bots: () => sampleBots,
+        readJsonBody: async () => ({}),
+        resolveMessagePreview: async (_appId, _chatId, messageId) => {
+          resolveCalls.push(messageId);
+          return '不应被重复调用';
+        },
+      },
+    );
+    expect(ovRes2.json().events[0].sourcePreview).toBe('请帮我看一下这条导出报错');
+    expect(resolveCalls).toHaveLength(1);
 
     // 2. 新增外部订阅 + 退订
     const addSubReq = makeReq('POST', { kind: 'external', chatId: 'oc_ext', refId: 'github:pr:42' });

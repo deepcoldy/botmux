@@ -152,6 +152,16 @@ import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { handleSuperAgentApi } from './dashboard/superagent-api.js';
+
+const superAgentMessagePreviewCache = new Map<string, string | null>();
+const SUPERAGENT_PREVIEW_CACHE_MAX = 500;
+function cacheSuperAgentMessagePreview(key: string, value: string | null): void {
+  if (superAgentMessagePreviewCache.size >= SUPERAGENT_PREVIEW_CACHE_MAX) {
+    const firstKey = superAgentMessagePreviewCache.keys().next().value;
+    if (firstKey !== undefined) superAgentMessagePreviewCache.delete(firstKey);
+  }
+  superAgentMessagePreviewCache.set(key, value);
+}
 import { oneShotTitleAllowed } from './services/session-group-title.js';
 import { handleAgentProfilesApi } from './dashboard/agent-profiles-api.js';
 import {
@@ -7273,6 +7283,58 @@ const server = createServer(async (req, res) => {
           brand: cfg.brand ?? 'feishu',
           superAgent: cfg.superAgent ?? null,
         }));
+      },
+      resolveMessagePreview: async (appId, chatId, messageId) => {
+        const cacheKey = `${appId}:${messageId}`;
+        if (superAgentMessagePreviewCache.has(cacheKey)) {
+          return superAgentMessagePreviewCache.get(cacheKey) ?? undefined;
+        }
+        try {
+          const upstream = await proxyToDaemon(
+            appId,
+            `/api/groups/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+            { method: 'GET' },
+          );
+          if (!upstream.ok) {
+            if (upstream.status === 404 || upstream.status === 409) {
+              cacheSuperAgentMessagePreview(cacheKey, null);
+            }
+            return undefined;
+          }
+          const body = await upstream.json().catch(() => null) as {
+            ok?: boolean;
+            deleted?: boolean;
+            msgType?: string | null;
+            text?: string | null;
+          } | null;
+          if (!body?.ok) return undefined;
+          let preview: string;
+          if (body.deleted) {
+            preview = '（消息已撤回）';
+          } else if (typeof body.text === 'string' && body.text.trim()) {
+            const clean = body.text
+              .replace(/@_user_\d+\s*/g, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            preview = clean ? (clean.length > 120 ? `${clean.slice(0, 119)}…` : clean) : '[消息]';
+          } else {
+            const typeMap: Record<string, string> = {
+              image: '[图片消息]',
+              post: '[图文消息]',
+              file: '[文件消息]',
+              media: '[视频消息]',
+              audio: '[语音消息]',
+              interactive: '[卡片消息]',
+              sticker: '[表情消息]',
+              merge_forward: '[合并转发消息]',
+            };
+            preview = (body.msgType && typeMap[body.msgType]) || '[消息]';
+          }
+          cacheSuperAgentMessagePreview(cacheKey, preview);
+          return preview;
+        } catch {
+          return undefined;
+        }
       },
     })) {
       return;

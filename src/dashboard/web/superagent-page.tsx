@@ -19,6 +19,7 @@ import type { HistoryMessageItem, HistoryReaction } from './session-history/type
 import {
   SUPERAGENT_SUBSCRIPTION_KINDS,
   isTicketActiveStatus,
+  type SuperAgentEventStatus,
   type SuperAgentRoutingPath,
   type SuperAgentSubscriptionKind,
   type SuperAgentTicketStatus,
@@ -324,6 +325,55 @@ function routingPathLabel(path: SuperAgentRoutingPath, tr: (k: string) => string
   }
 }
 
+function eventStatusLabel(status: SuperAgentEventStatus, tr: (k: string) => string): string {
+  switch (status) {
+    case 'admitted': return tr('superAgent.eventStatus.admitted');
+    case 'delivered': return tr('superAgent.eventStatus.delivered');
+    case 'handback': return tr('superAgent.eventStatus.handback');
+    case 'failed': return tr('superAgent.eventStatus.failed');
+  }
+}
+
+function subscriptionKindLabel(kind: SuperAgentSubscriptionKind, tr: (k: string) => string): string {
+  switch (kind) {
+    case 'thread': return tr('superAgent.subKind.thread');
+    case 'anchor_msg': return tr('superAgent.subKind.anchor_msg');
+    case 'external': return tr('superAgent.subKind.external');
+  }
+}
+
+function routingDetailLabel(
+  detail: string | undefined,
+  displayChat: (chatId?: string | null, opts?: { isOrigin?: boolean }) => string,
+  tr: (k: string) => string,
+): string {
+  if (!detail) return '-';
+  switch (detail) {
+    case 'quote_anchor': return tr('superAgent.detail.quote_anchor');
+    case 'explicit_tag': return tr('superAgent.detail.explicit_tag');
+    case 'subscribed_thread': return tr('superAgent.detail.subscribed_thread');
+    case 'sticky_single_active': return tr('superAgent.detail.sticky_single_active');
+    case 'passthrough_delivery_failed': return tr('superAgent.detail.deliveryFailed');
+    default: break;
+  }
+  if (detail.startsWith('converged_to:')) {
+    const target = detail.slice('converged_to:'.length).trim();
+    return `${tr('superAgent.detail.convergedTo')}（${displayChat(target, { isOrigin: true })}）`;
+  }
+  if (detail.startsWith('converge:')) {
+    const body = detail.slice('converge:'.length);
+    const [src, dst] = body.split('->');
+    if (src && dst) {
+      return `${tr('superAgent.detail.converging')}（${displayChat(src.trim(), { isOrigin: true })} → ${displayChat(dst.trim(), { isOrigin: true })}）`;
+    }
+    return tr('superAgent.detail.converging');
+  }
+  if (detail.startsWith('partial_ok:')) {
+    return `${tr('superAgent.detail.partialOk')}：${detail.slice('partial_ok:'.length).trim()}`;
+  }
+  return detail;
+}
+
 function SuperAgentPage() {
   const tr = useT();
   const [data, setData] = useState<SuperAgentOverviewResponse | null>(null);
@@ -336,6 +386,7 @@ function SuperAgentPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [chatNames, setChatNames] = useState<Map<string, string>>(() => new Map());
+  const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
 
   // 新增订阅表单状态（高级调试抽屉内）
@@ -353,6 +404,7 @@ function SuperAgentPage() {
           if (g.chatId && g.name) map.set(g.chatId, g.name);
         }
         setChatNames(map);
+        setGroupsLoaded(true);
       })
       .catch(() => {
         // Group name enrichment is best-effort; raw chat IDs remain fallback.
@@ -427,10 +479,23 @@ function SuperAgentPage() {
     return map;
   }, [data?.bots]);
 
-  const displayChat = useCallback((chatId?: string | null): string => {
+  const ticketTitleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of data?.tickets ?? []) {
+      map.set(t.ticketId, t.title);
+    }
+    return map;
+  }, [data?.tickets]);
+
+  const displayChat = useCallback((chatId?: string | null, opts?: { isOrigin?: boolean }): string => {
     if (!chatId) return '-';
-    return chatNames.get(chatId) ?? chatId;
-  }, [chatNames]);
+    const known = chatNames.get(chatId);
+    if (known) return known;
+    if (groupsLoaded && opts?.isOrigin) {
+      return tr('superAgent.privateChatLabel');
+    }
+    return chatId;
+  }, [chatNames, groupsLoaded, tr]);
 
   const displayBot = useCallback((appId?: string | null): string => {
     if (!appId) return '-';
@@ -533,7 +598,7 @@ function SuperAgentPage() {
               : tr('superAgent.scopeAllowlist')}
           </span>
           <span className="sa-chip">
-            DM：{currentBot.superAgent.includeDm !== false ? tr('superAgent.on') : tr('superAgent.off')}
+            {tr('superAgent.dmEntry')}：{currentBot.superAgent.includeDm !== false ? tr('superAgent.on') : tr('superAgent.off')}
           </span>
           {currentBot.superAgent.defaultWorkerChatId ? (
             <span className="sa-chip" title={currentBot.superAgent.defaultWorkerChatId}>
@@ -549,7 +614,7 @@ function SuperAgentPage() {
             {tr('superAgent.inlineCap')}：{currentBot.superAgent.maxInlineTickets ?? 12}
           </span>
           <span className="sa-chip">
-            Handback 上限：{currentBot.superAgent.maxHandbacksPerMessage ?? 2}
+            {tr('superAgent.handbackCap')}：{currentBot.superAgent.maxHandbacksPerMessage ?? 2}
           </span>
         </div>
       ) : null}
@@ -651,7 +716,7 @@ function SuperAgentPage() {
                   </div>
                   <p className="sa-detail-meta">
                     <span title={activeTicket.originChatId}>
-                      {tr('superAgent.originChat')}：{displayChat(activeTicket.originChatId)}
+                      {tr('superAgent.originChat')}：{displayChat(activeTicket.originChatId, { isOrigin: true })}
                     </span>
                     {' · '}
                     <span title={activeTicket.workerAppId ?? effectiveAppId}>
@@ -762,10 +827,13 @@ function SuperAgentPage() {
                           <td><span className="sa-chip">{routingPathLabel(ev.path, tr)}</span></td>
                           <td>
                             <span className={`sa-badge is-${ev.status === 'delivered' ? 'ok' : ev.status === 'failed' ? 'danger' : 'warn'}`}>
-                              {ev.status}{ev.handbackCount > 0 ? ` (hb:${ev.handbackCount})` : ''}
+                              {eventStatusLabel(ev.status, tr)}{ev.handbackCount > 0 ? `（${ev.handbackCount}）` : ''}
                             </span>
                           </td>
-                          <td>{ev.detail ?? '-'}</td>
+                          <td title={ev.detail ?? undefined}>
+                            {ev.sourcePreview ? `${ev.sourcePreview} · ` : ''}
+                            {routingDetailLabel(ev.detail, displayChat, tr)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -794,8 +862,12 @@ function SuperAgentPage() {
                       <tbody>
                         {activeTicket.subscriptions.map(sub => (
                           <tr key={sub.subId}>
-                            <td><span className="sa-chip">{sub.kind}</span></td>
-                            <td className="sa-mono" title={sub.chatId}>{displayChat(sub.chatId)}</td>
+                            <td>
+                              <span className="sa-chip" title={sub.kind}>
+                                {subscriptionKindLabel(sub.kind, tr)}
+                              </span>
+                            </td>
+                            <td title={sub.chatId}>{displayChat(sub.chatId, { isOrigin: sub.chatId === activeTicket.originChatId })}</td>
                             <td className="sa-mono">{sub.refId}</td>
                             <td>
                               <span className={`sa-badge is-${sub.active ? 'ok' : 'muted'}`}>
@@ -852,7 +924,7 @@ function SuperAgentPage() {
                       onChange={e => setSubKind(e.currentTarget.value as SuperAgentSubscriptionKind)}
                     >
                       {SUPERAGENT_SUBSCRIPTION_KINDS.map(k => (
-                        <option key={k} value={k}>{k}</option>
+                        <option key={k} value={k}>{subscriptionKindLabel(k, tr)}</option>
                       ))}
                     </select>
                     <input
@@ -898,30 +970,41 @@ function SuperAgentPage() {
               </tr>
             </thead>
             <tbody>
-              {data.events.map(ev => (
-                <tr key={ev.eventId}>
-                  <td className="sa-mono">{formatTime(ev.updatedAt)}</td>
-                  <td><span className="sa-chip">{routingPathLabel(ev.path, tr)}</span></td>
-                  <td>
-                    {ev.ticketId ? (
-                      <button
-                        type="button"
-                        className="sa-ticket-link-btn"
-                        onClick={() => setSelectedTicketId(ev.ticketId!)}
-                      >
-                        {ev.ticketId}
-                      </button>
-                    ) : '-'}
-                  </td>
-                  <td className="sa-mono">{ev.sourceMessageId}</td>
-                  <td>
-                    <span className={`sa-badge is-${ev.status === 'delivered' ? 'ok' : ev.status === 'failed' ? 'danger' : 'warn'}`}>
-                      {ev.status}{ev.handbackCount > 0 ? ` (hb:${ev.handbackCount})` : ''}
-                    </span>
-                  </td>
-                  <td>{ev.detail ?? '-'}</td>
-                </tr>
-              ))}
+              {data.events.map(ev => {
+                const ticketTitle = ev.ticketId ? ticketTitleMap.get(ev.ticketId) : undefined;
+                const fallbackMsg = `${tr('superAgent.sourceMsgFallback')} ${displayChat(ev.sourceChatId, { isOrigin: true })}`;
+                return (
+                  <tr key={ev.eventId}>
+                    <td className="sa-mono">{formatTime(ev.updatedAt)}</td>
+                    <td><span className="sa-chip">{routingPathLabel(ev.path, tr)}</span></td>
+                    <td>
+                      {ev.ticketId ? (
+                        <div className="sa-event-ticket-cell" title={ticketTitle ? `${ev.ticketId} ${ticketTitle}` : ev.ticketId}>
+                          <button
+                            type="button"
+                            className="sa-ticket-link-btn"
+                            onClick={() => setSelectedTicketId(ev.ticketId!)}
+                          >
+                            {ev.ticketId}
+                          </button>
+                          {ticketTitle ? <span className="sa-event-ticket-title">{ticketTitle}</span> : null}
+                        </div>
+                      ) : '-'}
+                    </td>
+                    <td>
+                      <div className="sa-event-preview" title={ev.sourcePreview ? `${ev.sourcePreview}\n(${ev.sourceMessageId})` : ev.sourceMessageId}>
+                        {ev.sourcePreview ?? fallbackMsg}
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`sa-badge is-${ev.status === 'delivered' ? 'ok' : ev.status === 'failed' ? 'danger' : 'warn'}`}>
+                        {eventStatusLabel(ev.status, tr)}{ev.handbackCount > 0 ? `（${ev.handbackCount}）` : ''}
+                      </span>
+                    </td>
+                    <td title={ev.detail ?? undefined}>{routingDetailLabel(ev.detail, displayChat, tr)}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

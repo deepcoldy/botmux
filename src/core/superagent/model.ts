@@ -140,6 +140,7 @@ export interface SuperAgentRoutingEvent {
   routerAppId: string;
   sourceChatId: string;
   sourceMessageId: string;
+  sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
   path: SuperAgentRoutingPath;
