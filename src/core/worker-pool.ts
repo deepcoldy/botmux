@@ -1,4 +1,4 @@
-import { hostedTurnProvenance } from './hosted-turn-provenance.js';
+import { hostedTurnProvenance, rememberHostedTurnSource } from './hosted-turn-provenance.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import {
   consumeTerminalWakeHoldForAttach,
@@ -39052,7 +39052,15 @@ function setupWorkerHandlers(
           releaseActiveIdentityTurn(config.session.dataDir, msg.sessionId, terminalIdentityTurn);
         }
         collectSessionTurnGarbage(ds);
-        hostedTurnProvenance.releaseTurn(ds.larkAppId, msg.sessionId, msg.turnId, msg.dispatchAttempt);
+        const releasedTurnSource = hostedTurnProvenance.releaseTurn(ds.larkAppId, msg.sessionId, msg.turnId, msg.dispatchAttempt);
+        // A failed/never-bound admission leaves no store authority, so its
+        // terminal must still clear the unbound carrier. An attempt mismatch
+        // with a newer live binding retains the newer ref.
+        if (releasedTurnSource
+          || !hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, msg.sessionId, msg.turnId)) {
+          ds.hostedTurnSourceRefs?.delete(msg.turnId);
+          if (ds.hostedTurnSourceRefs?.size === 0) ds.hostedTurnSourceRefs = undefined;
+        }
         // A suspend queued for this turn may have been held for its terminal.
         // Only now, after the terminal's own card and receipt work has run and
         // registered its deliveries (which the hold then waits for).
@@ -39255,13 +39263,16 @@ function setupWorkerHandlers(
         noteTurnDispatchAttempt(ds, msg.turnId, msg.dispatchAttempt);
         if (msg.turnId) {
           try {
-            hostedTurnProvenance.bindMessage(ds.larkAppId, msg.turnId, {
+            const binding = {
               appId: ds.larkAppId,
               sessionId: ds.session.sessionId,
               turnId: msg.turnId,
               dispatchAttempt: msg.dispatchAttempt ?? 1,
               ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
-            });
+            };
+            const candidateRef = ds.hostedTurnSourceRefs?.get(msg.turnId);
+            const boundRef = hostedTurnProvenance.bindForDispatch(binding, candidateRef);
+            if (boundRef) rememberHostedTurnSource(ds, msg.turnId, boundRef);
           } catch {
             // Keep a conflicting source without grant authority, not as a worker error.
           }

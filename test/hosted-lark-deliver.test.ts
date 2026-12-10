@@ -335,6 +335,9 @@ describe('direct and hosted dispatcher parity', () => {
     const body = marshalHostedTestEnvelope(fixture.envelope, fixture.eventBytes);
     expect((await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(body))).status).toBe('accepted');
     await waitForNewTopic(handlers);
+    hostedTurnProvenance.bindMessage(APP_ID, 'om_turn_proof', {
+      appId: APP_ID, sessionId: 'hosted-provenance-session', turnId: 'om_turn_proof', dispatchAttempt: 1,
+    });
     const material = hostedTurnProvenance.resolveTurn(APP_ID, 'hosted-provenance-session', 'om_turn_proof');
     expect(material).toMatchObject({ turnGrantId, requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
     const [data, ctx] = handlers.handleNewTopic.mock.calls[0]!;
@@ -655,6 +658,9 @@ describe('hosted private route and authenticated daemon IPC', () => {
     expect((await callRoute({ body, token: signed.token, peerPort })).status).toBe(200);
     await flushEventWork();
     expect(handlers.handleNewTopic.mock.calls[0]?.[1].turnSourceRef).toBeDefined();
+    hostedTurnProvenance.bindMessage(APP_ID, 'om_route_turn_valid', {
+      appId: APP_ID, sessionId: 'route-proof-session', turnId: 'om_route_turn_valid', dispatchAttempt: 1,
+    });
     const material = hostedTurnProvenance.resolveTurn(APP_ID, 'route-proof-session', 'om_route_turn_valid');
     expect(material?.turnProof).toBe(turnProof);
     hostedTurnProvenance.clearSession('route-proof-session');

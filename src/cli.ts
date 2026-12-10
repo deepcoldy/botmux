@@ -55,6 +55,7 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
+import { registerSelfFromCredFile } from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -11676,10 +11677,11 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
   const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
   const sd = process.env.SESSION_DATA_DIR?.trim();
-  const cred = appId && sd
+  const isolated = underReadIsolation();
+  const cred = isolated && appId && sd
     ? readSendCredJsonWithRetry(sendCredFilePath(sd, appId))
     : undefined;
-  const hostedCredential = cred?.larkHosted === true;
+  const hostedCredential = isolated && (process.env.BOTMUX_LARK_HOSTED === '1' || cred?.larkHosted === true);
   if (!relayDir) {
     if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
     return;
@@ -12841,63 +12843,6 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
     `Feishu read/write is not possible for that session.`,
   );
   process.exit(2);
-}
-
-/** Under read isolation the CLI is denied bots.json, so `loadBotConfigs()` reads
- *  nothing. The worker instead wrote THIS bot's own secret to a per-bot cred file
- *  (its own is readable; siblings' are denied). Register just this bot from that
- *  file so send/history find the Lark client WITHOUT reading bots.json and WITHOUT
- *  the secret ever crossing env/argv (no cross-bot `ps aux` leak). No file /
- *  non-isolated session → no-op, falls through to bots.json unchanged. */
-async function registerSelfFromCredFile(): Promise<void> {
-  const appId = process.env.BOTMUX_LARK_APP_ID;
-  const sd = process.env.SESSION_DATA_DIR;
-  if (process.env.BOTMUX_LARK_HOSTED === '1' && !process.env.BOTMUX_SEND_RELAY?.trim()) {
-    throw new Error('托管凭据不可用：当前环境缺少认证宿主 relay，请从具备 daemon 回路的会话重试');
-  }
-  if (!appId || !sd) return;
-  const { sendCredFilePath, readSendCredJsonWithRetry } = await import('./adapters/cli/read-isolation.js');
-  // send-cred lives in the bot's BOT_HOME (<BOTMUX_HOME>/bots/<appId>/send-cred.json);
-  // sendCredFilePath takes SESSION_DATA_DIR and derives BOTMUX_HOME (its parent).
-  // A short parse retry covers an in-place update without treating EPERM as transient.
-  const cred = readSendCredJsonWithRetry(sendCredFilePath(sd, appId)) as {
-    larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean;
-    feedback?: import('./services/feedback-policy.js').FeedbackPolicyInput;
-  } | undefined;
-  if (!cred) return; // no cred file → not isolated (or first layer supplies creds elsewhere)
-  if (cred.larkHosted === true) {
-    if (process.env.BOTMUX_SEND_RELAY?.trim()) return;
-    throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay，不能回退读取 AppSecret');
-  }
-  // apiOnly bots legitimately have an empty secret — don't bail on that, but DO
-  // carry the apiOnly flag through so the reconstructed config keeps the
-  // transport boundary (getBotClient throws for apiOnly). A non-apiOnly bot with
-  // no secret is still a no-op (nothing to register).
-  if (!cred.larkAppSecret && cred.apiOnly !== true) return;
-  const { registerBot, resolveHideLocalAddresses } = await import('./bot-registry.js');
-  // Read before registering: a host session can read bots.json (the live
-  // setting); only an isolated sandbox falls back to the worker's snapshot.
-  // The cred file outlives the sandboxed session that wrote it.
-  const hideLocalAddresses = resolveHideLocalAddresses(appId);
-  const showUsageQuota = resolveShowUsageQuota(appId);
-  registerBot({
-    larkAppId: appId,
-    larkAppSecret: cred.larkAppSecret ?? '',
-    apiOnly: cred.apiOnly === true || undefined,
-    cliId: 'claude-code',
-    brand: cred.brand as 'feishu' | 'lark' | undefined,
-    feedback: cred.feedback,
-    replyStyle: resolveReplyStyleConfig(appId),
-    ...resolveReplyFooterPreferences(appId),
-    usageDisplay:
-      process.env.BOTMUX_USAGE_DISPLAY === 'streaming' ||
-      process.env.BOTMUX_USAGE_DISPLAY === 'footer' ||
-      process.env.BOTMUX_USAGE_DISPLAY === 'off'
-        ? (process.env.BOTMUX_USAGE_DISPLAY as import('./bot-registry.js').UsageDisplayMode)
-        : undefined,
-    showUsageQuota: showUsageQuota ? undefined : false,
-    hideLocalAddresses: hideLocalAddresses || undefined,
-  } as import('./bot-registry.js').BotConfig);
 }
 
 /**

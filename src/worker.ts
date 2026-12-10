@@ -45429,6 +45429,7 @@ async function spawnCliBody(
       && isolatedPaneReattachSafe(marker, {
         requiredCapabilities: appliedIsolationCapabilities,
         exactCapabilities: true,
+        larkHosted: cfg.larkHosted === true,
         ...(originChannelPolicyExpected ? {
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
@@ -47187,6 +47188,11 @@ async function spawnCliBody(
   // it is isolated (same reasoning as chatBotDiscovery below).
   if (sandboxRequested) childEnv.BOTMUX_READ_ISOLATION = '1';
   else delete childEnv.BOTMUX_READ_ISOLATION;
+  // Transport is a CURRENT-SPAWN fact too. A stale direct send-cred file must
+  // never become the fallback for a hosted pane (including when its rewrite
+  // fails), and a hosted descriptor must not leak into a later direct pane.
+  if (cfg.larkHosted) childEnv.BOTMUX_LARK_HOSTED = '1';
+  else delete childEnv.BOTMUX_LARK_HOSTED;
   // Host-owned apiOnly verdict. Needed because a no-transport bot's OWN
   // send-cred.json is denied by fs-policy (the `!larkTransport` branch), so the
   // sandboxed CLI cannot read its apiOnly flag from disk and would otherwise have
@@ -48362,6 +48368,7 @@ async function spawnCliBody(
       // Feishu-cred grant + hard-denies bots.json/lark-cli stores so a workingDir=~
       // grant can't re-expose them, and independently withholds the role-library grant.
       larkTransportEnabled,
+      hostedTransport: cfg.larkHosted === true,
       larkToolIdentityEnabled: boundLark,
       bytedcliBrokerEnabled: !!cfg.bytedcliContainment,
       // ALWAYS freeze BOTH botmux authority roots for a no-transport turn: the
@@ -49065,6 +49072,7 @@ async function spawnCliBody(
                 policyDigest: managedOriginChannelPolicyDigest,
               }
             : undefined,
+          cfg.larkHosted === true,
         ),
         // A committed policy-ON generation must not carry a stale policy-off
         // tombstone (a later flip to policy-off could read it as a no-sandbox gen).

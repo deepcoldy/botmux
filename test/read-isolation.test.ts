@@ -972,6 +972,42 @@ describe('isolatedPaneReattachSafe — start-time contract bump forces cold resp
     expect(ISOLATION_PANE_MARKER_VERSION).toBeGreaterThan(7);
   });
 
+  it('cold-spawns a committed v25 pane whose process lacks the current hosted/direct marker', () => {
+    const hostedMarkerLegacy = JSON.stringify({
+      version: 25,
+      bootId: 'pre-hosted-transport-marker',
+      state: 'committed',
+      capabilities: ['credential', 'read', 'write'],
+    });
+    expect(isolatedPaneReattachSafe(hostedMarkerLegacy, ['credential', 'read', 'write'])).toBe(false);
+  });
+
+  it('cold-spawns on a direct/hosted transport mismatch, including a v26 marker without the field', () => {
+    const capabilities = ['credential', 'read', 'write'] as const;
+    const expected = (larkHosted: boolean) => ({
+      requiredCapabilities: capabilities, exactCapabilities: true, larkHosted,
+    });
+    const legacyDirect = JSON.stringify({
+      version: 26, bootId: 'direct-without-transport', state: 'committed',
+      capabilities: [...capabilities],
+    });
+    const direct = isolationPaneMarkerContent('direct-current', capabilities, undefined, false);
+    const hosted = isolationPaneMarkerContent('hosted-current', capabilities, undefined, true);
+    expect(isolatedPaneReattachSafe(legacyDirect, expected(false))).toBe(false);
+    expect(isolatedPaneReattachSafe(direct, expected(false))).toBe(true);
+    expect(isolatedPaneReattachSafe(hosted, expected(true))).toBe(true);
+    expect(isolatedPaneReattachSafe(direct, expected(true))).toBe(false);
+
+    const migrate = (marker: string, larkHosted: boolean) => evaluatePersistentPaneMigration({
+      appliedIsolationCapabilities: [...capabilities], isolationCapableBackend: true, noTransport: false,
+      isolationMarkerPresent: true, policyOffTombstonePresent: false, policyOffTombstoneValid: false,
+      paneProbe: 'exists', pendingProvenancePresent: false,
+      isolationMarkerReattachSafe: isolatedPaneReattachSafe(marker, expected(larkHosted)),
+    });
+    expect(migrate(direct, true)).toEqual({ action: 'kill-then-cold-spawn', clearAfterKill: true });
+    expect(migrate(direct, false)).toEqual({ action: 'reattach' });
+  });
+
   it('rejects a pre-v11 NO-state marker (the pre-spawn-write shape) → forces cold-spawn once', () => {
     // The generational-race fix (pending→commit) added state:'committed'. A v10
     // marker was written UNCONDITIONALLY before spawn (the vulnerable path) with NO

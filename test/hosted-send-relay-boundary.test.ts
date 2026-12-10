@@ -25,6 +25,9 @@ function fixture(hostedEnv: boolean, withCred: boolean, relay: 'none' | 'unsuppo
   delete env.BOTMUX_API_ONLY;
   if (hostedEnv) env.BOTMUX_LARK_HOSTED = '1';
   else delete env.BOTMUX_LARK_HOSTED;
+  // send-cred is meaningful only while the CURRENT pane is read-isolated.
+  if (withCred) env.BOTMUX_READ_ISOLATION = '1';
+  else delete env.BOTMUX_READ_ISOLATION;
   if (relay !== 'none') {
     env.BOTMUX_SEND_RELAY = join(root, 'relay');
     writeFileSync(join(root, 'bots.json'), '[]');

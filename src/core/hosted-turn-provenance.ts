@@ -41,10 +41,33 @@ interface Entry {
   binding?: HostedTurnSourceBinding;
 }
 
+/** Runtime DaemonSession carrier; never part of the persisted Session shape. */
+export interface HostedTurnSourceCarrier {
+  hostedTurnSourceRefs?: Map<string, string>;
+}
+
+/** Associate a logical turn with the latest admitted interaction. Once a source
+ * is bound, boundSourceRefForTurn overrides this unbound carrier cache. */
+export function rememberHostedTurnSource(
+  carrier: HostedTurnSourceCarrier,
+  turnId: string,
+  sourceRef: string | undefined,
+): void {
+  if (!sourceRef) return;
+  const refs = carrier.hostedTurnSourceRefs ??= new Map();
+  refs.delete(turnId);
+  refs.set(turnId, sourceRef);
+  // Terminal cleanup normally removes these. Bound the half-admitted residue.
+  while (refs.size > 512) refs.delete(refs.keys().next().value!);
+}
+
 const DEFAULT_GRANT_RETENTION_MS = 2 * 60 * 60 * 1000;
 const MAX_ENTRIES = 4096;
 
-function sameTurn(left: HostedTurnSourceBinding, right: HostedTurnSourceBinding): boolean {
+function sameTurn(
+  left: Pick<HostedTurnSourceBinding, 'appId' | 'sessionId' | 'turnId'>,
+  right: Pick<HostedTurnSourceBinding, 'appId' | 'sessionId' | 'turnId'>,
+): boolean {
   return left.appId === right.appId
     && left.sessionId === right.sessionId
     && left.turnId === right.turnId;
@@ -62,6 +85,7 @@ function sameBinding(left: HostedTurnSourceBinding, right: HostedTurnSourceBindi
 export class HostedTurnProvenanceStore {
   private readonly entries = new Map<string, Entry>();
   private readonly sourceRefs = new Map<string, string>();
+  private readonly turnRefs = new Map<string, string>();
 
   constructor(private readonly options: {
     now?: () => number;
@@ -84,10 +108,18 @@ export class HostedTurnProvenanceStore {
     this.entries.delete(sourceRef);
     const sourceKey = this.sourceKey(entry.capture);
     if (this.sourceRefs.get(sourceKey) === sourceRef) this.sourceRefs.delete(sourceKey);
+    if (entry.binding) {
+      const turnKey = this.turnKey(entry.binding);
+      if (this.turnRefs.get(turnKey) === sourceRef) this.turnRefs.delete(turnKey);
+    }
   }
 
   private sourceKey(capture: HostedTurnSourceCapture): string {
     return JSON.stringify([capture.appId, capture.generation, capture.turnGrantId]);
+  }
+
+  private turnKey(binding: Pick<HostedTurnSourceBinding, 'appId' | 'sessionId' | 'turnId'>): string {
+    return JSON.stringify([binding.appId, binding.sessionId, binding.turnId]);
   }
 
   capture(input: HostedTurnSourceCapture): string {
@@ -137,17 +169,28 @@ export class HostedTurnProvenanceStore {
   }
 
   bind(sourceRef: string, binding: HostedTurnSourceBinding): void {
+    const now = this.now();
+    this.prune(now);
     const entry = this.entries.get(sourceRef);
-    if (!entry || entry.expiresAtMs <= this.now()) {
-      this.delete(sourceRef);
-      throw new Error('Hosted turn source is unavailable');
-    }
+    if (!entry) throw new Error('Hosted turn source is unavailable');
     if (binding.appId !== entry.capture.appId) throw new Error('Hosted turn source app mismatch');
     if (entry.binding && (!sameTurn(entry.binding, binding)
       || binding.dispatchAttempt < entry.binding.dispatchAttempt)) {
       throw new Error('Hosted turn source is already bound to another turn');
     }
+    const turnKey = this.turnKey(binding);
+    const occupiedRef = this.turnRefs.get(turnKey);
+    if (occupiedRef !== undefined && occupiedRef !== sourceRef) {
+      const occupied = this.entries.get(occupiedRef);
+      // A newer authenticated attempt may replace the source. Same/older
+      // attempts can never switch grants for an already established turn.
+      if (occupied?.binding && binding.dispatchAttempt <= occupied.binding.dispatchAttempt) {
+        throw new Error('Hosted turn source conflicts with the established attempt');
+      }
+    }
     entry.binding = { ...binding };
+    this.turnRefs.set(turnKey, sourceRef);
+    if (occupiedRef !== undefined && occupiedRef !== sourceRef) this.delete(occupiedRef);
   }
 
   resolve(sourceRef: string, binding: HostedTurnSourceBinding): HostedTurnGrantMaterial | null {
@@ -171,6 +214,9 @@ export class HostedTurnProvenanceStore {
   }
 
   private findMessage(appId: string, messageId: string): Entry | undefined {
+    // Reads and terminal paths must age out retained grants too; capture is not
+    // the only clock-driven cleanup opportunity.
+    this.prune();
     let found: Entry | undefined;
     for (const entry of this.entries.values()) {
       if (entry.capture.appId !== appId || this.sourceMessageId(entry) !== messageId) continue;
@@ -188,24 +234,70 @@ export class HostedTurnProvenanceStore {
     return entry.sourceRef;
   }
 
-  resolveTurn(appId: string, sessionId: string, turnId: string): HostedTurnGrantMaterial | null {
-    const entry = this.findMessage(appId, turnId);
-    if (!entry) return null;
-    if (entry.binding && (entry.binding.appId !== appId
-      || entry.binding.sessionId !== sessionId || entry.binding.turnId !== turnId)) return null;
-    // Early daemon-side reads can precede the worker's first origin frame. The
-    // later publication advances this initial binding to its authenticated attempt.
-    const binding = entry.binding ?? { appId, sessionId, turnId, dispatchAttempt: 1 };
-    if (!entry.binding) this.bind(entry.sourceRef, binding);
-    return this.resolve(entry.sourceRef, binding);
+  /** Select and bind the source for one authenticated dispatch attempt. A fresh
+   * interaction can replace an established source only for a NEWER attempt. */
+  bindForDispatch(binding: HostedTurnSourceBinding, candidateRef?: string): string | undefined {
+    const established = this.boundTurnSource(binding.appId, binding.sessionId, binding.turnId);
+    if (!established && candidateRef === undefined) {
+      return this.bindMessage(binding.appId, binding.turnId, binding);
+    }
+    const sourceRef = established && binding.dispatchAttempt <= established.binding.dispatchAttempt
+      ? established.sourceRef
+      : candidateRef ?? established?.sourceRef;
+    if (!sourceRef) return undefined;
+    try {
+      this.bind(sourceRef, binding);
+      return sourceRef;
+    } catch (error) {
+      // A newer attempt whose candidate cannot be bound must not execute with
+      // the older attempt's grant. Revoke that old authority; a later valid
+      // candidate can still establish itself normally.
+      if (established && binding.dispatchAttempt > established.binding.dispatchAttempt) {
+        this.releaseTurn(binding.appId, binding.sessionId, binding.turnId, established.binding.dispatchAttempt);
+      }
+      throw error;
+    }
   }
 
-  releaseTurn(appId: string, sessionId: string, turnId: string, dispatchAttempt?: number): void {
-    const entry = this.findMessage(appId, turnId);
-    if (!entry?.binding || entry.binding.sessionId !== sessionId) return;
-    if (dispatchAttempt !== undefined && entry.binding.dispatchAttempt !== dispatchAttempt) return;
-    if (dispatchAttempt === undefined && entry.binding.dispatchAttempt !== 1) return;
-    this.delete(entry.sourceRef);
+  boundTurnSource(appId: string, sessionId: string, turnId: string): {
+    sourceRef: string;
+    binding: HostedTurnSourceBinding;
+  } | undefined {
+    this.prune();
+    const turnKey = this.turnKey({ appId, sessionId, turnId });
+    const sourceRef = this.turnRefs.get(turnKey);
+    if (!sourceRef) return undefined;
+    const entry = this.entries.get(sourceRef);
+    if (!entry?.binding || !sameTurn(entry.binding, { appId, sessionId, turnId })) {
+      this.turnRefs.delete(turnKey);
+      return undefined;
+    }
+    return { sourceRef, binding: { ...entry.binding } };
+  }
+
+  boundSourceRefForTurn(appId: string, sessionId: string, turnId: string): string | undefined {
+    return this.boundTurnSource(appId, sessionId, turnId)?.sourceRef;
+  }
+
+  resolveTurn(appId: string, sessionId: string, turnId: string): HostedTurnGrantMaterial | null {
+    const sourceRef = this.boundSourceRefForTurn(appId, sessionId, turnId);
+    if (!sourceRef) return null;
+    const entry = this.entries.get(sourceRef);
+    if (!entry?.binding || !sameTurn(entry.binding, { appId, sessionId, turnId })) return null;
+    // Only an explicitly established source can authorize a turn. Never
+    // auto-claim an unbound same-card capture after a terminal release.
+    return this.resolve(sourceRef, entry.binding);
+  }
+
+  releaseTurn(appId: string, sessionId: string, turnId: string, dispatchAttempt?: number): boolean {
+    const sourceRef = this.boundSourceRefForTurn(appId, sessionId, turnId);
+    if (!sourceRef) return false;
+    const entry = this.entries.get(sourceRef);
+    if (!entry?.binding) return false;
+    if (dispatchAttempt !== undefined && entry.binding.dispatchAttempt !== dispatchAttempt) return false;
+    if (dispatchAttempt === undefined && entry.binding.dispatchAttempt !== 1) return false;
+    this.delete(sourceRef);
+    return true;
   }
 
   release(sourceRef: string, binding: HostedTurnSourceBinding): void {

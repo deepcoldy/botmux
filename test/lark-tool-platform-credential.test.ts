@@ -116,11 +116,12 @@ describe('resolveBoundLarkUserCredential', () => {
     const sessionId = 's-hosted';
     const turnId = turnClaims.messageId as string;
     try {
-      hostedTurnProvenance.capture({
+      const sourceRef = hostedTurnProvenance.capture({
         appId: 'cli_example', eventId: turnClaims.eventId as string, eventType: turnClaims.eventType as string,
         messageId: turnId, bodySha256: turnClaims.bodySha256 as string,
         generation: 42, incarnation: 7, turnProof: turnGolden.token, turnGrantId: turnClaims.turnGrantId as string,
       });
+      hostedTurnProvenance.bind(sourceRef, { appId: 'cli_example', sessionId, turnId, dispatchAttempt: 1 });
       const hostedTurn = {
         turnGrantId: turnClaims.turnGrantId as string,
         authorizeUrl: `${PAGE}?hostedTurn=grant-2026-0001`, expiresAt: 2_000_000,
