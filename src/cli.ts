@@ -44,6 +44,7 @@ import { buildReplyConsoleUrl } from './core/dashboard-url.js';
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
  *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
+ *   botmux session-tmp status|root|idle-max-days — session scratch location and opt-in idle retention
  *   botmux bind|unbind — manage platform binding and platform-provided client defaults
  */
 import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
@@ -9803,6 +9804,11 @@ ${INTERACTION_CONTEXT_HELP_BODY}
                        --max-memory-full-avg10 / --session-memory-max-mib
        unset           清除 worker 内存策略覆盖
   lang [zh|en]         切换 UI 语言（无参 = 查看当前设置）
+  session-tmp status   查看会话临时目录配置
+       root <dir>|--unset
+                       设置/清除 sessionTmpRoot（已存在可写目录；不改写运行中进程）
+       idle-max-days <days>|--unset
+                       设置/清除休眠 active 会话整树回收天数（默认 0=关闭）
        --bot N         仅改 bots.json 中第 N 个 bot 的 lang
        --unset         清除（global 或 --bot N 配合）
   voice                配置语音总结（高级功能，独立于 setup）— 交互式填 TTS 引擎+凭证
@@ -26795,6 +26801,11 @@ switch (command) {
   }
   case 'quoted':   await cmdQuoted(process.argv.slice(3)); break;
   case 'lang':     await cmdLang(process.argv.slice(3)); break;
+  case 'session-tmp': {
+    const { runSessionTempCommand } = await import('./cli/session-temp.js');
+    process.exitCode = runSessionTempCommand(process.argv.slice(3));
+    break;
+  }
   case 'voice':    await cmdVoiceSetup(process.argv.slice(3)); break;
   case 'vc-agent': {
     const { cmdVcAgent } = await import('./cli/vc-agent.js');

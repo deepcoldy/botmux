@@ -371,6 +371,7 @@
   "test/session-prompt-injection-update.test.ts",
   "test/session-reply-thread-anchor.test.ts",
   "test/session-resume.test.ts",
+  "test/session-temp-readonly.test.ts",
   "test/session-sandbox-freeze.test.ts",
   "test/session-sandbox-hints.test.ts",
   "test/session-store.test.ts",

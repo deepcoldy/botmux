@@ -405,6 +405,7 @@ See `botmux create-group --help` for every flag, including cross-machine team gr
 | Command | Purpose | See |
 |------|------|------|
 | `botmux voice` | Configure voice summaries and speech recognition | [Voice](/en/voice) |
+| `botmux session-tmp status\|root\|idle-max-days` | Configure session scratch placement and opt-in idle retention | [Global Settings](/en/global-settings#session-tmp) |
 | `botmux plugin ...` | Create, install, and enable plugins | [Plugins](/en/plugins) |
 | `botmux sandbox-network-policy ...` | Configure network access policy for local Linux sessions | [Sandbox](/en/sandbox) |
 | `botmux env-policy get\|set\|unset` | Configure which environment variables bot processes inherit | [bots.json](/en/bots-json) |

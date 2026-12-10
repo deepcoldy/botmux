@@ -55,18 +55,18 @@ export function parseLsofCwdOutput(out: string, dir: string): number[] {
   return [...pids];
 }
 
-function defaultRunLsof(): Promise<string> {
+function defaultRunLsof(allFiles = false): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
-    execFile('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-Fpn'], {
+    execFile('lsof', ['-n', '-P', '-w', ...(allFiles ? [] : ['-d', 'cwd']), '-Fpn'], {
       encoding: 'utf-8',
       timeout: LSOF_TIMEOUT_MS,
       killSignal: 'SIGKILL',
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: allFiles ? PROCESS_TABLE_MAX_BUFFER : 16 * 1024 * 1024,
     }, (error, stdout) => {
-      // lsof exits 1 when some processes could not be inspected; the readable
-      // ones are still listed. Anything else (missing binary, timeout) is unknown.
+      // cwd-only discovery tolerates partial exit-1 output. A full listing used
+      // as destructive zero-reference proof instead rejects EVERY nonzero exit.
       const code = (error as { code?: unknown } | null)?.code;
-      if (error && !(code === 1 && stdout)) {
+      if (error && (allFiles || !(code === 1 && stdout))) {
         rejectPromise(error);
         return;
       }
@@ -119,6 +119,8 @@ export interface LiveReferenceProbeOptions {
   runPs?: () => Promise<string>;
   /** Override for tests: the pid whose own line proves environments are shown. */
   selfPid?: number;
+  /** Full lsof path listing used off Linux to catch open files and FIFOs. */
+  runLsof?: () => Promise<string>;
 }
 
 function defaultRunPs(): Promise<string> {
@@ -136,11 +138,10 @@ function defaultRunPs(): Promise<string> {
 /**
  * Which of `needles` some live process still references: as a substring of
  * its argv or of the environment it was started with (TMPDIR=…, a bwrap bind
- * source, a Gateway socket path), or — on Linux — as its cwd (equal or
- * below). The per-session directory sweeps (#1748) use it; like the cwd probe
- * above it never signals a process. Linux reads procfs; macOS reads one
- * `ps -E` listing. Null when neither can be read: the caller must not treat a
- * directory as unused on that answer.
+ * source, a Gateway socket path), as an open file/FIFO, or as its cwd. Linux
+ * reads procfs including fd links; macOS / other Unix combine `ps -E` with a
+ * full lsof path listing. Null when those views cannot be read: the caller must
+ * not treat a directory as unused on that answer.
  */
 export async function findLiveProcessReferences(
   needles: readonly string[],
@@ -155,25 +156,38 @@ export async function findLiveProcessReferences(
     const selfPid = String(opts.selfPid ?? process.pid);
     const selfLine = listing.split('\n').find(line => line.trimStart().split(/\s/, 1)[0] === selfPid);
     if (!selfLine?.includes('PATH=')) return null;
-    return new Set(needles.filter(needle => listing.includes(needle)));
+    let openFiles: string;
+    try { openFiles = await (opts.runLsof ?? (() => defaultRunLsof(true)))(); }
+    catch { return null; }
+    return new Set(needles.filter(needle => listing.includes(needle) || openFiles.includes(needle)));
   }
   const procRoot = opts.procRoot ?? '/proc';
   let pids: string[];
   try { pids = listProcPids(procRoot); } catch { return null; }
   const found = new Set<string>();
   if (needles.length === 0) return found;
+  let observedAnyProcess = false;
   for (const pid of pids) {
     let blob = '';
     // Each read is independent: a process may exit, or deny one file, midway.
-    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); } catch { /* gone */ }
-    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; } catch { /* gone / not ours */ }
+    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); observedAnyProcess = true; } catch { /* gone */ }
+    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; observedAnyProcess = true; } catch { /* gone / not ours */ }
     let cwd = '';
-    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); } catch { /* gone / not ours */ }
+    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); observedAnyProcess = true; } catch { /* gone / not ours */ }
+    const openPaths: string[] = [];
+    try {
+      const fds = readdirSync(`${procRoot}/${pid}/fd`);
+      observedAnyProcess = true;
+      for (const fd of fds) {
+        try { openPaths.push(readlinkSync(`${procRoot}/${pid}/fd/${fd}`)); } catch { /* fd raced */ }
+      }
+    } catch { /* fd table unavailable; other evidence may still decide */ }
     for (const needle of needles) {
       if (found.has(needle)) continue;
-      if (blob.includes(needle) || cwd === needle || cwd.startsWith(`${needle}/`)) found.add(needle);
+      if (blob.includes(needle) || cwd === needle || cwd.startsWith(`${needle}/`)
+        || openPaths.some(path => insideAny(path, [needle]))) found.add(needle);
     }
     if (found.size === needles.length) break;
   }
-  return found;
+  return observedAnyProcess ? found : null;
 }

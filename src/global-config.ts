@@ -5,6 +5,7 @@ import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
+import { isValidSessionTmpIdleMaxDays, normalizeSessionTmpRoot } from './core/session-temp-config.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -391,6 +392,18 @@ export interface GlobalConfig {
    *  data disk. Absolute or `~/`-prefixed. Missing keeps worktrees next to the
    *  main checkout (services/git-worktree.ts `worktreeTargetPath`). */
   worktreeRoot?: string;
+  /** Machine-wide backing directory for per-session TMPDIR trees. Missing or an
+   * explicit default path keeps ~/.cache/botmux/session-tmp. A configured path
+   * that later becomes unavailable fails closed rather than remounting it on
+   * the system disk or silently moving live scratch. */
+  sessionTmpRoot?: string;
+  /** Internal retention inventory, accumulated only after a custom root is
+   * written. Clearing/switching the active root must not forget old trees. */
+  sessionTmpRootHistory?: string[];
+  /** Default 0/OFF. When positive, an active session's scratch is collectable
+   * only after the whole tree is idle for this many days, no live process
+   * references any spelling, and the removal-time recheck still passes. */
+  sessionTmpIdleMaxDays?: number;
   /** Machine-wide dashboard settings. These are intentionally global rather
    *  than per-bot: they govern the dashboard security boundary and the default
    *  terminal-opening behavior of cards emitted by all daemons on this host. */
@@ -1343,6 +1356,7 @@ let processReadSnapshot: GlobalConfigReadSnapshot | null = null;
 export function installGlobalConfigReadSnapshot(provider: GlobalConfigReadSnapshot): () => void {
   const previous = processReadSnapshot;
   processReadSnapshot = provider;
+  sessionTempConfigCache = null;
   return () => {
     if (processReadSnapshot === provider) processReadSnapshot = previous;
   };
@@ -1386,6 +1400,13 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (repoPickerMode) out.repoPickerMode = repoPickerMode;
   const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot);
   if (worktreeRoot) out.worktreeRoot = worktreeRoot;
+  const sessionTmpRoot = normalizeSessionTmpRoot(raw.sessionTmpRoot);
+  if (sessionTmpRoot) out.sessionTmpRoot = sessionTmpRoot;
+  if (Array.isArray(raw.sessionTmpRootHistory)) {
+    const history = [...new Set(raw.sessionTmpRootHistory.map(normalizeSessionTmpRoot).filter((value): value is string => !!value))];
+    if (history.length > 0) out.sessionTmpRootHistory = history;
+  }
+  if (isValidSessionTmpIdleMaxDays(raw.sessionTmpIdleMaxDays)) out.sessionTmpIdleMaxDays = raw.sessionTmpIdleMaxDays;
   const dashboard = readDashboard(raw.dashboard);
   if (dashboard) out.dashboard = dashboard;
   const voice = readVoice(raw.voice);
@@ -1531,6 +1552,53 @@ export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {
   return out;
 }
 
+type SessionTempConfigSnapshot = Pick<GlobalConfig, 'sessionTmpRoot' | 'sessionTmpRootHistory' | 'sessionTmpIdleMaxDays'>;
+let sessionTempConfigCache: { path: string; at: number; value: SessionTempConfigSnapshot } | null = null;
+
+/** Raw-presence validation for the destructive path setting. Other global
+ * readers stay forgiving; a present invalid sessionTmpRoot must not silently
+ * become the default recursive-deletion root. Unreadable/corrupt documents use
+ * the same last-valid snapshot as readGlobalConfig, preserving legacy startup
+ * when no such setting was ever valid. */
+export function readSessionTempConfig(): SessionTempConfigSnapshot {
+  const path = globalConfigPath();
+  if (sessionTempConfigCache?.path === path && Date.now() - sessionTempConfigCache.at < READ_CACHE_TTL_MS) {
+    return { ...sessionTempConfigCache.value };
+  }
+  const projected = readGlobalConfig();
+  let value: SessionTempConfigSnapshot = {
+    ...(projected.sessionTmpRoot ? { sessionTmpRoot: projected.sessionTmpRoot } : {}),
+    ...(projected.sessionTmpRootHistory ? { sessionTmpRootHistory: [...projected.sessionTmpRootHistory] } : {}),
+    ...(projected.sessionTmpIdleMaxDays !== undefined ? { sessionTmpIdleMaxDays: projected.sessionTmpIdleMaxDays } : {}),
+  };
+  try {
+    const raw = processReadSnapshot?.readRaw ? processReadSnapshot.readRaw() : readRawConfig(true);
+    if (Object.hasOwn(raw, 'sessionTmpRoot')) {
+      const input = raw.sessionTmpRoot;
+      const normalized = normalizeSessionTmpRoot(input);
+      if (!normalized) {
+        if (input !== undefined && input !== null && !(typeof input === 'string' && !input.trim())) {
+          throw new Error('invalid_sessionTmpRoot');
+        }
+        delete value.sessionTmpRoot;
+      } else {
+        value.sessionTmpRoot = normalized;
+      }
+    }
+    if (Array.isArray(raw.sessionTmpRootHistory)) {
+      const history = [...new Set(raw.sessionTmpRootHistory.map(normalizeSessionTmpRoot).filter((entry): entry is string => !!entry))];
+      if (history.length > 0) value.sessionTmpRootHistory = history;
+      else delete value.sessionTmpRootHistory;
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === 'invalid_sessionTmpRoot') throw error;
+    // readGlobalConfig above retains the last valid explicit root when disk IO
+    // or JSON parsing fails; use that projection rather than failing open.
+  }
+  sessionTempConfigCache = { path, at: Date.now(), value };
+  return { ...value };
+}
+
 /**
  * Brand-scoped OpenAPI overrides with an mtime/inode cache. Unlike the general
  * two-second snapshot, a manual edit is visible on the next transport reconcile;
@@ -1562,6 +1630,7 @@ export function readGlobalOpenApiBaseUrls(): LarkOpenApiBaseUrls {
 export function invalidateGlobalConfigCache(): void {
   readCache = null;
   displayReadCache = null;
+  sessionTempConfigCache = null;
   openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
@@ -1864,6 +1933,16 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   const path = globalConfigPath();
   const dir = dirname(path);
   const current = readRawConfig(true);
+  if (Object.hasOwn(patch, 'sessionTmpRoot')) {
+    const previousRoot = normalizeSessionTmpRoot(current.sessionTmpRoot);
+    const nextRoot = normalizeSessionTmpRoot(patch.sessionTmpRoot);
+    if (patch.sessionTmpRoot != null && !nextRoot) throw new Error('invalid_sessionTmpRoot');
+    const history = new Set(Array.isArray(current.sessionTmpRootHistory)
+      ? current.sessionTmpRootHistory.map(normalizeSessionTmpRoot).filter((entry): entry is string => !!entry)
+      : []);
+    for (const root of [previousRoot, nextRoot]) if (root) history.add(root);
+    if (history.size > 0) current.sessionTmpRootHistory = [...history];
+  }
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined) delete current[k];
     else current[k] = v;
@@ -1884,6 +1963,7 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   // (e.g. dashboard PUT /api/settings responds with the resolved config).
   readCache = null;
   displayReadCache = null;
+  sessionTempConfigCache = null;
   openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;

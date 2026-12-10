@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -105,18 +105,27 @@ describe('findLiveProcessReferences', () => {
     fakeProcess(proc, '102', { argv: ['claude'], env: ['TMPDIR=/scratch/p/k1', 'HOME=/root'] });
     fakeProcess(proc, '103', { argv: ['sh'], cwd: '/scratch/p/k2/build' });
     fakeProcess(proc, '104', { argv: ['sh'], cwd: '/scratch/p/k3x' });
+    fakeProcess(proc, '105', {});
+    mkdirSync(join(proc, '105', 'fd'));
+    symlinkSync('/scratch/p/fifo/input', join(proc, '105', 'fd', '9'));
     mkdirSync(join(proc, 'self'));
 
     const found = await findLiveProcessReferences(
-      ['bmcp-0-aaaa', '/scratch/p/k1', '/scratch/p/k2', '/scratch/p/k3', '/scratch/p/unused'],
+      ['bmcp-0-aaaa', '/scratch/p/k1', '/scratch/p/k2', '/scratch/p/k3', '/scratch/p/fifo', '/scratch/p/unused'],
       { platform: 'linux', procRoot: proc },
     );
 
-    expect([...(found ?? [])].sort()).toEqual(['/scratch/p/k1', '/scratch/p/k2', 'bmcp-0-aaaa']);
+    expect([...(found ?? [])].sort()).toEqual(['/scratch/p/fifo', '/scratch/p/k1', '/scratch/p/k2', 'bmcp-0-aaaa']);
   });
 
   it('answers "cannot tell" when there is no process table to read', async () => {
     expect(await findLiveProcessReferences(['/x'], { platform: 'linux', procRoot: join(tempDir(), 'missing') })).toBeNull();
+  });
+
+  it('answers "cannot tell" when no per-process evidence is readable', async () => {
+    const proc = tempDir();
+    fakeProcess(proc, '101', {});
+    expect(await findLiveProcessReferences(['/x'], { platform: 'linux', procRoot: proc })).toBeNull();
   });
 
   it('reads one ps listing with start environments off Linux, and cannot tell when ps fails', async () => {
@@ -127,12 +136,45 @@ describe('findLiveProcessReferences', () => {
     ].join('\n');
     const found = await findLiveProcessReferences(
       ['/Users/u/.cache/botmux/session-tmp/p/k1', '/Users/u/.cache/botmux/session-tmp/p/k2'],
-      { platform: 'darwin', runPs: async () => listing, selfPid: 101 },
+      { platform: 'darwin', runPs: async () => listing, selfPid: 101, runLsof: async () => '' },
     );
     expect([...(found ?? [])]).toEqual(['/Users/u/.cache/botmux/session-tmp/p/k1']);
     expect(await findLiveProcessReferences(['/x'], {
       platform: 'darwin', runPs: async () => { throw new Error('ps: not found'); }, selfPid: 101,
     })).toBeNull();
+  });
+
+  it('uses lsof open-path evidence off Linux and fails closed without it', async () => {
+    const listing = '  101 /usr/local/bin/node daemon.js PATH=/usr/bin:/bin HOME=/Users/u';
+    const found = await findLiveProcessReferences(['/scratch/p/fifo'], {
+      platform: 'darwin', runPs: async () => listing, selfPid: 101,
+      runLsof: async () => 'p202\nn/scratch/p/fifo/input\n',
+    });
+    expect([...(found ?? [])]).toEqual(['/scratch/p/fifo']);
+    expect(await findLiveProcessReferences(['/x'], {
+      platform: 'darwin', runPs: async () => listing, selfPid: 101,
+      runLsof: async () => { throw new Error('lsof unavailable'); },
+    })).toBeNull();
+  });
+
+  it('rejects partial exit-1 lsof output for destructive probes but keeps cwd-only leniency', async () => {
+    const bin = tempDir();
+    const executable = join(bin, 'lsof');
+    writeFileSync(executable, '#!/bin/sh\nprintf "p202\\nn/scratch/p/k1\\n"\nexit 1\n');
+    chmodSync(executable, 0o755);
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}:${previousPath ?? ''}`;
+    try {
+      expect(await findProcessesWithCwdUnder('/scratch', { platform: 'darwin' })).toEqual({ status: 'ok', pids: [202] });
+      expect(await findLiveProcessReferences(['/scratch/p/k1'], {
+        platform: 'darwin',
+        runPs: async () => '  101 /usr/local/bin/node daemon.js PATH=/usr/bin:/bin',
+        selfPid: 101,
+      })).toBeNull();
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
   });
 
   it('cannot tell when ps runs but shows no start environments', async () => {
