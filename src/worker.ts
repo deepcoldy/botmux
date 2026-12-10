@@ -18939,7 +18939,10 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
   // rescue may have started or removed this candidate before a later forced
   // scan gets to it; never rotate for a stale preview entry.
   if (forcedCandidate && (forcedCandidate.started || !pending.includes(forcedCandidate))) return false;
-  const candidate = forcedCandidate ?? pending.find(t => !t.started && !!t.contentFingerprint);
+  const fifoHead = pending.find(t => !t.started);
+  // A fingerprint-less legacy head cannot be located by content scanning, but
+  // it still owns attribution order. Do not jump past it to a later mark.
+  const candidate = forcedCandidate ?? (fifoHead?.contentFingerprint ? fifoHead : undefined);
   if (!candidate || !candidate.contentFingerprint) return false;
   const now = Date.now();
   // Per-fingerprint rate limit — see BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS.
@@ -20782,11 +20785,21 @@ function bridgeIngest(): void {
   if (canPreviewExpiry) {
     const rescued = new Set<BridgePendingTurn>();
     for (;;) {
-      const candidate = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow)
-        .find(t => !t.started && !!t.contentFingerprint);
+      const expired = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow);
+      const fifoHead = bridgeQueue.peek().find(t => !t.started);
+      if (!fifoHead) break;
+      if (!fifoHead.contentFingerprint) {
+        // Legacy/journal marks without a content anchor still own FIFO. They
+        // cannot be selected by fingerprint rescue, so settle an expired head
+        // before scanning a later turn. A protected head blocks the rescue.
+        if (!expired.includes(fifoHead)) break;
+        const settledLegacy = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, fifoHead);
+        if (settledLegacy.length === 0) break;
+        settleExpiredTurns(settledLegacy);
+        continue;
+      }
+      const candidate = expired.find(t => t === fifoHead);
       if (!candidate) break;
-      const fifoHead = bridgeQueue.peek().find(t => !t.started && !!t.contentFingerprint);
-      if (fifoHead !== candidate) break;
       if (rescued.has(candidate)) {
         // A queue-only switch may leave the same head unstarted. If it is
         // still expired, settle just this head before advancing; never let a

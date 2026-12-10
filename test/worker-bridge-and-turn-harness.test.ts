@@ -509,6 +509,82 @@ describe('worker fingerprint fallback and queue hold events', () => {
     });
   });
 
+  it('settles an expired legacy mark without a fingerprint before rescuing the next turn', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const text2 = '<user_message>second expired input with one transcript match</user_message>';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-head-rescue-'));
+    tempDirs.push(dir);
+    const target = join(dir, '44444444-4444-4444-8444-444444444444.jsonl');
+    const event2 = {
+      type: 'user', uuid: 'u-second', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: text2 },
+    };
+    writeFileSync(target, JSON.stringify(event2) + '\n');
+    utimesSync(target, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-no-fingerprint-head', undefined, T);
+    queue.mark('turn-second-matched', makeFingerprint(text2), T, normaliseForFingerprint(text2));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest([event2] as never);
+    });
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(switches).toEqual([target]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'turn-second-matched', started: true },
+    ]);
+    expect(queue.peek().some(t => t.isLocal)).toBe(false);
+    expect(send).toHaveBeenCalledWith({
+      type: 'turn_input_superseded', turnId: 'legacy-no-fingerprint-head',
+      reason: 'bridge_mark_expired', rememberTerminal: false,
+    });
+  });
+
+  it('does not rescue behind a write-held legacy mark without a fingerprint', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const textB = '<user_message>expired successor behind a legacy writer</user_message>';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-write-held-'));
+    tempDirs.push(dir);
+    const targetB = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
+    const userB = {
+      type: 'user', uuid: 'u-b-legacy-writer', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: textB },
+    };
+    writeFileSync(targetB, JSON.stringify(userB) + '\n');
+    utimesSync(targetB, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-write-held', undefined, T);
+    queue.mark('later-expired', makeFingerprint(textB), T, normaliseForFingerprint(textB));
+    queue.holdForWrite('legacy-write-held');
+    const switches: string[] = [];
+    const { scope } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest([userB] as never);
+    });
+    vi.advanceTimersByTime(120_001);
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    ingest();
+
+    expect(switches).toEqual([]);
+    expect(queue.peek().map(t => t.turnId)).toEqual(['legacy-write-held', 'later-expired']);
+
+    queue.dropPendingTurn('legacy-write-held');
+    ingest();
+    expect(switches).toEqual([targetB]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'later-expired', started: true },
+    ]);
+  });
+
   it('keeps later expired marks after a queue-only rescue until the held head settles', () => {
     vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
     const T = Date.now();
