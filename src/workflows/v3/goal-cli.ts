@@ -30,6 +30,7 @@ import { materialize, type V3RunStatus } from './state.js';
 import {
   botToSnapshot,
   resolveBotConfig,
+  workflowLarkSecretById,
 } from './bot-resolve.js';
 import {
   authorizeManualCliRun,
@@ -134,7 +135,7 @@ function defaultDependencies(): GoalCliDependencies {
   return {
     loadBots: loadBotConfigs,
     makeRunNode: (bots) => {
-      const secrets = new Map(bots.map((bot) => [bot.larkAppId, bot.larkAppSecret]));
+      const secrets = workflowLarkSecretById(bots);
       return createEphemeralPool({
         resolveLarkAppSecret: (larkAppId) => secrets.get(larkAppId),
         resolveBot: appId => bots.find(bot => bot.larkAppId === appId),

@@ -45,6 +45,60 @@ describe('requestCredentialAuthorization', () => {
     });
   });
 
+  it('carries the hosted source and preserves hostedTurn, requestId and expiry metadata', async () => {
+    const hostedTurn = {
+      turnGrantId: 'grant-hosted-0001',
+      authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-hosted-0001',
+      expiresAt: 2_000_000,
+    };
+    const { calls, http } = fakeHttp([{ status: 200, json: {
+      ok: true, status: 'sent', requestId: 'cr_hosted', expiresAt: 1_999_000,
+      turnGrantId: hostedTurn.turnGrantId, hostedTurn,
+    } }]);
+    const result = await requestCredentialAuthorization({
+      ...REQ,
+      sessionId: 'sess-hosted',
+      turnId: 'om_hosted',
+      hostedTurn: { turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
+    }, { binding: BINDING, http });
+    expect(calls[0]!.body).toEqual({
+      unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'], machineId: 'm-1',
+      sessionId: 'sess-hosted', turnId: 'om_hosted', turnProof: 'proof.jwt.value',
+      turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001',
+    });
+    expect(result).toEqual({
+      ok: true, status: 'sent', deduped: false, requestId: 'cr_hosted', expiresAt: 1_999_000,
+      turnGrantId: hostedTurn.turnGrantId, hostedTurn,
+    });
+  });
+
+  it('allows a grant-only retry without the expired proof and rejects mismatched hosted metadata', async () => {
+    const hostedTurn = {
+      turnGrantId: 'grant-hosted-0001',
+      authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-hosted-0001',
+      expiresAt: 2_000_000,
+    };
+    const { calls, http } = fakeHttp([
+      { status: 200, json: { ok: true, status: 'ready', hostedTurn } },
+      { status: 200, json: { ok: true, status: 'ready', turnGrantId: 'grant-other', hostedTurn } },
+      { status: 200, json: { ok: true, status: 'ready', hostedTurn: {
+        ...hostedTurn, turnGrantId: 'grant-other',
+        authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-other',
+      } } },
+    ]);
+    const result = await requestCredentialAuthorization({
+      ...REQ, hostedTurn: { turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
+    }, { binding: BINDING, http });
+    expect(calls[0]!.body).not.toHaveProperty('turnProof');
+    expect(result).toMatchObject({ ok: true, status: 'ready', hostedTurn });
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'failed', detail: 'invalid response metadata' });
+    expect(await requestCredentialAuthorization({
+      ...REQ, hostedTurn: { turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
+    }, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'failed', detail: 'invalid response metadata' });
+  });
+
   it('omits scopes when none are given', async () => {
     const { calls, http } = fakeHttp([{ status: 200, json: { ok: true, status: 'ready' } }]);
     await requestCredentialAuthorization({ unionId: 'on_alice', appId: 'cli_bot', tools: ['bytedcli'] }, { binding: BINDING, http });
@@ -53,9 +107,9 @@ describe('requestCredentialAuthorization', () => {
 
   it.each([
     ['ready', { ok: true, status: 'ready' }, { ok: true, status: 'ready' }],
-    ['sent', { ok: true, status: 'sent', requestId: 'cr_1', expiresAt: 1 }, { ok: true, status: 'sent', deduped: false }],
-    ['deduped sent', { ok: true, status: 'sent', requestId: 'cr_1', deduped: true }, { ok: true, status: 'sent', deduped: true }],
-    ['undeliverable', { ok: true, status: 'undeliverable', requestId: 'cr_1', detail: 'no user authority' }, { ok: true, status: 'undeliverable', detail: 'no user authority' }],
+    ['sent', { ok: true, status: 'sent', requestId: 'cr_1', expiresAt: 1 }, { ok: true, status: 'sent', deduped: false, requestId: 'cr_1', expiresAt: 1 }],
+    ['deduped sent', { ok: true, status: 'sent', requestId: 'cr_1', deduped: true }, { ok: true, status: 'sent', deduped: true, requestId: 'cr_1' }],
+    ['undeliverable', { ok: true, status: 'undeliverable', requestId: 'cr_1', detail: 'no user authority' }, { ok: true, status: 'undeliverable', detail: 'no user authority', requestId: 'cr_1' }],
   ])('classifies a 200 %s answer as success', async (_label, json, expected) => {
     const { http } = fakeHttp([{ status: 200, json }]);
     expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual(expected);

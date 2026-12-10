@@ -152,6 +152,22 @@ describe('worker send-cred write', () => {
     writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret: '' });
     expect(existsSync(sendCredFilePath(dataDir, 'cli_test'))).toBe(false);
   });
+
+  it('writes only a relay descriptor for hosted workers, even if a secret remains on the input', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    const canary = 'hosted-send-cred-canary-3ab79f';
+    writeWorkerSendCred(dataDir, {
+      larkAppId: 'cli_test', larkAppSecret: canary, larkHosted: true, brand: 'feishu', feedback: { enabled: true },
+    });
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    const raw = readFileSync(path, 'utf8');
+    expect(raw).not.toContain(canary);
+    expect(JSON.parse(raw)).toEqual({
+      larkAppId: 'cli_test', larkHosted: true, brand: 'feishu', feedback: { enabled: true },
+    });
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
 });
 
 describe('evaluateReadIsolationGate (fail-closed, single decision point)', () => {

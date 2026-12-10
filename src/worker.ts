@@ -30088,6 +30088,7 @@ let screenshotCaptureInFlight = false;
 let screenshotDisplayGeneration = 0;
 let larkAppIdForUpload = '';
 let larkAppSecretForUpload = '';
+let larkHostedForUpload = false;
 let larkBrandForUpload: 'feishu' | 'lark' = 'feishu';
 let larkOpenApiBaseUrlForUpload: string | undefined;
 let apiOnlyForUpload = false;
@@ -30177,7 +30178,7 @@ async function captureAndUpload(): Promise<void> {
   if (displayMode !== 'screenshot') { logScreenshotSkip(`displayMode=${displayMode}`); return; }
   if (awaitingFirstPrompt)          { logScreenshotSkip('awaitingFirstPrompt'); return; }
   if (apiOnlyForUpload)             { logScreenshotSkip('no Feishu transport (apiOnly bot or HTTP virtual session)'); return; }
-  if (!larkAppIdForUpload || !larkAppSecretForUpload) { logScreenshotSkip('lark credentials missing'); return; }
+  if (!larkAppIdForUpload || (!larkHostedForUpload && !larkAppSecretForUpload)) { logScreenshotSkip('lark credentials missing'); return; }
   if (screenshotCaptureInFlight)    { logScreenshotSkip('capture/upload already in flight'); return; }
 
   // Bind the frame's FULL identity before the first await: capture revision,
@@ -30278,7 +30279,7 @@ async function captureAndUpload(): Promise<void> {
 
     let imageKey: string;
     try {
-      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload);
+      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload);
     } catch (err: any) {
       // Restore only our own key so the next regular tick retries this
       // unchanged frame; a newer reset/identity stands.
@@ -44393,7 +44394,8 @@ async function spawnCliBody(
     // Mirrors what the credential-file path does for PTY/tmux backends (see
     // sendCredFilePath below), but via env since riff has no local filesystem
     // to read the cred file from.
-    if (cfg.larkAppSecret) sessionEnv.BOTMUX_LARK_APP_SECRET = cfg.larkAppSecret;
+    if (cfg.larkAppSecret && !cfg.larkHosted) sessionEnv.BOTMUX_LARK_APP_SECRET = cfg.larkAppSecret;
+    if (cfg.larkHosted) sessionEnv.BOTMUX_LARK_HOSTED = '1';
     if (cfg.brand) sessionEnv.BOTMUX_LARK_BRAND = cfg.brand;
     const chatBotDiscovery = resolveChatBotDiscoveryConfig();
     sessionEnv.BOTMUX_LARK_LIST_BOTS_API_ENABLED = chatBotDiscovery.listBotsApiEnabled ? 'true' : 'false';
@@ -44479,6 +44481,13 @@ async function spawnCliBody(
     else delete mergedEnv.BOTMUX_RIFF_HOST_TOOLS;
     delete mergedEnv.BOTMUX_RIFF_HOST_BINDING;
     if (!noTransport && !isWorkflowWorker()) delete mergedEnv.BOTMUX_LARK_APP_SECRET;
+    if (cfg.larkHosted) {
+      delete mergedEnv.BOTMUX_LARK_APP_SECRET;
+      delete mergedEnv.LARK_APP_SECRET;
+      mergedEnv.BOTMUX_LARK_HOSTED = '1';
+    } else {
+      delete mergedEnv.BOTMUX_LARK_HOSTED;
+    }
     for (const key of protectedMcpEnvKeys) delete mergedEnv[key];
     riffBackendConfig = Object.assign({}, riffCfg, {
       env: mergedEnv, resumeParentTaskId: cfg.riffParentTaskId,
@@ -46427,7 +46436,8 @@ async function spawnCliBody(
       // In place on purpose (see writeSendCredFile): a rename would defeat the
       // running Linux mask and leave a readable temp sibling in BOT_HOME.
       writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
-        larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
+        larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, larkHosted: cfg.larkHosted,
+        brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
       });
     } catch (e) {
       log(`[sandbox] WARN could not write send-cred file: ${(e as Error).message}`);
@@ -58860,7 +58870,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       }
       // Capture credentials for direct image upload from worker
       larkAppIdForUpload = msg.larkAppId;
-      larkAppSecretForUpload = msg.larkAppSecret;
+      larkHostedForUpload = msg.larkHosted === true;
+      larkAppSecretForUpload = larkHostedForUpload ? '' : msg.larkAppSecret;
       // Core-only (apiOnly) bots have no Feishu transport — the worker uploads
       // screenshots via its OWN client (utils/lark-upload), bypassing the daemon's
       // bot-level assertLarkTransport gate, so the capability must ride the init
@@ -61897,9 +61908,14 @@ async function readObserveTerminalTail(msg: Extract<DaemonToWorker, { type: 'obs
   if (lines !== undefined && target?.captureRecentText && !observeTailReadInFlight && isCurrent()) {
     observeTailReadInFlight = true;
     try {
-      const rows = await target.captureRecentText(lines, {
-        ...process.env, ...lastInitConfig?.env, BOTMUX_LARK_APP_SECRET: lastInitConfig?.larkAppSecret ?? process.env.BOTMUX_LARK_APP_SECRET,
-      });
+      const observeEnv = { ...process.env, ...lastInitConfig?.env };
+      if (lastInitConfig?.larkHosted) {
+        delete observeEnv.BOTMUX_LARK_APP_SECRET;
+        delete observeEnv.LARK_APP_SECRET;
+      } else {
+        observeEnv.BOTMUX_LARK_APP_SECRET = lastInitConfig?.larkAppSecret ?? process.env.BOTMUX_LARK_APP_SECRET;
+      }
+      const rows = await target.captureRecentText(lines, observeEnv);
       if (isCurrent()) tail = rows;
     } catch {
       // Errors from terminal tools may include captured output. Never log them.

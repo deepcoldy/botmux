@@ -1,12 +1,17 @@
 import { createHmac } from 'node:crypto';
+import { statSync, writeFileSync } from 'node:fs';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
-const cfg = { signedChatDefaults: true, signedChatDefaultsRegistryUrl: undefined as string | undefined, larkAppSecret: 'secret', regularGroupMentionMode: 'topic', chatMentionModes: {} as Record<string, string> };
+const cfg = { signedChatDefaults: true, signedChatDefaultsRegistryUrl: undefined as string | undefined, larkAppSecret: 'secret',
+  larkTransport: undefined as { mode: 'hosted'; platformUrl: string } | undefined,
+  regularGroupMentionMode: 'topic', chatMentionModes: {} as Record<string, string> };
 const context = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: cfg }) }));
 vi.mock('../src/im/lark/client.js', () => ({ getChatContext: (...a: any[]) => context(...a) }));
 vi.mock('../src/services/config-store.js', () => ({ rmwBotEntry: vi.fn() }));
 import { ensureSignedChatDefault, fetchRegisteredChatDefault, signedChatMentionDefault, verifySignedChatDefault } from '../src/services/signed-chat-defaults.js';
+import { hostedChatSigningKey, signedChatSigningKeyPath } from '../src/services/signed-chat-key.js';
+import { config } from '../src/config.js';
 import { resolveGroupMentionMode, setChatMentionMode } from '../src/services/chat-reply-mode-store.js';
 import { rmwBotEntry } from '../src/services/config-store.js';
 
@@ -16,7 +21,8 @@ function proof(chat: string, overrides: { app?: string; mention?: string } = {},
 }
 let n = 0;
 describe('signed chat defaults', () => {
-  beforeEach(() => { vi.clearAllMocks(); cfg.signedChatDefaults = true; cfg.signedChatDefaultsRegistryUrl = undefined; cfg.chatMentionModes = {}; n++; });
+  beforeEach(() => { vi.clearAllMocks(); cfg.signedChatDefaults = true; cfg.signedChatDefaultsRegistryUrl = undefined;
+    cfg.larkTransport = undefined; cfg.larkAppSecret = 'secret'; cfg.chatMentionModes = {}; n++; });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
   it('authenticates registry requests and response bindings without sending the secret', async () => {
     cfg.signedChatDefaultsRegistryUrl = 'https://registry.example/lookup';
@@ -111,6 +117,33 @@ describe('signed chat defaults', () => {
       await expect(fetchRegisteredChatDefault(endpoint, 'app', chat, 'secret')).rejects.toThrow('Invalid');
     }
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('hosted verifies only the persisted independent key, never a residual app secret', async () => {
+    cfg.larkTransport = { mode: 'hosted', platformUrl: 'https://platform.example.test' };
+    cfg.larkAppSecret = 'residual-hosted-secret-canary';
+    const key = hostedChatSigningKey(config.session.dataDir, 'app');
+    expect(key).toHaveLength(32);
+    expect(hostedChatSigningKey(config.session.dataDir, 'app')).toEqual(key);
+    const keyPath = signedChatSigningKeyPath(config.session.dataDir, 'app');
+    if (process.platform !== 'win32') expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+
+    const legacyChat = `hosted-legacy-${n}`;
+    context.mockResolvedValue({ fetchStatus: 'ok', mode: 'group', description: proof(legacyChat) });
+    await ensureSignedChatDefault('app', legacyChat, 'group');
+    expect(resolveGroupMentionMode('app', legacyChat)).toBe('topic');
+
+    const hostedChat = `hosted-independent-${n}`;
+    context.mockResolvedValue({ fetchStatus: 'ok', mode: 'group', description: proof(hostedChat, {}, key.toString('base64url')) });
+    await ensureSignedChatDefault('app', hostedChat, 'group');
+    expect(resolveGroupMentionMode('app', hostedChat)).toBe('ambient');
+  });
+
+  it('fails closed instead of replacing a malformed persisted hosted key', () => {
+    const path = signedChatSigningKeyPath(config.session.dataDir, 'app');
+    hostedChatSigningKey(config.session.dataDir, 'app');
+    writeFileSync(path, '{broken', { mode: 0o600 });
+    expect(() => hostedChatSigningKey(config.session.dataDir, 'app')).toThrow('malformed');
   });
 
   it('binds app, chat, mode and secret; plain descriptions have no authority', () => {

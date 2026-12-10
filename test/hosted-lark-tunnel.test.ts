@@ -38,7 +38,7 @@ vi.mock('../src/platform/client-defaults.js', () => ({ applyPlatformClientDefaul
 
 import { WebSocket } from 'ws';
 import { startPlatformTunnelClient } from '../src/platform/tunnel-client.js';
-import { hostedLarkIdentityKeysFor } from '../src/platform/hosted-lark-identity.js';
+import { hostedLarkIdentityKeysFor, hostedTurnProofKeysFor } from '../src/platform/hosted-lark-identity.js';
 import { hostedTestIdentity } from './helpers/hosted-lark-delivery.js';
 
 type FakeSocket = {
@@ -81,21 +81,28 @@ describe('hosted Lark tunnel capability and key lifecycle', () => {
     });
 
     const identity = hostedTestIdentity();
+    const turnIdentity = hostedTestIdentity(Buffer.alloc(32, 0x4b));
     const binding = { machineId: 'machine_hosted_test', platformUrl: 'https://platform.example.com' };
     socket.emit('message', JSON.stringify({
       type: 'registered', machineId: binding.machineId, hostedLarkIdentityKey: identity.publicKey,
+      hostedTurnProofKey: turnIdentity.publicKey,
     }));
     expect(hostedLarkIdentityKeysFor(binding)).toEqual([identity.publicKey]);
+    expect(hostedTurnProofKeysFor(binding)).toEqual([turnIdentity.publicKey]);
 
-    // A newer ACK without the optional key is an explicit untrusted state, not a stale-key reuse.
+    // A newer ACK without the optional keys is an explicit untrusted state, not a stale-key reuse.
     socket.emit('message', JSON.stringify({ type: 'registered', machineId: binding.machineId }));
     expect(hostedLarkIdentityKeysFor(binding)).toEqual([]);
+    expect(hostedTurnProofKeysFor(binding)).toEqual([]);
     socket.emit('message', JSON.stringify({
       type: 'registered', machineId: binding.machineId, hostedLarkIdentityKey: identity.publicKey,
+      hostedTurnProofKey: turnIdentity.publicKey,
     }));
     expect(hostedLarkIdentityKeysFor(binding)).toEqual([identity.publicKey]);
+    expect(hostedTurnProofKeysFor(binding)).toEqual([turnIdentity.publicKey]);
     handle.stop();
     expect(hostedLarkIdentityKeysFor(binding)).toEqual([]);
+    expect(hostedTurnProofKeysFor(binding)).toEqual([]);
 
     socket.emit('message', JSON.stringify({
       type: 'registered', machineId: binding.machineId, hostedLarkIdentityKey: identity.publicKey,

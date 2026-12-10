@@ -882,6 +882,7 @@ import type { IdentityStorageModel } from './core/lark-tool-binding.js';
 import { getLarkToolDelegation, rememberLarkToolDelegation } from './core/lark-tool-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
+import { hostedTurnProvenance } from './core/hosted-turn-provenance.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
 import { dispatchConsentCardAvailable } from './im/lark/client.js';
@@ -5136,6 +5137,20 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
     return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId));
   }
   if (!triggerUserAuthEnabledFor(ds)) return;
+  try {
+    const origin = ds.managedTurnOrigin?.turnId === turnId ? ds.managedTurnOrigin : undefined;
+    const highWater = ds.turnDispatchAttemptHighWater?.turnId === turnId ? ds.turnDispatchAttemptHighWater : undefined;
+    hostedTurnProvenance.bindMessage(ds.larkAppId, turnId, {
+      appId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId,
+      dispatchAttempt: origin?.dispatchAttempt ?? highWater?.dispatchAttempt ?? 1,
+      ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+    });
+  } catch {
+    // A conflicting source stays without credential authority; ordinary direct
+    // routing and hosted UI handling must not be taken down by provenance GC.
+  }
   const botActorOwnerOrigin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
     ? ds.managedTurnOrigin : undefined;
   const botActorOwnerCaller = botActorOwnerOrigin?.trustedCaller

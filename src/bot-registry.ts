@@ -94,6 +94,7 @@ import {
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
+import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -3236,6 +3237,7 @@ export function registerBot(cfg: BotConfig): BotState {
     cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
+  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,

@@ -11673,19 +11673,28 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
  */
 async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
-  if (!relayDir || process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
+  if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
+  const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
+  const sd = process.env.SESSION_DATA_DIR?.trim();
+  const cred = appId && sd
+    ? readSendCredJsonWithRetry(sendCredFilePath(sd, appId))
+    : undefined;
+  const hostedCredential = cred?.larkHosted === true;
+  if (!relayDir) {
+    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    return;
+  }
   // Only a watcher that serves session tools advertises it (credential-only
   // relays and bots without the flag never do).
-  if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) return;
+  if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) {
+    if (hostedCredential) throw new Error('托管凭据不可用：当前宿主 relay 不支持 history/quoted');
+    return;
+  }
   let protectedResultsMarker = false;
   try { protectedResultsMarker = readFileSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER), 'utf8').trim() === 'protected-results'; }
   catch { /* An unreadable marker cannot grant anything; retain the direct redacted fallback. */ }
   if (!protectedResultsMarker) {
-    const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
-    const sd = process.env.SESSION_DATA_DIR?.trim();
-    if (appId && sd) {
-      try { if (readSendCredJsonWithRetry(sendCredFilePath(sd, appId))) return; } catch { /* withheld → relay */ }
-    }
+    if (cred && !hostedCredential) return;
   }
   // A protected-results marker selects the host reader even when this pane can read its
   // bot credential. protectedResults keeps a read-only index as a fail-closed
@@ -12843,16 +12852,23 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
 async function registerSelfFromCredFile(): Promise<void> {
   const appId = process.env.BOTMUX_LARK_APP_ID;
   const sd = process.env.SESSION_DATA_DIR;
+  if (process.env.BOTMUX_LARK_HOSTED === '1' && !process.env.BOTMUX_SEND_RELAY?.trim()) {
+    throw new Error('托管凭据不可用：当前环境缺少认证宿主 relay，请从具备 daemon 回路的会话重试');
+  }
   if (!appId || !sd) return;
   const { sendCredFilePath, readSendCredJsonWithRetry } = await import('./adapters/cli/read-isolation.js');
   // send-cred lives in the bot's BOT_HOME (<BOTMUX_HOME>/bots/<appId>/send-cred.json);
   // sendCredFilePath takes SESSION_DATA_DIR and derives BOTMUX_HOME (its parent).
   // A short parse retry covers an in-place update without treating EPERM as transient.
   const cred = readSendCredJsonWithRetry(sendCredFilePath(sd, appId)) as {
-    larkAppSecret?: string; brand?: string; apiOnly?: boolean;
+    larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean;
     feedback?: import('./services/feedback-policy.js').FeedbackPolicyInput;
   } | undefined;
   if (!cred) return; // no cred file → not isolated (or first layer supplies creds elsewhere)
+  if (cred.larkHosted === true) {
+    if (process.env.BOTMUX_SEND_RELAY?.trim()) return;
+    throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay，不能回退读取 AppSecret');
+  }
   // apiOnly bots legitimately have an empty secret — don't bail on that, but DO
   // carry the apiOnly flag through so the reconstructed config keeps the
   // transport boundary (getBotClient throws for apiOnly). A non-apiOnly bot with

@@ -145,12 +145,21 @@ export function writeSendCredFile(path: string, json: string, lockTarget?: strin
  *  transport session of the same bot still sends with. Such a worker's sandbox
  *  is denied this file anyway. */
 export function writeWorkerSendCred(sessionDataDir: string, cred: {
-  larkAppId: string; larkAppSecret?: string; brand?: string; apiOnly?: boolean; feedback?: unknown;
+  larkAppId: string; larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean; feedback?: unknown;
 }): void {
-  if (!cred.larkAppSecret?.trim()) return;
+  if (!cred.larkHosted && !cred.larkAppSecret?.trim()) return;
   const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
   mkdirSync(dirname(credPath), { recursive: true });
-  writeSendCredFile(credPath, JSON.stringify(cred), sendCredUpdateLockTarget(sessionDataDir, credPath));
+  // Hosted BOT_HOME carries only a host-relay descriptor. In particular, never
+  // serialize the hbt credentialRef or a leftover direct secret into this file.
+  const body = cred.larkHosted ? {
+    larkAppId: cred.larkAppId,
+    larkHosted: true as const,
+    ...(cred.brand ? { brand: cred.brand } : {}),
+    ...(cred.apiOnly !== undefined ? { apiOnly: cred.apiOnly } : {}),
+    ...(cred.feedback !== undefined ? { feedback: cred.feedback } : {}),
+  } : cred;
+  writeSendCredFile(credPath, JSON.stringify(body), sendCredUpdateLockTarget(sessionDataDir, credPath));
 }
 
 /** Serialize the feedback read-modify-write with worker writes to the same
