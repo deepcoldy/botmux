@@ -124,11 +124,19 @@ export class BugfixWatcher {
   private readonly knownPaths = new Set<string>();
   /** False until the first active ingest has baselined the existing files. */
   private baselineComplete = false;
+  /** Birth-time grace only applies to a supervisor-boot baseline when the
+   *  feature was already enabled at construction. A late enable (disabled at
+   *  boot, enabled later) must EOF-baseline so the disabled window is not
+   *  replayed, so the grace is never granted after a disable→enable cycle. */
+  private readonly bootBirthGrace: boolean;
+  private birthGraceConsumed = false;
 
   constructor(private readonly deps: BugfixWatcherDeps) {
     this.t = { ...DEFAULT_BUGFIX_TUNABLES, ...deps.tunables };
     this.state = deps.loadState();
     this.startedAt = deps.now();
+    const bootConfig = deps.readConfig();
+    this.bootBirthGrace = bootConfig?.enabled === true && !!bootConfig.targetBotAppId;
   }
 
   start(): void {
@@ -227,13 +235,16 @@ export class BugfixWatcher {
       // created log (e.g. a daemon that crashed at startup): read it from 0
       // so its FATAL is not skipped by the baseline-to-EOF.
       const isNewRuntimeFile = !previousCursor && this.baselineComplete && !this.knownPaths.has(log.path);
+      // Boot-only birth grace; consumed after the first ingest. Never granted
+      // on a late enable or a disable→enable cycle (those EOF-baseline).
+      const birthThreshold = this.bootBirthGrace && !this.birthGraceConsumed
+        ? this.startedAt - STARTUP_FILE_FRESH_GRACE_MS
+        : undefined;
       let result: TailResult | null;
       try {
         result = this.deps.tail(log.path, previousCursor, {
           readNewFileFromStart: isNewRuntimeFile,
-          // Files born around supervisor/daemon startup are fresh generations;
-          // a startup FATAL must be read even if the first baseline tick races it.
-          readIfBornAfterMs: this.startedAt - STARTUP_FILE_FRESH_GRACE_MS,
+          readIfBornAfterMs: birthThreshold,
         });
       } catch (error) {
         this.deps.log(`read ${log.source} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -259,6 +270,7 @@ export class BugfixWatcher {
       this.classifyLines(log.path, result, log, now);
     }
     this.baselineComplete = true;
+    this.birthGraceConsumed = true;
   }
 
   private classifyLines(key: string, result: TailResult, log: WatchedLog, now: number): void {

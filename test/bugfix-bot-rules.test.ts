@@ -109,6 +109,10 @@ describe('bugfix-bot rule table', () => {
       "'app_secret': 's3cr3tvalue123'",
       "'password' = 'p@ssw0rdvalue'",
       '{"client_assertion":"eyJpayload"}',
+      '{"password":"TWO WORDS SECRET"}',
+      "{'password': 'TWO WORD SECRET'}",
+      "password = 'TWO WORDS SECRET'",
+      '{"password":"a \\"b\\" c"}',
       '{"refresh_token":"abcdef0123456789abcdef0123456789"}',
       'aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
     ];
@@ -121,6 +125,8 @@ describe('bugfix-bot rule table', () => {
       expect(out).not.toContain('s3cr3tvalue123');
       expect(out).not.toContain('p@ssw0rdvalue');
       expect(out).not.toContain('eyJhbGciOiJSUzI1Ni');
+      expect(out).not.toContain('WORDS SECRET');
+      expect(out).not.toContain('WORD SECRET');
     }
     // The AWS key id is masked even without a key= wrapper.
     expect(redactSample(`${ts(1)} [ERROR] key AKIAIOSFODNN7EXAMPLE leaked`)).not.toContain('AKIAIOSFODNN7EXAMPLE');

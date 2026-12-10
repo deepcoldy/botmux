@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BugfixWatcher, type BugfixWatcherDeps, type DispatchOutcome } from '../src/services/bugfix-bot/watcher.js';
+import { tailNewLines } from '../src/services/bugfix-bot/log-tailer.js';
 import { emptyBugfixState, type BugfixWatcherState, type JournalEntry } from '../src/services/bugfix-bot/state.js';
 import { checkDaemonLiveness, type DaemonDescriptorSnapshot } from '../src/services/bugfix-bot/liveness.js';
 import { BugfixIncidentHandler, type BugfixDaemonDeps } from '../src/services/bugfix-bot/daemon-handler.js';
@@ -264,6 +268,57 @@ describe('bugfix-bot watcher', () => {
     paths.push('/logs/daemon-1-err.log'); // a new daemon log appears at runtime
     await h.settle();
     expect(h.dispatched.map(i => i.category)).toContain('daemon_crash');
+  });
+
+  it('late enable after disabled construction EOF-baselines instead of replaying the disabled window', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bugfix-late-enable-'));
+    const logPath = join(dir, 'daemon-0-err.log');
+    writeFileSync(logPath, `[${new Date().toISOString()}] [FATAL] crash while feature disabled\n`);
+    let enabled = false;
+    const dispatched: BugfixIncident[] = [];
+    const deps: BugfixWatcherDeps = {
+      now: () => Date.now(),
+      readConfig: () => (enabled ? { enabled: true, targetBotAppId: 'cli_n' } : undefined),
+      listLogs: () => [{ path: logPath, source: 'daemon-0' }],
+      tail: (p, c, o) => tailNewLines(p, c, undefined, o),
+      loadState: () => emptyBugfixState(),
+      saveState: () => true,
+      journal: () => undefined,
+      readDescriptors: () => [],
+      checkLiveness: async () => [],
+      dispatch: async (_t, inc) => { dispatched.push(inc); return { ok: true }; },
+      log: () => undefined,
+    };
+    const watcher = new BugfixWatcher(deps); // constructed while disabled → no boot birth grace
+    await watcher.tick(); // disabled: dormant
+    enabled = true; // late enable
+    await watcher.tick(); // must EOF-baseline the pre-existing FATAL, not replay it
+    expect(dispatched).toEqual([]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('applies boot birth grace when enabled at construction (startup FATAL is reported)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bugfix-boot-enable-'));
+    const logPath = join(dir, 'daemon-0-err.log');
+    writeFileSync(logPath, `[${new Date().toISOString()}] [FATAL] crash at supervisor boot\n`);
+    const dispatched: BugfixIncident[] = [];
+    const deps: BugfixWatcherDeps = {
+      now: () => Date.now(),
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_n' }),
+      listLogs: () => [{ path: logPath, source: 'daemon-0' }],
+      tail: (p, c, o) => tailNewLines(p, c, undefined, o),
+      loadState: () => emptyBugfixState(),
+      saveState: () => true,
+      journal: () => undefined,
+      readDescriptors: () => [],
+      checkLiveness: async () => [],
+      dispatch: async (_t, inc) => { dispatched.push(inc); return { ok: true }; },
+      log: () => undefined,
+    };
+    const watcher = new BugfixWatcher(deps);
+    await watcher.tick();
+    expect(dispatched.map(i => i.category)).toContain('daemon_crash');
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('drains the rotated .1 sibling unread tail before consuming the new generation', async () => {

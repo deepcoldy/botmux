@@ -131,7 +131,11 @@ const CREDENTIAL_KEY_WORD = [
   'authorization', 'token',
 ].join('|');
 const CREDENTIAL_KV_RE = new RegExp(
-  `(['"]?)([A-Za-z0-9_.-]*(?:${CREDENTIAL_KEY_WORD})[A-Za-z0-9_.-]*)\\1(\\s*[:=]\\s*)(['"]?)([^\\s"';,}]+)`,
+  `(['"]?)([A-Za-z0-9_.-]*(?:${CREDENTIAL_KEY_WORD})[A-Za-z0-9_.-]*)\\1(\\s*[:=]\\s*)`
+  // Consume the WHOLE quoted value (spaces and escaped quotes included), or a
+  // single unquoted token. Masking only the first word previously leaked the
+  // remainder of a multi-word quoted secret.
+  + `(?:"((?:\\\\.|[^"\\\\])*)"|'((?:\\\\.|[^'\\\\])*)'|([^\\s"';,}]+))`,
   'gi',
 );
 
@@ -155,8 +159,12 @@ export function redactSample(entry: string): string {
     // refresh_token, DB_PASSWORD) and optional single/double quotes around the
     // key and value. A leading \b before the keyword misses compounds because
     // '_' is a word character, so the whole key token is matched instead.
-    .replace(CREDENTIAL_KV_RE, (_match, keyQuote: string, key: string, sep: string, valueQuote: string) =>
-      `${keyQuote}${key}${keyQuote}${sep}${valueQuote}<secret>`)
+    .replace(CREDENTIAL_KV_RE, (_match, keyQuote: string, key: string, sep: string, doubleQuoted?: string, singleQuoted?: string) => {
+      // Groups 4/5 are the inner quoted values (defined, possibly empty);
+      // a bare token leaves both undefined. Re-wrap with the matching quote.
+      const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : '';
+      return `${keyQuote}${key}${keyQuote}${sep}${quote}<secret>${quote}`;
+    })
     .replace(/\s+/g, ' ')
     .trim();
   return text.length > BUGFIX_SAMPLE_MAX ? `${text.slice(0, BUGFIX_SAMPLE_MAX - 1)}…` : text;
