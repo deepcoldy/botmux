@@ -9890,7 +9890,8 @@ ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', async 
     if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
     const session = findOwnedSessionRecord(params.sessionId);
     const { readGuidanceImage } = await import('../services/private-guidance.js');
-    const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey);
+    const historyOnly = new URL(req.url ?? '/', 'http://localhost').searchParams.get('historyOnly') === '1';
+    const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey, historyOnly);
     if (!image) return jsonRes(res, 404, { error: 'image_not_found' });
     res.writeHead(200, { 'content-type': image.mimeType,
       ...(image.mimeType === 'application/octet-stream' ? { 'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(image.name) } : {}),

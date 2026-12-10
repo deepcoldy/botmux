@@ -106,6 +106,12 @@ describe('dashboard history pagination in Chromium', () => {
     const destination = sessionHistoryRedirect('/session-history/s-0001');
     expect(destination).toBeDefined();
     await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ json: { ok: true, messages: [] } }));
+    await page.route('**/api/im-user-bridge/status?*', route => route.fulfill({ json: {
+      ok: true, available: true, bridges: [{
+        pluginId: 'fixture-bridge', displayName: 'Fixture', platform: 'lark', ready: true, authenticated: true, capabilities: ['send'],
+      }],
+      sessionContext: { supported: true, platform: 'lark', scope: 'chat', chatType: 'group', canSend: true },
+    } }));
     await page.route('**/api/sessions/s-0001/private-guidance', route => {
       guidanceRequests.push(route.request().postDataJSON().op);
       return route.fulfill({ json: emptyGuidance });
@@ -116,7 +122,9 @@ describe('dashboard history pagination in Chromium', () => {
     expect(guidanceRequests).toEqual([]);
     await page.goto(`http://pagination.test/?operator${destination!.slice(1)}`);
     const composer = page.locator('#history-assistant-input');
+    await page.getByTestId('mode-assistant').waitFor();
     await composer.waitFor();
+    expect(await page.getByTestId('mode-assistant').getAttribute('aria-selected')).toBe('true');
     await expect.poll(() => guidanceRequests[0]).toBe('open');
     expect(await page.locator('#drawer[open]').count()).toBe(0);
     if (process.env.BOTMUX_SESSION_HISTORY_SCREENSHOT) {

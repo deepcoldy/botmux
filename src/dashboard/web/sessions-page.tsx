@@ -2681,6 +2681,7 @@ export function SessionsPage(): React.JSX.Element {
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
   const [historyLinkId, setHistoryLinkId] = useState<string | null>(() => hashQueryParam('history'));
+  const [assistantLinkId, setAssistantLinkId] = useState<string | null>(null);
   const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
   const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
@@ -2702,6 +2703,7 @@ export function SessionsPage(): React.JSX.Element {
   } = useSessionHistoryState();
   const closeHistoryModal = useCallback(() => {
     resetHistoryModal();
+    setAssistantLinkId(null);
     clearHashQueryParam('history');
   }, [resetHistoryModal]);
   const [historyBridge, setHistoryBridge] = useState<{
@@ -2844,6 +2846,7 @@ export function SessionsPage(): React.JSX.Element {
       setSessionLink(null);
       if (historyLinkId) {
         openHistoryModal(linkedRow);
+        setAssistantLinkId(historyLinkId);
         setHistoryLinkId(null);
       }
       return;
@@ -2881,6 +2884,7 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const isAssistantLink = historyState !== null && assistantLinkId === historyState.sessionId;
   const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
     ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
@@ -3772,6 +3776,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            preferAssistant={isAssistantLink && Boolean(assistantSession && historyRow?.status !== 'closed')}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}

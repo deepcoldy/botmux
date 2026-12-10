@@ -430,6 +430,33 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.liveMessages().map(card => card.messageId)).toContain(joinCard!.messageId);
   });
 
+  it('marks an unfinished join card incomplete only on exit of its current worker', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_opening';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    const predecessor = createFakeWorker();
+    ds.worker = predecessor as any;
+    setupWorkerHandlers(ds, predecessor as any, undefined, 1);
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    ds.workerGeneration = 2;
+    ds.session.workerGeneration = 2;
+    setupWorkerHandlers(ds, worker as any, undefined, 2);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+    publishGroupJoinStatus(ds, turnId);
+    await flush();
+    expect(sim.liveMessages()).toHaveLength(1);
+    predecessor.emit('exit', 1, null);
+    await flush();
+    expect(sim.patches).toHaveLength(0);
+    worker.emit('exit', 1, null);
+    await flush();
+    expect(sim.patches).toEqual([{ messageId: sim.liveMessages()[0].messageId, content: expect.stringMatching(/未完成|Incomplete/) }]);
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(sim.patches).toHaveLength(1);
+  });
+
   it('reuses one per-turn uuid and card_nonce across postTurnStartingCard and 3 screen_update retries under HTTP 500 code=2200, reconciles stale body via PATCH, and rotates/recalls on next turn', async () => {
     const ds = makeDs({ scope: 'thread' });
     const worker = createFakeWorker();

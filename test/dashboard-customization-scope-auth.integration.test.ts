@@ -196,7 +196,9 @@ it('sends a signed-out session link through the existing platform login and retu
 
 it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
   const path = '/api/sessions/test-guidance/private-guidance';
+  const media = '/api/sessions/test-guidance/media/duty-image-fixture/0';
   const received: unknown[] = [];
+  const mediaRequests: string[] = [];
   const daemon = createServer(async (request, response) => {
     if (request.url === '/api/events') {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -210,6 +212,9 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
       received.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.end('{"ok":true}');
+    } else if (request.url?.startsWith(media)) {
+      mediaRequests.push(request.url);
       response.end('{"ok":true}');
     } else {
       response.end('{"schedules":[]}');
@@ -229,9 +234,11 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     const history = '/api/sessions/test-guidance/history';
     expect((await send(base, 'GET', caps, manager)).body.capabilities.canAppendPrivateHistory).toBe(true);
     expect((await send(base, 'GET', history, manager)).status).toBe(200);
+    expect((await send(base, 'GET', `${media}?historyOnly=0`, manager)).status).toBe(200);
     expect((await send(base, 'GET', '/api/sessions/test-guidance/turns', manager)).status).toBe(401);
     const input = { op: 'append', text: 'test' };
-    expect((await send(base, 'POST', path, headers, { ...input, coManager: { unionId: 'on_other' } })).status).toBe(200);
+    expect((await send(base, 'POST', path, headers, { op: 'open', historyOnly: false })).status).toBe(200);
+    expect((await send(base, 'POST', path, headers, { ...input, historyOnly: false, coManager: { unionId: 'on_other' } })).status).toBe(200);
     expect((await send(base, 'POST', path, headers, { ...input, allowPublish: true })).status).toBe(403);
     for (const op of ['guide', 'publish-answer', 'ask', 'publish', 'inspect']) {
       expect((await send(base, 'POST', path, headers, { op })).status).toBe(403);
@@ -240,9 +247,18 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     const viewer = { cookie, 'x-botmux-role': 'guest', 'x-botmux-actor': 'on_reader' };
     expect((await send(base, 'GET', caps, viewer)).body.capabilities.canAppendPrivateHistory).not.toBe(true);
     expect((await send(base, 'GET', history, viewer)).status).toBe(401);
+    expect((await send(base, 'GET', media, viewer)).status).toBe(401);
     expect((await send(base, 'POST', path, { ...viewer, origin: base, 'x-botmux-csrf': await csrfFor(base, viewer) }, input)).status).toBe(403);
     expect((await send(base, 'POST', path, {}, { op: 'append' })).status).toBe(401);
-    expect(received).toEqual([{ ...input, coManager: { unionId: 'on_manager' } }]);
+    const admin = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
+    const adminHeaders = { ...admin, origin: base, 'x-botmux-csrf': await csrfFor(base, admin) };
+    expect((await send(base, 'POST', path, adminHeaders, { op: 'open', historyOnly: true })).status).toBe(200);
+    expect(received).toEqual([
+      { op: 'open', historyOnly: true, coManager: { unionId: 'on_manager' } },
+      { ...input, historyOnly: true, coManager: { unionId: 'on_manager' } },
+      { op: 'open' },
+    ]);
+    expect(mediaRequests).toEqual([`${media}?historyOnly=1`]);
   } finally {
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));
