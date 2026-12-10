@@ -81,7 +81,6 @@ These variables (including the app secret) are used only by the Dashboard proces
 | `STUCK_DETECTOR_ENABLED` | On | When an input hasn't finished a turn for a while, checks whether the CLI is stuck on a Codex hook-review screen and warns you if so. Set `false` to disable |
 | `STUCK_DETECTOR_TIMEOUT_MS` | `45000` | How long (ms) after an input the check above runs |
 | `BOTMUX_SCHEDULE_TIMEZONE` | Unset: the timezone chosen on the page, else the host timezone | Timezone for [scheduled tasks](/en/schedule), e.g. `Asia/Shanghai`. Takes priority over the timezone chosen on the Global Settings page; invalid names are ignored |
-| `BOTMUX_BOT_LOOP_LIMIT` | `6` | Bot-loop guard limit: in one topic, how many bot messages mentioning the same bot are handled within 30 minutes since the last human message. Extra ones are dropped, with one notice posted in the topic. Raise it for heavy multi-bot collaboration. Must be an integer from `1` to `1000`; invalid values use the default |
 | `BOTMUX_RECOVERY_FORK_BATCH` | `5` | When botmux restarts and recovers sessions, how many it relaunches per batch, so they don't all start at once and swamp the machine. Minimum `1` |
 | `BOTMUX_RECOVERY_FORK_DELAY_MS` | `250` | Pause (ms) between recovery batches. Minimum `0` |
 | `BOTMUX_WORKTREE_SLUG_AI_ENABLED` | Off | Set `true` to name new worktree branches with AI. See "Name worktrees with AI" below |

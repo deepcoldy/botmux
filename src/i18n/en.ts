@@ -527,9 +527,6 @@ export const messages: Record<string, string> = {
   // Granted-user command restriction (when restrictGrantCommands is on)
   'cmd.grant_restricted': '⚠️ This grant only allows plain conversation — commands like {cmd} are not permitted. Ask the owner to lift the restriction.',
 
-  // In-topic notice when the bot-loop breaker drops a message (once per window)
-  'bot_loop.dropped_notice': '⚠️ More than {limit} bot messages mentioned me in this topic within {minutes} minutes. To stop bots from looping, further bot messages are ignored for now. A message from a human in this topic resumes handling.',
-
   // /grant, /revoke command replies
   'cmd.grant.owner_only': 'Only a bot admin can use /grant.',
   'cmd.grant.usage': 'Usage: @bot /grant @someone [N] (let them talk to me in this chat — you can @ several people/bots at once; with a number, grants an N-message quota) | @bot /grant (let every member of this chat talk). Talk-only; sensitive ops stay governed by allowedUsers.',
