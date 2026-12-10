@@ -232,7 +232,7 @@ function platformError(status: number, payload: unknown): HostedEnrollmentError 
       normalizedCode === 'hosted_edge_disabled'
         ? '中心化平台尚未启用 Hosted Edge，请联系平台管理员开启后重试'
         : normalizedCode === 'tsp_identity_not_registered'
-          ? '平台尚未登记该应用的 TSP 身份，请完成身份登记后重试'
+          ? '平台尚未登记该应用的无密钥认证身份，请完成身份登记后重试'
           : normalizedCode === 'store_unavailable'
             ? '平台存储暂不可用，请稍后重试'
             : '平台拒绝了本次托管接入，请重新获取一次性接入码',
