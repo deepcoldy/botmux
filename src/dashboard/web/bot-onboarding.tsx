@@ -146,6 +146,8 @@ type OnboardingFormState = {
   dirMode: 'fixed' | 'card';
   workingDir: string;
   model: string;
+  /** True only while `model` was auto-seeded for a TTADK selection (never for manual or cloned values). */
+  modelAutoDefault?: boolean;
   autoAvoidApproval: boolean;
 };
 
@@ -360,15 +362,26 @@ function syncModelForCli(
   const option = cliState.options.find(item => item.id === cliId);
   const isTtadk = option?.gateway === 'ttadk';
   const acceptsModel = isTtadk && option?.acceptsModel !== false;
+  const ownsAutoDefault = form.modelAutoDefault === true;
+  const cliChanged = form.cliId !== cliId;
   let model = form.model;
+  let modelAutoDefault = form.modelAutoDefault;
   if (isTtadk && !acceptsModel) {
     model = '';
-  } else if (acceptsModel && !model.trim()) {
-    model = cliState.ttadkModelDefault;
-  } else if (!acceptsModel && model.trim() === cliState.ttadkModelDefault) {
+    modelAutoDefault = undefined;
+  } else if (acceptsModel) {
+    if (!model.trim() || (ownsAutoDefault && cliChanged)) {
+      model = cliState.ttadkModelDefault;
+      modelAutoDefault = true;
+    }
+  } else if (ownsAutoDefault) {
     model = '';
+    modelAutoDefault = undefined;
   }
-  return { ...form, cliId, model };
+  const next: OnboardingFormState = { ...form, cliId, model };
+  if (modelAutoDefault) next.modelAutoDefault = true;
+  else delete next.modelAutoDefault;
+  return next;
 }
 
 function normalizeFormForOptions(
@@ -422,13 +435,15 @@ export function applyCloneDefaults(
   defaults: CloneSourceDefaults | undefined,
 ): OnboardingFormState {
   if (!defaults) return form;
-  return {
+  const next: OnboardingFormState = {
     ...form,
     ...(defaults.cliId ? { cliId: defaults.cliId } : {}),
     ...(defaults.workingDir ? { workingDir: defaults.workingDir } : {}),
     ...(defaults.dirMode ? { dirMode: defaults.dirMode } : {}),
     ...(defaults.model ? { model: defaults.model } : {}),
   };
+  if (defaults.model) delete next.modelAutoDefault;
+  return next;
 }
 
 /**
@@ -860,10 +875,6 @@ function OnboardingForm(props: {
   formRef.current = props.form;
   const onFormChangeRef = useRef(props.onFormChange);
   onFormChangeRef.current = props.onFormChange;
-  const ttadkAutoDefaultRef = useRef(
-    selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel !== false
-      && (!props.form.model.trim() || props.form.model.trim() === props.cliState.ttadkModelDefault),
-  );
   // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<{
     models: string[];
@@ -876,23 +887,23 @@ function OnboardingForm(props: {
   useEffect(() => {
     setDetectedModels(null);
     const isTtadkWithModel = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel !== false;
-    ttadkAutoDefaultRef.current = isTtadkWithModel
-      && (!formRef.current.model.trim() || formRef.current.model.trim() === props.cliState.ttadkModelDefault);
     if (modelDisabled) return;
     // stale 标志防卸载/竞态：cliId 快速切换时旧响应不得覆盖新 CLI 的候选。
     let stale = false;
     fetchDetectedModels(cliId).then(result => {
       if (stale) return;
       setDetectedModels(result);
-      if (isTtadkWithModel && result?.source === 'live' && result.defaultModel && ttadkAutoDefaultRef.current) {
+      if (isTtadkWithModel && result?.source === 'live' && result.defaultModel) {
         const latest = formRef.current;
-        if (latest.cliId === cliId && (!latest.model.trim() || latest.model.trim() === props.cliState.ttadkModelDefault)) {
-          onFormChangeRef.current({ ...latest, model: result.defaultModel });
+        if (latest.cliId === cliId && latest.modelAutoDefault === true) {
+          const updated: OnboardingFormState = { ...latest, model: result.defaultModel, modelAutoDefault: true };
+          formRef.current = updated;
+          onFormChangeRef.current(updated);
         }
       }
     });
     return () => { stale = true; };
-  }, [cliId, modelDisabled, selectedCli?.gateway, selectedCli?.acceptsModel, props.cliState.ttadkModelDefault]);
+  }, [cliId, modelDisabled, selectedCli?.gateway, selectedCli?.acceptsModel]);
   const modelCandidates = mergeModelCandidates(
     modelSuggestionsForOption(selectedCli, props.cliState),
     detectedModels?.models ?? null,
@@ -1126,8 +1137,10 @@ function OnboardingForm(props: {
             key={props.form.cliId}
             value={props.form.model}
             onChange={model => {
-              ttadkAutoDefaultRef.current = false;
-              props.onFormChange({ ...props.form, model });
+              const nextForm: OnboardingFormState = { ...props.form, model };
+              delete nextForm.modelAutoDefault;
+              formRef.current = nextForm;
+              props.onFormChange(nextForm);
             }}
             options={modelCandidates}
             modelLabels={catalogModelLabels(modelCandidates, detectedModels?.modelCapabilities, props.form.cliId)}

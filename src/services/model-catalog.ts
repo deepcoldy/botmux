@@ -56,8 +56,9 @@ export interface DetectModelsOptions {
   readonly now?: () => number;
   /** 适配器工厂注入，默认 createCliAdapterSync。 */
   readonly adapterFactory?: (cliId: CliId, pathOverride?: string) => CliAdapter | Promise<CliAdapter>;
-  /** Optional shell-free capability preflight. Returning false must prevent both
-   * adapter construction and executable resolution (Dashboard HTTP probes). */
+  /** Optional shell-free native-adapter capability preflight (skipped by gateway
+   * probes such as TTADK / Aiden that do not construct the underlying adapter).
+   * Returning false prevents adapter construction and executable resolution. */
   readonly supportsModelDiscovery?: (cliId: CliId) => boolean;
   /** Aiden AIPROXY 探测器注入，默认调用 `aiden x models --codex --json`。 */
   readonly aidenCodexDetector?: (env?: NodeJS.ProcessEnv) => Promise<readonly string[] | null>;
@@ -80,7 +81,8 @@ export interface DetectModelsOptions {
   readonly isolatedProbeEnv?: boolean;
   /** Trusted executable selected from the target Bot's persisted native runtime. */
   readonly runtimeExecutable?: string;
-  /** Return static or deployment-provided metadata without invoking a host CLI. */
+  /** Fail-closed launch-shape veto: return static or deployment-provided
+   * metadata without invoking any host CLI or gateway probe. */
   readonly skipRuntimeProbe?: boolean;
   /** Command resolver injection for deterministic cache-identity tests. */
   readonly resolveExecutable?: (command: string) => string | Promise<string>;
@@ -206,6 +208,7 @@ async function detectModelCatalogWith(
   inFlight: Map<string, Promise<DetectedModelCatalog | null>>,
 ): Promise<DetectedModelCatalog | null> {
   const now = opts?.now ?? (() => Date.now());
+  if (opts?.skipRuntimeProbe) return null;
   const factory = opts?.adapterFactory
     ?? ((cliId: CliId, pathOverride?: string) => createCliAdapterSync(cliId, pathOverride));
   try {

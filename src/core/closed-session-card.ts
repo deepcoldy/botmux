@@ -6,6 +6,7 @@ import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
 import { decorateResumeForWrapper } from '../setup/cli-selection.js';
+import { ttadkSupportsDefaultModelForWrapperSync } from '../services/ttadk-model-catalog.js';
 import { decorateResumeForCliLaunchMode } from './cli-launch-mode.js';
 import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { buildSessionClosedCard } from '../im/lark/card-builder.js';
@@ -103,18 +104,29 @@ export function buildClosedSessionCard(
         sessionId: closedSessionId,
         cliSessionId: session.cliSessionId,
       }) ?? null;
-      // ttadk 网关：resume 命令必须带 `-m <model> --skip-check`（模型取 bot.model），
-      // 否则用户复制粘贴这条命令会卡在 ttadk 的交互式选模型菜单（CoCo 不带 -m）。
+      // ttadk 网关：resume 命令必须带 `[-m <model>|--default-model] --skip-check`
+      // （有显式模型走 `-m`，未设模型且宿主 ttadk 支持时走 `--default-model`，否则回退 `-m`），
+      // 以免用户复制粘贴这条命令卡在 ttadk 的交互式选模型菜单（CoCo 不带模型参数）。
       if (!raw) return null;
+      const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
+      const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
+      const configuredEnvUnset = live?.initConfig?.envUnset ?? botCfg.envUnset;
+      const resumeProbeEnv = configuredEnv || configuredEnvUnset?.length
+        ? (() => {
+            const env: NodeJS.ProcessEnv = { ...process.env };
+            for (const key of configuredEnvUnset ?? []) delete env[key];
+            if (configuredEnv) Object.assign(env, configuredEnv);
+            return env;
+          })()
+        : undefined;
+      const ttadkUseDefaultModelFlag = ttadkSupportsDefaultModelForWrapperSync(frozenWrapper, frozenModel, resumeProbeEnv);
       const decorated = frozenLaunchMode
         ? decorateResumeForCliLaunchMode(raw, frozenLaunchMode)
         : frozenWrapper
-          ? decorateResumeForWrapper(raw, frozenWrapper, { ttadkModel: frozenModel })
+          ? decorateResumeForWrapper(raw, frozenWrapper, { ttadkModel: frozenModel, ttadkUseDefaultModelFlag })
           : frozenPath
           ? replaceResumeExecutable(raw, frozenPath)
           : raw;
-      const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
-      const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
       const localAtomcodeHome = closedCliId === 'atomcode'
         ? atomcodeLocalResumeHomeForSession({
             larkAppId,

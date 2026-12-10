@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localCliCommandForSession, localTerminalCapable, terminalLaunchArgs } from '../src/core/local-terminal-opener.js';
+import { resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 
@@ -424,6 +425,61 @@ describe.skipIf(process.platform !== 'linux')('localTerminalCapable (linux)', ()
       clearGuiEnv();
       vi.stubEnv(key, key.endsWith('TERMINAL') ? 'kitty' : ':0');
       expect(localTerminalCapable()).toBe(true);
+    }
+  });
+});
+
+describe('localCliCommandForSession TTADK --default-model', () => {
+  afterEach(resetTtadkDefaultModelSupportCache);
+
+  it('uses --default-model for both resume and fresh launch when model is unset and ttadk supports it', () => {
+    const modernDir = mkdtempSync(join(tmpdir(), 'local-open-ttadk-modern-'));
+    const legacyDir = mkdtempSync(join(tmpdir(), 'local-open-ttadk-legacy-'));
+    try {
+      const modernTtadk = join(modernDir, 'ttadk');
+      writeFileSync(modernTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  --default-model  Use default model"\n');
+      chmodSync(modernTtadk, 0o755);
+      const legacyTtadk = join(legacyDir, 'ttadk');
+      writeFileSync(legacyTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  -m, --model <model>"\n');
+      chmodSync(legacyTtadk, 0o755);
+
+      const modernResume = localCliCommandForSession(session({
+        session: { ...session().session, wrapperCli: `${modernTtadk} codex` },
+      }));
+      expect(modernResume.ok).toBe(true);
+      if (!modernResume.ok) throw new Error(modernResume.error);
+      expect(modernResume.mode).toBe('resume');
+      expect(modernResume.command).toContain(`${modernTtadk} codex --default-model --skip-check resume codex-native-session`);
+      expect(modernResume.command).not.toContain('-m glm-5.1');
+
+      const modernFresh = localCliCommandForSession(session({
+        session: { ...session().session, cliSessionId: undefined, wrapperCli: `${modernTtadk} codex` },
+      }));
+      expect(modernFresh.ok).toBe(true);
+      if (!modernFresh.ok) throw new Error(modernFresh.error);
+      expect(modernFresh.mode).toBe('launch');
+      expect(modernFresh.command).toContain(`'${modernTtadk}' 'codex' '--default-model' '--skip-check'`);
+      expect(modernFresh.command).not.toContain('glm-5.1');
+
+      const legacyResume = localCliCommandForSession(session({
+        session: { ...session().session, wrapperCli: `${legacyTtadk} codex` },
+      }));
+      expect(legacyResume.ok).toBe(true);
+      if (!legacyResume.ok) throw new Error(legacyResume.error);
+      expect(legacyResume.command).toContain(`${legacyTtadk} codex -m glm-5.1 --skip-check resume codex-native-session`);
+      expect(legacyResume.command).not.toContain('--default-model');
+
+      const explicitResume = localCliCommandForSession(session({
+        session: { ...session().session, wrapperCli: `${modernTtadk} codex` },
+        initConfig: { cliId: 'codex', model: 'gateway-explicit' } as DaemonSession['initConfig'],
+      }));
+      expect(explicitResume.ok).toBe(true);
+      if (!explicitResume.ok) throw new Error(explicitResume.error);
+      expect(explicitResume.command).toContain(`${modernTtadk} codex -m gateway-explicit --skip-check resume codex-native-session`);
+      expect(explicitResume.command).not.toContain('--default-model');
+    } finally {
+      rmSync(modernDir, { recursive: true, force: true });
+      rmSync(legacyDir, { recursive: true, force: true });
     }
   });
 });

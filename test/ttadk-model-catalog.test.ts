@@ -1,9 +1,17 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCodexLaunchReasoningCatalogLoader } from '../src/services/codex-service-tier-catalog.js';
+import { resolveCodexLaunchReasoningEffort } from '../src/services/codex-reasoning-effort.js';
 import {
   detectTtadkSupportsDefaultModel,
+  detectTtadkSupportsDefaultModelSync,
+  loadTtadkCodexReasoningCatalog,
   parseTtadkCodeHelpSupportsDefaultModel,
   parseTtadkModelsJson,
   resetTtadkDefaultModelSupportCache,
+  ttadkSupportsDefaultModelForWrapperSync,
   ttadkToolForWrapper,
 } from '../src/services/ttadk-model-catalog.js';
 
@@ -95,5 +103,87 @@ describe('parseTtadkCodeHelpSupportsDefaultModel & detectTtadkSupportsDefaultMod
 
     const failRunner = vi.fn(async () => { throw new Error('ENOENT'); });
     expect(await detectTtadkSupportsDefaultModel('/opt/missing/ttadk', undefined, failRunner)).toBe(false);
+  });
+
+  it('shares cache between sync and async probes and skips sync probes when model is set or unsupported', async () => {
+    const syncRunner = vi.fn(() => 'Usage: ttadk code\n  --default-model  Use default model');
+    expect(detectTtadkSupportsDefaultModelSync('/opt/shared/ttadk', undefined, syncRunner)).toBe(true);
+    const asyncRunner = vi.fn(async () => 'should not be called');
+    expect(await detectTtadkSupportsDefaultModel('/opt/shared/ttadk', undefined, asyncRunner)).toBe(true);
+    expect(syncRunner).toHaveBeenCalledTimes(1);
+    expect(asyncRunner).not.toHaveBeenCalled();
+
+    expect(ttadkSupportsDefaultModelForWrapperSync('ttadk coco', undefined)).toBe(false);
+    expect(ttadkSupportsDefaultModelForWrapperSync('ttadk codex', 'explicit-model')).toBe(false);
+    expect(ttadkSupportsDefaultModelForWrapperSync('aiden codex', undefined)).toBe(false);
+  });
+});
+
+describe('TTADK Codex launch reasoning catalog alignment', () => {
+  it('loads the TTADK catalog for worker launch validation so advertised efforts survive launch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ttadk-launch-reasoning-'));
+    try {
+      const fakeTtadk = join(dir, 'ttadk');
+      writeFileSync(fakeTtadk, `#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf '%s\\n' '{"defaultModel":"gateway/new-model","models":[{"id":"gateway/new-model","displayName":"New Gateway Model","supportedReasoningLevels":["high","max"]}]}'
+  exit 0
+fi
+exit 1
+`);
+      chmodSync(fakeTtadk, 0o755);
+
+      const loaded = await loadTtadkCodexReasoningCatalog({
+        wrapperCli: 'ttadk codex',
+        env: { PATH: dir },
+        bin: fakeTtadk,
+      });
+      expect(loaded).toEqual([
+        { slug: 'gateway/new-model', displayName: 'New Gateway Model', serviceTiers: [], reasoningEfforts: ['high', 'max'] },
+      ]);
+
+      const loadCatalog = createCodexLaunchReasoningCatalogLoader({
+        cliId: 'codex',
+        cliBin: '/nonexistent/codex',
+        env: { PATH: dir },
+        wrapperCli: 'ttadk codex',
+        model: 'gateway/new-model',
+      });
+      expect(loadCatalog).not.toBeNull();
+
+      expect(await resolveCodexLaunchReasoningEffort({
+        cliId: 'codex',
+        model: 'gateway/new-model',
+        effort: 'max',
+        loadCatalog,
+      })).toEqual({ effort: 'max' });
+
+      expect(await resolveCodexLaunchReasoningEffort({
+        cliId: 'codex',
+        model: 'gateway/new-model',
+        effort: 'ultra',
+        loadCatalog,
+      })).toEqual({
+        dropped: { effort: 'ultra', supported: ['high', 'max'], catalog: true },
+      });
+
+      // Profiles and remote backends keep null loader.
+      expect(createCodexLaunchReasoningCatalogLoader({
+        cliId: 'codex',
+        cliBin: '/nonexistent/codex',
+        env: { PATH: dir },
+        wrapperCli: 'ttadk codex',
+        codexProfile: 'work',
+      })).toBeNull();
+      expect(createCodexLaunchReasoningCatalogLoader({
+        cliId: 'codex',
+        cliBin: '/nonexistent/codex',
+        env: { PATH: dir },
+        wrapperCli: 'ttadk codex',
+        remoteBackend: true,
+      })).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

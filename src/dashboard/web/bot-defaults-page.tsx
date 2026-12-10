@@ -5093,7 +5093,7 @@ export function BotAgentSection(props: {
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
     setSkillValue(skillInjectionResolved(bot));
-    ttadkAutoDefaultRef.current = false;
+    ttadkAutoDefaultRef.current = null;
   }, [
     bot.agentSelectionKey,
     bot.cliId,
@@ -5134,11 +5134,12 @@ export function BotAgentSection(props: {
   // response resolves first); every probe captures its generation and its
   // .then/.finally only apply while it is still current.
   const catalogGenerationRef = useRef(0);
-  // True only while `model` holds the static TTADK placeholder auto-filled by
-  // updateCli so live `defaultModel` can replace it without touching user edits.
-  const ttadkAutoDefaultRef = useRef(false);
+  // Holds the exact value currently auto-filled for a TTADK selection (first the
+  // static placeholder, then any live defaultModel that replaced it), or null
+  // for saved/manual edits so switching CLIs can clean up or re-seed safely.
+  const ttadkAutoDefaultRef = useRef<string | null>(null);
   const updateModel = (next: string) => {
-    ttadkAutoDefaultRef.current = false;
+    ttadkAutoDefaultRef.current = null;
     setModel(next);
   };
   useEffect(() => {
@@ -5173,10 +5174,15 @@ export function BotAgentSection(props: {
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
+          const expectedAuto = ttadkAutoDefaultRef.current;
           if (option?.gateway === 'ttadk' && option.acceptsModel !== false
-            && result?.source === 'live' && result.defaultModel && ttadkAutoDefaultRef.current) {
+            && result?.source === 'live' && result.defaultModel && expectedAuto !== null) {
             const liveDefault = result.defaultModel;
-            setModel(current => (!current.trim() || current.trim() === cliState.ttadkModelDefault) ? liveDefault : current);
+            setModel(current => {
+              if (current.trim() !== expectedAuto.trim()) return current;
+              ttadkAutoDefaultRef.current = liveDefault;
+              return liveDefault;
+            });
           }
           // Resolve only from the response for this exact runtime, not from
           // the previous CLI's catalog while a replacement probe is loading.
@@ -5258,19 +5264,28 @@ export function BotAgentSection(props: {
     const nextOption = selectedCliOption(cliState.options, nextKey);
     const isTtadk = nextOption?.gateway === 'ttadk';
     const acceptsModel = isTtadk && nextOption.acceptsModel !== false;
+    const autoValue = ttadkAutoDefaultRef.current;
+    const cliChanged = nextKey !== previousKey;
     if (isTtadk && !acceptsModel) {
-      ttadkAutoDefaultRef.current = false;
+      ttadkAutoDefaultRef.current = null;
       setModel('');
     } else if (acceptsModel) {
       setModel(current => {
-        if (current.trim()) return current;
-        ttadkAutoDefaultRef.current = true;
-        return cliState.ttadkModelDefault;
+        const trimmed = current.trim();
+        const ownsAuto = autoValue !== null && trimmed === autoValue.trim();
+        if (!trimmed || (ownsAuto && cliChanged)) {
+          ttadkAutoDefaultRef.current = cliState.ttadkModelDefault;
+          return cliState.ttadkModelDefault;
+        }
+        return current;
       });
     } else {
-      const wasAuto = ttadkAutoDefaultRef.current;
-      ttadkAutoDefaultRef.current = false;
-      setModel(current => (wasAuto || current.trim() === cliState.ttadkModelDefault) ? '' : current);
+      ttadkAutoDefaultRef.current = null;
+      setModel(current => {
+        const trimmed = current.trim();
+        const ownsAuto = autoValue !== null && trimmed === autoValue.trim();
+        return (ownsAuto || trimmed === cliState.ttadkModelDefault) ? '' : current;
+      });
     }
     if (!isBackendVariantCliId(selectedAgentCliId(nextKey))) {
       setModelBackendVariant('');

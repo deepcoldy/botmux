@@ -12,6 +12,7 @@ import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { buildWrappedLaunch, decorateResumeForWrapper, parseWrapperCli } from '../setup/cli-selection.js';
+import { ttadkSupportsDefaultModelForWrapperSync } from '../services/ttadk-model-catalog.js';
 import { buildForgeTraexLaunch, decorateResumeForCliLaunchMode, type CliLaunchMode } from './cli-launch-mode.js';
 import { stripPm2GracefulExitMarker } from '../pm2-graceful-exit.js';
 
@@ -128,9 +129,14 @@ function commandForForgeLaunch(args: ReadonlyArray<string>): { command: string; 
   return { command: shellJoin([launch.bin, ...launch.args]), executable: launch.bin };
 }
 
-function commandForWrapperLaunch(wrapperCli: string, args: ReadonlyArray<string>, model?: string): { command: string; executable: string } {
+function commandForWrapperLaunch(
+  wrapperCli: string,
+  args: ReadonlyArray<string>,
+  model?: string,
+  ttadkUseDefaultModelFlag = false,
+): { command: string; executable: string } {
   const tokens = parseWrapperCli(wrapperCli);
-  const launch = buildWrappedLaunch(wrapperCli, args, (bin) => bin, { ttadkModel: model });
+  const launch = buildWrappedLaunch(wrapperCli, args, (bin) => bin, { ttadkModel: model, ttadkUseDefaultModelFlag });
   return {
     command: shellJoin([launch.bin, ...launch.args]),
     executable: tokens[0] ?? launch.bin,
@@ -225,11 +231,20 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   }
 
   const finalizeCommand = (command: string) => `${cd} && ${withResumeCommandEnv(`exec ${command}`, resumeEnv, resumeEnvUnset)}`;
+  const ttadkProbeEnv = cfg.env || cfg.envUnset?.length
+    ? (() => {
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        for (const key of cfg.envUnset ?? []) delete env[key];
+        if (cfg.env) Object.assign(env, cfg.env);
+        return env;
+      })()
+    : undefined;
+  const ttadkUseDefaultModelFlag = ttadkSupportsDefaultModelForWrapperSync(cfg.wrapperCli, cfg.model, ttadkProbeEnv);
 
   if (rawResume) {
     const decorated = cfg.cliLaunchMode
       ? decorateResumeForCliLaunchMode(rawResume, cfg.cliLaunchMode)
-      : decorateResumeForWrapper(rawResume, cfg.wrapperCli, { ttadkModel: cfg.model });
+      : decorateResumeForWrapper(rawResume, cfg.wrapperCli, { ttadkModel: cfg.model, ttadkUseDefaultModelFlag });
     if (cfg.cliLaunchMode === 'forge-traex') {
       if (!onPath('forge')) {
         return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable: 'forge' };
@@ -259,7 +274,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   }
 
   if (cfg.wrapperCli?.trim()) {
-    const { command, executable } = commandForWrapperLaunch(cfg.wrapperCli, [], cfg.model);
+    const { command, executable } = commandForWrapperLaunch(cfg.wrapperCli, [], cfg.model, ttadkUseDefaultModelFlag);
     if (!executable || !onPath(executable)) {
       return { ok: false, error: 'cli_unavailable', cliId: cfg.cliId, executable };
     }

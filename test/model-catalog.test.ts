@@ -797,6 +797,16 @@ describe('buildModelChoicesResponse（端点 200 响应体构造）', () => {
     expect(body.detectedAt).toBe(7_000);
   });
 
+  it('skipRuntimeProbe=true 时对 TTADK 网关项 fail-closed，不执行外部探测', async () => {
+    const catalog = createModelCatalog();
+    const ttadkModelsDetector = vi.fn(async () => ({ models: ['ambient-host'] }));
+    expect(await catalog.detectModels('ttadk-x-codex', {
+      skipRuntimeProbe: true,
+      ttadkModelsDetector,
+    })).toBeNull();
+    expect(ttadkModelsDetector).not.toHaveBeenCalled();
+  });
+
   it('live 非空：只使用 live 权威目录，source=live，detectedAt 取注入时钟', async () => {
     // 用注入 factory 避免真实 shell out；key 取 mtr（本文件其它用例不在模块级
     // 单例上碰它，故单例缓存残留不影响其它断言）。

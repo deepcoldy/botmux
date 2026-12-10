@@ -591,7 +591,7 @@ import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPu
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
 import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation, type CodexModelPinApplied } from './services/codex-model-selection.js';
-import { loadCodexServiceTierCatalog, validateCodexServiceTier } from './services/codex-service-tier-catalog.js';
+import { createCodexLaunchReasoningCatalogLoader, validateCodexServiceTier } from './services/codex-service-tier-catalog.js';
 import { WORKER_IPC_HANDLER_READY_EVENT } from './worker-ipc-preload.js';
 import { probeTraexHookTrustSupport, traexRejectedArgument } from './adapters/cli/traex-version.js';
 import { isTraexProcess, resolveTraexOwnershipPid, scheduleTraexLeafPidResolve } from './core/traex-leaf-pid.js';
@@ -2139,11 +2139,19 @@ async function codexLaunchReasoningEffort(
     model: cfg.model,
     effort: cfg.reasoningEffort,
     requireCatalog: Boolean(customWrapper),
-    // Profiles, remote backends and registered gateway integrations keep
-    // their existing policies. A custom launcher supplies its own catalogue.
-    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
-      ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
+    // Profiles, remote backends and non-TTADK registered gateway integrations
+    // keep their existing policies. TTADK Codex and custom launchers supply
+    // their own catalogue so advertised levels pass launch validation too.
+    loadCatalog: createCodexLaunchReasoningCatalogLoader({
+      cliId: cfg.cliId,
+      cliBin,
+      env,
+      wrapperCli: cfg.wrapperCli,
+      model: cfg.model,
+      codexProfile: cfg.codexProfile,
+      remoteBackend: isRemoteBackendType(cfg.backendType),
+      resolveWrapperBin: locateOnEffectiveChildPath,
+    }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';

@@ -164,6 +164,7 @@ import {
 } from '../services/remote-runner-model-options.js';
 import { isCodexServiceTier, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { catalogExecutableIdentity, loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
+import { loadTtadkCodexReasoningCatalog, ttadkToolForWrapper } from '../services/ttadk-model-catalog.js';
 import { botOneShotProbeEnv, sessionNetworkPolicyEnvView } from './session-env-resolve.js';
 import { resolvePairedBackendId } from './remote-cli-ids.js';
 import {
@@ -15599,19 +15600,29 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     ? await detectModelCapabilitiesViaExec(probeResult.availability.resolvedPath ?? preflight.runtime?.executable ?? preflight.legacyPath ?? 'traex', preflight.env)
     : null;
   // Codex: the Dashboard offers levels from this runtime's live catalogue
-  // (`codex debug models`), so the save judges the pair against the same
-  // catalogue. Custom launchers are probed through their actual command;
-  // profiles, registered gateways and unresolved runtimes retain their policies.
+  // (`codex debug models`, or `ttadk models -t codex -f json` for TTADK Codex),
+  // so the save judges the pair against the same catalogue. Custom launchers
+  // are probed through their actual command; profiles, other registered
+  // gateways and unresolved runtimes retain their policies.
   const preflightProfile = profilePresent
     ? requestedProfile
     : typeof preflightEntry.codexProfile === 'string' && preflightEntry.codexProfile.trim() ? preflightEntry.codexProfile : undefined;
   const customWrapperCatalog = preflight.selection.wrapperCli
     && selectionKeyForBot(preflight.selection.cliId, preflight.selection.wrapperCli) === preflight.selection.cliId
     && !preflight.runtime && !preflightEntry.readIsolation && preflightEntry.codexAuthSync !== 'isolated';
+  const preflightTtadkTool = ttadkToolForWrapper(preflight.selection.wrapperCli);
   const preflightCodexCatalog = isCodexReasoningCliId(preflight.selection.cliId) && preflightEffort
-    && (!preflight.selection.wrapperCli || customWrapperCatalog) && !preflightProfile && probeResult.availability.resolvedPath
-    ? await loadCodexServiceTierCatalog({ cliBin: probeResult.availability.resolvedPath, env: preflight.env,
-      wrapperCli: preflight.selection.wrapperCli, model })
+    && !preflightProfile && probeResult.availability.resolvedPath
+    ? preflightTtadkTool
+      ? await loadTtadkCodexReasoningCatalog({
+          wrapperCli: preflight.selection.wrapperCli,
+          env: preflight.env,
+          bin: probeResult.availability.resolvedPath,
+        })
+      : (!preflight.selection.wrapperCli || customWrapperCatalog)
+        ? await loadCodexServiceTierCatalog({ cliBin: probeResult.availability.resolvedPath, env: preflight.env,
+          wrapperCli: preflight.selection.wrapperCli, model })
+        : null
     : null;
   const preflightTier = supportsServiceTier
     ? (serviceTierFieldPresent ? serviceTier ?? undefined : preflightEntry.serviceTier)

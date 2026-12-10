@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,6 +31,7 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 import { buildClosedSessionCard } from '../src/core/closed-session-card.js';
+import { resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function makeSession(): DaemonSession {
@@ -231,6 +232,46 @@ describe('buildClosedSessionCard — frozen runtime resume identity', () => {
 
     expect(content).toContain('ttadk');
     expect(content).toContain('-m glm-5.9-pro');
+  });
+
+  it('uses --default-model on closed-session ttadk resume commands when model is unset and the binary supports it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'closed-card-ttadk-'));
+    try {
+      const modernTtadk = join(dir, 'ttadk');
+      writeFileSync(modernTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  --default-model  Use default model"\n');
+      chmodSync(modernTtadk, 0o755);
+
+      const legacyDir = mkdtempSync(join(tmpdir(), 'closed-card-ttadk-legacy-'));
+      try {
+        const legacyTtadk = join(legacyDir, 'ttadk');
+        writeFileSync(legacyTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  -m, --model <model>"\n');
+        chmodSync(legacyTtadk, 0o755);
+
+        resetTtadkDefaultModelSupportCache();
+        botConfig.model = undefined;
+        const modernDs = makeSession();
+        modernDs.session.wrapperCli = `${modernTtadk} codex`;
+        const modernContent = markdown(buildClosedSessionCard(modernDs, 'en'));
+        expect(modernContent).toContain(`${modernTtadk} codex --default-model --skip-check resume codex-thread`);
+        expect(modernContent).not.toContain('-m glm-5.1');
+
+        const legacyDs = makeSession();
+        legacyDs.session.wrapperCli = `${legacyTtadk} codex`;
+        const legacyContent = markdown(buildClosedSessionCard(legacyDs, 'en'));
+        expect(legacyContent).toContain(`${legacyTtadk} codex -m glm-5.1 --skip-check resume codex-thread`);
+        expect(legacyContent).not.toContain('--default-model');
+
+        botConfig.model = 'gateway-explicit';
+        const explicitContent = markdown(buildClosedSessionCard(modernDs, 'en'));
+        expect(explicitContent).toContain(`${modernTtadk} codex -m gateway-explicit --skip-check resume codex-thread`);
+        expect(explicitContent).not.toContain('--default-model');
+      } finally {
+        rmSync(legacyDir, { recursive: true, force: true });
+      }
+    } finally {
+      resetTtadkDefaultModelSupportCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('does not inherit a new bot wrapper, model, or runtime into an old frozen official session', () => {
