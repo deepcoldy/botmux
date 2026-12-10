@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { bridgeMinimaxForm, bridgeMinimaxPermission, parseMinimaxForm } from '../src/services/minimax-user-input.js';
+import { CodexAskAnswerInvalidError } from '../src/services/codex-user-input.js';
 const context = { sessionId: 'botmux', larkAppId: 'app', chatId: 'chat', originTurnId: 'turn', env: {} };
 const signal = () => new AbortController().signal;
 const form = (properties: object, required: string[] = []) => ({ mode: 'form', sessionId: 'native', message: 'Choose', requestedSchema: { type: 'object', properties, required } });
@@ -121,5 +122,73 @@ describe('mcode ACP questionnaire bridge', () => {
     const ask = vi.fn().mockResolvedValue(answer({ permission: ['Deny (2)'] }));
     expect(await bridgeMinimaxPermission(context, { toolCall: { title: 'Write' }, options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }] }, signal(), ask))
       .toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+  });
+
+  it('marks permission cards as approval asks and disallows free-text answers', async () => {
+    const ask = vi.fn().mockResolvedValue(answer({ permission: ['Allow (1)'] }));
+    const controller = new AbortController();
+    await bridgeMinimaxPermission(context, {
+      toolCall: { title: 'Write' },
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, controller.signal, ask);
+
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask.mock.calls[0][0]).toMatchObject({ ...context, permission: true });
+    expect(ask.mock.calls[0][1].questions[0]).toMatchObject({
+      id: 'permission',
+      allowCustom: false,
+      options: [{ label: 'Allow (1)' }, { label: 'Deny (2)' }],
+    });
+    expect(ask.mock.calls[0][2]).toBe(controller.signal);
+  });
+
+  it.each([
+    ['unknown label', answer({ permission: ['Allow once'] })],
+    ['empty selection', answer({ permission: [] })],
+    ['missing answer batch', { answers: {} }],
+    ['multiple selections', answer({ permission: ['Allow (1)', 'Deny (2)'] })],
+    ['non-string answer', { answers: { permission: { answers: [42] } } }],
+  ])('returns cancelled for %s instead of tearing down ACP', async (_name, result) => {
+    const ask = vi.fn().mockResolvedValue(result);
+    await expect(bridgeMinimaxPermission(context, {
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, signal(), ask)).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+  });
+
+  it.each([
+    ['custom input rejected by the broker', new Error('ask not answered (cancelled: custom input disallowed)')],
+    ['invalid answer batch', new CodexAskAnswerInvalidError('ask returned invalid answers for question 1')],
+    ['timeout', new Error('ask not answered (timedOut)')],
+  ])('maps %s to protocol cancellation', async (_name, error) => {
+    const ask = vi.fn().mockRejectedValue(error);
+    await expect(bridgeMinimaxPermission(context, {
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, signal(), ask)).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+  });
+
+  it('propagates card delivery failures and aborted signals', async () => {
+    const deliveryError = new Error('Confirmation card could not be delivered: transport closed');
+    const ask = vi.fn().mockRejectedValue(deliveryError);
+    await expect(bridgeMinimaxPermission(context, {
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, signal(), ask)).rejects.toBe(deliveryError);
+
+    const controller = new AbortController();
+    controller.abort();
+    const abortedAsk = vi.fn();
+    await expect(bridgeMinimaxPermission(context, {
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, controller.signal, abortedAsk)).rejects.toThrow();
+    expect(abortedAsk).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['http wrapper', new Error('ask broker HTTP 503: upstream said ask not answered (timedOut)')],
+    ['delivery wrapper', new Error('Confirmation card could not be delivered: feishu detail ask not answered (cancelled: x)')],
+  ])('does not fold a wrapped transport/delivery error into cancellation (%s)', async (_name, wrapped) => {
+    const ask = vi.fn().mockRejectedValue(wrapped);
+    await expect(bridgeMinimaxPermission(context, {
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, signal(), ask)).rejects.toBe(wrapped);
   });
 });

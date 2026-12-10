@@ -647,7 +647,7 @@ it.each(['permission', 'permission-hang'])('pauses the runner budget for a human
     expect(pendingAsk!.res.destroyed).toBe(false);
     const key = pendingAsk!.body.questions[0].options[1].key;
     pendingAsk!.res.setHeader('content-type', 'application/json');
-    pendingAsk!.res.end(JSON.stringify({ kind: 'answered', answers: [[key]] }));
+    pendingAsk!.res.end(JSON.stringify({ kind: 'answered', by: 'budget-tester', answers: [[key]] }));
     await waitFor(() => finals().length === 1);
     expect(finals()[0].turnId).toBe('human');
     if (content === 'permission-hang') {
