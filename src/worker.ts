@@ -27080,32 +27080,47 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       && !queuedTypeAheadTurns.some(queued => queued.turnId === turn.turnId
         && queued.dispatchAttempt !== turn.dispatchAttempt)) markTurnRetired(turn.turnId);
   }
+  const previousTypeAheadTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(turn => !retired(turn.turnId, turn.dispatchAttempt));
-  if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
-    pendingStructuredCaptureRetirement = {
-      turnId: currentBotmuxTurnId!, dispatchAttempt: currentBotmuxDispatchAttempt,
-    };
+  try {
+    if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+      pendingStructuredCaptureRetirement = {
+        turnId: currentBotmuxTurnId!, dispatchAttempt: currentBotmuxDispatchAttempt,
+      };
+    }
+    const captureRetired = pendingStructuredCaptureRetirement
+      && pendingStructuredCaptureRetirement.turnId === currentBotmuxTurnId
+      && pendingStructuredCaptureRetirement.dispatchAttempt === currentBotmuxDispatchAttempt;
+    if (!captureRetired) pendingStructuredCaptureRetirement = undefined;
+    // A transcript drain can close predecessors while an already-started native
+    // successor is still running. Keep its type-ahead/model-admission context
+    // until that successor ends; clearing it now misclassifies a correction as
+    // a fresh model turn and can strand the next input behind a readiness gate.
+    const successorRunning = codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
+    if (captureRetired && !successorRunning) {
+      setCaptureIdentity(undefined, undefined, undefined);
+      currentBotmuxLinkRefMode = undefined;
+      currentVcMeetingImTurnOrigin = undefined;
+      currentTurnSteerPromoted = false;
+      pendingStructuredCaptureRetirement = undefined;
+    }
+    traexNativeContinuation.noteBotmuxTurnRetired();
+    // Tombstones precede the read/merge/write so stale disk entries cannot
+    // resurrect retired inputs during this write.
+    writeCliPidMarker();
+  } finally {
+    const survivorTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
+    const survivorsChanged = survivorTurnIds.length !== previousTypeAheadTurnIds.length
+      || survivorTurnIds.some((turnId, index) => turnId !== previousTypeAheadTurnIds[index]);
+    if (survivorsChanged && typeof send === 'function') {
+      // Success publishes the final survivor list after marker read/merge/write,
+      // including disk-restored turns. Failure still compensates with the latest
+      // in-memory list so the first prune cannot permanently strand the daemon.
+      // Reconcile/drop only retire candidates and never unlink sidecars, making
+      // a later restored marker or retry safe to publish with its envelope intact.
+      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds });
+    }
   }
-  const captureRetired = pendingStructuredCaptureRetirement
-    && pendingStructuredCaptureRetirement.turnId === currentBotmuxTurnId
-    && pendingStructuredCaptureRetirement.dispatchAttempt === currentBotmuxDispatchAttempt;
-  if (!captureRetired) pendingStructuredCaptureRetirement = undefined;
-  // A transcript drain can close predecessors while an already-started native
-  // successor is still running. Keep its type-ahead/model-admission context
-  // until that successor ends; clearing it now misclassifies a correction as
-  // a fresh model turn and can strand the next input behind a readiness gate.
-  const successorRunning = codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
-  if (captureRetired && !successorRunning) {
-    setCaptureIdentity(undefined, undefined, undefined);
-    currentBotmuxLinkRefMode = undefined;
-    currentVcMeetingImTurnOrigin = undefined;
-    currentTurnSteerPromoted = false;
-    pendingStructuredCaptureRetirement = undefined;
-  }
-  traexNativeContinuation.noteBotmuxTurnRetired();
-  // Tombstones precede the read/merge/write so stale disk entries cannot
-  // resurrect retired inputs during this write.
-  writeCliPidMarker();
 }
 
 /**
@@ -39713,17 +39728,33 @@ async function flushPending(): Promise<void> {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
           send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
-          if (!queuedTypeAheadTurns.some(t => t.turnId === item.turnId)) {
-            queuedTypeAheadTurns.push({
-              turnId: item.turnId,
-              dispatchAttempt: item.dispatchAttempt,
-              linkRefMode: item.linkRefMode,
-              trustedCaller: item.trustedCaller,
-              trustedController: item.trustedController,
-              vcMeetingImTurnOrigin: item.vcMeetingImTurnOrigin,
-              turnCallerOpenId: item.turnCallerOpenId ?? item.trustedCaller?.requestUserOpenId,
-              ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
-            });
+          const queuedTurn = {
+            turnId: item.turnId,
+            dispatchAttempt: item.dispatchAttempt,
+            linkRefMode: item.linkRefMode,
+            trustedCaller: item.trustedCaller,
+            trustedController: item.trustedController,
+            vcMeetingImTurnOrigin: item.vcMeetingImTurnOrigin,
+            turnCallerOpenId: item.turnCallerOpenId ?? item.trustedCaller?.requestUserOpenId,
+            ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
+          };
+          const existing = queuedTypeAheadTurns.find(t => t.turnId === item.turnId);
+          if (existing) {
+            if (existing.dispatchAttempt !== item.dispatchAttempt) {
+              // Absorption belongs to one physical attempt, not to the turnId.
+              // A retry must earn its own native-consumption proof instead of
+              // inheriting the old attempt's settled/folded state.
+              delete existing.inputConsumed;
+              delete existing.absorbedIntoTurnId;
+              delete existing.absorbedIntoDispatchAttempt;
+            }
+            // A same-turn retry reuses one queue record, but its new physical
+            // write carries a new attempt. Refresh that authority metadata in
+            // place so an old attempt's retirement cannot emit an empty
+            // survivor snapshot while the retry is live.
+            Object.assign(existing, queuedTurn);
+          } else {
+            queuedTypeAheadTurns.push(queuedTurn);
           }
         } else {
           renderer?.markNewTurn();

@@ -250,6 +250,7 @@ import {
   claimPromptContextAmongTurnsCandidates,
   type PromptKeyCandidate,
 } from '../services/prompt-context-store.js';
+import { markTypeAheadPromptClaimed } from './type-ahead-prompt-queue.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { normalizeCliRuntimeConfig, type CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../adapters/cli/read-isolation.js';
@@ -4339,7 +4340,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], keyCandidates);
   if (!claimed) return jsonRes(res, 404, { ok: false, error: 'not_found' });
   if (ds?.typeAheadPromptTurnIds?.includes(claimed.turnId)) {
-    ds.typeAheadPromptTurnIds = ds.typeAheadPromptTurnIds.filter(id => id !== claimed.turnId);
+    markTypeAheadPromptClaimed(ds, claimed.turnId);
   }
   jsonRes(res, 200, { ok: true, envelope: claimed.envelope });
 });
