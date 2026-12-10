@@ -51,6 +51,17 @@ describe('remediation policy: automate the deterministic, escalate the uncertain
     expect(planRemediation({ category: 'unhandled_rejection', samples, config: { enabled: false, codeFix: codeFixConfig } }).action).toBe('human');
   });
 
+  it('requires the real `at` frame anchor even when a bare path has line:col', () => {
+    // A well-formed location echoed in arbitrary text (e.g. injected content
+    // that happens to contain src/x.ts:12:34) must not route into the
+    // autonomous code-fix pipeline: the `at` frame keyword is mandatory.
+    const bareNoAt = ['[ERROR] user text references src/x.ts:12:34 in a message'];
+    expect(planRemediation({ category: 'unhandled_rejection', samples: bareNoAt, config: { codeFix: codeFixConfig } }).action).toBe('human');
+    // Positive control: the same location inside a real frame is accepted.
+    const realFrame = ['TypeError: x is undefined\n    at parse (src/x.ts:12:34)'];
+    expect(planRemediation({ category: 'unhandled_rejection', samples: realFrame, config: { codeFix: codeFixConfig } }).action).toBe('code_fix');
+  });
+
   it.each(['submit_unconfirmed', 'permission', 'host_disk', 'fixed_upstream'] as const)('escalates %s with a concrete next step', category => {
     const plan = planRemediation({ category, samples: [], config: { codeFix: codeFixConfig } });
     expect(plan.action).toBe('human');
