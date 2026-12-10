@@ -35,6 +35,11 @@ import {
   TASK_ROUTING_LIMITS,
   type TaskRoutingCostTier,
 } from '../../core/task-routing/model.js';
+import {
+  SUPERAGENT_GLOBAL_SCOPES,
+  SUPERAGENT_LIMITS,
+  type SuperAgentGlobalScope,
+} from '../../core/superagent/model.js';
 import { DEFAULT_OWNER_REMINDER_QUIET_HOURS, normalizeOwnerReminderQuietHours } from '../../core/session-owner-reminder-quiet-hours.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import type { OncallPresetOptions } from '../../services/oncall-preset-options.js';
@@ -2118,6 +2123,7 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('super-agent')}><SuperAgentSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
               {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
@@ -11978,6 +11984,248 @@ export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: Patch
           </div>
           {current?.enabled === true ? (
             <a className="bd-steward-open" href="#/assign">{tr('botDefaults.taskRoutingOpenPage')} →</a>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function parseChatIdLines(text: string): string[] {
+  return [...new Set(text.split(/[\s,，]+/).map(s => s.trim()).filter(Boolean))];
+}
+
+/** Per-bot Super-Agent global router configuration section. */
+export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const appId = props.bot.larkAppId;
+  const current = props.bot.superAgent ?? null;
+  const ineligible = props.bot.apiOnly === true;
+
+  const savedScope: SuperAgentGlobalScope = current?.globalScope ?? 'allowlist';
+  const savedIncludeDm = current?.includeDm !== false;
+  const savedWorkerChat = current?.defaultWorkerChatId ?? '';
+  const savedWorkerApp = current?.defaultWorkerAppId ?? '';
+  const savedGlobalChats = (current?.globalChatIds ?? []).join('\n');
+  const savedExcludedChats = (current?.excludedChatIds ?? []).join('\n');
+  const savedInlineTickets = String(current?.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets);
+  const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
+  const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
+  const savedRouterPrompt = current?.routerPrompt ?? '';
+
+  const [globalScope, setGlobalScope] = useState<SuperAgentGlobalScope>(savedScope);
+  const [includeDm, setIncludeDm] = useState<boolean>(savedIncludeDm);
+  const [defaultWorkerChatId, setDefaultWorkerChatId] = useState(savedWorkerChat);
+  const [defaultWorkerAppId, setDefaultWorkerAppId] = useState(savedWorkerApp);
+  const [globalChatsText, setGlobalChatsText] = useState(savedGlobalChats);
+  const [excludedChatsText, setExcludedChatsText] = useState(savedExcludedChats);
+  const [maxInlineTickets, setMaxInlineTickets] = useState(savedInlineTickets);
+  const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
+  const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
+  const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [formStatus, setFormStatus] = useState<StatusMessage>(null);
+
+  useEffect(() => {
+    setGlobalScope(savedScope);
+    setIncludeDm(savedIncludeDm);
+    setDefaultWorkerChatId(savedWorkerChat);
+    setDefaultWorkerAppId(savedWorkerApp);
+    setGlobalChatsText(savedGlobalChats);
+    setExcludedChatsText(savedExcludedChats);
+    setMaxInlineTickets(savedInlineTickets);
+    setMaxHandbacks(savedMaxHandbacks);
+    setStickyWindowMs(savedStickyMs);
+    setRouterPrompt(savedRouterPrompt);
+    setStatus(null);
+    setFormStatus(null);
+  }, [
+    appId, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
+    savedGlobalChats, savedExcludedChats, savedInlineTickets, savedMaxHandbacks,
+    savedStickyMs, savedRouterPrompt,
+  ]);
+
+  function buildPayload(enabled: boolean): Record<string, unknown> | null {
+    if (!enabled) return null;
+    const globalChatIds = parseChatIdLines(globalChatsText);
+    const excludedChatIds = parseChatIdLines(excludedChatsText);
+    return {
+      enabled: true,
+      globalScope,
+      includeDm,
+      ...(globalChatIds.length > 0 ? { globalChatIds } : {}),
+      ...(excludedChatIds.length > 0 ? { excludedChatIds } : {}),
+      ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
+      ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
+      ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
+      maxInlineTickets: Number(maxInlineTickets) || SUPERAGENT_LIMITS.defaultInlineTickets,
+      maxHandbacksPerMessage: Number(maxHandbacks) || SUPERAGENT_LIMITS.defaultHandbacksPerMessage,
+      stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
+    };
+  }
+
+  async function saveEnabled(enabled: boolean): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(appId)}/super-agent`, {
+        superAgent: buildPayload(enabled),
+      }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.superAgentSaved'),
+      onSaved: body => {
+        props.patchBot(appId, { superAgent: body.superAgent ?? null });
+      },
+    });
+  }
+
+  async function saveForm(): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(appId)}/super-agent`, {
+        superAgent: buildPayload(true),
+      }),
+      setStatus: setFormStatus,
+      setBusy,
+      saved: tr('botDefaults.superAgentSaved'),
+      onSaved: body => {
+        props.patchBot(appId, { superAgent: body.superAgent ?? null });
+      },
+    });
+  }
+
+  return (
+    <section className="bd-section bd-tr-section" aria-busy={busy} data-super-agent-section>
+      <h3 className="bd-section-title">{tr('botDefaults.sectionSuperAgent')}</h3>
+      <ToggleRow
+        checked={current?.enabled === true}
+        disabled={busy || ineligible}
+        dataAction="toggle-super-agent"
+        title={tr('botDefaults.superAgentEnabled')}
+        help={tr('botDefaults.superAgentEnabledHelp')}
+        onChange={checked => { void saveEnabled(checked); }}
+      />
+      <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-super-agent-status': '' }} /></div>
+
+      {!ineligible ? (
+        <div className="bd-tr-profile-fields">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentGlobalScopeHelp')}>{tr('botDefaults.superAgentGlobalScope')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentGlobalScope')}>
+              {SUPERAGENT_GLOBAL_SCOPES.map(scopeOpt => (
+                <button
+                  key={scopeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={globalScope === scopeOpt}
+                  className={`bd-tr-tier-btn${globalScope === scopeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setGlobalScope(scopeOpt)}
+                >
+                  {scopeOpt === 'all_chats' ? tr('botDefaults.superAgentScopeAllChats') : tr('botDefaults.superAgentScopeAllowlist')}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <ToggleRow
+            checked={includeDm}
+            disabled={busy}
+            dataAction="toggle-super-agent-dm"
+            title={tr('botDefaults.superAgentIncludeDm')}
+            help={tr('botDefaults.superAgentIncludeDmHelp')}
+            onChange={checked => setIncludeDm(checked)}
+          />
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentDefaultWorkerChatHelp')}>{tr('botDefaults.superAgentDefaultWorkerChat')}</FieldTitle>
+            <input
+              type="text"
+              data-input="super-agent-worker-chat"
+              disabled={busy}
+              value={defaultWorkerChatId}
+              placeholder="oc_..."
+              onChange={e => setDefaultWorkerChatId(e.currentTarget.value)}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentDefaultWorkerAppHelp')}>{tr('botDefaults.superAgentDefaultWorkerApp')}</FieldTitle>
+            <input
+              type="text"
+              data-input="super-agent-worker-app"
+              disabled={busy}
+              value={defaultWorkerAppId}
+              placeholder="cli_...（留空则使用本 Bot 隔离子线程）"
+              onChange={e => setDefaultWorkerAppId(e.currentTarget.value)}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentGlobalChatsHelp')}>{tr('botDefaults.superAgentGlobalChats')}</FieldTitle>
+            <textarea
+              className="bd-tr-textarea"
+              rows={2}
+              disabled={busy}
+              value={globalChatsText}
+              placeholder="oc_...（每行或逗号分隔）"
+              onChange={e => setGlobalChatsText(e.currentTarget.value)}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentExcludedChatsHelp')}>{tr('botDefaults.superAgentExcludedChats')}</FieldTitle>
+            <textarea
+              className="bd-tr-textarea"
+              rows={2}
+              disabled={busy}
+              value={excludedChatsText}
+              placeholder="oc_...（排除群，即便 all_chats 也不触发）"
+              onChange={e => setExcludedChatsText(e.currentTarget.value)}
+            />
+          </div>
+
+          <div className="sa-num-row">
+            <label className="bd-field">
+              <FieldTitle>{tr('botDefaults.superAgentMaxInline')}</FieldTitle>
+              <input type="number" min={1} max={50} disabled={busy} value={maxInlineTickets} onChange={e => setMaxInlineTickets(e.currentTarget.value)} />
+            </label>
+            <label className="bd-field">
+              <FieldTitle>{tr('botDefaults.superAgentMaxHandbacks')}</FieldTitle>
+              <input type="number" min={1} max={5} disabled={busy} value={maxHandbacks} onChange={e => setMaxHandbacks(e.currentTarget.value)} />
+            </label>
+            <label className="bd-field">
+              <FieldTitle>{tr('botDefaults.superAgentStickyMs')}</FieldTitle>
+              <input type="number" min={0} max={86400000} disabled={busy} value={stickyWindowMs} onChange={e => setStickyWindowMs(e.currentTarget.value)} />
+            </label>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterPromptHelp')}>{tr('botDefaults.superAgentRouterPrompt')}</FieldTitle>
+            <textarea
+              className="bd-tr-textarea"
+              rows={3}
+              maxLength={SUPERAGENT_LIMITS.maxRouterPromptChars}
+              disabled={busy}
+              value={routerPrompt}
+              placeholder={tr('botDefaults.superAgentRouterPromptPlaceholder')}
+              onChange={e => setRouterPrompt(e.currentTarget.value)}
+            />
+          </div>
+
+          <div className="actions bd-tr-actions">
+            <button
+              type="button"
+              className="primary"
+              data-action="save-super-agent"
+              disabled={busy}
+              onClick={() => { void saveForm(); }}
+            >
+              {tr('botDefaults.superAgentSave')}
+            </button>
+            <StatusSpan status={formStatus} attr={{ 'data-super-agent-form-status': '' }} />
+          </div>
+          {current?.enabled === true ? (
+            <a className="bd-steward-open" href="#/superagent">{tr('botDefaults.superAgentOpenPage')} →</a>
           ) : null}
         </div>
       ) : null}

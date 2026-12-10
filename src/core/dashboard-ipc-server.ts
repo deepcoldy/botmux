@@ -16773,6 +16773,14 @@ botConfigPutRoute<{ taskRouting?: unknown }>('/api/bot-task-routing', 'taskRouti
   respond: value => ({ ok: true, taskRouting: value ?? null }),
 });
 
+botConfigPutRoute<{ superAgent?: unknown }>('/api/bot-super-agent', 'superAgent', {
+  normalize: (body, spec) => {
+    const parsed = coerceConfigValue(spec, JSON.stringify(body.superAgent ?? null));
+    return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
+  },
+  respond: value => ({ ok: true, superAgent: value ?? null }),
+});
+
 async function oncallTargetPresentation() {
   const deployment = readOncallDeploymentEnv();
   const settings = readOncallGroupSettings(config.session.dataDir, cachedLarkAppId);

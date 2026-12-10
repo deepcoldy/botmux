@@ -151,6 +151,7 @@ import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-command
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
+import { handleSuperAgentApi } from './dashboard/superagent-api.js';
 import { oneShotTitleAllowed } from './services/session-group-title.js';
 import { handleAgentProfilesApi } from './dashboard/agent-profiles-api.js';
 import {
@@ -7251,6 +7252,27 @@ const server = createServer(async (req, res) => {
       readJsonBody,
       serviceDeps: {
         loadConfigs: monitorBotConfigs,
+      },
+    })) {
+      return;
+    }
+
+    // ─── Super-Agent（全局单入口工单、订阅锚点与路由审计）───────────────────────
+    if (await handleSuperAgentApi(req, res, url, {
+      canManageHost: authed,
+      dataDir: config.session.dataDir,
+      readJsonBody,
+      bots: () => {
+        const online = new Map(registry.list().map(d => [d.larkAppId, d.botName] as const));
+        const configs = monitorBotConfigs();
+        const nameOf = dashboardBotNameLookup(configs);
+        return configs.map(cfg => ({
+          larkAppId: cfg.larkAppId,
+          botName: nameOf(cfg.larkAppId) || cfg.larkAppId,
+          online: online.has(cfg.larkAppId),
+          brand: cfg.brand ?? 'feishu',
+          superAgent: cfg.superAgent ?? null,
+        }));
       },
     })) {
       return;
