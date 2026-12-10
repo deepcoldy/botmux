@@ -225,11 +225,11 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       ...(explicitFailure.terminalErrorDetail ? { terminalErrorDetail: explicitFailure.terminalErrorDetail } : {}),
       ...(explicitFailure.terminalScreenTail ? { terminalScreenTail: explicitFailure.terminalScreenTail } : {}),
       error: admissionRejected ? 'The worker could not start because of host memory pressure'
-        : `trigger terminated: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
+        : `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
       finishedAt: explicitFailure.failedAt
         ? new Date(explicitFailure.failedAt).toISOString()
         : undefined,
-      message: admissionRejected ? 'async trigger rejected before worker startup' : 'async trigger failed',
+      message: admissionRejected ? 'async trigger rejected before worker startup' : 'async trigger failed (worker terminal)',
     };
   }
 
