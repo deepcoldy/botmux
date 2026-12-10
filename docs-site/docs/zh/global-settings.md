@@ -27,6 +27,8 @@
 | 所有会话默认开闲置自动压缩、少发通知 | [仅配置文件](#idle-auto-compact) | `idleAutoCompact` | 关，每条通知都发 |
 | 选仓卡里不显示 worktree | 通用设置 → 仓库选择 | `repoPickerMode` | 仓库 + worktree |
 | 新建的 worktree 放到大数据盘 | 通用设置 → Worktree | `worktreeRoot` | 建在主仓库旁边 |
+| 会话临时构建/工具文件放到大数据盘 | 通用设置 → 会话临时目录 | `sessionTmpRoot` | `~/.cache/botmux/session-tmp` |
+| 回收长期无进程引用的 active 会话临时目录 | 通用设置 → 会话临时目录 | `sessionTmpIdleMaxDays` | 0（关闭） |
 | 模型服务临时出错时让 Claude 自动接着做 | 通用设置 → 暂态故障自动续跑 | `providerRecovery` | 关 |
 | 下载新版走代理 | 系统与维护 → 自动维护 → GitHub 下载代理 | `httpProxy` | 不设 |
 | `/login` 授权后不用手动粘贴链接 | 通用设置 → 访问权限 → OAuth 回调基址 | `oauthRedirectBase` | 不设 |
@@ -218,6 +220,36 @@ botmux worker-budget unset                           # 清掉自定义，回到�
 - **worktree 存放目录**（通用设置 → Worktree，`worktreeRoot`）：botmux 新建的 worktree 放到这个目录下，例如 `/data00/worktrees`，适合系统盘小、另有大数据盘的机器。目录下按主仓库所在路径分层：`/root/iserver/botmux` 的 worktree 会建成 `/data00/worktrees/root/iserver/botmux-wt-…`，所以不同位置的同名仓库不会冲突。填一个已存在、可写的目录的绝对路径（可以 `~/` 开头）。只影响之后新建的 worktree，已有的留在原处照常使用，之后再换目录也不影响。这个目录之后若不存在或不可写（比如数据盘没挂上、被重新挂成只读），新 worktree 会临时建回主仓库旁边，并在日志里告警。清空保存就恢复为建在主仓库旁边，最多约 2 秒生效。
 
 已记录路径的 `/tw`、`/repo wt` 和已删除工作树的恢复会保留原位置。如果路径位于当前配置的 `worktreeRoot` 下，而该目录已消失或不可写，请先恢复磁盘，再重试。Botmux 用目录是否存在且可写判断可用性。若直接把挂载点设为根目录，卸载后留下的可写空目录也会通过检查。将 `worktreeRoot` 设为数据盘上的子目录，例如 `/data00/worktrees`，并确保卸载后这个子目录消失。
+
+## 会话临时目录 {#session-tmp}
+
+位置：通用设置 → 会话临时目录。每项会话的 `TMPDIR`、临时克隆、构建产物、工具缓存和 Unix socket/FIFO 等运行数据有独立的 backing 目录，同时继续通过 `/tmp/bm<uid>/<alias8>/...` 短路径暴露给工具。
+
+- **`sessionTmpRoot`**：默认未设置，沿用 `~/.cache/botmux/session-tmp`。要迁到数据盘，可填 `/data00/session-tmp` 或 `~/session-tmp`。目录必须位于 BOTMUX_HOME 之外，由当前用户私有（0700）、已存在且可写/可进入；首次使用时必须为空，或由 botmux 写入的专用标记认领。普通非空目录、文件系统根目录、其他用户所有或共享可写目录都会被拒绝。
+- 自定义目录之后消失或不可写时，新启动/恢复会**明确失败**，不会自动创建挂载点，也不会静默退回根盘。正在运行的进程不迁移。已有默认 scratch 的会话先固定原位置；正常关闭或显式休眠回收后，之后的恢复才使用新目录。A → B → C 多次切换不会忘记旧目录，正常关闭和周期 sweep 都会覆盖固定根、历史自定义根及旧默认根。
+- **`sessionTmpIdleMaxDays`**：默认 `0`，完全关闭 active 会话回收。设为大于 0 的整数天数后，仍须同时满足整棵目录树超过阈值、普通 grace 已过、进程表/环境/cwd/打开文件等实时检查可用且零引用、最终复核与 rename 的会话锁检查通过。挂载中的树、枚举失败、无法读取元数据都保留。
+
+⚠️ 休眠回收是有损的容量治理：不会关闭会话，也不会删除 Botmux 会话记录或 CLI 原生会话历史，但 scratch 内的克隆、构建产物、下载、浏览器/工具状态会永久删除；恢复时只自动重建空目录，不会重建这些内容。只有确认这些临时内容可丢弃时才应开启。
+
+Dashboard 与 CLI 使用同一套校验，保存只改配置，不重启 daemon：
+
+```bash
+botmux session-tmp status
+botmux session-tmp root /data00/session-tmp
+botmux session-tmp idle-max-days 30
+# 恢复默认目录 / 关闭休眠回收
+botmux session-tmp root --unset
+botmux session-tmp idle-max-days --unset
+```
+
+等价配置：
+
+```json
+{
+  "sessionTmpRoot": "/data00/session-tmp",
+  "sessionTmpIdleMaxDays": 30
+}
+```
 
 ## 暂态故障自动续跑 {#provider-recovery}
 

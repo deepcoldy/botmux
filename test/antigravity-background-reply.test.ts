@@ -305,7 +305,7 @@ describe('Antigravity replies while background work is still running', () => {
     expect(isAntigravityBackgroundReply('codex', first)).toBe(false);
     expect(previews.take(owner, candidate)).toBeUndefined();
     previews.acknowledge(owner.turnId, 1, candidate.uuid);
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(5_000);
     expect(previews.take(owner, candidate)).toEqual(first);
     previews.acknowledge(owner.turnId, 2, candidate.uuid);
     vi.advanceTimersByTime(60_000);
@@ -417,13 +417,32 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('does not preview on screen-only footer evidence; the held answer flushes once after the footer clears', () => {
-    // Regression: when the transcript has no outstanding task/subagent but the
-    // TUI footer still shows a count (e.g. a reused subagent exiting via a
-    // differential redraw with no transcript record), the held candidate is
-    // released once through the normal trailing-final flush after the footer
-    // clears. Emitting a preview for the same uuid first would post the same
-    // body as two cards.
+  it('delivers a follow-up answer while an earlier watcher survives only in the footer', () => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_watch', 'Start watcher', Date.now());
+      h.append(user('Start watcher'), running, answer('Watcher started.'));
+      h.tick(); vi.advanceTimersByTime(1000); h.tick();
+      const first = h.scope.send.mock.calls.at(-1)![0];
+      h.scope.antigravityBackgroundReplyPreview.acknowledge(first.turnId, first.dispatchAttempt, first.replyUuid);
+
+      h.queue.mark('om_update', 'Update the document', Date.now());
+      h.append(user('Update the document'), {
+        type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { path: 'design.md' } }],
+      }, { type: 'GENERIC', status: 'DONE', content: 'Document read.' }, answer('The document is updated.'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      h.tick(); vi.advanceTimersByTime(1000); h.tick();
+
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_update', answer: 'The document is updated.', backgroundProgress: true, progress: true,
+      }));
+      expect(h.scope.state.provisionalFinal?.text).toBe('The document is updated.');
+      expect(h.queue.drainEmittable().some(turn => turn.turnId === 'om_update')).toBe(false);
+    } finally { h.close(); }
+  });
+
+  it('waits for a footer-only preview receipt before flushing the same candidate as a terminal', () => {
     vi.useFakeTimers();
     const h = rig();
     try {
@@ -432,17 +451,31 @@ describe('Antigravity replies while background work is still running', () => {
       expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
       h.tick(); // arm the two-tick candidate latch
       vi.advanceTimersByTime(1000);
-      h.tick(); // stable tick: footer count blocks the flush, but no transcript work
-      expect(h.scope.send).not.toHaveBeenCalled();
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      const preview = h.scope.send.mock.calls[0]![0];
+      expect(preview).toMatchObject({ answer: 'Footer-only report body.', backgroundProgress: true });
       // Footer evidence clears without any new transcript record.
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(5000);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(2);
+      expect(h.scope.send.mock.calls[1]![0].replyUuid).toBe(preview.replyUuid);
+      // A stale attempt's receipt cannot release this delivery barrier.
+      h.scope.antigravityBackgroundReplyPreview.acknowledge('om_footer_only', 99, preview.replyUuid);
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([]);
-      h.tick();
+      h.scope.antigravityBackgroundReplyPreview.acknowledge('om_footer_only', undefined, preview.replyUuid);
+      h.tick(); h.tick();
       expect(h.queue.drainEmittable()).toEqual([
         expect.objectContaining({ turnId: 'om_footer_only', finalText: 'Footer-only report body.' }),
       ]);
+      expect(h.scope.antigravityBackgroundReplyPreview.hasAcknowledgedText(
+        { turnId: 'om_footer_only' }, 'Footer-only report body.',
+      )).toBe(true);
     } finally { h.close(); }
   });
 
@@ -485,7 +518,9 @@ describe('Antigravity replies while background work is still running', () => {
       h.append(answer('REAL_FINAL_AFTER_CALLBACK'));
       h.tick(); h.tick();
       expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_callback', finalText: 'REAL_FINAL_AFTER_CALLBACK' }]);
-      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual(blockedTicks < 2 ? [] : [
+        expect.objectContaining({ answer: 'INTERIM_WAITING_NARRATION', progress: true, backgroundProgress: true }),
+      ]);
     } finally { h.close(); }
   });
 
@@ -640,7 +675,10 @@ describe('Antigravity replies while background work is still running', () => {
       // Establish a screen-side task hold from the positive default footer frame.
       h.append(user('Stop the watcher'), answer('INTERIM_WAITING'));
       h.tick(); h.tick();
-      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        answer: 'INTERIM_WAITING', backgroundProgress: true, progress: true,
+      }));
+      expect(h.queue.drainEmittable()).toEqual([]);
       // One drain: the work starts, is explicitly killed, then the real final lands.
       h.append(...start, kill, answer('REAL_FINAL_AFTER_KILL'));
       expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
@@ -716,8 +754,11 @@ describe('Antigravity replies while background work is still running', () => {
         }
         h.tick(); // arm the candidate latch
         vi.advanceTimersByTime(1000);
-        h.tick(); // stable tick blocked by screen-only footer evidence -> latch cleared
-        expect(h.scope.send).not.toHaveBeenCalled();
+        h.tick(); // stable footer-only wait may display narration, never a terminal
+        expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+          answer: 'INTERIM_WAITING_NARRATION', backgroundProgress: true, progress: true,
+        }));
+        expect(h.queue.drainEmittable()).toEqual([]);
         // Footer evidence clears on one tick: this tick only re-arms. Use a
         // complete ready viewport (the parser only treats a full footer line as
         // an authoritative zero; the bare marker substring is not a frame).
