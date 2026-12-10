@@ -16,11 +16,14 @@ import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
 import {
   CLAUDE_ADVISOR_SESSION_MIN_VERSION,
+  claudeAdvisorRejectedModel,
+  isExplicitClaudeAdvisorRejection,
   resolveClaudeAdvisorLaunch,
 } from '../src/services/claude-advisor-session.js';
 import {
   __testOnly_resetRestartCoordinator,
   claudeAdvisorControl,
+  dropClaudeAdvisorAfterRejection,
   dropClaudeAdvisorAfterStartupFailure,
   latestClaudeAdvisorForRespawn,
   noteClaudeAdvisorLaunch,
@@ -543,5 +546,110 @@ describe('the worker report of what a new process carries', () => {
     expect(refreshStreamingCardUsage).toHaveBeenCalledWith(ds, { stateChange: true });
     current({ type: 'claude_advisor_launch', key: 'on:fable' });
     expect(refreshStreamingCardUsage).toHaveBeenCalledTimes(1);
+  });
+
+  describe('the fatal error path clears a rejected choice exactly once', () => {
+    const seedRejectedChoice = (d: any, model = 'bogus') => {
+      d.session.claudeAdvisor = { mode: 'on', model, setAt: new Date().toISOString() };
+      store.updateSession(d.session);
+    };
+    function errorHandler(ds: any, workerGeneration: number, sessionReply: ReturnType<typeof vi.fn>) {
+      return loadWorkerPoolMessageHandlers(['error'], {
+        ds, worker: ds.worker, workerGeneration, t: 'tag',
+        logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
+        tr: (key: string) => key, loc: 'zh',
+        sessionAnchorId: (d: any) => d.session.rootMessageId ?? 'root',
+        callbacks: { sessionReply },
+        dropClaudeAdvisorAfterRejection,
+        noteRemoteRunnerStartupFailure: () => {},
+        isPermanentRemoteRunnerStartupFailure: () => false,
+        backendOutage: { onStartupFailure: () => false },
+        scheduleTransientStartupRetry: () => false,
+        notifyStartupFailure: async () => {},
+      }, true);
+    }
+
+    it('clears the matching on-model, notices once, and the replacement launches default', async () => {
+      const ds = fixture();
+      ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
+      store.updateSession(ds.session);
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const handle = errorHandler(ds, 1, sessionReply);
+      const fatal = { type: 'error', message: 'CLI 启动后立即退出（退出码 1）', advisorRejected: true as const, advisorModel: 'bogus' };
+      await handle(fatal);
+      await handle(fatal); // duplicate delivery must not clear/notice twice
+
+      expect(ds.session.claudeAdvisor).toBeUndefined();
+      expect(stored(ds).claudeAdvisor).toBeUndefined();
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(sessionReply.mock.calls[0]![1]).toBe('card.advisor.startup_dropped');
+      // A supervisor replacement built from the cleared record carries no Advisor.
+      expect(latestClaudeAdvisorForRespawn(ds)).toEqual({ claudeAdvisor: null });
+    });
+
+    it('does not clear when the rejected model differs from a newer pick', async () => {
+      const ds = fixture();
+      setSessionClaudeAdvisor(ds, 'on:fable');
+      const sessionReply = vi.fn();
+      const handle = errorHandler(ds, 1, sessionReply);
+      await handle({ type: 'error', message: 'fatal', advisorRejected: true as const, advisorModel: 'bogus' });
+      expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'fable' });
+      expect(sessionReply).not.toHaveBeenCalled();
+    });
+
+    it('ignores a stale-generation fatal error', async () => {
+      const ds = fixture();
+      ds.workerGeneration = 2;
+      ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
+      store.updateSession(ds.session);
+      const sessionReply = vi.fn();
+      const handle = errorHandler(ds, 1, sessionReply); // bound to generation 1
+      await handle({ type: 'error', message: 'fatal', advisorRejected: true as const, advisorModel: 'bogus' });
+      expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'bogus' });
+      expect(sessionReply).not.toHaveBeenCalled();
+    });
+
+    it('does not clear on a fatal error without structured rejection evidence', async () => {
+      const ds = fixture();
+      ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
+      store.updateSession(ds.session);
+      const sessionReply = vi.fn();
+      const handle = errorHandler(ds, 1, sessionReply);
+      await handle({ type: 'error', message: 'some unrelated startup failure' });
+      expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'bogus' });
+      expect(sessionReply).not.toHaveBeenCalled();
+    });
+
+    it('the direct drop is idempotent and model-scoped', () => {
+      const ds = fixture();
+      expect(dropClaudeAdvisorAfterRejection(ds, 'bogus')).toBeUndefined(); // no choice
+      ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
+      store.updateSession(ds.session);
+      expect(dropClaudeAdvisorAfterRejection(ds, 'bogus')).toBe('bogus');
+      expect(ds.session.claudeAdvisor).toBeUndefined();
+      expect(dropClaudeAdvisorAfterRejection(ds, 'bogus')).toBeUndefined();
+      setSessionClaudeAdvisor(ds, 'on:fable');
+      expect(dropClaudeAdvisorAfterRejection(ds, 'bogus')).toBeUndefined();
+      expect(ds.session.claudeAdvisor).toMatchObject({ model: 'fable' });
+      setSessionClaudeAdvisor(ds, 'off');
+      expect(dropClaudeAdvisorAfterRejection(ds, undefined)).toBeUndefined();
+    });
+  });
+});
+
+describe('explicit Advisor rejection evidence', () => {
+  it('accepts only the exact Claude refusal signatures', () => {
+    expect(isExplicitClaudeAdvisorRejection('Error: The model "bogus" cannot be used as an advisor.')).toBe(true);
+    expect(isExplicitClaudeAdvisorRejection('The model "x" does not support the advisor tool.')).toBe(true);
+    expect(isExplicitClaudeAdvisorRejection('  the model "m" CANNOT BE USED AS AN ADVISOR\n')).toBe(true);
+    expect(isExplicitClaudeAdvisorRejection('warn: advisor subsystem disabled by env')).toBe(false);
+    expect(isExplicitClaudeAdvisorRejection('advisor configuration loaded')).toBe(false);
+    expect(isExplicitClaudeAdvisorRejection(undefined)).toBe(false);
+    expect(isExplicitClaudeAdvisorRejection('')).toBe(false);
+  });
+
+  it('parses and normalizes the rejected model', () => {
+    expect(claudeAdvisorRejectedModel('Error: The model "Bogus-Model" cannot be used as an advisor.')).toBe('Bogus-Model');
+    expect(claudeAdvisorRejectedModel('advisor subsystem note')).toBeUndefined();
   });
 });

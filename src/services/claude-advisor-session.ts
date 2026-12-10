@@ -50,6 +50,30 @@ export function claudeAdvisorVersionSupported(cliVersion: string | undefined): b
   return cliVersionAtLeast(cliVersion, CLAUDE_ADVISOR_SESSION_MIN_VERSION);
 }
 
+/** Exact signatures Claude Code prints when the configured model cannot act
+ *  as the Advisor. A bare /advisor/i is deliberately NOT accepted: unrelated
+ *  fatal text (e.g. an "advisor subsystem disabled" warning) must not clear the
+ *  user's choice. Verified against 2.1.331 / 2.1.339 / 2.1.341. */
+const CLAUDE_ADVISOR_REJECTION_PATTERNS = [
+  /cannot be used as an advisor/i,
+  /does not support the advisor tool/i,
+];
+
+export function isExplicitClaudeAdvisorRejection(text: string | undefined | null): boolean {
+  if (!text) return false;
+  return CLAUDE_ADVISOR_REJECTION_PATTERNS.some(pattern => pattern.test(text));
+}
+
+const CLAUDE_ADVISOR_REJECTED_MODEL = /The model\s+"([^"]+)"/i;
+
+/** The rejected model id/alias parsed from an explicit rejection, normalized
+ *  the same way a picked model is. Undefined when the wording omits the name. */
+export function claudeAdvisorRejectedModel(text: string | undefined | null): string | undefined {
+  if (!isExplicitClaudeAdvisorRejection(text)) return undefined;
+  const match = text?.match(CLAUDE_ADVISOR_REJECTED_MODEL);
+  return match?.[1] ? normalizeClaudeAdvisorButtonModel(match[1]) ?? undefined : undefined;
+}
+
 /** The one launch decision: the argv, the CLI environment and the launch
  *  report all come from here, so they cannot disagree. */
 export function resolveClaudeAdvisorLaunch(input: {

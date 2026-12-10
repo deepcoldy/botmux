@@ -16383,6 +16383,36 @@ export function dropClaudeAdvisorAfterStartupFailure(ds: DaemonSession, logTail:
   return launch.model;
 }
 
+/** Clear the saved `on:<model>` choice after the worker's fatal path reports
+ *  an explicit Claude Code advisor rejection (structured evidence, so the
+ *  redacted chat error cannot be used). Unlike the claude_exit path this does
+ *  not require the launch receipt to already equal the choice: under a fast
+ *  bad-model exit the launch report can lose the race with the fatal exit.
+ *  Model matching protects a newer pick made while the rejected attempt was
+ *  dying. Idempotent: a second report (duplicate/stale worker, or the later
+ *  claude_exit) finds no `on:` choice and returns undefined, so cleanup and
+ *  its notice happen exactly once. Returns the dropped model. */
+export function dropClaudeAdvisorAfterRejection(
+  ds: DaemonSession,
+  rejectedModel: string | undefined,
+): string | undefined {
+  const choice = ds.session.claudeAdvisor;
+  if (!choice || choice.mode !== 'on') return undefined;
+  const model = normalizeClaudeAdvisorButtonModel(choice.model);
+  if (!model) return undefined;
+  if (rejectedModel && normalizeClaudeAdvisorButtonModel(rejectedModel) !== model) return undefined;
+  const before = choice;
+  delete ds.session.claudeAdvisor;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.claudeAdvisor = before;
+    logger.warn(`[${tag(ds)}] Advisor choice not cleared after an explicit rejection: ${String(error)}`);
+    return undefined;
+  }
+  return model;
+}
+
 export interface SuspendBackingVerificationOps {
   kill(target: PersistentBackendTarget, sessionId: string): void;
   probe(target: PersistentBackendTarget): ReturnType<typeof probePersistentBackendTarget>;
@@ -36573,6 +36603,23 @@ function setupWorkerHandlers(
 
       case 'error': {
         logger.error(`[${t}] Worker error: ${msg.message}`);
+        // The worker's fatal path can win the race with the `claude_exit`
+        // drop when a rejected Advisor model exits within a few hundred ms.
+        // The structured flag carries the exact CLI rejection (the chat-safe
+        // message strips the tail). Clear the choice here, synchronously and
+        // before any await, so the supervisor replacement forks default.
+        // Generation/model guards + an idempotent delete make this exactly-once.
+        if (msg.advisorRejected && ds.worker === worker && ds.workerGeneration === workerGeneration) {
+          const droppedAdvisor = dropClaudeAdvisorAfterRejection(ds, msg.advisorModel);
+          if (droppedAdvisor && callbacks) {
+            const advisorContent = tr('card.advisor.startup_dropped', { model: droppedAdvisor }, loc);
+            void callbacks.sessionReply(sessionAnchorId(ds), advisorContent, 'text', ds.larkAppId, msg.turnId,
+              { sourceSessionId: ds.session.sessionId }).catch(replyError => {
+              logger.warn(`[${t}] Advisor rejection notice failed: ${String(replyError)}`);
+            });
+          }
+          break;
+        }
         noteRemoteRunnerStartupFailure(ds.session.sessionId, msg.message);
         if (isPermanentRemoteRunnerStartupFailure(msg.message)) permanentStartupFailureHandler?.(ds);
         // A start failure while recovering from a backend outage belongs to

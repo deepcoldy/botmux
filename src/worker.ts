@@ -391,7 +391,7 @@ import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
-import { resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
+import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
@@ -58516,6 +58516,12 @@ async function sendFatalWorkerErrorAndExit(
     ? `Fatal worker error (full text, local log only): ${rawMessage}`
     : `Fatal worker error: ${rawMessage}`);
   const sandboxNamespace = sandboxNamespaceDiagnosis(rawMessage);
+  // The chat-safe message above strips the dead pane's last screen (which
+  // carries the CLI's exact advisor rejection). Forward that evidence
+  // structurally so the daemon can clear the choice before a supervisor
+  // replacement relaunches the same rejected model. Strict signature only.
+  const advisorRejected = isExplicitClaudeAdvisorRejection(rawMessage);
+  const advisorModel = advisorRejected ? claudeAdvisorRejectedModel(rawMessage) : undefined;
   await sendAndFlush({
     type: 'error',
     message,
@@ -58524,6 +58530,7 @@ async function sendFatalWorkerErrorAndExit(
     // Carry the durable attempt so the daemon can leave a meeting delivery
     // failure to the receipt/lease recovery path instead of replying out-of-band.
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    ...(advisorRejected ? { advisorRejected: true as const, ...(advisorModel ? { advisorModel } : {}) } : {}),
   });
   log('Fatal worker error delivered; exiting process');
   await stopOwnedProcessesForShutdown();
