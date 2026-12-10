@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
-import { activeSessionKey } from '../../src/core/types.js';
+import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
@@ -130,6 +130,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'completeAntigravityBackgroundDelivery') return completeAntigravityBackgroundDelivery;
   if (key === 'skipAntigravityBackgroundDelivery') return skipAntigravityBackgroundDelivery;
   if (key === 'bridgePostText') return bridgePostText;
+  if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
