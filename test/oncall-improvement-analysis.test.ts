@@ -678,6 +678,12 @@ describe('Oncall analyzer boundary', () => {
     expect(JSON.stringify(sensitive.detail)).not.toContain('REAL_SECRET_VALUE');
   });
 
+  it('accepts the FG diagnose command in a skill target', () => {
+    const content = '运行 `larkdev fg diagnose --app Feishu --feature-key <KEY> --id-type lark_user_id --id-value <UID>`';
+    const [prepared] = prepareImprovementTargets([{ id: 'skill-fg', kind: 'skill', content }]);
+    expect(JSON.parse(prepared!.json).content).toBe(content);
+  });
+
   it('blocks unknown concatenated *key credentials at the target gate but keeps ordinary -key words (R2 P2-1)', () => {
     for (const name of ['mykey', 'dbkey', 'sshkey', 'hmackey', 'sharedkey', 'serverkey']) {
       const target = {

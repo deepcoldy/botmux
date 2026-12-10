@@ -49,6 +49,8 @@ const TRAILING_KEY_SUFFIX = /keys?$/;
 export function isSecretIdentifier(raw: string): boolean {
   const stripped = raw.replace(/^-+/, '');
   if (!stripped) return false;
+  // Feature Gating keys name switches rather than credentials.
+  if (/^(?:feature[-_]key|featureKey)$/.test(stripped)) return false;
   const normalized = stripped
     .replace(/([a-z])([A-Z])/g, '$1_$2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
@@ -88,6 +90,7 @@ const IDENT_CORE = `[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48}`;
 const ASSIGN_CANDIDATE_PATTERN = new RegExp(`\\b(${IDENT_CORE})\\s*([=:])\\s*`, 'gi');
 const FLAG_CANDIDATE_PATTERN = new RegExp(`(--?${IDENT_CORE})(\\s+)`, 'gi');
 const EXPLICIT_ENV_PATTERN = /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g;
+const PLACEHOLDER_VALUE = /^<[\p{L}\p{N}_.-]+>$/u;
 const URL_QUERY_PATTERN = /(https?:\/\/[^\s?]+)\?([^\s]+)/gi;
 
 /** Scan key=value / --flag value candidates linearly. `valueIsDelimiter`
@@ -118,9 +121,10 @@ function redactKeyCandidates(
     let valueEnd = prefixEnd;
     while (valueEnd < text.length && !valueIsDelimiter(text[valueEnd]!)) valueEnd++;
     if (valueEnd === prefixEnd) continue; // separator at end / no value
+    re.lastIndex = valueEnd;
+    if (text[prefixEnd] === '<' && PLACEHOLDER_VALUE.test(text.slice(prefixEnd, valueEnd))) continue;
     out += text.slice(last, match.index) + format(ident, match[2] ?? '');
     last = valueEnd;
-    re.lastIndex = valueEnd;
   }
   return last === 0 ? text : out + text.slice(last);
 }
@@ -132,7 +136,8 @@ export function scrubSecrets(text: string): string {
   let out = text;
   for (const re of DIRECT_SECRET_PATTERNS) out = out.replace(re, '<redacted>');
   out = redactKeyCandidates(out, ASSIGN_CANDIDATE_PATTERN, ch => /[\s&]/.test(ch), (ident, sep) => `${ident}${sep}<redacted>`);
-  out = out.replace(EXPLICIT_ENV_PATTERN, (_m, a: string, sep: string) => `${a}${sep}<redacted>`);
+  out = out.replace(EXPLICIT_ENV_PATTERN, (match, ident: string, sep: string, value: string) =>
+    PLACEHOLDER_VALUE.test(value) ? match : `${ident}${sep}<redacted>`);
   out = redactKeyCandidates(out, FLAG_CANDIDATE_PATTERN, ch => /\s/.test(ch), ident => `${ident} <redacted>`);
   out = out.replace(URL_QUERY_PATTERN, (_m, a: string) => `${a}?<redacted>`);
   return out;
