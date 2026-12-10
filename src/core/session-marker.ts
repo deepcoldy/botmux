@@ -50,6 +50,9 @@ export interface SettledAbsorbedTurn {
 export interface AncestorSessionContext {
   sessionId: string;
   turnId?: string;
+  /** Execution principal's original turn when a newer envelope overtakes the
+   *  worker but preserves the in-flight principal; otherwise absent/equal. */
+  identityTurnId?: string;
   dispatchAttempt?: number;
   linkRefMode?: Exclude<LinkRefMode, 'disabled'>;
   trustedCaller?: TrustedCaller;
@@ -222,6 +225,7 @@ function parseIdentityBoundSessionMarker(raw: string): IdentityBoundSessionMarke
     const parsed = JSON.parse(text) as {
       sessionId?: unknown;
       turnId?: unknown;
+      identityTurnId?: unknown;
       dispatchAttempt?: unknown;
       linkRefMode?: unknown;
       trustedCaller?: unknown;
@@ -278,6 +282,9 @@ function parseIdentityBoundSessionMarker(raw: string): IdentityBoundSessionMarke
     return {
       sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : '',
       ...(typeof parsed.turnId === 'string' && parsed.turnId ? { turnId: parsed.turnId } : {}),
+      ...(isValidMarkerIdentityTurnId(parsed.identityTurnId)
+        ? { identityTurnId: parsed.identityTurnId }
+        : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(linkRefMode ? { linkRefMode } : {}),
       ...(parsed.trustedCaller && typeof parsed.trustedCaller === 'object' ? { trustedCaller: parsed.trustedCaller } : {}),
@@ -360,6 +367,7 @@ export function findAuthenticatedAncestorSessionContext(
       return {
         sessionId: marker.sessionId,
         turnId: marker.turnId,
+        ...(marker.identityTurnId ? { identityTurnId: marker.identityTurnId } : {}),
         ...(marker.dispatchAttempt !== undefined ? { dispatchAttempt: marker.dispatchAttempt } : {}),
         ...(marker.linkRefMode ? { linkRefMode: marker.linkRefMode } : {}),
         markerPid: pid,
@@ -444,6 +452,7 @@ export function findAncestorSessionMarkerContext(
         return {
           sessionId: marker.sessionId,
           ...(marker.turnId ? { turnId: marker.turnId } : {}),
+          ...(marker.identityTurnId ? { identityTurnId: marker.identityTurnId } : {}),
           ...(marker.dispatchAttempt !== undefined ? { dispatchAttempt: marker.dispatchAttempt } : {}),
           ...(marker.linkRefMode ? { linkRefMode: marker.linkRefMode } : {}),
           ...(marker.trustedCaller ? { trustedCaller: marker.trustedCaller } : {}),

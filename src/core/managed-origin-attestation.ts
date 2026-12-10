@@ -69,6 +69,12 @@ export function isManagedOriginSessionLocation(value: unknown): value is Managed
     && optionalString('ownerUnionId', s => /^on_[A-Za-z0-9]+$/.test(s));
 }
 
+export interface ManagedOriginBotsInviteCrossChat {
+  callerOpenId: string;
+  crossChatOrigin: import('./reply-target.js').CrossChatTurnOrigin;
+  operator: ScheduleOperatorAuthorization;
+}
+
 export interface ManagedOriginAttestation {
   sessionId: string;
   turnId: string;
@@ -80,6 +86,9 @@ export interface ManagedOriginAttestation {
   scheduleCreator?: ScheduleCreatorAuthorization;
   /** App-scoped admission for existing-task operations; no union-id lookup. */
   scheduleOperator?: ScheduleOperatorAuthorization;
+  /** Narrow `bots invite` authority for a callerless cross-chat human turn.
+   *  Never a generic current-caller claim: other consumers must ignore it. */
+  botsInviteCrossChat?: ManagedOriginBotsInviteCrossChat;
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
   /** Owning bot's live host policy. Missing on old proofs means disabled. */
@@ -194,6 +203,30 @@ function readManagedOriginAttestationProof(path: string): unknown {
   }
 }
 
+function readManagedOriginBotsInviteCrossChat(value: unknown): ManagedOriginBotsInviteCrossChat | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  const originValue = candidate.crossChatOrigin;
+  if (typeof candidate.callerOpenId !== 'string'
+    || !/^ou_[A-Za-z0-9]+$/.test(candidate.callerOpenId)
+    || !originValue || typeof originValue !== 'object' || Array.isArray(originValue)
+    || !isScheduleOperatorAuthorization(candidate.operator)) return undefined;
+  const raw = originValue as Record<string, unknown>;
+  const validOriginString = (entry: unknown): entry is string =>
+    typeof entry === 'string' && entry.trim().length > 0 && entry.length <= 256;
+  if (!validOriginString(raw.sourceChatId) || !validOriginString(raw.followedChatId)
+    || !validOriginString(raw.followedRootMessageId)) return undefined;
+  return {
+    callerOpenId: candidate.callerOpenId,
+    crossChatOrigin: {
+      sourceChatId: raw.sourceChatId,
+      followedChatId: raw.followedChatId,
+      followedRootMessageId: raw.followedRootMessageId,
+    },
+    operator: candidate.operator,
+  };
+}
+
 function validateProof(input: {
   value: unknown;
   context: ManagedOriginAttestationContext;
@@ -202,6 +235,9 @@ function validateProof(input: {
 }): ManagedOriginAttestation | undefined {
   if (!input.value || typeof input.value !== 'object' || Array.isArray(input.value)) return undefined;
   const proof = input.value as Record<string, unknown>;
+  const botsInviteCrossChat = proof.botsInviteCrossChat === undefined
+    ? undefined
+    : readManagedOriginBotsInviteCrossChat(proof.botsInviteCrossChat);
   if (proof.domain !== MANAGED_ORIGIN_PROOF_DOMAIN || proof.version !== 1
     || proof.nonce !== input.nonce
     || proof.sessionId !== input.context.sessionId
@@ -214,6 +250,7 @@ function validateProof(input: {
         || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(proof.larkAppId)))
     || (proof.scheduleCreator !== undefined && !isScheduleCreatorAuthorization(proof.scheduleCreator))
     || (proof.scheduleOperator !== undefined && !isScheduleOperatorAuthorization(proof.scheduleOperator))
+    || (proof.botsInviteCrossChat !== undefined && !botsInviteCrossChat)
     || (proof.linkRefMode !== undefined
       && proof.linkRefMode !== 'observe'
       && proof.linkRefMode !== 'enabled')
@@ -240,6 +277,7 @@ function validateProof(input: {
     ...(typeof proof.larkAppId === 'string' ? { larkAppId: proof.larkAppId } : {}),
     ...(isScheduleCreatorAuthorization(proof.scheduleCreator) ? { scheduleCreator: proof.scheduleCreator } : {}),
     ...(isScheduleOperatorAuthorization(proof.scheduleOperator) ? { scheduleOperator: proof.scheduleOperator } : {}),
+    ...(botsInviteCrossChat ? { botsInviteCrossChat } : {}),
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(proof.linkRefMode === 'observe' || proof.linkRefMode === 'enabled'
       ? { linkRefMode: proof.linkRefMode }
