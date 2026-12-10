@@ -31,7 +31,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
-import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
+import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
 import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
@@ -1261,6 +1261,8 @@ export function bwrapLarkCliDataDirArgs(dataDir: string | null | undefined): str
     : ['--unsetenv', 'LARKSUITE_CLI_DATA_DIR'];
 }
 
+const warnedUsernsFallbackPaths = new Set<string>();
+
 export function prepareDirectSandbox(opts: {
   /** Broker credentials live on the host: PID namespace degradation is forbidden. */
   bytedcliBroker?: boolean;
@@ -1341,7 +1343,13 @@ export function prepareDirectSandbox(opts: {
   if (opts.networkPolicy) sandboxNetworkLaunch(opts.networkPolicy, '/bin/true', []);
 
   // Validate marker support before creating any session files or deny masks.
-  const launch = linuxIsolationLaunch(bwrap, []);
+  const usernsSealMode = opts.networkPolicy || bwrapSupportsDisableUserns(bwrap) ? 'native' : 'seccomp';
+  const blockUserns = usernsSealMode === 'seccomp';
+  if (blockUserns && !warnedUsernsFallbackPaths.has(bwrap)) {
+    warnedUsernsFallbackPaths.add(bwrap);
+    console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
+  }
+  const launch = linuxIsolationLaunch(bwrap, [], { blockUserns });
   // --seccomp and --add-seccomp-fd are mutually exclusive. Stack both trusted
   // filters using the repeatable form for this opt-in path.
   if (opts.networkPolicy) launch.args = launch.args.map(arg => arg === '--seccomp' ? '--add-seccomp-fd' : arg);
@@ -1450,6 +1458,7 @@ export function prepareDirectSandbox(opts: {
   }
 
   const compileOptions = {
+    disableUserns: usernsSealMode === 'native',
     symlinks,
     emptyDir,
     emptiesDir: empties,
@@ -1738,7 +1747,7 @@ export function prepareDirectSandbox(opts: {
   let compactLaunch: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | null = null;
   try {
     compactLaunch = opts.useBwrapArgsFile && !opts.networkPolicy
-      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot)
+      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, { blockUserns })
       : null;
   } catch (error) {
     rollbackSandboxSetup(sessionRoot, createdMasks);

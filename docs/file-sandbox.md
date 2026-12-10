@@ -311,8 +311,11 @@ worker spawnCli
   独立的 `host-attachments/<appId>`，两个平台都对沙盒**强制只读**，用户 `sandboxPaths` 的更深可写授权也不能重新打开；
   原 `attachments/<appId>` 只保留给沙盒内 `quoted` 等确实需要自己写桶的流程。宿主不再往这个可写桶下载，因而
   「校验→open/rename」之间换目录的跨进程竞态在结构上不成立；relay 覆盖仍让两个根指向同一个宿主私有目录。
-  所有 direct sandbox 还统一 `cap-drop ALL + disable-userns`：命名空间 root 没有 `CAP_SYS_ADMIN`，不能把只读
-  bind remount 成可写（真实 bwrap 回归同时检查 remount 与宿主写回，不能只检查 argv 里有 `--ro-bind`）。
+  Linux direct sandbox 统一传入 `--cap-drop ALL`，移除包括 `CAP_SYS_ADMIN` 在内的全部能力，防止把只读挂载改为可写。
+  支持 `--disable-userns` 的 bwrap 通过该选项限制嵌套 user namespace 配额。旧版 bwrap 在普通 direct sandbox 中
+  通过 `--seccomp 3` 封堵创建入口：`unshare` 和 `clone` 携带 `CLONE_NEWUSER` 时返回 `EPERM`，
+  `clone3` 一律返回 `ENOSYS`。直接调用 `clone3` 且没有回退到 `clone` 的程序会收到这个错误。
+  启用网络策略的会话仍要求 bwrap 原生支持 `--disable-userns` 和 `--add-seccomp-fd`。
   `sandboxWithholdBotSecret` 打开时共享桶也保持只读。Range 下载的暂存文件在校验后同步打开、暂存名与目标文件名无关
   （避免 NAME_MAX）。
 
@@ -349,8 +352,8 @@ worker spawnCli
 ### Linux 隔离判据
 
 环境变量只是路由提示，不是安全边界。完整 bwrap 和仅凭据隔离 bwrap 在启动 CLI
-前都会安装一个很窄的 seccomp 规则：拒绝 `getpriority(PRIO_PROCESS, 1)`，其它
-已支持 ABI 的系统调用保持原策略。内核会把规则传给 fork / exec 的后代；清空环境、
+前都会安装 seccomp 过滤器。对已支持的 ABI，默认过滤器只拒绝 `getpriority(PRIO_PROCESS, 1)`。
+当普通 direct sandbox 使用缺少 `--disable-userns` 的 bwrap 时，同一份过滤器还会叠加上述嵌套 user namespace 阻断规则。内核会把规则传给 fork / exec 的后代；清空环境、
 替换 HOME / 数据目录或再创建 namespace 都不能移除它。
 
 CLI 通过 `os.getPriority(1)` 查询这个判据，只把成功且位于合法 nice 范围

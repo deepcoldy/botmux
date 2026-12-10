@@ -16,6 +16,7 @@
  *     bunx vitest run test/sandbox-credential-visibility.bwrap.test.ts
  * Skipped (not passed) where bwrap cannot run.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -23,13 +24,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
+import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from '../src/adapters/cli/install-root-masks.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 
 const bwrapUsable = process.platform === 'linux'
-  && spawnSync('sh', ['-c', 'command -v bwrap'], { stdio: 'ignore' }).status === 0
-  && spawnSync('bwrap', [
+  && spawnSync(hostBwrap(), [
     '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
     '--ro-bind', '/usr', '/usr', '--ro-bind', '/bin', '/bin',
     ...(existsSync('/lib') ? ['--ro-bind', '/lib', '/lib'] : []),
@@ -81,7 +81,7 @@ d('sandbox credential visibility (real bubblewrap)', () => {
       if (r.access !== 'deny') continue;
       try { if (statSync(r.path).isFile()) filePaths.add(r.path); } catch { /* absent → dir mask */ }
     }
-    const compiled = compileToBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: workingDir });
+    const compiled = compileHostBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: workingDir });
     chmodSync(emptyDir, 0o000);
     for (const f of compiled.emptyFiles) writeFileSync(f.path, '', { mode: 0o000 });
     for (const m of compiled.maskMounts) {
@@ -93,7 +93,7 @@ d('sandbox credential visibility (real bubblewrap)', () => {
   }
 
   const sh = (cmd: string, argv = args) => {
-    const r = spawnSync('bwrap', [...argv, '/bin/sh', '-c', cmd], { encoding: 'utf8' });
+    const r = spawnSync(...hostBwrapLaunch([...argv, '/bin/sh', '-c', cmd]), { encoding: 'utf8' });
     return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
   };
   const q = (p: string) => JSON.stringify(p);
