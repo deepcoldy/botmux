@@ -5,12 +5,14 @@ import {
   HOSTED_LARK_DELIVERY_IPC_PATH,
   HOSTED_LARK_DELIVERY_PATH,
   HOSTED_LARK_IDENTITY_HEADER,
+  HOSTED_LARK_TURN_PROOF_INVALID_HEADER,
   HostedLarkDeliveryError,
   hostedCardResponse,
   parseHostedLarkEnvelope,
   verifyHostedLarkDelivery,
 } from '../im/lark/hosted/hosted-delivery.js';
-import { hostedLarkIdentityKeysFor } from '../platform/hosted-lark-identity.js';
+import { hostedLarkIdentityKeysFor, hostedTurnProofKeysFor } from '../platform/hosted-lark-identity.js';
+import { inspectHostedTurnProof, verifyHostedTurnProof } from '../im/lark/hosted/turn-proof.js';
 import { platformTunnelIdentityForPeer } from '../platform/tunnel-peers.js';
 
 const HOSTED_LARK_BODY_LIMIT = 17 << 20;
@@ -155,13 +157,44 @@ export async function handleHostedLarkRoute(
     return true;
   }
 
+  let turnProofValid = true;
+  if (envelope.turnProof && envelope.turnGrantId) {
+    turnProofValid = false;
+    try {
+      const { keyId } = inspectHostedTurnProof(envelope.turnProof);
+      for (const publicKey of hostedTurnProofKeysFor(identity)) {
+        try {
+          verifyHostedTurnProof(envelope.turnProof, [{ keyId, publicKey: Buffer.from(publicKey, 'base64url') }], {
+            now: () => Math.floor((deps.now?.() ?? new Date()).getTime() / 1000),
+            binding: {
+              platformId: envelope.platformId,
+              machineId: peer.machineId,
+              appId: envelope.appId,
+              hostedBotId: envelope.hostedBotId,
+              hostedGeneration: envelope.generation,
+              hostedIncarnation: envelope.incarnation,
+              ...(envelope.eventId ? { eventId: envelope.eventId } : {}),
+              eventType: envelope.eventType,
+              ...(envelope.messageId ? { messageId: envelope.messageId } : {}),
+              bodySha256: envelope.bodySha256,
+              turnGrantId: envelope.turnGrantId,
+            },
+          });
+          turnProofValid = true;
+          break;
+        } catch { /* try the other currently registered key */ }
+      }
+    } catch { /* malformed source loses credential authority only */ }
+  }
+
   let upstream: Response;
   try {
     // The platform identity is intentionally not forwarded. The daemon trusts
     // only the host-HMAC IPC hop and revalidates the raw envelope and target.
     upstream = await deps.proxyToDaemon(envelope.appId, HOSTED_LARK_DELIVERY_IPC_PATH, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json',
+        ...(!turnProofValid ? { [HOSTED_LARK_TURN_PROOF_INVALID_HEADER]: '1' } : {}) },
       body: body as unknown as BodyInit,
     });
   } catch {

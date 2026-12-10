@@ -56,6 +56,7 @@ import {
   freezeDagBotSnapshots,
   resolveBotConfig,
   serializeFrozenBotSnapshots,
+  workflowLarkSecretById,
 } from './bot-resolve.js';
 import {
   artifactRef,
@@ -1622,7 +1623,7 @@ async function runArchitectCli(
   },
 ): Promise<ArchitectOutcome> {
   const bots = opts.bots;
-  const secretById = new Map(bots.map((b) => [b.larkAppId, b.larkAppSecret]));
+  const secretById = workflowLarkSecretById(bots);
   // The authoritative constructor rejects disableCliBypass=true: architect and
   // goal workers both require CLI bypass permissions by product contract.
   const runDir = runDirFor(runId, baseDir);

@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import {
   hostedIngressCardAckBudgetMs,
+  hostedIngressTurnSourceRef,
   markHostedIngressDuplicate,
   startHostedLarkConnection,
 } from './transport/hosted-connection.js';
@@ -4013,6 +4014,11 @@ export async function checkGroupMessageAccess(
 
 // ─── Event callbacks ─────────────────────────────────────────────────────
 
+function hostedRoutingTurnSource(): Pick<RoutingContext, 'turnSourceRef'> {
+  const turnSourceRef = hostedIngressTurnSourceRef();
+  return turnSourceRef ? { turnSourceRef } : {};
+}
+
 /** Routing context computed from the incoming message — describes the
  *  conversational unit (`scope`) and the addressing key (`anchor`) used
  *  throughout the rest of the system. The dispatcher computes this once
@@ -4032,6 +4038,8 @@ export interface RoutingContext {
    *  replace it with a daemon-owned synthetic anchor for a dedicated receiver
    *  session; the visible chatId/scope remain unchanged. */
   anchor: string;
+  /** Opaque daemon-memory reference captured from authenticated hosted delivery. */
+  turnSourceRef?: string;
   /** Daemon-only validated principal-lane registry key. Never derived from the
    * event and never used as a Lark destination. */
   runtimeRoutingAnchor?: string;
@@ -7345,6 +7353,7 @@ export function createLarkEventDispatcherRuntime(
     beforeDispatch: () => void,
   ): Promise<DurableLarkCanonicalHandlerResult | void> => {
     const ctx: RoutingContext = {
+      ...hostedRoutingTurnSource(),
       larkAppId, chatId: binding.chatId, chatType: 'p2p', scope: 'thread', anchor: binding.rootMessageId,
       messageId: data.message.message_id, oncallPrivateIntake: binding,
     };
@@ -7912,7 +7921,7 @@ export function createLarkEventDispatcherRuntime(
                 `[auto-start:新话题] ${chatId.substring(0, 12)} 其他机器人开新话题免@自动开工 ` +
                 `msg=${messageId.substring(0, 12)} sender=${senderOpenId?.substring(0, 12) ?? '-'} reason=${seedBotTalk.reason}`,
               );
-              const seedCtx: RoutingContext = { chatId, messageId, chatType, larkAppId, scope: seedScope, anchor: seedAnchor };
+              const seedCtx: RoutingContext = { ...hostedRoutingTurnSource(), chatId, messageId, chatType, larkAppId, scope: seedScope, anchor: seedAnchor };
               const seedPayload = { data, ctx: seedCtx, ownsSession: false };
               if (primary) {
                 preparePrimaryRoutingContext(seedCtx, primary);
@@ -7976,6 +7985,7 @@ export function createLarkEventDispatcherRuntime(
             + `sourceChat=${botCrossChatFollowUp.sourceChatId.substring(0, 12)} session=${botCrossChatFollowUp.sourceSessionId.substring(0, 8)}`,
           );
           const routedCtx: RoutingContext = {
+            ...hostedRoutingTurnSource(),
             scope: botCrossChatFollowUp.scope,
             anchor: botCrossChatFollowUp.anchor,
             ...(botCrossChatFollowUp.runtimeRoutingAnchor
@@ -9312,6 +9322,7 @@ export function createLarkEventDispatcherRuntime(
         );
       }
       const ctx: RoutingContext = {
+        ...hostedRoutingTurnSource(),
         chatId: crossChatFollowUp?.sourceChatId ?? chatId,
         messageId,
         chatType,

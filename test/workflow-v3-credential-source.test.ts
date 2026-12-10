@@ -12,6 +12,7 @@ import {
   botToSnapshot,
   parseFrozenBotSnapshots,
   serializeFrozenBotSnapshots,
+  workflowLarkSecretById,
 } from '../src/workflows/v3/bot-resolve.js';
 import { GOAL_ENV, type RunNodeRequest } from '../src/workflows/v3/contract.js';
 import { createEphemeralPool } from '../src/workflows/v3/ephemeral-pool.js';
@@ -146,5 +147,16 @@ describe('v3 Claude credential source', () => {
     expect(() => parseFrozenBotSnapshots({ '': {
       ...base, credentialsSourceDir: 'accounts/b',
     } })).toThrow(/absolute path/);
+  });
+
+  it('filters hosted secrets from live secret resolvers while preserving direct values', () => {
+    const resolved = workflowLarkSecretById([
+      { larkAppId: 'cli_direct', larkAppSecret: 'direct-secret' },
+      { larkAppId: 'cli_hosted', larkAppSecret: 'hosted-canary',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test' } },
+    ]);
+    expect(resolved.get('cli_direct')).toBe('direct-secret');
+    expect(resolved.has('cli_hosted')).toBe(true);
+    expect(resolved.get('cli_hosted')).toBeUndefined();
   });
 });

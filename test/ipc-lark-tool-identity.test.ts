@@ -1134,7 +1134,7 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(JSON.stringify(body)).not.toContain('https://');
     expect(body.error).toContain('[reason=platform_not_authorized]');
     expect(platformRequest).toHaveBeenCalledTimes(1);
-    expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'] });
+    expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn' });
     expect(dm).not.toHaveBeenCalled();
     expect(reply.mock.calls.map(c => String(c[2])).join('')).not.toContain('https://');
   });

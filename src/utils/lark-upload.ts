@@ -46,7 +46,19 @@ function getClient(appId: string, secret: string, brand: Brand, openApiBaseUrl?:
   return cached.client;
 }
 
-export async function uploadImageBuffer(appId: string, secret: string, buf: Buffer, brand: Brand = 'feishu', openApiBaseUrl?: string): Promise<string> {
+export async function uploadImageBuffer(
+  appId: string,
+  secret: string,
+  buf: Buffer,
+  brand: Brand = 'feishu',
+  openApiBaseUrl?: string,
+  hosted = false,
+): Promise<string> {
+  if (hosted) {
+    // Keep the daemon IPC credential out of this legacy direct client path too.
+    const { uploadHostedImageBuffer } = await import('./hosted-lark-upload.js');
+    return uploadHostedImageBuffer(buf);
+  }
   const c = getClient(appId, secret, brand, openApiBaseUrl);
   try {
     const res = await c.im.v1.image.create({

@@ -270,7 +270,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; dataEncoding?: string; clientDefaults?: unknown };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; hostedTurnProofKey?: string; dataEncoding?: string; clientDefaults?: unknown };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -284,7 +284,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         registerHostedLarkIdentityKey(sock, {
           machineId: opts.binding.machineId,
           platformUrl: opts.binding.platformUrl,
-        }, msg.hostedLarkIdentityKey);
+        }, msg.hostedLarkIdentityKey, msg.hostedTurnProofKey);
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
         // Absent means an older/no-defaults server; an explicit empty value
         // clears platform-owned state. Never merge this into user config.json.
