@@ -2,7 +2,7 @@
 
 `botmux ask buttons` 等待真人回答期间，暂无输出是正常状态。Agent 应复用原等待进程直到回答或正常超时，不发送 Ctrl-C、kill，也不取消等待工具来提前收尾。命令等待期间拦截 SIGINT，并在 stderr 提示继续等待；会话的正式终止仍由宿主管理。
 
-需要让 Agent 先结束当前回合、真人作答后再由 daemon 唤醒时，用 `botmux ask buttons --no-wait`：daemon 完成登记并确认卡片送达后，命令立即在 stdout 打印 `{"requestId","status":"pending","askId","cardMessageId"}` 并以 0 退出，不阻塞等待答案。作答、超时或失效后仍走同一套持久回执与空闲接续。`--no-wait` 不改变超时：省略 `--timeout` 仍是默认 300 秒，长人工门禁必须同时显式给 `--timeout 3600` 或 `0`。登记或卡片送达确认失败时命令以 3 退出、stdout 为 `status:"error"` JSON，调用方应按失败处理（可用稳定 `--request-id` 幂等重试）。
+需要让 Agent 先结束当前回合、真人作答后再由 daemon 唤醒时，用 `botmux ask buttons --no-wait`：daemon 完成登记并确认卡片送达后，命令立即在 stdout 打印 `{"requestId","status":"pending","askId","cardMessageId"}` 并以 0 退出，不阻塞等待答案。作答、超时或失效后仍走同一套持久回执与空闲接续。`--no-wait` 不改变超时：省略 `--timeout` 仍是默认 300 秒，长人工门禁必须同时显式给 `--timeout 3600` 或 `0`。登记或卡片送达确认失败时命令以 3 退出、stdout 为 `status:"error"` JSON；此时 daemon 会把该次登记作废，迟到的卡片点击不会再唤醒会话，调用方应按失败处理并重新发起（新调用生成新 requestId；仅在确认前的连接断开场景，同一 `--request-id` 可幂等重连）。
 
 省略 `--timeout` 仍默认 300 秒，正数范围为 10–3600 秒。显式 `botmux ask buttons --timeout 0` 表示无截止时间，直到真人回答或宿主正式关闭/撤销。CLI 和 daemon 必须同时支持此能力：无期限请求走 `/api/asks/no-deadline-v1`，旧 daemon 明确拒绝，不自动降级。Hook、权限确认和其他宿主 Ask 的有限超时策略不变。
 

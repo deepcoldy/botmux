@@ -853,6 +853,24 @@ describe('botmux ask buttons --no-wait', () => {
     expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled' });
   });
 
+  it('accepts a raw terminal AskResult from an older daemon or ended gateway route', async () => {
+    const { result } = await withFakeDaemon(() => ({
+      status: 200,
+      payload: { kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false },
+    }));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled', result: { kind: 'answered' } });
+  });
+
+  it('exits non-zero for a raw invalidated AskResult', async () => {
+    const { result } = await withFakeDaemon(() => ({
+      status: 200,
+      payload: { kind: 'invalidated', reason: 'session closed', selected: null, by: null, comment: null, timedOut: false },
+    }));
+    expect(result.status).toBe(3);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled', result: { kind: 'invalidated' } });
+  });
+
   it('without --no-wait the same daemon answer still blocks, prints the key and acknowledges', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-sync-'));
     tempDirs.push(dataDir);

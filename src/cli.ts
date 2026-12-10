@@ -22499,9 +22499,19 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       await writeAndFlush(process.stdout, JSON.stringify(payload) + '\n');
       process.exit(0);
     }
-    if (meta.status === 'settled') {
-      const resultKind = (meta.result as Record<string, unknown> | null | undefined)?.kind;
-      await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: meta.result ?? null }) + '\n');
+    // An older daemon (or a native-gateway `ended` route) answers with a raw
+    // terminal AskResult instead of the {status} registration envelope. Accept
+    // that shape as an already-settled registration rather than reporting a
+    // misleading confirmation failure.
+    const rawResultKind = typeof meta.kind === 'string' ? meta.kind : undefined;
+    const settledResult = meta.status === 'settled'
+      ? (meta.result ?? null)
+      : (rawResultKind === 'answered' || rawResultKind === 'timedOut' || rawResultKind === 'invalidated'
+        ? meta
+        : undefined);
+    if (meta.status === 'settled' || settledResult !== undefined) {
+      const resultKind = (settledResult as Record<string, unknown> | null | undefined)?.kind;
+      await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: settledResult }) + '\n');
       if (resultKind === 'answered') process.exit(0);
       console.error(`botmux ask: --no-wait 登记的卡片已落到 ${typeof resultKind === 'string' ? resultKind : '未知结局'}，未进入等待`);
       process.exit(3);

@@ -383,6 +383,20 @@ export function createExplicitAskContinuation(deps: {
         }
       }
       if (now() >= deadline) {
+        // The caller has already been told the registration failed (the
+        // daemon returns 502 and the CLI exits 3). The card dispatch may
+        // still be in flight, so tear the registration down: invalidate the
+        // broker ask so a late card cannot be answered as if live, and mark
+        // the receipt consumed so the sweep does not dispatch a recovery
+        // turn for a failure the caller already observed. The detached wait
+        // re-reads this receipt when it settles and preserves the marker.
+        try { deps.invalidate?.(input, 'explicit Ask card acknowledgement timed out'); }
+        catch (error) { deps.onError(error); }
+        const deadlineKey = keyFor(input);
+        const deadlineReceipt = read(deadlineKey);
+        if (deadlineReceipt && !deadlineReceipt.acknowledged) {
+          write(deadlineKey, { ...deadlineReceipt, acknowledged: true });
+        }
         throw new Error('explicit Ask card delivery acknowledgement timed out');
       }
       await sleep(pollMs);

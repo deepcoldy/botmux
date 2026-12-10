@@ -1036,6 +1036,32 @@ describe('explicit Ask no-wait registration', () => {
     await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
   });
 
+  it('tears down a timed-out no-wait registration so a late answer never wakes the session', async () => {
+    const t = noWaitSetup();
+    let resolveRegister: (r: AskResult) => void = () => {};
+    t.register.mockImplementation(() => new Promise<AskResult>(resolve => { resolveRegister = resolve; }));
+    const invalidate = vi.fn();
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      invalidate,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    // The card delivery lands late and the human answers after the caller
+    // already received the failure.
+    resolveRegister(answer);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    clock += 10_000;
+    await manager.sweep();
+    expect(t.dispatch).not.toHaveBeenCalled();
+  });
+
   it('a no-wait ask still wakes the session through the normal sweep after an answer', async () => {
     const t = noWaitSetup();
     t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card' });

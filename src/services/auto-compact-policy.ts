@@ -76,11 +76,6 @@ export function normalizeAutoCompactConfig(value: unknown): AutoCompactConfig | 
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Lenient reader for hand-edited blocks: a malformed block is ignored whole. */
-export function readAutoCompactConfig(raw: unknown): AutoCompactConfig | undefined {
-  try { return normalizeAutoCompactConfig(raw); } catch { return undefined; }
-}
-
 /** Field-wise merge. The bot layer wins field by field, including an
  *  explicit cap disable: a bot `maxTokens` of `0`/`null` resolves to no
  *  cap even when the global layer sets one. */
