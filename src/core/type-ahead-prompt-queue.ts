@@ -1,6 +1,5 @@
 import type { DaemonSession } from './types.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
-import { removePromptContextForTurn } from '../services/prompt-context-store.js';
 
 function normalizedTurnIds(turnIds: readonly string[]): string[] {
   // Every live queued turn may fire a hook. Never silently evict a live
@@ -30,21 +29,6 @@ function isLiveTypeAheadTurn(
 ): boolean {
   return ds.typeAheadPromptTurnIds?.includes(turnId) === true
     || ds.typeAheadClaimedTurnIds?.has(turnId) === true;
-}
-
-/** Whether any daemon-side type-ahead projection still tracks this turn. */
-export function hasTypeAheadProjection(
-  ds: Pick<DaemonSession,
-    | 'typeAheadPromptTurnIds'
-    | 'typeAheadClaimedTurnIds'
-    | 'typeAheadDeliveryByTurnId'
-    | 'typeAheadWriteIdByTurnId'>,
-  turnId: string,
-): boolean {
-  return ds.typeAheadPromptTurnIds?.includes(turnId) === true
-    || ds.typeAheadClaimedTurnIds?.has(turnId) === true
-    || ds.typeAheadDeliveryByTurnId?.has(turnId) === true
-    || ds.typeAheadWriteIdByTurnId?.has(turnId) === true;
 }
 
 /** All live type-ahead turn IDs still owned by the worker's queue, including
@@ -127,17 +111,17 @@ export function promoteTypeAheadPromptTurn(ds: DaemonSession, turnId: string): v
 }
 
 /**
- * A dropped/folded/terminal queued turn can never claim its sidecar later.
- * If it has already become the managed origin, leave the file for the ordinary
- * current-turn claim path; only the stale queue entry is removed here.
+ * A dropped/folded/terminal queued turn immediately stops being a claim
+ * candidate. Never unlink its current sidecar here: this drop may be delayed
+ * behind a retry admission that the worker had not observed yet. The next
+ * admission atomically replaces the old envelope; TTL/cap handles disk cleanup.
+ * If it has already become the managed origin, the ordinary current-turn claim
+ * path remains available throughout.
  */
 export function dropTypeAheadPromptTurn(ds: DaemonSession, turnId: string): void {
   ds.typeAheadPromptTurnIds = (ds.typeAheadPromptTurnIds ?? []).filter(id => id !== turnId);
   forgetClaimedTypeAheadTurn(ds, turnId);
   forgetTypeAheadWrite(ds, turnId);
-  if (ds.managedTurnOrigin?.turnId !== turnId) {
-    removePromptContextForTurn(ds.session.sessionId, turnId);
-  }
 }
 
 /**
@@ -145,9 +129,13 @@ export function dropTypeAheadPromptTurn(ds: DaemonSession, turnId: string): void
  * complete live queue, including records restored by a replacement worker.
  * Entries absent from it are stale; live records keep their existing sidecars
  * and delivery evidence until a new physical write observation replaces it.
+ *
+ * Never unlink sidecars here: a delayed snapshot can predate a retry admission
+ * that the worker had not observed yet. Absent turns simply stop being claim
+ * candidates; their next admission atomically replaces the old sidecar, while
+ * the store's TTL/cap bound handles eventual disk cleanup.
  */
 export function reconcileTypeAheadPromptTurns(ds: DaemonSession, turnIds: readonly string[]): void {
-  const previous = ds.typeAheadPromptTurnIds ?? [];
   const next = normalizedTurnIds(turnIds);
   const live = new Set(next);
   if (ds.typeAheadClaimedTurnIds) {
@@ -164,9 +152,5 @@ export function reconcileTypeAheadPromptTurns(ds: DaemonSession, turnIds: readon
   ]);
   for (const turnId of evidenced) {
     if (!live.has(turnId)) forgetTypeAheadWrite(ds, turnId);
-  }
-  for (const turnId of previous) {
-    if (live.has(turnId) || ds.managedTurnOrigin?.turnId === turnId) continue;
-    removePromptContextForTurn(ds.session.sessionId, turnId);
   }
 }

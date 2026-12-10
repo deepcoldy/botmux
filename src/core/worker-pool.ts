@@ -62,7 +62,6 @@ import {
 } from '../services/queued-activation-reconcile.js';
 import {
   dropTypeAheadPromptTurn,
-  hasTypeAheadProjection,
   noteTypeAheadDelivery,
   noteTypeAheadPromptTurn,
   promoteTypeAheadPromptTurn,
@@ -15874,38 +15873,6 @@ function currentTurnDispatchAttempt(ds: DaemonSession): number | undefined {
   return ds.currentTurnId && ds.turnDispatchAttemptHighWater?.turnId === ds.currentTurnId
     ? ds.turnDispatchAttemptHighWater.dispatchAttempt
     : undefined;
-}
-
-/**
- * An attempt-less `turn_input_superseded` retires the ordinary (unattempted)
- * record of a turn, but the type-ahead projection and its sidecar are keyed by
- * turnId and shared by every dispatch attempt. A newer numeric retry of the
- * same turn can still be live (same-turnId sibling in the worker/bridge queue),
- * so the turn-scoped projection must not be torn down in that case: the retry
- * owns the queue entry, write identity and unclaimed sidecar.
- *
- * Signals are deliberately conservative (prefer keeping state; queue
- * snapshots and terminal settlement prune a genuinely dead retry later):
- *  - an unsettled numeric accepted-input obligation in this generation; or
- *  - a numeric dispatch-attempt high-water for this turn (covers a retry that
- *    is still queued in the worker/bridge before daemon acceptance).
- */
-function hasLiveNumericSiblingAttempt(
-  ds: DaemonSession,
-  turnId: string,
-  workerGeneration: number,
-): boolean {
-  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
-    if (entry.turnId === turnId
-      && typeof entry.dispatchAttempt === 'number'
-      && entry.workerGeneration === workerGeneration) {
-      return true;
-    }
-  }
-  const highWater = ds.turnDispatchAttemptHighWater;
-  return highWater?.turnId === turnId
-    && typeof highWater.dispatchAttempt === 'number'
-    && highWater.dispatchAttempt > 0;
 }
 
 function hasOpenCurrentTurnExecution(ds: DaemonSession): boolean {
@@ -31735,21 +31702,6 @@ function setupWorkerHandlers(
         ) {
           logger.warn(`[${t}] Ignored turn_input_superseded from stale worker generation`);
           break;
-        }
-        // Attempt-less bridge/structured supersession (pre-start lease expiry,
-        // head-of-line drop, mark expiry) removes the worker's queue record
-        // without emitting type_ahead_turn_dropped or a snapshot. Retire the
-        // daemon projection too: a hook-claimed turn otherwise stays in
-        // typeAheadClaimedTurnIds, so the card keeps projecting Steer and a
-        // late same-write receipt is accepted. Durable attempts settle via
-        // turn_terminal and keep their attempt-scoped state here.
-        if (
-          msg.dispatchAttempt === undefined
-          && hasTypeAheadProjection(ds, msg.turnId)
-          && !hasLiveNumericSiblingAttempt(ds, msg.turnId, workerGeneration)
-        ) {
-          dropTypeAheadPromptTurn(ds, msg.turnId);
-          publishWaitingStateChange(ds);
         }
         rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input superseded: ${msg.reason}`));
         // Internal settlement for a previously committed/submitted turn whose
