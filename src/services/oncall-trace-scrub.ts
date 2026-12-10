@@ -343,39 +343,40 @@ function parsePemMarker(
   const kwStart = kw.index;
   const kwEnd = kwStart + kind.length;
 
-  // Nearest dash run ending at or before the keyword (binary search).
-  let lo = 0;
-  let hi = dashRuns.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (dashRuns[mid]![1] <= kwStart) lo = mid + 1;
-    else hi = mid;
-  }
-  const lead = lo > 0 ? dashRuns[lo - 1] : undefined;
+  // Resolve the lead dash run. First prefer the dash run IMMEDIATELY adjacent
+  // to the keyword (counted backward): this is orthogonal to any older long run
+  // on a previous line (a `---` divider or prior block must not hide a later
+  // `--BEGIN`). Otherwise the dash run is separated by glue (`-----XEND`), so
+  // binary-search the precomputed >=3 runs on the same line.
   let leadStart: number;
   let leadEnd: number;
   let leadDashes: number;
   let leadGlue: string;
-  if (lead) {
+
+  let adjacent = kwStart;
+  while (adjacent > 0 && text[adjacent - 1] === '-') adjacent--;
+  const immediateDashes = kwStart - adjacent;
+  if (immediateDashes >= 1) {
+    leadStart = adjacent;
+    leadEnd = kwStart;
+    leadDashes = immediateDashes;
+    leadGlue = '';
+  } else {
+    let lo = 0;
+    let hi = dashRuns.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (dashRuns[mid]![1] <= kwStart) lo = mid + 1;
+      else hi = mid;
+    }
+    const lead = lo > 0 ? dashRuns[lo - 1] : undefined;
+    if (!lead) return null;
     [leadStart, leadEnd] = lead;
     if (kwStart - leadEnd > 0 && /[\r\n]/.test(text.slice(leadEnd, kwStart))) return null; // different line
     leadGlue = text.slice(leadEnd, kwStart);
     leadDashes = leadEnd - leadStart;
-  } else {
-    // No >=3 run: tolerate one/two-dash malformed declarations (`--BEGIN`,
-    // `-BEGIN`) by counting the dash run immediately preceding the keyword.
-    let s = kwStart;
-    while (s > 0 && text[s - 1] === '-') s--;
-    leadDashes = kwStart - s;
-    if (leadDashes < 1) return null; // prose keyword, not a marker
-    leadStart = s;
-    leadEnd = kwStart;
-    leadGlue = '';
   }
-  if (leadDashes < 3) {
-    // Short dash runs are never canonical but an explicit PRIVATE KEY
-    // declaration still enters the fail-closed path via canonical=false.
-  }
+  if (leadDashes < 1) return null; // prose keyword, not a marker
   // Strict PEM has the keyword directly after the dash run, and the dash run
   // directly after line-start/whitespace. Any glue on either side (`X-----END`,
   // `-----XEND`, `----- END`) makes the header malformed.

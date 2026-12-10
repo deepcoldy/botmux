@@ -2292,6 +2292,18 @@ it('#4810 R8: prefix-glued END, one/two-dash declarations and request* compact S
   expect(enc).not.toContain('OPAQUE-SID');
 });
 
+it('#4810 R9: a historical long dash run must not hide a later short-dash block', () => {
+  // A `---` divider on a previous line must not make the lead lookup return
+  // null before considering the immediate `--BEGIN` run.
+  const divider = '---\n\n--BEGIN PRIVATE KEY--\n\nSECRET-AFTER-DIVIDER\n\n--END PRIVATE KEY--';
+  expect(scrubTraceArtifactText(divider)).not.toContain('SECRET-AFTER-DIVIDER');
+  // A prior canonical block followed by a one/two-dash block is also scrubbed.
+  const prior = '-----BEGIN PRIVATE KEY-----\nFIRST\n-----END PRIVATE KEY-----\n\n-BEGIN PRIVATE KEY-\nSECOND\n-END PRIVATE KEY-';
+  const priorOut = scrubTraceArtifactText(prior);
+  expect(priorOut).not.toContain('FIRST');
+  expect(priorOut).not.toContain('SECOND');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
