@@ -585,6 +585,73 @@ describe('worker fingerprint fallback and queue hold events', () => {
     ]);
   });
 
+  it('drains the current transcript before settling an expired fingerprint-less head', () => {
+    // Drain-ordering regression (review P2): the legacy head's user/assistant
+    // records are already written to the current path but not yet consumed by
+    // this tick's end-of-tick drain. Settling the head first used to emit
+    // bridge_mark_expired and let the late records synthesise a local turn.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-drain-before-settle-'));
+    tempDirs.push(dir);
+    const oldPath = join(dir, 'own.jsonl');
+    const target = join(dir, '66666666-6666-4666-8666-666666666666.jsonl');
+
+    const legacyText = '<user_message>legacy input already on the current transcript</user_message>';
+    const successorText = '<user_message>successor fingerprint in the rotated transcript</user_message>';
+    const legacyUser = {
+      type: 'user', uuid: 'u-legacy-drain', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: legacyText },
+    };
+    const legacyAssistant = {
+      type: 'assistant', uuid: 'a-legacy-drain', timestamp: new Date(T + 96_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'legacy answer' }] },
+    };
+    writeFileSync(oldPath, [JSON.stringify(legacyUser), JSON.stringify(legacyAssistant)].join('\n') + '\n');
+    utimesSync(oldPath, new Date(T - 6_000), new Date(T - 6_000));
+
+    const successorUser = {
+      type: 'user', uuid: 'u-successor-drain', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: successorText },
+    };
+    writeFileSync(target, JSON.stringify(successorUser) + '\n');
+    utimesSync(target, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('later-fp', makeFingerprint(successorText), T, normaliseForFingerprint(successorText));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, oldPath, matched => {
+      // Mirror bridgeApplyFingerprintSwitch: drain the old path first, then
+      // pivot and ingest the matched rotated path.
+      const prev = scope.bridgeJsonlPath as string;
+      if (prev) {
+        const drainedOld = drainTranscript(prev, (scope.bridgeOffset as number) ?? 0);
+        scope.bridgeOffset = drainedOld.newOffset;
+        queue.ingest(drainedOld.events, prev);
+      }
+      switches.push(matched);
+      scope.bridgeJsonlPath = matched;
+      const drainedNew = drainTranscript(matched, 0);
+      scope.bridgeOffset = drainedNew.newOffset;
+      queue.ingest(drainedNew.events, matched);
+    });
+    scope.drainTranscript = drainTranscript;
+    scope.bridgeOffset = 0;
+
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(switches).toEqual([target]);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'turn_input_superseded', turnId: 'legacy-head', reason: 'bridge_mark_expired',
+    }));
+    const legacy = queue.peek().find(t => t.turnId === 'legacy-head');
+    expect(legacy?.started).toBe(true);
+    expect(legacy?.isLocal).toBeFalsy();
+    expect(queue.peek().some(t => typeof t.turnId === 'string' && t.turnId.startsWith('local-'))).toBe(false);
+  });
+
   it('keeps later expired marks after a queue-only rescue until the held head settles', () => {
     vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
     const T = Date.now();

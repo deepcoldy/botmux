@@ -20793,6 +20793,38 @@ function bridgeIngest(): void {
         // cannot be selected by fingerprint rescue, so settle an expired head
         // before scanning a later turn. A protected head blocks the rescue.
         if (!expired.includes(fifoHead)) break;
+        // Such a head binds on the NEXT user turn-start unconditionally. Its
+        // user/assistant record may already be written to the current path but
+        // not yet consumed by this tick's end-of-tick drain. Drain that tail
+        // and re-read FIFO before settling: a late record must claim the head
+        // instead of the head being dropped and its records later synthesised
+        // as a local turn. bridgeOffset is intentionally not advanced here;
+        // the normal end-of-tick drain re-reads the same bytes and the queue's
+        // uuid dedupe makes the replay a no-op for attribution while the
+        // per-record observers still run once on that drain.
+        if (bridgeJsonlPath) {
+          try {
+            const preDrainManagedNativeId = lastInitConfig?.cliId === 'claude-code'
+              && lastInitConfig.apiOnly === true && !lastInitConfig.adoptMode
+              && isHttpVirtualSession(lastInitConfig.chatId)
+              ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
+              : undefined;
+            const preSettleDrain = drainTranscript(bridgeJsonlPath, bridgeOffset, preDrainManagedNativeId !== undefined);
+            if (preSettleDrain.events.length > 0) {
+              bridgeQueue.ingest(
+                preSettleDrain.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot,
+                preDrainManagedNativeId && preSettleDrain.appendStream
+                  ? { ...preSettleDrain.appendStream, nativeSessionId: preDrainManagedNativeId, generation: bridgeTranscriptGeneration, end: preSettleDrain.newOffset }
+                  : undefined,
+                { directSubmitLive: true },
+              );
+            }
+          } catch (err) {
+            log(`Bridge pre-expiry drain failed for turnId=${fifoHead.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        const recheckedHead = bridgeQueue.peek().find(t => !t.started);
+        if (recheckedHead !== fifoHead) continue;
         const settledLegacy = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, fifoHead);
         if (settledLegacy.length === 0) break;
         settleExpiredTurns(settledLegacy);
