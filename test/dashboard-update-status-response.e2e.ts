@@ -46,6 +46,104 @@ describe('recovering from an unreadable version response', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
+  async function routeVersionFixture(page: Page, onStatus: (route: import('playwright').Route) => Promise<void>) {
+    await page.route('**/*', route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+      if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+      if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+      if (path === '/api/update/status') return onStatus(route);
+      if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+      if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+      return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+    });
+  }
+
+  it('keeps the settings version and topbar in sync when either control refreshes', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    let current = '3.59.20';
+    try {
+      await routeVersionFixture(page, route => route.fulfill({ json: { ...status, current } }));
+      await page.goto('http://dashboard.test/#/settings');
+      const chip = page.locator('.dashboard-version-chip');
+      const cardVersion = page.locator('#settings-update .update-version strong');
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.59.20');
+      await chip.click();
+      current = '3.60.0';
+      await page.locator('.dashboard-version-refresh').click();
+      await expect.poll(() => chip.locator('span').first().textContent()).toBe('v3.60.0');
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.60.0');
+      await page.locator('.dashboard-version-close').click();
+      current = '3.61.0';
+      await page.locator('#settings-update [data-up=check]').click();
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.61.0');
+      await expect.poll(() => chip.locator('span').first().textContent()).toBe('v3.61.0');
+    } finally { await page.close(); }
+  });
+
+  it('bypasses a cached settings version when the server already has a newer install', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    try {
+      await page.addInitScript(cachedStatus => {
+        const original = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const response = await original(input, init);
+          if (String(input).includes('/api/update/status') && init?.cache !== 'no-store') {
+            return Response.json(cachedStatus);
+          }
+          return response;
+        };
+      }, status);
+      await routeVersionFixture(page, route => route.fulfill({ json: { ...status, current: '3.60.0' } }));
+      await page.goto('http://dashboard.test/#/settings');
+      await expect.poll(() => page.locator('.dashboard-version-chip span').first().textContent()).toBe('v3.60.0');
+      await expect.poll(() => page.locator('#settings-update .update-version strong').textContent()).toBe('v3.60.0');
+    } finally { await page.close(); }
+  });
+
+  it.each(['settings', 'topbar'] as const)('ignores an older %s response after the other control reads a newer version', async olderControl => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    const settled = await installStatusSettledCounter(page);
+    let holdNext = false;
+    let releaseOlder = () => {};
+    const olderHeld = new Promise<void>(resolve => { releaseOlder = resolve; });
+    let markOlderSeen = () => {};
+    const olderSeen = new Promise<void>(resolve => { markOlderSeen = resolve; });
+    let current = '3.59.20';
+    try {
+      await routeVersionFixture(page, async route => {
+        const snapshot = { ...status, current };
+        if (holdNext) {
+          holdNext = false;
+          markOlderSeen();
+          await olderHeld;
+        }
+        await route.fulfill({ json: snapshot });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const chip = page.locator('.dashboard-version-chip');
+      const cardVersion = page.locator('#settings-update .update-version strong');
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.59.20');
+      await expect.poll(settled).toBe(2);
+      if (olderControl === 'topbar') await chip.click();
+      holdNext = true;
+      await page.locator(olderControl === 'settings' ? '#settings-update [data-up=check]' : '.dashboard-version-refresh').click();
+      await olderSeen;
+      current = '3.60.0';
+      if (olderControl === 'settings') await chip.click();
+      else await page.locator('.dashboard-version-close').click();
+      await page.locator(olderControl === 'settings' ? '.dashboard-version-refresh' : '#settings-update [data-up=check]').click();
+      await expect.poll(settled).toBe(3);
+      releaseOlder();
+      await expect.poll(settled).toBe(4);
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.60.0');
+      await expect.poll(() => chip.locator('span').first().textContent()).toBe('v3.60.0');
+    } finally { releaseOlder(); await page.close(); }
+  });
+
   it('keeps Botmux version settings usable when a legacy Codex row omits runtimeId', async () => {
     const page = await browser.newPage();
     page.setDefaultTimeout(3000);

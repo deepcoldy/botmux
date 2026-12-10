@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dropdownLabel } from './dashboard-components.js';
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
 import { useT } from './react-hooks.js';
@@ -8,7 +8,6 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
 import {
   updateResponseNeedsRestart,
-  hasDashboardVersionData,
   pollUpdateStatus,
   classifyOtherUpdate,
   observedInstallCompleted,
@@ -16,6 +15,7 @@ import {
   confirmLocalForceUpdate,
   localForceUpdateError,
 } from './update-action.js';
+import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
@@ -412,8 +412,9 @@ export function SettingsPage() {
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
 
-  const [upStatus, setUpStatus] = useState<UpdateStatus | null>(null);
-  const [upStatusError, setUpStatusError] = useState<string | null>(null);
+  const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
+  const upStatus = versionSnapshot.status as UpdateStatus | null;
+  const upStatusError = versionSnapshot.error ? tr(versionSnapshot.error) : null;
   const [upChangelog, setUpChangelog] = useState<ReleaseNote[] | null>(null);
   const [upChangelogOpen, setUpChangelogOpen] = useState(false);
   const [upChangelogOk, setUpChangelogOk] = useState(true);
@@ -459,31 +460,8 @@ export function SettingsPage() {
   }, []);
 
   const fetchStatus = useCallback(async () => {
-    try {
-      const r = await fetch('/api/update/status');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        const message = [body?.error, body?.detail].find(
-          (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0,
-        );
-        setUpStatus(null);
-        setUpStatusError(message ?? `HTTP ${r.status}`);
-        return;
-      }
-      if (!hasDashboardVersionData(body)) {
-        setUpStatus(null);
-        setUpStatusError(tr('update.invalidStatusResponse'));
-        return;
-      }
-      setUpStatus(body as UpdateStatus);
-      setUpStatusError(null);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setUpStatus(null);
-      setUpStatusError(e instanceof Error ? e.message : String(e));
-    }
-  }, [tr]);
+    await dashboardVersionStatus.refresh();
+  }, []);
 
   const fetchAutostart = useCallback(async () => {
     setAutostartLoading(true);
@@ -910,11 +888,9 @@ export function SettingsPage() {
       busy={upBusy}
       message={upMsg}
       onCheck={() => {
-        setUpStatus(null);
         setUpChangelog(null);
         setUpChangelogOpen(false);
         setUpMsg(null);
-        setUpStatusError(null);
         void fetchStatus();
       }}
       onToggleChangelog={() => {
