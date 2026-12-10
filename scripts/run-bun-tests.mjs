@@ -383,20 +383,29 @@ timingReport.suite = { count: allRunnable.length, hash: bunSuiteHash(allRunnable
 timingReport.plannedCount = runnable.length;
 checkpointTimings();
 
+// Selection and suite accounting stay on the full runnable list. Only the
+// parallel execution groups exclude serial-after files. The env override lets
+// real runner integration tests use synthetic files for success/failure paths.
+const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
+  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
+  .split(',').map(file => file.trim()).filter(Boolean));
+const serialAfterGroups = runnable.filter(file => serialAfterFiles.has(file)).map(file => [file]);
+const parallelFiles = runnable.filter(file => !serialAfterFiles.has(file));
 let classification;
 try {
-  classification = partitionBunTestFiles(runnable);
+  classification = partitionBunTestFiles(parallelFiles);
 } catch (error) {
   console.error(`Refusing to guess Bun batch eligibility: ${error instanceof Error ? error.message : String(error)}`);
   exitCleanly(1);
 }
 const batchingEnabled = batchSize > 1 && !hasOwnReporter;
 const batchable = batchingEnabled ? classification.batchable : [];
-const isolated = batchingEnabled ? classification.isolated : [...runnable];
+const isolated = batchingEnabled ? classification.isolated : [...parallelFiles];
 const groups = [...isolated.map(file => [file]), ...chunkBunTestFiles(batchable, batchSize)];
-const executionDescription = batchingEnabled
+const executionDescription = (batchingEnabled
   ? `${batchable.length} batchable in ${Math.ceil(batchable.length / batchSize)} batch(es) of <=${batchSize}, ${isolated.length} isolated`
-  : `one process each (${hasOwnReporter ? 'custom reporter preserves its output' : 'batch size 1'})`;
+  : `one process each (${hasOwnReporter ? 'custom reporter preserves its output' : 'batch size 1'})`)
+  + (serialAfterGroups.length > 0 ? `, ${serialAfterGroups.length} serial-after` : '');
 // Keep concurrency moderate: many of these files spawn real daemons, ptys and
 // bwrap sandboxes, and oversubscribing turns their internal timeouts into
 // spurious reds (measured on a busy host). But do not starve a small runner
@@ -834,6 +843,16 @@ async function worker() {
 // removal degrades locally (see removeScratch); everything else fails closed.
 const settled = await Promise.allSettled(Array.from({ length: concurrency }, worker));
 const workerErrors = settled.filter(r => r.status === 'rejected').map(r => r.reason);
+
+// Real Worker+tmux recovery must not overlap other process-spawning files on a
+// saturated runner. Re-enter the SAME worker after every parallel group has
+// settled: queue/checkpoint/failure/timing/fence semantics remain identical.
+if (serialAfterGroups.length > 0) {
+  process.stdout.write(`\nSerial-after phase: ${serialAfterGroups.length} file(s), one at a time\n`);
+  queue.push(...serialAfterGroups);
+  const serialSettled = await Promise.allSettled([worker()]);
+  workerErrors.push(...serialSettled.filter(r => r.status === 'rejected').map(r => r.reason));
+}
 
 if (failures.length > 0) {
   console.log('\nFailing files:');
