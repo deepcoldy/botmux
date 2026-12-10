@@ -1,0 +1,14 @@
+{
+  "kdfDomain": "botmux/hosted-turn/v1/ed25519",
+  "masterKeyBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v",
+  "keyId": "turn-2026-01",
+  "ed25519SeedBase64": "Rwu32l1LdLc4mp9wSdrK_IWg0-fhRCKhgtSphCJMdqA",
+  "publicKeyBase64": "j0niB1f8Al4rJRcb07m8wTzPtBhWDnD33wpFyTPGwoU",
+  "iat": 1767225600,
+  "jti": "AAECAwQFBgcICQoLDA0ODw",
+  "bodyBase64": "5Y6f5aeLIGJvZHkg5LiW55WMIPCfjJAKInF1b3RlZCIgXCBzbGFzaCA8dGFnPiYgeyJ6IjoxLCJhIjoyfQ",
+  "bodySha256": "BTEo-u7C_SdjhwB55ModB-FcWcFx1AXjWOSOaUSuwZk",
+  "protectedHeaderJson": "{\"alg\":\"EdDSA\",\"typ\":\"botmux-hosted-turn+jwt\",\"kid\":\"turn-2026-01\"}",
+  "payloadJson": "{\"v\":1,\"iss\":\"platform-例-\\u003cwest\\u003e\\u0026\",\"aud\":\"machine-\\\"blue\\\"\\\\01\",\"sub\":\"union-subject-雪\",\"tenantKey\":\"tenant-{\\\\\\\"z\\\\\\\":1,\\\\\\\"a\\\\\\\":2}\",\"appId\":\"cli_example\",\"hostedBotId\":\"bot-example\",\"ownerUnionId\":\"union-owner-例\",\"hostedGeneration\":42,\"hostedIncarnation\":7,\"eventId\":\"event-示例-01\",\"eventType\":\"im.message.receive_v1\",\"messageId\":\"om_message-\\\"quoted\\\"\",\"chatId\":\"oc_chat-\\\\-01\",\"chatType\":\"group\",\"senderType\":\"user\",\"bodySha256\":\"BTEo-u7C_SdjhwB55ModB-FcWcFx1AXjWOSOaUSuwZk\",\"turnKey\":\"turn:{\\\"b\\\":2,\\\"a\\\":1}:雪:\\u003c\\u0026\\u003e\",\"turnGrantId\":\"grant-2026-0001\",\"jti\":\"AAECAwQFBgcICQoLDA0ODw\",\"iat\":1767225600,\"exp\":1767225660}",
+  "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImJvdG11eC1ob3N0ZWQtdHVybitqd3QiLCJraWQiOiJ0dXJuLTIwMjYtMDEifQ.eyJ2IjoxLCJpc3MiOiJwbGF0Zm9ybS3kvostXHUwMDNjd2VzdFx1MDAzZVx1MDAyNiIsImF1ZCI6Im1hY2hpbmUtXCJibHVlXCJcXDAxIiwic3ViIjoidW5pb24tc3ViamVjdC3pm6oiLCJ0ZW5hbnRLZXkiOiJ0ZW5hbnQte1xcXCJ6XFxcIjoxLFxcXCJhXFxcIjoyfSIsImFwcElkIjoiY2xpX2V4YW1wbGUiLCJob3N0ZWRCb3RJZCI6ImJvdC1leGFtcGxlIiwib3duZXJVbmlvbklkIjoidW5pb24tb3duZXIt5L6LIiwiaG9zdGVkR2VuZXJhdGlvbiI6NDIsImhvc3RlZEluY2FybmF0aW9uIjo3LCJldmVudElkIjoiZXZlbnQt56S65L6LLTAxIiwiZXZlbnRUeXBlIjoiaW0ubWVzc2FnZS5yZWNlaXZlX3YxIiwibWVzc2FnZUlkIjoib21fbWVzc2FnZS1cInF1b3RlZFwiIiwiY2hhdElkIjoib2NfY2hhdC1cXC0wMSIsImNoYXRUeXBlIjoiZ3JvdXAiLCJzZW5kZXJUeXBlIjoidXNlciIsImJvZHlTaGEyNTYiOiJCVEVvLXU3Q19TZGpod0I1NU1vZEItRmNXY0Z4MUFYaldPU09hVVN1d1prIiwidHVybktleSI6InR1cm46e1wiYlwiOjIsXCJhXCI6MX066ZuqOlx1MDAzY1x1MDAyNlx1MDAzZSIsInR1cm5HcmFudElkIjoiZ3JhbnQtMjAyNi0wMDAxIiwianRpIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdyIsImlhdCI6MTc2NzIyNTYwMCwiZXhwIjoxNzY3MjI1NjYwfQ.OLqJjXYIE8NoLJzgBVDqGj99rmT8jor01O423kSyToaWnS3YOOYOAk86s2I1vgg9vuBBzX-ZdqBL7uNzVnisAA"
+}

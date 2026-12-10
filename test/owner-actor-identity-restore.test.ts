@@ -191,6 +191,8 @@ function world(opts: {
     sameVerifiedBotActorOwner,
     hasConfiguredBotOwnerAttestation,
     getLarkToolDelegation,
+    // These direct-mode slices carry no hosted event source.
+    bindHostedTurnSource: () => {},
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
     `with (deps) { ${livenessFunction}; ${daemonFunctions}; return { restoreTurnCliIdentity, prepareTurnCliIdentity }; }`)(deps);
