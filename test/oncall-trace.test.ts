@@ -1937,8 +1937,10 @@ it('#4810: scrubs cookie headers, arbitrary-scheme userinfo and PEM private keys
     .toBe('Cookie: <redacted>');
   expect(scrubTraceArtifactText('Set-Cookie: session_id=abc; Path=/; HttpOnly'))
     .toBe('Set-Cookie: <redacted>');
+  // A quoted JSON-style Cookie key is handled by the balanced generic assignment
+  // scrub, which keeps the value quotes (so a later JSON sibling is not swallowed).
   expect(scrubTraceArtifactText('"Cookie": "sessionid=abc; sid=sid-secret"'))
-    .toBe('"Cookie": <redacted>');
+    .toBe('"Cookie": "<redacted>"');
   for (const key of ['cookie', 'set-cookie', 'sessionid', 'session_id', 'sid']) {
     expect(isTraceSecretKey(key)).toBe(true);
   }
@@ -3232,6 +3234,37 @@ it('#4810 R28: later private event behind PUBLIC trunc, precise list grammar, do
   expect(scrubTraceArtifactText('BEGIN PRIVATE KEY/\nSECRET-IDLE-SLASH')).not.toContain('SECRET-IDLE-SLASH');
   expect(scrubTraceArtifactText('BEGIN PRIVATE KEY+\nSECRET-IDLE-PLUS')).not.toContain('SECRET-IDLE-PLUS');
   expect(scrubTraceArtifactText('BEGIN PRIVATE KEY-\nSECRET-IDLE-DASH')).not.toContain('SECRET-IDLE-DASH');
+});
+
+it('#4810 R29: structured comments/templates, PGP BLOCK label, JSON cookie siblings and single-layer trailing backslash', () => {
+  // review 6284866686 P2-7: braces inside comments/templates are not closes.
+  expect(scrubTraceArtifactText('password={\n// }\nSECRET-COMMENT\n}')).not.toContain('SECRET-COMMENT');
+  expect(scrubTraceArtifactText('password={\n/* } */\nSECRET-BLOCKCOMMENT\n}')).not.toContain('SECRET-BLOCKCOMMENT');
+  expect(scrubTraceArtifactText('password={\nconst x = `}`;\nSECRET-TEMPLATE\n}')).not.toContain('SECRET-TEMPLATE');
+  expect(scrubTraceArtifactText('note={\n// }\nKEEP-NOTE-R29\n}')).toContain('KEEP-NOTE-R29');
+
+  // P2-8: bare terminal PGP PRIVATE KEY BLOCK (no dash/END) is a private label.
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE KEY BLOCK\nPGP-SECRET-R29')).not.toContain('PGP-SECRET-R29');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE KEY BLOCK\r\nPGP-CRLF-R29')).not.toContain('PGP-CRLF-R29');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE KEY BLOCK-----\nPGP-DASH-R29')).not.toContain('PGP-DASH-R29');
+  expect(scrubTraceArtifactText('BEGIN RSA PRIVATE KEY\nRSA-SECRET-R29')).not.toContain('RSA-SECRET-R29');
+
+  // P2-9: a plain JSON Cookie key is scrubbed without eating JSON siblings.
+  const cookieJson = JSON.stringify({ Cookie: 'SECRET-COOKIE-R29', after: 'PUBLIC-R29' });
+  const cookieOut = scrubTraceArtifactText(cookieJson);
+  expect(cookieOut).not.toContain('SECRET-COOKIE-R29');
+  expect(cookieOut).toContain('PUBLIC-R29');
+  expect(cookieOut).toContain('after');
+  // JSON scalar siblings of a session key survive too.
+  expect(scrubTraceArtifactText('{"sessionId":null,"after":"PUBLIC-SIB"}')).toContain('PUBLIC-SIB');
+  expect(scrubTraceArtifactText('{"sid":false,"after":"PUBLIC-SIB2"}')).toContain('PUBLIC-SIB2');
+
+  // P2-10: exactly one JSON.stringify with a trailing value backslash still
+  // closes at the real quote and keeps the following public line.
+  const bsSingle = JSON.stringify({ Cookie: 'SECRET-BS-R29\\' }) + '\nPUBLICLINE-R29';
+  const bsOut = scrubTraceArtifactText(bsSingle);
+  expect(bsOut).not.toContain('SECRET-BS-R29');
+  expect(bsOut).toContain('PUBLICLINE-R29');
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {

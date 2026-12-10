@@ -229,31 +229,79 @@ function escapedQuotedValueEnd(text: string, start: number, quote: string, openR
 }
 
 /** End of a multi-line structured array/object value starting at `[` or `{`.
- *  Quote/escape-aware bracket matching so a bracket inside a string does not
- *  close early. Returns -1 when `start` is not an opening bracket. An
- *  unbalanced structure runs to EOF (fail closed) so no element survives. */
+ *  Quote/comment/template-aware bracket matching so a brace inside a string,
+ *  a `//` line comment, a block comment or a backtick template does not close
+ *  the structure early. Braces inside a template dollar-brace expression still
+ *  count (the expression returns to template mode on its matching close).
+ *  Returns -1 when `start` is not an opening bracket; an unbalanced or
+ *  unparseable structure runs to EOF (fail closed) so no nested secret survives. */
 function structuredValueEnd(text: string, start: number): number {
   const open = text[start];
   if (open !== '[' && open !== '{') return -1;
-  const stack: string[] = [open];
-  let quote: string | null = null;
-  for (let i = start + 1; i < text.length; i++) {
+  const n = text.length;
+  // Bracket stack; `tplExpr` marks a `{` opened by a template `${`.
+  const stack: Array<{ ch: string; tplExpr: boolean }> = [{ ch: open, tplExpr: false }];
+  let mode: 'code' | 'sq' | 'dq' | 'line' | 'block' | 'tpl' = 'code';
+  for (let i = start + 1; i < n; i++) {
     const c = text[i]!;
-    if (quote !== null) {
+    if (mode === 'sq' || mode === 'dq') {
       if (c === '\\') { i++; continue; }
-      if (c === quote) quote = null;
+      if (c === (mode === 'sq' ? "'" : '"')) mode = 'code';
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === '[' || c === '{') stack.push(c);
-    else if (c === ']' || c === '}') {
+    if (mode === 'line') {
+      if (c === '\n' || c === '\r') mode = 'code';
+      continue;
+    }
+    if (mode === 'block') {
+      if (c === '*' && text[i + 1] === '/') { mode = 'code'; i++; }
+      continue;
+    }
+    if (mode === 'tpl') {
+      if (c === '\\') { i++; continue; }
+      if (c === '`') { mode = 'code'; continue; }
+      if (c === '$' && text[i + 1] === '{') {
+        stack.push({ ch: '{', tplExpr: true });
+        mode = 'code';
+        i++;
+      }
+      continue;
+    }
+    // code
+    if (c === '/' && text[i + 1] === '/') { mode = 'line'; i++; continue; }
+    if (c === '/' && text[i + 1] === '*') { mode = 'block'; i++; continue; }
+    if (c === "'") { mode = 'sq'; continue; }
+    if (c === '"') { mode = 'dq'; continue; }
+    if (c === '`') { mode = 'tpl'; continue; }
+    if (c === '[' || c === '{') { stack.push({ ch: c, tplExpr: false }); continue; }
+    if (c === ']' || c === '}') {
       const top = stack[stack.length - 1];
-      if ((c === ']' && top !== '[') || (c === '}' && top !== '{')) return text.length;
+      if (!top || (c === ']' && top.ch !== '[') || (c === '}' && top.ch !== '{')) return n;
       stack.pop();
+      // Closing a template `${...}` expression returns to template literal mode.
+      if (top.tplExpr) mode = 'tpl';
       if (stack.length === 0) return i + 1;
     }
   }
-  return text.length; // unbalanced -> consume to EOF
+  return n; // unbalanced/unclosed -> consume to EOF
+}
+
+/** Whether a comma at `commaIndex` separates a JSON object sibling
+ *  (`,"key":`) rather than a list item (`"a", "b"` / `one,two`). */
+function commaIntroducesJsonObjectSibling(text: string, commaIndex: number): boolean {
+  const n = text.length;
+  let j = commaIndex + 1;
+  while (j < n && (text[j] === ' ' || text[j] === '\t' || text[j] === '\r' || text[j] === '\n')) j++;
+  if (text[j] !== '"' && text[j] !== "'") return false;
+  const q = text[j]!;
+  j++;
+  while (j < n) {
+    if (text[j] === '\\') { j += 2; continue; }
+    if (text[j] === q) { j++; break; }
+    j++;
+  }
+  while (j < n && (text[j] === ' ' || text[j] === '\t')) j++;
+  return text[j] === ':';
 }
 
 /** Whether a line break at `br` is a list continuation: the next line is
@@ -305,7 +353,12 @@ function listValueEnd(text: string, start: number): number {
       if (closeQuote === -1) return n; // unclosed quote -> fail closed to EOF
       i = closeQuote + 1;
       while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
-      if (text[i] === ',' || text[i] === ';') { i++; continue; }
+      if (text[i] === ';') { i++; continue; }
+      if (text[i] === ',') {
+        // A comma introducing a JSON sibling (`"a","next":…`) ends this value.
+        if (commaIntroducesJsonObjectSibling(text, i)) return closeQuote;
+        i++; continue;
+      }
       if (text[i] === '\n' || text[i] === '\r') {
         if (listBreakContinues(text, i)) { i += text[i] === '\r' && text[i + 1] === '\n' ? 2 : 1; continue; }
       }
@@ -320,7 +373,12 @@ function listValueEnd(text: string, start: number): number {
     }
     if (i >= n) return n;
     const c = text[i]!;
-    if (c === ',' || c === ';') { i++; continue; }
+    if (c === ';') { i++; continue; }
+    if (c === ',') {
+      // JSON object sibling after a scalar (`null,"after":…`): stop at comma.
+      if (commaIntroducesJsonObjectSibling(text, i)) return i;
+      i++; continue;
+    }
     if (c === ' ' || c === '\t') {
       // A bare whitespace-separated token (no list delimiter) ends the value;
       // return at the whitespace so the following public field is preserved.
@@ -456,6 +514,11 @@ function scrubCookieHeaders(text: string): string {
     const name = m[2]!;
     const nameStart = m.index + prefix.length;
     const nameEnd = nameStart + name.length;
+    // A plain quoted JSON object key (`{"Cookie":"…","after":…}`) is handled by
+    // the generic assignment scrub with balanced quote/sibling boundaries; the
+    // header-oriented cookie pass must not span the JSON comma into siblings.
+    // Escaped keys (`\"Cookie\"`) have a backslash at nameEnd and stay below.
+    if ((prefix === '"' || prefix === "'") && text[nameEnd] === prefix) continue;
     let p = nameEnd;
     // Faithful to the old `(\\?["']?)` key-quote group: at most one backslash
     // then at most one quote immediately after the name.
@@ -738,7 +801,11 @@ function buildPemIndex(
         if (completeKey) {
           const terminal = lastAlnum < end;
           const closed = dashClosedAfter(text, end, e, dashRuns);
-          events.push({ kind, start, end, line: li, complete: true, eligible: terminal || closed, closed, cross: false });
+          // `PGP PRIVATE KEY BLOCK` treats the trailing BLOCK word as part of
+          // the label (terminal even without closing dashes/END); trailing dashes
+          // are already covered by `closed`.
+          const pgpBlock = /^\s*BLOCK\s*-*$/i.test(text.slice(end, e));
+          events.push({ kind, start, end, line: li, complete: true, eligible: terminal || closed || pgpBlock, closed, cross: false });
         } else if (lastAlnum === end - 1) {
           // PRIVATE/PUBLIC is the last alnum token on the line: a candidate
           // split may complete with KEY on a later line (Tier B below).
