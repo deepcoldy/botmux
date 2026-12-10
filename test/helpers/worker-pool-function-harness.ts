@@ -33,6 +33,7 @@ import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
+import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -164,6 +165,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // sendOrdinaryImDeliveryAttempt calls the recovery handoff after every send;
   // source-sliced closures erase module imports, so resolve the real binding.
   if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
+  // sendWorkerSessionInput/requestCodexTurnControl cancel an uncommitted quota
+  // fallback switch; source-sliced closures erase the import, so wire the real
+  // binding (it no-ops on fixtures without an in-flight switch).
+  if (key === 'cancelQuotaFallbackChainSwitch') return cancelQuotaFallbackChainSwitch;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'primarySuspendPendingByBot') return scope.primarySuspendPendingByBot ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
