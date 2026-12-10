@@ -28,9 +28,12 @@ const crashIncident = (overrides: Partial<BugfixIncident> = {}): BugfixIncident 
 const codeFixConfig = { enabled: true, repoDir: '/repo', agentCommand: ['agent'] };
 
 describe('remediation policy: automate the deterministic, escalate the uncertain', () => {
-  it('restarts a stalled daemon automatically unless turned off', () => {
-    expect(planRemediation({ category: 'daemon_stalled', samples: [], config: undefined }).action).toBe('restart_bot');
-    expect(planRemediation({ category: 'daemon_stalled', samples: [], config: { restartStalledDaemon: false } }).action).toBe('human');
+  it('does not restart a stalled daemon by default; explicit `auto on` opts in', () => {
+    // §3.2(c): an autonomous process restart ships default-off.
+    expect(planRemediation({ category: 'daemon_stalled', samples: [], config: undefined }).action).toBe('human');
+    expect(planRemediation({ category: 'daemon_stalled', samples: [], config: {} }).action).toBe('human');
+    expect(planRemediation({ category: 'daemon_stalled', samples: [], config: { enabled: true } }).action).toBe('restart_bot');
+    expect(planRemediation({ category: 'daemon_stalled', samples: [], config: { enabled: true, restartStalledDaemon: false } }).action).toBe('human');
     expect(planRemediation({ category: 'daemon_stalled', samples: [], config: { enabled: false } }).action).toBe('human');
   });
 
@@ -156,6 +159,15 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     // The main checkout is untouched and the disposable worktree is gone.
     expect(readFileSync(join(repo, 'src/a.ts'), 'utf8')).toContain('broken');
     expect(existsSync(join(root, 'work', crashIncident().id))).toBe(false);
+  });
+
+  it('recovers a non-empty leftover worktree from a hard-killed attempt', async () => {
+    const stalePath = join(root, 'work', crashIncident().id);
+    mkdirSync(join(root, 'work'), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '--force', '-B', 'bugfix-bot/unhandled-rejection-c0ffee012345', stalePath, 'master'], { cwd: repo });
+    writeFileSync(join(stalePath, 'leftover.txt'), 'half-written');
+    const result = await run();
+    expect(result.outcome).toBe('pr_opened');
   });
 
   it('refuses a test that passes without the fix (red gate)', async () => {

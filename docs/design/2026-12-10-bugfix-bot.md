@@ -97,7 +97,7 @@ botmux bugfix-bot disable
 
 | 类别 | 处置 | 为什么 |
 | --- | --- | --- |
-| daemon 卡死（#4004） | 自动重启该 Bot，3 分钟内心跳恢复即算修复成功 | 确定且可验证；重启前后都有证据 |
+| daemon 卡死（#4004） | 显式 `auto on` 后自动重启该 Bot，3 分钟内心跳恢复即算修复成功；缺省只通知 | 确定且可验证；重启前后都有证据；自主重启按合并标准缺省关闭 |
 | 崩溃、未处理拒绝、重复未知错误，且堆栈指向 BotMux 代码 | 隔离工作树中由 Agent 修复，经门禁后自动提交 PR | 代码缺陷只能改代码；是否提交由门禁决定，不由 Agent 决定 |
 | 上游 529/503/429 | 不处理、不通知 | 本地无可修复项，已有续跑与切换机制（#4365、#3775） |
 | `submit_unconfirmed` | 找人 | 无法从外部确定输入是否已执行，自动重发可能重复执行 |
@@ -145,7 +145,7 @@ Agent 本身带写文件工具，提示词注入的风险由“只改文件、�
 ### 配置
 
 ```sh
-botmux bugfix-bot auto on|off          # 全部自动修复的总开关，缺省 on
+botmux bugfix-bot auto on|off          # 自动重启总开关；缺省 off，需显式 auto on
 botmux bugfix-bot autofix enable --repo <BotMux checkout> --agent claude|codex \
   [--submit-json '["bash","<repo>/scripts/bugfix-bot-submit.sh","--repo","owner/botmux","--head-owner","me"]'] \
   [--base origin/master] [--max-per-day 2]

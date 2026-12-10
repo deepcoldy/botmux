@@ -13,6 +13,7 @@ import {
 } from './state.js';
 import { checkDaemonLiveness, isPidAlive, readDaemonDescriptors } from './liveness.js';
 import { BUGFIX_INCIDENT_PATH, BUGFIX_LOG_TAG, BUGFIX_PING_PATH, type BugfixIncident } from './protocol.js';
+import { restartAutoAllowed } from './remediation-policy.js';
 import type { BugfixBotGlobalConfig } from '../../global-config.js';
 
 const DAEMON_ERR_LOG = /^daemon-(\d+)-err\.log$/;
@@ -135,10 +136,12 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
     ...(opts.restartBot ? {
       remediation: {
         restartBot: async botAppId => {
-          // Re-checked at execution time: `auto off` must also stop a restart
-          // that was queued before the switch.
-          const auto = readConfig()?.autoRemediation;
-          if (auto?.enabled === false || auto?.restartStalledDaemon === false) throw new Error('自动修复已被关闭，未执行重启');
+          // Fast-path re-check before queueing; index-supervisor re-checks again
+          // inside the serialized callback so a toggle during the queue wait
+          // is still honored.
+          if (!restartAutoAllowed(readConfig()?.autoRemediation)) {
+            throw new Error('自动重启未开启或已被关闭，未执行重启');
+          }
           await opts.restartBot!(botAppId);
         },
         runCodeFix: async (incident, signal) => {

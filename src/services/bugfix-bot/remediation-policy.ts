@@ -51,20 +51,32 @@ const HUMAN: Partial<Record<BugfixCategory, { reason: string; step: string }>> =
   },
 };
 
+/**
+ * Automatic daemon restart is an autonomous process action, so per the merge
+ * standard (§3.2c) its switch defaults OFF: an operator must explicitly run
+ * `botmux bugfix-bot auto on` (which writes `autoRemediation.enabled = true`).
+ * `restartStalledDaemon: false` is a finer-grained kill switch even when the
+ * master is on. `auto off` (enabled === false) is the global kill switch that
+ * also blocks the independently-opted-in code fix at execution time.
+ */
+export function restartAutoAllowed(config: BugfixAutoRemediationConfig | undefined): boolean {
+  return config?.enabled === true && config.restartStalledDaemon !== false;
+}
+
 export function planRemediation(input: {
   category: BugfixCategory;
   samples: readonly string[];
   config: BugfixAutoRemediationConfig | undefined;
 }): RemediationPlan {
-  const auto = input.config?.enabled !== false;
-  const codeFixReady = auto && input.config?.codeFix?.enabled === true && !!input.config.codeFix.repoDir
+  const masterOff = input.config?.enabled === false;
+  const codeFixReady = !masterOff && input.config?.codeFix?.enabled === true && !!input.config.codeFix.repoDir
     && (input.config.codeFix.agentCommand?.length ?? 0) > 0;
   switch (input.category) {
     case 'daemon_stalled':
-      if (auto && input.config?.restartStalledDaemon !== false) {
+      if (restartAutoAllowed(input.config)) {
         return { action: 'restart_bot', reason: '进程存活但事件循环卡住，重启是确定且可验证的恢复手段。' };
       }
-      return { action: 'human', reason: '自动重启已关闭。', humanStep: '执行 botmux stop-bot <name> 后再 start-bot <name>。' };
+      return { action: 'human', reason: '自动重启未开启（默认关闭，需 `botmux bugfix-bot auto on`）。', humanStep: '执行 botmux stop-bot <name> 后再 start-bot <name>，或运行 botmux bugfix-bot auto on 开启自动重启。' };
     case 'upstream_overload':
       return { action: 'none', reason: '上游模型服务问题，本地无可修复项，已有续跑与切换机制处理。' };
     case 'daemon_crash':

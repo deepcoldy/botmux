@@ -118,6 +118,14 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
   try {
     await git(['worktree', 'prune'], repo); // drop worktrees of interrupted attempts
     await git(['fetch', '--quiet', 'origin'], repo); // best effort: offline falls back to the local ref
+    // A hard-killed previous attempt leaves a non-empty worktree directory plus
+    // a stale registration; `worktree add --force` refuses both ("already
+    // exists" / branch checked out). Remove the target and prune its metadata
+    // before re-adding. The id is schema-constrained to [A-Za-z0-9_-]{8,64},
+    // so this path cannot escape workRoot.
+    await git(['worktree', 'remove', '--force', worktree], repo).catch(() => undefined);
+    rmSync(worktree, { recursive: true, force: true });
+    await git(['worktree', 'prune'], repo);
     await must(['worktree', 'add', '--force', '-B', branch, worktree, baseRef], repo);
     const base = (await must(['rev-parse', 'HEAD'])).trim();
     // Dependencies come from the main checkout; the gates forbid any change

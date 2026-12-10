@@ -742,7 +742,7 @@ describe('bugfix-bot watcher with automatic remediation', () => {
   }
 
   it('restarts a stalled daemon without asking anyone, then reports it as resolved', async () => {
-    const h = autoHarness();
+    const h = autoHarness({ config: { autoRemediation: { enabled: true } } });
     await h.watcher.tick();
     h.setStalled(true);
     await h.watcher.tick();

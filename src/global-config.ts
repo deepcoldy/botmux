@@ -131,15 +131,18 @@ export interface BugfixBotGlobalConfig {
   diagnosisBotAppId?: string;
   /** 受限调用使用的模型 ID。 */
   diagnosisModel?: string;
-  /** 自动修复策略。缺省即启用确定性的运行时修复（重启卡死 daemon）；
-   *  代码级自动修复须显式配置仓库与 Agent 命令后才会运行。 */
+  /** 自动修复策略。自动重启卡死 daemon 属自主进程动作，缺省关闭，需显式
+   *  `bugfix-bot auto on`（enabled=true）；代码级自动修复另须显式配置
+   *  仓库与 Agent 命令（codeFix.enabled）后才会运行。 */
   autoRemediation?: BugfixAutoRemediationConfig;
 }
 
 export interface BugfixAutoRemediationConfig {
-  /** false 时所有异常都只通知、交人处理。缺省 true。 */
+  /** 自动重启的总开关，也是 `auto off` 紧急停止开关。缺省（未设置）按关闭
+   *  处理：重启需显式 `auto on`；显式 false 同时阻止已配置的代码修复。 */
   enabled?: boolean;
-  /** 卡死 daemon（进程在、事件循环不转）自动重启。缺省 true。 */
+  /** 卡死 daemon（进程在、事件循环不转）自动重启的细粒度开关。仅在
+   *  enabled=true 时生效，缺省 true。 */
   restartStalledDaemon?: boolean;
   codeFix?: BugfixCodeFixConfig;
 }

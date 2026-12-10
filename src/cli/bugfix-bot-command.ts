@@ -110,8 +110,13 @@ async function enable(args: string[]): Promise<number> {
     ...(current.autoRemediation ? { autoRemediation: current.autoRemediation } : {}),
   };
   const saved = writeBugfixBotConfig(next);
+  const restartOn = current.autoRemediation?.enabled === true
+    && current.autoRemediation?.restartStalledDaemon !== false;
   process.stdout.write(`bugfix-bot enabled: notifier ${saved.targetBotAppId}${saved.diagnosisBotAppId ? `, diagnosis ${saved.diagnosisBotAppId} (${saved.diagnosisModel})` : ', notify-only'}\n`);
   process.stdout.write('The supervisor picks this up within one watcher tick; incidents are DMed to the notifier bot\'s owner.\n');
+  process.stdout.write(restartOn
+    ? 'Automatic restart of stalled daemons is on; run `botmux bugfix-bot auto off` to stop it.\n'
+    : 'Automatic restart of stalled daemons is off by default; run `botmux bugfix-bot auto on` to enable it.\n');
   return 0;
 }
 
@@ -166,6 +171,9 @@ async function autofix(args: string[]): Promise<number> {
   };
   writeBugfixBotConfig({ ...current, autoRemediation: { ...current.autoRemediation, codeFix } });
   process.stdout.write(`code auto-fix enabled in ${repo} with ${agentCommand[0]}; ${submitCommand ? 'passing fixes are submitted as PRs' : 'passing fixes stay on a local branch (no --submit-json)'}.\n`);
+  if (current.autoRemediation?.enabled === false) {
+    process.stdout.write('note: the global auto-remediation switch is off (`botmux bugfix-bot auto off`); code fixes stay blocked until you run `botmux bugfix-bot auto on`.\n');
+  }
   return 0;
 }
 
@@ -190,8 +198,10 @@ async function status(json: boolean): Promise<number> {
     pending: pending.map(record => ({ category: record.category, source: record.source, count: record.windowCount, attempts: record.dispatchAttempts ?? 0 })),
     stallSuspects: Object.keys(state.stallSuspects),
     remediation: {
-      auto: config.autoRemediation?.enabled !== false,
-      restartStalledDaemon: config.autoRemediation?.restartStalledDaemon !== false,
+      // Effective autonomous-restart posture: default off until `auto on`.
+      auto: config.autoRemediation?.enabled === true,
+      restartStalledDaemon: config.autoRemediation?.enabled === true
+        && config.autoRemediation?.restartStalledDaemon !== false,
       codeFix: config.autoRemediation?.codeFix?.enabled === true ? { repoDir: config.autoRemediation.codeFix.repoDir, agent: config.autoRemediation.codeFix.agentCommand?.[0], submits: !!config.autoRemediation.codeFix.submitCommand } : null,
       tasks: Object.values(state.remediation.tasks).map(task => ({ action: task.action, status: task.status, outcome: task.result?.outcome ?? null, url: task.result?.url ?? null })),
     },
@@ -210,7 +220,7 @@ async function status(json: boolean): Promise<number> {
     ...(summary.configured && targetOnline === false
       ? ['⚠️  通知 Bot 当前心跳陈旧或不在线：若它正是被探测到卡死的 Bot，本机会无法经它投递自身卡死告警；请配置第二个健康 Bot 作为 fallback（见设计文档“限制”）。']
       : []),
-    `auto remediation: ${summary.remediation.auto ? 'on' : 'off'}; restart stalled daemon: ${summary.remediation.restartStalledDaemon ? 'on' : 'off'}; code auto-fix: ${summary.remediation.codeFix ? `${summary.remediation.codeFix.agent} in ${summary.remediation.codeFix.repoDir}${summary.remediation.codeFix.submits ? ' → PR' : ' (local branch only)'}` : 'off'}`,
+    `automatic restart of stalled daemons: ${summary.remediation.restartStalledDaemon ? 'on' : 'off (default; run `botmux bugfix-bot auto on`)'}; code auto-fix: ${summary.remediation.codeFix ? `${summary.remediation.codeFix.agent} in ${summary.remediation.codeFix.repoDir}${summary.remediation.codeFix.submits ? ' → PR' : ' (local branch only)'}` : 'off'}`,
     ...summary.remediation.tasks.map(task => `  ${task.action} ${task.status}${task.outcome ? ` → ${task.outcome}` : ''}${task.url ? ` ${task.url}` : ''}`),
     ...(recent.length ? ['recent:', ...recent.map(entry => `  ${entry.at} ${entry.event} ${entry.category ?? ''} ${entry.source ?? ''}${entry.detail ? ` — ${entry.detail}` : ''}`)] : []),
   ];
