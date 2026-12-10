@@ -3399,6 +3399,28 @@ it('#4810 R33: cross-line cookie value, prose END, in-string cookie, siblings, d
   expect(() => JSON.parse(JSON.parse(dblOut))).not.toThrow();
 });
 
+it('#4810 R34: comma list items with =value stay sealed; ampersand only splits key= siblings', () => {
+  // review 6286491395 P2-1: an arbitrary `,identifier=` must not release the
+  // following list item for list-valued keys (raw unquoted `=` context).
+  expect(scrubTraceArtifactText('sessionIds=one,two=SECRET-R34')).not.toContain('SECRET-R34');
+  expect(scrubTraceArtifactText('sessionIds="one",two=SECRET-R34B')).not.toContain('SECRET-R34B');
+  expect(scrubTraceArtifactText('sessionIds=one,opaque=SECRET-R34C')).not.toContain('SECRET-R34C');
+  expect(scrubTraceArtifactText('requestCookie=foo=secret,bar=HIDDEN-R34')).not.toContain('HIDDEN-R34');
+  // A quoted-value sibling after a comma still survives (raw assignment context).
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R34"')).toContain('after="PUBLIC-R34"');
+  // JSON colon quoted-value sibling is preserved and parseable.
+  const jsonOut = scrubTraceArtifactText('{"sessionId":"S","after":"P-R34"}');
+  expect(jsonOut).toContain('"after":"P-R34"');
+  expect(() => JSON.parse(jsonOut)).not.toThrow();
+
+  // P2-2: `&` without a key= sibling is an opaque token char and must not cut
+  // the secret; a real `&user=alice` sibling is preserved.
+  expect(scrubTraceArtifactText('sessionId=abc&SECRET-R34-PLAIN')).not.toContain('SECRET-R34-PLAIN');
+  expect(scrubTraceArtifactText('Cookie=abc&SECRET-R34-COOKIE')).not.toContain('SECRET-R34-COOKIE');
+  expect(scrubTraceArtifactText('sessionId=abc&user=alice')).toBe('sessionId=<redacted>&user=alice');
+  expect(scrubTraceArtifactText('Cookie=foo=bar&user=alice')).toBe('Cookie=<redacted>&user=alice');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

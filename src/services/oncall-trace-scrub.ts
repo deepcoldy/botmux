@@ -322,13 +322,23 @@ function regexCanStart(prevSig: string): boolean {
   return !/[A-Za-z0-9_$\])]/.test(prevSig);
 }
 
-/** Whether a comma at `commaIndex` separates a JSON/form sibling
- *  (`,"key":…` / `,after=…` / `,\"key\":…` for double-stringified text) rather
- *  than a list item (`"a", "b"` / `one,two`). A bounded key-separator shape is
- *  enough; optional backslashes around the quotes cover escaped JSON. */
-function commaIntroducesJsonObjectSibling(text: string, commaIndex: number): boolean {
+/** Whether a comma at `commaIndex` separates a sibling rather than a list item.
+ *  In JSON structural context (quoted JSON key + `:`) a following `key:` is a
+ *  sibling. In raw `key=value` context the following assignment must carry a
+ *  QUOTED value (`after="PUBLIC"`) so an unquoted list item (`two=SECRET`,
+ *  `bar=HIDDEN`) keeps being consumed. Optional backslashes cover escaped JSON. */
+function commaIntroducesSibling(text: string, commaIndex: number, jsonStructural: boolean): boolean {
   const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
-  return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*[=:]/.test(head);
+  if (jsonStructural) return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*:/.test(head);
+  // Raw assignment context: the following sibling must carry a quoted value so
+  // an unquoted list item (`two=SECRET`) keeps being consumed.
+  return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/.test(head);
+}
+
+/** Whether `&` at `ampIndex` starts a real query/form sibling field
+ *  (`&user=alice`) rather than an opaque token char (`&SECRET`). */
+function ampIntroducesSibling(text: string, ampIndex: number): boolean {
+  return /^&[A-Za-z_][\w.\-]*\s*=/.test(text.slice(ampIndex, ampIndex + 80));
 }
 
 /** Whether a line break at `br` is a list continuation: the next line is
@@ -369,6 +379,7 @@ function skipQuotedItem(text: string, i: number): number {
  *  exclusive end offset. */
 function listValueEnd(text: string, start: number, opts: { jsonStructural?: boolean } = {}): number {
   const n = text.length;
+  const jsonStructural = opts.jsonStructural === true;
   let i = start;
   while (i < n) {
     while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
@@ -385,8 +396,8 @@ function listValueEnd(text: string, start: number, opts: { jsonStructural?: bool
       while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
       if (text[i] === ';') { i++; continue; }
       if (text[i] === ',') {
-        // A comma introducing a JSON sibling (`"a","next":…`) ends this value.
-        if (commaIntroducesJsonObjectSibling(text, i)) return closeQuote;
+        // A comma introducing a sibling ends this value (context-dependent).
+        if (commaIntroducesSibling(text, i, jsonStructural)) return closeQuote;
         i++; continue;
       }
       if (text[i] === '\n' || text[i] === '\r') {
@@ -396,21 +407,23 @@ function listValueEnd(text: string, start: number, opts: { jsonStructural?: bool
       return closeQuote;
     }
     // Unquoted item: run until a delimiter / horizontal ws / line break. JSON
-    // structural closers only stop in quoted-JSON-key context; `&` separates
-    // form/query sibling fields and always terminates the value.
+    // structural closers only stop in quoted-JSON-key context. `&` stops only
+    // when it starts a real `key=` sibling; otherwise it is an opaque token char.
     while (i < n) {
       const c = text[i]!;
-      if (c === ',' || c === ';' || c === '&' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
-      if (opts.jsonStructural && (c === '}' || c === ']')) break;
+      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
+      if (c === '&' && ampIntroducesSibling(text, i)) break;
+      if (jsonStructural && (c === '}' || c === ']')) break;
       i++;
     }
     if (i >= n) return n;
     const c = text[i]!;
-    if (c === '&') return i; // preserve `&user=alice`
+    if (c === '&') return i; // `&user=alice` sibling boundary
     if (c === ';') { i++; continue; }
     if (c === ',') {
-      // JSON object sibling after a scalar (`null,"after":…`): stop at comma.
-      if (commaIntroducesJsonObjectSibling(text, i)) return i;
+      // Sibling after a scalar (`null,"after":…` / `one,after="P"`): stop only
+      // when the context-specific sibling shape matches.
+      if (commaIntroducesSibling(text, i, jsonStructural)) return i;
       i++; continue;
     }
     if (c === ' ' || c === '\t') {
@@ -501,8 +514,9 @@ function scrub(text: string, includeUrls: boolean): string {
         else if (valueSpansList(keyName)) end = listValueEnd(text, start, { jsonStructural });
         else end = assignmentEnd(text, start);
       } else if (valueSpansList(keyName)) {
-        // Plain-quoted cookie/id list (`"a", "b"` / `"x"; y=z`): scan all items.
-        end = listValueEnd(text, start);
+        // Plain-quoted cookie/id list (`"a", "b"` / `"x"; y=z`): scan all
+        // items, honoring JSON-colon sibling boundaries when in JSON context.
+        end = listValueEnd(text, start, { jsonStructural });
       } else {
         end = assignmentEnd(text, start);
       }
