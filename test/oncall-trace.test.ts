@@ -2215,6 +2215,21 @@ it('#4810 R5: lowercase sessionids, compact list keys and leading PEM adjacency'
   expect(scrubTraceArtifactText('obsessionid=public-value')).toBe('obsessionid=public-value');
 });
 
+it('#4810 R6: an outside END must not swallow an adjacent private BEGIN', () => {
+  // No whitespace between the CERT END run and the glued private BEGIN.
+  const noSpace = '-----END CERTIFICATE----------BEGIN PRIVATE KEY-----\n\nSECRET-ADJACENT\n\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(noSpace)).not.toContain('SECRET-ADJACENT');
+  // A space before the END run but none between the run and BEGIN.
+  const malformed = '-----END CERTIFICATE -----BEGIN PRIVATE KEY-----\n\nSECRET-MALFORMED\n\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(malformed)).not.toContain('SECRET-MALFORMED');
+  // Legitimate whitespace-separated adjacent markers still redact the private block
+  // while keeping the non-private CERT prefix.
+  const legit = '-----END CERTIFICATE----- -----BEGIN PRIVATE KEY-----\nSECRET-OK\n-----END PRIVATE KEY-----';
+  const legitOut = scrubTraceArtifactText(legit);
+  expect(legitOut).not.toContain('SECRET-OK');
+  expect(legitOut).toContain('CERTIFICATE');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

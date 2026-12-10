@@ -314,6 +314,10 @@ interface PemMarker {
   privateKey: boolean;
   /** Exact `-----LABEL-----` shape with no trailing non-whitespace. */
   canonical: boolean;
+  /** The label scan crossed a dash run directly followed by another
+   *  BEGIN/END keyword (two markers crammed together, e.g.
+   *  `-----END CERT----------BEGIN PRIVATE KEY-----`). */
+  adjacentKeyword: boolean;
 }
 
 /** Parse a PEM marker whose BEGIN/END keyword match starts at kw.index.
@@ -342,6 +346,7 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
   while (f < text.length && (text[f] === ' ' || text[f] === '\t')) f++;
   const labelStart = f;
   let closeStart = -1;
+  let adjacentKeyword = false;
   while (f < text.length && text[f] !== '\n' && text[f] !== '\r') {
     if (text[f] === '-') {
       const runStart = f;
@@ -349,6 +354,9 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
       while (runEnd < text.length && text[runEnd] === '-') runEnd++;
       const after = text[runEnd];
       if (after !== undefined && /[A-Za-z0-9_]/.test(after)) {
+        // A dash run directly glued to another keyword means two markers were
+        // crammed together (e.g. `...CERT----------BEGIN PRIVATE KEY-----`).
+        if (/^(?:BEGIN|END)\b/i.test(text.slice(runEnd))) adjacentKeyword = true;
         f = runEnd;
         continue;
       }
@@ -381,6 +389,7 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
     label,
     privateKey: label.includes('PRIVATE KEY'),
     canonical,
+    adjacentKeyword,
   };
 }
 
@@ -410,6 +419,12 @@ function scrubPemBlocks(text: string): string {
     // not re-parsed (that overlap made the label scan O(n^2)). A later marker
     // on the same line starts after marker.end and is still visited.
     pemKeywordPattern.lastIndex = marker.end;
+
+    // A header that glued another marker keyword into its label can hide a real
+    // private BEGIN (e.g. an outside END CERT run directly followed by
+    // `----------BEGIN PRIVATE KEY-----`). The cursor jump would otherwise skip
+    // that BEGIN; if the swallowed region is private, converge to EOF.
+    if (marker.adjacentKeyword && marker.privateKey) return failClosed(marker.start);
 
     if (activeLabel === null) {
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;
