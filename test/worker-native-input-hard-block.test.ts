@@ -7,6 +7,7 @@ import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
 import { decideSessionRenameSettlement } from '../src/core/session-rename-settlement.js';
+import type { WriteInputContext } from '../src/adapters/cli/types.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { codexEmptyComposerFooter, codexNativeComposerState, codexNativeFooterRows } from '../src/services/codex-terminal-session.js';
 import { prepareCodexTranscriptInput } from '../src/services/codex-transcript-input.js';
@@ -58,7 +59,19 @@ function inputHarness(cliId: 'codex' | 'traex' | 'kimi', viewport: string, persi
     cliAdapter: {
       ...adapter,
       watchSessionRename: vi.fn(() => () => false),
-      writeInput: cliId === 'codex' ? vi.fn(adapter.writeInput) : vi.fn(async () => ({ submitted: true })),
+      writeInput: cliId === 'codex' ? vi.fn(adapter.writeInput) : vi.fn(async (
+        _be: unknown,
+        _content: string,
+        context?: WriteInputContext,
+      ) => {
+        context?.submitGuard?.beforeWrite?.();
+        if (context?.beforeSubmit?.() === false) return {
+          submitted: false,
+          submissionDisposition: 'untouched' as const,
+          failureReason: 'beforeSubmit veto',
+        };
+        return { submitted: true };
+      }),
     },
     lastInitConfig: { cliId, backendType: 'tmux', nativeSessionTitle: TITLE, promptInjection: 'none' },
     lastSpawnPersistentReattach: persistentReattach,
@@ -846,6 +859,130 @@ describe('Codex Turn 2+ untouched refusal recovery', () => {
     expect(h.scope.send.mock.calls.map(([event]) => event.type)).not.toContain('type_ahead_queued');
     expect(h.scope.send.mock.calls.map(([event]) => event.type)).not.toContain('queued_activation_submitted');
     expect(h.scope.acknowledgeQueuedActivation).not.toHaveBeenCalled();
+  });
+});
+
+describe('TraeX queue-owned untouched vetoes', () => {
+  it('keeps a durable attempt unsettled and queued through a Web-generation veto, then submits it once', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = inputHarness('traex', '❯ Ask TRAE CLI to do anything');
+      const item = {
+        turnId: 'delivery', dispatchAttempt: 1, queuedActivationToken: 'qa-durable', content: 'durable first input',
+      };
+      h.scope.pendingMessages.splice(0, 1, item);
+      Object.assign(h.scope, {
+        awaitingFirstPrompt: false,
+        isPromptReady: true,
+        traexNativeStartupInputPending: false,
+        traexFirstInputAdmissionPending: true,
+        traexFirstSubmitConfirmed: false,
+        traexNativeStartupInputIsPending: () => false,
+        webTerminalInputGeneration: 0,
+        webTerminalInputGenerationAtSpawn: 0,
+        sessionInputBlocksDeliveryNow: () => false,
+        holdNativeInputForHardBlock: vi.fn(),
+        emitTurnTerminal: vi.fn(),
+        acknowledgeQueuedActivation: vi.fn(),
+        dropFailedBridgeMark: vi.fn(),
+        durableTurnInFlight: false,
+      });
+      h.scope.inflightInputs.onWrite = vi.fn();
+      const submitted: string[] = [];
+      let veto = true;
+      h.scope.cliAdapter.writeInput = vi.fn(async (
+        _be: unknown,
+        content: string,
+        context?: WriteInputContext,
+      ) => {
+        if (veto) {
+          h.scope.webTerminalInputGeneration += 1;
+          expect(context?.beforeSubmit?.()).toBe(false);
+          return {
+            submitted: false,
+            submissionDisposition: 'untouched' as const,
+            failureReason: 'beforeSubmit veto',
+          };
+        }
+        expect(context?.beforeSubmit?.()).not.toBe(false);
+        submitted.push(content);
+        return { submitted: true };
+      });
+
+      await h.flush();
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+      expect(h.scope.pendingMessages).toEqual([item]);
+      expect(h.scope.durableTurnInFlight).toBe(false);
+      expect(h.scope.inflightInputs.onWrite).not.toHaveBeenCalled();
+      expect(h.scope.acknowledgeQueuedActivation).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+      expect(h.scope.holdNativeInputForHardBlock).not.toHaveBeenCalled();
+      expect(h.scope.send.mock.calls.filter(([event]: [any]) =>
+        event.type === 'user_notify' || event.type === 'turn_input_rejected')).toEqual([]);
+
+      vi.clearAllTimers();
+      veto = false;
+      await h.flush();
+      expect(submitted).toEqual(['durable first input']);
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+      expect(h.scope.pendingMessages).toEqual([]);
+      expect(h.scope.acknowledgeQueuedActivation).toHaveBeenCalledOnce();
+      expect(h.scope.inflightInputs.onWrite).toHaveBeenCalledOnce();
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+  it('treats a durable picker refusal as held and untouched, never as a failed attempt', async () => {
+    const h = inputHarness('traex', '❯ Ask TRAE CLI to do anything');
+    const item = { turnId: 'delivery', dispatchAttempt: 1, queuedActivationToken: 'qa-picker', content: 'durable picker input' };
+    h.scope.pendingMessages.splice(0, 1, item);
+    Object.assign(h.scope, {
+      awaitingFirstPrompt: false,
+      isPromptReady: true,
+      traexNativeStartupInputPending: false,
+      traexFirstInputAdmissionPending: false,
+      traexNativeStartupInputIsPending: () => false,
+      sessionInputBlocksDeliveryNow: () => false,
+      holdNativeInputForHardBlock: vi.fn(),
+      emitTurnTerminal: vi.fn(),
+      acknowledgeQueuedActivation: vi.fn(),
+      dropFailedBridgeMark: vi.fn(),
+      durableTurnInFlight: false,
+    });
+    h.scope.inflightInputs.onWrite = vi.fn();
+    const submitted: string[] = [];
+    let refuse = true;
+    h.scope.cliAdapter.writeInput = vi.fn(async (
+      _be: unknown,
+      content: string,
+      context?: WriteInputContext,
+    ) => {
+      if (refuse) return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'picker still owns input',
+      };
+      expect(context?.beforeSubmit?.()).not.toBe(false);
+      submitted.push(content);
+      return { submitted: true };
+    });
+
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([item]);
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    expect(h.scope.holdNativeInputForHardBlock).toHaveBeenCalledWith('picker still owns input');
+    expect(h.scope.acknowledgeQueuedActivation).not.toHaveBeenCalled();
+    expect(h.scope.inflightInputs.onWrite).not.toHaveBeenCalled();
+
+    refuse = false;
+    await h.flush();
+    expect(submitted).toEqual(['durable picker input']);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(h.scope.acknowledgeQueuedActivation).toHaveBeenCalledOnce();
+    expect(h.scope.inflightInputs.onWrite).toHaveBeenCalledOnce();
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
   });
 });
 
