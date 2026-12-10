@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import {
   BridgeTurnQueue,
+  type BridgePendingTurn,
+  type BridgeTurnStartEvidence,
   BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
   BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
   BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
@@ -372,6 +374,7 @@ describe('worker fingerprint fallback and queue hold events', () => {
       bridgeBaselineDone: false,
       existsSyncSafe: () => false,
       bridgeQueue: queue,
+      drainTranscript,
       BRIDGE_PENDING_TURN_TTL_MS: 120_000,
       bridgeFingerprintScanLastMs: new Map<string, number>(),
       bridgeFingerprintLastFullScanMs: new Map<string, number>(),
@@ -401,6 +404,26 @@ describe('worker fingerprint fallback and queue hold events', () => {
     scope.bridgeForeignSessionIds = loadWorkerFunction('bridgeForeignSessionIds', scope);
     scope.maybeSwitchBridgeJsonl = loadWorkerFunction('maybeSwitchBridgeJsonl', scope);
     return { scope, send };
+  }
+
+  function enableAuthoritativeDrain(scope: Record<string, unknown>): void {
+    Object.assign(scope, {
+      bridgeBaselineDone: true,
+      bridgeOffset: 0,
+      existsSyncSafe: () => true,
+      drainTranscript,
+      noteFoldReadOffsets: () => {},
+      updateProvisionalExitWatch: () => {},
+      observeClaudeBackgroundTasks: () => {},
+      modelRequestClock: { observe: () => {} },
+      maybeEmitStructuredRateLimit: () => {},
+      maybeFailWorkflowOnGoalAbort: () => {},
+      observeModelFallbackEvents: () => {},
+      observeCurrentCliRecap: () => undefined,
+      claudeTranscriptTurnEnd: { observe: () => {}, endedForMs: () => undefined },
+      emitReadyTurns: () => {},
+      reconcileClaudeOpenTurnWatchdogAfterIngest: () => {},
+    });
   }
 
   it('rejects forced expiry candidates that started or left the queue after preview', () => {
@@ -636,12 +659,14 @@ describe('worker fingerprint fallback and queue hold events', () => {
       scope.bridgeOffset = drainedNew.newOffset;
       queue.ingest(drainedNew.events, matched);
     });
-    scope.drainTranscript = drainTranscript;
-    scope.bridgeOffset = 0;
+    enableAuthoritativeDrain(scope);
 
     vi.advanceTimersByTime(120_001);
-    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    ingest();
 
+    // The primary record is attributed before expiry; the rotated successor
+    // can then be rescued in the same tick without synthesising a local turn.
     expect(switches).toEqual([target]);
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({
       type: 'turn_input_superseded', turnId: 'legacy-head', reason: 'bridge_mark_expired',
@@ -650,6 +675,326 @@ describe('worker fingerprint fallback and queue hold events', () => {
     expect(legacy?.started).toBe(true);
     expect(legacy?.isLocal).toBeFalsy();
     expect(queue.peek().some(t => typeof t.turnId === 'string' && t.turnId.startsWith('local-'))).toBe(false);
+    expect(queue.peek().find(t => t.turnId === 'later-fp')?.started).toBe(true);
+  });
+
+  it('settles an expired legacy zombie without stealing a fresh successor current-path turn', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-mixed-expiry-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const freshText = '<user_message>fresh successor record already on the current transcript</user_message>';
+    const freshUser = {
+      type: 'user', uuid: 'u-fresh-successor', timestamp: new Date(T + 118_500).toISOString(),
+      message: { role: 'user', content: freshText },
+    };
+    const freshAssistant = {
+      type: 'assistant', uuid: 'a-fresh-successor', timestamp: new Date(T + 119_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'fresh successor answer' }] },
+    };
+    writeFileSync(own, [freshUser, freshAssistant].map(event => JSON.stringify(event)).join('\n') + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('fresh-fp', makeFingerprint(freshText), T + 118_000, normaliseForFingerprint(freshText));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, own, path => switches.push(path));
+    enableAuthoritativeDrain(scope);
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(switches).toEqual([]);
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'legacy-head')).toHaveLength(1);
+    expect(queue.peek().map(turn => ({ turnId: turn.turnId, started: turn.started }))).toEqual([
+      { turnId: 'fresh-fp', started: true },
+    ]);
+  });
+
+  it('leaves an expired current-path successor for authoritative drain after settling the legacy zombie', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-current-successor-expiry-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const successorText = '<user_message>expired successor record already on the current transcript</user_message>';
+    const successorUser = {
+      type: 'user', uuid: 'u-expired-current-successor', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: successorText },
+    };
+    const successorAssistant = {
+      type: 'assistant', uuid: 'a-expired-current-successor', timestamp: new Date(T + 96_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'expired successor answer' }] },
+    };
+    writeFileSync(own, [successorUser, successorAssistant].map(event => JSON.stringify(event)).join('\n') + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('expired-current-fp', makeFingerprint(successorText), T, normaliseForFingerprint(successorText));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, own, path => switches.push(path));
+    enableAuthoritativeDrain(scope);
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(switches).toEqual([]);
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'legacy-head')).toHaveLength(1);
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'expired-current-fp')).toHaveLength(0);
+    expect(queue.peek().map(turn => ({ turnId: turn.turnId, started: turn.started }))).toEqual([
+      { turnId: 'expired-current-fp', started: true },
+    ]);
+  });
+
+  it('attributes primary evidence before secondary paths during legacy expiry drain', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-primary-before-secondary-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const secondary = join(dir, 'secondary.jsonl');
+    const legacyText = '<user_message>legacy primary record must be attributed first</user_message>';
+    const successorText = '<user_message>fresh successor record on the secondary path</user_message>';
+    const legacyUser = {
+      type: 'user', uuid: 'u-primary-before-secondary', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: legacyText },
+    };
+    const legacyAssistant = {
+      type: 'assistant', uuid: 'a-primary-before-secondary', timestamp: new Date(T + 96_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'legacy primary answer' }] },
+    };
+    const successorUser = {
+      type: 'user', uuid: 'u-secondary-successor', timestamp: new Date(T + 118_500).toISOString(),
+      message: { role: 'user', content: successorText },
+    };
+    writeFileSync(own, [legacyUser, legacyAssistant].map(event => JSON.stringify(event)).join('\n') + '\n');
+    writeFileSync(secondary, JSON.stringify(successorUser) + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-primary', undefined, T);
+    queue.mark('fresh-secondary', makeFingerprint(successorText), T + 118_000, normaliseForFingerprint(successorText));
+    const { scope, send } = realExpiryHarness(queue, dir, own, () => {});
+    enableAuthoritativeDrain(scope);
+    scope.drainSecondaryPaths = () => {
+      const drained = drainTranscript(secondary, 0);
+      queue.ingest(drained.events, secondary);
+    };
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'turn_input_superseded', turnId: 'legacy-primary', reason: 'bridge_mark_expired',
+    }));
+    expect(queue.peek().find(turn => turn.turnId === 'legacy-primary')?.sourceJsonlPath).toBe(own);
+    expect(queue.peek().find(turn => turn.turnId === 'fresh-secondary')).toMatchObject({
+      started: true, sourceJsonlPath: secondary,
+    });
+    expect(queue.peek().some(turn => turn.turnId.startsWith('local-'))).toBe(false);
+  });
+
+  it('does not let a later fingerprint match bypass an intervening FIFO successor', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-intervening-fifo-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const blockerText = '<user_message>intervening fresh fingerprint does not match this record</user_message>';
+    const thirdText = '<user_message>third fingerprint record cannot bypass the intervening FIFO mark</user_message>';
+    writeFileSync(own, JSON.stringify({
+      type: 'user', uuid: 'u-third-fp', timestamp: new Date(T + 118_500).toISOString(),
+      message: { role: 'user', content: thirdText },
+    }) + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-first', undefined, T);
+    queue.mark('intervening-fp', makeFingerprint(blockerText), T + 118_000, normaliseForFingerprint(blockerText));
+    queue.mark('third-fp', makeFingerprint(thirdText), T + 118_000, normaliseForFingerprint(thirdText));
+    const { scope, send } = realExpiryHarness(queue, dir, own, () => {});
+    enableAuthoritativeDrain(scope);
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'turn_input_superseded', turnId: 'legacy-first', reason: 'bridge_mark_expired',
+    }));
+    expect(queue.peek().map(turn => ({ turnId: turn.turnId, started: turn.started }))).toEqual([
+      { turnId: 'legacy-first', started: true },
+      { turnId: 'intervening-fp', started: false },
+      { turnId: 'third-fp', started: false },
+    ]);
+    expect(queue.peek().some(turn => turn.turnId.startsWith('local-'))).toBe(false);
+  });
+
+  it('applies an unread dequeue before expiring a successor past the CLI hold cap', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-dequeue-hold-cap-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const queuedText = '<user_message>queued successor released just before the hold cap expiry tick</user_message>';
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('queued-at-cap', makeFingerprint(queuedText), T, normaliseForFingerprint(queuedText));
+    queue.ingest([{
+      type: 'queue-operation', operation: 'enqueue', timestamp: new Date(T + 1_000).toISOString(), content: queuedText,
+    }] as TranscriptEvent[]);
+    const dequeueAt = T + CLI_QUEUE_HOLD_MAX_MS + 1_000;
+    writeFileSync(own, JSON.stringify({
+      type: 'queue-operation', operation: 'dequeue', timestamp: new Date(dequeueAt).toISOString(), content: '',
+    }) + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+    const { scope, send } = realExpiryHarness(queue, dir, own, () => {});
+    enableAuthoritativeDrain(scope);
+
+    vi.advanceTimersByTime(CLI_QUEUE_HOLD_MAX_MS + 1_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    const queued = queue.peek().find(turn => turn.turnId === 'queued-at-cap');
+    expect(queued?.cliQueueReleasedAtMs).toBe(dequeueAt);
+    expect(queued).toBeDefined();
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'queued-at-cap')).toHaveLength(0);
+  });
+
+  it('keeps current-path successor attribution when a post-drain phase throws and retries', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-post-drain-retry-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const successorText = '<user_message>current-path successor survives a later phase exception</user_message>';
+    const successorUser = {
+      type: 'user', uuid: 'u-post-drain-successor', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: successorText },
+    };
+    const successorAssistant = {
+      type: 'assistant', uuid: 'a-post-drain-successor', timestamp: new Date(T + 96_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'current-path successor answer' }] },
+    };
+    writeFileSync(own, [successorUser, successorAssistant].map(event => JSON.stringify(event)).join('\n') + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('post-drain-fp', makeFingerprint(successorText), T, normaliseForFingerprint(successorText));
+    const { scope, send } = realExpiryHarness(queue, dir, own, () => {});
+    enableAuthoritativeDrain(scope);
+    let throwOnce = true;
+    scope.bridgeProbeOpenSessionIds = () => {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error('injected post-drain failure');
+      }
+    };
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    vi.advanceTimersByTime(120_001);
+
+    expect(() => ingest()).toThrow('injected post-drain failure');
+    expect(() => ingest()).not.toThrow();
+    expect(queue.peek().find(turn => turn.turnId === 'post-drain-fp')?.started).toBe(true);
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'post-drain-fp')).toHaveLength(0);
+    expect(queue.peek().some(turn => turn.turnId.startsWith('local-'))).toBe(false);
+  });
+
+  it('finishes assistant attribution and zombie settlement when a native receipt observer throws', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-native-receipt-retry-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const successorText = '<user_message>successor suffix survives native receipt IPC failure</user_message>';
+    const successorUser = {
+      type: 'user', uuid: 'u-native-receipt-retry', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: successorText },
+    };
+    const successorAssistant = {
+      type: 'assistant', uuid: 'a-native-receipt-retry', timestamp: new Date(T + 96_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'assistant suffix after receipt failure' }] },
+    };
+    writeFileSync(own, [successorUser, successorAssistant].map(event => JSON.stringify(event)).join('\n') + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+
+    let nativeReceiptCalls = 0;
+    const authorityObserver = vi.fn();
+    const safeTurnStartObserver = loadWorkerFunction<(
+      turn: BridgePendingTurn,
+      evidence: BridgeTurnStartEvidence,
+    ) => void>('notifyClaudeLarkTurnStartedSafely', {
+      directSubmitBindingTracker: { noteManagedTurn: vi.fn() },
+      notifyNativeTranscriptConsumedLarkTurn: () => {
+        nativeReceiptCalls += 1;
+        throw new Error('injected native receipt IPC failure');
+      },
+      observeAuthoritativeClaudeTurnStart: authorityObserver,
+      log: vi.fn(),
+    });
+    const queue = new BridgeTurnQueue(undefined, undefined, safeTurnStartObserver);
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('native-receipt-fp', makeFingerprint(successorText), T, normaliseForFingerprint(successorText));
+    const { scope, send } = realExpiryHarness(queue, dir, own, () => {});
+    enableAuthoritativeDrain(scope);
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    vi.advanceTimersByTime(120_001);
+
+    expect(() => ingest()).not.toThrow();
+    expect(() => ingest()).not.toThrow();
+    const successor = queue.peek().find(turn => turn.turnId === 'native-receipt-fp');
+    expect(successor?.assistantUuids).toEqual(['a-native-receipt-retry']);
+    expect(queue.peek().find(turn => turn.turnId === 'legacy-head')).toBeUndefined();
+    expect(nativeReceiptCalls).toBe(1);
+    expect(authorityObserver).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'native-receipt-fp')).toHaveLength(0);
+  });
+
+  it('does not replay one dequeue across preview and authoritative drains', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-no-fp-dequeue-replay-'));
+    tempDirs.push(dir);
+    const own = join(dir, 'own.jsonl');
+    const textA = '<user_message>first mirrored CLI queue input with enough identity</user_message>';
+    const textB = '<user_message>second mirrored CLI queue input with enough identity</user_message>';
+    const queue = new BridgeTurnQueue();
+    queue.mark('legacy-head', undefined, T);
+    queue.mark('queued-a', makeFingerprint(textA), T, normaliseForFingerprint(textA));
+    queue.mark('queued-b', makeFingerprint(textB), T, normaliseForFingerprint(textB));
+    queue.ingest([
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(T + 1_000).toISOString(), content: textA },
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(T + 2_000).toISOString(), content: textB },
+    ] as TranscriptEvent[]);
+    expect(queue.peek().slice(1).map(isHeldInCliQueue)).toEqual([true, true]);
+    writeFileSync(own, JSON.stringify({
+      type: 'queue-operation', operation: 'dequeue', timestamp: new Date(T + 119_000).toISOString(), content: '',
+    }) + '\n');
+    utimesSync(own, new Date(T - 6_000), new Date(T - 6_000));
+
+    const { scope, send } = realExpiryHarness(queue, dir, own, () => {});
+    enableAuthoritativeDrain(scope);
+    const backgroundObserver = vi.fn();
+    scope.observeClaudeBackgroundTasks = backgroundObserver;
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    vi.advanceTimersByTime(120_001);
+    ingest();
+
+    expect(backgroundObserver).toHaveBeenCalledTimes(1);
+    const a = queue.peek().find(turn => turn.turnId === 'queued-a');
+    const b = queue.peek().find(turn => turn.turnId === 'queued-b');
+    expect(a?.cliQueueReleasedAtMs).toBe(T + 119_000);
+    expect(b?.cliQueueReleasedAtMs).toBeUndefined();
+    expect(b ? isHeldInCliQueue(b) : false).toBe(true);
+
+    vi.advanceTimersByTime(120_001);
+    ingest();
+    expect(send.mock.calls.map(([message]) => message).filter(message =>
+      message.type === 'turn_input_superseded' && message.turnId === 'queued-b')).toHaveLength(0);
+    expect(queue.peek().find(turn => turn.turnId === 'queued-b')).toBeDefined();
   });
 
   it('keeps later expired marks after a queue-only rescue until the held head settles', () => {
