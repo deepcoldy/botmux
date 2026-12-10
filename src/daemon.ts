@@ -43444,6 +43444,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     replyText: (targetMessageId, text, replyInThread, uuid) =>
       replyMessage(cfg.larkAppId, targetMessageId, text, 'text', replyInThread ?? false, uuid),
+    replyCard: (targetMessageId, cardJson, replyInThread, uuid) =>
+      replyMessage(cfg.larkAppId, targetMessageId, cardJson, 'interactive', replyInThread ?? false, uuid),
     deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
       chatId: input.chatId,

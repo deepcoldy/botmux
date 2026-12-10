@@ -277,7 +277,7 @@ export function renderSuperAgentWorkerContextBlock(ticket: SuperAgentTicket): st
     `当前子线程已绑定全局 Super-Agent 工单 **${ticket.ticketId}**（标题：${escapeInline(ticket.title)}，来源全局入口：${ticket.originChatId}）。`,
     '- 阶段关键结果、最终交付或需要用户拍板时，请执行：',
     `  \`botmux superagent relay --ticket ${ticket.ticketId} --status completed|blocked|in_progress "<给用户的精炼进展或结论>"\``,
-    '  （宿主会自动回传到全局入口并登记消息锚点，用户引用该消息即可直通回本线程。）',
+    '  （宿主会自动回传到全局入口、登记引用直通锚点，并在本子话题内镜像展示完整回传卡片；无需在子话题再手工重复粘贴一遍长正文。）',
     '- 若收到一条程序直通进来的用户消息，经判断**明显不属于本工单范围**，请不要硬做，执行：',
     `  \`botmux superagent handback --ticket ${ticket.ticketId} --reason "<越界原因>" --message "<原消息>"\``,
     '  交由全局 Router 重新分派。',
@@ -458,6 +458,39 @@ export function buildSuperAgentRelayCard(input: {
         { tag: 'markdown', content },
         { tag: 'hr' },
         { tag: 'markdown', content: footerParts.join(' ｜ ') },
+      ],
+    },
+  });
+}
+
+/** 构造在子话题内镜像展示的「已回传主入口」飞书 JSON 2.0 卡片（让子话题上下文完整可溯源）。 */
+export function buildSuperAgentRelayMirrorCard(input: {
+  ticket: SuperAgentTicket;
+  status?: string;
+  content: string;
+  globalMessageId: string;
+}): string {
+  const { ticket, status, content, globalMessageId } = input;
+  const isDone = status === 'completed' || ticket.status === 'done';
+  const isWarn = status === 'blocked' || status === 'failed' || ticket.status === 'waiting';
+  const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
+  const badge = isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `📤 已回传主入口 · ${badge} · ${ticket.ticketId}` },
+      template,
+    },
+    body: {
+      direction: 'vertical',
+      elements: [
+        { tag: 'markdown', content },
+        { tag: 'hr' },
+        {
+          tag: 'markdown',
+          content: `<font color='grey'>已送达主入口 ${ticket.originChatId}（消息 ${globalMessageId}）；用户在主入口引用该卡片即可零延迟直通回本子话题</font>`,
+        },
       ],
     },
   });

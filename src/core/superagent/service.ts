@@ -32,6 +32,7 @@ import {
   SUPERAGENT_GUIDE_TEXT,
   buildSuperAgentReceiptCard,
   buildSuperAgentRelayCard,
+  buildSuperAgentRelayMirrorCard,
   decideSuperAgentInboundRoute,
   formatConvergedRouterPrompt,
   formatHandbackRouterPrompt,
@@ -107,6 +108,8 @@ export interface SuperAgentServiceDeps {
   }) => Promise<{ chatId: string }>;
   /** 回复指定消息，返回飞书 messageId（om_...）。 */
   replyText: (targetMessageId: string, text: string, replyInThread?: boolean, uuid?: string) => Promise<string>;
+  /** 以飞书 JSON 2.0 卡片回复指定消息（可选，失败时回退 replyText）。 */
+  replyCard?: (targetMessageId: string, cardJson: string, replyInThread?: boolean, uuid?: string) => Promise<string>;
   /** 在本机当前 daemon 上投递一个 Worker 子 Thread 回合（复用 deliverOwnerBatchTurn）。 */
   deliverLocalWorkerTurn: (input: {
     chatId: string;
@@ -225,6 +228,22 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
     }
     return deps.sendText(chatId, fallbackText);
+  }
+
+  async function replyCardWithTextFallback(
+    targetMessageId: string,
+    cardJson: string,
+    fallbackText: string,
+    replyInThread: boolean,
+  ): Promise<string> {
+    if (deps.replyCard) {
+      try {
+        return await deps.replyCard(targetMessageId, cardJson, replyInThread);
+      } catch (err) {
+        log('warn', `replyCard failed on ${targetMessageId}, falling back to text: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return deps.replyText(targetMessageId, fallbackText, replyInThread);
   }
 
   async function tryResolveThreadId(messageId: string): Promise<string | undefined> {
@@ -930,11 +949,33 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', updated.originChatId, globalMessageId, ts);
     }
 
+    // 双向可见性：子话题在不同群时，同步在子话题内镜像展示本次回传的完整正文与送达确认
+    let mirrorMessageId: string | undefined;
+    if (updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+      const mirrorCardJson = buildSuperAgentRelayMirrorCard({
+        ticket: updated,
+        status: req.status,
+        content,
+        globalMessageId,
+      });
+      const mirrorFallbackText = `📤 [已回传主入口 · ${updated.ticketId}] ${statusBadge}\n${content}\n（主入口 ${updated.originChatId}，消息 ${globalMessageId}）`;
+      mirrorMessageId = await replyCardWithTextFallback(
+        updated.workerThreadRoot,
+        mirrorCardJson,
+        mirrorFallbackText,
+        true,
+      ).catch(err => {
+        log('warn', `relay mirror to sub-thread ${updated.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+      });
+    }
+
     return {
       action: 'relay',
       ticket: updated,
       globalChatId: updated.originChatId,
       globalMessageId,
+      ...(mirrorMessageId ? { mirrorMessageId } : {}),
       anchorSubscribed: isTicketActiveStatus(updated.status),
     };
   }

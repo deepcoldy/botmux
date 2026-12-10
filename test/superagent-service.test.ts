@@ -30,6 +30,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
   const sentTexts: Array<{ chatId: string; text: string; messageId: string }> = [];
   const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
   const repliedTexts: Array<{ targetMessageId: string; text: string; replyInThread?: boolean; messageId: string }> = [];
+  const repliedCards: Array<{ targetMessageId: string; cardJson: string; replyInThread?: boolean; messageId: string }> = [];
   const localWorkerTurns: Array<{ chatId: string; threadRootId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string }> = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
@@ -85,6 +86,11 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       repliedTexts.push({ targetMessageId, text, replyInThread, messageId });
       return messageId;
     },
+    replyCard: async (targetMessageId, cardJson, replyInThread) => {
+      const messageId = `om_rcard_${msgSeq++}`;
+      repliedCards.push({ targetMessageId, cardJson, replyInThread, messageId });
+      return messageId;
+    },
     deliverLocalWorkerTurn: async (input) => {
       if (failNextLocalWorker) {
         failNextLocalWorker = false;
@@ -116,6 +122,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
     sentTexts,
     sentCards,
     repliedTexts,
+    repliedCards,
     localWorkerTurns,
     localRouterTurns,
     peerDeliveries,
@@ -792,6 +799,19 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         && r.replyInThread === true
         && r.text.includes('Router 追投 · T-1')
         && r.text.includes('对比一下昨日基线'),
+      )).toBe(true);
+
+      // 4c. Worker relay 回传主入口 → 同时在子话题镜像展示完整回传卡片
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'blocked', message: '诊断完成：建议选 A1 还是 A2？' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: String(routed.threadRoot) },
+      );
+      expect(relayed.mirrorMessageId).toBeTruthy();
+      expect(h.repliedCards.some(r =>
+        r.targetMessageId === String(routed.threadRoot)
+        && r.replyInThread === true
+        && r.cardJson.includes('已回传主入口')
+        && r.cardJson.includes('建议选 A1 还是 A2'),
       )).toBe(true);
 
       // 5. Worker Handback → 唤醒的依然是统一主会话 oc_dm_user（而不是在 oc_ext_biz 新起会话）
