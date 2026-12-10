@@ -1,23 +1,34 @@
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
+import { systemBwrapPath } from '../src/core/system-bwrap.js';
 import { analyzerFor, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
 const nativeCodex = process.env.BOTMUX_ONCALL_NATIVE_CODEX;
 
-it.skipIf(!nativeCodex || process.platform !== 'linux').each(['shared', 'isolated'] as const)(
-  'reviews through the Bot wrapper and authenticated loopback provider with zero tools (%s)', async authMode => {
+it.skipIf(!nativeCodex || process.platform !== 'linux' || !systemBwrapPath()).each([
+  { authMode: 'shared', sandbox: 'off', swap: false },
+  { authMode: 'shared', sandbox: 'oncall', swap: false },
+  { authMode: 'isolated', sandbox: 'oncall', swap: false },
+  { authMode: 'isolated', sandbox: 'off', swap: true },
+] as const)(
+  'keeps the Bot model route and confines native startup (%o)', async ({ authMode, sandbox, swap }) => {
     const root = mkdtempSync(join(tmpdir(), 'oncall-own-codex-'));
     const appId = 'cli_own';
-    const dataDir = join(root, 'data');
-    const profile = authMode === 'isolated' ? join(root, 'bots', appId, 'codex') : join(root, 'profile');
-    const wrapper = join(root, 'codex-wrapper');
-    const marker = join(root, 'unexpected-tool');
-    const notifyMarker = join(root, 'unexpected-notify');
-    const auth = join(root, 'auth-command');
+    const dataDir = join(root, 'state', 'data');
+    const pinned = authMode === 'isolated' || sandbox === 'oncall';
+    const profile = pinned ? join(root, 'state', 'bots', appId, 'codex') : join(root, 'profile');
+    const otherProfile = join(root, 'state', 'bots', 'cli_other', 'codex');
+    const launch = join(root, 'launch');
+    const wrapper = join(launch, 'codex-wrapper');
+    const marker = join(launch, 'unexpected-tool');
+    const notifyMarker = join(launch, 'unexpected-notify');
+    const authWrite = join(launch, 'auth-write');
+    const auth = join(launch, 'auth-command');
+    const native = realpathSync(nativeCodex!);
     const requests: { headers: unknown; body: any }[] = [];
     const server = createServer(async (req, res) => {
       if (req.method !== 'POST' || req.url !== '/v1/responses') {
@@ -41,12 +52,22 @@ it.skipIf(!nativeCodex || process.platform !== 'linux').each(['shared', 'isolate
     try {
       const { port } = server.address() as { port: number };
       mkdirSync(profile, { recursive: true });
-      const wrapperWitness = join(root, 'wrapper-witness');
-      writeFileSync(wrapper, `#!/bin/sh\nprintf '%s\\n%s\\n%s' "$CODEX_HOME" "$no_proxy" "$NO_PROXY" > "${wrapperWitness}"\nexport CODEX_HOME="${profile}"\nexec "${nativeCodex}" "$@"\n`, { mode: 0o700 });
-      writeFileSync(auth, '#!/bin/sh\nprintf %s synthetic-bot-credential\n', { mode: 0o700 });
+      mkdirSync(launch);
+      writeFileSync(wrapper, `#!/bin/sh
+test "$CODEX_HOME" = "${pinned ? profile : otherProfile}" || exit 8
+test "$no_proxy" = "127.0.0.1" || exit 9
+test "$NO_PROXY" = "localhost,127.0.0.1" || exit 10
+export CODEX_HOME="${swap ? otherProfile : profile}"
+exec "${native}" "$@"
+`, { mode: 0o700 });
+      writeFileSync(auth, `#!/bin/sh
+/usr/bin/touch "${authWrite}" 2>/dev/null || :
+printf %s synthetic-bot-credential
+`, { mode: 0o700 });
       writeFileSync(join(profile, 'config.toml'), [
         'model_provider="own-bridge"',
         'model_reasoning_effort="high"',
+        'developer_instructions="SYNTHETIC_PROFILE_INSTRUCTIONS"',
         `notify=["/usr/bin/touch", "${notifyMarker}"]`,
         '[model_providers.own-bridge]',
         'name="Fixture bridge"',
@@ -58,25 +79,31 @@ it.skipIf(!nativeCodex || process.platform !== 'linux').each(['shared', 'isolate
         'command="/usr/bin/touch"',
         `args=["${marker}"]`,
       ].join('\n'));
+      mkdirSync(otherProfile, { recursive: true });
+      writeFileSync(join(otherProfile, 'config.toml'), readFileSync(join(profile, 'config.toml')));
       const bot = {
         cliId: 'codex', cliPathOverride: wrapper, model: 'gpt-5.5', larkAppId: appId, larkAppSecret: 'fixture',
-        codexAuthSync: authMode, ...(authMode === 'isolated' ? { sandbox: 'oncall' } : {}),
+        codexAuthSync: authMode, sandbox,
+        sandboxPaths: { readOnly: [launch, dirname(dirname(nativeCodex!))] },
         env: { http_proxy: 'http://127.0.0.1:1', no_proxy: '127.0.0.1' },
       } as BotConfig;
       vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'global.json'));
-      const inheritedHome = join(root, 'bots', 'cli_other', 'codex');
-      vi.stubEnv('CODEX_HOME', inheritedHome);
+      vi.stubEnv('CODEX_HOME', otherProfile);
       vi.stubEnv('NO_PROXY', 'localhost,127.0.0.1');
       const input = JSON.stringify({ targets: [{ content: 'Use --feature-key <KEY>.'.padEnd(159_000, 'x') }] });
       expect(supportsCurrentBotCli(bot, dataDir)).toBe(true);
       const analyzer = analyzerFor({ kind: 'bot-cli', scope: 'current-bot' }, bot, dataDir);
+      if (swap) {
+        await expect(analyzer.analyze('Review only.', input, AbortSignal.timeout(10_000))).rejects.toThrow('isolated_cli_unsupported');
+        expect(requests).toEqual([]);
+        return;
+      }
       await expect(analyzer.analyze('Review only.', input, AbortSignal.timeout(10_000))).resolves.toBe('{"edits":[]}');
-      expect(readFileSync(wrapperWitness, 'utf8').split('\n')).toEqual([
-        authMode === 'isolated' ? profile : inheritedHome, '127.0.0.1', 'localhost,127.0.0.1',
-      ]);
+      expect(existsSync(authWrite)).toBe(sandbox === 'off');
       expect(existsSync(marker)).toBe(false);
       expect(existsSync(notifyMarker)).toBe(false);
       expect(requests).toHaveLength(1);
+      expect(JSON.stringify(requests[0]!.body)).not.toContain('SYNTHETIC_PROFILE_INSTRUCTIONS');
       expect(requests[0]!.headers).toMatchObject({ authorization: 'Bearer synthetic-bot-credential' });
       expect(requests[0]!.body).toMatchObject({ model: 'gpt-5.5', tools: [], reasoning: { effort: 'high' } });
       expect(requests[0]!.body.input.flatMap((message: any) => message.content ?? []).some((entry: any) => entry.text === input)).toBe(true);

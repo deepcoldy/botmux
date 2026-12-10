@@ -716,6 +716,13 @@ describe('Oncall analyzer boundary', () => {
     expect(dropped).toEqual([{ targetId: 'skill-b', reason: 'unsafe_analyzer_edit' }]);
   });
 
+  it('redacts mixed plain and normalized credentials from a proposal diff', () => {
+    const original = { ...target, content: 'Use --api-key DIRECT_SECRET_VALUE\nａｐｉ_ｋｅｙ=NFKC_SECRET_VALUE' };
+    const [edit] = validateImprovementOutput(makeSettings('Record troubleshooting steps.'), [original], evidence);
+    expect(edit!.diff).not.toContain('DIRECT_SECRET_VALUE');
+    expect(edit!.diff).not.toContain('NFKC_SECRET_VALUE');
+  });
+
   it('omits a rejected model answer from diagnostics when it can echo sensitive input', async () => {
     const sensitive = { ...target, content: 'Run --api-key SYNTHETIC_EXISTING_SECRET' };
     const analyzer = { analyze: async () => 'Invalid JSON repeating SYNTHETIC_EXISTING_SECRET' };

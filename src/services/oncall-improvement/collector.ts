@@ -369,7 +369,14 @@ export async function collectImprovementEvidence(input: {
     }
   }
 
-  async function scan(chatId: string, source: EvidenceRef['source'], thread?: string): Promise<string[]> {
+  function groupBudgetSpent(chatId: string, source: ChatSource): boolean {
+    // If even the smallest possible observation would not fit, further
+    // detail pages cannot help. Still read other groups to find their anchors.
+    const minBytes = Buffer.byteLength(improvementEvidenceJson({ id: '0'.repeat(24), text: 'x', at: 0, source })) + 1;
+    return groupsWithEvidence.has(chatId) && anchorBytes + otherBytes + minBytes > budget;
+  }
+
+  async function scan(chatId: string, source: ChatSource, thread?: string): Promise<string[]> {
     const threads = new Set<string>();
     for await (const { item: raw, at } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, markTruncated, thread)) {
       const item = input.protection.redactMessage(raw, chatId);
@@ -377,6 +384,7 @@ export async function collectImprovementEvidence(input: {
       if (!thread && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
       add({ source, at, chatId, messageId: item.message_id, ...(threadId.test(item.thread_id ?? thread ?? '') ? { threadId: item.thread_id ?? thread } : {}) },
         `message:${chatId}:${item.message_id}`, messageText(item));
+      if (groupBudgetSpent(chatId, source)) { markTruncated(); break; }
     }
     return [...threads];
   }
@@ -385,9 +393,11 @@ export async function collectImprovementEvidence(input: {
     try {
       const threads = new Set(await scan(chatId, source));
       coverage.chatsRead++;
+      if (groupBudgetSpent(chatId, source)) continue;
       const threadIds = await includeOlderThreads(input, chatId, oldRoots.get(chatId) ?? [], threads,
         reason => gap(chatId, reason), markTruncated);
       for (const thread of threadIds) {
+        if (groupBudgetSpent(chatId, source)) break;
         try { await scan(chatId, source, thread); }
         catch {
           input.signal.throwIfAborted();

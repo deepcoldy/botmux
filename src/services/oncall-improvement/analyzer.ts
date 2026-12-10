@@ -1,13 +1,17 @@
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { homedir, userInfo } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import { loopbackFetch } from '../../core/loopback-fetch.js';
 import { systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
+import { applySessionOwnerEnv } from '../../utils/child-env.js';
+import { resolveSandboxMode } from '../../adapters/cli/sandbox-mode.js';
+import { shouldRedirectCliData } from '../../adapters/cli/read-isolation.js';
+import { codexReviewSandboxArgs } from './codex-sandbox.js';
 import { expandHomePath } from '../../utils/working-dir.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
@@ -111,10 +115,9 @@ function safetyText(text: string): string {
 function reviewDiff(id: string, before: string, after: string): string {
   const redact = (text: string) => {
     const scrubbed = scrubSecrets(text);
-    if (scrubbed !== text) return scrubbed;
-    const normalized = safetyText(text);
+    const normalized = safetyText(scrubbed);
     const scrubbedNormalized = scrubSecrets(normalized);
-    return scrubbedNormalized === normalized ? text : scrubbedNormalized;
+    return scrubbedNormalized === normalized ? scrubbed : scrubbedNormalized;
   };
   return unifiedImprovementDiff(id, redact(before), redact(after));
 }
@@ -645,7 +648,8 @@ interface CurrentBotCliLaunch {
   searchPath?: string;
   home: string;
   source: string;
-  isolatedCodexAuth: boolean;
+  botCodexHome: boolean;
+  codexSandbox?: { paths?: BotConfig['sandboxPaths'] };
   workingDir?: string;
   model?: string;
   claudeAccess?: string;
@@ -662,21 +666,28 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string): CurrentBotCliLaun
     || (codex ? bot.readIsolation || hostRequiresCredentialIsolation(bot.plugins) : !oneShotTitleAllowed(bot))) return undefined;
   try {
     const env = buildOneShotEnv(bot);
+    const mode = codex ? resolveSandboxMode({ configSandbox: bot.sandbox, readIsolation: bot.readIsolation,
+      envValue: process.env.BOTMUX_SANDBOX }) : 'off';
+    const botCodexHome = codex && mode !== 'scratch' && shouldRedirectCliData({
+      sandboxRequested: mode !== 'off', forcePerBotHome: isolatedCodexAuth, supportsReadIsolation: true,
+      wrapperCli: bot.wrapperCli, sessionDataDir: dataDir,
+    });
     if (codex ? env.CLI_EXTRA_ARGS?.trim()
       : env.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN')
         || Object.keys(env).some(key => !!env[key] && unreproducibleLaunchOverride.test(key))) return undefined;
     const home = env.HOME || userInfo().homedir;
     const selectedProfile = codex ? env.CODEX_HOME : oneShotProfileEnv(bot).CLAUDE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR;
-    const source = isolatedCodexAuth ? join(botHomeForSessionDataDir(dataDir, bot.larkAppId), 'codex')
+    const source = botCodexHome ? join(botHomeForSessionDataDir(dataDir, bot.larkAppId), 'codex')
       : selectedProfile === '~' ? home : selectedProfile?.startsWith('~/') ? join(home, selectedProfile.slice(2))
         : selectedProfile ?? join(home, codex ? '.codex' : '.claude');
     if (!isAbsolute(home) || !isAbsolute(source)) return undefined;
     const workingDir = effectiveDefaultWorkingDir(bot) ?? bot.workingDir;
     return { appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType, codexRpcInput: bot.codexRpcInput,
-      command: expandHomePath(bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude')), searchPath: env.PATH, home, source, isolatedCodexAuth,
+      command: expandHomePath(bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude')), searchPath: env.PATH, home, source, botCodexHome,
+      codexSandbox: mode === 'off' ? undefined : { paths: bot.sandboxPaths },
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined, model: bot.model?.trim(),
       claudeAccess: codex ? undefined : env.CLAUDE_CODE_OAUTH_TOKEN,
-      ownCodexEnv: codex ? { ...env, ...(isolatedCodexAuth || selectedProfile ? { CODEX_HOME: source } : {}) } : undefined };
+      ownCodexEnv: codex ? { ...env, ...(botCodexHome || selectedProfile ? { CODEX_HOME: source } : {}) } : undefined };
   } catch { return undefined; }
 }
 
@@ -710,32 +721,39 @@ function ensureNativeClaudeLoginProfile(launch: CurrentBotCliLaunch): void {
   throw new Error('isolated_cli_unsupported');
 }
 
-function checkIsolatedCodexHome(launch: CurrentBotCliLaunch, dataDir: string): void {
+function readCodexProfile(source: string, expectedSource: string, ownProfile: boolean) {
+  const config = optionalLoginSettings(join(source, 'config.toml'));
+  let auth: Buffer | undefined;
+  try { auth = readRegular(join(source, 'auth.json'), 128 * 1024, ownProfile); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('isolated_cli_login_required');
+  }
+  if (ownProfile && config === undefined && !auth) throw new Error('isolated_cli_login_required');
+  const catalogPath = config && parseToml(config).model_catalog_json;
+  const localCatalog = typeof catalogPath === 'string' ? relative(expectedSource, resolve(expectedSource, catalogPath)) : '';
+  let catalog: { name: string; bytes: Buffer } | undefined;
+  // Other catalog locations are served by the Bot's existing read-only sandbox grants.
+  if (localCatalog && !localCatalog.includes('/') && localCatalog !== '..'
+    && localCatalog !== 'auth.json' && localCatalog !== 'config.toml') {
+    try { catalog = { name: localCatalog, bytes: readRegular(join(source, localCatalog), 8_000_000, ownProfile) }; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  return { config, auth, catalog };
+}
+
+function readBotCodexProfile(launch: CurrentBotCliLaunch, dataDir: string) {
   const root = dirname(dataDir);
   const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
   let directory: number | undefined;
   try {
-    // Pin the configured root and walk bots/<appId>/codex without following
-    // aliases. Never run the isolated analyzer against a sibling profile.
+    // Walk the Bot's profile without following aliases to any other Bot's files.
     directory = openSync(realpathSync(root), flags);
     for (const segment of relative(root, launch.source).split('/')) {
       const next = openSync(join('/proc/self/fd', String(directory), segment), flags);
       closeSync(directory);
       directory = next;
     }
-    const source = `/proc/self/fd/${directory}`;
-    // Custom providers can authenticate without auth.json. If it exists,
-    // retain the isolated-profile rule against borrowed login files.
-    let hasAuth = false;
-    try {
-      readRegular(join(source, 'auth.json'), 128 * 1024, true);
-      hasAuth = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('isolated_cli_login_required');
-    }
-    if (optionalLoginSettings(join(source, 'config.toml')) === undefined && !hasAuth) {
-      throw new Error('isolated_cli_login_required');
-    }
+    return readCodexProfile(`/proc/self/fd/${directory}`, launch.source, true);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new Error('isolated_cli_login_required');
@@ -743,6 +761,14 @@ function checkIsolatedCodexHome(launch: CurrentBotCliLaunch, dataDir: string): v
     throw error;
   } finally {
     if (directory !== undefined) closeSync(directory);
+  }
+}
+
+function canonicalReviewPath(path: string): string {
+  try { return realpathSync(path); }
+  catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalReviewPath(parent), relative(parent, path));
   }
 }
 
@@ -755,6 +781,7 @@ const codexReviewOverrides = [
   '-c', 'features.remote_plugin=false',
   '-c', 'orchestrator.mcp.enabled=false',
   '-c', 'notify=[]',
+  '-c', 'developer_instructions=""',
 ];
 
 function currentCodexAnalyzer(launch: CurrentBotCliLaunch, env: NodeJS.ProcessEnv, dataDir: string,
@@ -765,15 +792,37 @@ function currentCodexAnalyzer(launch: CurrentBotCliLaunch, env: NodeJS.ProcessEn
       const executable = locateExecutable(launch.command, { PATH: launch.searchPath });
       if (!executable) throw new Error('isolated_cli_unavailable');
       if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
-      await mkdir(dataDir, { recursive: true, mode: 0o700 });
-      const scratch = await mkdtemp(join(dataDir, 'oncall-analyzer-'));
+      const sandbox = launch.codexSandbox && systemBwrapPath();
+      if (launch.codexSandbox && !sandbox) throw new Error('isolated_cli_unavailable');
+      const scratch = await mkdtemp(join(tmpdir(), 'oncall-analyzer-'));
       let client: CodexAppServerProbe | undefined;
       try {
         signal.throwIfAborted();
         checkCurrent();
-        if (launch.isolatedCodexAuth) checkIsolatedCodexHome(launch, dataDir);
-        const catalog = JSON.parse(await runNative(executable, [...codexReviewOverrides, 'debug', 'models'], '', signal,
-          undefined, { cwd: scratch, env }));
+        const source = canonicalReviewPath(launch.source);
+        const home = canonicalReviewPath(launch.home);
+        const work = join(scratch, 'work');
+        await mkdir(work, { mode: 0o700 });
+        const profile = launch.botCodexHome ? readBotCodexProfile(launch, dataDir)
+          : sandbox ? readCodexProfile(source, source, false) : undefined;
+        const profileCopy = join(scratch, 'profile');
+        const childEnv = { ...env, ...(sandbox ? { HOME: home, CODEX_HOME: source } : {}) };
+        applySessionOwnerEnv(childEnv, undefined);
+        const bin = sandbox || executable;
+        const launchArgs = async (catalog?: string) => sandbox
+          ? [...await codexReviewSandboxArgs({
+            executable: realpathSync(executable), home, botmuxRoot: canonicalReviewPath(dirname(dataDir)),
+            profile: source, profileCopy, scratch, work, paths: launch.codexSandbox?.paths, catalog,
+          }), realpathSync(executable), ...codexReviewOverrides]
+          : codexReviewOverrides;
+        if (sandbox) {
+          await mkdir(profileCopy, { mode: 0o700 });
+          if (profile?.config !== undefined) await writeFile(join(profileCopy, 'config.toml'), profile.config, { mode: 0o600 });
+          if (profile?.auth) await writeFile(join(profileCopy, 'auth.json'), profile.auth, { mode: 0o600 });
+          if (profile?.catalog) await writeFile(join(profileCopy, profile.catalog.name), profile.catalog.bytes, { mode: 0o600 });
+        }
+        const catalog = JSON.parse(await runNative(bin, [...await launchArgs(), 'debug', 'models'], '', signal,
+          undefined, { cwd: work, env: childEnv }));
         // Model metadata can advertise tools independently of the feature flags.
         // Keep the model IDs and transport metadata from this Bot's catalog.
         for (const model of catalog.models) {
@@ -785,20 +834,31 @@ function currentCodexAnalyzer(launch: CurrentBotCliLaunch, env: NodeJS.ProcessEn
         await writeFile(catalogPath, JSON.stringify(catalog), { mode: 0o600 });
         signal.throwIfAborted();
         checkCurrent();
-        client = new CodexAppServerProbe(executable, scratch, env, signal, true, undefined, codexReviewOverrides);
+        client = new CodexAppServerProbe(bin, work, childEnv, signal, true, undefined, await launchArgs(catalogPath));
         await client.initialize(ANALYZER_TIMEOUT_MS);
-        const { config } = await client.request('config/read', { cwd: scratch });
+        const { requirements } = await client.request('configRequirements/read', {});
+        if (requirements != null) throw new Error('isolated_cli_no_tool_mode_unverified');
+        const { config, layers } = await client.request('config/read', { cwd: work, includeLayers: launch.botCodexHome });
+        if (launch.botCodexHome) {
+          const userLayer = Array.isArray(layers) && layers.find(layer => layer.name?.type === 'user');
+          if (!userLayer || typeof userLayer.name.file !== 'string'
+            || canonicalReviewPath(userLayer.name.file) !== join(source, 'config.toml')) {
+            throw new Error('isolated_cli_unsupported');
+          }
+        }
         // Native config overrides merge by key, so an empty table would leave
         // configured MCP servers active. Disable each configured server.
         const mcp_servers = Object.fromEntries(Object.keys(config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]));
         const started = await client.request('thread/start', {
-          cwd: scratch, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
+          cwd: work, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
           runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], environments: [],
-          dynamicTools: null, baseInstructions: system,
+          dynamicTools: null, baseInstructions: system, developerInstructions: '',
           ...(launch.model ? { model: launch.model } : {}),
           config: { ...codexReviewConfig, mcp_servers, model_catalog_json: catalogPath },
         });
-        if (typeof started?.thread?.id !== 'string' || started.thread.ephemeral !== true) {
+        if (typeof started?.thread?.id !== 'string' || started.thread.ephemeral !== true
+          || !Array.isArray(started.instructionSources) || started.instructionSources.length !== 0
+          || !Array.isArray(started.runtimeWorkspaceRoots) || started.runtimeWorkspaceRoots.length !== 0) {
           throw new Error('isolated_cli_no_tool_mode_unverified');
         }
         signal.throwIfAborted();

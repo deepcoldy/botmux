@@ -232,9 +232,13 @@ it('retains evidence from each bound and selected chat even when private session
   const sessions = Array.from({ length: 3 }, (_, i) => ({
     sessionId: `private-${i}`, larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner,
   })) as Session[];
-  const read: ReadLark = async (resource, params) => resource === 'chats'
-    ? page([{ chat_id: 'oc_selected' }])
-    : page([message(params.get('container_id')!, 'om_feedback', 'Group feedback'.padEnd(1200, 'g'))]);
+  let selectedReads = 0;
+  const read: ReadLark = async (resource, params) => {
+    if (resource === 'chats') return page([{ chat_id: 'oc_selected' }]);
+    const chatId = params.get('container_id')!;
+    const next = chatId === 'oc_selected' && ++selectedReads >= 2 ? String(selectedReads) : undefined;
+    return page([message(chatId, 'om_feedback', 'Group feedback'.padEnd(1200, 'g'))], next);
+  };
   const { evidence, coverage } = await collectImprovementEvidence({
     ...input, groups: ['oc_bound'], sessions, read, expansion: all, selectExpansionChats: async () => ['oc_selected'],
     conversation: session => ({
@@ -245,5 +249,23 @@ it('retains evidence from each bound and selected chat even when private session
     }),
   });
   expect(evidence.filter(entry => entry.chatId).map(entry => entry.chatId)).toEqual(['oc_bound', 'oc_selected']);
+  expect(selectedReads).toBe(2);
   expect(coverage.truncated).toBe(true);
+});
+
+
+it('excludes local transcripts of unselected groups as well as their full chat history', async () => {
+  const sessions = ['oc_bound', 'oc_selected', 'oc_unselected'].map(chatId => ({
+    sessionId: chatId, larkAppId: input.appId, chatId, chatType: 'group', scope: 'chat',
+  })) as Session[];
+  const conversation = vi.fn((session: Session) => ({
+    status: 'ok' as const, sessionId: session.sessionId, cliId: 'codex' as const, offset: 0, limit: 100, total: 1, hasMore: false,
+    messages: [{ id: 'turn', role: 'user' as const, turnAtMs: from + 50, turnIndex: 0, text: session.chatId }],
+  }));
+  const read: ReadLark = async (resource, params) => resource === 'chats'
+    ? page([{ chat_id: 'oc_selected' }, { chat_id: 'oc_unselected' }])
+    : page([message(params.get('container_id')!, 'om_item', 'Group feedback')]);
+  await collectImprovementEvidence({ ...input, groups: ['oc_bound'], sessions, expansion: all, read, conversation,
+    selectExpansionChats: async () => ['oc_selected'] });
+  expect(conversation.mock.calls.map(([session]) => session.chatId)).toEqual(['oc_bound', 'oc_selected']);
 });
