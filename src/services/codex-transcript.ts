@@ -948,16 +948,34 @@ export interface CodexSpawnedSubagent {
   startedAtMs: number;
 }
 
-/** `event_msg/item_completed` → `SubAgentActivity` `started` carries the
- *  spawned collaboration sub-agent's own thread id. */
-function spawnedSubagentThreadId(obj: any): string | undefined {
+/** Native collaboration events correlate launches by tool call id and
+ *  terminal/resume activities by the spawned thread id. */
+export function parseCodexSubagentActivity(obj: any): {
+  kind: 'started' | 'completed' | 'interrupted' | 'interacted';
+  threadId: string;
+  itemId?: string;
+  agentPath?: string;
+} | undefined {
   if (obj?.type !== 'event_msg') return undefined;
   const p = obj.payload;
   if (p?.type !== 'item_completed') return undefined;
   const item = p.item;
-  if (item?.type !== 'SubAgentActivity' || item.kind !== 'started') return undefined;
-  const id = item.agent_thread_id;
-  return typeof id === 'string' && CODEX_THREAD_ID_RE.test(id) ? id : undefined;
+  if (item?.type !== 'SubAgentActivity'
+    || (item.kind !== 'started' && item.kind !== 'completed'
+      && item.kind !== 'interrupted' && item.kind !== 'interacted')) return undefined;
+  const threadId = item.agent_thread_id;
+  if (typeof threadId !== 'string' || !CODEX_THREAD_ID_RE.test(threadId)) return undefined;
+  return {
+    kind: item.kind,
+    threadId,
+    itemId: typeof item.id === 'string' ? item.id : undefined,
+    agentPath: typeof item.agent_path === 'string' ? item.agent_path : undefined,
+  };
+}
+
+function spawnedSubagentThreadId(obj: any): string | undefined {
+  const activity = parseCodexSubagentActivity(obj);
+  return activity?.kind === 'started' ? activity.threadId : undefined;
 }
 
 function localDateDir(sessionsRoot: string, ms: number): string {

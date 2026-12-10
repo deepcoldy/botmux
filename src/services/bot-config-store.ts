@@ -66,6 +66,7 @@ import { normalizeNoProgressNotifyPolicy } from './no-progress-notify-policy.js'
 import { normalizePromptCacheConfig } from './prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig } from './provider-recovery-policy.js';
 import { normalizeIdleAutoCompactConfig } from './idle-auto-compact-policy.js';
+import { normalizeAutoCompactConfig } from './auto-compact-policy.js';
 import { normalizeExecutionConcurrencyConfig } from '../core/execution-capacity-policy.js';
 import { normalizeFeedbackPolicyLayer, type FeedbackPolicyLayer } from './feedback-policy-resolver.js';
 import {
@@ -169,6 +170,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'lang', configKey: 'lang', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['zh', 'en'], hint: '机器人 UI 语言 zh|en；unset 回全局默认' },
   { key: 'skillInjection', configKey: 'skillInjection', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['global', 'prompt', 'off'], hint: 'botmux skills 注入方式（仅影响 codex/opencode 等全局 skills 目录的 CLI）：prompt=注入会话不落全局盘(默认)｜global=装进 CLI 全局目录(会被独立 CLI 看到)｜off=只留提示+botmux --help；切到/离开 global 需重启 daemon 才完全生效；unset 回机器级默认' },
   { key: 'defaultWorkingDir', configKey: 'defaultWorkingDir', kind: 'dir', effect: 'next-session', clearable: true, hint: '新话题默认工作目录（跳过仓库选择卡片）' },
+  { key: 'defaultWorkingDirAutoWorktreeNotify', configKey: 'defaultWorkingDirAutoWorktreeNotify', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '自动创建 worktree 的进度/结果提示 on|off（默认 on）：off 仅静默普通自动「创建中/创建成功」提示；创建失败、回退默认目录等异常仍会提示，显式 /tw 等命令保留操作反馈；开启 hideLocalAddresses 时群聊提示自动省略宿主绝对路径' },
   { key: 'brandLabel', configKey: 'brandLabel', kind: 'string', effect: 'immediate', clearable: true, hint: '卡片页脚品牌文案；unset 回默认 botmux 链接' },
   { key: 'replyFooterEnabled', configKey: 'replyFooterEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚总开关 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterBrand', configKey: 'replyFooterBrand', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚品牌签名 on|off（默认 on）；总开关关闭时保留各信息块配置' },
@@ -244,6 +246,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'promptCache', configKey: 'promptCache', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 提示缓存：{"ttl":"1h","keepalive":{"enabled":true,"idleMinutes":54,"maxPings":2,"activeHours":"10:00-23:00","minContextTokens":50000}}；逐字段覆盖全局 promptCache，未设的字段继承全局；ttl 下个会话生效，保活立即生效；unset 回落全局' },
   { key: 'providerRecovery', configKey: 'providerRecovery', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 暂态模型服务故障后自动续跑（默认关）：{"enabled":true,"maxWaitMinutes":30}；开启后按上游给的恢复时间排期、读不到就退避，最长从最后一次成功请求算起 maxWaitMinutes 分钟（1–240，未设时 1 小时提示缓存为 55、否则 15）；关闭时失败直接发失败卡；逐字段覆盖全局 providerRecovery，unset 回落全局' },
   { key: 'idleAutoCompact', configKey: 'idleAutoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '闲置自动压缩（/idlecompact）的 bot 默认值与通知：{"enabled":true,"minutes":50,"notify":"compacted"}；enabled/minutes 只作用于没单独设置过的会话（会话里 /idlecompact on|off 或卡片按钮优先，含显式 off），minutes 1–59 默认 55；notify=all（默认，每条都发）|compacted（不发「上下文太小跳过」，压缩完成与失败照发）|none（只写日志）；逐字段覆盖全局 idleAutoCompact，unset 回落全局，都没设=默认关' },
+  { key: 'autoCompact', configKey: 'autoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '空闲时按上下文百分比或绝对 token 上限自动投递 /compact（与 55 分钟闲置压缩是两条独立触发，都在空闲时执行）：{"enabled":true,"threshold":75,"maxTokens":250000}；enabled 逐字段覆盖全局 dashboard.autoCompactEnabled，threshold（1–100）覆盖 autoCompactThreshold，maxTokens（正整数）是绝对用量上限，任一触发即压缩；maxTokens 设 0 或 null 时关闭全局上限；unset 回落全局，都没设=默认关' },
   { key: 'promptInjection', configKey: 'promptInjection', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'none'], enumDefault: 'default', hint: '零 botmux 注入：none=仅传任务与附件，自动回传最终回复；default=恢复原有提示/技能配置。支持可自动获取最终回复的本地 CLI；新会话完整生效，已有历史不清除' },
   { key: 'topicUnavailablePolicy', configKey: 'topicUnavailablePolicy', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['legacy', 'stop'], enumDefault: () => 'legacy', hint: '原话题不可用时：legacy=保持原有发送和兜底行为（默认）｜stop=停止发送，查询异常暂停且不改发；unset 回 legacy' },
   { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、opencode2，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code、atomcode、codex、traex、qodercli 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
@@ -1429,7 +1432,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1597,6 +1600,12 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
             const policy = normalizeIdleAutoCompactConfig(parsed);
             return policy ? { ok: true, value: policy } : { ok: false, reason: 'empty' };
           } catch (error) { return { ok: false, reason: `invalid_idle_auto_compact: ${error instanceof Error ? error.message : String(error)}` }; }
+        }
+        if (spec.configKey === 'autoCompact') {
+          try {
+            const policy = normalizeAutoCompactConfig(parsed);
+            return policy ? { ok: true, value: policy } : { ok: false, reason: 'empty' };
+          } catch (error) { return { ok: false, reason: `invalid_auto_compact: ${error instanceof Error ? error.message : String(error)}` }; }
         }
         if (spec.configKey === 'noProgressNotify') {
           try { return { ok: true, value: normalizeNoProgressNotifyPolicy(parsed) }; }

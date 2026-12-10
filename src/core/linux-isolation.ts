@@ -5,9 +5,9 @@ import { join } from 'node:path';
 
 /**
  * A Linux isolation stamp that survives env -i, exec and nested namespaces.
- * Reserve getpriority(PRIO_PROCESS, 1) as a read-only kernel probe: bwrap's
- * inherited seccomp filter denies only this query, not priority changes or
- * queries for the current process. PID 1 exists in every live PID namespace.
+ * Reserve getpriority(PRIO_PROCESS, 1) as a read-only kernel probe.
+ * PID 1 exists in every live PID namespace.
+ * 默认过滤器只拒绝这次查询；旧版 bwrap 的 direct sandbox 还会封堵嵌套 userns。
  *
  * Do NOT match a particular errno. A child can stack another RET_ERRNO filter
  * and replace EPERM with ESRCH or even errno 0. Linux returns raw priorities
@@ -33,7 +33,7 @@ export function linuxIsolationDetected(): boolean {
  * Cover both native and compat ABIs on the supported little-endian hosts.
  * Unknown ABIs fail closed instead of interpreting a foreign syscall number.
  */
-function isolationFilter(): Buffer {
+function isolationFilter(blockUserns: boolean): Buffer {
   if (!['x64', 'arm64', 'ia32', 'arm'].includes(process.arch)) {
     throw new Error(`Linux isolation marker unsupported on ${process.arch}`);
   }
@@ -43,16 +43,25 @@ function isolationFilter(): Buffer {
   const ALLOW = 0x7fff0000;
   const instructions: Array<[number, number, number, number]> = [[LD, 0, 0, 4]];
   const probeJumps: number[] = [];
-  for (const [arch, syscall, x32] of [
-    [0xc000003e, 140, true], // x86-64 / x32
-    [0xc00000b7, 141, false], // AArch64
-    [0x40000003, 96, false], // i386
-    [0x40000028, 96, false], // ARM EABI
+  const flagJumps: number[] = [];
+  for (const [arch, syscall, unshare, clone, x32] of [
+    [0xc000003e, 140, 272, 56, true], // x86-64 / x32
+    [0xc00000b7, 141, 97, 220, false], // AArch64
+    [0x40000003, 96, 310, 120, false], // i386
+    [0x40000028, 96, 337, 120, false], // ARM EABI
   ] as const) {
-    instructions.push([JEQ, 0, x32 ? 4 : 3, arch], [LD, 0, 0, 0]);
+    const archJump = instructions.length;
+    instructions.push([JEQ, 0, 0, arch], [LD, 0, 0, 0]);
     if (x32) instructions.push([0x54, 0, 0, 0xbfffffff]); // clear __X32_SYSCALL_BIT
     probeJumps.push(instructions.length);
-    instructions.push([JEQ, 0, 0, syscall], [RET, 0, 0, ALLOW]);
+    instructions.push([JEQ, 0, 0, syscall]);
+    if (blockUserns) {
+      flagJumps.push(instructions.length, instructions.length + 1);
+      instructions.push([JEQ, 0, 0, unshare], [JEQ, 0, 0, clone],
+        [JEQ, 0, 1, 435], [RET, 0, 0, 0x00050026]); // clone3 返回 ENOSYS，允许 libc 回退到 clone。
+    }
+    instructions.push([RET, 0, 0, ALLOW]);
+    instructions[archJump]![2] = instructions.length - archJump - 1;
   }
   instructions.push([RET, 0, 0, 0x80000000]); // SECCOMP_RET_KILL_PROCESS
   for (const index of probeJumps) instructions[index]![1] = instructions.length - index - 1;
@@ -64,15 +73,25 @@ function isolationFilter(): Buffer {
     [RET, 0, 0, 0x00050001], // SECCOMP_RET_ERRNO | EPERM
     [RET, 0, 0, ALLOW],
   );
+  if (blockUserns) {
+    for (const index of flagJumps) instructions[index]![1] = instructions.length - index - 1;
+    // 四种小端 ABI 的 clone / unshare 都把 flags 放在 arg0 的低 32 位。
+    instructions.push([LD, 0, 0, 16], [0x45, 0, 1, 0x10000000],
+      [RET, 0, 0, 0x00050001], [RET, 0, 0, ALLOW]);
+  }
   const bytes = Buffer.alloc(instructions.length * 8);
   instructions.forEach(([code, jt, jf, k], index) => {
     const offset = index * 8;
     bytes.writeUInt16LE(code, offset);
-    bytes[offset + 2] = jt;
-    bytes[offset + 3] = jf;
+    bytes.writeUInt8(jt, offset + 2);
+    bytes.writeUInt8(jf, offset + 3);
     bytes.writeUInt32LE(k, offset + 4);
   });
   return bytes;
+}
+
+export interface LinuxIsolationLaunchOptions {
+  blockUserns?: boolean;
 }
 
 /** Feed bwrap a private anonymous filter pipe without consuming PTY stdin.
@@ -81,13 +100,12 @@ function isolationFilter(): Buffer {
  * POSIX shell adapter works with both PTY and persistent terminal backends.
  * bwrap must install the filter before exec; failure never runs the CLI bare.
  */
-export function linuxIsolationLaunch(bin: string, args: string[]): { bin: string; args: string[] } {
-  const octal = isolationFilterOctal();
+export function linuxIsolationLaunch(bin: string, args: string[], opts?: LinuxIsolationLaunchOptions): { bin: string; args: string[] } {
   return {
     bin: '/bin/sh',
     args: [
       '-c',
-      inlineLauncherScript(octal),
+      inlineLauncherScript(opts?.blockUserns),
       'botmux-isolation', bin, '--seccomp', '3', ...args,
     ],
   };
@@ -100,15 +118,17 @@ export interface LinuxIsolationArgsFileLaunch {
   cleanup: () => void;
 }
 
-function isolationFilterOctal(): string {
-  return [...isolationFilter()].map(byte => `\\${byte.toString(8).padStart(3, '0')}`).join('');
+function isolationFilterOctal(blockUserns: boolean): string {
+  return [...isolationFilter(blockUserns)].map(byte => `\\${byte.toString(8).padStart(3, '0')}`).join('');
 }
 
-function inlineLauncherScript(octal = isolationFilterOctal()): string {
+function inlineLauncherScript(blockUserns = false): string {
+  const octal = isolationFilterOctal(blockUserns);
   return `exec 4<&0 || exit; printf '${octal}' | { exec "$@" 3<&0 0<&4 4<&-; }`;
 }
 
-function argsFileLauncherScript(octal = isolationFilterOctal()): string {
+function argsFileLauncherScript(blockUserns = false): string {
+  const octal = isolationFilterOctal(blockUserns);
   return `exec 4<&0 || exit; exec 5<"$1" || exit; rm -f -- "$1" || exit; shift; printf '${octal}' | { exec "$@" 3<&0 0<&4 4<&-; }`;
 }
 
@@ -124,6 +144,7 @@ export function linuxIsolationLaunchViaArgsFile(
   bwrapOptions: readonly string[],
   command: readonly string[],
   directory: string,
+  opts?: LinuxIsolationLaunchOptions,
 ): LinuxIsolationArgsFileLaunch {
   if (command.length === 0) throw new Error('Linux isolation args-file launch requires a command');
   if ([...bwrapOptions, ...command].some(arg => arg.includes('\0'))) {
@@ -144,7 +165,7 @@ export function linuxIsolationLaunchViaArgsFile(
     bin: '/bin/sh',
     args: [
       '-c',
-      argsFileLauncherScript(),
+      argsFileLauncherScript(opts?.blockUserns),
       'botmux-isolation-args-file',
       argsFile,
       bin,
@@ -167,14 +188,14 @@ export function linuxIsolationLaunchViaArgsFile(
  */
 export function isLinuxIsolationLauncher(commandLine: readonly string[]): boolean {
   if (commandLine[0] !== '/bin/sh' || commandLine[1] !== '-c') return false;
-  if (commandLine[2] === inlineLauncherScript()) {
-    return commandLine[3] === 'botmux-isolation'
+  if (commandLine[3] === 'botmux-isolation') {
+    return (commandLine[2] === inlineLauncherScript() || commandLine[2] === inlineLauncherScript(true))
       && !!commandLine[4]
       && commandLine[5] === '--seccomp'
       && commandLine[6] === '3';
   }
-  if (commandLine[2] === argsFileLauncherScript()) {
-    return commandLine[3] === 'botmux-isolation-args-file'
+  if (commandLine[3] === 'botmux-isolation-args-file') {
+    return (commandLine[2] === argsFileLauncherScript() || commandLine[2] === argsFileLauncherScript(true))
       && !!commandLine[4]
       && !!commandLine[5]
       && commandLine[6] === '--seccomp'

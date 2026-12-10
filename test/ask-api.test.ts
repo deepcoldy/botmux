@@ -47,6 +47,27 @@ describe('parseAskBody — happy path', () => {
   it('parses explicit result acknowledgement without treating it as a new Ask', () => {
     expect(parseAskBody(validBody({ requestId: 'stable', originKind: 'explicit', acknowledge: true }))).toMatchObject({ acknowledge: true, requestId: 'stable' });
   });
+  it('parses no-wait registration only for an explicit invocation', () => {
+    expect(parseAskBody(validBody({ originKind: 'explicit', requestId: 'stable', noWait: true })))
+      .toMatchObject({ noWait: true, originKind: 'explicit' });
+    expect(parseAskBody(validBody({ originKind: 'hook', noWait: true }))).toEqual({ error: 'bad_noWait' });
+    expect(parseAskBody(validBody({ originKind: 'explicit', noWait: 'yes' }))).toEqual({ error: 'bad_noWait' });
+    expect(parseAskBody(validBody({ originKind: 'explicit', acknowledge: true, noWait: true })))
+      .toEqual({ error: 'bad_noWait' });
+  });
+
+  it('rejects no-wait for delivery modes that have no sweep recovery consumer', async () => {
+    const { noWaitUnsupportedReason } = await import('../src/core/ask-api.js');
+    expect(noWaitUnsupportedReason({ nativeGatewayOrigin: { origin: 'gw' } }))
+      .toBe('no_wait_native_gateway_unsupported');
+    expect(noWaitUnsupportedReason({ deliveryTarget: { openId: 'ou_x' } }))
+      .toBe('no_wait_document_delivery_unsupported');
+    expect(noWaitUnsupportedReason({ chatId: 'doc:abc123' }))
+      .toBe('no_wait_document_delivery_unsupported');
+    // Ordinary Lark thread/chat asks keep the durable sweep consumer.
+    expect(noWaitUnsupportedReason({ chatId: 'oc_123' })).toBeUndefined();
+    expect(noWaitUnsupportedReason({})).toBeUndefined();
+  });
   it.each(['true', 1, null])('rejects non-boolean acknowledgement %s', acknowledge => {
     expect(parseAskBody(validBody({ acknowledge }))).toEqual({ error: 'bad_acknowledge' });
   });

@@ -2,6 +2,7 @@ import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-di
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
+import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
@@ -6569,6 +6570,7 @@ interface ImprovementView {
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   runHasProposal?: boolean;
+  resultDelivery?: { blocked: number; retired: number; unconfirmed: number };
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -6651,6 +6653,7 @@ const improvementRunErrorLabels = {
   isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
   isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
   isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
+  analyzer_timeout: 'botDefaults.oncallImproveRunError.analyzer_timeout',
   analyzer_unsupported: 'botDefaults.oncallImproveRunError.analyzer_unsupported',
   analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
   model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
@@ -6910,6 +6913,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
       }
+      if (command === 'retry-result-delivery' && Array.isArray(result.body?.proposals)) setView(result.body);
       if (command === 'check' || command === 'authorize' || command === 'oauth-callback' || command === 'repair-permissions') updateAuthorization();
       if (command === 'oauth-callback') {
         setCallbackUrl('');
@@ -7297,7 +7301,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </section>
       <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
-        <summary><strong>{tV2('Advanced')}</strong><small>{tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}</small></summary>
+        <summary><strong>{tV2('Advanced')}</strong><small>
+          {tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}
+          {draft.expansion && ` · ${tV2('ExpansionSelection')}`}
+        </small></summary>
         <div className="oncall-v2-review-prompt">
           <label><FieldTitle>{tV2('ReviewPrompt')}</FieldTitle>
             <textarea rows={7} maxLength={MAX_ONCALL_REVIEW_PROMPT_CHARS} value={draft.reviewPrompt ?? DEFAULT_ONCALL_REVIEW_PROMPT}
@@ -7366,6 +7373,17 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
+    {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultRetrying', { count: view.resultDelivery.blocked })}
+    </p>}
+    {!!view?.resultDelivery?.retired && <div className="oncall-v2-inline">
+      <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.retired })}</p>
+      <button type="button" className="btn-sm" disabled={disabled}
+        onClick={() => void action('retry-result-delivery')}>{tr('botDefaults.oncallImproveRetryResultDelivery')}</button>
+    </div>}
+    {!!view?.resultDelivery?.unconfirmed && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultUnconfirmed', { count: view.resultDelivery.unconfirmed })}
+    </p>}
     {showRunStatusCard && latestRun && (latestRun.state === 'failed' ? (
       <section className="oncall-v2-auth is-warn" data-oncall-run-status="failed" role="status">
         <div className="oncall-v2-bar">
@@ -7413,6 +7431,12 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
               : tr('botDefaults.oncallImproveRunSupersededHint')}
           </span>
         </div>
+        {latestRun.coverage?.expansionDirectory && latestRun.coverage.expansionDirectory.shown < latestRun.coverage.expansionDirectory.active
+          && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', latestRun.coverage.expansionDirectory)}</p>}
+        {latestRun.coverage?.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+        {latestRun.coverage?.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+          {[chat.name || chat.chatId, improvementCoverageGapReason(chat.reason, ui.locale === 'en')].filter(Boolean).join(' · ')}
+        </p>)}
       </section>
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
@@ -7457,8 +7481,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
       {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
         {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
           detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
-      {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>{chat.chatId} {chat.reason}</p>)}
+      {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+        {chat.reason === 'expansion_selection_unavailable' ? tr('botDefaults.oncallImproveDirectorySelectionFailed') : `${chat.chatId} ${chat.reason}`}
+      </p>)}
       {proposal.coverage.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+      {proposal.coverage.expansionDirectory && proposal.coverage.expansionDirectory.shown < proposal.coverage.expansionDirectory.active
+        && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', proposal.coverage.expansionDirectory)}</p>}
       {proposal.edits.map(edit => {
         const key = `${proposal.id}:${edit.targetId}`;
         const lines = edit.diff.split('\n');

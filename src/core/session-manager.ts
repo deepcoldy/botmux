@@ -3619,6 +3619,25 @@ export async function restoreActiveSessions(
   quarantinedSessionIds: ReadonlySet<string> = new Set(),
   options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined } = {},
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
+  // Every successful restore, including an empty/fully quarantined snapshot,
+  // completes capacity initialization. Keep this outside the restore body so
+  // a new early return cannot silently leave the durable queue paused. Do not
+  // use finally: a failed reconciliation must never enable queue dispatch.
+  try {
+    const notices = await restoreActiveSessionsBeforeCapacityReady(activeSessions, quarantinedSessionIds, options);
+    resumeExecutionCapacityQueue();
+    return notices;
+  } catch (error) {
+    logger.error(`[capacity] Startup recovery did not complete: ${String(error)}`);
+    throw error;
+  }
+}
+
+async function restoreActiveSessionsBeforeCapacityReady(
+  activeSessions: Map<string, DaemonSession>,
+  quarantinedSessionIds: ReadonlySet<string>,
+  options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined },
+): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
   for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
   for (const session of sessions) {
@@ -4945,7 +4964,6 @@ export async function restoreActiveSessions(
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
   const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
-  resumeExecutionCapacityQueue();
   return startupNotices.length > 0 ? startupNotices : undefined;
 }
 

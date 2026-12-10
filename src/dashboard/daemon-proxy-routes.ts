@@ -408,7 +408,7 @@ export async function handleOncallImprovementProxy(
   req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
   identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
 ): Promise<boolean> {
-  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|oauth-callback|run|approve|reject|rollback|pair|repair-permissions|playbook-skill))?$/.exec(url.pathname);
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|oauth-callback|run|approve|reject|rollback|pair|repair-permissions|playbook-skill|retry-result-delivery))?$/.exec(url.pathname);
   if (!match) return false;
   const action = match[2];
   const method = req.method ?? 'GET';

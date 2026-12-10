@@ -140,6 +140,7 @@ const TAB_KEYS: Record<string, Array<keyof WecomNativeCoreConfig>> = {
     'messageQuotaDefaultLimit',
     'trustSameOwnerBots',
     'botToBotSameDir',
+    'botToBotMention',
   ],
   cards: ['writableTerminalLinkInCard'],
   advanced: ['quotaFallbackBot'],
@@ -312,6 +313,12 @@ function WecomGrantFields({ draft, quotaText, legacyQuota, field, onQuota }: {
         description={tr('botDefaults.wecom.core.botToBotSameDirNote')}
         checked={draft.botToBotSameDir !== false}
         onChange={v => field('botToBotSameDir', v)}
+      />
+      <NativeToggle
+        label={tr('botDefaults.wecom.core.botToBotMention')}
+        description={tr('botDefaults.wecom.core.botToBotMentionNote')}
+        checked={draft.botToBotMention === true}
+        onChange={v => field('botToBotMention', v)}
       />
       <NativeNote>{tr('botDefaults.wecom.core.securityNote')}</NativeNote>
     </>

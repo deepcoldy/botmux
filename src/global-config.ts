@@ -117,6 +117,22 @@ export interface HostOverloadAlertGlobalConfig {
   browserRestartTargets?: HostOverloadBrowserTargetConfig[];
 }
 
+/** 后端异常日志修复 Bot（bugfix-bot）。机器级、默认关闭。
+ *  由 supervisor 增量监听本机 daemon 日志与存活信号，按规则表归并异常后交给
+ *  所选 Bot 的 daemon：私信该 Bot 的管理员；同时配置了诊断 Bot 与模型时，
+ *  再经诊断 Bot 的 model-only 受限调用（无宿主工具）给出根因判断。
+ *  平时休眠：没有新异常时零模型调用。 */
+export interface BugfixBotGlobalConfig {
+  enabled?: boolean;
+  /** 承担诊断与通知的 Bot App ID；启用时必须显式选择，不按名称或序号推断。 */
+  targetBotAppId?: string;
+  /** 做根因诊断的受限调用 Bot（必须是支持 model-only 受限调用的 apiOnly Bot）。
+   *  与 diagnosisModel 同时配置才会调用模型；缺省时只做规则归类与通知。 */
+  diagnosisBotAppId?: string;
+  /** 受限调用使用的模型 ID。 */
+  diagnosisModel?: string;
+}
+
 /** 单个可重启浏览器目标的配置项（全部可选，仅 bundleId 必填才生效）。 */
 export interface HostOverloadBrowserTargetConfig {
   /** macOS CFBundleIdentifier，如 company.thebrowser.Browser。唯一定位键。 */
@@ -394,6 +410,8 @@ export interface GlobalConfig {
   codexNotifier?: CodexNotifierGlobalConfig;
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
   hostOverloadAlert?: HostOverloadAlertGlobalConfig;
+  /** 后端异常日志修复 Bot。机器级、默认关闭；supervisor 监听、所选 Bot 通知与诊断。 */
+  bugfixBot?: BugfixBotGlobalConfig;
   /** 定时自动清理空闲会话。机器级、默认关闭，由 Dashboard 管理。开启后由 dashboard
    *  聚合进程周期性调用与手动「清理空闲」按钮完全相同的判定/关闭逻辑
    *  （dashboard/session-cleanup.ts），无人值守地关掉空闲超过阈值的会话。 */
@@ -665,6 +683,9 @@ export interface DashboardGlobalConfig {
   /** Automatically send the native `/compact` command after an idle session
    *  reaches this context percentage. Disabled unless autoCompactEnabled=true. */
   autoCompactThreshold?: number;
+  /** Absolute used-token cap that fires the same idle compaction, ORed with
+   *  autoCompactThreshold. Absent = no cap; the percent threshold still applies. */
+  autoCompactMaxTokens?: number;
   /** Machine-wide opt-in for idle, debounced native context compaction. */
   autoCompactEnabled?: boolean;
   /** 机器级总开关：是否在回复卡片页脚渲染品牌签名（默认 botmux 链接 / 各 bot 自定义
@@ -894,6 +915,11 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
     && d.autoCompactThreshold >= 1 && d.autoCompactThreshold <= 100) {
     out.autoCompactThreshold = Math.round(d.autoCompactThreshold);
   }
+  if (typeof d.autoCompactMaxTokens === 'number'
+    && Number.isSafeInteger(d.autoCompactMaxTokens)
+    && d.autoCompactMaxTokens > 0) {
+    out.autoCompactMaxTokens = d.autoCompactMaxTokens;
+  }
   // Round-trip an explicit boolean either way. Absent stays absent — the live
   // reader (bot-registry.ts `isCardBrandLabelEnabled`) treats absent as ON, so a stored
   // `false` must be preserved to let an operator suppress footer brands fleet-wide.
@@ -1007,6 +1033,30 @@ function readCodexNotifier(raw: unknown): CodexNotifierGlobalConfig | undefined 
   }
   if (value.notifyWhen === 'locked_only' || value.notifyWhen === 'always') {
     out.notifyWhen = value.notifyWhen;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const BUGFIX_BOT_MODEL_MAX = 200;
+
+/** 清洗 bugfixBot 配置块：只保留形状正确的已知字段，其余交给写入器原样保留。 */
+export function readBugfixBot(raw: unknown): BugfixBotGlobalConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const out: BugfixBotGlobalConfig = {};
+  if (typeof value.enabled === 'boolean') out.enabled = value.enabled;
+  if (typeof value.targetBotAppId === 'string' && value.targetBotAppId.trim()) {
+    out.targetBotAppId = value.targetBotAppId.trim();
+  }
+  if (typeof value.diagnosisBotAppId === 'string' && value.diagnosisBotAppId.trim()) {
+    out.diagnosisBotAppId = value.diagnosisBotAppId.trim();
+  }
+  if (
+    typeof value.diagnosisModel === 'string'
+    && value.diagnosisModel.trim()
+    && value.diagnosisModel.trim().length <= BUGFIX_BOT_MODEL_MAX
+  ) {
+    out.diagnosisModel = value.diagnosisModel.trim();
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -1350,6 +1400,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (codexNotifier) out.codexNotifier = codexNotifier;
   const hostOverloadAlert = readHostOverloadAlert(raw.hostOverloadAlert);
   if (hostOverloadAlert) out.hostOverloadAlert = hostOverloadAlert;
+  const bugfixBot = readBugfixBot(raw.bugfixBot);
+  if (bugfixBot) out.bugfixBot = bugfixBot;
   const sessionCleanup = readSessionCleanup(raw.sessionCleanup);
   if (sessionCleanup) out.sessionCleanup = sessionCleanup;
   const promptCache = readPromptCacheConfig(raw.promptCache);
@@ -1922,6 +1974,26 @@ export function writeHostOverloadAlertConfig(config: HostOverloadAlertGlobalConf
   delete existing.enterMemUsedFrac;
   mergeGlobalConfig({ hostOverloadAlert: { ...existing, ...config } as HostOverloadAlertGlobalConfig });
   return readGlobalConfig().hostOverloadAlert ?? {};
+}
+
+/** 写入 bugfixBot 的完整已知配置，同时保留配置块内的未来字段。
+ *  未给出的诊断字段会被删除（回到只通知不诊断）。 */
+export function writeBugfixBotConfig(config: BugfixBotGlobalConfig): BugfixBotGlobalConfig {
+  const raw = readRawConfig();
+  const existing = raw.bugfixBot && typeof raw.bugfixBot === 'object' && !Array.isArray(raw.bugfixBot)
+    ? { ...raw.bugfixBot as Record<string, unknown> }
+    : {};
+  delete existing.enabled;
+  delete existing.targetBotAppId;
+  delete existing.diagnosisBotAppId;
+  delete existing.diagnosisModel;
+  const next: Record<string, unknown> = { ...existing };
+  if (config.enabled !== undefined) next.enabled = config.enabled;
+  if (config.targetBotAppId !== undefined) next.targetBotAppId = config.targetBotAppId;
+  if (config.diagnosisBotAppId !== undefined) next.diagnosisBotAppId = config.diagnosisBotAppId;
+  if (config.diagnosisModel !== undefined) next.diagnosisModel = config.diagnosisModel;
+  mergeGlobalConfig({ bugfixBot: next as BugfixBotGlobalConfig });
+  return readGlobalConfig().bugfixBot ?? {};
 }
 
 /** Hand-edited grants the reader drops (bad shape or a repeated id). The

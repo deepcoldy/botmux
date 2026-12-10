@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { createNonceStore, verifyDaemonRequest } from '../../../dashboard/daemon-internal-auth.js';
+import { createNonceStore, verifyDaemonRequest, BODY_LIMIT_BYTES } from '../../../dashboard/daemon-internal-auth.js';
 import { loadDashboardSecret } from '../../../dashboard/auth.js';
 import { dashboardSecretPath } from '../../../core/dashboard-secret.js';
 import {
@@ -46,7 +46,11 @@ export async function startWecomGatewayControl(options: {
       if (!['127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')) {
         return reply(403, { ok: false });
       }
-      const verified = await verifyDaemonRequest(req, secret, nonces, { maxBodyBytes: 8192 });
+      const verified = await verifyDaemonRequest(req, secret, nonces, {
+        // Peer requests carry a whole group reply (up to 100k characters) for
+        // bot-to-bot mentions; the small session-control/terminal payloads keep 8 KiB.
+        maxBodyBytes: req.url === WECOM_GATEWAY_CONTROL_PATHS.peer ? BODY_LIMIT_BYTES : 8192,
+      });
       if (!verified.ok) {
         return reply(verified.httpStatus, { ok: false, error: 'unauthorized' });
       }

@@ -243,6 +243,7 @@ import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
+import { scrubWorktreeNoticeText, worktreeNoticeRedacted } from './services/worktree-notice-privacy.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
@@ -900,6 +901,7 @@ import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/to
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
@@ -1008,7 +1010,7 @@ import {
 } from './core/bot-turn-mutation-gate.js';
 import { claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
 import { applyQueuedCodexAppLegacyFallback, mergeQueuedCodexAppTurn } from './core/session-create.js';
-import { fillNativeTopicId } from './core/native-topic-id.js';
+import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
 import { findOnlineDaemon, listOnlineDaemons } from './utils/daemon-discovery.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
@@ -1410,7 +1412,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
@@ -1474,6 +1476,7 @@ import {
   findPendingAskByAnchor,
   listPendingHostChoicesByAnchor,
   findPendingLegacyAskByCard,
+  findPendingAskByCardForRootlessTopic,
   listPendingAsksByAnchor,
   askAnswerActorFor,
   submitCustomReply,
@@ -1486,7 +1489,7 @@ import {
 } from './core/completion-proposal.js';
 import { runCompletionProposalContinuation } from './core/completion-proposal-continuation.js';
 import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
-import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
+import { askResponseBody, handleCliResolvedRequest, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
 import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
 import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type ProtectedToolObjectsRequest } from './services/protected-tool-objects.js';
 import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
@@ -1497,7 +1500,7 @@ import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnsw
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
-import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN } from './core/ask-types.js';
+import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN, type PendingAsk } from './core/ask-types.js';
 import { isHookPermissionAsk } from './core/ask-hook/types.js';
 import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
@@ -4743,6 +4746,100 @@ function subtopicHandoffDeps(): ResolveSubtopicHandoffDeps {
   };
 }
 
+function rootlessTopicRouteFromLive(ds: DaemonSession, messageRootId: string): RootlessTopicRoute | null {
+  const anchor = sessionAnchorId(ds);
+  if (!anchor) return null;
+  return {
+    scope: ds.scope === 'chat' ? 'chat' : 'thread',
+    anchor,
+    messageRootId,
+    ...(ds.runtimeRoutingAnchor ? { runtimeRoutingAnchor: ds.runtimeRoutingAnchor } : {}),
+  };
+}
+
+function rootlessTopicRouteFromStored(session: Session, messageRootId: string): RootlessTopicRoute | null {
+  const anchor = storedSessionAnchorId(session);
+  if (!anchor) return null;
+  return { scope: session.scope === 'chat' ? 'chat' : 'thread', anchor, messageRootId };
+}
+
+function rootlessAskMessageRootId(ask: PendingAsk): string {
+  // A rootless outer-chat ask starts a topic rooted at the card itself. This is
+  // the same special anchor recognized by exactAnchorMatches; ordinary threaded
+  // asks retain their frozen card/session root and therefore #3860 isolation.
+  return ask.cardRootMessageId
+    ?? (ask.rootMessageId && ask.rootMessageId !== ask.chatId ? ask.rootMessageId : undefined)
+    ?? ask.cardMessageId!;
+}
+
+/** Select the live wrapper for one session among its registry rows. One session
+ * can have several principal-lane wrappers under distinct runtime anchors. When
+ * two DISTINCT anchors coexist the locator cannot tell which lane the sender
+ * belongs to, so it fails closed; a single lane anchor is preferred over the
+ * un-anchored source wrapper. */
+function pickRootlessLiveWrapper(wrappers: DaemonSession[]): DaemonSession | null {
+  const anchors = new Set(
+    wrappers.map(ds => ds.runtimeRoutingAnchor).filter((a): a is string => typeof a === 'string' && a.length > 0),
+  );
+  if (anchors.size > 1) return null;
+  return wrappers.find(candidate => !!candidate.runtimeRoutingAnchor) ?? wrappers[0] ?? null;
+}
+
+function resolveRootlessTopicReply(
+  topic: { threadId: string; parentMessageId?: string },
+  chatId: string,
+  larkAppId: string,
+): RootlessTopicRoute | null {
+  if (!isNativeTopicId(topic.threadId)) return null;
+  const liveBySession = new Map<string, DaemonSession[]>();
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId !== larkAppId || ds.chatId !== chatId || ds.scope === 'chat'
+      || ds.session.status !== 'active' || ds.session.larkThreadId !== topic.threadId) continue;
+    const wrappers = liveBySession.get(ds.session.sessionId);
+    if (wrappers) wrappers.push(ds);
+    else liveBySession.set(ds.session.sessionId, [ds]);
+  }
+  // A real thread owner wins over card recovery. Ambiguous ownership fails
+  // closed instead of selecting whichever Map row happened to be visited first.
+  if (liveBySession.size > 1) return null;
+  if (liveBySession.size === 1) {
+    const wrappers = liveBySession.values().next().value!;
+    const ds = pickRootlessLiveWrapper(wrappers);
+    return ds?.session.rootMessageId ? rootlessTopicRouteFromLive(ds, ds.session.rootMessageId) : null;
+  }
+  const storedThreads = sessionStore.listSessions().filter(s =>
+    s.status === 'active' && s.larkAppId === larkAppId && s.chatId === chatId
+    && s.scope !== 'chat' && s.larkThreadId === topic.threadId);
+  if (storedThreads.length > 1) return null;
+  if (storedThreads.length === 1) {
+    const session = storedThreads[0]!;
+    return session.rootMessageId ? rootlessTopicRouteFromStored(session, session.rootMessageId) : null;
+  }
+
+  if (!topic.parentMessageId) return null;
+  const ask = findPendingAskByCardForRootlessTopic({
+    larkAppId, chatId, cardMessageId: topic.parentMessageId,
+  });
+  if (!ask) return null;
+  // Apply the same wrapper/anchor selection as the thread-id branch so a card
+  // quote cannot pick an arbitrary principal-lane row by Map insertion order.
+  const liveWrappers = [...activeSessions.values()].filter(ds =>
+    ds.session.sessionId === ask.sessionId
+    && ds.larkAppId === larkAppId && ds.chatId === chatId
+    && ds.session.status === 'active');
+  if (liveWrappers.length > 0) {
+    const live = pickRootlessLiveWrapper(liveWrappers);
+    if (!live) return null;
+    return rootlessTopicRouteFromLive(live, rootlessAskMessageRootId(ask));
+  }
+  const stored = sessionStore.listSessions().find(s =>
+    s.sessionId === ask.sessionId && s.status === 'active'
+    && s.larkAppId === larkAppId && s.chatId === chatId);
+  return stored ? rootlessTopicRouteFromStored(stored, rootlessAskMessageRootId(ask)) : null;
+}
+
+export const __testOnly_resolveRootlessTopicReply = resolveRootlessTopicReply;
+
 function findChatReplyAlias(rootId: string, chatId: string, larkAppId: string): { chatId: string; sessionId: string; anchor?: string } | null {
   // A real thread-scope session at this root wins over any historical alias.
   if (activeSessions.get(sessionKey(rootId, larkAppId))?.scope === 'thread') return null;
@@ -7930,10 +8027,27 @@ function getActiveCount(): number {
 
 const autoCompactCoordinator = new AutoCompactCoordinator();
 
-function autoCompactThreshold(): number | undefined {
+function autoCompactPolicy(ds: DaemonSession) {
   const dashboard = readGlobalConfig().dashboard;
-  if (dashboard?.autoCompactEnabled !== true) return undefined;
-  return dashboard.autoCompactThreshold ?? 75;
+  return resolveAutoCompactPolicy(
+    dashboard
+      ? { enabled: dashboard.autoCompactEnabled, threshold: dashboard.autoCompactThreshold,
+          maxTokens: dashboard.autoCompactMaxTokens }
+      : undefined,
+    getBot(ds.larkAppId).config.autoCompact,
+  );
+}
+
+function autoCompactThreshold(ds: DaemonSession): number | undefined {
+  const policy = autoCompactPolicy(ds);
+  if (!policy.enabled) return undefined;
+  return policy.threshold ?? 75;
+}
+
+function autoCompactMaxTokens(ds: DaemonSession): number | undefined {
+  const policy = autoCompactPolicy(ds);
+  if (!policy.enabled) return undefined;
+  return policy.maxTokens;
 }
 
 function autoCompactPercent(ds: DaemonSession): number | undefined {
@@ -8009,9 +8123,12 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     idle: status === 'idle',
     workerGeneration: ds.workerGeneration,
     readCurrentWorkerGeneration: () => ds.workerGeneration,
-    threshold: autoCompactThreshold(),
-    readThreshold: autoCompactThreshold,
+    threshold: autoCompactThreshold(ds),
+    readThreshold: () => autoCompactThreshold(ds),
     readPercent: () => autoCompactPercent(ds),
+    maxTokens: autoCompactMaxTokens(ds),
+    readMaxTokens: () => autoCompactMaxTokens(ds),
+    readUsedTokens: () => idleAutoCompactContextTokens(ds),
     eligible: () => autoCompactEligible(ds),
     // Structured projection drives the skip reason log and the bounded retry
     // for self-clearing blockers (delivery drain, queued turns, away recap…).
@@ -8036,9 +8153,15 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
         inThread: ds.scope === 'thread',
         turnId,
         requireSafeComposer: true,
-        onDelivered: () => logger.info(
-          `[${tag(ds)}] Auto compact admitted at context >= ${threshold}%`,
-        ),
+        onDelivered: () => {
+          const usedTokens = idleAutoCompactContextTokens(ds);
+          const maxTokens = autoCompactMaxTokens(ds);
+          logger.info(
+            maxTokens !== undefined && usedTokens !== undefined && usedTokens >= maxTokens
+              ? `[${tag(ds)}] Auto compact admitted at ${usedTokens} used tokens >= cap ${maxTokens}`
+              : `[${tag(ds)}] Auto compact admitted at context >= ${threshold}%`,
+          );
+        },
       });
       return true;
     },
@@ -14052,8 +14175,12 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     sessionId: boundAsk.sessionId,
     questions: boundAsk.questions,
     // Async asks outlive their originating reply card; document asks are
-    // delivered privately; a native gateway shows its asks itself.
-    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway'
+    // delivered privately; a native gateway shows its asks itself. A --no-wait
+    // ask also parks across the turn boundary: the CLI exits and the agent turn
+    // ends immediately, which finalizes the unified reply card and marks its
+    // unanswered inline asks runtimeInvalidated/unclickable. It must therefore
+    // use a standalone card that survives the turn and is settled by the sweep.
+    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway' || parsed.noWait === true
       ? undefined
       : replyCardAskTarget(askSession, boundAsk, body),
     deliveryTarget: documentDelivery,
@@ -14114,6 +14241,46 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     });
     return result ? jsonRes(res, 200, result) : jsonRes(res, 409, { error: 'ask_result_not_ready' });
+  }
+  if (parsed.noWait === true) {
+    if (!managedExplicit) {
+      return jsonRes(res, 400, { ok: false, error: 'no_wait_requires_managed_explicit' });
+    }
+    const noWaitBlocked = noWaitUnsupportedReason({
+      nativeGatewayOrigin: askInput.nativeGatewayOrigin,
+      deliveryTarget: askInput.deliveryTarget,
+      chatId: askInput.chatId,
+    });
+    if (noWaitBlocked) {
+      return jsonRes(res, 400, {
+        ok: false,
+        error: noWaitBlocked,
+        detail: 'this Ask delivery mode has no same-session recovery consumer; use the blocking `botmux ask` instead',
+      });
+    }
+    try {
+      const pending = await explicitAskContinuation.registerPending(explicitInput, askOrigin?.turnId
+        ? { turnId: askOrigin.turnId,
+            dispatchAttempt: askOrigin.dispatchAttempt,
+            workerGeneration: askWorkerGeneration }
+        : undefined, presentation);
+      if (res.destroyed) return;
+      return jsonRes(res, 200, {
+        ok: true,
+        requestId: pending.requestId,
+        status: pending.status,
+        ...(pending.askId ? { askId: pending.askId } : {}),
+        ...(pending.status === 'pending' ? { cardMessageId: pending.cardMessageId } : {}),
+        ...(pending.status === 'settled' ? { result: pending.result } : {}),
+      });
+    } catch (error) {
+      if (res.destroyed) return;
+      return jsonRes(res, 502, {
+        ok: false,
+        error: 'ask_registration_failed',
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   const result = managedExplicit
     ? await explicitAskContinuation.wait(explicitInput, askOrigin?.turnId
@@ -29210,9 +29377,15 @@ async function replyInvalidWorkingDirs(
     ds.session.sessionId,
     ds.session.closedAt ? Date.parse(ds.session.closedAt) : undefined,
   );
-  const msg = tr('cmd.repo.working_dir_not_exist', {
-    dirs: invalid.map(d => `\`${d}\``).join(', '),
-  }, localeForBot(larkAppId));
+  const locale = localeForBot(larkAppId);
+  // #4961: the invalid configured dir is host prose posted to the anchor.
+  // Group/topic chats must not reveal it; a private owner/admin keeps the raw
+  // path for troubleshooting (the server log below always retains it).
+  const redactDirs = worktreeNoticeRedacted(larkAppId, ds.chatType, ds.session.ownerOpenId);
+  const dirsText = invalid
+    .map(d => `\`${redactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, locale, [d]) : d}\``)
+    .join(', ');
+  const msg = tr('cmd.repo.working_dir_not_exist', { dirs: dirsText }, locale);
   await sessionReply(anchor, msg, 'text', larkAppId);
   logger.warn(`[${tag(ds)}] configured workingDir missing: ${invalid.join(', ')}`);
   return true;
@@ -31608,10 +31781,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       : getProjectScanDirsForBot(larkAppId);
     const invalidDirs = invalidWorkingDirs({ workingDirs: setupDirs });
     if (invalidDirs.length > 0) {
+      const tRedactDirs = worktreeNoticeRedacted(larkAppId, chatType, senderOpenId);
       await sessionReply(
         anchor,
         tr('cmd.repo.working_dir_not_exist', {
-          dirs: invalidDirs.map(d => `\`${d}\``).join(', '),
+          dirs: invalidDirs.map(d => `\`${tRedactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, undefined, [d]) : d}\``).join(', '),
         }, localeForBot(larkAppId)),
         'text',
         larkAppId,
@@ -34012,10 +34186,13 @@ async function handleThreadReplyAdmittedInner(
       }
     : undefined;
   const inboundThreadReply = larkThreadReply({ root_id: parsed.rootId, thread_id: parsed.threadId, parent_id: parsed.parentId });
+  const recoveredInboundThreadReply = inboundThreadReply ?? (ctx.recoveredThreadRootId && parsed.threadId && !parsed.rootId
+    ? { rootMessageId: ctx.recoveredThreadRootId }
+    : undefined);
   const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => buildInboundMessageLocation({
     messageId: parsed.messageId,
-    threadReply: inboundThreadReply,
-    opensTopic: !!parsed.threadId && !parsed.rootId,
+    threadReply: recoveredInboundThreadReply,
+    opensTopic: !!parsed.threadId && !parsed.rootId && !ctx.recoveredThreadRootId,
     sessionTopicRootId: targetDs.scope === 'thread' ? (targetDs.session.rootMessageId || parsed.messageId) : undefined,
     crossChatOrigin,
   });
@@ -34044,7 +34221,7 @@ async function handleThreadReplyAdmittedInner(
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
   const initialPromptContent = zeroInjection
-    ? zeroPromptTaskContent(stripCrossPrincipalAsToken(parsed.content).text, larkAppId, parsed.rootId ?? parsed.messageId, 'none')
+    ? zeroPromptTaskContent(stripCrossPrincipalAsToken(parsed.content).text, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
     : baseQuoteAndBotContext + initialCodexAppApplicationContext
       + stripCrossPrincipalAsToken(parsed.content).text;
   let promptContent = initialPromptContent;
@@ -34408,9 +34585,10 @@ async function handleThreadReplyAdmittedInner(
     // Match the original IM position before that routing fold, not just its session anchor.
     // Direct-message sessions keep their existing continuous-chat routing semantics.
     const isP2p = (ctxChatType ?? data?.message?.chat_type) === 'p2p';
+    const recoveredRootId = !parsed.rootId && parsed.threadId ? ctx.recoveredThreadRootId : undefined;
     const messageRootId = scope === 'thread'
-      ? (parsed.threadId ? (parsed.rootId || parsed.messageId) : anchor)
-      : (parsed.threadId ? (parsed.rootId || parsed.messageId) : null);
+      ? (parsed.threadId ? (parsed.rootId || recoveredRootId || parsed.messageId) : anchor)
+      : (parsed.threadId ? (parsed.rootId || recoveredRootId || parsed.messageId) : null);
     const askAnchor = { larkAppId, chatId: askCandidate.chatId, anchor, ...(isP2p ? {} : { messageRootId }) };
     const hostChoiceText = askCandidate.text.trim();
     const actor: AskAnswerActor = {
@@ -41279,6 +41457,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ctx.larkAppId,
       ))?.session,
       resolveReplyThreadAlias: (rootId, chatId, appId) => findChatReplyAlias(rootId, chatId, appId),
+      resolveRootlessTopicReply: (topic, chatId, appId) => resolveRootlessTopicReply(topic, chatId, appId),
       resolveCrossChatFollowedThread: (topicReply, chatId, appId) => findCrossChatFollowedThread(
         crossChatFollowCandidateRoots(topicReply), chatId, appId,
       ),
