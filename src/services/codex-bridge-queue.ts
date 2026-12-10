@@ -1466,9 +1466,24 @@ export class CodexBridgeQueue {
     const predecessors = this.queue.filter(turn => turn.started && turn.finalText === undefined
       && turn.transcriptStartTimeMs !== undefined && turn.sourceTurnId
       && turn.sourceSessionId === nativeSessionId && !turn.rpcActive);
-    this.codexRolloutHandoff = predecessors.length
-      ? { path, predecessors: new Map(predecessors.map(turn => [turn, undefined])) }
-      : undefined;
+    if (predecessors.length === 0) {
+      this.codexRolloutHandoff = undefined;
+      return;
+    }
+    // A second rotation can arrive while the first handoff's grace is still
+    // running (the rotation checker is throttled to the same 5s scale as the
+    // grace). Rebuilding the map from scratch would reset every armed deadline
+    // to "wait for a later terminal" on the new path, which may never arrive
+    // there and would re-wedge the queue. Carry the absolute deadlines over
+    // for turns already tracked; only newly selected predecessors start with
+    // an unarmed deadline.
+    const previousDeadlines = new Map<CodexPendingTurn, number | undefined>(
+      this.codexRolloutHandoff?.predecessors ?? [],
+    );
+    this.codexRolloutHandoff = {
+      path,
+      predecessors: new Map(predecessors.map(turn => [turn, previousDeadlines.get(turn)])),
+    };
   }
 
   private settleCodexRolloutPredecessors(terminals: readonly CodexBridgeEvent[]): boolean {

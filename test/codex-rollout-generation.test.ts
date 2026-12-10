@@ -261,6 +261,62 @@ describe('Codex bridge replay across file generations', () => {
     expect(q.hasBlockingTurn()).toBe(false);
   });
 
+  it('keeps an unarmed predecessor waiting through empty ticks inside the grace window', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('first', T0) + user('first prompt', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(next, SID);
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, 0).events));
+
+    // The 1s bridge tick calls ingest even when no bytes were appended. The
+    // exact predecessor terminal may still land in a later separate append,
+    // so an empty tick inside the 5s grace must not settle it.
+    now += 1_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().some(turn => turn.sourceTurnId === 'first' && turn.finalText === undefined)).toBe(true);
+
+    now += 4_001;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText, turn.terminalStatus])).toEqual([
+      ['first', '', 'ambiguous'],
+      ['second', 'second answer', undefined],
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it('does not reset an armed grace deadline when another rotation follows', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('first', T0) + user('first prompt', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+
+    const second = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(second, SID);
+    q.ingest(codexEventsWithStableIds(second, drainCodexRollout(second, 0).events));
+
+    // A further rotation lands while the first grace is still running (the
+    // rotation checker is throttled on the same scale as the grace window).
+    now += 1_000;
+    const third = rollout('31', `_${GENERATION}`, SID, meta());
+    q.noteCodexRolloutRotation(third, SID);
+    q.ingest(codexEventsWithStableIds(third, drainCodexRollout(third, 0).events));
+
+    // No later terminal ever arrives on the newest file; the original deadline
+    // must still release the predecessor so the completed successor is not
+    // trapped behind it.
+    now += 5_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => turn.sourceTurnId)).toEqual(['first', 'second']);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
   it('does not compare bare byte offsets across rollout generations for a live steer reply', () => {
     const assistant = line({ timestamp: T2, type: 'response_item', payload: {
       type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'answer' }],
