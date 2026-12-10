@@ -129,6 +129,7 @@ import type { FeedbackPolicy, FeedbackPolicyInput } from './services/feedback-po
 import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
+import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeAutoCompactConfig, type AutoCompactConfig } from './services/auto-compact-policy.js';
@@ -1798,6 +1799,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * live by the daemon's idle sweep.
    */
   promptCache?: PromptCacheConfig;
+  /**
+   * Claude Code only: opt-in MCP isolation for this bot. `isolation.strictMcpConfig`
+   * makes the adapter pass `--strict-mcp-config` with an `--mcp-config` allowlist
+   * built from `isolation.allowedMcpServers` plus the botmux gateway server.
+   * Missing on both layers = off. Other CLIs ignore the block.
+   */
+  claudeCode?: ClaudeCodeBotConfig;
   /**
    * Claude Code only: automatic continuation after a transient model-provider
    * failure for this bot. Each field overrides the machine-wide
@@ -5256,6 +5264,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid dispatchLaunchPolicy: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      claudeCode: (() => {
+        if (entry.claudeCode === undefined) return undefined;
+        try {
+          return normalizeClaudeCodeBotConfig(entry.claudeCode);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid claudeCode: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;

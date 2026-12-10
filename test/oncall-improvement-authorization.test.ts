@@ -93,3 +93,19 @@ it('matches and probes owner expansion chats on later listing pages', async () =
     return query.get('container_id') ?? query.get('page_token');
   })).toEqual([null, 'more', 'oc_first', 'oc_later']);
 });
+
+it('bounds readiness history probes even when expansion lists many candidates', async () => {
+  const settings = normalizeOncallSelfImprovementConfig({ ...cfg, expansion: { kind: 'all' } })!;
+  const local = async () => ({ accessToken: 'fixture', scopes: requiredScopes(settings) });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const candidates = Array.from({ length: 40 }, (_, index) => `oc_candidate_${index}`);
+  const fetch = vi.fn(async (requested: string | URL | Request) => {
+    const url = new URL(String(requested));
+    if (url.searchParams.get('container_id')) return Response.json({ code: 230002 });
+    return Response.json({ code: 0, data: { items: candidates.map(chat_id => ({ chat_id })), has_more: false } });
+  });
+  const result = await checkOncallImprovementCredential(bot, owner, [], settings, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('group_history_unavailable');
+  const probes = fetch.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('container_id')).filter(Boolean);
+  expect(probes).toEqual(candidates.slice(0, 24));
+});
