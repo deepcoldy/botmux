@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import * as pty from '../../utils/pty.js';
 import xtermHeadless from '@xterm/headless';
 import type { BackendType, SessionBackend, SpawnOpts, SessionProbe, HerdrBackendConfig, HerdrBackendPlacement } from './types.js';
+import { resolveHerdrIdlePollMaxMs } from './types.js';
 import { logger } from '../../utils/logger.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import { sessionChildEnvWithInject, sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
@@ -41,6 +42,9 @@ interface HerdrBackendOptions {
   ownsAgent?: boolean;
   herdrConfig?: HerdrBackendConfig;
   isCustomHost?: boolean;
+  /** Cap of the idle poll backoff (bot `herdrIdlePollMaxMs`); see
+   *  resolveHerdrIdlePollMaxMs for the accepted range and default. */
+  idlePollMaxMs?: number;
 }
 
 // Slow output-streaming poll. We deliberately avoid the original 250ms tick:
@@ -48,13 +52,13 @@ interface HerdrBackendOptions {
 // every idle/working/blocked transition. The 500ms timer is a fallback for the
 // in-the-middle-of-working case where output streams without a status flip.
 const POLL_INTERVAL_MS = 500;
-// An unchanged pane backs the poll off by doubling up to IDLE_POLL_MAX_MS, so
+// An unchanged pane backs the poll off by doubling up to the idle cap
+// (DEFAULT_HERDR_IDLE_POLL_MAX_MS, or the bot's `herdrIdlePollMaxMs`), so
 // idle topics stop costing two Herdr CLI processes (list + 10k-line read) every
 // 0.5 s. New output, input sent to the pane, or a status transition returns to
 // POLL_INTERVAL_MS at once. Exit stays prompt while backed off: the status
 // wait returns as soon as the agent process goes away, which wakes the poll.
 const IDLE_POLLS_BEFORE_BACKOFF = 6;
-const IDLE_POLL_MAX_MS = 5_000;
 const READ_LINES = 10_000;
 // An adopted pane is sized by the user's Herdr client and can change at any
 // time. getPaneSize() feeds every snapshot render and web-terminal pin, so
@@ -594,6 +598,7 @@ export class HerdrBackend implements SessionBackend {
   private pollTimer: NodeJS.Timeout | null = null;
   private pollDelayMs = POLL_INTERVAL_MS;
   private unchangedPolls = 0;
+  private readonly idlePollMaxMs: number;
   private statusWaitProcesses: ChildProcess[] = [];
   private readonly dataCbs: Array<(d: string) => void> = [];
   private readonly snapshotCbs: Array<(snapshot: string) => void> = [];
@@ -651,6 +656,7 @@ export class HerdrBackend implements SessionBackend {
     private readonly opts: HerdrBackendOptions = {},
   ) {
     this.agentName = opts.agentName ?? HerdrBackend.defaultAgentName();
+    this.idlePollMaxMs = resolveHerdrIdlePollMaxMs(opts.idlePollMaxMs);
     if (opts.externalTarget?.paneId) this.paneId = opts.externalTarget.paneId;
   }
 
@@ -1771,7 +1777,7 @@ export class HerdrBackend implements SessionBackend {
 
   private noteUnchangedPoll(): void {
     if (++this.unchangedPolls < IDLE_POLLS_BEFORE_BACKOFF) return;
-    this.pollDelayMs = Math.min(this.pollDelayMs * 2, IDLE_POLL_MAX_MS);
+    this.pollDelayMs = Math.min(this.pollDelayMs * 2, this.idlePollMaxMs);
   }
 
   private poll(): void {

@@ -2289,6 +2289,40 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.cardActionAckTimeoutMs).toBeUndefined();
   });
 
+  it('herdrIdlePollMaxMs enforces its range and applies from the next session', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('herdrIdlePollMaxMs')!;
+    expect(spec).toMatchObject({
+      kind: 'number',
+      effect: 'next-session',
+      clearable: true,
+      min: 500,
+      max: 120_000,
+    });
+    expect(store.coerceConfigValue(spec, 500)).toEqual({ ok: true, value: 500 });
+    expect(store.coerceConfigValue(spec, '30000')).toEqual({ ok: true, value: 30_000 });
+    expect(store.coerceConfigValue(spec, 499)).toEqual({ ok: false, reason: 'invalid_number' });
+    expect(store.coerceConfigValue(spec, 120_001)).toEqual({ ok: false, reason: 'invalid_number' });
+    expect(store.coerceConfigValue(spec, 1_000.5)).toEqual({ ok: false, reason: 'invalid_number' });
+
+    const set = await store.applyConfigField('app_default', spec, 30_000);
+    expect(set).toMatchObject({ ok: true, newText: '30000', effect: 'next-session' });
+    expect(readConfig().herdrIdlePollMaxMs).toBe(30_000);
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBe(30_000);
+
+    const unset = await store.applyConfigField('app_default', spec, null);
+    expect(unset.ok).toBe(true);
+    expect(readConfig().herdrIdlePollMaxMs).toBeUndefined();
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBeUndefined();
+  });
+
+  it('drops an out-of-range herdrIdlePollMaxMs from bots.json with a warning instead of failing to load', async () => {
+    const { registry } = await loaded({ herdrIdlePollMaxMs: 50 });
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBeUndefined();
+    const { registry: valid } = await loaded({ herdrIdlePollMaxMs: 60_000 });
+    expect(valid.getBot('app_default').config.herdrIdlePollMaxMs).toBe(60_000);
+  });
+
   it('session owner reminder config round-trips and hot-updates the registered Bot', async () => {
     const { registry } = await loaded();
     const reminderStore = await import('../src/services/session-owner-reminder-config-store.js');
