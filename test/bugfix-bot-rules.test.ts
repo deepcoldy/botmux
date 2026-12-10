@@ -21,8 +21,20 @@ describe('bugfix-bot rule table', () => {
       // [ERROR]-level forms that are planned recovery or graceful degradation.
       `${ts(8)} [ERROR] [ws] cli_a1b2c3d4e5 connecting for 300000ms after 3 rebuilds; exiting for supervisor recovery (proxy=direct runtime=bun 1.4.4)`,
       `${ts(9)} [ERROR] Feedback maintenance participant report unavailable: 1 | }`,
+      // Periodic VC lease watchdog scan: a lock-timeout scan failure retries
+      // on the next tick and flooded real logs during host lock contention.
+      `${ts(10)} [ERROR] [vc-delivery] lease watchdog scan failed: file-lock timeout waiting for /x/cli_***.json.lock (held by pid 203955, age 5013ms)`,
     ];
     for (const line of noise) expect(classifyEntry(line, 'daemon-0')).toBeNull();
+  });
+
+  it('keeps a [FATAL] crash outranking cause tokens on its own first line', () => {
+    // The fixed FATAL emitter puts the reason on continuation lines today, but
+    // the table must not drop a crash whose header itself names a DNS/WS cause.
+    expect(classifyEntry('[FATAL] uncaughtException: getaddrinfo ENOTFOUND open.feishu.cn', 'daemon-0'))
+      .toMatchObject({ ruleId: 'daemon-fatal', category: 'daemon_crash' });
+    expect(classifyEntry('[FATAL] [ws] rebuilding failed; exiting', 'daemon-0'))
+      .toMatchObject({ ruleId: 'daemon-fatal', category: 'daemon_crash' });
   });
 
   it('never classifies the feature\'s own log lines (no self-excitation)', () => {
@@ -83,6 +95,27 @@ describe('bugfix-bot rule table', () => {
     const json = redactSample(`${ts(1)} [ERROR] body {"app_secret":"s3cr3t","token": "tkn-123"} authorization: Basic Zm9vOmJhcg== jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig`);
     expect(json).not.toMatch(/s3cr3t|tkn-123|Zm9vOmJhcg|eyJhbGci/);
     expect(sample.length).toBeLessThanOrEqual(400);
+  });
+
+  it('redacts compound credential keys that the word boundary used to miss', () => {
+    // '_' is a word character, so \btoken did not match inside refresh_token.
+    const leaks = [
+      'refresh_token=abcdef0123456789abcdef0123456789',
+      'access_token=abcdef0123456789abcdef0123456789',
+      'DB_PASSWORD=supersecretvalue123456',
+      'accessKeyId=AKIAIOSFODNN7EXAMPLE',
+      '{"refresh_token":"abcdef0123456789abcdef0123456789"}',
+      'aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    ];
+    for (const line of leaks) {
+      const out = redactSample(`${ts(1)} [ERROR] ${line}`);
+      expect(out).not.toContain('abcdef0123456789');
+      expect(out).not.toContain('supersecretvalue');
+      expect(out).not.toContain('AKIAIOSFODNN7EXAMPLE');
+      expect(out).not.toContain('wJalrXUtnFEMI');
+    }
+    // The AWS key id is masked even without a key= wrapper.
+    expect(redactSample(`${ts(1)} [ERROR] key AKIAIOSFODNN7EXAMPLE leaked`)).not.toContain('AKIAIOSFODNN7EXAMPLE');
   });
 
   it('treats timestamped and bare [FATAL] lines as entry starts, everything else as continuation', () => {

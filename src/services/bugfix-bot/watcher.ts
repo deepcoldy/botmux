@@ -66,7 +66,11 @@ export interface BugfixWatcherDeps {
   listLogs: () => WatchedLog[];
   tail: (path: string, cursor: FileCursor | undefined) => TailResult | null;
   loadState: () => BugfixWatcherState;
-  saveState: (state: BugfixWatcherState) => void;
+  /** Persist state. Return false when the write failed: the caller must not
+   *  dispatch a claim it could not durably record (otherwise a restart would
+   *  rebuild a different incident id and re-DM). Throwing is also safe: the
+   *  tick catches it and skips delivery. */
+  saveState: (state: BugfixWatcherState) => boolean | void;
   journal: (entry: JournalEntry) => void;
   checkLiveness: (descriptors: DaemonDescriptorSnapshot[], state: BugfixWatcherState, now: number, signal: AbortSignal) => Promise<LivenessFinding[]>;
   readDescriptors: () => DaemonDescriptorSnapshot[];
@@ -177,10 +181,18 @@ export class BugfixWatcher {
       for (const finding of findings) this.record(finding.classified, finding.source, finding.botAppId, now);
     }
     this.selectDispatches(now);
-    // Persist the claims before telling anyone (crash ⇒ retry same id).
-    this.deps.saveState(this.state);
+    // Persist the claims before telling anyone (crash ⇒ retry same id). If the
+    // durable write failed, do NOT dispatch: an unpersisted claim could be
+    // rebuilt with a new id after a restart and duplicate the DM. The claim
+    // stays in memory and is retried on the next tick once the disk recovers.
+    if (this.deps.saveState(this.state) === false) {
+      this.deps.log('state claim write failed; holding dispatch until it can be persisted');
+      return;
+    }
     if (this.stopped) return;
     await this.deliverPending(target, now);
+    // Best effort: a failure here leaves the durable pre-dispatch claim on disk,
+    // so a restart retries the same id (daemon dedup / Lark uuid).
     this.deps.saveState(this.state);
   }
 

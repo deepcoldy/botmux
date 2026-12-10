@@ -108,8 +108,14 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
     tail: (path, cursor) => tailNewLines(path, cursor),
     loadState: () => loadBugfixState(statePath),
     saveState: state => {
-      try { saveBugfixState(statePath, state); } catch (error) {
+      try {
+        saveBugfixState(statePath, state);
+        return true;
+      } catch (error) {
+        // Return false so the watcher withholds dispatch instead of sending a
+        // claim it cannot survive a restart with the same incident id.
         log(`state write failed: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
       }
     },
     journal: entry => appendBugfixJournal(journalPath, entry),

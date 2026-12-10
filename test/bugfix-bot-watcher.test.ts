@@ -18,6 +18,9 @@ function harness(options: {
   liveness?: BugfixWatcherDeps['checkLiveness'];
   journal?: (entry: JournalEntry) => void;
   saveState?: () => void;
+  /** When true, the durable write fails: saveState returns false and the
+   *  harness's persisted copy is not updated (simulates ENOSPC/EROFS). */
+  saveFails?: () => boolean;
   tunables?: BugfixWatcherDeps['tunables'];
 } = {}) {
   let now = T0;
@@ -42,7 +45,12 @@ function harness(options: {
       return { cursor: { dev: 1, ino: 1, offset: cursor.offset + lines.length }, lines, baselined: false, truncatedByBudget: false };
     },
     loadState: () => structuredClone(state),
-    saveState: next => { options.saveState?.(); state = structuredClone(next); },
+    saveState: next => {
+      options.saveState?.();
+      if (options.saveFails?.()) return false;
+      state = structuredClone(next);
+      return true;
+    },
     journal: entry => { options.journal?.(entry); journal.push(entry); },
     readDescriptors: () => [],
     checkLiveness: options.liveness ?? (async () => []),
@@ -218,6 +226,22 @@ describe('bugfix-bot watcher', () => {
     await h.settle();
     const claimed = Object.values(h.state().signatures).find(record => record.pendingIncidentId);
     expect(claimed?.pendingIncidentId).toBe(h.dispatched[0]!.id);
+  });
+
+  it('withholds dispatch while the claim cannot be persisted, then sends exactly once after recovery', async () => {
+    let writable = false;
+    const h = harness({ saveFails: () => !writable });
+    await h.watcher.tick(); // baseline
+    h.feed(line(0, '[FATAL] uncaughtException in daemon; exiting for supervisor recovery'));
+    await h.watcher.tick(); // claim write fails (ENOSPC): must not dispatch
+    expect(h.dispatched).toEqual([]);
+    writable = true;
+    await h.watcher.tick(); // disk recovered: durable claim written and sent
+    expect(h.dispatched).toHaveLength(1);
+    const id = h.dispatched[0]!.id;
+    await h.watcher.tick();
+    expect(h.dispatched).toHaveLength(1); // no duplicate after success
+    expect(h.dispatched[0]!.id).toBe(id);
   });
 
   it('enforces the hourly diagnosis budget by downgrading to notify', async () => {

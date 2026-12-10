@@ -42,8 +42,16 @@ const whole = (needle: string) => (_firstLine: string, entry: string) => entry.i
 export const BUGFIX_RULES: readonly BugfixRule[] = [
   // Self-exclusion must stay first: the feature's own lines never trigger it.
   { id: 'self', test: whole(BUGFIX_LOG_TAG), disposition: 'ignore' },
+  // A crash outranks every cause/noise rule: the fixed FATAL header is on the
+  // first line while its reason sits on continuation lines, but a first-line
+  // ENOTFOUND/[ws] token must not let an actual crash be dropped as noise.
+  { id: 'daemon-fatal', test: matches(/\[FATAL\]/), disposition: 'diagnose', category: 'daemon_crash', reference: '#3716' },
   // Report-only by default; logs every probe timeout (#3657).
   { id: 'orphan-sweep', test: has('[orphan-session-sweep]'), disposition: 'ignore', reference: '#3657' },
+  // VC delivery lease watchdog is a periodic scan that retries on the next
+  // tick; a lock-timeout scan failure is self-healing and flooded real logs
+  // (hundreds of lines per daemon during host lock contention).
+  { id: 'vc-delivery-lock-scan', test: has('[vc-delivery] lease watchdog scan failed'), disposition: 'ignore' },
   // Lark long-connection reconnects / DNS blips recover on their own; even the
   // [ERROR] "exiting for supervisor recovery" form is a planned restart.
   { id: 'lark-ws', test: has('[ws]'), disposition: 'ignore' },
@@ -51,9 +59,6 @@ export const BUGFIX_RULES: readonly BugfixRule[] = [
   { id: 'allowed-users-degraded', test: has('allowedUsers resolve degraded'), disposition: 'ignore' },
   // Graceful message that replaced the unhandled rejection after #4484.
   { id: 'feedback-report-unavailable', test: has('Feedback maintenance participant report unavailable'), disposition: 'ignore', reference: '#4484' },
-  // A crash outranks its cause: rules see the whole entry including the stack,
-  // and a crash during a disk-full storm must still be reported as a crash.
-  { id: 'daemon-fatal', test: matches(/\[FATAL\]/), disposition: 'diagnose', category: 'daemon_crash', reference: '#3716' },
   // Host disk full. The logger no longer crash-loops on it (#4503), but the
   // host still needs space freed: notify once per cooldown, host-wide.
   { id: 'enospc', test: matches(/\bENOSPC\b/), disposition: 'notify', category: 'host_disk', reference: '#4503', scope: 'host' },
@@ -125,10 +130,24 @@ export function redactSample(entry: string): string {
     .replace(/\b(ou|oc|om|on|cli|u)_[A-Za-z0-9_-]{6,}/g, '$1_***')
     .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '<email>')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)?/g, '<jwt>')
+    // Standalone cloud access-key IDs (the matching secret is covered by the
+    // KV rule; this also catches an id printed without its key= wrapper).
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '<aws-key>')
     .replace(/\b(sk|ghp|gho|ghs|xox[abp]|t|at)[-_][A-Za-z0-9_-]{8,}/g, '<secret>')
-    .replace(/"(token|secret|password|authorization|api_?key|access_?token|app_?secret)"\s*:\s*"[^"]*"/gi, '"$1":"<secret>"')
+    // Quoted JSON-ish keys whose name CONTAINS a sensitive word, including
+    // compound names ("refresh_token", "DB_PASSWORD", "accessKeyId").
+    .replace(
+      /"([A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|secret[_-]?key|authorization|auth)[A-Za-z0-9_.-]*)"\s*:\s*"[^"]*"/gi,
+      '"$1":"<secret>"',
+    )
     .replace(/\b(Bearer|Basic)\s+\S+/gi, '$1 <secret>')
-    .replace(/\b(token|secret|password|authorization|api_?key|app_?secret)\s*[=:]\s*\S+/gi, '$1=<secret>')
+    // Unquoted key=value / key: value. A leading \b before the keyword misses
+    // compound names because '_' is a word char (refresh_token=…); match the
+    // whole key token when it contains a sensitive word instead.
+    .replace(
+      /([A-Za-z0-9_.-]*(?:access[_-]?token|refresh[_-]?token|token|secret|password|passwd|api[_-]?key|access[_-]?key|secret[_-]?key|authorization)[A-Za-z0-9_.-]*)(\s*[=:]\s*)\S+/gi,
+      '$1$2<secret>',
+    )
     .replace(/\s+/g, ' ')
     .trim();
   return text.length > BUGFIX_SAMPLE_MAX ? `${text.slice(0, BUGFIX_SAMPLE_MAX - 1)}…` : text;
