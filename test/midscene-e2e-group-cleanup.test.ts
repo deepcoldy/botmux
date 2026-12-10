@@ -1,8 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { getBot } from '../src/bot-registry.js';
 import {
   cleanupE2ESessionGroups,
+  defaultDeps,
   e2eSessionGroupCreatedAt,
   exactE2ESessionGroupCleanupError,
+  registerCleanupBots,
   shouldCleanupE2ESessionGroup,
   type E2EGroupCleanupDeps,
 } from './e2e-browser/e2e-group-cleanup.js';
@@ -125,5 +131,36 @@ describe('E2E session-group cleanup', () => {
     });
     const expired = cleanupE2ESessionGroups(['app-a'], { maxDurationMs: 0 }, boundedFake);
     await expect(expired).resolves.toMatchObject({ matched: 1, remaining: 1, disbanded: 0 });
+  });
+
+  it('registers configured bots for the real groups-store path so it does not fail with Bot not registered', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'e2e-group-cleanup-reg-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'cli_cleanup_regression_app';
+    const viaDepsApp = 'cli_cleanup_default_deps_app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = configPath;
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: appId, larkAppSecret: 'fake-secret', cliId: 'codex' },
+      { larkAppId: viaDepsApp, larkAppSecret: 'fake-secret', cliId: 'claude-code' },
+    ]));
+    try {
+      // The runner/Midscene process only parses bots.json; before registration
+      // getBot throws and every real listing becomes a listFailure.
+      expect(() => getBot(appId)).toThrow(/Bot not registered/);
+      await registerCleanupBots([appId, 'cli_not_in_config']);
+      expect(() => getBot(appId)).not.toThrow();
+
+      // The real default-deps seam must register its apps itself (no network
+      // call is made by constructing the deps).
+      expect(() => getBot(viaDepsApp)).toThrow(/Bot not registered/);
+      const deps = await defaultDeps([viaDepsApp]);
+      expect(typeof deps.listChats).toBe('function');
+      expect(() => getBot(viaDepsApp)).not.toThrow();
+    } finally {
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

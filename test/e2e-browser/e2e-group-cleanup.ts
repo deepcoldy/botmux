@@ -51,7 +51,44 @@ export function shouldCleanupE2ESessionGroup(
   return now - createdAt >= (opts.olderThanMs ?? EXPIRED_E2E_GROUP_AGE_MS);
 }
 
-async function defaultDeps(): Promise<E2EGroupCleanupDeps> {
+/**
+ * The runner and the Midscene child process only parse bots.json; unlike the
+ * daemon they never register bots in the registry. groups-store resolves its
+ * Lark client through getBot(), so without registration every real listing
+ * fails with "Bot not registered" and the exact-cleanup proof always errors.
+ * Register just the apps this sweep was asked about (registerBot upserts and
+ * builds clients without opening the WebSocket, so it is safe in a test process).
+ */
+export async function registerCleanupBots(larkAppIds: readonly string[]): Promise<void> {
+  let registry: typeof import('../../src/bot-registry.js');
+  try {
+    registry = await import('../../src/bot-registry.js');
+  } catch {
+    return;
+  }
+  const wanted = new Set(larkAppIds);
+  let configs: ReturnType<typeof registry.loadBotConfigs>;
+  try {
+    configs = registry.loadBotConfigs();
+  } catch {
+    // Unreadable config: each per-bot call below surfaces the failure as a
+    // listFailure instead of aborting the whole sweep.
+    return;
+  }
+  for (const cfg of configs) {
+    if (!wanted.has(cfg.larkAppId)) continue;
+    try {
+      registry.registerBot(cfg);
+    } catch (error) {
+      // A malformed config must not skip the other bots. The matching list call
+      // then fails as a listFailure, but log the registration cause too.
+      console.warn(`[e2e-cleanup] registerBot failed for ${cfg.larkAppId}: ${(error as Error).message}`);
+    }
+  }
+}
+
+export async function defaultDeps(larkAppIds: readonly string[]): Promise<E2EGroupCleanupDeps> {
+  await registerCleanupBots(larkAppIds);
   const groups = await import('../../src/services/groups-store.js');
   return {
     listChats: groups.listChats,
@@ -91,7 +128,8 @@ export async function cleanupE2ESessionGroups(
   opts: E2EGroupCleanupOptions = {},
   injectedDeps?: E2EGroupCleanupDeps,
 ): Promise<E2EGroupCleanupReport> {
-  const deps = injectedDeps ?? await defaultDeps();
+  const appIds = [...new Set(larkAppIds.filter((id) => typeof id === 'string' && id.trim()))];
+  const deps = injectedDeps ?? await defaultDeps(appIds);
   const report: E2EGroupCleanupReport = {
     scanned: 0, matched: 0, disbanded: 0, left: 0, failed: 0, remaining: 0, listFailures: 0, errors: [],
   };
@@ -101,7 +139,6 @@ export async function cleanupE2ESessionGroups(
   const note = (message: string) => {
     if (report.errors.length < 20) report.errors.push(message);
   };
-  const appIds = [...new Set(larkAppIds.filter((id) => typeof id === 'string' && id.trim()))];
   const listings = await Promise.all(appIds.map(async (larkAppId) => {
     try {
       const chats = await bounded(Promise.resolve(deps.listChats(larkAppId)), 20_000, `list chats for ${larkAppId}`);
