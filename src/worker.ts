@@ -758,7 +758,8 @@ import {
   upgradeRequired, waitForCodexExit,
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
-import { buildWrappedLaunch, isTtadkWrapper, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { buildWrappedLaunch, isTtadkWrapper, parseWrapperCli, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { detectTtadkCodexCapabilities, detectTtadkSupportsDefaultModel } from './services/ttadk-model-catalog.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2133,16 +2134,21 @@ async function codexLaunchReasoningEffort(
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
+  const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
+    && isTtadkWrapper(cfg.wrapperCli);
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
     requireCatalog: Boolean(customWrapper),
-    // Profiles, remote backends and registered gateway integrations keep
-    // their existing policies. A custom launcher supplies its own catalogue.
-    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
-      ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
+    // TTADK advertises reasoning levels through its gateway catalogue, so the
+    // launch gate must consume the same capabilities as Dashboard save/pickers.
+    // Profiles, other registered gateways and remote backends keep their policies.
+    loadCatalog: ttadkCodex
+      ? () => detectTtadkCodexCapabilities(cfg.wrapperCli, env)
+      : (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+        ? null
+        : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
@@ -49371,6 +49377,23 @@ async function spawnCliBody(
   // canonical paths only, so every handoff path the wrapper launch carries
   // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
   // be canonical. Unsandboxed launches keep their exact lexical form.
+  // Probe once per ttadk binary whether `--default-model` is supported when
+  // bot.model is unset, so newer ttadk uses its live catalog default instead of
+  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
+  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
+    ? await (() => {
+        const effectiveEnv = buildEffectiveChildEnv({
+          base: childEnv,
+          botEnv: perBotInjectEnv,
+          mojoEnv: effectiveBackendType === 'mojo'
+            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+            : undefined,
+        });
+        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
+        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
+        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
+      })()
+    : false;
   function applyWrapperCliLaunch(opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } {
     if (!cfg.wrapperCli) return { applied: false };
     // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
@@ -49424,6 +49447,7 @@ async function spawnCliBody(
     }
     const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
       ttadkModel: cfg.model,
+      ttadkUseDefaultModelFlag,
       childPath: effectiveChildEnv.PATH,
       aidenCodexRealBin: wiring.aidenCodexRealBin,
       aidenCodexShimDir,
@@ -49455,7 +49479,12 @@ async function spawnCliBody(
       // (CoCo excluded — it takes no -m). The model is sourced from the bot's
       // `model` config (editable in the dashboard), NOT baked into wrapperCli.
       if (ttadkGateway) {
-        log(`ttadk launcher: model=${(cfg.model ?? '').trim() || 'glm-5.1 (default)'} injected as -m, suppressed on underlying ${cfg.cliId}`);
+        const explicitModel = (cfg.model ?? '').trim();
+        log(explicitModel
+          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
+          : ttadkUseDefaultModelFlag
+            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
+            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
       }
       // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
       // a model/session selector at startup plus terminal quirks that fight
@@ -50017,6 +50046,7 @@ async function spawnCliBody(
         wrapperInsideSandbox: !!sandboxWrapperLaunch,
         binResolver: (b) => locateOnPath(b) ?? b,
         ttadkModel: cfg.model,
+        ttadkUseDefaultModelFlag,
       });
       capturedSpawnCommand = cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
         backendType: effectiveBackendType,
