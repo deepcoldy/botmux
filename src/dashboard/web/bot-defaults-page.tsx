@@ -6563,6 +6563,7 @@ interface ImprovementView {
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   runHasProposal?: boolean;
+  resultDelivery?: { blocked: number; unconfirmed: number };
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -7364,6 +7365,12 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
+    {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.blocked })}
+    </p>}
+    {!!view?.resultDelivery?.unconfirmed && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultUnconfirmed', { count: view.resultDelivery.unconfirmed })}
+    </p>}
     {showRunStatusCard && latestRun && (latestRun.state === 'failed' ? (
       <section className="oncall-v2-auth is-warn" data-oncall-run-status="failed" role="status">
         <div className="oncall-v2-bar">

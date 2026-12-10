@@ -12,6 +12,7 @@ import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import { getLarkGatePriorAttemptErrors } from '../../im/lark/api-gate.js';
+import { classifyLarkError } from '../../im/lark/error-classify.js';
 import { extractLarkBusinessCode, LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_CHAT_RATE_LIMITED,
   LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_USER_OUT_OF_AVAILABILITY, LARK_CODE_USER_SCOPE_MISSING } from '../../im/lark/lark-errors.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
@@ -22,7 +23,7 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
-import { recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
+import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
@@ -98,7 +99,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   function denial(json: any): CredentialCheck | undefined {
     const missing = json?.error?.permission_violations?.flatMap((entry: any) =>
       scopes.includes(entry?.subject) ? [entry.subject as string] : []);
-    if ([99991672, 99991677, 99991661, 99991663].includes(json?.code)) return checked('user_authorization_required', missing?.length ? missing : scopes);
+    if ([99991672, 99991677].includes(json?.code)) return checked('user_authorization_required', missing?.length ? missing : scopes);
     if ([99991679, 230027].includes(json?.code)) {
       return checked(source === 'platform' ? 'user_authorization_required' : 'app_permissions_required',
         missing?.length ? missing : scopes);
@@ -111,7 +112,9 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   let transient = false;
   const probe: ReadLark = async (resource, params) => {
     const result = await read(resource, params);
-    authFailure ??= denial(result);
+    const accessDenial = denial(result);
+    authFailure ??= accessDenial;
+    if (result?.code && !accessDenial && classifyLarkError(result).classification === 'transient') transient = true;
     return result;
   };
   if (rules && groups.length) {
@@ -161,10 +164,10 @@ function stableFailure(error: unknown): string {
 
 // Feishu deduplicates message UUIDs for one hour. Replay only within that window.
 const noticeUuidWindowMs = 60 * 60_000;
-const rejectedDeliveryCodes = new Set([
-  LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USER_SCOPE_MISSING, LARK_CODE_USER_OUT_OF_AVAILABILITY,
-  LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED,
-]);
+const blockedDeliveryCodes = new Set([LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USER_SCOPE_MISSING, LARK_CODE_USER_OUT_OF_AVAILABILITY]);
+const rejectedDeliveryCodes = new Set([...blockedDeliveryCodes, LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED]);
+const noticeIsUnconfirmed = (notice: ImprovementResultNotice, now: number) =>
+  notice.legacyUnconfirmed === true || notice.attemptedAt !== undefined && now - notice.attemptedAt >= noticeUuidWindowMs;
 function definitelyUnsent(error: unknown): boolean {
   return [...getLarkGatePriorAttemptErrors(error), error].every(attempt =>
     recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
@@ -238,9 +241,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (disk.run.startedNoticeSent && !manual?.sent) {
         (disk.resultNotices ??= []).push({ runId: run.id, owner, error: run.error ?? 'run_failed',
           attemptedAt: manual?.attemptedAt, legacyUuid: `failed-${run.id}` });
-      } else if (scheduled?.runId === run.id && !scheduled.sent) {
-        (disk.resultNotices ??= []).push({ runId: run.id, owner, error: run.error ?? scheduled.error,
-          attemptedAt: run.startedAt, legacyUuid: `failure-${run.id}` });
+      }
+      if (scheduled?.epoch === run.epoch && !scheduled.sent && (!disk.run.startedNoticeSent || scheduled.runId !== run.id)) {
+        // Old releases could reuse the first failure's ID for subsequent runs.
+        // Without that run's timestamps, preserve the unknown receipt without
+        // retrying outside a provable deduplication window.
+        (disk.resultNotices ??= []).push({ runId: scheduled.runId, owner, error: scheduled.error,
+          legacyUuid: `failure-${scheduled.runId}`,
+          ...(scheduled.runId === run.id ? { attemptedAt: run.startedAt } : { legacyUnconfirmed: true }) });
       }
       delete disk.run.manualFailureNotice;
       disk.run.resultQueued = true;
@@ -269,9 +277,12 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     if (deliveringResults || closed) return;
     const owner = deps.owner();
     if (!owner || !eligible(deps.bot())) return;
-    const due = (notice: ImprovementResultNotice) =>
-      (notice.proposal || !!deps.notifyResult) && notice.owner === owner && (notice.attemptedAt === undefined || deps.now() - notice.attemptedAt < noticeUuidWindowMs)
-      && (notice.lastAttemptAt === undefined || deps.now() - notice.lastAttemptAt >= 5_000);
+    const due = (notice: ImprovementResultNotice) => {
+      const now = deps.now();
+      const delay = Math.max(recoveryNoticeRetryDelayMs(notice.retryCount ?? 1), notice.blocked ? 5 * 60_000 : 0);
+      return (notice.proposal || !!deps.notifyResult) && notice.owner === owner && !noticeIsUnconfirmed(notice, now)
+        && (notice.lastAttemptAt === undefined || now - notice.lastAttemptAt >= delay);
+    };
     if (!store.read().resultNotices?.some(due)) return;
     deliveringResults = true;
     try {
@@ -322,6 +333,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
                 const index = proposal && state.proposals.find(item => item.id === proposal.id);
                 if (index) index.notification = { state: 'pending' };
               }
+              record.retryCount = (record.retryCount ?? 0) + 1;
+              record.blocked = blockedDeliveryCodes.has(extractLarkBusinessCode(error) ?? 0) ? true : undefined;
               record.lastAttemptAt = deps.now();
               return { value: undefined };
             });
@@ -662,12 +675,19 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const page = owned.slice(offset, offset + 6);
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
     const botCliUnavailableReason = currentBotCliUnavailableReason(ctx.bot, dataDir);
+    const resultDelivery = { blocked: 0, unconfirmed: 0 };
+    const now = deps.now();
+    for (const notice of ctx.state.resultNotices ?? []) {
+      if (notice.owner !== owner) continue;
+      if (noticeIsUnconfirmed(notice, now)) resultDelivery.unconfirmed++;
+      else if (notice.blocked) resultDelivery.blocked++;
+    }
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
       botCliEligible: !botCliUnavailableReason, botCliUnavailableReason,
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
-      candidates: candidates(), run: run ?? null,
+      candidates: candidates(), run: run ?? null, resultDelivery,
       ...(run?.id ? { runHasProposal: owned.some(entry => entry.id === run.id) } : {}),
       cursorExpired: !!before && offset === 0,
       nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,

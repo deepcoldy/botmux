@@ -500,9 +500,13 @@ it('shows completed run coverage summary when a run finishes with no proposals a
     candidates: [],
     proposals: [],
     run: currentRun,
+    resultDelivery: { blocked: 1, unconfirmed: 2 },
   })));
 
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const statusText = mounted!.root.findAllByProps({ role: 'status' }).flatMap(node => node.children).join(' ');
+  expect(statusText).toContain(t('botDefaults.oncallImproveResultBlocked', { count: 1 }));
+  expect(statusText).toContain(t('botDefaults.oncallImproveResultUnconfirmed', { count: 2 }));
   const doneCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'done' });
   expect(doneCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunDoneCoverage', { chats: 5, sessions: 3 }))).toBe(true);
 

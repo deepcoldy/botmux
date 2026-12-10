@@ -87,7 +87,10 @@ export type ImprovementResultNotice = {
   owner: string;
   attemptedAt?: number;
   lastAttemptAt?: number;
+  retryCount?: number;
+  blocked?: true;
   legacyUuid?: string;
+  legacyUnconfirmed?: true;
 } & ({ error: string; coverage?: never; proposal?: never }
   | { coverage: ImprovementCoverage; error?: never; proposal?: never }
   | { proposal: true; coverage?: never; error?: never });

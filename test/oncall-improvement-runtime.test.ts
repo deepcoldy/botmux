@@ -520,7 +520,7 @@ it('keeps the terminal card after a lost delivery receipt and replays the same I
     expect(f.store.read().resultNotices).toEqual([expect.objectContaining({ runId: id, attemptedAt: expect.any(Number) })]);
     f.runtime.stop();
     f.loseResultReceipt(false);
-    f.advanceTime(5_000);
+    f.advanceTime(30_000);
     resumed = f.create();
     await vi.waitFor(async () => {
       await resumed!.tick();
@@ -549,6 +549,7 @@ it('keeps an ambiguous receipt without sending a duplicate after the remote UUID
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(f.resultAttempts).toHaveLength(1);
     expect(f.store.read().resultNotices).toHaveLength(1);
+    expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 1 });
   } finally { resumed?.stop(); f.dispose(); }
 });
 
@@ -577,6 +578,35 @@ it.each([
       expect(f.resultNotices.map(notice => notice.runId)).toEqual([id, f.store.read().run!.id]);
     });
     expect(f.resultAttempts).toEqual([id, id, f.store.read().run!.id]);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it.each([
+  { code: LARK_CODE_USER_OUT_OF_AVAILABILITY, blocked: 1, delays: [300_000, 300_000] },
+  { code: 99991400, blocked: 0, delays: [30_000, 60_000] },
+])('persists bounded-rate retries for Feishu business rejection ($code)', async ({ code, blocked, delays }) => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.failResultNotice(new LarkApiError('send user message', code));
+    f.answerWith('{"edits":[]}');
+    await claimRun(f.runtime, 'backoff');
+    await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.retryCount).toBe(1));
+    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked, unconfirmed: 0 });
+    f.runtime.stop();
+    resumed = f.create();
+    for (const [index, delay] of delays.entries()) {
+      f.advanceTime(delay - 1);
+      await resumed.tick();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.resultAttempts).toHaveLength(index + 1);
+      f.advanceTime(1);
+      await vi.waitFor(async () => {
+        await resumed!.tick();
+        expect(f.store.read().resultNotices?.[0]?.retryCount).toBe(index + 2);
+      });
+    }
+    expect(new Set(f.resultAttempts).size).toBe(1);
   } finally { resumed?.stop(); f.dispose(); }
 });
 
@@ -672,8 +702,8 @@ it('still delivers the result after the same owner supersedes an unsent proposal
     f.config.enabled = false;
     f.runtime.configChanged();
     delivery.complete();
-    await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.lastAttemptAt).toBeDefined());
-    f.advanceTime(5_000);
+    await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.retryCount).toBe(1));
+    f.advanceTime(30_000);
     await vi.waitFor(async () => {
       await f.runtime.tick();
       expect(f.store.read().proposals[0]?.notification.state).toBe('sent');
@@ -697,7 +727,7 @@ it('fences a delayed send on owner change and leaves it queued for the original 
     expect(f.resultNotices).toEqual([]);
     expect(f.runtime.status('ou_new').run).toBeNull();
     f.setOwner(owner);
-    f.advanceTime(5_000);
+    f.advanceTime(30_000);
     await vi.waitFor(async () => {
       await f.runtime.tick();
       expect(f.resultNotices).toEqual([expect.objectContaining({ owner, error: 'isolated_cli_unsupported' })]);
@@ -721,6 +751,26 @@ it('reuses a pending legacy manual failure UUID and does not replay it after ack
     });
     await f.runtime.tick();
     expect(f.resultAttempts).toEqual(['failed-legacy-id']);
+  } finally { f.dispose(); }
+});
+
+it.each(['legacy-scheduled', 'older-same-cause'])(
+  'shows an old scheduled send without a trustworthy receipt time as unconfirmed (%s)', async receiptId => {
+  const f = fixture();
+  try {
+    await f.runtime.check();
+    f.store.transaction(state => {
+      state.run = { id: 'legacy-scheduled', key: '2026-07-14', date: '2026-07-14', epoch: state.configEpoch,
+        state: 'failed', startedAt: day, error: 'isolated_cli_unsupported' };
+      state.daily['2026-07-14'] = state.run.id;
+      state.failureNotice = { runId: receiptId, error: state.run.error!, epoch: state.configEpoch };
+      return { value: undefined };
+    });
+    f.advanceTime(61 * 60_000);
+    await f.runtime.tick();
+    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 1 });
+    expect(f.store.read().resultNotices?.map(notice => notice.legacyUuid)).toEqual([`failure-${receiptId}`]);
+    expect(f.resultAttempts).toEqual([]);
   } finally { f.dispose(); }
 });
 
@@ -801,6 +851,17 @@ it('uses two analyzer calls and persists only evidence from bound and selected g
     expect(analyze).toHaveBeenCalledTimes(2);
     expect(state.run).toMatchObject({ state: 'done', coverage: { expansionDirectory: { active: 2, shown: 2, selected: 1 } } });
     expect(f.store.readProposal(state.run!.id)?.evidence.map(ref => ref.chatId)).toEqual(['oc_fixture', 'oc_selected']);
+  } finally { f.dispose(); }
+});
+
+it.each([99991661, 99991663])('records business rate limit %s as a history gap without converting the review to a permission failure', async rateLimit => {
+  const f = fixture(undefined, async () => ({ code: rateLimit }));
+  try {
+    await claimRun(f.runtime, 'history-rate-limited');
+    await vi.waitFor(() => expect(f.resultNotices).toEqual([expect.objectContaining({
+      owner, coverage: expect.objectContaining({ chatsSkipped: [{ chatId: 'oc_fixture', reason: 'history_unavailable' }] }),
+    })]));
+    expect(f.store.read().run?.state).toBe('done');
   } finally { f.dispose(); }
 });
 

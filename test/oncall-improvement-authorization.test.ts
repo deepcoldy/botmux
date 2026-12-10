@@ -41,6 +41,15 @@ it('distinguishes local app permissions from an OAuth grant and verifies a one-m
   expect(probe.searchParams.get('container_id')).toBe('oc_fixture');
 });
 
+it.each([99991661, 99991663])('treats history probe response %s as transient instead of requesting authorization', async code => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => Response.json({ code });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'temporarily_unavailable', source: 'local' });
+  expect(result.readiness.missingScopes).toBeUndefined();
+});
+
 it('uses the platform issuer and marks a read denial as a scope requirement', async () => {
   const settings = { ...cfg, expansion: { kind: 'rules' as const, rules: {
     includeRules: [{ field: 'name' as const, op: 'contains' as const, pattern: 'Duty' }],
