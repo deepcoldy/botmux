@@ -23,6 +23,14 @@ import {
 } from './model.js';
 import { chatAppLink, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 
+export interface SuperAgentResolvedAttachments {
+  count: number;
+  /** 与普通回合一致的 `<attachments ...>...</attachments>` XML 清单（含本机绝对路径）。 */
+  block: string;
+  /** 人类可读的附件摘要（如 `图片、report.pdf`）。 */
+  summary?: string;
+}
+
 export interface SuperAgentInboundMessage {
   routerAppId: string;
   chatId: string;
@@ -40,6 +48,8 @@ export interface SuperAgentInboundMessage {
   isSlashCommand: boolean;
   /** 已经由 Super-Agent 转发/合成的内部回合标记，防止重入死循环。 */
   isSuperAgentSynthetic?: boolean;
+  /** 可选：仅当 Super-Agent 实际接管该入站消息（直通或跨群汇聚）时才触发延迟下载，避免重复下载。 */
+  resolveAttachments?: () => Promise<SuperAgentResolvedAttachments | undefined>;
   now?: number;
 }
 
@@ -294,6 +304,7 @@ export function formatPassthroughWorkerPrompt(input: {
   sourceChatId: string;
   sourceMessageId: string;
   text: string;
+  attachmentsBlock?: string;
 }): string {
   const who = input.senderName
     ? `${input.senderName}${input.senderOpenId ? ` (${input.senderOpenId})` : ''}`
@@ -312,6 +323,7 @@ export function formatPassthroughWorkerPrompt(input: {
     `发送人：${who} | 来源会话：${input.sourceChatId} | 消息ID：${input.sourceMessageId}`,
     '',
     input.text,
+    ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     crossChatHint,
     `（如该消息超出 ${input.ticket.ticketId} 范围，请运行 \`botmux superagent handback --ticket ${input.ticket.ticketId} --source-message-id ${input.sourceMessageId} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${input.ticket.ticketId} --status completed "<结论>"\` 回传全局入口。）`,
@@ -327,6 +339,7 @@ export function formatConvergedRouterPrompt(input: {
   senderOpenId?: string;
   text: string;
   homeChatId: string;
+  attachmentsBlock?: string;
 }): string {
   const who = input.senderName
     ? `${input.senderName}${input.senderOpenId ? ` (${input.senderOpenId})` : ''}`
@@ -337,9 +350,11 @@ export function formatConvergedRouterPrompt(input: {
     `来源会话：${input.sourceChatId}（${surfaceLabel}） | 来源消息 ID：${input.sourceMessageId} | 发送人：${who}`,
     '',
     input.text,
+    ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     `原路回发指引（当前主会话为 ${input.homeChatId}，本条消息来自 ${input.sourceChatId}）：`,
     `- 路由或新建子任务：运行 \`botmux superagent route --new --origin-chat ${input.sourceChatId} --title "<短标题>" --brief "<结合全局记忆补全后的清晰简报>"\`（或 \`--ticket <T-N> --origin-chat ${input.sourceChatId} --message ...\`），回执卡与后续子 Worker 结论都会自动发回 ${input.sourceChatId}。`,
+    ...(input.attachmentsBlock ? ['- 如上述 `<attachments>` 包含本机图片/文件路径，派发给子 Worker 时请在 `--brief` / `--message` 中附带对应绝对路径，方便子 Worker 直接读取。'] : []),
     `- 若只需直接回复（无需建单）：请运行 \`botmux send --chat-id ${input.sourceChatId} --response-kind final --no-mention ...\` 把回答发回 ${input.sourceChatId}。`,
   ].join('\n');
 }
@@ -434,16 +449,22 @@ export function buildSuperAgentRelayCard(input: {
   status?: string;
   content: string;
   brand?: Brand;
+  autoRelay?: boolean;
 }): string {
-  const { ticket, status, content, brand = 'feishu' } = input;
+  const { ticket, status, content, brand = 'feishu', autoRelay = false } = input;
   const isDone = status === 'completed' || ticket.status === 'done';
   const isWarn = status === 'blocked' || status === 'failed' || ticket.status === 'waiting';
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
-  const badge = isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
+  const badge = autoRelay
+    ? (isWarn ? '⏸ 需关注（自动同步）' : '🤖 自动同步')
+    : (isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新');
   const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand);
+  const hint = autoRelay
+    ? `宿主在子线程本轮结束后自动同步；直接引用本卡片或发送 #${ticket.ticketId} ... 可直通回该子线程`
+    : `直接引用本卡片或发送 #${ticket.ticketId} ... 可直通回该子线程`;
   const footerParts = [
     ...(jumpLink ? [jumpLink] : []),
-    `<font color='grey'>直接引用本卡片或发送 #${ticket.ticketId} ... 可直通回该子线程</font>`,
+    `<font color='grey'>${hint}</font>`,
   ];
   return JSON.stringify({
     schema: '2.0',

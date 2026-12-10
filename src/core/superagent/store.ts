@@ -530,6 +530,33 @@ export class SuperAgentStore {
     return row ? rowToTicket(row) : undefined;
   }
 
+  /** Worker 侧反查：根据 (workerAppId, workerSessionId) 找到所属活跃 Ticket（兼容独立跟进群会话）。 */
+  findTicketByWorkerSession(
+    workerAppId: string,
+    workerSessionId: string,
+    opts?: { includeClosed?: boolean },
+  ): SuperAgentTicket | undefined {
+    const row = opts?.includeClosed
+      ? this.db
+          .prepare(`
+            SELECT * FROM sa_tickets
+            WHERE worker_app_id = ? AND worker_session_id = ?
+            ORDER BY last_routed_at DESC, seq DESC
+            LIMIT 1
+          `)
+          .get(workerAppId, workerSessionId) as TicketRow | undefined
+      : this.db
+          .prepare(`
+            SELECT * FROM sa_tickets
+            WHERE worker_app_id = ? AND worker_session_id = ?
+              AND status IN ('open', 'running', 'waiting')
+            ORDER BY last_routed_at DESC, seq DESC
+            LIMIT 1
+          `)
+          .get(workerAppId, workerSessionId) as TicketRow | undefined;
+    return row ? rowToTicket(row) : undefined;
+  }
+
   private upsertSubscriptionInTx(
     routerAppId: string,
     ticketId: string,

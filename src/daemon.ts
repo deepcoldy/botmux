@@ -755,7 +755,7 @@ import { createChatWithUuid, transferChatOwner } from './services/groups-store.j
 
 let activeSuperAgentService: SuperAgentService | null = null;
 
-/** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚）。 */
+/** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚，含延迟附件下载透传）。 */
 async function tryDispatchSuperAgentInbound(
   ctx: Parameters<typeof markIngressAdmitted>[0],
   input: {
@@ -768,9 +768,34 @@ async function tryDispatchSuperAgentInbound(
     parentId?: string;
     text: string;
     senderOpenId?: string;
+    resources?: MessageResource[];
+    preDownloadedAttachments?: LarkAttachment[];
   },
 ): Promise<boolean> {
   if (!activeSuperAgentService) return false;
+  const formatResolved = (attachments: LarkAttachment[]) => {
+    if (attachments.length === 0) return undefined;
+    const block = formatAttachmentsHint(attachments, localeForBot(input.larkAppId));
+    if (!block) return undefined;
+    const summary = attachments
+      .map(a => (a.type === 'image' ? '图片' : a.type === 'video' ? '视频' : (a.name || '文件')))
+      .join('、');
+    return { count: attachments.length, block, summary };
+  };
+  const hasPreDownloaded = Boolean(input.preDownloadedAttachments && input.preDownloadedAttachments.length > 0);
+  const hasResources = Boolean(input.resources && input.resources.length > 0);
+  const resolveAttachments = hasPreDownloaded
+    ? async () => formatResolved(input.preDownloadedAttachments!)
+    : hasResources
+      ? async () => {
+          const assistantSpawn = resolveAssistantSpawn(input.larkAppId, input.chatId, input.chatType, input.senderOpenId);
+          const { attachments } = assistantSpawn.kind === 'owner'
+            ? await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId, assistantSpawn.openId)
+            : await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId);
+          return formatResolved(attachments);
+        }
+      : undefined;
+
   const result = await activeSuperAgentService.tryHandleInbound({
     routerAppId: input.larkAppId,
     chatId: input.chatId,
@@ -781,6 +806,7 @@ async function tryDispatchSuperAgentInbound(
     ...(input.parentId ? { parentId: input.parentId } : {}),
     text: input.text,
     ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+    ...(resolveAttachments ? { resolveAttachments } : {}),
     isSlashCommand: false,
   });
   if (!result.handled) return false;
@@ -1431,7 +1457,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
+import { isTurnBlocked, isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt, turnFinalText } from './core/turn-outcome.js';
 import { hasBlockingTurnDeliveryBlock } from './core/session-task-status.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
@@ -31432,6 +31458,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       parentId: parsed.parentId,
       text: content,
       senderOpenId,
+      resources,
     })
   ) {
     return;
@@ -34750,6 +34777,8 @@ async function handleThreadReplyAdmittedInner(
       parentId: parsed.parentId,
       text: parsed.content,
       senderOpenId: quotaSenderOpenId,
+      resources,
+      ...(prepared?.attachments ? { preDownloadedAttachments: prepared.attachments } : {}),
     })
   ) {
     return;
@@ -43504,6 +43533,29 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   setSuperAgentContextBlockProvider(input => (
     input.larkAppId === cfg.larkAppId ? superAgent.renderContextBlock(input) : ''
   ));
+  // Super-Agent 子 Worker 宿主兜底自动回传：若绑定活跃工单的 Worker 结束本轮（交付或举手），
+  // 但本轮未显式调用 `botmux superagent relay` / `handback`，则自动把最终答复同步回主入口。
+  onSessionTaskEvent(({ chatId, sessionId }) => {
+    const ds = findActiveBySessionId(sessionId);
+    if (!ds || ds.session.larkAppId !== cfg.larkAppId) return;
+    const lastTurn = ds.session.lastTurn;
+    if (!lastTurn) return;
+    const blocked = isTurnBlocked(ds, lastTurn.turnId, lastTurn.dispatchAttempt);
+    if (lastTurn.outcome !== 'delivered' && !blocked) return;
+    const text = turnFinalText(ds, lastTurn.turnId, config.session.dataDir) ?? lastTurn.summary;
+    if (!text?.trim()) return;
+    void superAgent.onWorkerTurnSettled({
+      sessionId,
+      chatId: ds.session.chatId ?? chatId,
+      rootMessageId: ds.session.rootMessageId,
+      turnId: lastTurn.turnId,
+      outcome: lastTurn.outcome,
+      startedAt: lastTurn.startedAt,
+      settledAt: lastTurn.at,
+      finalText: text,
+      blocked,
+    }).catch(err => logger.warn(`[superagent] auto-relay fallback failed: ${err instanceof Error ? err.message : String(err)}`));
+  });
 
   // 「自动发现可以关的项」：管家开了这个开关才真正干活（sweepHints 内部判断），没开的 bot 每轮只读一次配置。
   // 5 分钟一轮：PR 合入后十来分钟内出提示（开着的 PR 每 10 分钟最多查一次，见 github-pr-state.ts），

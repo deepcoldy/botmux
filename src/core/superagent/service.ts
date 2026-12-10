@@ -9,6 +9,7 @@
  *   4. 半步失败可重试不静默、Handback 有界防死循环、关单/退订中途介入即时生效。
  */
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import {
   SUPERAGENT_LIMITS,
   isExternalAllChatsGroup,
@@ -40,6 +41,7 @@ import {
   renderSuperAgentRouterContextBlock,
   renderSuperAgentWorkerContextBlock,
   type SuperAgentInboundMessage,
+  type SuperAgentResolvedAttachments,
   type SuperAgentRouteDecision,
 } from './router.js';
 import type { Brand } from '../../im/lark/lark-hosts.js';
@@ -49,9 +51,16 @@ export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
 export const SUPERAGENT_ROUTER_CALLBACK_ROUTE = '/api/superagent/router-callback';
 export const SUPERAGENT_IPC_MAX_BYTES = 256 * 1024;
 
-function formatRoutingSourcePreview(senderName: string | undefined, text: string | undefined): string {
+function formatRoutingSourcePreview(
+  senderName: string | undefined,
+  text: string | undefined,
+  attachmentSummary?: string,
+): string {
   const cleanText = (text ?? '').replace(/\s+/g, ' ').trim();
-  const body = cleanText || '[附件/多媒体消息]';
+  const attachPart = attachmentSummary ? `[附件：${attachmentSummary}]` : '';
+  const body = cleanText
+    ? (attachPart && !cleanText.includes(attachmentSummary!) ? `${cleanText} ${attachPart}` : cleanText)
+    : (attachPart || '[附件/多媒体消息]');
   const sender = senderName?.trim();
   return truncateField(sender ? `${sender}：${body}` : body, 140);
 }
@@ -187,6 +196,24 @@ export type SuperAgentInboundHandleResult =
       error: string;
     };
 
+export interface SuperAgentWorkerTurnSettledInput {
+  sessionId: string;
+  chatId: string;
+  rootMessageId?: string;
+  turnId: string;
+  outcome: 'delivered' | 'interrupted' | 'no_output';
+  startedAt?: number;
+  settledAt?: number;
+  finalText?: string;
+  blocked?: boolean;
+}
+
+export interface SuperAgentAutoRelayResult {
+  relayed: boolean;
+  reason: string;
+  ticketId?: string;
+}
+
 export interface SuperAgentService {
   /** 尝试在入站热路径做 Fast-Path 直通；未命中时返回 `{ handled: false }` 走正常会话路径。 */
   tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult>;
@@ -205,6 +232,8 @@ export interface SuperAgentService {
   handleWorkerDeliver(payload: SuperAgentWorkerDeliverPayload): Promise<{ sessionId: string; created: boolean }>;
   /** 处理同机 Worker daemon 发回来的 relay / handback 回调。 */
   handleRouterCallback(payload: SuperAgentRouterCallbackPayload): Promise<Record<string, unknown>>;
+  /** 宿主层回合结束兜底：若活跃工单子 Worker 结束本轮但未显式调用 relay/handback，则自动把最终答复同步回主入口。 */
+  onWorkerTurnSettled(input: SuperAgentWorkerTurnSettledInput): Promise<SuperAgentAutoRelayResult>;
   /** 关闭底层 SQLite 连接（测试 / daemon 优雅退出用）。 */
   close(): void;
 }
@@ -225,6 +254,40 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   const now = () => (deps.now ? deps.now() : Date.now());
   const log = (level: 'info' | 'warn', msg: string) => deps.log?.(level, `[superagent:${deps.larkAppId}] ${msg}`);
   const brand = (): Brand => deps.getBrand?.() ?? 'feishu';
+  const explicitCallbackAt = new Map<string, number>();
+  const autoRelayedTurns = new Set<string>();
+  const MAX_CALLBACK_TRACK_ENTRIES = 500;
+
+  function noteExplicitCallback(routerAppId: string, ticketId: string, at: number): void {
+    const key = `${routerAppId}:${ticketId}`;
+    if (explicitCallbackAt.size >= MAX_CALLBACK_TRACK_ENTRIES && !explicitCallbackAt.has(key)) {
+      const oldest = explicitCallbackAt.keys().next().value;
+      if (oldest !== undefined) explicitCallbackAt.delete(oldest);
+    }
+    explicitCallbackAt.set(key, at);
+  }
+
+  function rememberAutoRelayedTurn(turnKey: string): void {
+    if (autoRelayedTurns.size >= MAX_CALLBACK_TRACK_ENTRIES && !autoRelayedTurns.has(turnKey)) {
+      const oldest = autoRelayedTurns.values().next().value;
+      if (oldest !== undefined) autoRelayedTurns.delete(oldest);
+    }
+    autoRelayedTurns.add(turnKey);
+  }
+
+  async function resolveInboundAttachments(
+    message: SuperAgentInboundMessage,
+  ): Promise<SuperAgentResolvedAttachments | undefined> {
+    if (!message.resolveAttachments) return undefined;
+    try {
+      const resolved = await message.resolveAttachments();
+      if (!resolved || resolved.count <= 0 || !resolved.block.trim()) return undefined;
+      return resolved;
+    } catch (err) {
+      log('warn', `resolveAttachments for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  }
 
   async function sendCardWithTextFallback(chatId: string, cardJson: string, fallbackText: string): Promise<string> {
     if (deps.sendCard) {
@@ -403,11 +466,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         return { handled: false, decision };
       }
       // 来自其他群/私聊的 Slow Path 消息 → 汇聚进唯一 1 个全局 Router 会话
+      const resolvedAttachments = await resolveInboundAttachments(message);
       const convergeClaim = db.claimRoutingEvent({
         routerAppId: deps.larkAppId,
         sourceChatId: message.chatId,
         sourceMessageId: message.messageId,
-        sourcePreview: formatRoutingSourcePreview(message.senderName, message.text),
+        sourcePreview: formatRoutingSourcePreview(message.senderName, message.text, resolvedAttachments?.summary),
         parentMessageId: message.parentId,
         rootMessageId: message.rootId,
         path: 'router_converge',
@@ -427,6 +491,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         senderOpenId: message.senderOpenId,
         text: message.text,
         homeChatId: resolvedHomeChatId,
+        attachmentsBlock: resolvedAttachments?.block,
       });
       try {
         await deps.deliverLocalRouterTurn({
@@ -460,11 +525,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     const primaryTicket = decision.tickets[0];
+    const resolvedAttachments = await resolveInboundAttachments(message);
     const claim = db.claimRoutingEvent({
       routerAppId: deps.larkAppId,
       sourceChatId: message.chatId,
       sourceMessageId: message.messageId,
-      sourcePreview: formatRoutingSourcePreview(message.senderName, decision.strippedText || message.text),
+      sourcePreview: formatRoutingSourcePreview(message.senderName, decision.strippedText || message.text, resolvedAttachments?.summary),
       parentMessageId: message.parentId,
       rootMessageId: message.rootId,
       path: decision.path,
@@ -500,6 +566,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         sourceChatId: message.chatId,
         sourceMessageId: message.messageId,
         text: decision.strippedText,
+        attachmentsBlock: resolvedAttachments?.block,
       });
 
       try {
@@ -561,10 +628,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       && deliveredTickets[0].workerThreadRoot === message.rootId,
     );
     if (!typedDirectlyInsideSubThread) {
+      const mirrorBody = resolvedAttachments && resolvedAttachments.count > 0
+        ? [
+            decision.strippedText.trim(),
+            `（附 ${resolvedAttachments.count} 个附件${resolvedAttachments.summary ? `：${resolvedAttachments.summary}` : ''}）`,
+          ].filter(Boolean).join(' ')
+        : decision.strippedText;
       for (const t of deliveredTickets) {
         await mirrorToWorkerSubThread(t, {
           label: '主入口直通',
-          body: decision.strippedText,
+          body: mirrorBody,
           senderName: message.senderName,
           skipIfSameChatAndRoot: { chatId: message.chatId, rootId: message.rootId },
         });
@@ -951,16 +1024,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       status: req.status,
       content,
       brand: brand(),
+      autoRelay: req.autoRelay === true,
     });
     const globalMessageId = await sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText);
+    if (!req.autoRelay) {
+      noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
+    }
     // 闭环关键：回传消息立即登记为 anchor_msg，用户引用即走 Fast Path 0 成本直通
     if (isTicketActiveStatus(updated.status)) {
       db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', updated.originChatId, globalMessageId, ts);
     }
 
-    // 双向可见性：子话题在不同群时，同步在子话题内镜像展示本次回传的完整正文与送达确认
+    // 双向可见性：子话题在不同群且非宿主自动兜底（Worker 自己已在子话题发过 final 正文）时，同步在子话题内镜像展示完整回传卡
     let mirrorMessageId: string | undefined;
-    if (updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+    if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
       const mirrorCardJson = buildSuperAgentRelayMirrorCard({
         ticket: updated,
         status: req.status,
@@ -1070,6 +1147,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ownerOpenId: ticket.ownerOpenId,
       sessionTitle: unified ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由',
     });
+    noteExplicitCallback(deps.larkAppId, ticket.ticketId, ts);
 
     return {
       action: 'handback',
@@ -1240,6 +1318,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
               String(forwarded.body.message ?? forwarded.body.error ?? '跨 Bot 回调 Router 失败'),
             );
           }
+          noteExplicitCallback(owned.routerAppId, req.ticketId ? normalizeTicketId(req.ticketId) ?? owned.ticketId : owned.ticketId, now());
           return forwarded.body;
         }
         return req.action === 'relay'
@@ -1286,12 +1365,91 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       : executeHandbackAsRouter(payload.request, ctx);
   }
 
+  async function onWorkerTurnSettled(input: SuperAgentWorkerTurnSettledInput): Promise<SuperAgentAutoRelayResult> {
+    if (!input.turnId || !input.sessionId) {
+      return { relayed: false, reason: 'missing_turn_identity' };
+    }
+    if (input.outcome !== 'delivered' && !input.blocked) {
+      return { relayed: false, reason: 'outcome_not_relayable' };
+    }
+    const cleanFinalText = (input.finalText ?? '').trim();
+    if (!cleanFinalText || cleanFinalText === 'BOTMUX_NOTHING_TO_SEND') {
+      return { relayed: false, reason: 'empty_final_text' };
+    }
+    if (!store && !existsSync(superAgentDbPath(deps.dataDir))) {
+      return { relayed: false, reason: 'no_db' };
+    }
+
+    const db = getStore();
+    const ticket = (input.rootMessageId
+      ? db.findTicketByWorkerThread(deps.larkAppId, input.chatId, input.rootMessageId)
+      : undefined)
+      ?? db.findTicketByWorkerSession(deps.larkAppId, input.sessionId);
+    if (!ticket || !isTicketActiveStatus(ticket.status)) {
+      return { relayed: false, reason: 'no_active_ticket' };
+    }
+
+    const turnKey = `${input.sessionId}:${input.turnId}`;
+    if (autoRelayedTurns.has(turnKey)) {
+      return { relayed: false, reason: 'already_auto_relayed', ticketId: ticket.ticketId };
+    }
+
+    const callbackKey = `${ticket.routerAppId}:${ticket.ticketId}`;
+    const lastExplicitAt = explicitCallbackAt.get(callbackKey);
+    const windowStart = (input.startedAt ?? ((input.settledAt ?? now()) - 60_000)) - 5_000;
+    if (lastExplicitAt !== undefined && lastExplicitAt >= windowStart) {
+      return { relayed: false, reason: 'explicit_callback_recorded', ticketId: ticket.ticketId };
+    }
+
+    rememberAutoRelayedTurn(turnKey);
+    const content = truncateField(cleanFinalText, 2400);
+    const relayReq: SuperAgentCliRequest = {
+      action: 'relay',
+      ticketId: ticket.ticketId,
+      status: input.blocked ? 'blocked' : 'in_progress',
+      message: content,
+      autoRelay: true,
+    };
+
+    try {
+      if (ticket.routerAppId === deps.larkAppId) {
+        await executeRelayAsRouter(relayReq, {
+          workerAppId: deps.larkAppId,
+          workerChatId: input.chatId,
+          workerThreadRoot: input.rootMessageId ?? ticket.workerThreadRoot,
+        });
+      } else {
+        if (!deps.forwardRouterCallback) {
+          return { relayed: false, reason: 'router_callback_unavailable', ticketId: ticket.ticketId };
+        }
+        const forwarded = await deps.forwardRouterCallback(ticket.routerAppId, {
+          kind: 'relay',
+          routerAppId: ticket.routerAppId,
+          workerAppId: deps.larkAppId,
+          workerChatId: input.chatId,
+          workerThreadRoot: input.rootMessageId ?? ticket.workerThreadRoot,
+          request: relayReq,
+        });
+        if (!forwarded.ok) {
+          log('warn', `auto-relay for ${ticket.ticketId} failed: ${String(forwarded.body.message ?? forwarded.body.error ?? forwarded.status)}`);
+          return { relayed: false, reason: 'router_callback_failed', ticketId: ticket.ticketId };
+        }
+      }
+      log('info', `auto-relayed worker turn ${input.turnId.slice(0, 8)} for ${ticket.ticketId} -> ${ticket.originChatId}`);
+      return { relayed: true, reason: 'auto_relayed', ticketId: ticket.ticketId };
+    } catch (err) {
+      log('warn', `auto-relay for ${ticket.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`);
+      return { relayed: false, reason: 'relay_error', ticketId: ticket.ticketId };
+    }
+  }
+
   return {
     tryHandleInbound,
     renderContextBlock,
     handleCli,
     handleWorkerDeliver,
     handleRouterCallback,
+    onWorkerTurnSettled,
     close: () => {
       store?.close();
       store = null;

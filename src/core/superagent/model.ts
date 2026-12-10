@@ -189,6 +189,8 @@ export interface SuperAgentCliRequest {
   /** relay / close */
   status?: SuperAgentTicketStatus | 'in_progress' | 'blocked' | 'completed' | 'failed';
   summary?: string;
+  /** 内部标记：由宿主在子 Worker 回合结束且未显式调用 relay 时触发的兜底自动回传。 */
+  autoRelay?: boolean;
   /** handback */
   reason?: string;
   sourceMessageId?: string;

@@ -860,4 +860,179 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       h.service.close();
     }
   });
+
+  it('附件延迟下载透传：直通与跨群汇聚均携带 <attachments> 并写入触发摘要，非接管消息不触发下载', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'unified',
+      globalScope: 'all_chats',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      // 1. 建单 T-1
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '日志排查', brief: '看下报错截图' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const receiptId = String(routed.receiptMessageId);
+
+      // 2. 主会话普通消息不走 Super-Agent 拦截 → resolveAttachments 不得被调用（避免重复下载）
+      let homeDownloadCalls = 0;
+      const homeMsg = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_home_no_download',
+        text: '新聊一件事',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+        resolveAttachments: async () => {
+          homeDownloadCalls += 1;
+          return { count: 1, block: '<attachments><image n="1" path="/tmp/a.png" /></attachments>', summary: '图片' };
+        },
+      });
+      expect(homeMsg.handled).toBe(false);
+      expect(homeDownloadCalls).toBe(0);
+
+      // 3. 引用回执带图片+PDF 直通 → 触发延迟下载、注入 <attachments> 到 Worker、镜像留痕与事件摘要均体现附件
+      let ptDownloadCalls = 0;
+      const pt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_pt_attach',
+        parentId: receiptId,
+        text: '看下这张截图和日志',
+        senderName: '测试用户',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+        resolveAttachments: async () => {
+          ptDownloadCalls += 1;
+          return {
+            count: 2,
+            block: '<attachments hint="use Read">\n  <image n="1" path="/tmp/err.png" mime_type="image/png" />\n  <file n="1" path="/tmp/app.log" />\n</attachments>',
+            summary: '图片、app.log',
+          };
+        },
+      });
+      expect(pt.handled && pt.outcome === 'passthrough_delivered').toBe(true);
+      expect(ptDownloadCalls).toBe(1);
+      const workerPrompt = h.localWorkerTurns[h.localWorkerTurns.length - 1]!.prompt;
+      expect(workerPrompt).toContain('/tmp/err.png');
+      expect(workerPrompt).toContain('/tmp/app.log');
+      expect(h.repliedTexts.some(r => r.text.includes('附 2 个附件：图片、app.log'))).toBe(true);
+
+      // 4. 外部群跨群汇聚带截图 → 同样注入 <attachments> 及路径透传提示给统一 Router
+      let convDownloadCalls = 0;
+      const conv = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_ext_group',
+        chatType: 'group',
+        messageId: 'om_conv_attach',
+        text: '[图片 1]',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+        resolveAttachments: async () => {
+          convDownloadCalls += 1;
+          return {
+            count: 1,
+            block: '<attachments hint="use Read">\n  <image n="1" path="/tmp/ext.png" mime_type="image/png" />\n</attachments>',
+            summary: '图片',
+          };
+        },
+      });
+      expect(conv.handled && conv.outcome === 'router_converged').toBe(true);
+      expect(convDownloadCalls).toBe(1);
+      const routerPrompt = h.localRouterTurns[h.localRouterTurns.length - 1]!.prompt;
+      expect(routerPrompt).toContain('/tmp/ext.png');
+      expect(routerPrompt).toContain('附带对应绝对路径');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('宿主兜底自动回传：Worker 忘调 relay 时自动同步主入口且不发子话题重复镜像，已显式 relay 则静默去重', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '自动回传验证', brief: '排查问题' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const cardsBefore = h.sentCards.length;
+      const mirrorsBefore = h.repliedCards.length;
+
+      // 1. Worker 结束本轮（delivered）但忘了调用 relay → 宿主自动同步到主入口、不发子话题镜像、不提前关单
+      const auto1 = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: 'turn_auto_1',
+        outcome: 'delivered',
+        startedAt: 1_700_000_010_000,
+        settledAt: 1_700_000_020_000,
+        finalText: '已经查到根因，正在准备修复补丁。',
+      });
+      expect(auto1).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h.sentCards.length).toBe(cardsBefore + 1);
+      expect(h.sentCards[h.sentCards.length - 1]!.cardJson).toContain('自动同步');
+      expect(h.sentCards[h.sentCards.length - 1]!.cardJson).toContain('已经查到根因');
+      // 子话题里 Worker 自己已经发过 final，不再重复贴镜像卡
+      expect(h.repliedCards.length).toBe(mirrorsBefore);
+
+      // 2. 同一轮再次收到通知 → 严格幂等去重
+      const dup = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: 'turn_auto_1',
+        outcome: 'delivered',
+        startedAt: 1_700_000_010_000,
+        settledAt: 1_700_000_020_000,
+        finalText: '已经查到根因，正在准备修复补丁。',
+      });
+      expect(dup).toEqual({ relayed: false, reason: 'already_auto_relayed', ticketId: 'T-1' });
+      expect(h.sentCards.length).toBe(cardsBefore + 1);
+
+      // 3. 下一轮 Worker 主动调用了 relay → 回合结束时宿主静默跳过，绝不重复发卡
+      await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: '手动汇报进展' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot },
+      );
+      const cardsAfterExplicit = h.sentCards.length;
+      const skipped = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: 'turn_explicit_2',
+        outcome: 'delivered',
+        startedAt: 9_000,
+        settledAt: 15_000,
+        finalText: '已通过 relay 汇报进展。',
+      });
+      expect(skipped).toEqual({ relayed: false, reason: 'explicit_callback_recorded', ticketId: 'T-1' });
+      expect(h.sentCards.length).toBe(cardsAfterExplicit);
+
+      // 4. 再下一轮 Worker 举手卡住（blocked=true, outcome='no_output'）且未调 relay → 自动以 blocked 状态同步主入口
+      const blockedAuto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: 'turn_blocked_3',
+        outcome: 'no_output',
+        blocked: true,
+        startedAt: 80_000,
+        settledAt: 90_000,
+        finalText: '需要你确认是否覆盖生产配置。',
+      });
+      expect(blockedAuto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h.sentCards[h.sentCards.length - 1]!.cardJson).toContain('需关注（自动同步）');
+    } finally {
+      h.service.close();
+    }
+  });
 });
