@@ -48,7 +48,8 @@ export interface WecomNativeCoreConfig {
   /**
    * Group mentions between trusted same-host bots (gateway/mention-relay.ts):
    * this bot may hand a group reply that mentions a peer over to it, and may
-   * take over one a peer hands it. Off on either side stops both. Unset = on.
+   * take over one a peer hands it. Off on either side stops both. Unset = off:
+   * the feature makes another bot speak in a group, so it is opt-in.
    */
   botToBotMention?: boolean;
   quotaFallbackBot?: {

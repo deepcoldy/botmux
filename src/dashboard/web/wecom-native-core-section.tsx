@@ -317,7 +317,7 @@ function WecomGrantFields({ draft, quotaText, legacyQuota, field, onQuota }: {
       <NativeToggle
         label={tr('botDefaults.wecom.core.botToBotMention')}
         description={tr('botDefaults.wecom.core.botToBotMentionNote')}
-        checked={draft.botToBotMention !== false}
+        checked={draft.botToBotMention === true}
         onChange={v => field('botToBotMention', v)}
       />
       <NativeNote>{tr('botDefaults.wecom.core.securityNote')}</NativeNote>

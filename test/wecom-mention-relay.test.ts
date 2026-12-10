@@ -95,12 +95,19 @@ describe('how a chain\'s budget is split', () => {
 
 describe('the same-host trust rule for mentions', () => {
   // Mutation: dropping the botToBotMention check (or applying it to every operation) turns this red.
-  it('refuses only mention when the target switched botToBotMention off', () => {
-    const target = { allowedUsers: ['alice'], botToBotMention: false };
-    const source = { allowedUsers: ['alice'] };
-    expect(wecomPeerAccepts({ target, source, sameConnection: false, operation: 'mention' })).toBe(false);
-    expect(wecomPeerAccepts({ target, source, sameConnection: false, operation: 'fallback' })).toBe(true);
-    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'] }, source, sameConnection: false, operation: 'mention' })).toBe(true);
+  it('requires both sides to switch botToBotMention explicitly on; unset is off', () => {
+    const source = { allowedUsers: ['alice'], botToBotMention: true as const };
+    // Either side explicitly off refuses mention, but leaves other operations alone.
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'], botToBotMention: false }, source, sameConnection: false, operation: 'mention' })).toBe(false);
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'], botToBotMention: true }, source: { ...source, botToBotMention: false }, sameConnection: false, operation: 'mention' })).toBe(false);
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'], botToBotMention: false }, source, sameConnection: false, operation: 'fallback' })).toBe(true);
+    // Unset on either side is the default-off state.
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'] }, source, sameConnection: false, operation: 'mention' })).toBe(false);
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'], botToBotMention: true }, source: { allowedUsers: ['alice'] }, sameConnection: false, operation: 'mention' })).toBe(false);
+    // Both explicitly on accepts.
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'], botToBotMention: true }, source, sameConnection: false, operation: 'mention' })).toBe(true);
+    // The directory switch is independent of the mention switch.
+    expect(wecomPeerAccepts({ target: { allowedUsers: ['alice'], botToBotMention: true }, source, sameConnection: false, operation: 'directory' })).toBe(true);
   });
 });
 
@@ -137,7 +144,7 @@ function host() {
       users = next;
       writeFileSync(file, JSON.stringify({ botId: `${key}-bot`, displayName: name, secretEnv: 'FAKE_WECOM_SECRET', coreUrl: `http://127.0.0.1:${port}`, allowedUsers: users, native }));
     };
-    write({});
+    write({ botToBotMention: true });
     const id = wecomConfigId(file);
     let extra: Partial<WecomBridgePolicy> = {};
     return {
@@ -570,6 +577,20 @@ describe('a group reply that mentions a trusted peer', () => {
     expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
   });
 
+  it('is off by default: a connection that never set the switch lists no peers and hands nothing over', async () => {
+    const n = network();
+    // The harness enables the switch by default; an unset native block is a fresh user's config.
+    n.connections[0].write({});
+    n.connections[1].write({});
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(2);
+    expect(n.core(0).requests[0].instruction).not.toContain(wecomMentionPeersLine(['target bot']));
+    expect(mentionCalls(n.events)).toEqual([]);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+  });
+
   it('hands nothing over when either bot switched botToBotMention off', async () => {
     for (const off of [0, 1]) {
       const n = network();
@@ -774,7 +795,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
   it('tells the peer its answer will not go back when it may not hand over to the bot that mentioned it, and heads it so', async () => {
     const n = network();
     // The source lets fewer people talk than the peer: the peer takes its mentions, not the other way round.
-    n.connections[0].write({}, ['alice']);
+    n.connections[0].write({ botToBotMention: true }, ['alice']);
     await n.greet(1);
     n.core(0).answer('@target bot 请看');
     await n.bot(0).receive(groupMessage('m1'));
@@ -800,7 +821,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     await n.tickAll(2);
     expect(n.core(1).requests.at(-1)!.instruction).toContain(wecomMentionRelayLine('source bot'));
     // The source now lets fewer people talk: it no longer takes the peer's hand-overs.
-    n.connections[0].write({}, ['alice']);
+    n.connections[0].write({ botToBotMention: true }, ['alice']);
     n.core(1).answer('看过了。');
     await n.tickAll(3);
     expect(mentionCalls(n.events).map(c => c.to)).toEqual(['target bot']);
@@ -882,7 +903,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
   // Mutation: rebuilding a handed-over turn for a new session without noReturn (tick.ts renewSession) turns this red.
   it('keeps telling a handed-over turn its answer will not go back when its session is renewed', async () => {
     const n = network();
-    n.connections[0].write({}, ['alice']);
+    n.connections[0].write({ botToBotMention: true }, ['alice']);
     // The person already has a session with the peer; the core has lost it by the time the hand-over runs.
     n.core(1).answer('你好');
     await n.bot(1).receive(groupMessage('h0', '你好'));
