@@ -56,7 +56,11 @@ function isDeadOrZombie(pid: number): boolean {
       // comm 可能含空格/括号；最后一个 ')' 之后依次是 state、ppid、pgrp。
       const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
       return state === 'Z';
-    } catch {
+    } catch (err) {
+      // kill(0) 成功后，zombie 可能在两次检查之间被父进程/init 回收，此时读 stat 抛
+      // ENOENT/ESRCH：进程已不存在，必须按已死处理，否则会留下假绿窗口（TOCTOU）。
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') return true;
       return false;
     }
   }
@@ -80,7 +84,10 @@ function groupHasLiveMember(pgid: number): boolean {
         const state = fields[0];
         const pgrp = Number(fields[2]);
         if (pgrp === pgid && state !== 'Z') return true;
-      } catch { /* 进程在读取间消失 */ }
+      } catch (err) {
+        // 仅 ENOENT（读取间消失）可跳过；其它错误无法判定，按存活 fail-closed。
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+      }
     }
     return false;
   }
