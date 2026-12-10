@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractHttpUrlSpans } from '../src/services/link-ref-extractor.js';
+import { extractHttpUrlSpans, hasExcessiveOpenBracketDensity } from '../src/services/link-ref-extractor.js';
 
 describe('extractHttpUrlSpans', () => {
   it.each([
@@ -51,5 +51,38 @@ describe('extractHttpUrlSpans', () => {
   it('does not normalize duplicate parameters, empty values, encoding, or fragments', () => {
     const source = 'https://example.test/p' + '?b=2&a=1&a=&encoded=%2F&unicode=%E4%B8%AD#A%20B';
     expect(extractHttpUrlSpans(source)).toEqual([{ start: 0, end: source.length, originalUrl: source }]);
+  });
+
+  describe('pathological bracket density guard (#3249)', () => {
+    it('only applies above the length floor', () => {
+      expect(hasExcessiveOpenBracketDensity('['.repeat(15_999))).toBe(false);
+      expect(hasExcessiveOpenBracketDensity('['.repeat(16_000))).toBe(true);
+    });
+
+    it('uses the one-bracket-per-16-chars density boundary', () => {
+      expect(hasExcessiveOpenBracketDensity('['.repeat(1250) + 'x'.repeat(18_750))).toBe(false);
+      expect(hasExcessiveOpenBracketDensity('['.repeat(1251) + 'x'.repeat(18_749))).toBe(true);
+    });
+
+    it('keeps precise parsing for large realistic Markdown link lists', () => {
+      const prefix = Array.from({ length: 700 }, (_, index) => `[item ${index}](https://example.test/p${index})`).join(' ');
+      expect(prefix.length).toBeGreaterThan(16_000);
+      expect(hasExcessiveOpenBracketDensity(prefix)).toBe(false);
+      const source = `${prefix} and **[docs](https://example.test/zzz)**`;
+      expect(extractHttpUrlSpans(source).at(-1)?.originalUrl).toBe('https://example.test/zzz');
+    });
+
+    it('falls back to generic scanning for a bracket run plus a markdown link', () => {
+      const source = '['.repeat(64 * 1024) + '](https://example.test/path?x=1)';
+      const started = Date.now();
+      const spans = extractHttpUrlSpans(source);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path?x=1']);
+    });
+
+    it('still extracts bare URLs around a bracket run in generic mode', () => {
+      const source = 'see https://example.test/plain then ' + '['.repeat(20_000);
+      expect(extractHttpUrlSpans(source).map((span) => span.originalUrl)).toEqual(['https://example.test/plain']);
+    });
   });
 });

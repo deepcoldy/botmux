@@ -126,10 +126,28 @@ function lineAt(starts: readonly number[], offset: number): number {
   return low - 1;
 }
 
+// markdown-it 的链接/图片规则会对每个未闭合的 "[" 反复尝试解析链接标签。
+// 大段连续方括号会让整段解析退化为近似平方复杂度（实测 1MB 连续 "[" 加一个
+// "](url)" 在开发机上约 5-6s），同步阻塞 daemon 主线程，见 #3249。
+// 现实 Markdown 中 "[" 的密度上限约为每 18 个码元一个（"[a](https://x.co)"）。
+// 对超过长度下限且 "[" 密度高于该量级的输入跳过精确解析，回退到通用 scheme 扫描。
+const INLINE_PARSE_BRACKET_SCAN_MIN_LENGTH = 16_000;
+const INLINE_PARSE_MAX_BRACKETS_PER_CHARS = 16;
+
+export function hasExcessiveOpenBracketDensity(text: string): boolean {
+  if (text.length < INLINE_PARSE_BRACKET_SCAN_MIN_LENGTH) return false;
+  let openBrackets = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '[') openBrackets += 1;
+  }
+  return openBrackets * INLINE_PARSE_MAX_BRACKETS_PER_CHARS > text.length;
+}
+
 function inlineLinkDestinations(text: string): { ends: Map<number, number>; boundaries: number[] } {
   const ends = new Map<number, number>();
   const boundaries = new Set<number>();
   if (!text.includes('](')) return { ends, boundaries: [] };
+  if (hasExcessiveOpenBracketDensity(text)) return { ends, boundaries: [] };
   const rawStarts = lineStarts(text);
   const env = {};
   let row: { text: string; offsets: number[]; cursor: number } | undefined;
