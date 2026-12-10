@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractHttpUrlSpans, hasExcessiveUnclosedBrackets } from '../src/services/link-ref-extractor.js';
+import { extractHttpUrlSpans, hasExcessiveBracketWorkload } from '../src/services/link-ref-extractor.js';
 
 describe('extractHttpUrlSpans', () => {
   it.each([
@@ -53,32 +53,59 @@ describe('extractHttpUrlSpans', () => {
     expect(extractHttpUrlSpans(source)).toEqual([{ start: 0, end: source.length, originalUrl: source }]);
   });
 
-  describe('pathological unclosed-bracket guard (#3249)', () => {
-    it('uses the absolute unmatched-bracket boundary', () => {
-      expect(hasExcessiveUnclosedBrackets('['.repeat(4_000))).toBe(false);
-      expect(hasExcessiveUnclosedBrackets('['.repeat(4_001))).toBe(true);
+  describe('pathological bracket workload guard (#3249)', () => {
+    it('uses the absolute raw-open boundary', () => {
+      expect(hasExcessiveBracketWorkload('['.repeat(4_000))).toBe(false);
+      expect(hasExcessiveBracketWorkload('['.repeat(4_001))).toBe(true);
     });
 
-    it('does not trip on many balanced brackets, even when densely packed', () => {
-      expect(hasExcessiveUnclosedBrackets('['.repeat(4_000) + ']'.repeat(4_000))).toBe(false);
+    it('does not trip below the cap even with many balanced brackets', () => {
+      expect(hasExcessiveBracketWorkload('['.repeat(4_000) + ']'.repeat(4_000))).toBe(false);
       const longLabels = Array.from({ length: 4_000 }, () => '[x]').join('x'.repeat(240));
-      expect(hasExcessiveUnclosedBrackets(longLabels)).toBe(false);
+      expect(hasExcessiveBracketWorkload(longLabels)).toBe(false);
+    });
+
+    it('trips on raw opens even when escaped or code-region ] cancel the net count', () => {
+      // A net '[' - ']' counter is fooled by '\]' (markdown-it consumes it as an
+      // escaped char, not a close) and by ']' inside code spans/fences.
+      const escaped = '['.repeat(349_000) + String.raw`\]`.repeat(349_000) + '](https://example.test/path)';
+      expect(escaped.length).toBeLessThan(1024 * 1024);
+      expect(hasExcessiveBracketWorkload(escaped)).toBe(true);
+      const codeSpan = '['.repeat(349_000) + '`' + ']'.repeat(349_000) + '`' + '](https://example.test/path)';
+      expect(hasExcessiveBracketWorkload(codeSpan)).toBe(true);
     });
 
     it('detects unclosed brackets spread below the old density ratio', () => {
       // One '[' every 16 chars stays under the old 1/16 ratio but still leaves
-      // tens of thousands of unmatched opens.
+      // tens of thousands of parseLinkLabel attempts.
       const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
       expect(source.length).toBeGreaterThan(1_000_000);
-      expect(hasExcessiveUnclosedBrackets(source)).toBe(true);
+      expect(hasExcessiveBracketWorkload(source)).toBe(true);
     });
 
     it('keeps precise parsing for large realistic Markdown link lists', () => {
       const prefix = Array.from({ length: 700 }, (_, index) => `[item ${index}](https://example.test/p${index})`).join(' ');
       expect(prefix.length).toBeGreaterThan(16_000);
-      expect(hasExcessiveUnclosedBrackets(prefix)).toBe(false);
+      expect(hasExcessiveBracketWorkload(prefix)).toBe(false);
       const source = `${prefix} and **[docs](https://example.test/zzz)**`;
       expect(extractHttpUrlSpans(source).at(-1)?.originalUrl).toBe('https://example.test/zzz');
+    });
+
+    it('extracts every URL from a very large balanced link list through generic fallback', () => {
+      const source = Array.from({ length: 6_000 }, (_, index) => `[l${index}](https://example.test/p${index})`).join(' ');
+      expect(hasExcessiveBracketWorkload(source)).toBe(true);
+      const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
+      expect(urls).toHaveLength(6_000);
+      expect(urls[0]).toBe('https://example.test/p0');
+      expect(urls[5999]).toBe('https://example.test/p5999');
+    });
+
+    it('bounds the escaped-pseudo-close bypass at 1MB', () => {
+      const source = '['.repeat(349_000) + String.raw`\]`.repeat(349_000) + '](https://example.test/path)';
+      const started = Date.now();
+      const spans = extractHttpUrlSpans(source);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
     });
 
     it('falls back to generic scanning for a 1MB consecutive bracket run', () => {

@@ -445,3 +445,57 @@ describe('local address presentation policy', () => {
     expect(sanitizeLocalAddressText(output)).toBe(output);
   });
 });
+
+describe('bracket-workload guard on the scrubbing parser (#3249)', () => {
+  const slowBound = 2000;
+
+  it('does not block for a 1MB consecutive bracket run', () => {
+    const text = '['.repeat(1024 * 1024) + '](https://example.test/path)';
+    const started = Date.now();
+    const output = sanitizeLocalAddressText(text, { internalFileLabel: '[F]' });
+    expect(Date.now() - started).toBeLessThan(slowBound);
+    expect(output).toContain('https://example.test/path');
+  });
+
+  it('does not block when escaped ] pseudo-closes cancel the net count', () => {
+    const text = '['.repeat(349_000) + '\\]'.repeat(349_000) + '](https://example.test/path)';
+    expect(text.length).toBeLessThan(1024 * 1024);
+    const started = Date.now();
+    const output = sanitizeLocalAddressText(text, { internalFileLabel: '[F]' });
+    // Generous smoke bound; escape detection itself is pinned deterministically
+    // by hasExcessiveBracketWorkload's raw-open count in link-ref-extractor.
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(output).toContain('https://example.test/path');
+  });
+
+  it('still scrubs an absolute local path hidden in bracket soup', () => {
+    const text = '['.repeat(5_000) + ' see /srv/project/secret.ts here';
+    const output = sanitizeLocalAddressText(text, { internalFileLabel: '[F]' });
+    expect(output).not.toContain('/srv/project/secret.ts');
+  });
+
+  it('rewrites a simple local markdown link via the linear fallback', () => {
+    const context = { workspaceRoots: ['/srv/project'] };
+    const text = '['.repeat(4_500) + ' [入口](/srv/project/src/index.ts:12)';
+    const output = sanitizeLocalAddressText(text, context);
+    expect(output).not.toContain('/srv/project');
+    expect(output).toContain('src/index.ts:12');
+    expect(sanitizeLocalAddressText(output, context)).toBe(output);
+  });
+
+  it('keeps remote links untouched in the linear fallback', () => {
+    const text = '['.repeat(4_500) + ' [docs](https://example.test/a)';
+    const output = sanitizeLocalAddressText(text, { internalFileLabel: '[F]' });
+    expect(output).toContain('[docs](https://example.test/a)');
+  });
+
+  it('still rewrites a relative skill link in the linear fallback', () => {
+    // Relative targets are not absolute addresses and are not caught by the
+    // downstream path/URL regexes, so the linear link pass owns this rewrite.
+    const text = '['.repeat(4_500) + ' [技能](./SKILL.md)';
+    const output = sanitizeLocalAddressText(text);
+    expect(output).toContain('技能');
+    expect(output).not.toContain('](./SKILL.md)');
+    expect(output).not.toContain('](');
+  });
+});

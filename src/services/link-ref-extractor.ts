@@ -146,31 +146,31 @@ function lineAt(starts: readonly number[], offset: number): number {
   return low - 1;
 }
 
-// markdown-it 的链接规则会对每个未闭合的 "[" 调 parseLinkLabel 向前扫描标签，
-// 大量未闭合 "[" 会让整段解析产生秒级同步阻塞，卡住 daemon 主线程，见 #3249。
-// 实测决定耗时的是「未配对的 "[" 数量」而不是 "[" 的密度：把 "[" 用间隔字符
-// 稀释到密度阈值以下仍有 6 万余个未闭合的 "["，1MB 输入约 1.2-1.6s；而等量
-// 配对的 "[]" 即使有 3 万多个也约 0ms（嵌套会被 disableNested 快速短路）。
-// 因此这里线性统计贪心配对后仍未闭合的 "[" 数，超过绝对上限就跳过精确解析、
-// 回退到通用 scheme 扫描。间隔字符无法稀释这个计数；上限在 1MB 输入下把
-// 最坏耗时压到约 120ms（实测 4000 个尽量散开的未闭合 "["）。
-const INLINE_PARSE_MAX_UNMATCHED_BRACKETS = 4_000;
+// markdown-it 的链接规则会对每个 "[" 调 parseLinkLabel 向前扫描标签；大量 "["
+// 会让整段解析产生秒级同步阻塞，卡住 daemon 主线程，见 #3249。计数必须基于
+// 原始 "["（解析尝试次数），不能用 "[" 减 "]" 的净额：转义的 "\]" 和代码区里
+// 的 "]" 会被 markdown-it 当作普通字符、并不闭合标签，却能抵消净额从而绕过守卫
+// （实测 34.9 万个 "[" + 34.9 万个 "\]" 仍阻塞约 1.7s）。绝对上限对任何伪闭合
+// 都免疫；在 1MiB 输入下，4000 个尽量散开的 "[" 实测最坏约 150ms，而真实消息
+// 极少出现上千个 "["，配对的普通链接列表（如 700 条）远低于此、仍走精确解析。
+const INLINE_PARSE_MAX_BRACKET_OPENS = 4_000;
 
-export function hasExcessiveUnclosedBrackets(text: string): boolean {
-  let unmatched = 0;
+export function hasExcessiveBracketWorkload(text: string): boolean {
+  let opens = 0;
   for (let index = 0; index < text.length; index += 1) {
-    const char = text[index]!;
-    if (char === '[') unmatched += 1;
-    else if (char === ']' && unmatched > 0) unmatched -= 1;
+    if (text[index] === '[') {
+      opens += 1;
+      if (opens > INLINE_PARSE_MAX_BRACKET_OPENS) return true;
+    }
   }
-  return unmatched > INLINE_PARSE_MAX_UNMATCHED_BRACKETS;
+  return false;
 }
 
 function inlineLinkDestinations(text: string): { ends: Map<number, number>; boundaries: number[] } {
   const ends = new Map<number, number>();
   const boundaries = new Set<number>();
   if (!text.includes('](')) return { ends, boundaries: [] };
-  if (hasExcessiveUnclosedBrackets(text)) return { ends, boundaries: [] };
+  if (hasExcessiveBracketWorkload(text)) return { ends, boundaries: [] };
   const rawStarts = lineStarts(text);
   const env = {};
   let row: { text: string; offsets: number[]; cursor: number } | undefined;

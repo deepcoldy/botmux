@@ -2,7 +2,7 @@ import MarkdownIt from 'markdown-it';
 import { isIP } from 'node:net';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { posix } from 'node:path';
-import { extractHttpUrlSpans } from '../../services/link-ref-extractor.js';
+import { extractHttpUrlSpans, hasExcessiveBracketWorkload } from '../../services/link-ref-extractor.js';
 import { OutputDeliveryTerminalError } from '../../services/output-delivery-coordinator.js';
 import { FEISHU_IMG_KEY } from './card-markdown-image-references.js';
 
@@ -200,10 +200,26 @@ function localLinkLabel(label: string, target: string, ctx: Context): string {
   return label + ctx.unavailableLink;
 }
 
+// Bounded O(n) fallback for bracket-workload input. The full markdown-it path
+// calls parseLinkLabel once per '[' and is quadratic on unclosed/escaped bracket
+// runs; this only matches flat inline links (label/target classes exclude
+// brackets and are length-bounded, so pathological '[' runs fail immediately).
+// The regex/URL scrubbing in scrubText still covers every absolute address.
+const LINEAR_INLINE_LINK_RE = /(!?)\[([^\[\]\r\n]{0,4096})\]\(([^\s()]{1,4096})\)/gu;
+function scrubLinksLinear(input: string, ctx: Context): string {
+  return input.replace(LINEAR_INLINE_LINK_RE, (full, bang: string, label: string, target: string) => {
+    const image = bang === '!';
+    if (image && FEISHU_IMG_KEY.test(decoded(target))) return full;
+    if (!localDestination(target, ctx)) return full;
+    return localLinkLabel(label, target, ctx);
+  });
+}
+
 /** Use MarkdownIt's destination/label helpers so angle brackets, escaped
  * punctuation and nested parentheses follow the renderer's syntax. */
 function scrubLinks(input: string, ctx: Context): string {
   if (!input.includes('[')) return input;
+  if (hasExcessiveBracketWorkload(input)) return scrubLinksLinear(input, ctx);
   const env: { references?: Record<string, { href: string }> } = {};
   md.parse(input, env);
   const replacements: Array<{ start: number; end: number; text: string }> = [];
