@@ -1367,13 +1367,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         getEnabledConfigOrThrow();
         const ticketId = normalizeTicketId(req.ticketId);
         if (!ticketId) throw new SuperAgentError(400, 'invalid_ticket_id', '请提供合法的工单号（如 T-1）');
+        const ts = now();
         const targetStatus = req.status === 'done' ? 'done' : 'closed';
         const updated = getStore().updateTicket(deps.larkAppId, ticketId, {
           status: targetStatus,
           ...(req.summary ? { summary: req.summary } : {}),
-          now: now(),
+          now: ts,
         });
         if (!updated) throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${ticketId}`);
+        if (targetStatus === 'closed') {
+          getStore().failPendingExternalTurnsForTicket(deps.larkAppId, ticketId, 'ticket_closed', ts);
+        }
         return { action: 'close', ticket: updated };
       }
 
@@ -1631,21 +1635,24 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       });
     };
 
-    // Fast Path：优先按显式 #T-N 标签或已有 `external` 订阅直接命中活跃子工单（零 Router LLM 成本）
+    // Fast Path：优先按显式 #T-N 标签或已有 `external` 订阅直接命中子工单（零 Router LLM 成本）
+    // 含刚完成（done）的同话题工单：自动重开并复用原 Worker 管道；仅人工显式 closed 彻底断开。
+    const canReuseExternalTicket = (t: SuperAgentTicket): boolean =>
+      (isTicketActiveStatus(t.status) || t.status === 'done') && isTicketBoundToWorker(t);
     const tagged = parseExplicitTicketTag(text);
     let matchedTicket: SuperAgentTicket | undefined;
     let strippedText = text;
     if (tagged) {
       const candidate = db.getTicket(deps.larkAppId, tagged.ticketId);
-      if (candidate && isTicketActiveStatus(candidate.status) && isTicketBoundToWorker(candidate)) {
+      if (candidate && canReuseExternalTicket(candidate)) {
         matchedTicket = candidate;
         strippedText = tagged.strippedText || text;
       }
     }
     if (!matchedTicket) {
       const subscribed = db
-        .findTicketsBySubscription(deps.larkAppId, 'external', externalChatId, externalThreadId)
-        .filter(t => isTicketActiveStatus(t.status) && isTicketBoundToWorker(t));
+        .findTicketsBySubscription(deps.larkAppId, 'external', externalChatId, externalThreadId, { includeClosed: true })
+        .filter(canReuseExternalTicket);
       matchedTicket = subscribed[0];
     }
 

@@ -1395,4 +1395,20 @@ export class SuperAgentStore {
       .run(replyText, now, routerAppId, ticketId);
     return Number(result.changes ?? 0);
   }
+
+  failPendingExternalTurnsForTicket(
+    routerAppId: string,
+    ticketId: string,
+    error: string,
+    now = Date.now(),
+  ): number {
+    const result = this.db
+      .prepare(`
+        UPDATE sa_external_turns
+        SET status = 'failed', error = ?, updated_at = ?
+        WHERE router_app_id = ? AND ticket_id = ? AND status = 'pending'
+      `)
+      .run(error, now, routerAppId, ticketId);
+    return Number(result.changes ?? 0);
+  }
 }

@@ -1265,6 +1265,43 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       });
       expect(directDone.status).toBe('completed');
       expect(directDone.turn.replyText).toBe('现在是 21:20。');
+
+      // 7. 同话题工单被 relay completed 标为 done 后，再次追问应自动重开并零成本复用原 Worker 管道
+      await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '本轮已完成。' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', chatType: 'group', rootMessageId: threadRoot },
+      );
+      const routerTurnsBeforeReopen = h.localRouterTurns.length;
+      const followAfterDone = await h.service.handleExternalInbound({
+        requestId: 'req_ext_after_done',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        text: '再帮我补测一下边界情况',
+      });
+      expect(followAfterDone.path).toBe('passthrough_external');
+      expect(followAfterDone.ticketId).toBe('T-1');
+      expect(h.localRouterTurns.length).toBe(routerTurnsBeforeReopen);
+
+      // 8. 人工显式 close 后：挂起的外部请求立刻 fail-fast（不再苦等超时），且同话题不再直通
+      await h.service.handleCli(
+        { action: 'close', ticketId: 'T-1' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const failedAfterClose = await h.service.handleExternalInbound({
+        requestId: 'req_ext_after_done',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        text: 'idempotent check',
+      });
+      expect(failedAfterClose.status).toBe('failed');
+      expect(failedAfterClose.turn.error).toBe('ticket_closed');
+      const afterClosedInbound = await h.service.handleExternalInbound({
+        requestId: 'req_ext_after_closed',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        text: '彻底断开后发新消息',
+      });
+      expect(afterClosedInbound.path).toBe('router_eval');
     } finally {
       h.service.close();
     }
