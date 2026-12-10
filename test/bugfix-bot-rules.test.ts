@@ -213,6 +213,16 @@ describe('bugfix-bot log tailer', () => {
     expect(fresh.lines[0]).toContain('[FATAL]');
   });
 
+  it('uses birth time to read a boot-fresh file from 0 but baselines an old file', () => {
+    writeFileSync(path, `${ts(1)} [FATAL] boot crash\n`);
+    const fresh = tailNewLines(path, undefined, undefined, { readIfBornAfterMs: Date.now() - 60_000 })!;
+    expect(fresh.baselined).toBe(false);
+    expect(fresh.lines).toHaveLength(1);
+    const old = tailNewLines(path, undefined, undefined, { readIfBornAfterMs: Date.now() + 60_000 })!;
+    expect(old.baselined).toBe(true);
+    expect(old.lines).toEqual([]);
+  });
+
   it('flags an inode rotation so the caller can drain the .1 sibling', () => {
     writeFileSync(path, 'old line one\nold fatal\n');
     const cursor = tailNewLines(path, undefined)!.cursor;

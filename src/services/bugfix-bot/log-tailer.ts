@@ -49,6 +49,10 @@ export interface TailOptions {
    *  baseline) must be read from offset 0, so an immediate startup FATAL is
    *  not skipped. The default baseline-at-EOF is for pre-existing history. */
   readNewFileFromStart?: boolean;
+  /** For a no-cursor file, read from 0 when its birth time is at/after this
+   *  epoch ms (a log created around supervisor/daemon startup). Old files are
+   *  still baselined to avoid replaying history. */
+  readIfBornAfterMs?: number;
 }
 
 export const DEFAULT_TAIL_BUDGET_BYTES = 1024 * 1024;
@@ -84,8 +88,13 @@ export function tailNewLines(
     const identity = { dev: stat.dev, ino: stat.ino };
     let cursor = previous;
     if (!cursor) {
-      if (options.readNewFileFromStart) {
-        // Treat the current file as a fresh generation at offset 0.
+      const bornFresh = options.readIfBornAfterMs !== undefined
+        && Number.isFinite(stat.birthtimeMs)
+        && stat.birthtimeMs > 0
+        && stat.birthtimeMs >= options.readIfBornAfterMs;
+      if (options.readNewFileFromStart || bornFresh) {
+        // Runtime-created / boot-fresh file: read from 0 so a startup FATAL
+        // is not skipped by the baseline-to-EOF.
         cursor = { ...identity, offset: 0, head: readHead(fd, stat.size) };
       } else {
         return { cursor: { ...identity, offset: stat.size, head: readHead(fd, stat.size) }, lines: [], baselined: true, truncatedByBudget: false, rotated: false };

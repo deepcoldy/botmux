@@ -6,7 +6,7 @@
 // ownership, stopped first in its shutdown.
 import { createHash } from 'node:crypto';
 import { classifyEntry, isEntryStart, type ClassifiedEntry } from './rules.js';
-import type { FileCursor, TailResult } from './log-tailer.js';
+import type { FileCursor, TailOptions, TailResult } from './log-tailer.js';
 import type { BugfixWatcherState, JournalEntry, SignatureRecord } from './state.js';
 import type { BugfixCategory, BugfixDisposition, BugfixIncident } from './protocol.js';
 import type { BugfixBotGlobalConfig } from '../../global-config.js';
@@ -64,7 +64,7 @@ export interface BugfixWatcherDeps {
   now: () => number;
   readConfig: () => BugfixBotGlobalConfig | undefined;
   listLogs: () => WatchedLog[];
-  tail: (path: string, cursor: FileCursor | undefined, options?: { readNewFileFromStart?: boolean }) => TailResult | null;
+  tail: (path: string, cursor: FileCursor | undefined, options?: TailOptions) => TailResult | null;
   loadState: () => BugfixWatcherState;
   /** Persist state. Return false when the write failed: the caller must not
    *  dispatch a claim it could not durably record (otherwise a restart would
@@ -80,6 +80,10 @@ export interface BugfixWatcherDeps {
 }
 
 const HOUR = 60 * 60_000;
+
+/** A log file born within this window before watcher construction is treated
+ *  as a startup generation and read from offset 0 (catches boot-time FATAL). */
+const STARTUP_FILE_FRESH_GRACE_MS = 2 * 60_000;
 
 const SEVERITY: Record<BugfixCategory, number> = {
   daemon_stalled: 0,
@@ -225,7 +229,12 @@ export class BugfixWatcher {
       const isNewRuntimeFile = !previousCursor && this.baselineComplete && !this.knownPaths.has(log.path);
       let result: TailResult | null;
       try {
-        result = this.deps.tail(log.path, previousCursor, { readNewFileFromStart: isNewRuntimeFile });
+        result = this.deps.tail(log.path, previousCursor, {
+          readNewFileFromStart: isNewRuntimeFile,
+          // Files born around supervisor/daemon startup are fresh generations;
+          // a startup FATAL must be read even if the first baseline tick races it.
+          readIfBornAfterMs: this.startedAt - STARTUP_FILE_FRESH_GRACE_MS,
+        });
       } catch (error) {
         this.deps.log(`read ${log.source} failed: ${error instanceof Error ? error.message : String(error)}`);
         continue;
