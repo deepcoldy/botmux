@@ -749,6 +749,9 @@ export interface DaemonSession {
    * generation change: it grants no authority, it only lets the screenshot
    * fence reject a frame from an older attempt of the same turn. In-memory. */
   turnDispatchAttemptHighWater?: { turnId: string; dispatchAttempt: number };
+  /** Exact authenticated hosted interaction for each live turn. Opaque refs only;
+   * proof/grant material stays in HostedTurnProvenanceStore. In-memory only. */
+  hostedTurnSourceRefs?: Map<string, string>;
   lastScreenContent?: string;    // last screen_update content — used to freeze card at idle
   lastScreenStatus?: StreamStatus;  // last screen_update status
   /** 最近一次忙碌 screen_update 绑定的实际执行回合及其 worker 代际（内存态）。

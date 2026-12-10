@@ -62,6 +62,51 @@ describe('requestCredentialGrant', () => {
     expect(platformCredentialsUrl({ binding: BINDING })).toBe('https://platform.example.test/credentials');
   });
 
+  it('carries hosted proof fields and preserves the complete consent_missing hostedTurn', async () => {
+    const hostedTurn = {
+      turnGrantId: 'grant-hosted-0001',
+      authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-hosted-0001',
+      expiresAt: 2_000_000,
+    };
+    const { calls, http } = fakeHttp([{ status: 403, json: {
+      error: 'consent_missing', authorizeUrl: 'https://platform.example.test/credentials', hostedTurn,
+    } }]);
+    const result = await requestCredentialGrant({
+      ...REQ,
+      hostedTurn: { turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
+    }, { binding: BINDING, http });
+    expect(calls[0]!.body).toMatchObject({
+      turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001',
+    });
+    expect(result).toEqual({
+      ok: false, reason: 'consent_missing', error: 'consent_missing',
+      authorizeUrl: hostedTurn.authorizeUrl, hostedTurn,
+    });
+  });
+
+  it('rejects malformed hostedTurn rather than dropping it into a generic refusal', async () => {
+    const { http } = fakeHttp([{ status: 403, json: {
+      error: 'consent_missing',
+      hostedTurn: { turnGrantId: 'grant-hosted-0001', authorizeUrl: 'https://evil.example.test/authorize', expiresAt: 2_000_000 },
+    } }]);
+    expect(await requestCredentialGrant(REQ, { binding: BINDING, http }))
+      .toEqual({ ok: false, reason: 'invalid_response', error: 'invalid hostedTurn' });
+  });
+
+  it('rejects a consent response whose grant differs from the requested source', async () => {
+    const { http } = fakeHttp([{ status: 403, json: {
+      error: 'consent_missing',
+      hostedTurn: {
+        turnGrantId: 'grant-other',
+        authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-other', expiresAt: 2_000_000,
+      },
+    } }]);
+    const result = await requestCredentialGrant({
+      ...REQ, hostedTurn: { turnGrantId: 'grant-requested', requestDigest: 'digest-hosted-0001' },
+    }, { binding: BINDING, http });
+    expect(result).toEqual({ ok: false, reason: 'invalid_response', error: 'invalid hostedTurn' });
+  });
+
   it('requests one regional partition and ignores unknown region names and states', async () => {
     const { calls, http } = fakeHttp([{ status: 200, json: {
       ok: true, tool: 'bytedcli', unionId: 'on_alice', expiresAt: future(),

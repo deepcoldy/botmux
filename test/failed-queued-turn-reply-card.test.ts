@@ -66,6 +66,11 @@ import { t } from '../src/i18n/index.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { ClaudeStopFailureTranscriptEvidence, handleClaudeStopFailureReport } from '../src/services/claude-stop-failure.js';
+import {
+  HostedTurnProvenanceStore,
+  rememberHostedTurnSource,
+} from '../src/core/hosted-turn-provenance.js';
+import { hostedTurnGolden, issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -1023,6 +1028,21 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
     } as DaemonSession;
   }
 
+  function captureHostedCard(store: HostedTurnProvenanceStore, turnId: string, sequence: number, nowMs: number): string {
+    const claims = JSON.parse(hostedTurnGolden.payloadJson) as Record<string, unknown>;
+    const eventId = `evt-hosted-terminal-${sequence}`;
+    const turnGrantId = `grant-hosted-terminal-${sequence}`;
+    return store.capture({
+      appId: 'app_3925', eventId, eventType: 'card.action.trigger', messageId: turnId,
+      bodySha256: claims.bodySha256 as string, generation: 42, incarnation: 7, turnGrantId,
+      turnProof: issueHostedTurnProofForTest({
+        appId: 'app_3925', eventId, eventType: 'card.action.trigger', messageId: turnId,
+        hostedGeneration: 42, hostedIncarnation: 7, turnGrantId,
+        iat: Math.floor(nowMs / 1000), exp: Math.floor(nowMs / 1000) + 60,
+      }),
+    });
+  }
+
   function makeNextStepIo(): NextStepIo {
     return {
       enabled: () => false,
@@ -1046,6 +1066,7 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
     withRecovery?: boolean;
     recoveryEnabled?: boolean;
     answerRequired?: boolean;
+    hostedStore?: HostedTurnProvenanceStore;
   } = {}) {
     if (opts.legacyMode) {
       vi.mocked(getBot).mockReturnValue({
@@ -1201,6 +1222,12 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
       sessionPromptInjection: () => 'full',
       cb: {},
       callbacks: {},
+      ...(opts.hostedStore ? { hostedTurnProvenance: opts.hostedStore } : {}),
+      currentGatewayCallerOpenId: () => undefined,
+      currentTurnProcessIdentities: () => undefined,
+      sameTrustedPrincipal: () => false,
+      ensureAutomaticTaskContinuationLease: () => {},
+      sessionController: undefined,
       terminateProgressDelivery: vi.fn(),
       cancelOrdinaryRecoveryForUserInput: vi.fn(),
       isTerminalTypedTurnId: () => false,
@@ -1229,7 +1256,7 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
       },
     };
     const handle = loadWorkerPoolMessageHandlers(
-      ['turn_input_committed', 'native_input_consumed', 'turn_terminal'],
+      ['turn_input_committed', 'native_input_consumed', 'turn_terminal', 'managed_turn_origin'],
       scope,
       true,
     );
@@ -1626,6 +1653,67 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
     } finally {
       hLegacy.cleanup();
     }
+  });
+
+  it('replaces a half-admitted hosted card source through real origin and terminal handlers', async () => {
+    const now = { value: hostedTurnGolden.iat * 1000 + 1000 };
+    let refSequence = 0;
+    const provenance = new HostedTurnProvenanceStore({
+      now: () => now.value,
+      newSourceRef: () => `hosted_terminal_ref_${String(++refSequence).padStart(8, '0')}`,
+    });
+    const turnId = 'om_card_half_admitted';
+    const ds = makeSession({ currentTurnId: turnId });
+    const h = buildDaemonHarness(ds, { hostedStore: provenance });
+    const first = captureHostedCard(provenance, turnId, 1, now.value);
+    rememberHostedTurnSource(ds, turnId, first);
+
+    // The worker dies before its first origin publication. No binding exists,
+    // so terminal cleanup must also drop the unbound carrier residue.
+    await h.handle({
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId,
+      dispatchAttempt: 1, status: 'completed',
+    });
+    await settle();
+    expect(ds.hostedTurnSourceRefs?.has(turnId) ?? false).toBe(false);
+
+    const second = captureHostedCard(provenance, turnId, 2, now.value);
+    rememberHostedTurnSource(ds, turnId, second);
+    await h.handle({
+      type: 'managed_turn_origin', sessionId: ds.session.sessionId, turnId,
+      dispatchAttempt: 2, capability: 'second-origin-capability',
+    });
+    expect(provenance.resolveTurn(ds.larkAppId, ds.session.sessionId, turnId)?.turnGrantId)
+      .toBe('grant-hosted-terminal-2');
+    expect(ds.hostedTurnSourceRefs?.get(turnId)).toBe(second);
+
+    // An established source yields only to a strictly newer authenticated
+    // attempt carrying a fresh interaction.
+    const third = captureHostedCard(provenance, turnId, 3, now.value);
+    rememberHostedTurnSource(ds, turnId, third);
+    await h.handle({
+      type: 'managed_turn_origin', sessionId: ds.session.sessionId, turnId,
+      dispatchAttempt: 3, capability: 'third-origin-capability',
+    });
+    expect(provenance.resolveTurn(ds.larkAppId, ds.session.sessionId, turnId)?.turnGrantId)
+      .toBe('grant-hosted-terminal-3');
+    expect(ds.hostedTurnSourceRefs?.get(turnId)).toBe(third);
+
+    // A delayed old terminal can neither release nor forget the newer attempt.
+    await h.handle({
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId,
+      dispatchAttempt: 1, status: 'completed',
+    });
+    expect(provenance.resolveTurn(ds.larkAppId, ds.session.sessionId, turnId)?.turnGrantId)
+      .toBe('grant-hosted-terminal-3');
+    expect(ds.hostedTurnSourceRefs?.get(turnId)).toBe(third);
+
+    await h.handle({
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId,
+      dispatchAttempt: 3, status: 'completed',
+    });
+    expect(provenance.resolveTurn(ds.larkAppId, ds.session.sessionId, turnId)).toBeNull();
+    expect(ds.hostedTurnSourceRefs?.has(turnId) ?? false).toBe(false);
   });
 });
 

@@ -151,6 +151,7 @@ async function receiver(opts: { self?: boolean; alsoApproved?: string[]; main?: 
     parseScheduledTurnId, prepareScheduledRecoveryRun,
     // refreshTurnCliIdentity's bot-actor owner promotion binds the real helpers.
     resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation,
+    bindHostedTurnSource: () => {},
   };
   const fns = daemonFunctions(scope);
   const identity = (turnId = handoff) => recallProvenIdentityContent(world.dataDir, SESSION, turnId, 'bytedcli') ?? '';

@@ -311,7 +311,7 @@ async function runNodeWithLogs(
     closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'pre_aborted');
     return { status: 'cancelled', manifestPath, cancelReason: cancelSignal.reason };
   }
-  if (!secret) {
+  if (!secret && !req.botSnapshot.larkHosted) {
     closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'secret_missing');
     return { status: 'fail', manifestPath, failureDetail: `no Lark app secret available for ${req.botSnapshot.larkAppId}` };
   }
@@ -352,6 +352,10 @@ async function runNodeWithLogs(
     BOTMUX_WORKFLOW_NODE_ID: req.node.id,
   };
   for (const key of protectedEnvKeys) delete workerEnv[key];
+  if (req.botSnapshot.larkHosted) {
+    delete workerEnv.BOTMUX_LARK_APP_SECRET;
+    delete workerEnv.LARK_APP_SECRET;
+  }
   try {
     await prepareNodeFolderTrust(req.botSnapshot, cwd, workerEnv.BOTMUX_SANDBOX, cancelSignal);
   } catch (error) {
@@ -531,7 +535,8 @@ async function runNodeWithLogs(
     prompt: '',
     resume: false,
     larkAppId: req.botSnapshot.larkAppId,
-    larkAppSecret: secret,
+    larkAppSecret: req.botSnapshot.larkHosted ? '' : secret,
+    ...(req.botSnapshot.larkHosted ? { larkHosted: true as const } : {}),
     botName: req.node.bot,
     locale: 'zh' as const,
   };

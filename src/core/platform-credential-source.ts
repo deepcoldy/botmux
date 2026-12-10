@@ -12,7 +12,7 @@
  * Who the credentials belong to is decided HERE, from the sender the daemon
  * saw, never from anything the CLI passes in.
  */
-import { readPlatformBinding } from '../platform/binding.js';
+import { readPlatformBinding, readPlatformBindingByUrl } from '../platform/binding.js';
 import {
   requestCredentialGrant,
   platformCredentialsUrl,
@@ -22,7 +22,10 @@ import {
   type CredentialGrant,
   type CredentialGrantResult,
   type CredentialGrantRequest,
+  type HostedTurnConsent,
+  type HostedTurnGrantSource,
 } from '../platform/credential-grant-client.js';
+import { hostedTurnProvenance } from './hosted-turn-provenance.js';
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { logger } from '../utils/logger.js';
@@ -38,14 +41,14 @@ export type PlatformIdentityResolution =
   | { state: 'unbound' }
   /** The platform knows the person but has no usable credential for this tool
    *  (`consent` = they authorized, but not for this machine's team). */
-  | { state: 'not_authorized'; authorizeUrl?: string; consent: boolean }
+  | { state: 'not_authorized'; authorizeUrl?: string; consent: boolean; hostedTurn?: HostedTurnConsent }
   /** The platform refused for a reason the person cannot fix by authorizing. */
   | { state: 'denied'; reason: 'not_teammate' | 'forbidden'; detail: string }
   /** Transient: platform unreachable / degraded / answered nonsense. */
   | { state: 'unavailable'; detail: string };
 
 export type ResolvePlatformIdentityArgs = {
-  botConfig: Pick<BotConfig, 'larkAppId'>;
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport'>;
   tool: TriggerUserAuthTool;
   sessionId: string;
   turnId?: string;
@@ -62,7 +65,7 @@ export type ResolvePlatformIdentityArgs = {
 );
 
 interface Deps {
-  readBinding: () => { platformUrl: string; machineToken: string; machineId: string } | null;
+  readBinding: (platformUrl?: string) => { platformUrl: string; machineToken: string; machineId: string } | null;
   resolveUnionId: (larkAppId: string, openId: string, signal?: AbortSignal) => Promise<string | null>;
   requestGrant: (req: CredentialGrantRequest, opts: { binding: { platformUrl: string; machineToken: string; machineId: string }; signal?: AbortSignal }) => Promise<CredentialGrantResult>;
   now: () => number;
@@ -78,8 +81,8 @@ export function activePlatformCredentialBindingKey(): string | undefined {
 }
 
 const realDeps: Deps = {
-  readBinding: () => {
-    const b = readPlatformBinding();
+  readBinding: (platformUrl?: string) => {
+    const b = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
     return b ? { platformUrl: b.platformUrl, machineToken: b.machineToken, machineId: b.machineId } : null;
   },
   // Resolved at call time, not module load: tests that stub the lark client
@@ -272,12 +275,28 @@ export function platformAuthorizeUrl(): string | null {
   return binding ? platformCredentialsUrl({ binding }) : null;
 }
 
+export function hostedTurnGrantSourceFor(
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
+  sessionId: string | undefined,
+  turnId: string | undefined,
+): HostedTurnGrantSource | null | undefined {
+  if (botConfig.larkTransport?.mode !== 'hosted') return undefined;
+  if (!sessionId || !turnId) return null;
+  try { return hostedTurnProvenance.resolveTurn(botConfig.larkAppId, sessionId, turnId); }
+  catch { return null; }
+}
+
 /**
  * Resolve this turn's identity from the platform. Never throws.
  */
 export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs): Promise<PlatformIdentityResolution> {
   if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
-  const binding = deps.readBinding();
+  const hostedTurn = hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId);
+  if (hostedTurn === null) {
+    return { state: 'unavailable', detail: 'hosted turn source unavailable' };
+  }
+  const binding = deps.readBinding(args.botConfig.larkTransport?.mode === 'hosted'
+    ? args.botConfig.larkTransport.platformUrl : undefined);
   if (!binding) return { state: 'unbound' };
 
   const unionId = args.unionId !== undefined
@@ -305,6 +324,7 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
     appId: args.botConfig.larkAppId,
     sessionId: args.sessionId,
     ...(args.turnId ? { turnId: args.turnId } : {}),
+    ...(hostedTurn ? { hostedTurn } : {}),
     ...(args.cloudJwtRegions ? { cloudJwtRegions: args.cloudJwtRegions } : {}),
   }, { binding, ...(args.signal ? { signal: args.signal } : {}) });
   if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
@@ -325,7 +345,8 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
     case 'not_authorized':
       return { state: 'not_authorized', authorizeUrl: result.authorizeUrl ?? pageUrl, consent: false };
     case 'consent_missing':
-      return { state: 'not_authorized', authorizeUrl: result.authorizeUrl ?? pageUrl, consent: true };
+      return { state: 'not_authorized', authorizeUrl: result.authorizeUrl ?? pageUrl, consent: true,
+        ...(result.hostedTurn ? { hostedTurn: result.hostedTurn } : {}) };
     case 'not_teammate':
       return { state: 'denied', reason: 'not_teammate', detail };
     case 'forbidden':
