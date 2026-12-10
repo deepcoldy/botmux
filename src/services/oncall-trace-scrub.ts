@@ -808,17 +808,37 @@ function backslashRunBefore(text: string, nrIdx: number): number {
   return run;
 }
 
-/** Scan backward from `pos` for the nearest quote whose immediately preceding
- *  backslash run has exactly `targetRun`. This locates the enclosing JSON value
- *  opener at the correct escaping layer even when other headers precede the
- *  Cookie (review 6289421583 P2). */
-function findQuoteByRunBefore(text: string, pos: number, targetRun: number): { q: string; idx: number; run: number } | null {
-  for (let k = pos - 1; k >= 0; k--) {
-    if (text[k] !== '"' && text[k] !== "'") continue;
-    const run = backslashRunBefore(text, k);
-    if (run === targetRun) return { q: text[k]!, idx: k, run };
+/** Build, in one linear pass, quote positions grouped by the length of the
+ *  consecutive backslash run immediately before each quote (its escaping
+ *  layer). Each inner array is sorted by position. This lets the Cookie scan
+ *  locate an enclosing opener in O(log Q) instead of rescanning backward per
+ *  Cookie (which was quadratic over many repeated Cookie headers). */
+function buildQuoteRunIndex(text: string): Map<number, number[]> {
+  const byRun = new Map<number, number[]>();
+  let bs = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '\\') { bs++; continue; }
+    if (ch === '"' || ch === "'") {
+      let arr = byRun.get(bs);
+      if (!arr) { arr = []; byRun.set(bs, arr); }
+      arr.push(i);
+    }
+    bs = 0;
   }
-  return null;
+  return byRun;
+}
+
+/** Nearest quote index strictly before `pos` in a sorted position list. */
+function nearestIndexBefore(sorted: number[], pos: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid]! < pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 ? sorted[lo - 1]! : -1;
 }
 
 function scrubCookieHeaders(text: string): string {
@@ -829,6 +849,9 @@ function scrubCookieHeaders(text: string): string {
   // prefix: in JSON text `…"\nCookie: …` the trailing `n` glues to Cookie and
   // the plain `[^\w-]` boundary would miss it (review 6288448435 P5).
   const nameRe = /(^|[^\w-]|\\[nr])(set-cookie|cookie)/gim;
+  // Linear quote-run index for O(log Q) enclosing-opener lookup (avoids the
+  // per-Cookie backward rescan that was quadratic over repeated headers).
+  const quotesByRun = buildQuoteRunIndex(text);
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;
@@ -883,11 +906,13 @@ function scrubCookieHeaders(text: string): string {
     let enclosingOpenIdx = -1;
     if (escapePrefix) {
       const runStart = nrIdx - prefixRun; // first backslash of the newline run
-      const open = findQuoteByRunBefore(text, runStart, prefixRun - 1);
-      if (open) {
-        enclosingQuote = open.q;
-        enclosingOpenIdx = open.idx;
-        enclosingOpenRun = open.run;
+      const openRun = prefixRun - 1;
+      const runQuotes = quotesByRun.get(openRun);
+      const qIdx = runQuotes ? nearestIndexBefore(runQuotes, runStart) : -1;
+      if (qIdx >= 0) {
+        enclosingQuote = text[qIdx]!;
+        enclosingOpenIdx = qIdx;
+        enclosingOpenRun = openRun;
       }
     }
     const stringQuote = directQuote ?? enclosingQuote;

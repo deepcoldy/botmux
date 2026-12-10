@@ -4071,6 +4071,23 @@ it('#4810 R46: close-after-END guard, prefixed-header cookie opener, keyword lit
   expect(outRe).toContain('PUBLIC-RE-R46');
 });
 
+it('#4810 R47: many repeated serialized cookies stay correct and linear', () => {
+  // review 6289603842: the per-Cookie backward opener scan was quadratic.
+  // Correctness for a long repeated header block (the index-based lookup keeps
+  // this fast); every cookie secret must be removed and the tail preserved.
+  const count = 400;
+  const block = ('X-Test: PUBLIC-BEFORE\\nCookie: a=SECRET-REP-R47\\n').repeat(count);
+  const input = JSON.stringify({ headers: block + 'X-After: PUBLIC-AFTER-R47' });
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(input);
+  const elapsed = Date.now() - t0;
+  expect(out).not.toContain('SECRET-REP-R47');
+  expect(out).toContain('PUBLIC-AFTER-R47');
+  expect(out.match(/<redacted>/g)?.length).toBeGreaterThanOrEqual(count);
+  // Generous ceiling; the old quadratic implementation took >1s at 2k cookies.
+  expect(elapsed).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
