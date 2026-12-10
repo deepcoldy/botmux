@@ -2389,6 +2389,45 @@ it('#4810 R10: bare nested private declaration, compact/glued labels and boundar
   expect(Date.now() - t0).toBeLessThan(2000);
 });
 
+it('#4810 R11: a private label behind an arbitrarily long bare-BEGIN glue prefix is still nested fail-closed', () => {
+  // review 6276249977: the R10 fixed 96-char bare window missed PRIVATE KEY once
+  // the glue prefix pushed it past the cap; the bare nested BEGIN was ignored and
+  // the first ordinary END closed the outer block early, leaking LEAK-AFTER.
+  // The per-line full declaration cache removes the cap.
+  for (const pad of [64, 88, 89, 96, 120, 256, 1000, 4000]) {
+    const bareLine = `BEGIN ${'A'.repeat(pad)} PRIVATE KEY`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bareLine,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      `LEAK-AFTER-${pad}`,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('outer');
+    expect(out).not.toContain('inner');
+    expect(out).not.toContain(`LEAK-AFTER-${pad}`);
+  }
+  // Same bypass with compact/glued label forms behind a long prefix.
+  for (const label of ['PRIVATEKEY', 'PRIVATE- KEY', 'PRIVATE_KEY']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nouter\nBEGIN ${'B'.repeat(200)} ${label}\ninner\n-----END PRIVATE KEY-----\nLEAK-X\n-----END PRIVATE KEY-----`;
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-X');
+  }
+  // Ordinary prose on a long line without a private declaration stays intact.
+  const prose = `BEGIN ${"z".repeat(4000)} nothing secret here`;
+  expect(scrubTraceArtifactText(prose)).toBe(prose);
+
+  // Dense bare keywords on one very long non-private line must stay linear:
+  // the declaration test is cached per line, not rescanned per keyword.
+  const dense = `BEGIN ${"A".repeat(4000)}\n` + 'BEGIN '.repeat(40_000);
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).toBe(dense);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
