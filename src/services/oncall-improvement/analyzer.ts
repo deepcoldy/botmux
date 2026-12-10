@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -19,11 +19,38 @@ import { effectiveDefaultWorkingDir, type BotConfig } from '../../bot-registry.j
 import type { ImprovementTarget } from './apply.js';
 import type { Evidence } from './collector.js';
 import type { AnalyzerConfig } from './policy.js';
+import { CodexAppServerProbe } from '../codex-app-threads.js';
+import { CONSTRAINED_CODEX_CONFIG } from '../constrained-invocation/codex-profile.js';
 import { oncallReviewSystemPrompt } from './review-prompt.js';
 import type { ImprovementEdit } from './store.js';
 
 export interface AnalyzerProvider {
   analyze(system: string, input: string, signal: AbortSignal): Promise<string>;
+}
+
+export const ANALYZER_TIMEOUT_MS = 10 * 60_000;
+
+function withAnalyzerTimeout(provider: AnalyzerProvider): AnalyzerProvider {
+  return {
+    async analyze(system, input, parentSignal) {
+      parentSignal.throwIfAborted();
+      const deadline = new AbortController();
+      const timeout = new Error('analyzer_timeout');
+      const timer = setTimeout(() => deadline.abort(timeout), ANALYZER_TIMEOUT_MS);
+      timer.unref?.();
+      const signal = AbortSignal.any([parentSignal, deadline.signal]);
+      try {
+        const result = await provider.analyze(system, input, signal);
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (signal.reason === timeout) throw timeout;
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
 }
 
 const MAX_EDIT_EVIDENCE = 6;
@@ -78,6 +105,17 @@ const stripInvisibleFormat = new RegExp(invisibleFormat.source, 'gu');
 
 function safetyText(text: string): string {
   return text.replace(stripInvisibleFormat, '').normalize('NFKC').replace(/\r\n/g, '\n');
+}
+
+function reviewDiff(id: string, before: string, after: string): string {
+  const redact = (text: string) => {
+    const scrubbed = scrubSecrets(text);
+    if (scrubbed !== text) return scrubbed;
+    const normalized = safetyText(text);
+    const scrubbedNormalized = scrubSecrets(normalized);
+    return scrubbedNormalized === normalized ? text : scrubbedNormalized;
+  };
+  return unifiedImprovementDiff(id, redact(before), redact(after));
 }
 
 // Broad sensitive topics: an edit may mention them freely, but must not delete
@@ -298,7 +336,7 @@ function validateEdit(rawEdit: unknown, lookup: Map<string, ImprovementTarget>, 
       lookup.delete(target.id);
       return proposed === target.content ? undefined : { targetId: target.id,
         target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: proposed,
-        rationale, evidenceIds, diff: unifiedImprovementDiff(target.id, target.content, proposed) };
+        rationale, evidenceIds, diff: reviewDiff(target.id, target.content, proposed) };
     }
     if (e.injectMode !== undefined && e.injectMode !== 'every' && e.injectMode !== 'once') throw new Error('invalid_inject_mode');
     const oldMode = target.mode ?? 'every';
@@ -306,7 +344,7 @@ function validateEdit(rawEdit: unknown, lookup: Map<string, ImprovementTarget>, 
     const content = normalizeRoleContent(e.content);
     lookup.delete(target.id);
     if (content !== target.content || newMode !== oldMode) {
-      const diff = [unifiedImprovementDiff(target.id, target.content, content),
+      const diff = [reviewDiff(target.id, target.content, content),
         newMode !== oldMode ? unifiedImprovementDiff('injectMode', oldMode + '\n', newMode + '\n') : ''].filter(Boolean).join('\n');
       return { targetId: target.id, target: { kind: 'role', oldRole: target.content, oldMode, newMode }, content, rationale, evidenceIds, diff };
     }
@@ -350,14 +388,15 @@ const envelopeBytes = Buffer.byteLength('{"targets":[],"evidence":[]}');
 // Leave enough space for at least one of the collector's bounded evidence entries.
 const evidenceReserve = 8000;
 
-export function prepareImprovementTargets(targets: ImprovementTarget[]) {
+export function prepareImprovementTargets(targets: ImprovementTarget[], analyzerKind?: AnalyzerConfig['kind']) {
   const seen = new Set<string>();
   return targets.map(target => {
     const content = target.content.slice(skillBom(target).length);
     const normalized = safetyText(content);
     const scrubbedNormalized = scrubSecrets(normalized);
     const scrubbedContent = scrubSecrets(content);
-    if (scrubbedNormalized !== normalized || scrubbedContent !== content) {
+    const sensitive = scrubbedNormalized !== normalized || scrubbedContent !== content;
+    if (sensitive && analyzerKind !== 'bot-cli') {
       const line = scrubbedContent !== content
         ? firstDiffLine(content, scrubbedContent)
         : firstDiffLine(normalized, scrubbedNormalized);
@@ -373,7 +412,7 @@ export function prepareImprovementTargets(targets: ImprovementTarget[]) {
     const json = JSON.stringify({ id: target.id, kind: target.kind, content, mode: target.mode });
     const bytes = Buffer.byteLength(json);
     if (bytes + envelopeBytes + evidenceReserve > inputLimit) throw new Error('analyzer_input_too_large');
-    return { target, json, bytes };
+    return { target, json, bytes, sensitive };
   });
 }
 
@@ -381,9 +420,9 @@ export async function analyzeImprovement(
   provider: AnalyzerProvider, targets: ImprovementTarget[], evidence: Evidence[], signal: AbortSignal,
   dropped?: DroppedEdit[],
   onProgress?: (done: number, total: number) => void,
-  reviewPrompt?: string,
+  options?: { reviewPrompt?: string; analyzerKind?: AnalyzerConfig['kind'] },
 ): Promise<ImprovementEdit[]> {
-  const systemPrompt = oncallReviewSystemPrompt(reviewPrompt, MAX_EDIT_EVIDENCE, MAX_RATIONALE_CHARS);
+  const systemPrompt = oncallReviewSystemPrompt(options?.reviewPrompt, MAX_EDIT_EVIDENCE, MAX_RATIONALE_CHARS);
   const indexed = evidence.map(item => {
     const { id, source, text, context } = item;
     const json = JSON.stringify({ id, source, text, context });
@@ -391,9 +430,9 @@ export async function analyzeImprovement(
   }).sort((a, b) => Number(!!a.item.context) - Number(!!b.item.context));
   const anchor = indexed.find(entry => !entry.item.context && entry.bytes <= evidenceReserve);
   if (!anchor) return [];
-  const view = prepareImprovementTargets(targets);
+  const view = prepareImprovementTargets(targets, options?.analyzerKind);
   const edits: ImprovementEdit[] = [];
-  let firstRejected: { reason: string; raw: string } | undefined;
+  let firstRejected: { reason: string; raw?: string } | undefined;
   let offset = 0;
   while (offset < view.length) {
     onProgress?.(offset, view.length);
@@ -416,22 +455,25 @@ export async function analyzeImprovement(
     const payload = `{"targets":[${batch.map(entry => entry.json).join(',')}],"evidence":[${selected.map(entry => entry.json).join(',')}]}`;
     signal.throwIfAborted();
     const raw = await provider.analyze(systemPrompt, payload, signal);
+    // The answer can repeat sensitive target text even if validation rejects it.
+    const diagnostic = batch.some(entry => entry.sensitive) ? undefined : raw;
     try {
       const before = dropped?.length ?? 0;
       const accepted = validateImprovementOutput(raw, batch.map(entry => entry.target), selected.map(entry => entry.item), dropped);
       edits.push(...accepted);
-      if (!firstRejected && dropped && dropped.length > before) firstRejected = { reason: dropped[before]!.reason, raw };
+      if (!firstRejected && dropped && dropped.length > before) firstRejected = { reason: dropped[before]!.reason, raw: diagnostic };
     } catch (error) {
       // Keep the rejected answer for the run record: the stable code alone
       // cannot say which edit or field the model got wrong.
-      if (error instanceof Error) Object.assign(error, { analyzerOutput: raw });
+      if (error instanceof Error && diagnostic !== undefined) Object.assign(error, { analyzerOutput: diagnostic });
       throw error;
     }
   }
   onProgress?.(view.length, view.length);
   // Nothing survived: report the first broken rule, as a fully rejected answer does.
   if (firstRejected && !edits.length) {
-    throw Object.assign(new Error(firstRejected.reason), { analyzerOutput: firstRejected.raw });
+    const error = new Error(firstRejected.reason);
+    throw firstRejected.raw === undefined ? error : Object.assign(error, { analyzerOutput: firstRejected.raw });
   }
   return edits;
 }
@@ -456,12 +498,12 @@ export function httpAnalyzer(config: Extract<AnalyzerConfig, { kind: 'openai-com
   env: NodeJS.ProcessEnv = process.env,
   request: (url: string, init: RequestInit) => Promise<Response> =
     (url, init) => new URL(url).protocol === 'http:' ? loopbackFetch(url, init) : fetch(url, init)): AnalyzerProvider {
-  return {
+  return withAnalyzerTimeout({
     async analyze(system, input, signal) {
       const key = config.apiKeyEnv ? env[config.apiKeyEnv] : undefined;
       if (config.apiKeyEnv && !key) throw new Error('model_key_unavailable');
       const response = await request(config.endpoint, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]),
+        method: 'POST', redirect: 'error', signal: signal,
         headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
         body: JSON.stringify({ model: config.model, messages: [{ role: 'system', content: system }, { role: 'user', content: input }],
           response_format: { type: 'json_object' } }),
@@ -476,7 +518,7 @@ export function httpAnalyzer(config: Extract<AnalyzerConfig, { kind: 'openai-com
         || typeof choice.message?.content !== 'string') throw new Error('invalid_model_response');
       return choice.message.content;
     },
-  };
+  });
 }
 
 function readRegular(path: string, limit: number, requirePrivateFile = false): Buffer {
@@ -498,31 +540,53 @@ function readCliLogin(path: string, requirePrivateFile = false): any {
 }
 
 function runNative(bin: string, args: string[], data: string, signal: AbortSignal,
-  credentials?: { claudeAccess?: string; codexFile?: string }): Promise<string> {
+  credentials?: { claudeAccess?: string; codexFile?: string },
+  catalogProbe?: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string> {
+  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     // Credential material travels only in the isolated process environment or
     // through the sandbox's file descriptor. No secrets in argv or scratch files.
     const env = { PATH: '/no-executables', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', DISABLE_TELEMETRY: '1', DISABLE_UPDATES: '1',
       ...(credentials?.claudeAccess ? { CLAUDE_CODE_OAUTH_TOKEN: credentials.claudeAccess } : {}) };
-    const child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'ignore', ...(credentials?.codexFile ? ['pipe' as const] : [])],
-      signal: AbortSignal.any([signal, AbortSignal.timeout(100_000)]), killSignal: 'SIGKILL' });
+    const child = spawn(bin, args, {
+      env: catalogProbe?.env ?? env, cwd: catalogProbe?.cwd, detached: !!catalogProbe,
+      stdio: ['pipe', 'pipe', 'ignore', ...(credentials?.codexFile ? ['pipe' as const] : [])],
+      signal, killSignal: 'SIGKILL',
+    });
+    const kill = () => {
+      if (catalogProbe && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* the group already exited */ }
+      }
+      child.kill('SIGKILL');
+    };
+    if (catalogProbe) {
+      signal.addEventListener('abort', kill, { once: true });
+      child.once('close', () => signal.removeEventListener('abort', kill));
+    }
+    const maxOutputBytes = catalogProbe ? 8_000_000 : 300_000;
     let stdout = '';
     const { stdin, stdout: output } = child;
     if (!stdin || !output) {
-      child.kill('SIGKILL');
+      kill();
       reject(new Error('isolated_cli_unavailable'));
       return;
     }
     output.setEncoding('utf8');
     output.on('data', chunk => {
       stdout += chunk;
-      if (Buffer.byteLength(stdout) > 300_000) {
-        child.kill('SIGKILL');
+      if (Buffer.byteLength(stdout) > maxOutputBytes) {
+        kill();
         reject(new Error('analyzer_output_too_large'));
       }
     });
-    child.once('error', () => reject(new Error('isolated_cli_unavailable')));
-    child.once('close', code => code === 0 ? resolve(stdout) : reject(new Error('isolated_cli_failed')));
+    child.once('error', () => {
+      if (!catalogProbe || !signal.aborted) reject(new Error('isolated_cli_unavailable'));
+    });
+    child.once('close', code => {
+      if (signal.aborted) reject(signal.reason);
+      else if (code === 0) resolve(stdout);
+      else reject(new Error('isolated_cli_failed'));
+    });
     stdin.on('error', () => {});
     stdin.end(data);
     if (credentials?.codexFile) {
@@ -568,6 +632,7 @@ interface CurrentBotCliLaunch {
   workingDir?: string;
   model?: string;
   claudeAccess?: string;
+  ownCodexEnv?: NodeJS.ProcessEnv;
 }
 
 const unreproducibleLaunchOverride = /^(?:https?_proxy|all_proxy|no_proxy|node_extra_ca_certs|node_options|ssl_cert_file|ssl_cert_dir|curl_ca_bundle|requests_ca_bundle|cli_extra_args)$/i;
@@ -589,9 +654,11 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string): CurrentBotCliLaun
     // Interpret the same inherited, global and per-Bot overrides as native one-shot callers.
     // The sandbox receives only the reviewed login subset, never the effective env wholesale.
     const env = buildOneShotEnv(bot);
+    const useConfiguredCodex = codex && !isolatedCodexAuth;
     const customLogin = codex ? env.OPENAI_BASE_URL || env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
       : env.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN');
-    if (customLogin || Object.keys(env).some(key => !!env[key] && unreproducibleLaunchOverride.test(key))) return undefined;
+    if (useConfiguredCodex ? env.CLI_EXTRA_ARGS?.trim()
+      : customLogin || Object.keys(env).some(key => !!env[key] && unreproducibleLaunchOverride.test(key))) return undefined;
     const home = env.HOME || userInfo().homedir;
     const selectedProfile = codex ? env.CODEX_HOME : oneShotProfileEnv(bot).CLAUDE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR;
     const source = isolatedCodexAuth ? join(botHomeForSessionDataDir(dataDir, bot.larkAppId), 'codex')
@@ -602,7 +669,8 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string): CurrentBotCliLaun
     return { appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType, codexRpcInput: bot.codexRpcInput,
       command: bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude'), searchPath: env.PATH, home, source, isolatedCodexAuth,
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined, model: bot.model?.trim(),
-      claudeAccess: codex ? undefined : env.CLAUDE_CODE_OAUTH_TOKEN };
+      claudeAccess: codex ? undefined : env.CLAUDE_CODE_OAUTH_TOKEN,
+      ownCodexEnv: useConfiguredCodex ? { ...env, ...(selectedProfile ? { CODEX_HOME: source } : {}) } : undefined };
   } catch { return undefined; }
 }
 
@@ -670,9 +738,75 @@ function readIsolatedCodexLogin(launch: CurrentBotCliLaunch, dataDir: string) {
   }
 }
 
+// Keep the Bot's profile and provider, while configuring the app-server to
+// start an ephemeral thread with no execution environment or capability roots.
+const { cli_auth_credentials_store: _authStore, ...codexReviewConfig } = parseToml(CONSTRAINED_CODEX_CONFIG);
+const codexReviewOverrides = [
+  '-c', 'features.hooks=false',
+  '-c', 'features.plugins=false',
+  '-c', 'features.remote_plugin=false',
+  '-c', 'orchestrator.mcp.enabled=false',
+  '-c', 'notify=[]',
+];
+
+function currentCodexAnalyzer(launch: CurrentBotCliLaunch, env: NodeJS.ProcessEnv, dataDir: string,
+  checkCurrent: () => void): AnalyzerProvider {
+  return withAnalyzerTimeout({
+    async analyze(system, input, signal) {
+      checkCurrent();
+      const executable = locateExecutable(launch.command, { PATH: launch.searchPath });
+      if (!executable) throw new Error('isolated_cli_unavailable');
+      if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
+      await mkdir(dataDir, { recursive: true, mode: 0o700 });
+      const scratch = await mkdtemp(join(dataDir, 'oncall-analyzer-'));
+      let client: CodexAppServerProbe | undefined;
+      try {
+        signal.throwIfAborted();
+        checkCurrent();
+        const catalog = JSON.parse(await runNative(executable, [...codexReviewOverrides, 'debug', 'models'], '', signal,
+          undefined, { cwd: scratch, env }));
+        // Model metadata can advertise tools independently of the feature flags.
+        // Keep the model IDs and transport metadata from this Bot's catalog.
+        for (const model of catalog.models) {
+          delete model.apply_patch_tool_type;
+          model.experimental_supported_tools = [];
+          model.tool_mode = 'direct';
+        }
+        const catalogPath = join(scratch, 'models.json');
+        await writeFile(catalogPath, JSON.stringify(catalog), { mode: 0o600 });
+        signal.throwIfAborted();
+        checkCurrent();
+        client = new CodexAppServerProbe(executable, scratch, env, signal, true, undefined, codexReviewOverrides);
+        await client.initialize(ANALYZER_TIMEOUT_MS);
+        const { config } = await client.request('config/read', { cwd: scratch });
+        // Native config overrides merge by key, so an empty table would leave
+        // configured MCP servers active. Disable each configured server.
+        const mcp_servers = Object.fromEntries(Object.keys(config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]));
+        const started = await client.request('thread/start', {
+          cwd: scratch, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
+          runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], environments: [],
+          dynamicTools: null, baseInstructions: system,
+          ...(launch.model ? { model: launch.model } : {}),
+          config: { ...codexReviewConfig, mcp_servers, model_catalog_json: catalogPath },
+        });
+        if (typeof started?.thread?.id !== 'string' || started.thread.ephemeral !== true) {
+          throw new Error('isolated_cli_no_tool_mode_unverified');
+        }
+        signal.throwIfAborted();
+        checkCurrent();
+        return await client.generateStructuredTurn(started.thread.id,
+          [{ type: 'text', text: input, text_elements: [] }], undefined, undefined, true, 220_000);
+      } finally {
+        client?.forceClose();
+        await rm(scratch, { recursive: true, force: true });
+      }
+    },
+  });
+}
+
 export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
   currentBotCli?: { launch: CurrentBotCliLaunch; checkCurrent: () => void }): AnalyzerProvider {
-  return {
+  return withAnalyzerTimeout({
     async analyze(system, input, signal) {
       currentBotCli?.checkCurrent();
       const launch = currentBotCli?.launch;
@@ -777,7 +911,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
         return parsed.result;
       } finally { await rm(scratch, { recursive: true, force: true }); }
     },
-  };
+  });
 }
 
 export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: string,
@@ -787,16 +921,15 @@ export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: str
   if (config.kind === 'bot-cli') {
     const launch = currentBotCliLaunch(bot, dataDir);
     if (!launch) throw new Error('isolated_cli_unsupported');
-    return isolatedCliAnalyzer(bot, dataDir, {
-      launch,
-      checkCurrent() {
-        const live = currentBot();
-        if (analyzerHasNetworkPolicy(live)) throw new Error('analyzer_network_policy_unsupported');
-        const current = currentBotCliLaunch(live, dataDir);
-        if (!current) throw new Error('isolated_cli_unsupported');
-        if (!isDeepStrictEqual(launch, current)) throw new Error('authority_changed');
-      },
-    });
+    const checkCurrent = () => {
+      const live = currentBot();
+      if (analyzerHasNetworkPolicy(live)) throw new Error('analyzer_network_policy_unsupported');
+      const current = currentBotCliLaunch(live, dataDir);
+      if (!current) throw new Error('isolated_cli_unsupported');
+      if (!isDeepStrictEqual(launch, current)) throw new Error('authority_changed');
+    };
+    return launch.ownCodexEnv ? currentCodexAnalyzer(launch, launch.ownCodexEnv, dataDir, checkCurrent)
+      : isolatedCliAnalyzer(bot, dataDir, { launch, checkCurrent });
   }
   return config.kind === 'openai-compatible' ? httpAnalyzer(config) : isolatedCliAnalyzer(bot, dataDir);
 }

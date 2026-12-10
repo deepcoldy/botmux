@@ -784,6 +784,19 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
   }
 });
 
+it('records and delivers the analyzer timeout code on manual reviews', async () => {
+  const f = fixture();
+  try {
+    f.failAnalysis(new Error('analyzer_timeout'));
+    await claimRun(f.runtime, 'analyzer-timeout');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'analyzer_timeout' });
+    await vi.waitFor(() => expect(f.manualFailureNotices).toEqual([
+      { recipient: owner, error: 'analyzer_timeout', runId: f.store.read().run!.id },
+    ]));
+  } finally { f.dispose(); }
+});
+
 it('notifies the owner for a scheduled current-Bot CLI failure with an isolated recovery cause', async () => {
   const f = fixture();
   try {

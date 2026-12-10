@@ -90,7 +90,11 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
   });
 }
 
-const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
+const failureReasons: Record<string, [zh: string, en: string]> = {
+  analyzer_timeout: [
+    '分析器在 10 分钟内未完成本批复盘（analyzer_timeout）。',
+    'The analyzer did not finish this batch within 10 minutes (analyzer_timeout).',
+  ],
   isolated_cli_unsupported: [
     '这个 Bot 的配置不在隔离模式的支持范围内（比如用了独立 Codex 登录、包装脚本、实例池，或者不是 Linux 上的 Codex / Claude Code）。',
     'This bot\'s setup is outside what isolated mode supports (for example a private Codex login, a wrapper, an instance pool, or not Codex / Claude Code on Linux).'],
@@ -114,7 +118,7 @@ const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
 export function buildOncallImprovementFailureCard(
   error: string, english: boolean, dashboardUrl?: string, mode: 'scheduled' | 'manual' = 'scheduled',
 ): string {
-  const reason = isolatedFailureReasons[error]?.[english ? 1 : 0];
+  const reason = failureReasons[error]?.[english ? 1 : 0];
   const manual = mode === 'manual';
   const body = manual
     ? reason ?? (english ? `The review could not finish (error code: ${error}).` : `本次复盘未能完成（错误码：${error}）。`)

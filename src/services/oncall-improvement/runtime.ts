@@ -21,7 +21,7 @@ import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
-import { analyzeImprovement, analyzerFor, prepareImprovementTargets, supportsCurrentBotCli, type DroppedEdit } from './analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, supportsCurrentBotCli, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
@@ -404,7 +404,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
           respond({ status: 'not_due' }); return;
         }
-        const budget = 150_000 + 90_000 * settings.skillPaths.length;
+        const budget = 150_000 + ANALYZER_TIMEOUT_MS * (settings.skillPaths.length + Number(settings.teamRole));
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const check = await permission(initial, signal);
         if (!check.read) { respond({ status: check.readiness.state }); return; }
@@ -474,7 +474,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
                 }) : analyzer;
               return provider.analyze(system, payload, analysisSignal);
             },
-          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), settings.reviewPrompt);
+          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), {
+            reviewPrompt: settings.reviewPrompt, analyzerKind: settings.analyzer.kind,
+          });
           signal.throwIfAborted();
           store.transaction(state => {
             if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
@@ -511,8 +513,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
             if (state.run.state !== 'failed' || manual) return { value: undefined };
-            // bot-cli runs the same native isolated analyzer and emits the same
-            // isolated_cli_* recovery causes (e.g. an expired native login).
+            // Both CLI modes can emit isolated_cli_* recovery causes.
             const nativeIsolatedAnalyzer = settings.analyzer.kind === 'isolated-cli'
               || settings.analyzer.kind === 'bot-cli';
             if (!nativeIsolatedAnalyzer || !failure.startsWith('isolated_cli_')) {
@@ -848,7 +849,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
     projectSkillSelected = allowedCandidates.some(candidate => candidate.scope === 'project' && draft.skillPaths.includes(candidate.path));
   }
   if (draft?.enabled) {
-    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths));
+    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths), draft.analyzer.kind);
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
@@ -880,7 +881,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
       if (skillPaths.length > 12) throw new Error('invalid_skill_path');
       value = { ...draft, skillPaths };
     }
-    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths));
+    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths), value.analyzer.kind);
     if (value) entry.oncallSelfImprovement = value;
     else delete entry.oncallSelfImprovement;
     return { write: true, result: value };

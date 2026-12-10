@@ -117,6 +117,17 @@ function write(message) {
     coalesceBuffer += line;
     return;
   }
+  if (process.env.FAKE_CODEX_SPLIT_UTF8 && message.method === 'item/completed') {
+    const bytes = Buffer.from(line);
+    const firstMultibyte = bytes.findIndex(byte => byte >= 0xc0);
+    if (firstMultibyte !== -1) {
+      process.stdout.write(bytes.subarray(0, firstMultibyte + 1));
+      // Give the consumer a read boundary without interleaving later events.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+      process.stdout.write(bytes.subarray(firstMultibyte + 1));
+      return;
+    }
+  }
   process.stdout.write(line);
 }
 
