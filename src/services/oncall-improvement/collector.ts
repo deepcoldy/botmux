@@ -104,22 +104,31 @@ interface ChatHistoryInput {
   signal: AbortSignal;
 }
 
-async function* historyMessages(input: ChatHistoryInput, chatId: string, maxPages: number,
-  onTruncation: () => void, thread?: string) {
-  const cursors = new Set<string>();
-  let cursor: string | undefined;
-  for (let page = 0; page < maxPages; page++) {
+interface HistoryItem { item: any; at: number }
+interface HistoryState {
+  cursor?: string;
+  cursors: Set<string>;
+  pages: number;
+  done: boolean;
+}
+function newHistoryState(): HistoryState { return { cursors: new Set<string>(), pages: 0, done: false }; }
+
+async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: number,
+  onTruncation: () => void, takeRead: () => boolean, state: HistoryState, thread?: string): AsyncGenerator<HistoryItem[]> {
+  while (!state.done && state.pages < maxPages) {
     input.signal.throwIfAborted();
+    if (!takeRead()) { onTruncation(); state.done = true; return; }
     const params = new URLSearchParams({ container_id_type: thread ? 'thread' : 'chat',
       container_id: thread ?? chatId, sort_type: 'ByCreateTimeDesc', page_size: '50' });
     if (!thread) {
       params.set('start_time', String(Math.floor(input.from / 1000)));
       params.set('end_time', String(Math.ceil(input.to / 1000)));
     }
-    if (cursor) params.set('page_token', cursor);
+    if (state.cursor) params.set('page_token', state.cursor);
     const response = await input.read('messages', params);
     input.signal.throwIfAborted();
     if (response.code !== 0 || !Array.isArray(response.data?.items)) throw new Error('history_unavailable');
+    const items: HistoryItem[] = [];
     let passedWindow = false;
     for (const raw of response.data.items) {
       if (!raw || (raw.chat_id != null && raw.chat_id !== chatId) || !messageId.test(raw.message_id ?? '')) continue;
@@ -127,14 +136,27 @@ async function* historyMessages(input: ChatHistoryInput, chatId: string, maxPage
       if (!Number.isSafeInteger(at)) continue;
       if (at < input.from) { passedWindow = true; continue; }
       if (at > input.to) continue;
-      yield { item: raw, at };
+      items.push({ item: raw, at });
     }
-    if (passedWindow || response.data.has_more === false) return;
-    cursor = response.data.page_token;
-    if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) throw new Error('history_pagination_invalid');
-    cursors.add(cursor);
+    if (passedWindow || response.data.has_more === false) state.done = true;
+    else {
+      const cursor = response.data.page_token;
+      if (typeof cursor !== 'string' || !cursor || state.cursors.has(cursor)) throw new Error('history_pagination_invalid');
+      state.cursor = cursor;
+      state.cursors.add(cursor);
+    }
+    state.pages++;
+    yield items;
   }
-  onTruncation();
+}
+
+async function* historyMessages(input: ChatHistoryInput, chatId: string, maxPages: number,
+  onTruncation: () => void, takeRead: () => boolean, thread?: string) {
+  const state = newHistoryState();
+  for await (const items of historyPages(input, chatId, maxPages, onTruncation, takeRead, state, thread)) {
+    for (const item of items) yield item;
+  }
+  if (state.pages >= maxPages && !state.done) onTruncation();
 }
 
 interface DirectoryEntry {
@@ -169,9 +191,11 @@ type ChatReadInput = ChatHistoryInput & { protection: Pick<ProtectedResultStore,
 const threadScanLimit = 8;
 
 async function includeOlderThreads(input: ChatReadInput, chatId: string, roots: readonly string[],
-  threads: Set<string>, gap: (reason: string) => void, onTruncation: () => void, onRoot?: (item: any) => void) {
+  threads: Set<string>, gap: (reason: string) => void, onTruncation: () => void,
+  takeRead: () => boolean, onRoot?: (item: any) => void) {
   for (const root of roots) {
     if (threads.size >= threadScanLimit) { onTruncation(); break; }
+    if (!takeRead()) { onTruncation(); break; }
     try {
       const detail = await input.read('message', new URLSearchParams({ message_id: root }));
       const item = detail?.code === 0 && Array.isArray(detail.data?.items)
@@ -191,7 +215,16 @@ async function includeOlderThreads(input: ChatReadInput, chatId: string, roots: 
 
 async function summarizeChat(input: ChatReadInput & { appId: string; botOpenId?: string },
   chatId: string, name: string | undefined, roots: readonly string[],
-  gap: (reason: string) => void, onTruncation: () => void): Promise<DirectoryEntry | undefined> {
+  gap: (reason: string) => void, onTruncation: () => void, takeDirectoryRead: () => boolean): Promise<DirectoryEntry | undefined> {
+  // Directory construction needs only a representative sample, not a second
+  // full-history scan. This local cap also covers thread-root detail requests.
+  let directoryReadsLeft = 3;
+  const takeRead = () => {
+    if (directoryReadsLeft <= 0) { onTruncation(); return false; }
+    if (!takeDirectoryRead()) return false;
+    directoryReadsLeft--;
+    return true;
+  };
   const seen = new Set<string>();
   const botMessages = new Set<string>();
   const replies = new Map<string, number>();
@@ -222,16 +255,16 @@ async function summarizeChat(input: ChatReadInput & { appId: string; botOpenId?:
       if (text) samples.push(text);
     }
   }
-  for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation)) {
+  for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation, takeRead)) {
     if (threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
     sample(item);
   }
-  const threadIds = await includeOlderThreads(input, chatId, roots, threads, gap, onTruncation, root => {
+  const threadIds = await includeOlderThreads(input, chatId, roots, threads, gap, onTruncation, takeRead, root => {
     if (isBotMessage(root)) botMessages.add(root.message_id);
   });
   for (const thread of threadIds) {
     try {
-      for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation, thread)) {
+      for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation, takeRead, thread)) {
         sample(item);
       }
     } catch {
@@ -313,6 +346,22 @@ export async function collectImprovementEvidence(input: {
       coverage.chatsSkipped.push({ chatId, reason });
     }
   }
+  // Bound total Lark history work, not just model-input bytes or in-flight calls.
+  // Bound groups keep priority for anchor pages. Expansion may use up to 24 of
+  // the remaining slots, so bound + selected anchors always fit the shared cap.
+  const readBudget = 512;
+  const selectionLimit = Math.max(0, Math.min(24, readBudget - chats.size));
+  let readsLeft = readBudget;
+  const reservedAnchorReads = Math.min(chats.size, readBudget) + (candidates.length ? selectionLimit : 0);
+  const takeRead = () => {
+    if (readsLeft <= 0) { markTruncated(); return false; }
+    readsLeft--;
+    return true;
+  };
+  const takeDirectoryRead = () => {
+    if (readsLeft <= reservedAnchorReads) { markTruncated(); return false; }
+    return takeRead();
+  };
   if (candidates.length) {
     // Limit in-flight Lark requests, not the number of groups in the directory.
     const directory = new Array<DirectoryEntry | undefined>(candidates.length);
@@ -323,7 +372,7 @@ export async function collectImprovementEvidence(input: {
         const { chatId, name } = candidates[index]!;
         try {
           directory[index] = await summarizeChat(input, chatId, name, oldRoots.get(chatId) ?? [],
-            reason => gap(chatId, reason), markTruncated);
+            reason => gap(chatId, reason), markTruncated, takeDirectoryRead);
         } catch {
           input.signal.throwIfAborted();
           gap(chatId, 'history_unavailable');
@@ -340,6 +389,7 @@ export async function collectImprovementEvidence(input: {
       if (!picked) gap('', 'expansion_selection_unavailable');
       for (const chatId of picked ?? []) {
         if (typeof chatId !== 'string' || !shown.has(chatId) || chats.has(chatId)) continue;
+        if (selection.selected >= selectionLimit) { markTruncated(); continue; }
         chats.set(chatId, 'expansion');
         selection.selected++;
       }
@@ -376,26 +426,55 @@ export async function collectImprovementEvidence(input: {
     return groupsWithEvidence.has(chatId) && anchorBytes + otherBytes + minBytes > budget;
   }
 
-  async function scan(chatId: string, source: ChatSource, thread?: string): Promise<string[]> {
-    const threads = new Set<string>();
-    for await (const { item: raw, at } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, markTruncated, thread)) {
-      const item = input.protection.redactMessage(raw, chatId);
-      if (!item) continue;
-      if (!thread && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
-      add({ source, at, chatId, messageId: item.message_id, ...(threadId.test(item.thread_id ?? thread ?? '') ? { threadId: item.thread_id ?? thread } : {}) },
-        `message:${chatId}:${item.message_id}`, messageText(item));
-      if (groupBudgetSpent(chatId, source)) { markTruncated(); break; }
+  interface ChatScan { history: HistoryState; threads: Set<string> }
+  async function scan(chatId: string, source: ChatSource, thread?: string,
+    scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() }, maxPages = IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT) {
+    const { history, threads } = scanState;
+    let read = false;
+    const takeScanRead = () => {
+      if (!takeRead()) return false;
+      read = true;
+      return true;
+    };
+    for await (const items of historyPages(input, chatId, maxPages, markTruncated, takeScanRead, history, thread)) {
+      for (const { item: raw, at } of items) {
+        const item = input.protection.redactMessage(raw, chatId);
+        if (!item) continue;
+        if (!thread && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
+        add({ source, at, chatId, messageId: item.message_id, ...(threadId.test(item.thread_id ?? thread ?? '') ? { threadId: item.thread_id ?? thread } : {}) },
+          `message:${chatId}:${item.message_id}`, messageText(item));
+        if (groupBudgetSpent(chatId, source)) { markTruncated(); history.done = true; break; }
+      }
     }
-    return [...threads];
+    if (maxPages === IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT
+      && history.pages >= maxPages && !history.done) { markTruncated(); history.done = true; }
+    return { read };
   }
+
+  // Anchor every bound/selected group before any one group consumes detail pages.
+  const mainScans = new Map<string, { scan: ChatScan; source: ChatSource; read: boolean }>();
   for (const [chatId, source] of chats) {
     input.signal.throwIfAborted();
+    const scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() };
     try {
-      const threads = new Set(await scan(chatId, source));
-      coverage.chatsRead++;
+      const scanned = await scan(chatId, source, undefined, scanState, 1);
+      mainScans.set(chatId, { scan: scanState, source, read: scanned.read });
+      if (scanned.read) coverage.chatsRead++;
+    } catch {
+      input.signal.throwIfAborted();
+      mainScans.set(chatId, { scan: scanState, source, read: false });
+      gap(chatId, 'history_unavailable');
+    }
+  }
+  for (const [chatId, current] of mainScans) {
+    if (!current.read) continue;
+    input.signal.throwIfAborted();
+    const { scan: scanState, source } = current;
+    try {
+      if (!groupBudgetSpent(chatId, source)) await scan(chatId, source, undefined, scanState);
       if (groupBudgetSpent(chatId, source)) continue;
-      const threadIds = await includeOlderThreads(input, chatId, oldRoots.get(chatId) ?? [], threads,
-        reason => gap(chatId, reason), markTruncated);
+      const threadIds = await includeOlderThreads(input, chatId, oldRoots.get(chatId) ?? [], scanState.threads,
+        reason => gap(chatId, reason), markTruncated, takeRead);
       for (const thread of threadIds) {
         if (groupBudgetSpent(chatId, source)) break;
         try { await scan(chatId, source, thread); }

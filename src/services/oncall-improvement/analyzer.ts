@@ -917,6 +917,7 @@ function currentCodexAnalyzer(launch: CurrentBotCliLaunch, env: NodeJS.ProcessEn
           config: { ...codexReviewConfig, mcp_servers, model_catalog_json: catalogPath },
         });
         if (typeof started?.thread?.id !== 'string' || started.thread.ephemeral !== true
+          || (launch.model !== undefined && started.model !== launch.model)
           || !Array.isArray(started.instructionSources) || started.instructionSources.length !== 0
           || !Array.isArray(started.runtimeWorkspaceRoots) || started.runtimeWorkspaceRoots.length !== 0) {
           throw new Error('isolated_cli_no_tool_mode_unverified');

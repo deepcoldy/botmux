@@ -16,7 +16,7 @@ it.skipIf(!nativeCodex || process.platform !== 'linux' || !systemBwrapPath()).ea
   { authMode: 'isolated', sandbox: 'off', swap: true },
 ] as const)(
   'keeps the Bot model route and confines native startup (%o)', async ({ authMode, sandbox, swap }) => {
-    const root = mkdtempSync(join(tmpdir(), 'oncall-own-codex-'));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-own-codex-')));
     const appId = 'cli_own';
     const dataDir = join(root, 'state', 'data');
     const pinned = authMode === 'isolated' || sandbox === 'oncall';
@@ -84,7 +84,7 @@ printf %s synthetic-bot-credential
       const bot = {
         cliId: 'codex', cliPathOverride: wrapper, model: 'gpt-5.5', larkAppId: appId, larkAppSecret: 'fixture',
         codexAuthSync: authMode, sandbox,
-        sandboxPaths: { readOnly: [launch, dirname(dirname(nativeCodex!))] },
+        sandboxPaths: { readOnly: [launch, dirname(dirname(native))] },
         env: { http_proxy: 'http://127.0.0.1:1', no_proxy: '127.0.0.1' },
       } as BotConfig;
       vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'global.json'));

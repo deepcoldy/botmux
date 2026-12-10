@@ -400,7 +400,10 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
         });
       });
       const result = analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal);
-      const assertion = expect(result).rejects.toThrow('analyzer_timeout');
+      const assertion = result.then(
+        () => { throw new Error('expected analyzer_timeout'); },
+        error => { expect(error).toBeInstanceOf(Error); expect(error.message).toBe('analyzer_timeout'); },
+      );
       await launched;
       await vi.advanceTimersByTimeAsync(120_000);
       expect(abortSignal.aborted).toBe(false);

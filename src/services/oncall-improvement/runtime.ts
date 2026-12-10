@@ -120,7 +120,12 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
       return checked('temporarily_unavailable');
     }
   }
+  let historyProbes = 0;
   for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, () => { transient = true; })) {
+    // Directory construction may see more than the historical 24-chat budget;
+    // readiness keeps its own bounded admission work instead.
+    if (historyProbes >= 24) break;
+    historyProbes++;
     try {
       const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
       if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');

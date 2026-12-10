@@ -2,6 +2,7 @@ import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { compileToBwrap, baselineDeniedHostPaths, mergeFsRules, type FsRule } from '../../adapters/cli/fs-policy.js';
+import { buildCliExecutableReadCarveOuts } from '../../adapters/cli/read-isolation.js';
 
 function canonical(path: string): string {
   try { return realpathSync(path); } catch { return path; }
@@ -47,11 +48,27 @@ export async function codexReviewSandboxArgs(input: {
     add(path, 'readOnly', 'user');
   }
   add(input.executable, 'readOnly', 'internal');
+  const executableCarveOuts = buildCliExecutableReadCarveOuts({
+    homeDir: home, cliId: 'codex', resolvedBin: input.executable,
+  }).map(canonical);
+  // Rebinding a package tree after the profile copy is safe only while the
+  // profile is its ancestor. A profile inside that tree would expose host files
+  // instead of the sanitized copy when the executable grant is re-applied.
+  if (executableCarveOuts.some(root => within(profile, root))) throw new Error('isolated_cli_unsupported');
+  for (const path of executableCarveOuts) add(path, 'readOnly', 'internal');
   add(work, 'readWrite', 'internal');
   if (catalog) add(catalog, 'readOnly', 'internal');
   for (const raw of input.paths?.deny ?? []) {
     const expanded = raw.replace(/^~(?=\/|$)/, home);
-    if (isAbsolute(expanded)) add(canonical(expanded), 'deny', 'mandatory');
+    if (!isAbsolute(expanded)) continue;
+    const path = canonical(resolve(expanded));
+    // The late executable bind can pierce the fresh-root baseline, but explicit
+    // deny rules are not safely composable here: reject every ancestor/descendant
+    // overlap instead of letting mount order decide which secret becomes visible.
+    if (executableCarveOuts.some(root => within(path, root) || within(root, path))) {
+      throw new Error('isolated_cli_unsupported');
+    }
+    add(path, 'deny', 'mandatory');
   }
   const emptyDir = join(input.scratch, 'empty');
   const emptiesDir = join(input.scratch, 'masks');
@@ -64,5 +81,8 @@ export async function codexReviewSandboxArgs(input: {
   }
   return [...spec.args, '--bind', profileCopy, profile,
     '--ro-bind-try', join(profileCopy, 'config.toml'), join(profile, 'config.toml'),
+    // scratch profiles can be ~/.codex itself; re-apply the package-only grant
+    // after the profile copy so it cannot hide the standalone executable tree.
+    ...executableCarveOuts.flatMap(path => ['--ro-bind', path, path]),
     '--setenv', 'TMPDIR', '/tmp', '--'];
 }

@@ -683,7 +683,11 @@ describe('Oncall analyzer boundary', () => {
       model: 'fixture' }, {}, request);
     vi.useFakeTimers();
     try {
-      const assertion = expect(analyzer.analyze('Review', '{}', signal)).rejects.toThrow('analyzer_timeout');
+      const result = analyzer.analyze('Review', '{}', signal);
+      const assertion = result.then(
+        () => { throw new Error('expected analyzer_timeout'); },
+        error => { expect(error).toBeInstanceOf(Error); expect(error.message).toBe('analyzer_timeout'); },
+      );
       await vi.advanceTimersByTimeAsync(120_000);
       expect(requestSignal.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(ANALYZER_TIMEOUT_MS - 120_000);

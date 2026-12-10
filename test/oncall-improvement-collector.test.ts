@@ -269,3 +269,95 @@ it('excludes local transcripts of unselected groups as well as their full chat h
     selectExpansionChats: async () => ['oc_selected'] });
   expect(conversation.mock.calls.map(([session]) => session.chatId)).toEqual(['oc_bound', 'oc_selected']);
 });
+
+it('caps unique model-selected expansion groups and marks the omitted suffix', async () => {
+  const candidates = Array.from({ length: 30 }, (_, index) => `oc_group_${index}`);
+  const reads = new Map<string, number>();
+  const read: ReadLark = async (resource, params) => {
+    if (resource === 'chats') return page(candidates.map(chat_id => ({ chat_id })));
+    const chatId = params.get('container_id')!;
+    reads.set(chatId, (reads.get(chatId) ?? 0) + 1);
+    return page([message(chatId, `om_${chatId}`, `Feedback from ${chatId}`)]);
+  };
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, expansion: all, read,
+    selectExpansionChats: async () => [...candidates, ...candidates.slice(0, 5)] });
+  expect(coverage.expansionDirectory).toEqual({ active: 30, shown: 30, selected: 24 });
+  expect(coverage.chatsRead).toBe(24);
+  expect([...reads.values()].filter(count => count === 2)).toHaveLength(24);
+  expect(evidence.filter(entry => entry.source === 'expansion')).toHaveLength(24);
+  expect(coverage.truncated).toBe(true);
+});
+
+it('uses only three reads per group while constructing an endlessly paged directory', async () => {
+  let reads = 0;
+  const read: ReadLark = async (resource) => {
+    if (resource === 'chats') return page([{ chat_id: 'oc_candidate' }]);
+    const current = reads++;
+    return page(Array.from({ length: 50 }, (_, index) => message('oc_candidate', `om_${current * 50 + index}`, 'Directory sample')), String(current));
+  };
+  const { coverage } = await collectImprovementEvidence({ ...input, expansion: all, read,
+    selectExpansionChats: async () => [] });
+  expect(reads).toBe(3);
+  expect(coverage.expansionDirectory).toEqual({ active: 1, shown: 1, selected: 0 });
+  expect(coverage.truncated).toBe(true);
+});
+
+it('shares a bounded history-read budget and preserves bound-group anchors under a large directory', async () => {
+  const bound = Array.from({ length: 26 }, (_, index) => `oc_bound_${index}`);
+  const candidates = Array.from({ length: 600 }, (_, index) => `oc_group_${index}`);
+  let historyReads = 0;
+  const boundReads = new Map<string, number>();
+  const read: ReadLark = async (resource, params) => {
+    if (resource === 'chats') return page(candidates.map(chat_id => ({ chat_id })));
+    historyReads++;
+    const chatId = params.get('container_id')!;
+    const current = (boundReads.get(chatId) ?? 0) + 1;
+    boundReads.set(chatId, current);
+    if (chatId === bound[0]) {
+      return page(Array.from({ length: 50 }, (_, index) => message(chatId, `om_${current}_${index}`, 'Multi-page bound evidence')), String(current));
+    }
+    return page([message(chatId, `om_${chatId}`, `Feedback from ${chatId}`)]);
+  };
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, groups: bound, expansion: all, read,
+    selectExpansionChats: async () => [] });
+  expect(historyReads).toBeLessThan(candidates.length);
+  expect(coverage.chatsRead).toBe(bound.length);
+  expect(boundReads.get(bound[0]!)).toBeGreaterThan(1);
+  expect(bound.every(chatId => (boundReads.get(chatId) ?? 0) > 0)).toBe(true);
+  expect(new Set(evidence.filter(entry => entry.source === 'oncall').map(entry => entry.chatId)).size).toBe(bound.length);
+  expect(coverage.truncated).toBe(true);
+});
+
+it('fits 26 bound and 24 selected anchors before spending any detail reads', async () => {
+  const bound = Array.from({ length: 26 }, (_, index) => `oc_bound_${index}`);
+  const candidates = Array.from({ length: 600 }, (_, index) => `oc_group_${index}`);
+  const read: ReadLark = async (resource, params) => {
+    if (resource === 'chats') return page(candidates.map(chat_id => ({ chat_id })));
+    const chatId = params.get('container_id')!;
+    return page([message(chatId, `om_${chatId}`, 'Anchor evidence')]);
+  };
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, groups: bound, expansion: all, read,
+    selectExpansionChats: async payload => JSON.parse(payload).chats.slice(0, 24).map((chat: { chatId: string }) => chat.chatId) });
+  expect(coverage.chatsRead).toBe(50);
+  expect(coverage.expansionDirectory?.selected).toBe(24);
+  expect(new Set(evidence.filter(entry => entry.source === 'oncall').map(entry => entry.chatId)).size).toBe(26);
+  expect(new Set(evidence.filter(entry => entry.source === 'expansion').map(entry => entry.chatId)).size).toBe(24);
+});
+
+it('reserves actual evidence reads for selected groups when no bound group exists', async () => {
+  const candidates = Array.from({ length: 600 }, (_, index) => `oc_group_${index}`);
+  const reads = new Map<string, number>();
+  const read: ReadLark = async (resource, params) => {
+    if (resource === 'chats') return page(candidates.map(chat_id => ({ chat_id })));
+    const chatId = params.get('container_id')!;
+    reads.set(chatId, (reads.get(chatId) ?? 0) + 1);
+    return page([message(chatId, `om_${chatId}`, `Selected evidence ${chatId}`)]);
+  };
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, expansion: all, read,
+    selectExpansionChats: async payload => JSON.parse(payload).chats.slice(0, 24).map((chat: { chatId: string }) => chat.chatId) });
+  expect(coverage.expansionDirectory?.selected).toBe(24);
+  expect(evidence.filter(entry => entry.source === 'expansion')).toHaveLength(24);
+  expect([...reads.values()].filter(count => count >= 2)).toHaveLength(24);
+  expect(coverage.chatsRead).toBe(24);
+  expect(coverage.truncated).toBe(true);
+});
