@@ -41,19 +41,10 @@ function trimExternalUrlSuffix(candidate: string): string {
   let end = candidate.length;
   while (end > 0) {
     const last = candidate[end - 1]!;
-    // 强调标记（** / __）贴在右括号或尾随标点之外时属于 Markdown 语法，
-    // 先剥掉这层标记再走括号配对；标记前是普通字符（如 ?wild=**）时保留。
-    if (last === '*' || last === '_') {
-      let runStart = end - 1;
-      while (runStart > 0 && (candidate[runStart - 1] === '*' || candidate[runStart - 1] === '_')) runStart -= 1;
-      const beforeRun = candidate[runStart - 1];
-      if (beforeRun !== undefined
-        && (CLOSING_TO_OPENING.has(beforeRun) || TRAILING_EXTERNAL_PUNCTUATION_RE.test(beforeRun))) {
-        end = runStart;
-        continue;
-      }
-      break;
-    }
+    // Do not strip '*'/'_' here: whether a trailing run is Markdown emphasis is
+    // only knowable from the parsed delimiters. A heuristic removed a legitimate
+    // bare-URL suffix such as '.../a(b)_'. Wrapped links get an exact destination
+    // end from the precise parser and never reach this trim.
     const opening = CLOSING_TO_OPENING.get(last);
     if (opening) {
       if ((counts[last] ?? 0) > (counts[opening] ?? 0)) {

@@ -192,14 +192,31 @@ describe('extractHttpUrlSpans', () => {
       expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/zzz']);
     });
 
-    it('trims a long unmatched paren run followed by bold markers in linear time', () => {
-      // The emphasis strip unlocked an O(n^2) recount loop over a long run of
-      // unmatched ')' before the suffix trim was made linear.
-      const source = 'see https://example.test/' + ')'.repeat(40_000) + '** tail';
+    it('trims a long unmatched paren run in linear time', () => {
+      // The O(n) balance trim must stay fast over a long run of unmatched ')'.
+      const source = 'see https://example.test/' + ')'.repeat(40_000);
       const started = Date.now();
       const spans = extractHttpUrlSpans(source);
       expect(Date.now() - started).toBeLessThan(1000);
       expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/']);
+    });
+
+    it('keeps a legitimate trailing underscore on a bare URL (no emphasis guess)', () => {
+      // Regression (round-7 P2-3): a heuristic '_' strip removed the final '_'
+      // from 'https://example.test/a(b)_' even though no emphasis opener exists.
+      expect(extractHttpUrlSpans('see https://example.test/a(b)_ tail').map((s) => s.originalUrl))
+        .toEqual(['https://example.test/a(b)_']);
+      expect(extractHttpUrlSpans('https://example.test/a(b)_').map((s) => s.originalUrl))
+        .toEqual(['https://example.test/a(b)_']);
+    });
+
+    it('does not heuristically strip an ambiguous trailing emphasis run', () => {
+      // '*'/'_' suffixes are ambiguous URL bytes vs Markdown emphasis; the
+      // precise parser owns real emphasis boundaries. A bare URL ending in '_'
+      // is preserved (covered above); a trailing '**' is likewise left intact
+      // rather than guessed away.
+      expect(extractHttpUrlSpans('https://example.test/p?x=**').map((s) => s.originalUrl))
+        .toEqual(['https://example.test/p?x=**']);
     });
 
     it('still extracts bare URLs around a bracket run in generic mode', () => {
