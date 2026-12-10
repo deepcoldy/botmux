@@ -992,8 +992,12 @@ export const messages: Record<string, string> = {
   // dashboard 建会话 / webhook 外部事件三条路复用）。
   'worktree.auto_creating': '🌿 正在为本会话创建独立 worktree（含 git fetch，可能需要几秒）…',
   'worktree.auto_created': '🌿 已为本会话自动创建独立 worktree：`{path}`\n分支 `{branch}`，基于 `{base}`。原默认目录不受影响。',
+  // #4961：hideLocalAddresses 开启且面向群聊/非管理员会话时使用——只给分支与基线，不带任何宿主绝对路径。
+  'worktree.auto_created_safe': '🌿 已为本会话自动创建独立 worktree\n分支 `{branch}`，基于 `{base}`。原默认目录不受影响。',
   'worktree.auto_fallback': '⚠️ 无法在默认目录 `{dir}` 创建 worktree（{error}），已回退到直接在默认目录启动会话。',
+  'worktree.auto_fallback_safe': '⚠️ 无法在默认目录创建 worktree（{error}），已回退到直接在默认目录启动会话。',
   'worktree.auto_fail_closed': '⛔ 文件沙盒已开启，但默认目录 `{dir}` 无法创建独立 worktree（{error}）。为避免 Agent 写入污染真实目录，本次会话未启动。请将默认目录配置为 git 仓库后重新发起，或使用 /repo 手动选择工作目录。',
+  'worktree.auto_fail_closed_safe': '⛔ 文件沙盒已开启，但无法为默认目录创建独立 worktree（{error}）。为避免 Agent 写入污染真实目录，本次会话未启动。请将默认目录配置为 git 仓库后重新发起，或使用 /repo 手动选择工作目录。',
   'worktree.err_not_git': '默认目录不是 git 仓库（或暂时无法确认）',
   'cmd.skip.opened': '▶️ 已直接开启会话（工作目录：{cwd}）',
   'cmd.status.running': '运行中',
@@ -1374,6 +1378,7 @@ export const messages: Record<string, string> = {
   'card.config.sec.runtime': '🧠 运行',
   'card.config.sec.card': '🎴 卡片行为',
   'card.config.sec.autostart': '🚀 主动开工',
+  'card.config.sec.worktree': '🌿 工作区 / Worktree',
   'card.config.sec.security': '🔒 安全 / 授权',
   'card.config.quota_off': '默认：授权卡 3 条 / Oncall 不限额',
   'card.config.quota_value': '当前：授权卡每人 {quota} 条（Oncall 不限额）',
@@ -1413,6 +1418,7 @@ export const messages: Record<string, string> = {
   'config.label.foldBackgroundUpdates': '折叠后台等待进展',
   'config.label.autoStartOnGroupJoin': '进群即开工',
   'config.label.autoStartOnNewTopic': '新话题即开工',
+  'config.label.defaultWorkingDirAutoWorktreeNotify': '自动 worktree 进度提示',
   'config.label.chatManagerEnabled': '群负责人（默认接待者）',
   'config.label.disableCliBypass': '关绕过·更安全',
   'config.label.restrictGrantCommands': '被授权人仅对话',

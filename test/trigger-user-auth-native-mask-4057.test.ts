@@ -4,6 +4,7 @@
  * SSO/JWT files stay fail-closed behind a data-root ceiling; only exact native
  * Meego paths are carved out. Meego-only governance uses per-file/dir masks.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import {
@@ -428,7 +429,7 @@ describe('scratch + macOS profile channels', () => {
 describe('real wrapper + bwrap: partial capabilities preserve native state only', () => {
   it.each(['meego', 'bytecloud'] as const)('%s governed: native sibling reads host state while governed secrets stay BLOCKED', (governed) => {
     if (process.platform !== 'linux') return;
-    const probe = spawnSync('bwrap', ['--unshare-user', '--ro-bind', '/', '/', '/bin/true'], { stdio: 'ignore' });
+    const probe = spawnSync(hostBwrap(), ['--unshare-user', '--ro-bind', '/', '/', '/bin/true'], { stdio: 'ignore' });
     if (probe.status !== 0) return;
 
     const home = join(root, `${governed}-home`);
@@ -507,7 +508,7 @@ printf 'MG_STORE='; read_host "$HOME/.meegle/credentials.enc"; printf '\\n'
         if (!lstatSync(rule.path).isDirectory()) filePaths.add(rule.path);
       } catch { /* absent paths are directory-shaped masks */ }
     }
-    const compiled = compileToBwrap(policy, { symlinks, emptyDir, emptiesDir, chdir: home, filePaths });
+    const compiled = compileHostBwrap(policy, { symlinks, emptyDir, emptiesDir, chdir: home, filePaths });
     for (const file of compiled.emptyFiles) writeFileSync(file.path, '', { mode: 0o000 });
     for (const m of compiled.maskMounts) {
       if (!existsSync(m.path)) {
@@ -518,14 +519,14 @@ printf 'MG_STORE='; read_host "$HOME/.meegle/credentials.enc"; printf '\\n'
     // A host-side login can create a NEW host-suffixed JWT after policy
     // compilation. Native ByteCloud must see it; governed ByteCloud must not.
     writeFileSync(join(hostData, 'jwt.later.example.com.json'), 'HOST_BC_LATE_JWT');
-    const inside = spawnSync('bwrap', [
+    const inside = spawnSync(...hostBwrapLaunch([
       ...compiled.args,
       '--setenv', 'HOME', home,
       '--setenv', 'PATH', env.PATH!,
       '--setenv', 'SESSION_DATA_DIR', env.SESSION_DATA_DIR!,
       '--setenv', 'BOTMUX_SESSION_ID', sessionId,
       '--', wrapper, ...args,
-    ], { env, encoding: 'utf8' });
+    ]), { env, encoding: 'utf8' });
     expect(inside.status, `${inside.stderr}\n${compiled.args.join(' ')}`).toBe(0);
     expect(inside.stdout).toContain(`ARGS=${args.join(' ')}`);
     const expected: Record<string, string> = governed === 'meego'

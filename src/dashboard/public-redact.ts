@@ -374,13 +374,14 @@ export function redactSessionEventForPublic(type: string, body: unknown): unknow
 }
 
 /** 匿名只读面板不展示外部 Codex 活动、目标 Bot 或投递运行态,也不展示过载
- *  告警的目标 Bot / 收件人提示、机器人调度授权（群、控制管理员身份）与任务分配策略。 */
+ *  告警与 bugfix-bot 的目标 Bot / 收件人提示、机器人调度授权（群、控制管理员身份）与任务分配策略。 */
 export function redactSettingsForPublic(settings: unknown): unknown {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
   const source = settings as Record<string, unknown>;
   // httpProxy may embed `user:pass@` credentials.
   const {
     codexNotifier: _privateNotifier, hostOverloadAlert: _privateOverload, httpProxy: _privateProxy,
+    bugfixBot: _privateBugfixBot,
     larkOpenApiBaseUrls: _privateOpenApiBaseUrls,
     scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting,
     // Per-initiator execution limits contain app-scoped user/bot identities.

@@ -1,8 +1,9 @@
 /**
  * Trust between the WeCom connections of one host: the same rule as the Feishu
  * 「信任同一 owner 的同机 Bot」. It is used for, and only for, starting a new
- * session in a peer's directory (`directory`) and the quota-limit hand-over
- * (`fallback`, then its `result` / `interrupt`); it carries no permission.
+ * session in a peer's directory (`directory`), the quota-limit hand-over
+ * (`fallback`, then its `result` / `interrupt`) and handing a group reply that
+ * mentions a peer over to it (`mention`); it carries no permission.
  *
  * Both ends judge with the same pure function at every step: the source before
  * it sends a request (standing in the target's place, with the target's
@@ -20,7 +21,7 @@ import { readFileSync } from 'node:fs';
 import { parseWecomConfig, type WecomConfig } from './config.js';
 import { readWecomConfigPaths, wecomConfigId, wecomRoot } from './discovery.js';
 
-export type WecomPeerOperation = 'directory' | 'fallback' | 'result' | 'interrupt';
+export type WecomPeerOperation = 'directory' | 'fallback' | 'result' | 'interrupt' | 'mention';
 
 /** What one connection contributes to the rule (allowed users after parseWecomConfig). */
 export interface WecomPeerSide {
@@ -30,6 +31,8 @@ export interface WecomPeerSide {
   trustSameOwnerBots?: boolean;
   /** Unset = on. */
   botToBotSameDir?: boolean;
+  /** Explicitly on only; unset = off (group bot-to-bot mentions are opt-in). */
+  botToBotMention?: boolean;
 }
 
 /**
@@ -41,7 +44,9 @@ export interface WecomPeerSide {
  *  3. both have allowed users, and every allowed user of the source is an
  *     allowed (and not blocked) user of the target — one user the target does
  *     not know is enough to refuse;
- *  4. for `directory`, the target has not switched botToBotSameDir off.
+ *  4. for `directory`, the target has not switched botToBotSameDir off;
+ *  5. for `mention`, both sides have explicitly switched botToBotMention on
+ *     (unset means off: the feature makes another bot speak in a group).
  * The requesting user's own access on the target (denied users, quota) is
  * checked by the target separately.
  */
@@ -59,7 +64,9 @@ export function wecomPeerAccepts(input: {
   return source.allowedUsers.length > 0
     && known.size > 0
     && source.allowedUsers.every(user => known.has(user))
-    && (input.operation !== 'directory' || target.botToBotSameDir !== false);
+    && (input.operation !== 'directory' || target.botToBotSameDir !== false)
+    && (input.operation !== 'mention'
+      || (target.botToBotMention === true && source.botToBotMention === true));
 }
 
 export function wecomPeerSide(config: WecomConfig): WecomPeerSide {
@@ -68,6 +75,7 @@ export function wecomPeerSide(config: WecomConfig): WecomPeerSide {
     blockedUsers: config.blockedUsers,
     trustSameOwnerBots: config.native?.trustSameOwnerBots,
     botToBotSameDir: config.native?.botToBotSameDir,
+    botToBotMention: config.native?.botToBotMention,
   };
 }
 

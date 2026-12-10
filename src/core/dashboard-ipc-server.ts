@@ -9558,6 +9558,41 @@ function findHeadlessRecordForThisDaemon(idOrSessionId: string): HeadlessSession
   return record;
 }
 
+// bugfix-bot: the supervisor probes liveness (any HTTP answer proves the event
+// loop turns) and hands grouped incidents to the selected bot's daemon. Same
+// signed host-only boundary as headless invocations; the handler DMs only the
+// bot owner and runs diagnosis through a separate core-only bot, so this
+// bot's own turn admission is never consumed.
+let bugfixIncidentHandler: import('../services/bugfix-bot/daemon-handler.js').BugfixIncidentHandler | null = null;
+async function getBugfixIncidentHandler() {
+  if (bugfixIncidentHandler) return bugfixIncidentHandler;
+  const { BugfixIncidentHandler } = await import('../services/bugfix-bot/daemon-handler.js');
+  const { ipcInvocationBackend } = await import('../services/model-proxy/backend.js');
+  bugfixIncidentHandler = new BugfixIncidentHandler({
+    selfAppId: () => cachedLarkAppId ?? undefined,
+    readConfig: () => readGlobalConfig().bugfixBot,
+    ownerOpenId: appId => getOwnerOpenId(appId),
+    sendDm: async (appId, openId, text, uuid) => { await sendUserMessage(appId, openId, text, 'text', uuid); },
+    invocationBackend: botAppId => ipcInvocationBackend(botAppId, config.session.dataDir),
+    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    log: message => logger.info(message),
+  });
+  return bugfixIncidentHandler;
+}
+ipcRoute('GET', '/api/bugfix/ping', async (req, res) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+  return jsonRes(res, 200, { ok: true, larkAppId: cachedLarkAppId ?? null });
+});
+ipcRoute('POST', '/api/bugfix/incidents', async (req, res) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+  if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'bot_not_found' });
+  let body: unknown;
+  try { body = await readJsonBody(req, 64 * 1024); } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_json' }); }
+  const handler = await getBugfixIncidentHandler();
+  const result = await handler.accept(body);
+  return jsonRes(res, result.status, result.body);
+});
+
 // Uses the same signed host-CLI IPC boundary and bot admission gate as headless.
 ipcRoute('GET', '/api/headless/invocations/capabilities', async (req, res) => {
   if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });

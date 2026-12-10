@@ -7,13 +7,15 @@
  * prepareDirectSandbox. The pure mount-plan logic lives in fs-policy.ts and is
  * covered by fs-policy.test.ts.
  */
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdtempSync, existsSync, writeFileSync, readFileSync, symlinkSync, realpathSync, mkdirSync, rmSync, statSync, lstatSync, chmodSync, utimesSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { once } from 'node:events';
 import { bwrapLarkCliDataDirArgs, buildCredentialOnlySandboxArgs, buildRelayHostArgs, buildRelayHostEnv, validateRelayRequest, materializeOutboxFile, prepareDirectSandbox, sandboxTarOptions, attachSandboxOutbox, sandboxTreeSurvivesWorkerExit, sweepOrphanSandboxes, coreOnlyPidNamespaceDegrade, coreOnlyPidNamespaceDegradeDecision, bwrapCanUnsharePid, pidNsDualProbeCanUnshare, __testOnly_resetPidNamespaceProbe } from '../src/adapters/backend/sandbox.js';
+import * as systemBwrap from '../src/core/system-bwrap.js';
+import { linuxIsolationLaunch } from '../src/core/linux-isolation.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { usePlanOnlyBwrap } from './helpers/plan-only-bwrap.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
@@ -54,6 +56,77 @@ describe('prepareDirectSandbox platform gate', () => {
       chdir: '/x', home: '/home/u', cliBin: '/usr/bin/true', cliArgs: [],
     });
     expect(r).toBeNull();
+  });
+});
+
+describe.each([true, false])('prepareDirectSandbox 的嵌套 userns 封堵（原生支持=%s）', native => {
+  usePlanOnlyBwrap(native);
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  beforeEach(() => { Object.defineProperty(process, 'platform', { value: 'linux' }); });
+  afterEach(() => { Object.defineProperty(process, 'platform', platform); });
+
+  it.each([
+    { compact: false, broker: false }, { compact: true, broker: false },
+    { compact: false, broker: true }, { compact: true, broker: true },
+  ])('挂载选项与 seccomp 保持配对 %j', ({ compact, broker }) => {
+    const root = realpathSync(tmp());
+    let plan: ReturnType<typeof prepareDirectSandbox> = null;
+    try {
+      const parent = join(root, 'readonly');
+      const missing = join(parent, 'credential');
+      mkdirSync(parent);
+      plan = prepareDirectSandbox({
+        sessionId: 'seal', dataDir: join(root, 'data'), home: root, chdir: '/',
+        cliBin: '/bin/sh', cliArgs: [], useBwrapArgsFile: compact, bytedcliBroker: broker,
+        policy: { net: true, writeRegexes: [], protectedDenyPaths: [missing], rules: [
+          { path: parent, access: 'readOnly', source: 'mandatory' },
+          { path: missing, access: 'deny', source: 'mandatory' },
+        ] },
+      });
+      expect(plan).not.toBeNull();
+      expect(!!plan!.argsFile).toBe(compact);
+      const args = compact ? readFileSync(plan!.argsFile!, 'utf8').split('\0') : plan!.args;
+      expect(args.includes('--disable-userns')).toBe(native);
+      expect(args.slice(args.indexOf('--cap-drop'), args.indexOf('--cap-drop') + 2)).toEqual(['--cap-drop', 'ALL']);
+      if (broker) expect(args.some((arg, i) => arg === '--tmpfs' && args[i + 1] === parent)).toBe(true);
+      const filter = (script: string) => script.match(/printf '([^']+)'/)?.[1];
+      const expected = filter(linuxIsolationLaunch('bwrap', [], { blockUserns: !native }).args[1]!);
+      expect(expected).toBeTruthy();
+      expect(filter(plan!.args[1]!)).toBe(expected);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      plan?.cleanup();
+      rmSandboxScratch(root);
+    }
+  });
+
+  it('网络策略只使用 bwrap 原生封堵', () => {
+    const root = realpathSync(tmp());
+    const probe = vi.spyOn(systemBwrap, 'bwrapSupportsDisableUserns');
+    let plan: ReturnType<typeof prepareDirectSandbox> = null;
+    try {
+      const prepare = () => prepareDirectSandbox({
+        sessionId: 'network', dataDir: root, home: root, chdir: '/', cliBin: '/bin/sh', cliArgs: [],
+        policy: { rules: [], net: true, writeRegexes: [] },
+        networkPolicy: { version: 1, public: { mode: 'allow' }, private: { mode: 'allow' } },
+      });
+      if (native) {
+        plan = prepare();
+        expect(plan).not.toBeNull();
+        const network = JSON.parse(Buffer.from(plan!.args.at(-1)!, 'base64').toString('utf8')) as NetworkLaunchPlan;
+        expect(network.args).toContain('--add-seccomp-fd');
+        expect(network.args).toContain('--disable-userns');
+        expect(network.args[1]).toBe(linuxIsolationLaunch('bwrap', []).args[1]);
+      } else {
+        expect(prepare).toThrow(/requires bwrap with --add-seccomp-fd and --disable-userns/);
+      }
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      probe.mockRestore();
+      Object.defineProperty(process, 'platform', platform);
+      plan?.cleanup();
+      rmSandboxScratch(root);
+    }
   });
 });
 

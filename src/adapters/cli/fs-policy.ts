@@ -2004,6 +2004,8 @@ export function canonicalizeUserAllowRules(
 }
 
 export interface CompileBwrapOpts {
+  /** 仅在启动器通过 seccomp 封堵嵌套 userns 时关闭原生选项。 */
+  disableUserns?: boolean;
   /** Private directory views for missing strict masks. The worker enumerates
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
@@ -2187,7 +2189,8 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   // Namespace-root must not remount a read-only attachment bind writable.
   // Apply the same capability seal to every direct sandbox, not only network
   // policy sessions: without it CAP_SYS_ADMIN permits mount remounts.
-  a.push('--cap-drop', 'ALL', '--disable-userns');
+  a.push('--cap-drop', 'ALL');
+  if (opts.disableUserns !== false) a.push('--disable-userns');
   a.push('--die-with-parent', '--new-session', '--chdir', opts.chdir);
   return { args: a, emptyFiles, maskMounts };
 }
