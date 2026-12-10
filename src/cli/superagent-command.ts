@@ -5,6 +5,7 @@ import {
   isSuperAgentSubscriptionKind,
   type SuperAgentCliAction,
   type SuperAgentCliRequest,
+  type SuperAgentDiscoverableSession,
   type SuperAgentRoutingEvent,
   type SuperAgentSubscription,
   type SuperAgentTicket,
@@ -12,7 +13,9 @@ import {
 
 export const SUPERAGENT_CLI_USAGE = `用法:
   botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  botmux superagent route --adopt-session <sessionId> [--worker-app <cli_...>] [--title "<短标题>"] --brief "<排查背景与任务>" [--origin-chat <oc_...>] [--external-chat <id> --external-ref <id> --external-request <id>]
   botmux superagent route --ticket <T-N> --message "<追问内容>" [--origin-chat <oc_...>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  botmux superagent sessions [--query "<关键词>"] [--worker-app <cli_...>] [--all] [--limit <N>]
   botmux superagent relay [--ticket <T-N>] [--status in_progress|blocked|completed|failed] "<回传正文>"
   botmux superagent handback [--ticket <T-N>] --reason "<退回原因>" --message "<原用户消息>" [--source-message-id <om_...>] [--unsubscribe]
   botmux superagent external-reply --request <requestId> "<回复正文>"
@@ -46,6 +49,7 @@ const ACTIONS = new Set<SuperAgentCliAction>([
   'relay',
   'handback',
   'external-reply',
+  'sessions',
   'subscribe',
   'unsubscribe',
   'list',
@@ -153,10 +157,24 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
       i = r.next;
       continue;
     }
-    if (arg === '--worker-app') {
+    if (arg === '--worker-app' || arg === '--bot') {
       const r = takeValue(i, arg);
       if (!r.ok) return r;
       req.workerAppId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--adopt-session' || arg === '--adopt') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.adoptSessionId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--query' || arg === '-q') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.query = r.val;
       i = r.next;
       continue;
     }
@@ -271,6 +289,9 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
   if ((rawAction === 'relay' || rawAction === 'external-reply') && !req.message && positional.length > 0) {
     req.message = positional.join(' ');
   }
+  if (rawAction === 'sessions' && !req.query && positional.length > 0) {
+    req.query = positional.join(' ');
+  }
   if (rawAction === 'route' && !req.message && !req.brief && positional.length > 0) {
     req.message = positional.join(' ');
   }
@@ -308,6 +329,20 @@ export function formatSuperAgentResult(action: SuperAgentCliAction, data: Record
       return lines.join('\n');
     }
 
+    case 'sessions': {
+      const sessions = Array.isArray(data.sessions) ? (data.sessions as SuperAgentDiscoverableSession[]) : [];
+      if (sessions.length === 0) return '未找到匹配的活跃会话。';
+      return sessions
+        .map(s => {
+          const bot = s.botName ? `${s.botName}(${s.larkAppId})` : s.larkAppId;
+          const chat = s.chatName ? `${s.chatName}(${s.chatId})` : s.chatId;
+          const bound = s.boundTicketId ? ` [已绑 ${s.boundTicketId}]` : '';
+          const cwd = s.workingDir ? ` · ${s.workingDir}` : '';
+          return `${s.sessionId} [${s.status ?? 'active'}]${bound} ${s.title ?? '(无标题)'} | Bot: ${bot} | 群: ${chat}${cwd}`;
+        })
+        .join('\n');
+    }
+
     case 'list': {
       const tickets = Array.isArray(data.tickets) ? (data.tickets as SuperAgentTicket[]) : [];
       if (tickets.length === 0) return '暂无工单。';
@@ -333,13 +368,19 @@ export function formatSuperAgentResult(action: SuperAgentCliAction, data: Record
 
     case 'route': {
       const ticket = data.ticket as SuperAgentTicket | undefined;
-      const mode = data.mode === 'new' ? '新建并路由' : '追投路由';
+      const mode = data.mode === 'new'
+        ? '新建并路由'
+        : data.mode === 'adopt'
+          ? (data.reusedTicket ? '复用已有桥接工单' : '中途桥接并路由')
+          : '追投路由';
       const lines = [
         `✓ ${mode}成功：${ticket?.ticketId ?? '-'} · ${ticket?.title ?? ''}`,
         ...(data.createdGroup === true
           ? [`  新建跟进群：${String(data.groupName ?? ticket?.title ?? '')} (${ticket?.workerChatId ?? '-'})`]
           : []),
-        ...(ticket?.workerThreadRoot ? [`  Worker Thread：${ticket.workerChatId}/${ticket.workerThreadRoot}`] : []),
+        ...(ticket?.workerThreadRoot
+          ? [`  Worker Thread：${ticket.workerChatId}/${ticket.workerThreadRoot}`]
+          : (ticket?.workerSessionId ? [`  Worker Session：${ticket.workerAppId ?? 'self'}/${ticket.workerSessionId}`] : [])),
         ...(data.receiptMessageId ? [`  全局回执锚点：${String(data.receiptMessageId)}`] : []),
         ...(data.warning ? [`  ⚠ ${String(data.warning)}`] : []),
       ];

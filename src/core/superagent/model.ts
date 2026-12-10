@@ -171,6 +171,7 @@ export type SuperAgentCliAction =
   | 'relay'
   | 'handback'
   | 'external-reply'
+  | 'sessions'
   | 'subscribe'
   | 'unsubscribe'
   | 'list'
@@ -178,6 +179,22 @@ export type SuperAgentCliAction =
   | 'close'
   | 'status'
   | 'guide';
+
+export interface SuperAgentDiscoverableSession {
+  sessionId: string;
+  larkAppId: string;
+  botName?: string;
+  chatId: string;
+  chatName?: string;
+  chatType?: 'p2p' | 'group';
+  scope?: 'thread' | 'chat';
+  rootMessageId?: string;
+  title?: string;
+  workingDir?: string;
+  status?: string;
+  lastActiveAt?: number;
+  boundTicketId?: string;
+}
 
 export type SuperAgentExternalTurnStatus = 'pending' | 'completed' | 'failed';
 export type SuperAgentExternalTurnDeliveryState = 'dispatching' | 'accepted';
@@ -204,6 +221,10 @@ export interface SuperAgentCliRequest {
   action: SuperAgentCliAction;
   /** route --new */
   isNew?: boolean;
+  /** route --adopt-session <sessionId>：中途认领/桥接已有非 Super-Agent 会话为工单，保留其完整上下文。 */
+  adoptSessionId?: string;
+  /** sessions --query <关键词>：按群名/标题/目录/Bot 名模糊筛选本机活跃会话。 */
+  query?: string;
   /** route --new --new-group：按语义为该任务新建独立飞书跟进群（失败时自动回退兜底话题群）。 */
   createGroup?: boolean;
   /** 新建跟进群时的自定义群名（省略则默认使用工单标题）。 */
@@ -265,8 +286,10 @@ export function isTicketActiveStatus(status: SuperAgentTicketStatus): boolean {
   return status === 'open' || status === 'running' || status === 'waiting';
 }
 
-export function isTicketBoundToWorker(ticket: Pick<SuperAgentTicket, 'workerChatId' | 'workerThreadRoot'>): boolean {
-  return Boolean(ticket.workerChatId && ticket.workerThreadRoot);
+export function isTicketBoundToWorker(
+  ticket: Pick<SuperAgentTicket, 'workerChatId' | 'workerThreadRoot' | 'workerSessionId'>,
+): boolean {
+  return Boolean(ticket.workerChatId && (ticket.workerThreadRoot || ticket.workerSessionId));
 }
 
 /** 归一化 Ticket ID：`t-12` / `#T12` / `T-12` → `T-12`；非法返回 null。 */

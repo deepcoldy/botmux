@@ -8439,7 +8439,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/superagent', async (req, res, params)
 ipcRoute('POST', SUPERAGENT_WORKER_DELIVER_ROUTE, async (req, res) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   const body = await readJsonBody<SuperAgentWorkerDeliverPayload>(req, SUPERAGENT_IPC_MAX_BYTES).catch(() => undefined);
-  if (!body || !body.workerChatId || !body.workerThreadRoot || !body.prompt) {
+  if (!body || !body.workerChatId || (!body.workerThreadRoot && !body.workerSessionId) || !body.prompt) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_worker_deliver_payload' });
   }
   const service = superAgentService;
