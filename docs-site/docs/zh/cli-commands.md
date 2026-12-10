@@ -411,6 +411,7 @@ botmux create-group --bot reviewer-a --bot reviewer-b --name "PR #123 评审" \
 | 命令 | 用途 | 详见 |
 |------|------|------|
 | `botmux voice` | 配置语音总结与语音识别 | [语音](/voice) |
+| `botmux session-tmp status\|root\|idle-max-days` | 配置会话临时目录及默认关闭的休眠回收阈值 | [全局设置](/global-settings#session-tmp) |
 | `botmux plugin ...` | 创建、安装、启用插件 | [插件](/plugins) |
 | `botmux sandbox-network-policy ...` | 配置 Linux 本地会话的网络访问策略 | [沙盒](/sandbox) |
 | `botmux env-policy get\|set\|unset` | 配置机器人进程继承哪些环境变量 | [bots.json](/bots-json) |
