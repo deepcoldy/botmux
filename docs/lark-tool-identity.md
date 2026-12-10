@@ -187,3 +187,28 @@ bot 调用从当前应用的 SDK 获取 tenant access token，复用其缓存和
 ## 验证
 
 覆盖新/旧会话分流、同应用 bot/user、Feishu/Lark 品牌、缺少授权、参数冲突、macOS 无进程校验依赖、真实 runner 与 worker、登录 shell 和编译态入口。真实资源访问仍取决于应用 scope、用户授权及资源共享权限。
+
+## Bot 创建文档并转交
+
+`larkBotDocumentDelivery` 默认关闭。仅当 ByteCloud 为「机器读取、发起人写入」混合模式、`lark-user` 未启用且应用绑定开启时生效。Dashboard「Bot 默认设置」可保存该选择；切换模式或能力后选择休眠，再满足条件时恢复。CLI 可查询本会话的实际策略：
+
+```json
+{"mode":"bot","policyOnly":true}
+```
+
+绑定的 `lark-tool-identity` 响应包含 `documentDelivery`。查询已有文档时增加 `documentId`，`documentIdentity` 只有对宿主登记的同一 Bot 产物及其已登记素材，并且本轮核验的归属对象与原交付对象一致时才返回 `bot`；其他请求者返回 `user`，保留原用户身份访问流程。直接请求不属于本轮归属对象的受管素材 Bot 凭据会拒绝。已有共享报告不会仅因开关开启就改用 Bot。
+
+开启后，受管 `lark-cli docs +create` 由宿主执行，随后转交 owner，并保留 Bot 的编辑权限（`remove_old_owner=false`、`old_owner_perm=edit`）。归属对象来自 daemon 认证的本轮真人、已验证的任务委托或定时任务执行人。明确由 Bot 发起且没有委托真人、或真正无人发起的运行，转交本机 lark-cli 当前登录用户。无法核验已知真人时直接拒绝，不改用机器或 Bot 主人。机器账号先用自己的 UAT 调用 `user_info`，核对来源登录的 open_id；跨应用使用经核验邮箱映射到目标应用，再用该邮箱转交。来源应用的 open_id 不会复制到目标应用。
+
+宿主使用固定 native lark-cli 和独立临时配置；配置不含个人登录、App Secret 或刷新票，避免 CLI 自动给机器登录用户添加权限。`--content` / `--reference-map` 的 `@file` 和 stdin 在调用端读为有界内容，再传入宿主；媒体插入、上传和封面更新使用有界文件字节。正文中的本地资源路径或需由宿主下载的图片 URL 会明确拒绝，可改用 `docs +media-insert`。创建与回读 JSON 保持 native 格式，额外添加 `document_delivery`。
+
+宿主在任何外部创建前，先将请求、内容摘要、会话、身份回合和原归属对象写入私有 `lark-document-delivery-v1` journal。同一身份回合的相同规范化请求只创建一次；创建输出不明时保留 reservation，不自动重建。创建成功后先保存原 `document_id`，再转交并核验真实 owner 及 Bot 编辑权限。创建记录与修改 reservation 有明确类别；修改只关联原创建记录，未知修改结果不会遮住文档和素材的创建证明。`transfer_pending`、`policy_changed`、`timed_out`、`journal_persist_failed` 或 native 失败时，CLI 以 77 退出，并保留已知文档 ID。**跨重启或后续回合恢复转交时，使用原 ID 执行 `docs +fetch --doc <原ID> --as bot`，不要再次执行 `+create`。** 宿主会先恢复原文档的待完成转交，再回读；新回合明确请求新建文档时才创建新产物。
+
+已登记文档的 `+fetch`、`+update` 与媒体操作保留原文档 ID，并使用 Bot。新增画板和素材仅从宿主执行的 native 返回值登记，调用端提交的任意 token 或 reference map 不构成创建证明。原归属对象可在同一 Bot 的后续会话继续回读与修改；宿主再次核验当前请求者与原归属对象一致。未登记文档沿用原身份流程。已登记画板及媒体的受支持查询、更新和导出固定使用 Bot；无法安全归类的操作与跨应用 `--profile` 创建会明确拒绝。
+
+当前宿主交付要求 Linux 的当前进程、回合与 worker 证明；其他平台在该开关生效时拒绝受管创建，开关关闭的既有行为不受影响。执行、身份查询、转交和核验之间的每个等待点都会复查配置、会话状态、原发起人及任务授权；请求预算到期时，实际等待会结束并返回已知原文档 ID，而不只设置 abort 标记。旧 SDK 请求即使随后返回，也不能继续发起转交、追加 API 调用或覆盖新的交付状态；人工暂停或配置修改不会将原文档转交给后来者。文档 native 执行上限 90 秒，宿主整条请求上限 150 秒，客户端及保护代理留有额外完成时间；个人凭据请求仍用既有超时。
+
+journal 是强制宿主私有路径，即使配置更深的 `sandboxPaths` 也不能授予 CLI 读写权限。普通沙箱预建的、同 UID 拥有且为空的物理目录，可在目录 FD 核验后收紧为私有权限再启用；非空目录、符号链接、UID 不符、无法收紧或核验期间被替换的目录不接管。旧的暖沙箱在升级后会冷启动一次，应用新路径屏蔽。此流程仍需要 Bot 的文档创建、素材写入、文档元数据、权限查询和 owner 转交权限，以及目标归属对象在应用内可见；权限不足时保留原产物并报告待恢复状态。
+
+
+宿主已经获得创建结果、但 journal 无法写入时，会返回完整 native 结果、已知 ID 和 `journal_persist_failed`，不转交、不重建。宿主只在进程内保留自己执行产生的创建 receipt（最多 32 条、合计 32 MiB），并绑定原有 durable creating reservation、内容摘要、身份回合和原归属对象；该 receipt 不是调用端可提交的证明。文件系统恢复后，同一 daemon 会先将 receipt 持久化，再恢复转交。若 receipt 在持久化前因容量上限被逐出或 daemon 重启而丢失，原 reservation 仍为 unknown，无法自动恢复转交；返回给调用方的已知 ID 继续可用于检查产物，但不能用它补登记创建证明或盲目重建。

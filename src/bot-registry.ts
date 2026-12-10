@@ -1944,6 +1944,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   larkToolBinding?: boolean;
   /**
+   * 默认关闭。混合模式、飞书用户身份未勾选且应用绑定开启时，Bot 创建文档并转交本轮发起人；
+   * 没有真人发起人时转交机器 lark-cli 登录用户，Bot 保留编辑权限。其他模式保留休眠选择。
+   * 每次受管文档操作实时读取。见 core/lark-document-delivery-policy.ts。
+   */
+  larkBotDocumentDelivery?: boolean;
+  /**
    * 没有发起人时用主人的飞书身份（默认开启）。
    * 绑定会话里 `lark-cli --as user` 原本只认本轮发起人；脚本、Webhook、平台、无创建人的定时任务、
    * 发起人是主人的 bot 签名派发等回合没有可用的发起人，调用一律被拒。开启（未配置或 true）时这类回合改用
@@ -4765,6 +4771,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
       throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
     }
+    if (entry.larkBotDocumentDelivery !== undefined && typeof entry.larkBotDocumentDelivery !== 'boolean') {
+      throw new Error(`Bot config [${i}]: larkBotDocumentDelivery must be true or false`);
+    }
     if (entry.protectedResults === true && (!(entry.sandbox === true || entry.sandbox === 'oncall')
       || entry.larkToolBinding === false)) {
       throw new Error(`Bot config [${i}]: protectedResults requires an explicit oncall sandbox and managed lark-tool binding`);
@@ -5378,6 +5387,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(triggerUserAuth ? { triggerUserAuth } : {}),
       ...(externalActorAuthorization ? { externalActorAuthorization } : {}),
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
+      larkBotDocumentDelivery: entry.larkBotDocumentDelivery,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // only scratch is a string; off serializes as false.

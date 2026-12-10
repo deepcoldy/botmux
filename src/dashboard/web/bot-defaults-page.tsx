@@ -13,6 +13,7 @@ import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHE
 import { bytedcliCustomCommandMatches } from '../../core/bytedcli-custom-commands.js';
 import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
+import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
@@ -8195,6 +8196,27 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     crossPrincipalIsolation?: boolean;
   } | null>(null);
 
+  const documentDelivery = bot.larkBotDocumentDelivery === true;
+  const documentDeliveryEligible = larkBotDocumentDeliveryEnabled({
+    larkBotDocumentDelivery: true,
+    larkToolBinding: bot.larkToolBinding,
+    triggerUserAuth: policy ? {
+      enabled: policy.enabled,
+      tools: policy.tools ?? ['lark-cli', 'bytedcli'],
+      capabilities: policy.legacyCapabilities ? undefined : policy.capabilities,
+      bytecloudExecution: policy.bytecloudExecution,
+    } : undefined,
+  });
+  async function saveDocumentDelivery(next: boolean): Promise<void> {
+    if (busy || !documentDeliveryEligible) return;
+    patchBot(bot.larkAppId, { larkBotDocumentDelivery: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/lark-bot-document-delivery`, { enabled: next }),
+      setStatus, setBusy, saved: tr('botDefaults.larkBotDocumentDeliverySaved'),
+      rollback: () => patchBot(bot.larkAppId, { larkBotDocumentDelivery: documentDelivery }),
+    });
+  }
+
   const [policyRefresh, setPolicyRefresh] = useState(0);
   const [operationFilter, setOperationFilter] = useState<typeof BYTEDCLI_POLICY_FILTERS[number]>('all');
   const [operationQuery, setOperationQuery] = useState('');
@@ -8413,6 +8435,21 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {capabilities.includes('lark-user') || legacyScope ? null : (
             <p className="bd-section-note" data-action="trigger-user-auth-lark-user-native-note">{tr('botDefaults.triggerUserAuthLarkUserNativeNote')}</p>
           )}
+          {strict ? (
+            <>
+              <ToggleRow
+                checked={documentDelivery}
+                disabled={busy || !documentDeliveryEligible}
+                dataAction="toggle-lark-bot-document-delivery"
+                title={tr('botDefaults.larkBotDocumentDeliveryToggle')}
+                help={tr('botDefaults.larkBotDocumentDeliveryHelp')}
+                onChange={checked => void saveDocumentDelivery(checked)}
+              />
+              {!documentDeliveryEligible ? (
+                <p className="bd-section-note" data-lark-bot-document-delivery-note="ineligible">{tr('botDefaults.larkBotDocumentDeliveryIneligible')}</p>
+              ) : null}
+            </>
+          ) : null}
           <div className="bd-row">
             <label>
               <span>{tr('botDefaults.triggerUserAuthSource')}</span>

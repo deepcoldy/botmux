@@ -8,6 +8,22 @@ import {
   registerBot,
 } from '../src/bot-registry.js';
 
+describe('Bot document delivery config parsing', () => {
+  const parse = (extra: Record<string, unknown>) => parseBotConfigsFromText(JSON.stringify([
+    { larkAppId: 'delivery', larkAppSecret: 'secret', cliId: 'codex', ...extra },
+  ]))[0];
+  it('preserves optional booleans without enabling an absent choice', () => {
+    expect(parse({}).larkBotDocumentDelivery).toBeUndefined();
+    expect(parse({ larkBotDocumentDelivery: false }).larkBotDocumentDelivery).toBe(false);
+    expect(parse({ larkBotDocumentDelivery: true }).larkBotDocumentDelivery).toBe(true);
+  });
+  // The empty-array row must be nested: a bare `[]` row is spread into zero
+  // arguments by bun's it.each (vitest passes the array as one value).
+  it.each(['true', 1, null, {}, [[]]])('rejects non-boolean document delivery choice %j', value => {
+    expect(() => parse({ larkBotDocumentDelivery: value })).toThrow(/larkBotDocumentDelivery/);
+  });
+});
+
 describe('collaboration config validation at parse time', () => {
   const entry = (sessionGroup: unknown) => ({
     larkAppId: 'cli_collab_parse', larkAppSecret: 'secret', cliId: 'claude-code', p2pMode: 'group', sessionGroup,
