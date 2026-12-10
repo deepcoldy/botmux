@@ -66,6 +66,7 @@ import {
   type SuperAgentWorkerDeliverPayload,
 } from './superagent/service.js';
 import type { SuperAgentCliRequest } from './superagent/model.js';
+import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { authorizeTaskRoutingSessionAction, type TaskRoutingSessionAction } from './task-routing/authority.js';
 import {
@@ -8414,6 +8415,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/superagent', async (req, res, params)
   if (ds.session.assistantOwnerOpenId) return jsonRes(res, 403, { ok: false, error: 'superagent_unavailable_in_assistant_mode' });
   const service = superAgentService;
   if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
+  const callerOpenId = ds.managedTurnOrigin?.turnId
+    ? currentGatewayCallerOpenId(ds, ds.managedTurnOrigin.turnId)
+    : undefined;
   try {
     const result = await service.handleCli((body ?? {}) as unknown as SuperAgentCliRequest, {
       sessionId: ds.session.sessionId,
@@ -8423,9 +8427,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/superagent', async (req, res, params)
       ...(ds.scope ?? ds.session.scope ? { scope: ds.scope ?? ds.session.scope } : {}),
       ...(ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}),
       ...(ds.session.ownerOpenId ? { ownerOpenId: ds.session.ownerOpenId } : {}),
-      ...(ds.session.lastCallerOpenId || ds.session.ownerOpenId
-        ? { callerOpenId: ds.session.lastCallerOpenId ?? ds.session.ownerOpenId }
-        : {}),
+      ...(callerOpenId ? { callerOpenId } : {}),
+      ...(ds.managedTurnOrigin?.turnId ? { turnId: ds.managedTurnOrigin.turnId } : {}),
       ...(ds.workingDir || ds.session.workingDir ? { workingDir: ds.workingDir || ds.session.workingDir } : {}),
     });
     return jsonRes(res, 200, { ok: true, ...result });

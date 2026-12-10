@@ -1265,8 +1265,12 @@ export interface Session {
     workerGeneration: number;
     dispatchAttempt?: number;
   }>;
-  /** Super-Agent 已交接到 Worker 的稳定 sa-* 回合；用于 daemon 重启后的发送入口幂等。 */
-  superAgentAcceptedTurnIds?: string[];
+  /** Rootless Super-Agent 合成回合的精确 Worker commit（无 Lark root 回退）。 */
+  superAgentInputReceipts?: Record<string, {
+    committedAt: string;
+    workerGeneration: number;
+    dispatchAttempt?: number;
+  }>;
   /**
    * Set when this session executes a bot-handed workflow node (design
    * 2026-11-03 §4.2): written by this bot's daemon only after the inbound

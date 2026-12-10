@@ -29,7 +29,7 @@ import {
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 8;
 
 export interface SuperAgentRouterState {
   routerAppId: string;
@@ -57,6 +57,16 @@ export interface CreateTicketInput {
   now?: number;
 }
 
+export interface AdoptWorkerBindingInput extends CreateTicketInput {
+  workerAppId: string;
+  workerChatId: string;
+  workerSessionId: string;
+}
+
+export type AdoptWorkerBindingResult =
+  | { ok: true; ticket: SuperAgentTicket; reused: boolean }
+  | { ok: false; reason: 'worker_bound_elsewhere' | 'worker_binding_conflict'; ticketId?: string; routerAppId?: string };
+
 export interface UpdateTicketInput {
   title?: string;
   summary?: string;
@@ -66,6 +76,7 @@ export interface UpdateTicketInput {
   workerThreadRoot?: string;
   workerThreadId?: string;
   workerSessionId?: string;
+  originChatId?: string;
   originMessageId?: string;
   workingDir?: string;
   lastRoutedAt?: number;
@@ -85,6 +96,7 @@ export interface ClaimRoutingEventInput {
   targetChatId?: string;
   targetThreadRoot?: string;
   detail?: string;
+  leaseOwner?: string;
   /** 仅供崩溃恢复使用的完整入站序列化载荷；投递交接后清除。 */
   recoveryPayload?: string;
   now?: number;
@@ -102,6 +114,16 @@ export interface SuperAgentRoutingRecovery {
 export interface SuperAgentExternalRecovery {
   turn: SuperAgentExternalTurn;
   requestPayload?: string;
+}
+
+export interface SuperAgentRelayReceipt {
+  routerAppId: string;
+  sessionId: string;
+  turnId: string;
+  ticketId: string;
+  kind: 'explicit' | 'auto';
+  globalMessageId: string;
+  createdAt: number;
 }
 
 export type RecordHandbackResult =
@@ -156,6 +178,8 @@ interface RoutingEventRow {
   target_chat_id: string | null;
   target_thread_root: string | null;
   status: string;
+  lease_owner: string | null;
+  lease_attempt: number;
   delivered_ticket_ids: string | null;
   handback_count: number;
   detail: string | null;
@@ -229,6 +253,8 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
     ...(row.target_chat_id ? { targetChatId: row.target_chat_id } : {}),
     ...(row.target_thread_root ? { targetThreadRoot: row.target_thread_root } : {}),
     status: row.status as SuperAgentEventStatus,
+    ...(row.lease_owner ? { leaseOwner: row.lease_owner } : {}),
+    leaseAttempt: Number(row.lease_attempt ?? 0),
     ...(parseStoredStringArray(row.delivered_ticket_ids) ? { deliveredTicketIds: parseStoredStringArray(row.delivered_ticket_ids)! } : {}),
     handbackCount: Number(row.handback_count),
     ...(row.detail ? { detail: row.detail } : {}),
@@ -239,6 +265,7 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
 
 interface ExternalTurnRow {
   request_id: string;
+  client_request_id: string | null;
   router_app_id: string;
   external_chat_id: string;
   external_thread_id: string;
@@ -248,6 +275,7 @@ interface ExternalTurnRow {
   status: string;
   delivery_state: string;
   delivery_attempts: number;
+  worker_turn_id: string | null;
   request_payload: string | null;
   reply_text: string | null;
   error: string | null;
@@ -257,7 +285,7 @@ interface ExternalTurnRow {
 
 function rowToExternalTurn(row: ExternalTurnRow): SuperAgentExternalTurn {
   return {
-    requestId: row.request_id,
+    requestId: row.client_request_id ?? row.request_id,
     routerAppId: row.router_app_id,
     externalChatId: row.external_chat_id,
     externalThreadId: row.external_thread_id,
@@ -267,6 +295,7 @@ function rowToExternalTurn(row: ExternalTurnRow): SuperAgentExternalTurn {
     status: row.status as SuperAgentExternalTurnStatus,
     deliveryState: row.delivery_state === 'dispatching' ? 'dispatching' : 'accepted',
     deliveryAttempts: Number(row.delivery_attempts ?? 1),
+    ...(row.worker_turn_id ? { workerTurnId: row.worker_turn_id } : {}),
     ...(row.reply_text !== null && row.reply_text !== undefined ? { replyText: row.reply_text } : {}),
     ...(row.error ? { error: row.error } : {}),
     createdAt: Number(row.created_at),
@@ -366,6 +395,8 @@ export class SuperAgentStore {
           target_chat_id TEXT,
           target_thread_root TEXT,
           status TEXT NOT NULL,
+          lease_owner TEXT,
+          lease_attempt INTEGER NOT NULL DEFAULT 0,
           delivered_ticket_ids TEXT,
           handback_count INTEGER NOT NULL DEFAULT 0,
           detail TEXT,
@@ -387,6 +418,7 @@ export class SuperAgentStore {
 
         CREATE TABLE IF NOT EXISTS sa_external_turns (
           request_id TEXT PRIMARY KEY,
+          client_request_id TEXT,
           router_app_id TEXT NOT NULL,
           external_chat_id TEXT NOT NULL,
           external_thread_id TEXT NOT NULL,
@@ -396,6 +428,7 @@ export class SuperAgentStore {
           status TEXT NOT NULL,
           delivery_state TEXT NOT NULL DEFAULT 'dispatching',
           delivery_attempts INTEGER NOT NULL DEFAULT 1,
+          worker_turn_id TEXT,
           request_payload TEXT,
           reply_text TEXT,
           error TEXT,
@@ -404,6 +437,18 @@ export class SuperAgentStore {
         );
         CREATE INDEX IF NOT EXISTS idx_sa_ext_turns_ticket
           ON sa_external_turns (router_app_id, ticket_id, status, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sa_ext_turns_client_request
+          ON sa_external_turns (router_app_id, client_request_id) WHERE client_request_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS sa_relay_receipts (
+          router_app_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          global_message_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (router_app_id, session_id, turn_id)
+        );
 
         PRAGMA user_version = ${SCHEMA_VERSION};
       `);
@@ -475,6 +520,40 @@ export class SuperAgentStore {
           this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN request_payload TEXT;');
         }
       }
+      if (version < 7) {
+        const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
+        if (!externalCols.some(c => c.name === 'client_request_id')) {
+          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN client_request_id TEXT;');
+        }
+        if (!externalCols.some(c => c.name === 'worker_turn_id')) {
+          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_turn_id TEXT;');
+        }
+        this.db.exec(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_sa_ext_turns_client_request
+          ON sa_external_turns (router_app_id, client_request_id) WHERE client_request_id IS NOT NULL;
+        `);
+      }
+      if (version < 8) {
+        const eventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+        if (!eventCols.some(c => c.name === 'lease_owner')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN lease_owner TEXT;');
+        }
+        if (!eventCols.some(c => c.name === 'lease_attempt')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN lease_attempt INTEGER NOT NULL DEFAULT 0;');
+        }
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS sa_relay_receipts (
+            router_app_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            global_message_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (router_app_id, session_id, turn_id)
+          );
+        `);
+      }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     }
   }
@@ -498,12 +577,16 @@ export class SuperAgentStore {
   }
 
   createTicket(input: CreateTicketInput): SuperAgentTicket {
+    return this.runInTx(() => this.createTicketInTx(input));
+  }
+
+  private createTicketInTx(input: CreateTicketInput): SuperAgentTicket {
     const now = input.now ?? Date.now();
     const title = truncateField(input.title, SUPERAGENT_LIMITS.maxTitleChars) || '未命名任务';
     const summary = truncateField(input.summary, SUPERAGENT_LIMITS.maxSummaryChars);
     const status: SuperAgentTicketStatus = input.status ?? 'running';
 
-    return this.runInTx(() => {
+    {
       const seqRow = this.db
         .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
         .get(input.routerAppId) as { next_seq?: number } | undefined;
@@ -554,7 +637,7 @@ export class SuperAgentStore {
       const created = this.getTicket(input.routerAppId, ticketId);
       if (!created) throw new Error(`failed to read created ticket ${ticketId}`);
       return created;
-    });
+    }
   }
 
   getTicket(routerAppId: string, ticketId: string): SuperAgentTicket | undefined {
@@ -565,8 +648,12 @@ export class SuperAgentStore {
   }
 
   updateTicket(routerAppId: string, ticketId: string, patch: UpdateTicketInput): SuperAgentTicket | undefined {
+    return this.runInTx(() => this.updateTicketInTx(routerAppId, ticketId, patch));
+  }
+
+  private updateTicketInTx(routerAppId: string, ticketId: string, patch: UpdateTicketInput): SuperAgentTicket | undefined {
     const now = patch.now ?? Date.now();
-    return this.runInTx(() => {
+    {
       const current = this.getTicket(routerAppId, ticketId);
       if (!current) return undefined;
       const nextTitle = patch.title !== undefined
@@ -581,6 +668,7 @@ export class SuperAgentStore {
       const nextWorkerThreadRoot = patch.workerThreadRoot !== undefined ? patch.workerThreadRoot : current.workerThreadRoot;
       const nextWorkerThreadId = patch.workerThreadId !== undefined ? patch.workerThreadId : current.workerThreadId;
       const nextWorkerSessionId = patch.workerSessionId !== undefined ? patch.workerSessionId : current.workerSessionId;
+      const nextOriginChatId = patch.originChatId !== undefined ? patch.originChatId : current.originChatId;
       const nextOriginMessageId = patch.originMessageId !== undefined ? patch.originMessageId : current.originMessageId;
       const nextWorkingDir = patch.workingDir !== undefined ? patch.workingDir : current.workingDir;
       const nextLastRoutedAt = patch.lastRoutedAt ?? current.lastRoutedAt;
@@ -590,7 +678,7 @@ export class SuperAgentStore {
           UPDATE sa_tickets
           SET title = ?, summary = ?, status = ?,
               worker_app_id = ?, worker_chat_id = ?, worker_thread_root = ?, worker_thread_id = ?, worker_session_id = ?,
-              origin_message_id = ?, working_dir = ?, updated_at = ?, last_routed_at = ?
+              origin_chat_id = ?, origin_message_id = ?, working_dir = ?, updated_at = ?, last_routed_at = ?
           WHERE router_app_id = ? AND ticket_id = ?
         `)
         .run(
@@ -602,6 +690,7 @@ export class SuperAgentStore {
           nextWorkerThreadRoot ?? null,
           nextWorkerThreadId ?? null,
           nextWorkerSessionId ?? null,
+          nextOriginChatId,
           nextOriginMessageId ?? null,
           nextWorkingDir ?? null,
           now,
@@ -610,6 +699,68 @@ export class SuperAgentStore {
           ticketId,
         );
       return this.getTicket(routerAppId, ticketId);
+    }
+  }
+
+  findWorkerBindingCandidates(input: {
+    workerAppId: string;
+    workerChatId?: string;
+    workerThreadRoot?: string;
+    workerSessionId?: string;
+  }): SuperAgentTicket[] {
+    const clauses: string[] = [];
+    const params: string[] = [input.workerAppId];
+    if (input.workerChatId && input.workerThreadRoot) {
+      clauses.push('(worker_chat_id = ? AND worker_thread_root = ?)');
+      params.push(input.workerChatId, input.workerThreadRoot);
+    }
+    if (input.workerSessionId) {
+      clauses.push('worker_session_id = ?');
+      params.push(input.workerSessionId);
+    }
+    if (clauses.length === 0) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM sa_tickets WHERE worker_app_id = ? AND (${clauses.join(' OR ')}) ORDER BY updated_at DESC, seq DESC`)
+      .all(...params) as TicketRow[];
+    return rows.map(rowToTicket);
+  }
+
+  /** 原子校验并创建/复用 Worker 绑定，防两个 Router 同时认领同一执行面。 */
+  adoptWorkerBinding(input: AdoptWorkerBindingInput): AdoptWorkerBindingResult {
+    return this.runInTx(() => {
+      const now = input.now ?? Date.now();
+      const active = this.findWorkerBindingCandidates(input)
+        .filter(ticket => ticket.status !== 'closed');
+      const foreign = active.find(ticket => ticket.routerAppId !== input.routerAppId);
+      if (foreign) {
+        return { ok: false, reason: 'worker_bound_elsewhere', ticketId: foreign.ticketId, routerAppId: foreign.routerAppId };
+      }
+      const distinct = new Set(active.map(ticket => ticket.ticketId));
+      if (distinct.size > 1) {
+        return { ok: false, reason: 'worker_binding_conflict', ticketId: [...distinct].join(',') };
+      }
+      const existing = active[0];
+      if (existing) {
+        const updated = this.updateTicketInTx(input.routerAppId, existing.ticketId, {
+          status: 'running',
+          summary: input.summary,
+          workerAppId: input.workerAppId,
+          workerChatId: input.workerChatId,
+          workerThreadRoot: input.workerThreadRoot,
+          workerSessionId: input.workerSessionId,
+          workingDir: input.workingDir,
+          originChatId: input.originChatId,
+          originMessageId: input.originMessageId,
+          lastRoutedAt: now,
+          now,
+        })!;
+        for (const sub of input.initialSubscriptions ?? []) {
+          this.upsertSubscriptionInTx(input.routerAppId, updated.ticketId, sub.kind, sub.chatId, sub.refId, now);
+        }
+        return { ok: true, ticket: updated, reused: true };
+      }
+      const ticket = this.createTicketInTx({ ...input, status: 'running', now });
+      return { ok: true, ticket, reused: false };
     });
   }
 
@@ -621,7 +772,7 @@ export class SuperAgentStore {
   markRoutedIfActive(
     routerAppId: string,
     ticketId: string,
-    patch: { workerSessionId?: string; sourceMessageId?: string; allowDoneReopen?: boolean; now?: number },
+    patch: { workerSessionId?: string; originChatId?: string; sourceMessageId?: string; allowDoneReopen?: boolean; now?: number },
   ): SuperAgentTicket | undefined {
     const now = patch.now ?? Date.now();
     return this.runInTx(() => {
@@ -633,6 +784,7 @@ export class SuperAgentStore {
           UPDATE sa_tickets
           SET status = CASE WHEN status IN ('open', 'done') THEN 'running' ELSE status END,
               worker_session_id = COALESCE(?, worker_session_id),
+              origin_chat_id = COALESCE(?, origin_chat_id),
               origin_message_id = COALESCE(?, origin_message_id),
               handback_count = ?,
               last_routed_at = ?, updated_at = ?
@@ -641,6 +793,7 @@ export class SuperAgentStore {
         `)
         .run(
           patch.workerSessionId ?? null,
+          patch.originChatId ?? null,
           patch.sourceMessageId ?? null,
           startsNewChain ? 0 : current.handbackCount,
           now,
@@ -886,6 +1039,7 @@ export class SuperAgentStore {
             SET path = ?, ticket_id = ?, target_app_id = ?, target_chat_id = ?, target_thread_root = ?,
                 source_preview = COALESCE(?, source_preview),
                 recovery_payload = COALESCE(?, recovery_payload),
+                lease_owner = ?, lease_attempt = lease_attempt + 1,
                 status = 'admitted', detail = ?, updated_at = ?
             WHERE router_app_id = ? AND source_message_id = ?
           `)
@@ -897,6 +1051,7 @@ export class SuperAgentStore {
             input.targetThreadRoot ?? null,
             input.sourcePreview ?? null,
             input.recoveryPayload ?? null,
+            input.leaseOwner ?? null,
             input.detail ?? null,
             now,
             input.routerAppId,
@@ -911,8 +1066,8 @@ export class SuperAgentStore {
           INSERT INTO sa_routing_events (
             router_app_id, source_chat_id, source_message_id, source_preview, parent_message_id, root_message_id,
             path, ticket_id, target_app_id, target_chat_id, target_thread_root,
-            status, handback_count, detail, recovery_payload, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', 0, ?, ?, ?, ?)
+            status, lease_owner, lease_attempt, handback_count, detail, recovery_payload, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -926,6 +1081,7 @@ export class SuperAgentStore {
           input.targetAppId ?? null,
           input.targetChatId ?? null,
           input.targetThreadRoot ?? null,
+          input.leaseOwner ?? null,
           input.detail ?? null,
           input.recoveryPayload ?? null,
           now,
@@ -940,7 +1096,7 @@ export class SuperAgentStore {
     routerAppId: string,
     sourceMessageId: string,
     status: SuperAgentEventStatus,
-    opts?: { ticketId?: string; targetAppId?: string; targetChatId?: string; targetThreadRoot?: string; detail?: string; deliveredTicketIds?: string[]; now?: number },
+    opts?: { ticketId?: string; targetAppId?: string; targetChatId?: string; targetThreadRoot?: string; detail?: string; deliveredTicketIds?: string[]; expectedLeaseOwner?: string; expectedLeaseAttempt?: number; now?: number },
   ): SuperAgentRoutingEvent | undefined {
     const now = opts?.now ?? Date.now();
     return this.runInTx(() => {
@@ -959,6 +1115,9 @@ export class SuperAgentStore {
               recovery_payload = CASE WHEN ? = 'delivered' THEN NULL ELSE recovery_payload END,
               updated_at = ?
           WHERE router_app_id = ? AND source_message_id = ?
+            AND (? IS NULL OR lease_owner = ?)
+            AND (? IS NULL OR lease_attempt = ?)
+            AND (? IS NULL OR status = 'admitted')
         `)
         .run(
           status,
@@ -972,9 +1131,25 @@ export class SuperAgentStore {
           now,
           routerAppId,
           sourceMessageId,
+          opts?.expectedLeaseOwner ?? null,
+          opts?.expectedLeaseOwner ?? null,
+          opts?.expectedLeaseAttempt ?? null,
+          opts?.expectedLeaseAttempt ?? null,
+          opts?.expectedLeaseAttempt ?? null,
         );
       return this.getRoutingEvent(routerAppId, sourceMessageId);
     });
+  }
+
+  routingEventLeaseMatches(routerAppId: string, sourceMessageId: string, owner: string, attempt: number): boolean {
+    const row = this.db
+      .prepare(`
+        SELECT 1 AS ok FROM sa_routing_events
+        WHERE router_app_id = ? AND source_message_id = ?
+          AND status = 'admitted' AND lease_owner = ? AND lease_attempt = ?
+      `)
+      .get(routerAppId, sourceMessageId, owner, attempt) as { ok?: number } | undefined;
+    return Number(row?.ok ?? 0) === 1;
   }
 
   listStaleRoutingRecoveries(
@@ -1186,16 +1361,38 @@ export class SuperAgentStore {
     });
   }
 
-  getExternalTurn(requestId: string): SuperAgentExternalTurn | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM sa_external_turns WHERE request_id = ?')
-      .get(requestId) as ExternalTurnRow | undefined;
+  private externalTurnStorageId(routerAppId: string, requestId: string): string {
+    return `sa:${routerAppId}:${requestId}`;
+  }
+
+  private getExternalTurnRow(routerAppId: string, requestId: string): ExternalTurnRow | undefined {
+    return this.db
+      .prepare(`
+        SELECT * FROM sa_external_turns
+        WHERE request_id = ? OR (router_app_id = ? AND client_request_id IS NULL AND request_id = ?)
+        LIMIT 1
+      `)
+      .get(this.externalTurnStorageId(routerAppId, requestId), routerAppId, requestId) as ExternalTurnRow | undefined;
+  }
+
+  getExternalTurn(routerAppId: string, requestId: string): SuperAgentExternalTurn | undefined {
+    const row = this.getExternalTurnRow(routerAppId, requestId);
     return row ? rowToExternalTurn(row) : undefined;
   }
 
-  getExternalTurnRequestPayload(requestId: string): string | undefined {
-    const row = this.db.prepare('SELECT request_payload FROM sa_external_turns WHERE request_id = ?')
-      .get(requestId) as { request_payload?: string | null } | undefined;
+  findExternalTurnsByRequestId(requestId: string): SuperAgentExternalTurn[] {
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM sa_external_turns
+        WHERE client_request_id = ? OR (client_request_id IS NULL AND request_id = ?)
+        ORDER BY created_at DESC LIMIT 5
+      `)
+      .all(requestId, requestId) as ExternalTurnRow[];
+    return rows.map(rowToExternalTurn);
+  }
+
+  getExternalTurnRequestPayload(routerAppId: string, requestId: string): string | undefined {
+    const row = this.getExternalTurnRow(routerAppId, requestId);
     return row?.request_payload ?? undefined;
   }
 
@@ -1207,22 +1404,24 @@ export class SuperAgentStore {
     externalMessageId?: string;
     ticketId?: string;
     path: SuperAgentRoutingPath;
+    workerTurnId?: string;
     requestPayload?: string;
     now?: number;
   }): { created: boolean; turn: SuperAgentExternalTurn } {
     const now = input.now ?? Date.now();
     return this.runInTx(() => {
-      const existing = this.getExternalTurn(input.requestId);
+      const existing = this.getExternalTurn(input.routerAppId, input.requestId);
       if (existing) return { created: false, turn: existing };
       this.db
         .prepare(`
           INSERT INTO sa_external_turns (
-            request_id, router_app_id, external_chat_id, external_thread_id, external_message_id,
-            ticket_id, path, status, delivery_state, delivery_attempts, request_payload,
+            request_id, client_request_id, router_app_id, external_chat_id, external_thread_id, external_message_id,
+            ticket_id, path, status, delivery_state, delivery_attempts, worker_turn_id, request_payload,
             reply_text, error, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'dispatching', 1, ?, NULL, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'dispatching', 1, ?, ?, NULL, NULL, ?, ?)
         `)
         .run(
+          this.externalTurnStorageId(input.routerAppId, input.requestId),
           input.requestId,
           input.routerAppId,
           input.externalChatId,
@@ -1230,11 +1429,12 @@ export class SuperAgentStore {
           input.externalMessageId ?? null,
           input.ticketId ?? null,
           input.path,
+          input.workerTurnId ?? null,
           input.requestPayload ?? null,
           now,
           now,
         );
-      return { created: true, turn: this.getExternalTurn(input.requestId)! };
+      return { created: true, turn: this.getExternalTurn(input.routerAppId, input.requestId)! };
     });
   }
 
@@ -1243,16 +1443,19 @@ export class SuperAgentStore {
    * accepted 的等待结果超期只能由显式重投接管，自动清扫绝不重复执行旧任务。
    */
   claimExternalTurnRetry(
+    routerAppId: string,
     requestId: string,
     opts: {
       now?: number;
       automatic?: boolean;
       includeAllDispatching?: boolean;
+      expectedUpdatedAt?: number;
+      expectedDeliveryAttempts?: number;
     } = {},
   ): { claimed: boolean; turn: SuperAgentExternalTurn } {
     const now = opts.now ?? Date.now();
     return this.runInTx(() => {
-      const existing = this.getExternalTurn(requestId);
+      const existing = this.getExternalTurn(routerAppId, requestId);
       if (!existing) throw new Error(`external turn ${requestId} not found`);
       const staleDispatch = existing.status === 'pending'
         && existing.deliveryState === 'dispatching'
@@ -1261,54 +1464,73 @@ export class SuperAgentStore {
         && existing.deliveryAttempts < SUPERAGENT_LIMITS.externalMaxDeliveryAttempts;
       const explicitFailedRetry = opts.automatic !== true && existing.status === 'failed';
       if (!staleDispatch && !explicitFailedRetry) return { claimed: false, turn: existing };
-      if (opts.automatic === true && !this.getExternalTurnRequestPayload(requestId)) {
+      if (opts.automatic === true && !this.getExternalTurnRequestPayload(routerAppId, requestId)) {
         return { claimed: false, turn: existing };
       }
+      const storageId = this.getExternalTurnRow(routerAppId, requestId)!.request_id;
       this.db
         .prepare(`
           UPDATE sa_external_turns
           SET status = 'pending', delivery_state = 'dispatching',
               delivery_attempts = delivery_attempts + 1,
               reply_text = NULL, error = NULL, updated_at = ?
-          WHERE request_id = ?
+          WHERE request_id = ? AND updated_at = ? AND delivery_attempts = ?
         `)
-        .run(now, requestId);
-      return { claimed: true, turn: this.getExternalTurn(requestId)! };
+        .run(
+          now,
+          storageId,
+          opts.expectedUpdatedAt ?? existing.updatedAt,
+          opts.expectedDeliveryAttempts ?? existing.deliveryAttempts,
+        );
+      const changedRow = this.getExternalTurnRow(routerAppId, requestId);
+      const changed = changedRow ? rowToExternalTurn(changedRow) : undefined;
+      if (!changed || changed.deliveryAttempts !== existing.deliveryAttempts + 1) {
+        return { claimed: false, turn: changed ?? existing };
+      }
+      return { claimed: true, turn: changed };
     });
   }
 
   prepareExternalTurnDispatch(
+    routerAppId: string,
     requestId: string,
-    route: { ticketId?: string; path: SuperAgentRoutingPath },
+    route: { ticketId?: string; path: SuperAgentRoutingPath; workerTurnId?: string },
     now = Date.now(),
   ): SuperAgentExternalTurn | undefined {
+    const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+    if (!storageId) return undefined;
     this.db
       .prepare(`
         UPDATE sa_external_turns
-        SET ticket_id = ?, path = ?, updated_at = ?
+        SET ticket_id = ?, path = ?, worker_turn_id = ?, updated_at = ?
         WHERE request_id = ? AND status = 'pending' AND delivery_state = 'dispatching'
       `)
-      .run(route.ticketId ?? null, route.path, now, requestId);
-    return this.getExternalTurn(requestId);
+      .run(route.ticketId ?? null, route.path, route.workerTurnId ?? null, now, storageId);
+    return this.getExternalTurn(routerAppId, requestId);
   }
 
-  markExternalTurnAccepted(requestId: string, now = Date.now()): SuperAgentExternalTurn | undefined {
+  markExternalTurnAccepted(routerAppId: string, requestId: string, now = Date.now()): SuperAgentExternalTurn | undefined {
+    const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+    if (!storageId) return undefined;
     this.db
       .prepare(`
         UPDATE sa_external_turns
         SET delivery_state = 'accepted', error = NULL, updated_at = ?
         WHERE request_id = ? AND status = 'pending' AND delivery_state = 'dispatching'
       `)
-      .run(now, requestId);
-    return this.getExternalTurn(requestId);
+      .run(now, storageId);
+    return this.getExternalTurn(routerAppId, requestId);
   }
 
   failExternalTurnIfDispatching(
+    routerAppId: string,
     requestId: string,
     expectedUpdatedAt: number,
     error: string,
     now = Date.now(),
   ): SuperAgentExternalTurn | undefined {
+    const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+    if (!storageId) return undefined;
     const result = this.db
       .prepare(`
         UPDATE sa_external_turns
@@ -1316,8 +1538,8 @@ export class SuperAgentStore {
         WHERE request_id = ? AND status = 'pending' AND delivery_state = 'dispatching'
           AND updated_at = ?
       `)
-      .run(error, now, requestId, expectedUpdatedAt);
-    return Number(result.changes ?? 0) > 0 ? this.getExternalTurn(requestId) : undefined;
+      .run(error, now, storageId, expectedUpdatedAt);
+    return Number(result.changes ?? 0) > 0 ? this.getExternalTurn(routerAppId, requestId) : undefined;
   }
 
   /** 等待结果与达到自动重投上限的请求最终失败；迟到 relay 仍可结算 accepted 行。 */
@@ -1376,30 +1598,37 @@ export class SuperAgentStore {
     }));
   }
 
-  bindExternalTurnTicket(requestId: string, ticketId: string, now = Date.now()): SuperAgentExternalTurn | undefined {
+  bindExternalTurnTicket(
+    routerAppId: string,
+    requestId: string,
+    ticketId: string,
+    now = Date.now(),
+    workerTurnId?: string,
+  ): SuperAgentExternalTurn | undefined {
     return this.runInTx(() => {
-      const existing = this.getExternalTurn(requestId);
-      if (!existing) return undefined;
-      this.db
+      const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+      if (!storageId) return undefined;
+      const result = this.db
         .prepare(`
           UPDATE sa_external_turns
-          SET ticket_id = ?, updated_at = ?
-          WHERE request_id = ?
+          SET ticket_id = ?, worker_turn_id = COALESCE(?, worker_turn_id), updated_at = ?
+          WHERE request_id = ? AND status = 'pending'
         `)
-        .run(ticketId, now, requestId);
-      return this.getExternalTurn(requestId);
+        .run(ticketId, workerTurnId ?? null, now, storageId);
+      return Number(result.changes ?? 0) > 0 ? this.getExternalTurn(routerAppId, requestId) : undefined;
     });
   }
 
   settleExternalTurn(
+    routerAppId: string,
     requestId: string,
     status: 'completed' | 'failed',
     opts?: { replyText?: string; error?: string; ticketId?: string; now?: number },
   ): SuperAgentExternalTurn | undefined {
     const now = opts?.now ?? Date.now();
     return this.runInTx(() => {
-      const existing = this.getExternalTurn(requestId);
-      if (!existing) return undefined;
+      const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+      if (!storageId) return undefined;
       this.db
         .prepare(`
           UPDATE sa_external_turns
@@ -1419,9 +1648,54 @@ export class SuperAgentStore {
           opts?.error ?? null,
           status,
           now,
-          requestId,
+          storageId,
         );
-      return this.getExternalTurn(requestId);
+      return this.getExternalTurn(routerAppId, requestId);
+    });
+  }
+
+  getRelayReceipt(routerAppId: string, sessionId: string, turnId: string): SuperAgentRelayReceipt | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM sa_relay_receipts WHERE router_app_id = ? AND session_id = ? AND turn_id = ?')
+      .get(routerAppId, sessionId, turnId) as {
+        router_app_id: string; session_id: string; turn_id: string; ticket_id: string;
+        kind: 'explicit' | 'auto'; global_message_id: string; created_at: number;
+      } | undefined;
+    return row ? {
+      routerAppId: row.router_app_id,
+      sessionId: row.session_id,
+      turnId: row.turn_id,
+      ticketId: row.ticket_id,
+      kind: row.kind,
+      globalMessageId: row.global_message_id,
+      createdAt: Number(row.created_at),
+    } : undefined;
+  }
+
+  recordRelayReceipt(input: SuperAgentRelayReceipt): { created: boolean; receipt: SuperAgentRelayReceipt } {
+    return this.runInTx(() => {
+      const existing = this.getRelayReceipt(input.routerAppId, input.sessionId, input.turnId);
+      if (existing) return { created: false, receipt: existing };
+      const result = this.db
+        .prepare(`
+          INSERT INTO sa_relay_receipts (
+            router_app_id, session_id, turn_id, ticket_id, kind, global_message_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(router_app_id, session_id, turn_id) DO NOTHING
+        `)
+        .run(
+          input.routerAppId,
+          input.sessionId,
+          input.turnId,
+          input.ticketId,
+          input.kind,
+          input.globalMessageId,
+          input.createdAt,
+        );
+      return {
+        created: Number(result.changes ?? 0) > 0,
+        receipt: this.getRelayReceipt(input.routerAppId, input.sessionId, input.turnId)!,
+      };
     });
   }
 
@@ -1429,6 +1703,7 @@ export class SuperAgentStore {
     routerAppId: string,
     ticketId: string,
     replyText: string,
+    workerTurnId: string,
     now = Date.now(),
   ): number {
     const result = this.db
@@ -1436,10 +1711,10 @@ export class SuperAgentStore {
         UPDATE sa_external_turns
         SET status = 'completed', reply_text = ?, error = NULL,
             delivery_state = 'accepted', updated_at = ?
-        WHERE router_app_id = ? AND ticket_id = ?
+        WHERE router_app_id = ? AND ticket_id = ? AND worker_turn_id = ?
           AND (status = 'pending' OR (status = 'failed' AND delivery_state = 'accepted' AND error = 'external_result_timeout'))
       `)
-      .run(replyText, now, routerAppId, ticketId);
+      .run(replyText, now, routerAppId, ticketId, workerTurnId);
     return Number(result.changes ?? 0);
   }
 

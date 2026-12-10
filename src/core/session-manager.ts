@@ -6801,23 +6801,27 @@ export interface OwnerBatchTurnInput {
   queueAfterActiveTurn?: true;
   /** 受管自续跑只允许进入这个已认证会话；缺失或其他 sessionId 必须 fail closed。 */
   expectedSessionId?: string;
+  /** Super-Agent adopt：缺活跃实例时先用 resumeSession 恢复这个精确会话，再按 expectedSessionId 复核。 */
+  resumeClosedSessionId?: string;
+  /** 新会话的显式工作目录（Super-Agent route --repo / adopt 继承值）。 */
+  workingDir?: string;
 }
 
 const SUPERAGENT_ACCEPTED_TURN_MEMORY = 256;
 
-/** sa-* 是崩溃恢复会复用的稳定回合 ID；历史 Worker commit 或本 daemon 的交接记录都可证明幂等。 */
+/** sa-* 是崩溃恢复会复用的稳定回合 ID；历史 Worker commit 或本进程交接记录都可证明幂等。 */
 function superAgentTurnAlreadyAccepted(ds: DaemonSession, turnId: string): boolean {
   return turnId.startsWith('sa-')
-    && (ds.session.superAgentAcceptedTurnIds?.includes(turnId) === true
+    && (ds.superAgentAcceptedTurnIds?.has(turnId) === true
+      || ds.session.superAgentInputReceipts?.[turnId] !== undefined
       || ds.session.dispatchInputReceipts?.[turnId] !== undefined);
 }
 
 function noteSuperAgentTurnAccepted(ds: DaemonSession, turnId: string): void {
-  if (!turnId.startsWith('sa-') || ds.session.superAgentAcceptedTurnIds?.includes(turnId)) return;
-  const ids = [...(ds.session.superAgentAcceptedTurnIds ?? []), turnId];
-  ds.session.superAgentAcceptedTurnIds = ids.slice(-SUPERAGENT_ACCEPTED_TURN_MEMORY);
-  try { sessionStore.updateSession(ds.session); }
-  catch (error) { logger.warn(`[superagent] failed to persist accepted turn ${turnId}: ${String(error)}`); }
+  if (!turnId.startsWith('sa-') || ds.superAgentAcceptedTurnIds?.has(turnId)) return;
+  const ids = (ds.superAgentAcceptedTurnIds ??= new Set<string>());
+  ids.add(turnId);
+  if (ids.size > SUPERAGENT_ACCEPTED_TURN_MEMORY) ids.delete(ids.values().next().value!);
 }
 
 /**
@@ -6930,9 +6934,17 @@ export async function deliverOwnerBatchTurn(
 
   refreshCliVersion(bot.config);
   const key = sessionKey(anchor, larkAppId);
+  if (input.resumeClosedSessionId
+    && ![...activeSessions.values()].some(ds => ds.session.sessionId === input.resumeClosedSessionId)) {
+    const resumed = await resumeSession(input.resumeClosedSessionId, activeSessions);
+    if (!resumed.ok) {
+      throw new Error(`superagent adopt resume failed (${resumed.error})${resumed.activeSessionId ? `: occupied by ${resumed.activeSessionId}` : ''}`);
+    }
+  }
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
-    if (input.expectedSessionId && existing?.session.sessionId !== input.expectedSessionId) {
+    const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
+    if (requiredSessionId && existing?.session.sessionId !== requiredSessionId) {
       throw new Error('self_continue_session_changed');
     }
     if (existing && superAgentTurnAlreadyAccepted(existing, turnId)) {
@@ -7065,6 +7077,7 @@ export async function deliverOwnerBatchTurn(
       if (!input.silent && sender?.type === 'user') stampHumanActivity(session, now);
     }
     session.lastMessageAt = new Date(now).toISOString();
+    if (input.workingDir !== undefined) session.workingDir = input.workingDir;
     sessionStore.updateSession(session);
     messageQueue.ensureQueue(anchor);
     const ds: DaemonSession = {
@@ -7080,7 +7093,7 @@ export async function deliverOwnerBatchTurn(
       cliVersion: getCurrentCliVersion(),
       lastMessageAt: now,
       hasHistory: false,
-      workingDir: effectiveDefaultWorkingDir(bot.config),
+      workingDir: input.workingDir ?? effectiveDefaultWorkingDir(bot.config),
       initialStartPending: true,
       pendingPrompt: input.prompt,
     };

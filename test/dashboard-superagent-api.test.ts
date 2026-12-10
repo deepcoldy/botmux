@@ -251,7 +251,7 @@ describe('Dashboard Super-Agent API (/api/superagent/*)', () => {
               path: 'passthrough_thread',
               now: 20_000,
             });
-            s.settleExternalTurn(payload.requestId!, 'completed', { replyText: '导出已恢复正常', now: 21_000 });
+            s.settleExternalTurn(appId, payload.requestId!, 'completed', { replyText: '导出已恢复正常', now: 21_000 });
             return { ok: true, status: 200, body: { ok: true, requestId: created.turn.requestId, status: 'pending' } };
           } finally {
             s.close();
@@ -277,5 +277,84 @@ describe('Dashboard Super-Agent API (/api/superagent/*)', () => {
       replyText: '导出已恢复正常',
     });
     expect(extQueryRes.json().turn.jumpUrl).toContain('open_thread_id=omt_topic_1');
+  });
+
+  it('关单请求体损坏或状态非法返回 400，不改变原工单', async () => {
+    const dataDir = createTempDir();
+    const store = new SuperAgentStore(superAgentDbPath(dataDir));
+    store.createTicket({ routerAppId: 'cli_router', title: '不可误关', status: 'running', originChatId: 'oc_dm', now: 1 });
+    store.close();
+
+    const malformed = makeRes();
+    await handleSuperAgentApi(
+      makeReq('POST').req,
+      malformed.res,
+      new URL('http://localhost/api/superagent/tickets/cli_router/T-1/close'),
+      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: async () => { throw new Error('invalid json'); } },
+    );
+    expect(malformed.status()).toBe(400);
+
+    const typoReq = makeReq('POST', { status: 'complete' });
+    const typo = makeRes();
+    await handleSuperAgentApi(
+      typoReq.req,
+      typo.res,
+      new URL('http://localhost/api/superagent/tickets/cli_router/T-1/close'),
+      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: typoReq.readJsonBody },
+    );
+    expect(typo.status()).toBe(400);
+    const verify = new SuperAgentStore(superAgentDbPath(dataDir));
+    try {
+      expect(verify.getTicket('cli_router', 'T-1')?.status).toBe('running');
+    } finally {
+      verify.close();
+    }
+  });
+
+  it('外部同号 requestId 轮询要求 appId 消歧，并按 Router 返回对应结果', async () => {
+    const dataDir = createTempDir();
+    const store = new SuperAgentStore(superAgentDbPath(dataDir));
+    store.createExternalTurn({ requestId: 'req_same', routerAppId: 'cli_a', externalChatId: 'ec_a', externalThreadId: 'et_a', path: 'router_eval', now: 1 });
+    store.createExternalTurn({ requestId: 'req_same', routerAppId: 'cli_b', externalChatId: 'ec_b', externalThreadId: 'et_b', path: 'router_eval', now: 2 });
+    store.settleExternalTurn('cli_b', 'req_same', 'completed', { replyText: 'B 结果', now: 3 });
+    store.close();
+
+    const ambiguous = makeRes();
+    await handleSuperAgentApi(
+      makeReq('GET').req,
+      ambiguous.res,
+      new URL('http://localhost/api/superagent/external/turns/req_same'),
+      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: async () => ({}) },
+    );
+    expect(ambiguous.status()).toBe(409);
+
+    const scoped = makeRes();
+    await handleSuperAgentApi(
+      makeReq('GET').req,
+      scoped.res,
+      new URL('http://localhost/api/superagent/external/turns/req_same?appId=cli_b'),
+      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: async () => ({}) },
+    );
+    expect(scoped.status()).toBe(200);
+    expect(scoped.json().turn).toMatchObject({ routerAppId: 'cli_b', status: 'completed', replyText: 'B 结果' });
+  });
+
+  it('同号 requestId 超过五个 Router 时 appId 精确查询不受列表截断影响', async () => {
+    const dataDir = createTempDir();
+    const store = new SuperAgentStore(superAgentDbPath(dataDir));
+    for (let i = 0; i < 6; i++) {
+      store.createExternalTurn({ requestId: 'req_many', routerAppId: `cli_r${i}`, externalChatId: 'ec', externalThreadId: 'et', path: 'router_eval', now: i + 1 });
+    }
+    store.settleExternalTurn('cli_r5', 'req_many', 'completed', { replyText: '目标结果', now: 10 });
+    store.close();
+    const response = makeRes();
+    await handleSuperAgentApi(
+      makeReq('GET').req,
+      response.res,
+      new URL('http://localhost/api/superagent/external/turns/req_many?appId=cli_r5'),
+      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: async () => ({}) },
+    );
+    expect(response.status()).toBe(200);
+    expect(response.json().turn).toMatchObject({ routerAppId: 'cli_r5', status: 'completed', replyText: '目标结果' });
   });
 });

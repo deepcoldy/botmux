@@ -59,6 +59,7 @@ describe('superagent model & config normalization', () => {
     expect(res.value?.excludedChatIds).toEqual(['oc_oncall_1']);
     expect(normalizeSuperAgentConfig({ enabled: true, globalScope: 'everyone' }).ok).toBe(false);
     expect(normalizeSuperAgentConfig({ enabled: true, excludedChatIds: ['bad'] }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, routerHomeChatId: 'oc_oncall_1', excludedChatIds: ['oc_oncall_1'] }).ok).toBe(false);
   });
 
   it('非法配置 fail-closed 拒绝（includeDm=false 且无群 / 非法 ID / 越界数值）', () => {

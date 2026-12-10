@@ -158,6 +158,9 @@ export interface SuperAgentRoutingEvent {
   targetChatId?: string;
   targetThreadRoot?: string;
   status: SuperAgentEventStatus;
+  /** 持久投递租约所有权；跨 daemon 恢复时旧在途者不得再产生用户可见副作用。 */
+  leaseOwner?: string;
+  leaseAttempt?: number;
   /** 多目标直通中已成功交接的工单；partial failed 重投只补剩余目标。 */
   deliveredTicketIds?: string[];
   handbackCount: number;
@@ -211,6 +214,8 @@ export interface SuperAgentExternalTurn {
   /** dispatching 可崩溃重投；accepted 只等待结果，超时失败而不自动重复执行。 */
   deliveryState: SuperAgentExternalTurnDeliveryState;
   deliveryAttempts: number;
+  /** 精确负责该请求的 Worker 回合；relay 只结算这一请求，不误结其它排队请求。 */
+  workerTurnId?: string;
   replyText?: string;
   error?: string;
   createdAt: number;
@@ -249,6 +254,8 @@ export interface SuperAgentCliRequest {
   summary?: string;
   /** 内部标记：由宿主在子 Worker 回合结束且未显式调用 relay 时触发的兜底自动回传。 */
   autoRelay?: boolean;
+  /** 精确 Worker 回合；external 只结算属于该回合的请求。 */
+  workerTurnId?: string;
   /** handback */
   reason?: string;
   sourceMessageId?: string;
@@ -339,9 +346,14 @@ export function isSuperAgentConversationMode(config: SuperAgentConfig | undefine
   return config?.enabled === true;
 }
 
-/** 开启 Super-Agent 对话模式且接管私聊时，DM 折叠为单一连续全局 Router 会话。 */
-export function isSuperAgentDmConversationMode(config: SuperAgentConfig | undefined): boolean {
-  return config?.enabled === true && config.includeDm !== false;
+/** 开启 Super-Agent 对话模式且当前已认证发送者确属 Router DM 面时，才折叠为连续会话。 */
+export function isSuperAgentDmConversationMode(
+  config: SuperAgentConfig | undefined,
+  opts?: { chatId?: string; isOwner?: boolean; dmOpen?: boolean },
+): boolean {
+  if (config?.enabled !== true || config.includeDm === false) return false;
+  if (!opts) return true;
+  return isGlobalRouterSurface(config, opts.chatId, 'p2p', opts);
 }
 
 /** 是否启用全局唯一常驻 Router 会话（默认 unified）。 */
@@ -468,6 +480,9 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
       return { ok: false, reason: `excludedChatIds 最多配置 ${SUPERAGENT_LIMITS.maxGlobalChats} 个群` };
     }
     if (dedup.size > 0) excludedChatIds = [...dedup];
+  }
+  if (routerHomeChatId && excludedChatIds?.includes(routerHomeChatId)) {
+    return { ok: false, reason: 'routerHomeChatId 不能同时出现在 excludedChatIds 中' };
   }
 
   let includeDm = true;

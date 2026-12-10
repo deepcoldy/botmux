@@ -753,6 +753,7 @@ import {
   type SuperAgentService,
 } from './core/superagent/service.js';
 import { botHasConfiguredAllowlist } from './core/bot-allowlist.js';
+import { isSuperAgentDmConversationMode } from './core/superagent/model.js';
 import { createChatWithUuid, transferChatOwner } from './services/groups-store.js';
 
 let activeSuperAgentService: SuperAgentService | null = null;
@@ -31008,7 +31009,14 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (
     chatType === 'p2p'
     && getBot(larkAppId).config.p2pMode === 'group'
-    && !(getBot(larkAppId).config.superAgent?.enabled === true && getBot(larkAppId).config.superAgent?.includeDm !== false)
+    && !isSuperAgentDmConversationMode(getBot(larkAppId).config.superAgent, {
+      chatId,
+      dmOpen: getBot(larkAppId).config.p2pOpen === true || !botHasConfiguredAllowlist(getBot(larkAppId)),
+      isOwner: (() => {
+        const senderOpenId = data?.sender?.sender_id?.open_id;
+        return !!senderOpenId && getDashboardAdminOpenIds(larkAppId).includes(senderOpenId);
+      })(),
+    })
     && !ctx.sessionGroupBirth
     && !ctx.oncallPrivateIntake
     && !substituteTrigger
@@ -43636,6 +43644,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     dataDir: config.session.dataDir,
     getConfig: () => getBot(cfg.larkAppId).config.superAgent,
     isOwnerOpenId: openId => !!openId && getDashboardAdminOpenIds(cfg.larkAppId).includes(openId),
+    getRouterOwnerOpenId: () => getDashboardAdminOpenIds(cfg.larkAppId)[0],
     // 私聊对任意人开放（p2pOpen 或未配白名单的 open 模式）时，Super-Agent 的 DM 面
     // 与管理 CLI 必须再叠加 Owner 闸，防止非 Owner 私聊看到/操作全局工单。
     isDmOpenToEveryone: () => {
@@ -43681,6 +43690,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
       sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
       ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
+      ...(input.resumeSessionId ? { resumeClosedSessionId: input.resumeSessionId } : {}),
+      ...(input.workingDir ? { workingDir: input.workingDir } : {}),
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
     })),

@@ -158,6 +158,8 @@ vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => mockGetAllBots(),
   getBotOpenId: (...args: any[]) => mockGetBotOpenId(...(args as [string])),
   getOwnerOpenId: (...args: any[]) => mockGetOwnerOpenId(...args),
+  getDashboardAdminOpenIds: (larkAppId: string) =>
+    (mockGetBot(larkAppId)?.resolvedAllowedUsers ?? []).filter((id: string) => id.startsWith('ou_')),
   findOncallChat: (...args: any[]) => mockFindOncallChat(...(args as [string, string])),
   // PR 新增的 WS 域热切注册点：startLarkEventDispatcher 的 connect 会调用，
   // mock 返回注销函数（与真实 registerLarkDomainConnection 的清理语义一致）。
@@ -1145,6 +1147,7 @@ function setupBotState(opts?: {
 	  chatManagerEnabled?: boolean;
 	  chatManagerSharedTopic?: boolean;
 	  p2pMode?: 'thread' | 'chat' | 'group';
+  superAgent?: import('../src/core/superagent/model.js').SuperAgentConfig;
 	  summaryRange?: { limit?: number; sinceHours?: number };
 	  summaryMemory?: boolean;
 	  summaryMemoryPath?: string;
@@ -1197,6 +1200,7 @@ function setupBotState(opts?: {
 	      chatManagerSharedTopic: opts?.chatManagerSharedTopic,
 	      p2pMode: opts?.p2pMode,
         p2pOpen: opts?.p2pOpen,
+        superAgent: opts?.superAgent,
 	      summaryRange: opts?.summaryRange,
 	      summaryMemory: opts?.summaryMemory,
 	      summaryMemoryPath: opts?.summaryMemoryPath,
@@ -4384,6 +4388,29 @@ describe('decideRouting — p2p p2pMode (thread | chat)', () => {
       .toEqual({ scope: 'thread', anchor: 'msg-dm' });
     expect(await decideRouting(MY_APP_ID, dm({ root_id: 'root-dm', thread_id: 'root-dm' })))
       .toEqual({ scope: 'thread', anchor: 'root-dm' });
+  });
+
+  it('Super-Agent DM 折叠只覆盖已认证 Router Owner；开放 DM 的非 Owner 保留 p2pMode=group/thread', async () => {
+    for (const p2pMode of ['group', 'thread'] as const) {
+      setupBotState({
+        p2pMode,
+        p2pOpen: true,
+        allowedUsers: ['ou_owner'],
+        superAgent: { enabled: true, includeDm: true },
+      });
+      expect(await decideRouting(MY_APP_ID, dm(), 'ou_owner')).toEqual({ scope: 'chat', anchor: 'oc_dm' });
+      expect(await decideRouting(MY_APP_ID, dm(), 'ou_stranger')).toEqual({ scope: 'thread', anchor: 'msg-dm' });
+    }
+  });
+
+  it('Super-Agent excluded DM 即使 Owner 也不覆盖既有 p2pMode', async () => {
+    setupBotState({
+      p2pMode: 'group',
+      p2pOpen: true,
+      allowedUsers: ['ou_owner'],
+      superAgent: { enabled: true, includeDm: true, excludedChatIds: ['oc_dm'] },
+    });
+    expect(await decideRouting(MY_APP_ID, dm(), 'ou_owner')).toEqual({ scope: 'thread', anchor: 'msg-dm' });
   });
 
   it('p2pMode=chat does NOT leak into group routing (gate is p2p-only): group real-thread stays thread-scope', async () => {

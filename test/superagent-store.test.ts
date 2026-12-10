@@ -185,4 +185,30 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
       store.close();
     }
   });
+
+  it('两个 SQLite 连接同时启动重领同一外部请求时只有一方成功', () => {
+    const { dir, store } = createTempStore();
+    const second = new SuperAgentStore(superAgentDbPath(dir));
+    try {
+      store.createExternalTurn({
+        requestId: 'req_atomic_recovery', routerAppId: 'cli_r', externalChatId: 'ec', externalThreadId: 'et',
+        path: 'router_eval', requestPayload: '{"text":"hi"}', now: 1_000,
+      });
+      const opts = {
+        automatic: true,
+        includeAllDispatching: true,
+        expectedUpdatedAt: 1_000,
+        expectedDeliveryAttempts: 1,
+        now: 2_000,
+      };
+      const first = store.claimExternalTurnRetry('cli_r', 'req_atomic_recovery', opts);
+      const loser = second.claimExternalTurnRetry('cli_r', 'req_atomic_recovery', opts);
+      expect(first.claimed).toBe(true);
+      expect(loser.claimed).toBe(false);
+      expect(second.getExternalTurn('cli_r', 'req_atomic_recovery')?.deliveryAttempts).toBe(2);
+    } finally {
+      store.close();
+      second.close();
+    }
+  });
 });

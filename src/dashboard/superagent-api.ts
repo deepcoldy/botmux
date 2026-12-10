@@ -247,8 +247,16 @@ export async function handleSuperAgentApi(
       json(res, 400, { ok: false, error: 'invalid_ticket_target' });
       return true;
     }
-    const rawBody = await deps.readJsonBody(req, MAX_BODY_BYTES).catch(() => ({}));
-    const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
+    const rawBody = await deps.readJsonBody(req, MAX_BODY_BYTES).catch(() => undefined);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      json(res, 400, { ok: false, error: 'invalid_close_request' });
+      return true;
+    }
+    const body = rawBody as Record<string, unknown>;
+    if (body.status !== undefined && body.status !== 'done' && body.status !== 'closed') {
+      json(res, 400, { ok: false, error: 'invalid_ticket_status' });
+      return true;
+    }
     try {
       const updated = withStore(deps.dataDir, store => {
         if (action === 'reopen') {
@@ -369,9 +377,18 @@ export async function handleSuperAgentApi(
     }
     try {
       const bots = deps.bots();
+      const requestedAppId = url.searchParams.get('appId')?.trim() || '';
+      if (requestedAppId && !isValidAppId(requestedAppId)) {
+        json(res, 400, { ok: false, error: 'invalid_app_id' });
+        return true;
+      }
       const result = withStore(deps.dataDir, store => {
         store.expireStaleExternalTurns(Date.now());
-        const turn = store.getExternalTurn(requestId);
+        const candidates = requestedAppId ? [] : store.findExternalTurnsByRequestId(requestId);
+        if (!requestedAppId && candidates.length > 1) return { ambiguous: true as const };
+        const turn = requestedAppId
+          ? store.getExternalTurn(requestedAppId, requestId)
+          : candidates[0];
         if (!turn) return null;
         let jumpUrl: string | undefined;
         if (turn.ticketId) {
@@ -383,6 +400,10 @@ export async function handleSuperAgentApi(
         }
         return { ...turn, ...(jumpUrl ? { jumpUrl } : {}) };
       });
+      if (result && 'ambiguous' in result) {
+        json(res, 409, { ok: false, error: 'ambiguous_external_request', message: '多个 Router 存在相同 requestId，请附加 appId 查询。' });
+        return true;
+      }
       if (!result) {
         json(res, 404, { ok: false, error: 'external_turn_not_found' });
         return true;

@@ -476,7 +476,7 @@ function SuperAgentPage() {
 
   useEffect(() => {
     setSummaryExpanded(false);
-  }, [activeTicket?.ticketId]);
+  }, [activeTicket?.routerAppId, activeTicket?.ticketId]);
 
   const botNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -511,7 +511,7 @@ function SuperAgentPage() {
 
   const activeTicketEvents = useMemo(() => {
     if (!activeTicket || !data?.events) return [];
-    return data.events.filter(ev => ev.ticketId === activeTicket.ticketId);
+    return data.events.filter(ev => ev.routerAppId === activeTicket.routerAppId && ev.ticketId === activeTicket.ticketId);
   }, [activeTicket, data?.events]);
 
   const runMutation = async (fn: () => Promise<void>, okMsg: string) => {
@@ -551,6 +551,7 @@ function SuperAgentPage() {
               onChange={e => {
                 const next = e.currentTarget.value;
                 setSelectedAppId(next);
+                setData(null);
                 setLoading(true);
                 void load(next);
               }}
@@ -727,7 +728,7 @@ function SuperAgentPage() {
                     </span>
                     {' · '}
                     <span title={activeTicket.workerAppId ?? effectiveAppId}>
-                      Worker：{displayBot(activeTicket.workerAppId ?? effectiveAppId)}
+                      Worker：{displayBot(activeTicket.workerAppId ?? activeTicket.routerAppId)}
                     </span>
                     {activeTicket.workerChatId ? (
                       <span title={activeTicket.workerChatId}>
@@ -754,7 +755,7 @@ function SuperAgentPage() {
                         className="secondary"
                         disabled={busy}
                         onClick={() => void runMutation(
-                          () => closeSuperAgentTicket(effectiveAppId, activeTicket.ticketId, { status: 'done' }).then(() => {}),
+                          () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'done' }).then(() => {}),
                           `${activeTicket.ticketId} 已标记完成`,
                         )}
                       >
@@ -765,7 +766,7 @@ function SuperAgentPage() {
                         className="secondary"
                         disabled={busy}
                         onClick={() => void runMutation(
-                          () => closeSuperAgentTicket(effectiveAppId, activeTicket.ticketId, { status: 'closed' }).then(() => {}),
+                          () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'closed' }).then(() => {}),
                           `${activeTicket.ticketId} 已关闭`,
                         )}
                       >
@@ -778,7 +779,7 @@ function SuperAgentPage() {
                       className="primary"
                       disabled={busy}
                       onClick={() => void runMutation(
-                        () => reopenSuperAgentTicket(effectiveAppId, activeTicket.ticketId).then(() => {}),
+                        () => reopenSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId).then(() => {}),
                         `${activeTicket.ticketId} 已重新打开`,
                       )}
                     >
@@ -888,7 +889,7 @@ function SuperAgentPage() {
                                   className="sa-mini-btn"
                                   disabled={busy}
                                   onClick={() => void runMutation(
-                                    () => removeSuperAgentSubscription(effectiveAppId, activeTicket.ticketId, {
+                                    () => removeSuperAgentSubscription(activeTicket.routerAppId, activeTicket.ticketId, {
                                       kind: sub.kind,
                                       chatId: sub.chatId,
                                       refId: sub.refId,
@@ -915,7 +916,7 @@ function SuperAgentPage() {
                       if (!chatId || !refId) return;
                       void runMutation(
                         async () => {
-                          await addSuperAgentSubscription(effectiveAppId, activeTicket.ticketId, {
+                          await addSuperAgentSubscription(activeTicket.routerAppId, activeTicket.ticketId, {
                             kind: subKind,
                             chatId,
                             refId,

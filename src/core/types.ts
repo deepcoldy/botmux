@@ -1276,6 +1276,8 @@ export interface DaemonSession {
   lastCliInputIsFollowUp?: true;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
+  /** 仅本 daemon 进程内的 Super-Agent 交接去重；重启只采信 Worker 的持久 commit 收据。 */
+  superAgentAcceptedTurnIds?: Set<string>;
   /** Inputs sent with a failed-turn rewind directive, until the worker says
    *  whether it cut the failed turn (`failed_turn_rewind`). Keyed by the
    *  input's turn id; bounded, in-memory (a dead worker never reports). */

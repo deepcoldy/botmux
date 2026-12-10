@@ -12,6 +12,7 @@
  */
 import {
   SUPERAGENT_LIMITS,
+  isExternalAllChatsGroup,
   isGlobalRouterSurface,
   isTicketActiveStatus,
   isTicketBoundToWorker,
@@ -173,8 +174,12 @@ export function decideSuperAgentInboundRoute(input: {
     }
   }
 
-  // F3: 外部/关联 Thread 订阅直通（当该消息不是直接发在 Worker 自身线程内时转发）
-  if (message.rootId) {
+  // F3 在普通关联群保留订阅直通；但 excluded、all_chats 外部群和开放 DM 必须与
+  // F1/F2 共用同一 Owner/入口面闸，不能借 rootId 绕开 not_surface。
+  const subscriptionNeedsSurface = config.excludedChatIds?.includes(message.chatId) === true
+    || isExternalAllChatsGroup(config, message.chatId, message.chatType)
+    || (message.chatType === 'p2p' && message.dmOpen === true);
+  if (message.rootId && (!subscriptionNeedsSurface || onGlobalSurface)) {
     const subscribed = lookup
       .findTicketsBySubscription(message.routerAppId, 'thread', message.chatId, message.rootId)
       .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
