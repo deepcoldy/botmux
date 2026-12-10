@@ -131,6 +131,52 @@ describe('argv start gate → submit warning chain', () => {
     expect(holds()).toBe(false);
   });
 
+  it('keeps reporting confirmed after ready acceptance clears needsWorkingSeed', async () => {
+    // Kimi R2 P2: the gate latched the row during the first ready edge, then
+    // the accepted-ready seed block set spawnArgvNeedsWorkingSeed=false. A
+    // later submit-chain poll (especially the confirm-throw chain armed with
+    // recheck=undefined) must still receive `confirmed` and finalize instead
+    // of falling through to submit_unconfirmed.
+    const h = workerSubmitHarness();
+    const scope = wireChainScope(h);
+    scope.spawnArgvNeedsWorkingSeed = false; // post-ready seed cleared
+    scope.spawnArgvInitialPromptBusy = false;
+    scope.spawnArgvTurnStartEvidenceSeen = true; // row already latched
+    scope.spawnArgvTurnStartRecordedCliSessionId = 'ses_latched';
+    scope.lastSpawnArgvDurableInitialPrompt = true;
+
+    const evaluate = loadWorkerFunction<() => { holds: boolean; confirmed?: { cliSessionId?: string } }>(
+      'evaluateSpawnArgvTurnStartGate',
+      scope,
+    );
+    // Root-cause assertion: the verdict must survive the working-seed clear.
+    const verdict = evaluate();
+    expect(verdict.holds).toBe(false);
+    expect(verdict.confirmed).toEqual({ cliSessionId: 'ses_latched' });
+
+    const onConfirmed = vi.fn();
+    // recheck=undefined mirrors the confirm() catch path: settlement never reads
+    // the store, so the gate verdict is the only positive evidence.
+    h.schedule(
+      'hello from argv',
+      undefined,
+      'transcript',
+      'argv-bridge',
+      undefined,
+      1,
+      { turnId: 'om_turn', dispatchAttempt: 1 },
+      'failed',
+      false,
+      onConfirmed,
+      { argvStartGate: () => evaluate() },
+    );
+
+    await waitFor(() => onConfirmed.mock.calls.length > 0);
+    expect(onConfirmed).toHaveBeenCalledWith('ses_latched');
+    const terminals = scope.emitTurnTerminal.mock.calls.map((c: unknown[]) => c[2]);
+    expect(terminals).not.toContain('submit_unconfirmed');
+  });
+
   it('the reattach downgrade (boolean cleared, object left) no longer probes as durable', () => {
     const h = workerSubmitHarness();
     const scope: Record<string, any> = h.scope;

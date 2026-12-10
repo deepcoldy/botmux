@@ -35753,18 +35753,28 @@ export interface ArgvStartGateVerdict {
 }
 
 function evaluateSpawnArgvTurnStartGate(): ArgvStartGateVerdict {
-  if (!spawnArgvNeedsWorkingSeed || spawnArgvInitialPromptBusy) return { holds: false };
+  // A latched start is authoritative and must be answered BEFORE the
+  // needsWorkingSeed/busy early returns: accepted-ready clears
+  // needsWorkingSeed (the working→idle seed) while the submit chain can still
+  // poll afterwards. If the latch check sat behind that guard, a chain armed
+  // without a recheck (confirm threw) would get `{holds:false}` with no
+  // confirmed and still emit submit_unconfirmed after the row was proven.
   if (spawnArgvTurnStartEvidenceSeen) {
     return {
       holds: false,
-      // The latch was set by this durable gate (the only setter on the durable
-      // argv path that carries a store id). Report it as confirmed so the
-      // warning chain cannot fall through after an earlier read gap.
+      // Report confirmed only on the durable argv path that owns this chain.
       ...(lastSpawnArgvDurableInitialPrompt
-        ? { confirmed: { ...(spawnArgvTurnStartRecordedCliSessionId ? { cliSessionId: spawnArgvTurnStartRecordedCliSessionId } : {}) } }
+        ? {
+            confirmed: {
+              ...(spawnArgvTurnStartRecordedCliSessionId
+                ? { cliSessionId: spawnArgvTurnStartRecordedCliSessionId }
+                : {}),
+            },
+          }
         : {}),
     };
   }
+  if (!spawnArgvNeedsWorkingSeed || spawnArgvInitialPromptBusy) return { holds: false };
   const durable = probeDurableArgvSubmission();
   const hiddenEvidence = spawnArgvSubmissionEvidence;
   // Read lazily via the same helper the fail-open timer / harness tests use:
