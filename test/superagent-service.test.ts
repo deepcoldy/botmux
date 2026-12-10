@@ -33,9 +33,12 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
   const localWorkerTurns: Array<{ chatId: string; threadRootId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string }> = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
+  const createdGroups: Array<{ name: string; workerAppId: string; ownerOpenId?: string; chatMode?: 'group' | 'topic'; chatId: string }> = [];
 
   let failNextLocalWorker = false;
   let failNextSendTextInChat: string | null = null;
+  let failNextCreateGroup = false;
+  let groupSeq = 1;
   let resolvedThreadIds: Record<string, string> = {};
 
   const service: SuperAgentService = createSuperAgentService({
@@ -62,6 +65,21 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       return messageId;
     },
     resolveThreadId: async (messageId) => resolvedThreadIds[messageId],
+    createWorkerGroup: async (input) => {
+      if (failNextCreateGroup) {
+        failNextCreateGroup = false;
+        throw new Error('simulated_create_chat_permission_denied');
+      }
+      const chatId = `oc_created_group_${groupSeq++}`;
+      createdGroups.push({
+        name: input.name,
+        workerAppId: input.workerAppId,
+        ownerOpenId: input.ownerOpenId,
+        chatMode: input.chatMode,
+        chatId,
+      });
+      return { chatId };
+    },
     replyText: async (targetMessageId, text) => {
       const messageId = `om_reply_${msgSeq++}`;
       repliedTexts.push({ targetMessageId, text, messageId });
@@ -101,11 +119,13 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
     localWorkerTurns,
     localRouterTurns,
     peerDeliveries,
+    createdGroups,
     setNow: (ms: number) => { currentNow = ms; },
     setConfig: (next: SuperAgentConfig | undefined) => { config = next; },
     setResolvedThreadId: (msgId: string, threadId: string) => { resolvedThreadIds[msgId] = threadId; },
     failNextLocalWorkerOnce: () => { failNextLocalWorker = true; },
     failNextSendTextOnce: (chatId: string) => { failNextSendTextInChat = chatId; },
+    failNextCreateGroupOnce: () => { failNextCreateGroup = true; },
   };
 }
 
@@ -602,6 +622,75 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         scope: 'chat',
         senderOpenId: 'ou_owner',
       })).toBe('');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('按语义新建专属跟进群（--new-group）：默认走兜底群、显式开新群发新群直达卡、建群失败自动兜底回退', async () => {
+    const h = setupHarness();
+    try {
+      // 0. Router 上下文明确提示默认兜底话题群 vs 按语义 --new-group
+      const ctx = h.service.renderContextBlock({ chatId: 'oc_dm_user', chatType: 'p2p', scope: 'chat', senderOpenId: 'ou_owner' });
+      expect(ctx).toContain('--new-group');
+      expect(ctx).toContain('兜底话题群');
+
+      // 1. 默认 route --new 不传 --new-group → 不建群，走兜底 defaultWorkerChatId
+      const fallbackRoute = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '日常排查', brief: '查一下接口超时' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      expect(fallbackRoute.createdGroup).toBe(false);
+      expect((fallbackRoute.ticket as { workerChatId: string }).workerChatId).toBe('oc_worker_pool');
+      expect(h.createdGroups).toHaveLength(0);
+
+      // 2. 显式 --new-group → 新建专属跟进群、拉入 Owner 与 Worker、回执卡展示新群深链
+      const newGroupRoute = await h.service.handleCli(
+        {
+          action: 'route',
+          isNew: true,
+          createGroup: true,
+          groupName: '双十一支付稳定性专项群',
+          title: '支付稳定性专项',
+          brief: '用户要求开个新群长期跟进支付稳定性改造',
+          workerAppId: 'cli_pay_worker',
+        },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      expect(newGroupRoute.createdGroup).toBe(true);
+      expect(newGroupRoute.groupName).toBe('双十一支付稳定性专项群');
+      expect(newGroupRoute.warning).toBeUndefined();
+      expect(h.createdGroups).toHaveLength(1);
+      expect(h.createdGroups[0]).toMatchObject({
+        name: '双十一支付稳定性专项群',
+        workerAppId: 'cli_pay_worker',
+        ownerOpenId: 'ou_owner',
+        chatId: 'oc_created_group_1',
+      });
+      expect((newGroupRoute.ticket as { workerChatId: string }).workerChatId).toBe('oc_created_group_1');
+      const latestCard = JSON.parse(h.sentCards[h.sentCards.length - 1].cardJson);
+      expect(latestCard.header.title.content).toContain('🆕 已新建跟进群 · T-2');
+      expect(latestCard.body.elements[0].content).toContain('双十一支付稳定性专项群');
+      expect(latestCard.body.elements[0].content).toContain('进入新群跟进');
+      expect(latestCard.body.elements[0].content).toContain('openChatId=oc_created_group_1');
+
+      // 3. 建群失败（如缺权限）→ 自动无损回退到兜底承载群并附带 warning
+      h.failNextCreateGroupOnce();
+      const failedGroupRoute = await h.service.handleCli(
+        { action: 'route', isNew: true, createGroup: true, title: '回退验证', brief: '尝试新建群但无权限' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      expect(failedGroupRoute.createdGroup).toBe(false);
+      expect((failedGroupRoute.ticket as { workerChatId: string }).workerChatId).toBe('oc_worker_pool');
+      expect(String(failedGroupRoute.warning)).toContain('create_group_failed');
+
+      // 4. --new-group 与 --chat 同时指定 → 明确报 400 冲突
+      await expect(
+        h.service.handleCli(
+          { action: 'route', isNew: true, createGroup: true, workerChatId: 'oc_other', title: '冲突', brief: 'test' },
+          { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+        ),
+      ).rejects.toMatchObject({ status: 400, code: 'conflicting_chat_options' } satisfies Partial<SuperAgentError>);
     } finally {
       h.service.close();
     }

@@ -221,7 +221,8 @@ export function renderSuperAgentRouterContextBlock(input: {
     '',
     '路由原则：',
     '1. 属于已有活跃工单的追问/补充 → 执行 `botmux superagent route --ticket <T-N> --message "<补全上下文后的清晰指令>"` 直投到对应子 Thread。',
-    '2. 新的独立任务（开发/排查/调研/长操作） → 执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"` 自动创建工单并拉起隔离的子 Agent Thread（宿主会同步登记订阅并在当前入口回贴带锚点的任务回执）。',
+    '2. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群（避免群列表膨胀）；宿主会自动登记订阅并在当前入口回贴带锚点的任务回执。',
+    '   - **按语义决定是否新建专属跟进群**：绝大多数日常任务走上述默认兜底话题群即可；仅当用户语义明确表达要单独建群/拉群跟进（例如「开个群跟进」「拉个新群处理」「建个新群专门聊这个」），或任务明确需要独立群空间协同跟进时，加上 `--new-group`（可附 `--group-name "<群名>"`、`--group-mode group|topic`）：`botmux superagent route --new --new-group --title "<短标题>" --brief "<自包含任务简报>"`。若建群失败宿主会自动回退到兜底话题群并在返回中附带 warning，届时如实告知用户即可。',
     '3. 上下文补全与润色（关键）：用户口语常省略主语或指代前情（如「改一下那个报错」「按上面说的发版」）。转交给子 Agent 前，必须先结合当前全局/群聊前情（必要时用 `botmux history` / `botmux quoted` 补读）把指代消解清楚，将「明确对象 + 背景约束 + 目标验收 + 用户原话」一并写入 `--brief` / `--message`，让下游子 Agent 无需盲猜即可开工；不要只机械转发半句无头无尾的代词。',
     '4. 极轻量的元问题（查当前有哪些任务、简单问答）可直接回复；不要把多任务混在当前全局会话里写代码。',
     '5. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
@@ -335,10 +336,17 @@ export function formatHandbackRouterPrompt(input: {
   return lines.join('\n');
 }
 
-export function buildSuperAgentThreadJumpMarkdown(ticket: SuperAgentTicket, brand: Brand = 'feishu'): string {
+export function buildSuperAgentThreadJumpMarkdown(
+  ticket: SuperAgentTicket,
+  brand: Brand = 'feishu',
+  opts?: { createdGroup?: boolean },
+): string {
   if (!ticket.workerChatId) return '';
   if (ticket.workerThreadId) {
     return `[🔗 打开子话题](${threadAppLink(ticket.workerChatId, ticket.workerThreadId, brand)})`;
+  }
+  if (opts?.createdGroup) {
+    return `[🔗 进入新群跟进](${chatAppLink(ticket.workerChatId, brand)})`;
   }
   if (ticket.workerChatId !== ticket.originChatId) {
     return `[🔗 打开子任务群](${chatAppLink(ticket.workerChatId, brand)})`;
@@ -346,20 +354,27 @@ export function buildSuperAgentThreadJumpMarkdown(ticket: SuperAgentTicket, bran
   return '';
 }
 
-/** 构造全局入口的「已路由/新建子线程」飞书 JSON 2.0 卡片（带直达子话题深链）。 */
+/** 构造全局入口的「已路由/新建子线程」飞书 JSON 2.0 卡片（带直达子话题/新群深链）。 */
 export function buildSuperAgentReceiptCard(input: {
   ticket: SuperAgentTicket;
   mode: 'new' | 'existing';
   brief?: string;
   brand?: Brand;
+  createdGroup?: boolean;
+  groupName?: string;
 }): string {
-  const { ticket, mode, brief, brand = 'feishu' } = input;
-  const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand);
-  const titlePrefix = mode === 'new' ? '🧵 已创建子线程' : '↪ 已路由至子线程';
+  const { ticket, mode, brief, brand = 'feishu', createdGroup = false, groupName } = input;
+  const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand, { createdGroup });
+  const titlePrefix = mode === 'new'
+    ? (createdGroup ? '🆕 已新建跟进群' : '🧵 已创建子线程')
+    : '↪ 已路由至子线程';
+  const headline = mode === 'new'
+    ? (createdGroup
+        ? `已新建专属跟进群「${escapeInline(groupName || ticket.title)}」并派发任务：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`
+        : `已将任务派发给隔离的子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`)
+    : `已将追问转发给子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`;
   const bodyLines = [
-    mode === 'new'
-      ? `已将任务派发给隔离的子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`
-      : `已将追问转发给子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`,
+    headline,
     ...(brief ? [`> ${escapeInline(brief).slice(0, 180)}`] : []),
     ...(jumpLink ? [`${jumpLink}`] : []),
     `<font color='grey'>直接**引用本卡片**或发送 #${ticket.ticketId} ... 即可零延迟直通该子线程</font>`,
@@ -418,8 +433,8 @@ export const SUPERAGENT_GUIDE_TEXT = `# botmux Super-Agent 使用指南
 Super-Agent 实现「单全局入口 Router + 隔离的子订阅 Agent Thread + 零模型成本引用直通 + Handback 退回重路由」闭环：
 
 ## 常用命令（全局 Router 或子 Worker 会话内均可调用）
-- 新建子工单并拉起子 Agent Thread：
-  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+- 新建子工单并拉起子 Agent Thread（默认落入兜底话题群；按需加 --new-group 新建专属跟进群）：
+  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
 - 将追问路由到已有子工单：
   botmux superagent route --ticket T-1 --message "<追问正文>"
 - 子 Worker 向全局入口回传进展/结果（自动登记引用直通锚点）：

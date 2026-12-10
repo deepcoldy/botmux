@@ -11,7 +11,7 @@ import {
 } from '../core/superagent/model.js';
 
 export const SUPERAGENT_CLI_USAGE = `用法:
-  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
   botmux superagent route --ticket <T-N> --message "<追问内容>"
   botmux superagent relay [--ticket <T-N>] [--status in_progress|blocked|completed|failed] "<回传正文>"
   botmux superagent handback [--ticket <T-N>] --reason "<退回原因>" --message "<原用户消息>" [--source-message-id <om_...>] [--unsubscribe]
@@ -88,6 +88,27 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
     }
     if (arg === '--new') {
       req.isNew = true;
+      continue;
+    }
+    if (arg === '--new-group') {
+      req.createGroup = true;
+      continue;
+    }
+    if (arg === '--group-name') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.groupName = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--group-mode') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      if (r.val !== 'group' && r.val !== 'topic') {
+        return { ok: false, error: `--group-mode 必须是 group | topic，收到：${r.val}` };
+      }
+      req.groupMode = r.val;
+      i = r.next;
       continue;
     }
     if (arg === '--all') {
@@ -285,6 +306,9 @@ export function formatSuperAgentResult(action: SuperAgentCliAction, data: Record
       const mode = data.mode === 'new' ? '新建并路由' : '追投路由';
       const lines = [
         `✓ ${mode}成功：${ticket?.ticketId ?? '-'} · ${ticket?.title ?? ''}`,
+        ...(data.createdGroup === true
+          ? [`  新建跟进群：${String(data.groupName ?? ticket?.title ?? '')} (${ticket?.workerChatId ?? '-'})`]
+          : []),
         ...(ticket?.workerThreadRoot ? [`  Worker Thread：${ticket.workerChatId}/${ticket.workerThreadRoot}`] : []),
         ...(data.receiptMessageId ? [`  全局回执锚点：${String(data.receiptMessageId)}`] : []),
         ...(data.warning ? [`  ⚠ ${String(data.warning)}`] : []),

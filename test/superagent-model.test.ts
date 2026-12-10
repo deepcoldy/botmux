@@ -123,8 +123,28 @@ describe('superagent model & config normalization', () => {
       unsubscribe: true,
     });
 
+    const rNewGrp = parseSuperAgentArgs([
+      'route', '--new', '--new-group', '--group-name', '支付超时专项群', '--group-mode', 'topic',
+      '--title', '排查支付超时', '--brief', '先看近 1h Argos 日志',
+    ]);
+    expect(rNewGrp.ok && !rNewGrp.help && rNewGrp.parsed.request).toMatchObject({
+      action: 'route',
+      isNew: true,
+      createGroup: true,
+      groupName: '支付超时专项群',
+      groupMode: 'topic',
+      title: '排查支付超时',
+    });
+    expect(parseSuperAgentArgs(['route', '--new', '--new-group', '--group-mode', 'invalid']).ok).toBe(false);
+
     expect(parseSuperAgentArgs(['subscribe', '--kind', 'invalid']).ok).toBe(false);
     expect(parseSuperAgentArgs(['--help'])).toEqual({ ok: true, help: true });
     expect(formatSuperAgentResult('status', { enabled: false })).toContain('未开启');
+    expect(formatSuperAgentResult('route', {
+      mode: 'new',
+      createdGroup: true,
+      groupName: '支付超时专项群',
+      ticket: { ticketId: 'T-9', title: '排查支付超时', workerChatId: 'oc_new_9', workerThreadRoot: 'om_9' },
+    })).toContain('新建跟进群：支付超时专项群 (oc_new_9)');
   });
 });

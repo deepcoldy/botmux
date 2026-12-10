@@ -8,6 +8,7 @@
  *   3. 跨 daemon 单写者纪律：所有对 `routerAppId` 分区的工单/订阅写入与全局入口发言均由 Router daemon 承担；
  *   4. 半步失败可重试不静默、Handback 有界防死循环、关单/退订中途介入即时生效。
  */
+import { randomUUID } from 'node:crypto';
 import {
   SUPERAGENT_LIMITS,
   isExternalAllChatsGroup,
@@ -94,6 +95,14 @@ export interface SuperAgentServiceDeps {
   resolveThreadId?: (messageId: string) => Promise<string | undefined>;
   /** 当前 Bot 所属飞书/Lark 品牌（决定 applink 域名）。 */
   getBrand?: () => Brand;
+  /** 按语义新建专属飞书跟进群（拉入 Owner 与目标 Worker Bot），返回新建 chatId。 */
+  createWorkerGroup?: (input: {
+    name: string;
+    workerAppId: string;
+    ownerOpenId?: string;
+    chatMode?: 'group' | 'topic';
+    uuid: string;
+  }) => Promise<{ chatId: string }>;
   /** 回复指定消息，返回飞书 messageId（om_...）。 */
   replyText: (targetMessageId: string, text: string, replyInThread?: boolean, uuid?: string) => Promise<string>;
   /** 在本机当前 daemon 上投递一个 Worker 子 Thread 回合（复用 deliverOwnerBatchTurn）。 */
@@ -490,9 +499,45 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const workerAppId = req.workerAppId
         ? (isValidAppId(req.workerAppId) ? req.workerAppId.trim() : (() => { throw new SuperAgentError(400, 'invalid_worker_app', 'workerAppId 非法'); })())
         : (cfg.defaultWorkerAppId ?? deps.larkAppId);
-      const workerChatId = req.workerChatId
+      if (req.createGroup && req.workerChatId) {
+        throw new SuperAgentError(400, 'conflicting_chat_options', '--new-group 与 --chat 不能同时指定');
+      }
+      const fallbackChatId = req.workerChatId
         ? (isValidChatId(req.workerChatId) ? req.workerChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_worker_chat', 'workerChatId 非法'); })())
         : (cfg.defaultWorkerChatId ?? caller.chatId);
+
+      let workerChatId = fallbackChatId;
+      let createdGroup = false;
+      let createdGroupName: string | undefined;
+      const warnings: string[] = [];
+
+      if (req.createGroup) {
+        const desiredName = truncateField(req.groupName ?? title, 60) || title;
+        if (!deps.createWorkerGroup) {
+          warnings.push(`create_group_unavailable: 未配置飞书建群能力，已回退到兜底群 ${fallbackChatId}`);
+          log('warn', `route --new-group skipped (no createWorkerGroup), falling back to ${fallbackChatId}`);
+        } else {
+          try {
+            const created = await deps.createWorkerGroup({
+              name: desiredName,
+              workerAppId,
+              ownerOpenId: caller.ownerOpenId,
+              ...(req.groupMode ? { chatMode: req.groupMode } : {}),
+              uuid: randomUUID(),
+            });
+            if (!isValidChatId(created?.chatId)) {
+              throw new Error(`invalid created chatId: ${String(created?.chatId ?? '')}`);
+            }
+            workerChatId = created.chatId.trim();
+            createdGroup = true;
+            createdGroupName = desiredName;
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            warnings.push(`create_group_failed: ${reason}（已回退到兜底群 ${fallbackChatId}）`);
+            log('warn', `route --new-group failed (${reason}), falling back to ${fallbackChatId}`);
+          }
+        }
+      }
 
       // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
       const seedText = `🧵 [Super-Agent 子任务] ${title}\n来源入口：${caller.chatId}`;
@@ -572,29 +617,36 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         }
       }
       let receiptMessageId: string | undefined = workerChatId === caller.chatId ? threadRoot : undefined;
-      let warning: string | undefined;
       if (workerChatId !== caller.chatId) {
         try {
-          const fallbackText = `📌 已创建并路由至子线程 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`;
+          const fallbackText = createdGroup
+            ? `🆕 已新建跟进群「${createdGroupName ?? latestTicket.title}」并路由工单 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`
+            : `📌 已创建并路由至子线程 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`;
           const cardJson = buildSuperAgentReceiptCard({
             ticket: latestTicket,
             mode: 'new',
             brief,
             brand: brand(),
+            createdGroup,
+            groupName: createdGroupName,
           });
           receiptMessageId = await sendCardWithTextFallback(caller.chatId, cardJson, fallbackText);
           db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
         } catch (err) {
-          warning = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
-          log('warn', `ticket ${latestTicket.ticketId} receipt post failed: ${warning}`);
+          const receiptWarn = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
+          warnings.push(receiptWarn);
+          log('warn', `ticket ${latestTicket.ticketId} receipt post failed: ${receiptWarn}`);
         }
       }
 
+      const warning = warnings.length > 0 ? warnings.join('; ') : undefined;
       return {
         action: 'route',
         mode: 'new',
         ticket: latestTicket,
         threadRoot,
+        createdGroup,
+        ...(createdGroupName ? { groupName: createdGroupName } : {}),
         ...(sessionId ? { sessionId } : {}),
         ...(receiptMessageId ? { receiptMessageId } : {}),
         ...(warning ? { warning } : {}),

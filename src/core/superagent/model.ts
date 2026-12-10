@@ -157,6 +157,12 @@ export interface SuperAgentCliRequest {
   action: SuperAgentCliAction;
   /** route --new */
   isNew?: boolean;
+  /** route --new --new-group：按语义为该任务新建独立飞书跟进群（失败时自动回退兜底话题群）。 */
+  createGroup?: boolean;
+  /** 新建跟进群时的自定义群名（省略则默认使用工单标题）。 */
+  groupName?: string;
+  /** 新建跟进群的飞书群模式（group | topic，省略走飞书默认 group）。 */
+  groupMode?: 'group' | 'topic';
   ticketId?: string;
   title?: string;
   brief?: string;

@@ -751,6 +751,7 @@ import {
   createSuperAgentService,
   type SuperAgentService,
 } from './core/superagent/service.js';
+import { createChatWithUuid, transferChatOwner } from './services/groups-store.js';
 
 let activeSuperAgentService: SuperAgentService | null = null;
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
@@ -43398,6 +43399,23 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     sendText: (chatId, text, uuid) => sendMessage(cfg.larkAppId, chatId, text, 'text', uuid),
     sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
     getBrand: () => getBotBrand(cfg.larkAppId),
+    createWorkerGroup: async input => {
+      const ownerOpenId = input.ownerOpenId || getDashboardAdminOpenIds(cfg.larkAppId)[0];
+      const created = await createChatWithUuid(cfg.larkAppId, {
+        name: input.name,
+        botIds: [input.workerAppId],
+        userIds: ownerOpenId ? [ownerOpenId] : [],
+        ...(input.chatMode ? { chatMode: input.chatMode } : {}),
+        uuid: input.uuid,
+      });
+      if (ownerOpenId && !created.invalidUserIds.includes(ownerOpenId)) {
+        const transferred = await transferChatOwner(cfg.larkAppId, created.chatId, ownerOpenId);
+        if (!transferred.ok) {
+          logger.warn(`[superagent:${cfg.larkAppId}] transferChatOwner(${created.chatId}) failed: ${transferred.error}`);
+        }
+      }
+      return { chatId: created.chatId };
+    },
     resolveThreadId: async messageId => {
       const detail = await getMessageDetail(cfg.larkAppId, messageId, { userCardContent: false, timeoutMs: 5_000 });
       const tid = detail?.items?.[0]?.thread_id;
