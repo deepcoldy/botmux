@@ -31,7 +31,7 @@ export interface WecomPeerSide {
   trustSameOwnerBots?: boolean;
   /** Unset = on. */
   botToBotSameDir?: boolean;
-  /** Unset = on. */
+  /** Explicitly on only; unset = off (group bot-to-bot mentions are opt-in). */
   botToBotMention?: boolean;
 }
 
@@ -45,7 +45,8 @@ export interface WecomPeerSide {
  *     allowed (and not blocked) user of the target — one user the target does
  *     not know is enough to refuse;
  *  4. for `directory`, the target has not switched botToBotSameDir off;
- *  5. for `mention`, neither side has switched botToBotMention off (unset is on).
+ *  5. for `mention`, both sides have explicitly switched botToBotMention on
+ *     (unset means off: the feature makes another bot speak in a group).
  * The requesting user's own access on the target (denied users, quota) is
  * checked by the target separately.
  */
@@ -65,7 +66,7 @@ export function wecomPeerAccepts(input: {
     && source.allowedUsers.every(user => known.has(user))
     && (input.operation !== 'directory' || target.botToBotSameDir !== false)
     && (input.operation !== 'mention'
-      || (target.botToBotMention !== false && source.botToBotMention !== false));
+      || (target.botToBotMention === true && source.botToBotMention === true));
 }
 
 export function wecomPeerSide(config: WecomConfig): WecomPeerSide {
