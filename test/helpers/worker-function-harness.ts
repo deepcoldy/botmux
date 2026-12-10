@@ -541,6 +541,13 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'recoverSessionRenameAfterPersistentReattach') return () => false;
     if (key === 'recoverUnconfirmedSessionRename') return () => false;
     if (key === 'traexQuestionDeliveryOwnsInput') return () => false;
+    // Antigravity scheduled-turn recovery is a durable sidecar covered by the
+    // focused service tests and the real-worker tmux integration. Unrelated
+    // extracted codexBridgeAttach/Ingest fixtures stay on their original path;
+    // the entries probe must return an empty list (callers read .length).
+    if (key === 'checkpointAntigravityScheduledRecovery') return () => {};
+    if (key === 'reconcileAntigravityDaemonStateAfterAttach') return () => {};
+    if (key === 'antigravityScheduledEntriesForAttach') return () => [];
     // Unrelated submission fixtures do not model the shared native-input hold;
     // focused hard-block suites load the real function with explicit queues.
     if (key === 'holdNativeInputForHardBlock') return () => {};
@@ -832,6 +839,9 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'recoverSessionRenameAfterPersistentReattach') return () => false;
     if (key === 'recoverUnconfirmedSessionRename') return () => false;
     if (key === 'traexQuestionDeliveryOwnsInput') return () => false;
+    if (key === 'checkpointAntigravityScheduledRecovery') return () => {};
+    if (key === 'reconcileAntigravityDaemonStateAfterAttach') return () => {};
+    if (key === 'antigravityScheduledEntriesForAttach') return () => [];
       if (key === 'isDutyTurn') return isDutyTurn;
       if (key === 'privateTurnBlocksSuccessor') return loadWorkerFunction('privateTurnBlocksSuccessor', scope);
       if (key === 'updateSessionTurnNativeAnchor') return () => {};
