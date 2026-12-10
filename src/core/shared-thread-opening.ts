@@ -8,7 +8,7 @@ export class SharedThreadClient {
   private readonly socket: WebSocket;
   private readonly ready: Promise<void>;
   private readonly rpc = new JsonRpcStdioCore({
-    mapRpcError: (method, error) => new Error(`${method}: ${error.message}`),
+    mapRpcError: (method, error) => Object.assign(new Error(`${method}: ${error.message}`), { code: error.code }),
     onMessage: message => {
       if (message.method && message.id !== undefined) {
         this.socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: {

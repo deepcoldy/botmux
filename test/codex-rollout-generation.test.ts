@@ -188,12 +188,77 @@ describe('Codex bridge replay across file generations', () => {
     q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
     expect(q.peek()[0].started).toBe(true);
     const next = rollout('30', `_${GENERATION}`, SID, meta() + '\n' + history + final('native-turn', 'finished', T2));
+    q.noteCodexRolloutRotation(next, SID);
     const events = codexEventsWithStableIds(next, drainCodexRollout(next, 0).events);
     q.ingest(events);
     expect(q.drainEmittable()).toEqual([expect.objectContaining({ turnId: 'delivery', finalText: 'finished' })]);
     q.ingest(events);
     expect(q.drainEmittable()).toEqual([]);
     expect(q.peek()).toEqual([]);
+  });
+
+  it.each([T0, T1])('delivers later replies after a rollout handoff with successor timestamp %s', successorAt => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('interrupted', T0) + user('previous work', T0));
+    const consumed = drainCodexRollout(old, 0);
+    q.ingest(codexEventsWithStableIds(old, consumed.events));
+    expect(q.hasBlockingTurn()).toBe(true);
+    q.absorb(codexConsumedRolloutEvents(old, consumed.newOffset));
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('resumed', successorAt) + user('resume work', successorAt));
+    q.noteCodexRolloutRotation(next, SID);
+    const live = drainCodexRollout(next, 0);
+    q.ingest(codexEventsWithStableIds(next, live.events));
+    expect(q.drainEmittable()).toEqual([]);
+    expect(q.hasBlockingTurn()).toBe(true);
+
+    appendFileSync(next, final('resumed', 'resumed answer', T1));
+    const resumed = drainCodexRollout(next, live.newOffset, live.state);
+    q.ingest(codexEventsWithStableIds(next, resumed.events));
+    expect(q.drainEmittable()).toEqual([]);
+    now += 10_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ sourceTurnId: 'interrupted', terminalStatus: 'ambiguous', finalText: '' }),
+      expect.objectContaining({ sourceTurnId: 'resumed', finalText: 'resumed answer' }),
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+
+    q.mark('feishu-follow-up', 'follow-up', Date.parse(T2));
+    appendFileSync(next, start('follow-up', T2) + user('follow-up', T2) + final('follow-up', 'next answer', T2));
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, resumed.newOffset).events));
+    expect(q.drainEmittable()).toEqual([expect.objectContaining({
+      turnId: 'feishu-follow-up', finalText: 'next answer',
+    })]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it.each([false, true])('preserves an exact predecessor terminal after successor completion (split=%s)', split => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('first', T0) + user('first prompt', T0));
+    const consumed = drainCodexRollout(old, 0);
+    q.ingest(codexEventsWithStableIds(old, consumed.events));
+    q.absorb(codexConsumedRolloutEvents(old, consumed.newOffset));
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1)
+      + final('second', 'second answer', T1) + (split ? '' : final('first', 'first answer', T2)));
+    q.noteCodexRolloutRotation(next, SID);
+    const completed = drainCodexRollout(next, 0);
+    q.ingest(codexEventsWithStableIds(next, completed.events));
+    if (split) {
+      expect(q.drainEmittable()).toEqual([]);
+      now += 1_000;
+      appendFileSync(next, final('first', 'first answer', T2));
+      q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, completed.newOffset, completed.state).events));
+    }
+    expect(q.drainEmittable().map(turn => turn.finalText)).toEqual(['first answer', 'second answer']);
+    expect(q.hasBlockingTurn()).toBe(false);
   });
 
   it('does not compare bare byte offsets across rollout generations for a live steer reply', () => {

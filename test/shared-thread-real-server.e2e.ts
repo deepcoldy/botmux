@@ -86,7 +86,11 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     const read = await client.request('thread/read', { threadId, includeTurns: true });
     expect(read.thread.id).toBe(threadId);
     expect(JSON.stringify(read.thread.turns)).toContain('ACK-e2e-shared-worker');
-    const boundary = read.thread.turns.at(-1).id;
+    const latest = await client.request('thread/turns/list', {
+      threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+    });
+    expect(latest.data).toEqual([expect.objectContaining({ id: read.thread.turns.at(-1).id, status: 'completed' })]);
+    const boundary = latest.data[0].id;
     await client.request('turn/start', { threadId,
       input: [{ type: 'text', text: 'Reply with ACK-after-fork-boundary' }] });
     const sourceDeadline = Date.now() + 30000;

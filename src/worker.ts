@@ -25560,6 +25560,7 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
   // Keep collecting/pending turns and ingest the new generation from zero:
   // stable event ids suppress copied history without discarding a live final.
   codexBridgeAttach(next, 'fresh-empty');
+  if (codexBridgeRolloutPath === next) codexBridgeQueue.noteCodexRolloutRotation(next, sid);
 }
 
 const traexTurnCompletion = new TraexTurnCompletionTracker();
@@ -25648,7 +25649,7 @@ function codexBridgeIngest(opts: {
   if (backend instanceof OrcaBackend) {
     backend.appendWebHistory(renderOrcaTranscriptHistory(result.events));
   }
-  codexBridgeQueue.ingest(result.events);
+  const rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
   if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
     syncAntigravityBaselineTurnDaemons();
   }
@@ -25795,12 +25796,12 @@ function codexBridgeIngest(opts: {
   // about to wake the planner for another round.
   if (opts.signalIdle !== false
     && !structuredBridgeIs('antigravity')
-    && hasAssistantFinal
+    && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
     idleDetector?.fireIdle();
   } else if (opts.signalIdle === false
     && !structuredBridgeIs('antigravity')
-    && hasAssistantFinal
+    && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
     // A caller that must not raise the idle edge inside its own critical
     // section (a flush's post-terminal fence check, an interrupt drain) can

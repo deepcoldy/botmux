@@ -384,6 +384,10 @@ export class CodexBridgeQueue {
   private nextRestoredMarkOrder = 0;
   private lastTranscriptEventTimeMs: number | undefined;
   private collecting: CodexPendingTurn | null = null;
+  private codexRolloutHandoff?: {
+    path: string;
+    predecessors: Map<CodexPendingTurn, number | undefined>;
+  };
   /** Recently closed native turns. Providers can replay terminal/CoT records
    *  after the owning local turn has already drained; without this tombstone
    *  those stable-id events could fall back onto a newer id-less turn. */
@@ -978,6 +982,7 @@ export class CodexBridgeQueue {
     const dropped = this.queue.splice(0);
     if (this.collecting && dropped.includes(this.collecting)) this.collecting = null;
     this.bufferedUnmatched = [];
+    this.codexRolloutHandoff = undefined;
     this.recentlyDroppedInputs.length = 0;
     this.lastClosedAssistantFinalTimeMs = undefined;
     this.lastTranscriptEventTimeMs = undefined;
@@ -1457,15 +1462,66 @@ export class CodexBridgeQueue {
     this.turnStartObserver = fn;
   }
 
+  noteCodexRolloutRotation(path: string, nativeSessionId: string): void {
+    const predecessors = this.queue.filter(turn => turn.started && turn.finalText === undefined
+      && turn.transcriptStartTimeMs !== undefined && turn.sourceTurnId
+      && turn.sourceSessionId === nativeSessionId && !turn.rpcActive);
+    this.codexRolloutHandoff = predecessors.length
+      ? { path, predecessors: new Map(predecessors.map(turn => [turn, undefined])) }
+      : undefined;
+  }
+
+  private settleCodexRolloutPredecessors(terminals: readonly CodexBridgeEvent[]): boolean {
+    const handoff = this.codexRolloutHandoff;
+    if (!handoff) return false;
+    let settled = false;
+    const now = this.now();
+    for (const [predecessor, deadline] of handoff.predecessors) {
+      const startedAt = predecessor.transcriptStartTimeMs;
+      if (startedAt === undefined || predecessor.finalText !== undefined
+        || predecessor.rpcActive || !this.queue.includes(predecessor)) {
+        handoff.predecessors.delete(predecessor);
+        continue;
+      }
+      if (deadline === undefined) {
+        const laterTerminal = terminals.some(ev => ev.sourceSessionId === predecessor.sourceSessionId
+          && ev.sourceTurnId !== predecessor.sourceTurnId
+          && this.queue.some(successor => !handoff.predecessors.has(successor)
+            && successor.sourceSessionId === ev.sourceSessionId
+            && successor.sourceTurnId === ev.sourceTurnId && successor.finalText !== undefined
+            && successor.transcriptStartTimeMs !== undefined && successor.transcriptStartTimeMs >= startedAt));
+        // Allow the exact predecessor terminal to arrive in a separate append.
+        if (laterTerminal) handoff.predecessors.set(predecessor, now + UNMATCHED_REPLAY_WINDOW_MS);
+        continue;
+      }
+      if (now < deadline) continue;
+      predecessor.finalText = '';
+      predecessor.terminalStatus = 'ambiguous';
+      predecessor.terminalErrorCode = 'codex_rollout_replaced';
+      this.rememberClosedNativeTurn(predecessor);
+      if (this.collecting === predecessor) this.collecting = null;
+      handoff.predecessors.delete(predecessor);
+      settled = true;
+    }
+    if (handoff.predecessors.size === 0) this.codexRolloutHandoff = undefined;
+    return settled;
+  }
+
   /** Process newly-appended events. Idempotent on uuid: events with seen
    *  uuids are skipped, so callers can replay safely. */
-  ingest(events: CodexBridgeEvent[]): void {
+  ingest(events: CodexBridgeEvent[]): boolean {
     this.observeTranscriptEventTimes(events);
+    const handoffTerminals: CodexBridgeEvent[] = [];
     for (const ev of events) {
       if (!ev.uuid || this.seen.has(ev.uuid)) continue;
       this.seen.add(ev.uuid);
       this.ingestOne(ev, true);
+      if (this.codexRolloutHandoff && ev.rolloutPath === this.codexRolloutHandoff.path
+        && (ev.kind === 'assistant_final' || ev.kind === 'turn_aborted')) {
+        handoffTerminals.push(ev);
+      }
     }
+    return this.settleCodexRolloutPredecessors(handoffTerminals);
   }
 
   private replayBufferedUnmatched(markTimeMs: number): void {

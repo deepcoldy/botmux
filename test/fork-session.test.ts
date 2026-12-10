@@ -100,7 +100,7 @@ vi.mock('../src/core/shared-thread-opening.js', () => ({
     async initialize() {}
     async request(method: string, params: any) {
       if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
-      return { thread: { id: params.threadId, turns: [{ id: 'settled-turn', status: 'completed' }] } };
+      return { data: [{ id: 'settled-turn', status: 'completed' }] };
     }
     close() {}
   },
@@ -361,6 +361,8 @@ describe('forkSession — frozen launch posture inheritance', () => {
   });
 
   it('prepares a shared child without handing the source ID to terminal fork', async () => {
+    sharedForkMock.requestImpl = vi.fn().mockResolvedValue({ data: [{ id: 'settled-turn', status: 'completed' }] });
+
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     expect(isForkCapableSession(src)).toBe(true);
@@ -375,6 +377,10 @@ describe('forkSession — frozen launch posture inheritance', () => {
     });
     expect(src.session.cliSessionId).toBe('cli-native-src-abc');
     expect(src.session.existingAppServerEndpoint).toBe('unix:///tmp/server.sock');
+    expect(sharedForkMock.requestImpl).toHaveBeenCalledExactlyOnceWith('thread/turns/list', {
+      threadId: src.session.cliSessionId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+    });
+
   });
 
   it('launches the server-fork child with hasHistory=false because history lives on the server thread', async () => {
@@ -389,7 +395,7 @@ describe('forkSession — frozen launch posture inheritance', () => {
 
   it('returns a distinct server-busy code when the source last turn is inProgress', async () => {
     sharedForkMock.requestImpl = async () => ({
-      thread: { id: 'cli-native-src-abc', turns: [{ id: 'turn-live', status: 'inProgress' }] },
+      data: [{ id: 'turn-live', status: 'inProgress' }],
     });
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
@@ -401,6 +407,17 @@ describe('forkSession — frozen launch posture inheritance', () => {
     // The boundary read happens before the child row is minted.
     expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
     expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses the legacy source read when the App Server lacks the list method', async () => {
+    sharedForkMock.requestImpl = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Method not found'), { code: -32601 }))
+      .mockResolvedValueOnce({ thread: { id: 'cli-native-src-abc', turns: [{ id: 'legacy-last', status: 'completed' }] } });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.sharedThreadOpening?.sourceLastTurnId).toBe('legacy-last');
   });
 
   it('returns fork_source_unavailable without minting when the shared source read throws', async () => {
