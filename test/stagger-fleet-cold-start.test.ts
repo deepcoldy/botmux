@@ -420,6 +420,90 @@ describe('fleet cold-start staggering', () => {
       process.removeListener('SIGHUP', onHup);
     }
   });
+
+  it('does not let orphan-retirement terminal write flash a configured dead row to stopped before respawn (#4865)', async () => {
+    const configDir = dirname(fleetStatePath());
+    mkdirSync(configDir, { recursive: true });
+    const appIdT = 'cli_claim_window_retire_t';
+    writeFileSync(join(configDir, 'bots.json'), JSON.stringify([
+      { name: 'retire-target-bot', larkAppId: appIdT },
+    ]));
+    writeFileSync(fleetCommandPath(), JSON.stringify({ commands: [] }));
+    const resolvedT = resolveFleetBotByAppId(appIdT)!;
+    const targetName = resolvedT.name;
+    const gateName = 'retire-gate';
+    const nowIso = new Date().toISOString();
+    // Order matters: T first. A dead orphan retires synchronously inside the
+    // start() orphan scan (stale pid skips the SIGTERM await), so by the time G's
+    // pidExists hook runs, T's terminal write has already landed.
+    writeFleetState(fleetStatePath(), {
+      supervisorPid: 0,
+      supervisorStartedAt: nowIso,
+      procs: [
+        { name: targetName, appId: appIdT, pid: 999_992, generation: 1, status: 'online', restarts: 0, startedAt: nowIso },
+        { name: gateName, appId: '', pid: 999_991, generation: 1, status: 'online', restarts: 0, startedAt: nowIso },
+      ],
+    });
+    const fleet: FleetBotSpec[] = [
+      {
+        name: targetName, appId: appIdT, botIndex: resolvedT.botIndex,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+      },
+      {
+        name: gateName, appId: '', botIndex: 1,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+      },
+    ];
+
+    let probed = false;
+    let probeResult: ReturnType<typeof stopBotViaSupervisor> | undefined;
+    const sup = new FleetSupervisor({
+      statePath: fleetStatePath(),
+      distDir: join(configDir, 'dist'),
+      daemonEnv: {},
+      cwd: configDir,
+      log: () => {},
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        pidExists: (pid) => {
+          if (!probed && pid === 999_991) {
+            probed = true;
+            // T's retire terminal write is already on disk. It must still read
+            // 'launching' (respawn pending), not a false 'stopped'.
+            probeResult = stopBotViaSupervisor(appIdT, () => 'retire-window-stop', () => new Date().toISOString(), 0);
+          }
+          return fleetProcessIdentityRuntime.pidExists(pid);
+        },
+      },
+    });
+    supervisors.push(sup);
+
+    let drainChain: Promise<void> = Promise.resolve();
+    const onHup = () => {
+      drainChain = drainChain.then(async () => {
+        const commands = drainFleetCommands(fleetCommandPath());
+        if (commands.length) await sup.drainCommands(commands);
+      }).catch(() => {});
+    };
+    process.on('SIGHUP', onHup);
+    try {
+      sup.start(fleet);
+      expect(probed).toBe(true);
+      expect(probeResult).toMatchObject({ ok: false, reason: 'timeout', name: targetName });
+
+      const stopped = await waitFor(() => {
+        const p = readFleetState(fleetStatePath())?.procs.find((x) => x.name === targetName);
+        return p?.status === 'stopped';
+      }, 5000);
+      expect(stopped).toBe(true);
+      await drainChain;
+      const row = readFleetState(fleetStatePath())?.procs.find((x) => x.name === targetName);
+      expect(row?.status).toBe('stopped');
+      expect(row?.pid ?? 0).toBe(0);
+    } finally {
+      process.removeListener('SIGHUP', onHup);
+    }
+  });
 });
 
 function readMarkerLines(path: string): number {

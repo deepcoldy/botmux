@@ -36,7 +36,10 @@ vi.mock('../src/utils/atomic-write.js', async importOriginal => {
           ? state.procs.length === 0
           : state.procs.some(p => fault.transition === 'admission'
             ? p.pid === fault.pid && p.status === 'launching'
-            : p.name === 'botmux-old' && p.pid === 0 && p.status === 'stopped')) {
+            // The completion write clears the old pid. A configured member is
+            // kept 'launching' (respawn pending) after #4865; accept both so the
+            // fault still binds to this pid-0 completion write.
+            : p.name === 'botmux-old' && p.pid === 0 && (p.status === 'stopped' || p.status === 'launching'))) {
           fault.failed = true;
           throw Object.assign(new Error('injected ENOSPC'), { code: 'ENOSPC' });
         }

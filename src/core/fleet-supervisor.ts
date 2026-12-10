@@ -41,6 +41,7 @@ import {
   decideExternalPolicyExit,
   freshProc,
   planStart,
+  statusForDeadProcAtStart,
   DEFAULT_RESTART_POLICY,
   FLEET_GRACEFUL_EXIT_CODE,
   type ExternalRestartPolicy,
@@ -427,7 +428,7 @@ export class FleetSupervisor {
           // Configured members are about to be started by this same start() pass;
           // keep them 'launching' (pid 0) instead of briefly flashing 'stopped',
           // which would let stopBotViaSupervisor() short-circuit as already-stopped (#4865).
-          p.status = specByName.has(p.name) ? 'launching' : 'stopped';
+          p.status = statusForDeadProcAtStart(specByName.has(p.name));
         } else if (p.pid > 1 && !this.children.has(p.name) && (this.specForProc(p) || this.orphanStops.has(p.name))) {
           // Retirement admission may have failed its first write. A successful
           // reconcile still cannot publish an unowned PID as healthy.
@@ -564,8 +565,15 @@ export class FleetSupervisor {
     mutateFleetState(this.opts.statePath, cur => {
       const row = cur.procs.find(p => p.name === proc.name && p.pid === proc.pid && p.generation === proc.generation);
       if (row) {
-        row.status = 'stopped'; row.pid = 0;
-        if (!this.knownSpecs.has(row.name)) cur.procs = cur.procs.filter(p => p !== row);
+        // A configured member is respawned by this same start() pass, so keep it
+        // 'launching' rather than flashing 'stopped' before the spawn; a
+        // concurrent stop-bot must enqueue instead of short-circuiting (#4865).
+        // Explicit stopOneBot callers authoritatively write 'stopped' right
+        // after this await. Unconfigured rows are retired and dropped.
+        const namedSpec = this.knownSpecs.has(row.name);
+        row.status = statusForDeadProcAtStart(namedSpec);
+        row.pid = 0;
+        if (!namedSpec) cur.procs = cur.procs.filter(p => p !== row);
       }
       return cur;
     });
