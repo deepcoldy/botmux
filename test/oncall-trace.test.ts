@@ -2304,6 +2304,91 @@ it('#4810 R9: a historical long dash run must not hide a later short-dash block'
   expect(priorOut).not.toContain('SECOND');
 });
 
+it('#4810 R10: bare nested private declaration, compact/glued labels and boundary-aware SID keys', () => {
+  // A dash-less nested BEGIN inside an active block must converge closed; the
+  // first ordinary END must not close the outer block early and leave material
+  // after it unredacted.
+  const bareNested = [
+    '-----BEGIN PRIVATE KEY-----',
+    'outer',
+    'BEGIN PRIVATE KEY-----',
+    'inner',
+    '-----END PRIVATE KEY-----',
+    'LEAK-AFTER',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  const bareNestedOut = scrubTraceArtifactText(bareNested);
+  for (const secret of ['outer', 'inner', 'LEAK-AFTER']) {
+    expect(bareNestedOut).not.toContain(secret);
+  }
+  // A dash-less private declaration while idle is a malformed private header.
+  const bareIdle = 'prefix\nBEGIN PRIVATE KEY-----\nSECRET-BARE\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(bareIdle)).not.toContain('SECRET-BARE');
+  // Separator punctuation between PRIVATE and KEY must still be recognized.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE- KEY-----\nX')).not.toContain('X');
+
+  // Compact label without the space is a recognizable private block and is wiped.
+  const compact = '-----BEGIN PRIVATEKEY-----\nSECRET-NOSPACE\n-----END PRIVATEKEY-----';
+  const compactOut = scrubTraceArtifactText(compact);
+  expect(compactOut).not.toContain('SECRET-NOSPACE');
+  // A 1-2 dash run inside the label is punctuation, not the closing delimiter;
+  // the malformed header fails closed instead of truncating the label to PRIVATE.
+  const dashLabel = '-----BEGIN PRIVATE- KEY-----\nSECRET-DASHSP\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(dashLabel)).not.toContain('SECRET-DASHSP');
+  const underLabel = '-----BEGIN PRIVATE_KEY-----\nSECRET-US\n-----END PRIVATE_KEY-----';
+  expect(scrubTraceArtifactText(underLabel)).not.toContain('SECRET-US');
+
+  // Negative controls: certificates, public keys and ordinary prose survive.
+  const cert = '-----BEGIN CERTIFICATE-----\nMIIBfakeCERT\n-----END CERTIFICATE-----\n';
+  expect(scrubTraceArtifactText(cert)).toBe(cert);
+  const pub = '-----BEGIN PUBLIC KEY-----\nMFkwEwYH\n-----END PUBLIC KEY-----\n';
+  expect(scrubTraceArtifactText(pub)).toBe(pub);
+  expect(scrubTraceArtifactText('ordinary text mentions BEGIN but no key block'))
+    .toBe('ordinary text mentions BEGIN but no key block');
+
+  // Boundary-aware compact SID classification: camelCase already splits these,
+  // so the stem's final `s` must not be re-glued into a fake `sid` morpheme.
+  // The same holds for the all-lowercase compact forms, where an arbitrary
+  // `*sid` suffix would otherwise accept every `<stem>s+id` word.
+  for (const key of [
+    'hasId', 'hasID', 'thisId', 'statusId', 'possessionId', 'possessionIds',
+    'hasid', 'hasids', 'thisid', 'thisids', 'statusid', 'statusids',
+    'possessionid', 'possessionids', 'obsessionid', 'nonsessionids', 'resid',
+  ]) {
+    expect(isTraceSecretKey(key)).toBe(false);
+  }
+  // The explicitly supported compact session/SID carriers stay classified,
+  // including when a separator prefix reaches the compact carrier segment.
+  for (const key of [
+    'requestsessionid', 'REQUESTSESSIONID', 'requestsessionids', 'requestsid',
+    'REQUESTSID', 'requestsids', 'x-requestsid',
+  ]) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  // Raw assignment values for ordinary IDs are preserved verbatim.
+  expect(scrubTraceArtifactText('hasId=false next=public')).toBe('hasId=false next=public');
+  expect(scrubTraceArtifactText('statusId=public-value')).toBe('statusId=public-value');
+  // Structured encoding must not replace these ordinary fields wholesale.
+  const enc = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r10' },
+    { input: { hasId: false, statusId: 'public-value', possessionId: 42, requestsid: 'OPAQUE-SID' } },
+  );
+  const parsed = JSON.parse(enc.replace(/\n$/, '')) as { input: Record<string, unknown> };
+  expect(parsed.input.hasId).toBe(false);
+  expect(parsed.input.statusId).toBe('public-value');
+  expect(parsed.input.possessionId).toBe(42);
+  expect(parsed.input.requestsid).toBe('<redacted>');
+  expect(enc).not.toContain('OPAQUE-SID');
+
+  // Cross-line lead resolution must stay linear: the old per-keyword slice of
+  // the long preceding line was O(n^2) (~2.3s at ~960KB). Generous budget only
+  // trips a quadratic regression.
+  const crossLine = '---' + 'A'.repeat(480_000) + '\n' + 'BEGIN '.repeat(80_000);
+  const t0 = Date.now();
+  scrubTraceArtifactText(crossLine);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

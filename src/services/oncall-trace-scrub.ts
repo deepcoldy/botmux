@@ -81,6 +81,22 @@ function isCookieFamilyKey(key: string): boolean {
   return /cookies?$/.test(key.toLowerCase().replace(/[-_\s]+/g, ''));
 }
 
+/** Compact (no case/separator boundary) session-id carriers we deliberately
+ *  support. An arbitrary `*sid` suffix is not a reliable boundary model: it
+ *  glues the final `s` of ordinary stems onto `id` (`hasid` = has+id,
+ *  `thisid`, `statusid`, `possessionid`) and over-redacts. Only the bare
+ *  `sessionid(s)` form (empty prefix) and the explicitly supported `request`
+ *  carrier (`requestsid`, `requestsessionid`) are trusted. CamelCase /
+ *  snake_case carriers are already split into segments and matched above. */
+const compactSessionIdPrefixes = new Set(['', 'request']);
+
+function compactPartIsSessionId(part: string): boolean {
+  let m = part.match(/^(.*?)sessionids?$/);
+  if (m) return compactSessionIdPrefixes.has(m[1]!);
+  m = part.match(/^(.*?)sids?$/);
+  return m ? compactSessionIdPrefixes.has(m[1]!) : false;
+}
+
 /** Session/SID keys whose value may be a comma-separated list of IDs.
  *  Matching is segment-based so a word merely containing "session"
  *  (`obsessionId`, `nonsessionIds`) is not treated as a session id. */
@@ -93,16 +109,10 @@ function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boo
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
   }
-  // Compact all-lowercase compounds (`requestsessionid`, `requestsid`,
-  // `sessionids`): the credential morpheme is a suffix. This is boundary-aware
-  // by anchoring at the end and exempting the known words where the morpheme is
-  // bound inside an unrelated word (`obsession`/`non`/`resid`).
-  const c = key.toLowerCase().replace(/[-_\s]+/g, '');
-  let m = c.match(/^(.*?)sessionids?$/);
-  if (m) return m[1] !== 'ob' && m[1] !== 'non';
-  m = c.match(/^(.*?)sids?$/);
-  if (m) return m[1] !== 're'; // `resid` is not a session/SID key
-  return false;
+  // Compact one-token suffixes (`requestsid`, `requestsessionid`,
+  // `sessionids`) are evaluated per normalized segment so a prefix separated by
+  // `-`/`_` still reaches the compact carrier segment.
+  return parts.some(compactPartIsSessionId);
 }
 
 /** Whether an unquoted value may itself contain separator-delimited items
@@ -329,29 +339,67 @@ interface PemMarker {
   adjacentKeyword: boolean;
 }
 
+/** Bounded window after a dash-less keyword in which a private-key label may
+ *  appear. Real labels are short (`ENCRYPTED PRIVATE KEY` is 21 chars); the
+ *  cap keeps dense bare keywords (`BEGIN `.repeat(n)) linear. */
+const barePrivateWindow = 96;
+
+/** A dash-less `BEGIN/END` keyword whose bounded same-line window still names a
+ *  private key declaration (`BEGIN PRIVATE KEY-----`, `BEGIN PRIVATEKEY`,
+ *  `BEGIN PRIVATE- KEY`). Such a keyword is a malformed marker and must fail
+ *  closed; an ordinary prose keyword without the private label returns null. */
+function parseBarePrivateMarker(
+  text: string,
+  kwEnd: number,
+  lineEnd: number,
+): Pick<PemMarker, 'label' | 'privateKey'> | null {
+  const end = Math.min(lineEnd, kwEnd + barePrivateWindow, text.length);
+  // Compact alphanumerics so spaces, `-`, `_`, `.`, `/` separators between
+  // PRIVATE and KEY all collapse to the contiguous `PRIVATEKEY` morpheme. The
+  // window is capped, so dense bare keywords stay linear.
+  const compactWindow = text.slice(kwEnd, end).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!compactWindow.includes('PRIVATEKEY')) return null;
+  return { label: 'PRIVATE KEY', privateKey: true };
+}
+
 /** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
  *  precomputed list of `[start,end)` runs of >=3 dashes; the nearest run on the
- *  same line before the keyword supplies the lead dashes and any glue. The
- *  forward label scan is cursor-consumed by the caller, so total work is linear
- *  even for overlapping dash-keyword runs. */
+ *  same line before the keyword supplies the lead dashes and any glue.
+ *  `lineStarts` (offset of every line's first char) makes the same-line test
+ *  O(log n) instead of slicing/scanning the whole preceding prefix. The forward
+ *  label scan is cursor-consumed by the caller, so total work is linear even for
+ *  overlapping dash-keyword runs. */
 function parsePemMarker(
   text: string,
   kw: RegExpExecArray,
   dashRuns: ReadonlyArray<readonly [number, number]>,
+  lineStarts: ReadonlyArray<number>,
 ): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
   const kwEnd = kwStart + kind.length;
 
+  // Locate the line containing the keyword (last line start <= kwStart).
+  let li = 0;
+  let hi = lineStarts.length;
+  while (li < hi) {
+    const mid = (li + hi) >> 1;
+    if (lineStarts[mid]! <= kwStart) li = mid + 1;
+    else hi = mid;
+  }
+  const lineIndex = li - 1;
+  const lineStart = lineStarts[lineIndex]!;
+  const lineEnd = lineStarts[lineIndex + 1] ?? text.length;
+
   // Resolve the lead dash run. First prefer the dash run IMMEDIATELY adjacent
   // to the keyword (counted backward): this is orthogonal to any older long run
   // on a previous line (a `---` divider or prior block must not hide a later
   // `--BEGIN`). Otherwise the dash run is separated by glue (`-----XEND`), so
-  // binary-search the precomputed >=3 runs on the same line.
-  let leadStart: number;
-  let leadEnd: number;
-  let leadDashes: number;
-  let leadGlue: string;
+  // binary-search the precomputed >=3 runs and require it to be on this line.
+  let leadStart = -1;
+  let leadEnd = -1;
+  let leadDashes = 0;
+  let leadGlue = '';
 
   let adjacent = kwStart;
   while (adjacent > 0 && text[adjacent - 1] === '-') adjacent--;
@@ -363,20 +411,39 @@ function parsePemMarker(
     leadGlue = '';
   } else {
     let lo = 0;
-    let hi = dashRuns.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
+    let hiRun = dashRuns.length;
+    while (lo < hiRun) {
+      const mid = (lo + hiRun) >> 1;
       if (dashRuns[mid]![1] <= kwStart) lo = mid + 1;
-      else hi = mid;
+      else hiRun = mid;
     }
     const lead = lo > 0 ? dashRuns[lo - 1] : undefined;
-    if (!lead) return null;
-    [leadStart, leadEnd] = lead;
-    if (kwStart - leadEnd > 0 && /[\r\n]/.test(text.slice(leadEnd, kwStart))) return null; // different line
-    leadGlue = text.slice(leadEnd, kwStart);
-    leadDashes = leadEnd - leadStart;
+    // The run must start on the keyword's own line; a run on a prior line (a
+    // long divider followed by a huge line) must not be treated as lead. This
+    // O(1) boundary check replaces the former `slice(...).test(/[\r\n]/)` that
+    // rescanned the same long prefix per dense keyword.
+    if (lead && lead[0] >= lineStart) {
+      [leadStart, leadEnd] = lead;
+      leadGlue = text.slice(leadEnd, kwStart);
+      leadDashes = leadEnd - leadStart;
+    }
   }
-  if (leadDashes < 1) return null; // prose keyword, not a marker
+  if (leadDashes < 1) {
+    // No dash lead on this line. A dash-less private declaration is still a
+    // recognizable malformed marker (bare nested BEGIN inside a block must not
+    // be ignored); anything else is prose and not a marker.
+    const bare = parseBarePrivateMarker(text, kwEnd, lineEnd);
+    if (!bare) return null;
+    return {
+      kind,
+      start: kwStart,
+      end: kwEnd,
+      label: bare.label,
+      privateKey: bare.privateKey,
+      canonical: false,
+      adjacentKeyword: false,
+    };
+  }
   // Strict PEM has the keyword directly after the dash run, and the dash run
   // directly after line-start/whitespace. Any glue on either side (`X-----END`,
   // `-----XEND`, `----- END`) makes the header malformed.
@@ -400,9 +467,16 @@ function parsePemMarker(
       const runStart = f;
       let runEnd = f;
       while (runEnd < text.length && text[runEnd] === '-') runEnd++;
+      const runLen = runEnd - runStart;
       const after = text[runEnd];
+      if (runLen < 3) {
+        // A 1-2 dash run is never a PEM delimiter: treat it as intra-label
+        // punctuation so `PRIVATE- KEY` is not truncated to `PRIVATE`.
+        f = runEnd;
+        continue;
+      }
       if (after !== undefined && /[A-Za-z0-9_]/.test(after)) {
-        // A dash run glued to a label character is an intra-label hyphen
+        // A >=3 dash run glued to a label character is an intra-label hyphen
         // (e.g. `BEGIN-PRIVATE`, or a run separating an adjacent marker).
         f = runEnd;
         continue;
@@ -429,6 +503,12 @@ function parsePemMarker(
   const tailClean = tail >= text.length || text[tail] === '\n';
 
   const label = labelRaw.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+  // Compact the label to alphanumerics before testing: this accepts the strict
+  // `PRIVATE KEY` as well as glue/omitted separators (`PRIVATEKEY`,
+  // `PRIVATE- KEY`, `PRIVATE_KEY`) without weakening the canonical shape check
+  // above (those malformed labels still fail `canonical` and converge closed).
+  const compactLabel = labelRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const privateKey = compactLabel.includes('PRIVATEKEY');
   const canonical = leadDashes === 5 && closeDashes === 5
     && leadCanonical
     && /^[A-Z0-9 ]*$/i.test(labelRaw) && tailClean;
@@ -438,7 +518,7 @@ function parsePemMarker(
     start: leadStart,
     end: closeEnd,
     label,
-    privateKey: label.includes('PRIVATE KEY'),
+    privateKey,
     canonical,
     adjacentKeyword,
   };
@@ -456,12 +536,15 @@ function scrubPemBlocks(text: string): string {
   let activeLabel: string | null = null;
   // One linear pass to index every >=3-dash run for O(log D) lead lookup.
   const dashRuns: Array<[number, number]> = [];
+  // One linear pass to index line starts for O(log L) same-line checks.
+  const lineStarts: number[] = [0];
   for (let q = 0; q < text.length;) {
     if (text[q] === '-') {
       const s = q;
       while (q < text.length && text[q] === '-') q++;
       if (q - s >= 3) dashRuns.push([s, q]);
     } else {
+      if (text[q] === '\n') lineStarts.push(q + 1);
       q++;
     }
   }
@@ -475,7 +558,7 @@ function scrubPemBlocks(text: string): string {
 
   let markerMatch: RegExpExecArray | null;
   while ((markerMatch = pemKeywordPattern.exec(text))) {
-    const marker = parsePemMarker(text, markerMatch, dashRuns);
+    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts);
     if (!marker) continue;
     // Consume this whole header so overlapping keywords inside its label are
     // not re-parsed (that overlap made the label scan O(n^2)). A later marker
