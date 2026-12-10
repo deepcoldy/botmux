@@ -48,9 +48,12 @@ if (nestedBwrap && !canNestBwrap) {
 const itNested = it.skipIf(!canNestBwrap);
 // 阳性对照：不启用兼容过滤时，同一套 bwrap 与 --cap-drop ALL 下允许创建嵌套 userns。
 // AppArmor 等宿主策略本身拒绝嵌套 userns 时跳过因果断言，避免假绿。
+// 用 `unshare -U`（只创建 user namespace）而非 `-Ur`：后者还要写 uid_map，在 root +
+// --cap-drop ALL 的宿主上会因缺少父命名空间 CAP_SETUID 而在写映射阶段失败，与 seccomp
+// 无关，会让对照恒失败、用例在 root/自建 runner 上被静默跳过。
 const canNestUserns = canRunBwrap && supported && (() => {
   const control = linuxIsolationLaunch(hostBwrap(), [
-    '--cap-drop', 'ALL', ...bwrapArgs, '/bin/sh', '-c', 'command -v unshare >/dev/null && unshare -Ur true',
+    '--cap-drop', 'ALL', ...bwrapArgs, '/bin/sh', '-c', 'unshare -U true',
   ]);
   return spawnSync(control.bin, control.args, { stdio: 'ignore', timeout: 5_000 }).status === 0;
 })();
@@ -328,7 +331,7 @@ describe.skipIf(!canRunBwrap || !supported)('Linux isolation kernel probe', () =
 
   itNestUserns('兼容模式过滤器实际阻断嵌套 userns（带未启用过滤的阳性对照）', () => {
     const launch = linuxIsolationLaunch(hostBwrap(), [
-      '--cap-drop', 'ALL', ...bwrapArgs, '/bin/sh', '-c', 'unshare -Ur true',
+      '--cap-drop', 'ALL', ...bwrapArgs, '/bin/sh', '-c', 'unshare -U true',
     ], { blockUserns: true });
     const result = spawnSync(launch.bin, launch.args, { encoding: 'utf8', timeout: 10_000 });
     expect(result.error).toBeUndefined();
