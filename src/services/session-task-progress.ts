@@ -14,6 +14,7 @@ import { isNativeTopicId } from '../core/native-topic-id.js';
 import type { DispatchRegistry } from '../core/dispatch-registry.js';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import { parseAntigravitySystemMessage } from './antigravity-transcript.js';
+import { parseCodexSubagentActivity } from './codex-transcript.js';
 import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { readSessionsByRoots } from './session-store.js';
@@ -137,6 +138,12 @@ function parseArgsObject(raw: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function codexSubagentLabel(value: unknown): string {
+  // Codex can persist collaboration prompts as encrypted Fernet payloads.
+  if (typeof value !== 'string' || /^gAAAA[A-Za-z0-9_-]{40,}/.test(value.trimStart())) return '';
+  return cleanLabel(value);
+}
+
 interface SubagentRecord {
   id: string;
   title: string;
@@ -159,7 +166,7 @@ interface NativeSubagentFoldState {
   kind: TodoDialect;
   items: Map<string, SubagentRecord>;
   byAgentId: Map<string, SubagentRecord>;
-  codexPendingCalls: Map<string, { title: string; assignee?: string }>;
+  codexSpawnCalls: Map<string, SubagentRecord>;
   agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
 }
 
@@ -168,9 +175,18 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
     kind,
     items: new Map(),
     byAgentId: new Map(),
-    codexPendingCalls: new Map(),
+    codexSpawnCalls: new Map(),
     agyPendingLaunches: [],
   };
+}
+
+function bindCodexSubagent(state: NativeSubagentFoldState, item: SubagentRecord, id: string): void {
+  if (item.id !== id) {
+    state.items.delete(item.id);
+    item.id = id;
+    state.items.set(id, item);
+  }
+  state.byAgentId.set(id, item);
 }
 
 function rememberClaudeAgentId(
@@ -304,6 +320,22 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   }
 
   if (state.kind === 'codex') {
+    const activity = parseCodexSubagentActivity(entry);
+    if (activity?.kind === 'started') {
+      // The native start can be persisted before or after the tool output.
+      const item = activity.itemId ? state.codexSpawnCalls.get(activity.itemId) : undefined;
+      if (item) {
+        item.agentId = activity.threadId;
+        bindCodexSubagent(state, item, activity.threadId);
+        if (activity.agentPath) state.byAgentId.set(activity.agentPath, item);
+      }
+      return;
+    }
+    if (activity?.kind === 'completed') {
+      const item = state.items.get(activity.threadId);
+      if (item?.state === 'running') item.state = 'done';
+      return;
+    }
     if (entry?.type !== 'response_item') return;
     const payload = entry.payload ?? {};
     if (payload.type === 'function_call') {
@@ -311,37 +343,34 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
       const args = parseArgsObject(payload.arguments ?? payload.input);
       if (name === 'spawn_agent' && callId) {
-        const title = cleanLabel(args?.task ?? args?.title ?? args?.message ?? args?.prompt ?? '子代理任务');
+        if (state.codexSpawnCalls.has(callId)) return;
+        const title = [args?.title, args?.task_name, args?.task, args?.message, args?.prompt]
+          .map(codexSubagentLabel).find(Boolean) || '子代理任务';
         const assignee = cleanLabel(args?.agent_type ?? args?.role ?? '', 32) || undefined;
-        const tempId = `call:${callId}`;
-        state.codexPendingCalls.set(callId, { title: title || '子代理任务', ...(assignee ? { assignee } : {}) });
-        state.items.set(tempId, { id: tempId, title: title || '子代理任务', ...(assignee ? { assignee } : {}), state: 'running' });
+        const item: SubagentRecord = { id: `call:${callId}`, title, assignee, state: 'running' };
+        state.codexSpawnCalls.set(callId, item);
+        state.items.set(item.id, item);
       } else if (name === 'close_agent') {
         const targetId = typeof args?.id === 'string' ? args.id.trim()
-          : typeof args?.agent_id === 'string' ? args.agent_id.trim() : '';
-        const target = targetId ? state.items.get(targetId) : undefined;
+          : typeof args?.agent_id === 'string' ? args.agent_id.trim()
+            : typeof args?.task_name === 'string' ? args.task_name.trim() : '';
+        const target = state.byAgentId.get(targetId);
         if (target && target.state === 'running') target.state = 'done';
       }
     } else if (payload.type === 'function_call_output') {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
-      const pending = callId ? state.codexPendingCalls.get(callId) : undefined;
+      const spawned = state.codexSpawnCalls.get(callId);
       const outObj = parseArgsObject(payload.output);
-      if (pending) {
-        state.codexPendingCalls.delete(callId);
-        state.items.delete(`call:${callId}`);
-        const agentId = typeof outObj?.agent_id === 'string' ? outObj.agent_id.trim()
-          : typeof outObj?.thread_id === 'string' ? outObj.thread_id.trim()
-            : typeof outObj?.id === 'string' ? outObj.id.trim()
-              : callId;
-        state.items.set(agentId, {
-          id: agentId,
-          title: pending.title,
-          ...(pending.assignee ? { assignee: pending.assignee } : {}),
-          state: 'running',
-        });
+      if (spawned) {
+        const resultId = [outObj?.agent_id, outObj?.thread_id, outObj?.id]
+          .find((id): id is string => typeof id === 'string' && !!id.trim())?.trim();
+        if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
+        if (typeof outObj?.task_name === 'string' && !state.byAgentId.has(outObj.task_name)) {
+          state.byAgentId.set(outObj.task_name, spawned);
+        }
       } else if (outObj?.status && typeof outObj.status === 'object' && !Array.isArray(outObj.status)) {
         for (const [agentId, rawSt] of Object.entries(outObj.status as Record<string, unknown>)) {
-          const item = state.items.get(agentId);
+          const item = state.byAgentId.get(agentId);
           if (!item) continue;
           if (rawSt === 'completed' || (rawSt && typeof rawSt === 'object' && ('completed' in rawSt || 'shutdown' in rawSt))) {
             item.state = 'done';

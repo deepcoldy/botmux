@@ -263,6 +263,63 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(readSessionTaskProgress(session).children).toMatchObject([{ id: "agent_abc", state: "done" }]);
   });
 
+  it("settles named Codex App subagents from native events and keeps protected prompts off the card", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "10");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abcdef";
+    const childA = "01234567-89ab-4def-8123-456789abcdea";
+    const childB = "01234567-89ab-4def-8123-456789abcdeb";
+    const rollout = join(day, `rollout-2026-12-10T01-14-37-${cliSessionId}.jsonl`);
+    const item = (payload: Record<string, unknown>) => ({ type: "response_item", payload });
+    const activity = (kind: string, id: string, threadId: string, path: string) => ({
+      type: "event_msg",
+      payload: { type: "item_completed", item: {
+        type: "SubAgentActivity", kind, id, agent_thread_id: threadId, agent_path: path,
+      } },
+    });
+    const protectedPrompt = `gAAAA${"x".repeat(120)}`;
+    const spawn = (id: string, taskName?: string) => item({
+      type: "function_call", name: "spawn_agent", call_id: id,
+      arguments: JSON.stringify({ task_name: taskName, message: protectedPrompt }),
+    });
+    const result = (id: string, path: string) => item({
+      type: "function_call_output", call_id: id, output: JSON.stringify({ task_name: path }),
+    });
+    const append = (...events: ReturnType<typeof item>[]) =>
+      writeFileSync(rollout, events.map(event => JSON.stringify(event)).join("\n") + "\n", { flag: "a" });
+    mkdirSync(day, { recursive: true });
+    append(
+      { type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } },
+      spawn("call_a", "review_routes"),
+      activity("started", "call_a", childA, "/root/review_routes"),
+      result("call_a", "/root/review_routes"),
+      spawn("call_b"),
+      result("call_b", "/root/review_auth"),
+      activity("started", "call_b", childB, "/root/review_auth"),
+    );
+    const session = { sessionId: "botmux-session", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: childA, title: "review_routes", state: "running" },
+      { id: childB, title: "子代理任务", state: "running" },
+    ]);
+
+    append(activity("completed", "subagent-completed-1", childA, "/root/review_routes"));
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: childA, state: "done" },
+      { id: childB, state: "running" },
+    ]);
+
+    append(
+      result("call_a", "/root/review_routes"),
+      activity("completed", "subagent-completed-2", childB, "/root/review_auth"),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: childA, state: "done" },
+      { id: childB, state: "done" },
+    ]);
+  });
+
   it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
     const conv1 = "11111111-2222-3333-4444-555555555555";
     const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
