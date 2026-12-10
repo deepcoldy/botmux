@@ -139,8 +139,13 @@ function hasTraceSecretSegment(key: string): boolean {
 }
 
 export function isTraceSecretKey(key: string): boolean {
-  return key.length <= 128
-    && (sensitiveKey.test(key) || isSecretIdentifier(key) || hasTraceSecretSegment(key));
+  if (key.length > 128) return false;
+  // The shared classifier splits only on [-_]; treat '.' as a separator too so
+  // a dotted ordinary word (`zoo.monkey`) inherits the `monkey` exemption rather
+  // than being read as a `*key` compound. Dotted secret segments are still
+  // caught by hasTraceSecretSegment/sensitiveKey.
+  const sharedKey = key.includes('.') ? key.replace(/\./g, '_') : key;
+  return sensitiveKey.test(key) || isSecretIdentifier(sharedKey) || hasTraceSecretSegment(key);
 }
 
 function scan(text: string, start: number, predicate: RegExp): number {
@@ -318,21 +323,12 @@ function regexCanStart(prevSig: string): boolean {
 }
 
 /** Whether a comma at `commaIndex` separates a JSON object sibling
- *  (`,"key":`) rather than a list item (`"a", "b"` / `one,two`). */
+ *  (`,"key":` / `,\"key\":` for double-stringified text) rather than a list
+ *  item (`"a", "b"` / `one,two`). A bounded quote-key-colon shape is enough;
+ *  optional backslashes around the quotes cover escaped JSON. */
 function commaIntroducesJsonObjectSibling(text: string, commaIndex: number): boolean {
-  const n = text.length;
-  let j = commaIndex + 1;
-  while (j < n && (text[j] === ' ' || text[j] === '\t' || text[j] === '\r' || text[j] === '\n')) j++;
-  if (text[j] !== '"' && text[j] !== "'") return false;
-  const q = text[j]!;
-  j++;
-  while (j < n) {
-    if (text[j] === '\\') { j += 2; continue; }
-    if (text[j] === q) { j++; break; }
-    j++;
-  }
-  while (j < n && (text[j] === ' ' || text[j] === '\t')) j++;
-  return text[j] === ':';
+  const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
+  return /^\s*\\?["'][A-Za-z_][\w.\-]*\\?["']\s*:/.test(head);
 }
 
 /** Whether a line break at `br` is a list continuation: the next line is
@@ -396,10 +392,12 @@ function listValueEnd(text: string, start: number): number {
       // Lone quoted scalar: end before its closing quote so the delimiter is kept.
       return closeQuote;
     }
-    // Unquoted item: run until a delimiter / horizontal ws / line break.
+    // Unquoted item: run until a delimiter / horizontal ws / line break / JSON
+    // structural closer (so a numeric scalar `123}` keeps its closing brace).
     while (i < n) {
       const c = text[i]!;
-      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
+      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r'
+        || c === '}' || c === ']' || c === ')') break;
       i++;
     }
     if (i >= n) return n;

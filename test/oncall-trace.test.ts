@@ -3305,6 +3305,34 @@ it('#4810 R30: bounded later-private barrier, KEY /+ cross, regex literal, doubl
   expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\nKEY BLOCK-----\nPGP-DASH-R30')).not.toContain('PGP-DASH-R30');
 });
 
+it('#4810 R31: numeric JSON closers preserved, escaped numeric siblings, dotted ordinary words', () => {
+  // review 6285392151 P2-1: a numeric scalar keeps the JSON closing brace.
+  for (const t of ['{"sessionId":123}', '{"Cookie":123}', '{"sessionIds":123}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(out.endsWith('}')).toBe(true);
+    expect(out).not.toContain('123');
+  }
+
+  // P2-2: double-stringified escaped numeric siblings keep after/PUBLIC.
+  for (const key of ['sessionId', 'Cookie', 'sessionIds']) {
+    const t = JSON.stringify(JSON.stringify({ [key]: 123, after: 'PUBLIC-R31' }));
+    const out = scrubTraceArtifactText(t);
+    expect(out).toContain('PUBLIC-R31');
+    expect(out).toContain('after');
+    expect(out).not.toContain('123');
+  }
+
+  // P3: a dotted ordinary word inherits the ordinary-word exemption.
+  expect(isTraceSecretKey('monkey')).toBe(false);
+  expect(isTraceSecretKey('zoo.monkey')).toBe(false);
+  expect(scrubTraceArtifactText('monkey=banana')).toBe('monkey=banana');
+  expect(scrubTraceArtifactText('zoo.monkey=banana')).toBe('zoo.monkey=banana');
+  // Dotted secret paths remain classified.
+  expect(isTraceSecretKey('session.id')).toBe(true);
+  expect(isTraceSecretKey('request.sid')).toBe(true);
+  expect(scrubTraceArtifactText('session.id=SECRET-DOT')).toBe('session.id=<redacted>');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
