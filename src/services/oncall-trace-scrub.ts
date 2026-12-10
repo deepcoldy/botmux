@@ -307,11 +307,15 @@ function scrub(text: string, includeUrls: boolean): string {
       // run so a later item cannot survive. Quoted values end at their quote.
       if (escapedQuote) {
         end = escapedQuotedValueEnd(text, start, escapedQuote, openRun);
-      } else if (!quoted && valueSpansList(keyName)) {
-        // A multi-line structured array/object consumes to its matching close;
-        // otherwise fall back to end-of-line + obs-fold list spanning.
+      } else if (!quoted) {
+        // Any classified secret key may carry a multi-line structured object or
+        // array (`password={...}`, `apiKey=[...]`): consume to its matching
+        // close so nested secret lines cannot survive. A non-bracket value is
+        // resolved by list spanning (cookie/id lists) or the normal run.
         const structured = structuredValueEnd(text, start);
-        end = structured >= 0 ? structured : listValueEnd(text, start);
+        if (structured >= 0) end = structured;
+        else if (valueSpansList(keyName)) end = listValueEnd(text, start);
+        else end = assignmentEnd(text, start);
       } else {
         end = assignmentEnd(text, start);
       }
@@ -407,7 +411,10 @@ function scrubCookieHeaders(text: string): string {
         valueEnd = qi + 1; // consume the closing quote too
       }
     } else {
-      valueEnd = listValueEnd(text, valueStart);
+      // Unquoted value: a structured `{...}`/`[...]` body balances across
+      // lines first; otherwise end-of-line + obs-fold list spanning.
+      const structured = structuredValueEnd(text, valueStart);
+      valueEnd = structured >= 0 ? structured : listValueEnd(text, valueStart);
     }
 
     out += text.slice(last, m.index) + prefix + name + text.slice(nameEnd, valueStart) + redacted;
@@ -507,6 +514,13 @@ interface PemIndex {
  *  slash-delimited base64 token such as `/BEGIN/CERT/` is not read as a label
  *  (slashes are never PEM label separators). `g`/`i`; reset lastIndex per line. */
 const PEM_LABEL_RE = /(?:^|[^A-Za-z0-9+/=])(PRIVATE(?:[\s_.\-]*KEY)?|PUBLIC(?:[\s_.\-]*KEY)?|CERTIFICATE|CERT|PGP|RSA|DSA)(?![A-Za-z0-9+/=])/gi;
+
+/** Strong two-word phrase with a REQUIRED separator between PRIVATE/PUBLIC and
+ *  KEY. A separator (esp. whitespace) cannot occur in compact base64, so the
+ *  leading edge may be any glue char incl `/ + =` or alnum (`XBEGIN /PRIVATE
+ *  KEY`, `+PRIVATE KEY`). This is the permissive counterpart to the strict
+ *  PEM_LABEL_RE that rejects slash-embedded single words like `/BEGIN/CERT/`. */
+const STRONG_PHRASE_RE = /(PRIVATE|PUBLIC)[\s_.\-]+KEY(?![A-Za-z0-9])/gi;
 
 const CROSS_MAX_LINES = 8;
 const CROSS_MAX_CHARS = 2048;
@@ -634,19 +648,15 @@ function buildPemIndex(
     // Any non-empty dash run is malformed-marker evidence (`XBEGIN UNKNOWN-`).
     if (raw.includes('-')) lineStructural.add(li);
 
-    PEM_LABEL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let foundLabel = false;
-    while ((m = PEM_LABEL_RE.exec(raw))) {
+    const handledStarts = new Set<number>();
+    const addLabel = (labelRaw: string, start: number, end: number, completeKey: boolean): void => {
+      if (handledStarts.has(start)) return;
+      handledStarts.add(start);
       foundLabel = true;
-      const label = m[1]!.toUpperCase();
-      const start = s + m.index + (m.index > 0 ? 1 : 0);
-      const end = s + m.index + m[0].length;
-      const isPriv = label.startsWith('PRIVATE');
-      const isPub = label.startsWith('PUBLIC');
-      if (isPriv || isPub) {
-        const kind: 'private' | 'public' = isPriv ? 'private' : 'public';
-        if (/KEY/.test(label)) {
+      const label = labelRaw.toUpperCase();
+      if (label.startsWith('PRIVATE') || label.startsWith('PUBLIC')) {
+        const kind: 'private' | 'public' = label.startsWith('PRIVATE') ? 'private' : 'public';
+        if (completeKey) {
           const terminal = lastAlnum < end;
           const closed = dashClosedAfter(text, end, e, dashRuns);
           events.push({ kind, start, end, line: li, complete: true, eligible: terminal || closed, closed, cross: false });
@@ -662,6 +672,24 @@ function buildPemIndex(
       } else {
         events.push({ kind: 'pgp', start, end, line: li, complete: false, eligible: true, closed: false, cross: false });
       }
+    };
+
+    PEM_LABEL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    let foundLabel = false;
+    while ((m = PEM_LABEL_RE.exec(raw))) {
+      const label = m[1]!.toUpperCase();
+      const start = s + m.index + (m.index > 0 ? 1 : 0);
+      const end = s + m.index + m[0].length;
+      addLabel(label, start, end, /KEY/.test(label));
+    }
+    // Permissive pass for separated phrases whose leading glue is a base64-ish
+    // punctuation char the strict boundary excludes (`/PRIVATE KEY`).
+    STRONG_PHRASE_RE.lastIndex = 0;
+    while ((m = STRONG_PHRASE_RE.exec(raw))) {
+      const start = s + m.index;
+      const end = s + m.index + m[0].length;
+      addLabel(m[1]!.toUpperCase(), start, end, true);
     }
     if (foundLabel) lineStructural.add(li);
   }
@@ -764,16 +792,18 @@ function queryCandidate(index: PemIndex, kwEnd: number, li: number): CandidateQu
   return { privEligible, privAny, structural, trunc };
 }
 
-/** Whether the keyword is the sole alnum token on its physical line (e.g. a
- *  standalone `BEGIN` line). Strict base64 tokens such as `/BEGIN/A` or
- *  `AAABEGINCCC` have extra alnum/slash chars and return false. */
+/** Whether the keyword is the only token on its physical line: every other
+ *  character must be horizontal whitespace. A bare `BEGIN` line (length 5, not
+ *  valid base64) qualifies; punctuated strict-base64 tokens such as
+ *  `/BEGIN//`, `+BEGIN++` or `/BEGIN/A` contain extra `/`/`+` chars and do not.
+ *  (The line range already excludes CR/LF.) */
 function isSoleKeywordLine(text: string, kwStart: number, kwEnd: number, lineStarts: ReadonlyArray<number>, li: number): boolean {
   const [s, e] = lineContentRange(text, lineStarts, li);
   for (let p = s; p < kwStart; p++) {
-    if (isAlnumChar(text[p])) return false;
+    if (text[p] !== ' ' && text[p] !== '\t') return false;
   }
   for (let p = kwEnd; p < e; p++) {
-    if (isAlnumChar(text[p])) return false;
+    if (text[p] !== ' ' && text[p] !== '\t') return false;
   }
   return true;
 }

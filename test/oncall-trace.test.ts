@@ -3135,6 +3135,55 @@ it('#4810 R26: boundary-aware labels, barriers, structured values and quote laye
   expect(Date.now() - t0).toBeLessThan(2000);
 });
 
+it('#4810 R27: glue-prefixed real phrases, punctuated base64 sole tokens, all secret structured values', () => {
+  // review 6284434771 P2-1: / + = glue before a genuine separated PRIVATE/PUBLIC
+  // KEY phrase must still converge inside an active block (the required
+  // separator rules out compact base64).
+  for (const [glue, label, secret] of [
+    ['/', 'PRIVATE', 'LEAK-SLASH-PRIVATE'],
+    ['+', 'PRIVATE', 'LEAK-PLUS-PRIVATE'],
+    ['=', 'PRIVATE', 'LEAK-EQ-PRIVATE'],
+    ['/', 'PUBLIC', 'LEAK-SLASH-PUBLIC'],
+  ] as const) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer',
+      `XBEGIN ${glue}${label} KEY`, 'inner',
+      '-----END PRIVATE KEY-----', secret,
+    ].join('\n');
+    expect(scrubTraceArtifactText(input)).not.toContain(secret);
+  }
+  // Underscore / plain-space controls still converge.
+  for (const line of ['XBEGIN _PRIVATE KEY', 'XBEGIN PRIVATE KEY']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nouter\n${line}\ninner\n-----END PRIVATE KEY-----\nLEAK-CTRL`;
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-CTRL');
+  }
+
+  // P2-2: punctuated strict-base64 sole BEGIN tokens are not bare BEGIN lines;
+  // the real END closes the outer block and AFTER survives.
+  for (const body of ['/BEGIN//', '+BEGIN++']) {
+    const out = scrubTraceArtifactText(
+      `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\nAFTER-SOLE-B64`,
+    );
+    expect(out).toBe('<redacted>\nAFTER-SOLE-B64');
+  }
+  // A genuine bare BEGIN still converges (length 5, not valid base64).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nBEGIN\ninner\n-----END PRIVATE KEY-----\nLEAK-BARE-R27',
+  )).not.toContain('LEAK-BARE-R27');
+
+  // P2-3: every classified secret key consumes a multi-line object/array body,
+  // not only list-valued keys.
+  expect(scrubTraceArtifactText('password={\nfoo=SECRET-PW-OBJ\n}')).not.toContain('SECRET-PW-OBJ');
+  expect(scrubTraceArtifactText('password=[\nSECRET-PW-ARR\n]')).not.toContain('SECRET-PW-ARR');
+  expect(scrubTraceArtifactText('apiKey={\nfoo=SECRET-API-OBJ\n}')).not.toContain('SECRET-API-OBJ');
+  // Ordinary non-secret structured keys stay verbatim.
+  expect(scrubTraceArtifactText('note={\nfoo=KEEP-NOTE-R27\n}')).toBe('note={\nfoo=KEEP-NOTE-R27\n}');
+
+  // P2-4: unquoted structured Cookie value balances across lines.
+  const cookieObj = 'Cookie={\nfoo=SECRET-COOKIE-OBJ\n}';
+  expect(scrubTraceArtifactText(cookieObj)).not.toContain('SECRET-COOKIE-OBJ');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
