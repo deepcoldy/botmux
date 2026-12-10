@@ -1133,6 +1133,14 @@ describe("Codex spawn_agent refusal settlement (#4987)", () => {
     expect(settled(done)).toBe(true);
   });
 
+  it("does not let a rejection-shaped output override a start already observed first", () => {
+    // Codex can persist the authoritative started activity before the tool
+    // output. Once a real start is known, a later identity-less rejection string
+    // must not downgrade the running row to failed.
+    const entries = [spawnCall("c1"), activity("started", "c1"), outputCall("c1", REAL_REJECTION)];
+    expect(firstState(entries)).toBe("running");
+  });
+
   it("models the real rollout: rejected first spawn stays failed, retry spawn tracks the agent", () => {
     const cid1 = "call_yRMOfXrjeWrlkysITv9fOpbU";
     const cid2 = "call_4cdAbQb6gr7JSDyqXyYGAanq";

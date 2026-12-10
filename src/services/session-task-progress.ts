@@ -515,8 +515,11 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         // A result with an agent/thread id (or the legacy task_name path) is a
         // successful spawn. Only an identity-less output can be a refusal; settle
         // it as failed instead of pinning the row at running (#4987).
+        // `agentId` is set by an authoritative `started` activity, which Codex may
+        // persist before the tool output: a real start must never be downgraded by
+        // a rejection-shaped output that arrives afterwards.
         const hasIdentity = !!resultId || !!taskName;
-        if (!hasIdentity && spawned.state === 'running'
+        if (!hasIdentity && !spawned.agentId && spawned.state === 'running'
           && codexSpawnOutputLooksRejected(payload, outObj)) {
           spawned.state = 'failed';
         }
