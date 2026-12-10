@@ -1932,6 +1932,53 @@ it('R6 P2: whitespace before the assignment separator may cross LF/CRLF', () => 
   expect(scrubTraceArtifactText(dense)).toBe(dense);
 });
 
+it('#4810: scrubs cookie headers, arbitrary-scheme userinfo and PEM private keys', () => {
+  expect(scrubTraceArtifactText('Cookie: sessionid=abc123; sid=sid-secret; token=tok'))
+    .toBe('Cookie: <redacted>');
+  expect(scrubTraceArtifactText('Set-Cookie: session_id=abc; Path=/; HttpOnly'))
+    .toBe('Set-Cookie: <redacted>');
+  expect(scrubTraceArtifactText('"Cookie": "sessionid=abc; sid=sid-secret"'))
+    .toBe('"Cookie": <redacted>');
+  for (const key of ['cookie', 'set-cookie', 'sessionid', 'session_id', 'sid']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+
+  expect(scrubTraceArtifactText('ssh://user:pass-secret@example.com/repo.git'))
+    .toBe('ssh://user:<redacted>@example.com/repo.git');
+  expect(scrubTraceArtifactText('git://user:token-secret@host/path'))
+    .toBe('git://user:<redacted>@host/path');
+  expect(scrubTraceArtifactText('ftp://alice:secret@ftp.example/file'))
+    .toBe('ftp://alice:<redacted>@ftp.example/file');
+  expect(scrubTraceArtifactText('git@github.com:org/repo.git')).toBe('git@github.com:org/repo.git');
+  expect(scrubTraceArtifactText('https://user:pass@host/path'))
+    .toBe('https://<redacted>@host/path');
+
+  const pem = [
+    'before',
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'MIIEpAIBAAKCAQEAexamplekey',
+    '-----END RSA PRIVATE KEY-----',
+    'after',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pem)).toBe('before\n<redacted>\nafter');
+
+  const openSshPem = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(openSshPem)).toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN EC PRIVATE KEY-----\nMHcCAQEE\n-----END EC PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\nsecret\n-----END NOT A KEY-----\n-----END PRIVATE KEY-----'))
+    .toBe('<redacted>');
+
+  expect(scrubTraceArtifactText('I like cookies and cookie dough')).toBe('I like cookies and cookie dough');
+  expect(scrubTraceArtifactText('cookie recipe: flour and sugar')).toBe('cookie recipe: flour and sugar');
+  expect(scrubTraceArtifactText('ordinary text mentions BEGIN but no key block')).toBe('ordinary text mentions BEGIN but no key block');
+
+  const danglingPem = `-----BEGIN PRIVATE KEY-----\n${'A'.repeat(200_000)}`;
+  expect(scrubTraceArtifactText(danglingPem)).toBe('<redacted>');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

@@ -5,7 +5,7 @@ const redacted = '<redacted>';
 // (accessToken, privateKey, aws_secret_access_key, …) and keeps ordinary
 // key-prefix words (keyword/keypoint/keyboard) non-secret. The trace-specific
 // regex adds the URL/query and BOTMUX_/sig/credential families it owns.
-const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
+const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|session[-_]?id|sid|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
 
 // Recognize bounded prefixes. Scan values forward to their delimiters so a
 // long credential is removed whole without backtracking or exposing a suffix.
@@ -18,6 +18,10 @@ const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
 const urlPrefix = /https?:\/\//;
 const authPrefix = /^(?:bearer|basic)\s/i;
+const anySchemePrefix = /[a-z][a-z0-9+.-]*:\/\//gi;
+const pemBeginPattern = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----/y;
+const pemEndPattern = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----/y;
+const cookieHeaderPattern = /(^|[^\w-])(cookie|set-cookie)(["']?)(\s*:\s*)([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gim;
 
 // Trace-owned credential families that the shared isSecretIdentifier does not
 // cover (it knows token/secret/key/password/passwd/pwd). Match them on
@@ -147,5 +151,97 @@ function scrubUrl(url: string, schemeLength: number): string {
 }
 
 export function scrubTraceArtifactText(value: string): string {
-  return scrub(value, true);
+  const pemScrubbed = scrubPemBlocks(value);
+  const cookieScrubbed = scrubCookieHeaders(pemScrubbed);
+  const userInfoScrubbed = scrubUriUserInfo(cookieScrubbed);
+  return scrub(userInfoScrubbed, true);
+}
+
+function scrubCookieHeaders(text: string): string {
+  return text.replace(
+    cookieHeaderPattern,
+    (_match, prefix: string, name: string, quote: string, separator: string) =>
+      `${prefix}${name}${quote}${separator}${redacted}`,
+  );
+}
+
+function scrubPemBlocks(text: string): string {
+  let output = '';
+  let last = 0;
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const begin = text.indexOf('-----BEGIN ', cursor);
+    if (begin === -1) break;
+
+    pemBeginPattern.lastIndex = begin;
+    const beginMatch = pemBeginPattern.exec(text);
+    if (!beginMatch || beginMatch.index !== begin) {
+      cursor = begin + 1;
+      continue;
+    }
+
+    const contentStart = begin + beginMatch[0].length;
+    let end = -1;
+    let endMatch: RegExpExecArray | null = null;
+    let endSearch = contentStart;
+    while (endSearch < text.length) {
+      const candidate = text.indexOf('-----END ', endSearch);
+      if (candidate === -1) break;
+      pemEndPattern.lastIndex = candidate;
+      const candidateMatch = pemEndPattern.exec(text);
+      if (candidateMatch && candidateMatch.index === candidate) {
+        end = candidate;
+        endMatch = candidateMatch;
+        break;
+      }
+      endSearch = candidate + 1;
+    }
+
+    if (end === -1 || !endMatch) {
+      // A truncated BEGIN block may still contain key material; fail closed.
+      output += text.slice(last, begin) + redacted;
+      last = text.length;
+      break;
+    }
+
+    const blockEnd = end + endMatch[0].length;
+    output += text.slice(last, begin) + redacted;
+    last = blockEnd;
+    cursor = blockEnd;
+  }
+
+  return last === 0 ? text : output + text.slice(last);
+}
+
+function scrubUriUserInfo(text: string): string {
+  let output = '';
+  let last = 0;
+  anySchemePrefix.lastIndex = 0;
+
+  for (let match; (match = anySchemePrefix.exec(text));) {
+    const schemeEnd = match.index + match[0].length;
+    let authorityEnd = schemeEnd;
+    while (
+      authorityEnd < text.length
+      && !/[\s<>"'`]/.test(text[authorityEnd]!)
+      && text[authorityEnd] !== '/'
+      && text[authorityEnd] !== '?'
+      && text[authorityEnd] !== '#'
+    ) {
+      authorityEnd++;
+    }
+
+    const at = text.lastIndexOf('@', authorityEnd - 1);
+    if (at < schemeEnd) continue;
+
+    const colon = text.indexOf(':', schemeEnd);
+    if (colon === -1 || colon >= at) continue;
+
+    output += text.slice(last, colon + 1) + redacted;
+    last = at;
+    anySchemePrefix.lastIndex = at;
+  }
+
+  return last === 0 ? text : output + text.slice(last);
 }
