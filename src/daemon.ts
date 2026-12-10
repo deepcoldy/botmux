@@ -754,6 +754,39 @@ import {
 import { createChatWithUuid, transferChatOwner } from './services/groups-store.js';
 
 let activeSuperAgentService: SuperAgentService | null = null;
+
+/** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚）。 */
+async function tryDispatchSuperAgentInbound(
+  ctx: Parameters<typeof markIngressAdmitted>[0],
+  input: {
+    larkAppId: string;
+    chatId: string;
+    chatType: 'group' | 'p2p';
+    scope: 'thread' | 'chat';
+    messageId: string;
+    rootId?: string;
+    parentId?: string;
+    text: string;
+    senderOpenId?: string;
+  },
+): Promise<boolean> {
+  if (!activeSuperAgentService) return false;
+  const result = await activeSuperAgentService.tryHandleInbound({
+    routerAppId: input.larkAppId,
+    chatId: input.chatId,
+    chatType: input.chatType,
+    routingScope: input.scope,
+    messageId: input.messageId,
+    ...(input.rootId ? { rootId: input.rootId } : {}),
+    ...(input.parentId ? { parentId: input.parentId } : {}),
+    text: input.text,
+    ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+    isSlashCommand: false,
+  });
+  if (!result.handled) return false;
+  markIngressAdmitted(ctx);
+  return true;
+}
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
 import { currentDeviceIsolationFreezeLease } from './core/device-isolation-activation.js';
 import { reconcileContainmentHandlesOnBoot } from './core/mojo-containment.js';
@@ -31383,31 +31416,25 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   })) {
     return;
   }
-  // Super-Agent Fast Path（引用全局回执 / #T-N 标签 / 订阅 Thread）：在开启时零模型成本直通至对应子 Thread
   if (
-    activeSuperAgentService
-    && !isBareForceTopic
+    !isBareForceTopic
     && !newTopicCommandPrompt
     && !workflowGrillPrompt
     && !messageListener
     && !ctx.completionProposalContinuation
-  ) {
-    const saInbound = await activeSuperAgentService.tryHandleInbound({
-      routerAppId: larkAppId,
+    && await tryDispatchSuperAgentInbound(ctx, {
+      larkAppId,
       chatId,
       chatType,
-      routingScope: scope,
+      scope,
       messageId,
-      ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
-      ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
+      rootId: parsed.rootId,
+      parentId: parsed.parentId,
       text: content,
-      ...(senderOpenId ? { senderOpenId } : {}),
-      isSlashCommand: false,
-    });
-    if (saInbound.handled) {
-      markIngressAdmitted(ctx);
-      return;
-    }
+      senderOpenId,
+    })
+  ) {
+    return;
   }
   // 种子 = 闸刚校验的 content。纯 `/t` 与会话群出生轮不过 prompt 闸；免@ 命令模板、
   // `/workflow` 改写与监听器包装的 content 不是用户在说事——这几类都不拿来命名。
@@ -34706,32 +34733,26 @@ async function handleThreadReplyAdmittedInner(
   }
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
-  // Super-Agent Fast Path（续聊/引用回复路径）：命中订阅锚点或 #T-N 时绕过 Global Router 直接投递子 Thread
   if (
-    activeSuperAgentService
-    && ctxChatId
+    ctxChatId
     && !workflowHandoff
     && !ctx.completionProposalContinuation
     && !ctx.crossChatThreadFollowUp
     && !ctx.messageListener
     && !threadCommandPrompt
-  ) {
-    const saInbound = await activeSuperAgentService.tryHandleInbound({
-      routerAppId: larkAppId,
+    && await tryDispatchSuperAgentInbound(ctx, {
+      larkAppId,
       chatId: ctxChatId,
       chatType: ctxChatType,
-      routingScope: scope,
+      scope,
       messageId: parsed.messageId,
-      ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
-      ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
+      rootId: parsed.rootId,
+      parentId: parsed.parentId,
       text: parsed.content,
-      ...(quotaSenderOpenId ? { senderOpenId: quotaSenderOpenId } : {}),
-      isSlashCommand: false,
-    });
-    if (saInbound.handled) {
-      markIngressAdmitted(ctx);
-      return;
-    }
+      senderOpenId: quotaSenderOpenId,
+    })
+  ) {
+    return;
   }
   // Topic session continuity (core/topic-session-continuity.ts). A topic whose
   // session was closed used to get a brand-new CLI session on the next message,

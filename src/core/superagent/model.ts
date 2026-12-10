@@ -272,6 +272,20 @@ export function parseExplicitTicketTag(text: string): { ticketId: string; stripp
  * - `globalScope === 'all_chats'` 时，非 `globalChatIds` 白名单的外部群**必须满足 `opts.isOwner === true`**
  *   （fail-closed），防止非 Owner 在外部业务群触发直通或窥探 Owner 私有工单表。
  */
+export function isSuperAgentConversationMode(config: SuperAgentConfig | undefined): boolean {
+  return config?.enabled === true;
+}
+
+/** 开启 Super-Agent 对话模式且接管私聊时，DM 折叠为单一连续全局 Router 会话。 */
+export function isSuperAgentDmConversationMode(config: SuperAgentConfig | undefined): boolean {
+  return config?.enabled === true && config.includeDm !== false;
+}
+
+/** 是否启用全局唯一常驻 Router 会话（默认 unified）。 */
+export function isUnifiedRouterMode(config: SuperAgentConfig | undefined): boolean {
+  return config?.enabled === true && config.routerSessionMode !== 'per_chat';
+}
+
 export function isGlobalRouterSurface(
   config: SuperAgentConfig | undefined,
   chatId: string | undefined,

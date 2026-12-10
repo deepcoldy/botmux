@@ -22,6 +22,7 @@ import { createHostedFileCredentialProvider } from './hosted/hosted-credential.j
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
@@ -6393,8 +6394,7 @@ async function decideRoutingWithSource(
   {
     const botCfgForRouting = getBot(larkAppId)?.config;
     const p2pModeForRouting = botCfgForRouting?.p2pMode;
-    const superAgentDm = botCfgForRouting?.superAgent?.enabled === true && botCfgForRouting.superAgent.includeDm !== false;
-    if (chatType === 'p2p' && (superAgentDm || (p2pModeForRouting !== 'thread' && p2pModeForRouting !== 'group'))) {
+    if (chatType === 'p2p' && (isSuperAgentDmConversationMode(botCfgForRouting?.superAgent) || (p2pModeForRouting !== 'thread' && p2pModeForRouting !== 'group'))) {
       return { scope: 'chat', anchor: chatId, source: 'p2p' };
     }
   }

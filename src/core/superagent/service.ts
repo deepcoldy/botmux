@@ -16,6 +16,7 @@ import {
   isSuperAgentSubscriptionKind,
   isTicketActiveStatus,
   isTicketBoundToWorker,
+  isUnifiedRouterMode,
   isValidAppId,
   isValidChatId,
   mapRelayStatusToTicketStatus,
@@ -41,7 +42,7 @@ import {
   type SuperAgentRouteDecision,
 } from './router.js';
 import type { Brand } from '../../im/lark/lark-hosts.js';
-import { SuperAgentStore, superAgentDbPath } from './store.js';
+import { SuperAgentStore, superAgentDbPath, type SuperAgentRouterState } from './store.js';
 
 export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
 export const SUPERAGENT_ROUTER_CALLBACK_ROUTE = '/api/superagent/router-callback';
@@ -243,6 +244,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     return store;
   }
 
+  /** 统一计算「全局唯一 Router 会话」的锚定主会话 ID（单一事实源）。 */
+  function resolveUnifiedHomeChatId(
+    cfg: SuperAgentConfig,
+    state: SuperAgentRouterState | undefined,
+    fallbackChatId: string,
+    fallbackChatType?: 'group' | 'p2p',
+  ): string {
+    return cfg.routerHomeChatId
+      ?? state?.homeChatId
+      ?? (fallbackChatType === 'p2p' ? fallbackChatId : undefined)
+      ?? cfg.globalChatIds?.[0]
+      ?? fallbackChatId;
+  }
+
   /** 只在已有数据库或开启配置时才触碰 SQLite，保证未启用 Super-Agent 的 bot 零落盘。 */
   function getEnabledConfigOrThrow(): SuperAgentConfig {
     const cfg = deps.getConfig();
@@ -319,13 +334,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (decision.kind === 'duplicate') {
       return { handled: true, outcome: 'duplicate', event: decision.event };
     }
-    if (decision.kind === 'router_eval' && cfg.routerSessionMode !== 'per_chat') {
+    if (decision.kind === 'router_eval' && isUnifiedRouterMode(cfg)) {
       const existingState = db.getRouterState(deps.larkAppId);
-      const resolvedHomeChatId = cfg.routerHomeChatId
-        ?? existingState?.homeChatId
-        ?? (message.chatType === 'p2p' ? message.chatId : undefined)
-        ?? cfg.globalChatIds?.[0]
-        ?? message.chatId;
+      const resolvedHomeChatId = resolveUnifiedHomeChatId(cfg, existingState, message.chatId, message.chatType);
       db.upsertRouterState(
         deps.larkAppId,
         {
@@ -559,7 +570,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const limit = cfg!.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets;
       const db = getStore();
       const activeTickets = db.listTickets(deps.larkAppId, { activeOnly: true, limit });
-      const homeChatId = cfg!.routerHomeChatId ?? db.getRouterState(deps.larkAppId)?.homeChatId ?? input.chatId;
+      const homeChatId = resolveUnifiedHomeChatId(cfg!, db.getRouterState(deps.larkAppId), input.chatId, input.chatType);
       return renderSuperAgentRouterContextBlock({
         activeTickets,
         config: cfg!,
@@ -581,7 +592,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const homeChatId = cfg.routerHomeChatId ?? routerState?.homeChatId;
     const effectiveOriginChatId = req.originChatId
       ? (isValidChatId(req.originChatId) ? req.originChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_origin_chat', 'originChatId 非法'); })())
-      : (cfg.routerSessionMode !== 'per_chat' && homeChatId && caller.chatId === homeChatId && routerState?.lastOriginChatId
+      : (isUnifiedRouterMode(cfg) && homeChatId && caller.chatId === homeChatId && routerState?.lastOriginChatId
           ? routerState.lastOriginChatId
           : caller.chatId);
 
@@ -943,10 +954,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       activeTickets,
     });
 
-    const handbackTargetChatId = cfg.routerSessionMode !== 'per_chat'
-      ? (cfg.routerHomeChatId ?? db.getRouterState(deps.larkAppId)?.homeChatId ?? ticket.originChatId)
+    const unified = isUnifiedRouterMode(cfg);
+    const handbackTargetChatId = unified
+      ? resolveUnifiedHomeChatId(cfg, db.getRouterState(deps.larkAppId), ticket.originChatId)
       : ticket.originChatId;
-    if (cfg.routerSessionMode !== 'per_chat') {
+    if (unified) {
       db.upsertRouterState(
         deps.larkAppId,
         { homeChatId: handbackTargetChatId, lastOriginChatId: ticket.originChatId, lastOriginMessageId: sourceMessageId },
@@ -959,7 +971,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       turnId: `sa-hb:${sourceMessageId}:${hb.event.handbackCount}`,
       prompt: routerPrompt,
       ownerOpenId: ticket.ownerOpenId,
-      sessionTitle: cfg.routerSessionMode !== 'per_chat' ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由',
+      sessionTitle: unified ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由',
     });
 
     return {
