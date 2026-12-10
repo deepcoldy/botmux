@@ -2924,6 +2924,125 @@ it('#4810 R24: structural index fixes long glue, base64 adjacency, CR canonical 
   expect(Date.now() - t1).toBeLessThan(2000);
 });
 
+it('#4810 R25: per-candidate split resolution, marker exclusion, truncation contract and multiline escaped quotes', () => {
+  // review 6282723377 P2-1: a leading base64/prose BEGIN on the same line must
+  // not mask the later real split BEGIN (resolution is per candidate offset).
+  const multiBegin = [
+    '1BEGIN0= BEGIN \nPRIVATE\nKEY\nSECRET-FIRST-STRICT-B64\n-----END PRIVATE KEY-----',
+    'BEGINNING BEGIN \nPRIVATE\nKEY\nSECRET-BEGINNING-FIRST\n-----END PRIVATE KEY-----',
+    'AAABEGINCCC BEGIN \nPRIVATE\nKEY\nSECRET-AAA-FIRST\n-----END PRIVATE KEY-----',
+    // An earlier same-line PRIVATE KEY phrase must not suppress a later BEGIN's
+    // cross-line completion.
+    'PRIVATE KEY reference BEGIN PRIVATE\nKEY\nSECRET-SPLIT-REFERENCE\n-----END PRIVATE KEY-----',
+  ];
+  for (const input of multiBegin) {
+    expect(scrubTraceArtifactText(input)).not.toContain('SECRET-');
+  }
+  // No closing END: these pin the per-candidate resolver itself (the orphan-END
+  // backstop is absent), so a first-BEGIN-only cache would leak.
+  expect(scrubTraceArtifactText('1BEGIN0= BEGIN \nPRIVATE\nKEY\nSECRET-1A-NOEND')).not.toContain('SECRET-1A-NOEND');
+  expect(scrubTraceArtifactText('PRIVATE KEY reference BEGIN PRIVATE\nKEY\nSECRET-1B-NOEND')).not.toContain('SECRET-1B-NOEND');
+
+  // P2-2: a cross-line BEGIN scan must not borrow the real END's PRIVATE KEY to
+  // complete its label. `/BEGIN/A` is valid 8-char base64; the clean block must
+  // close at its real END and keep the post-block tail.
+  const slashB64 = '-----BEGIN PRIVATE KEY-----\n/BEGIN/A\n-----END PRIVATE KEY-----\nAFTER-SLASH-BASE64';
+  expect(scrubTraceArtifactText(slashB64)).toBe('<redacted>\nAFTER-SLASH-BASE64');
+  // Positive control: the same shape with a non-slash base64 token is unchanged
+  // in the precision expectation (tail kept).
+  const slashControl = '-----BEGIN PRIVATE KEY-----\n/AAAAA/A\n-----END PRIVATE KEY-----\nAFTER-CTRL';
+  expect(scrubTraceArtifactText(slashControl)).toBe('<redacted>\nAFTER-CTRL');
+
+  // P2-3: compact PUBLICKEY and a single-dash unknown declaration inside an
+  // active block converge closed; the secret after the first END cannot survive.
+  for (const nested of ['XBEGIN PUBLICKEY', 'XBEGIN UNKNOWN-']) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer', nested, 'inner',
+      '-----END PRIVATE KEY-----', 'LEAK-COMPACT', '-----END PRIVATE KEY-----',
+    ].join('\n');
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-COMPACT');
+  }
+  // Isolated forms with NO second/orphan END: the nested structural marker must
+  // itself converge (these pin the compact-label / short-dash fallback without
+  // the orphan-END rule rescuing the post-close secret).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN PUBLICKEY\ninner\n-----END PRIVATE KEY-----\nLEAK-PUBKEY-SOLO',
+  )).not.toContain('LEAK-PUBKEY-SOLO');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN UNKNOWN-\ninner\n-----END PRIVATE KEY-----\nLEAK-DASH-SOLO',
+  )).not.toContain('LEAK-DASH-SOLO');
+  // Base64 negative controls with no dash/label still keep AFTER.
+  for (const body of ['AAABEGINCCC', '1BEGIN0=', 'AAABEGINECCC']) {
+    const out = scrubTraceArtifactText(`-----BEGIN PRIVATE KEY-----\n\n${body}\n\n-----END PRIVATE KEY-----\n\nAFTER`);
+    expect(out.endsWith('\nAFTER')).toBe(true);
+  }
+
+  // P2-4: a letter-glued BEGIN whose NEXT line is an explicit PRIVATE/PUBLIC KEY
+  // continuation converges inside an active block (without borrowing an END).
+  const gluedSplit = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', 'XBEGIN', 'PRIVATE KEY', 'inner',
+    '-----END PRIVATE KEY-----', 'LEAK-X-GLUED-PRIVATE-SPLIT', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(gluedSplit)).not.toContain('LEAK-X-GLUED-PRIVATE-SPLIT');
+  const b64Split = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', 'AAABEGINCCC', 'PRIVATE KEY', 'inner',
+    '-----END PRIVATE KEY-----', 'LEAK-B64-SPLIT', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(b64Split)).not.toContain('LEAK-B64-SPLIT');
+  const publicNext = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', 'XBEGIN', 'PUBLIC KEY', 'inner',
+    '-----END PRIVATE KEY-----', 'LEAK-PUB-NEXT', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(publicNext)).not.toContain('LEAK-PUB-NEXT');
+  // Solo active forms with no second END pin the candidate-adjacent continuation
+  // recognition itself (the orphan-END rule cannot rescue these).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN\nPRIVATE KEY\ninner\n-----END PRIVATE KEY-----\nLEAK-4-SOLO',
+  )).not.toContain('LEAK-4-SOLO');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nAAABEGINCCC\nPRIVATE KEY\ninner\n-----END PRIVATE KEY-----\nLEAK-4B64-SOLO',
+  )).not.toContain('LEAK-4B64-SOLO');
+
+  // P2-5: truncated private prefixes at EOF fail closed (dash-led and bare).
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE\nSECRET-PARTIAL-DASH')).not.toContain('SECRET-PARTIAL-DASH');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nSECRET-PARTIAL-BARE')).not.toContain('SECRET-PARTIAL-BARE');
+  // An orphan private END at trace start redacts the preceding suspected
+  // material but keeps the tail after the marker.
+  expect(scrubTraceArtifactText('SECRET-KEY-MATERIAL\n-----END PRIVATE KEY-----\nAFTER'))
+    .toBe('<redacted>\nAFTER');
+  // Ordinary non-private orphan ENDs are precision controls and stay verbatim.
+  for (const end of ['-----END CERTIFICATE-----', '-----END PUBLIC KEY-----']) {
+    const input = `ORDINARY-PREFIX\n${end}\nAFTER-KEEP`;
+    expect(scrubTraceArtifactText(input)).toBe(input);
+  }
+
+  // P2-6: an escaped quoted password spanning a literal CR/LF/CRLF is erased to
+  // the matching closing delimiter, including the post-newline half.
+  const eols = ['\n', '\r\n', '\r'];
+  for (const eol of eols) {
+    const input = String.raw`{\"password\":\"BEFORE` + eol + String.raw`AFTER-SECRET\"`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('AFTER-SECRET');
+    expect(out).not.toContain('BEFORE');
+  }
+
+  // P2-7: a truncated but definite PUBLIC split must be preserved verbatim
+  // (no deep PRIVATE label is present), rather than erased to EOF.
+  const publicTrunc = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL';
+  expect(scrubTraceArtifactText(publicTrunc)).toBe(publicTrunc);
+  // The same budget shape with an unresolved empty/unknown dash-led label still
+  // fails closed (a deep PRIVATE KEY could hide past the window).
+  const dashCap = '-----BEGIN\n' + 'GLUELINE\n'.repeat(12) + 'PRIVATE KEY-----\nSECRET-DASH-CAP-R25\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(dashCap)).not.toContain('SECRET-DASH-CAP-R25');
+
+  // Perf: per-candidate resolution over a dense multi-BEGIN line stays linear
+  // and leaves the no-label storm unchanged.
+  const denseMulti = ('1BEGIN0= BEGIN ').repeat(8_000);
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(denseMulti)).toBe(denseMulti);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
