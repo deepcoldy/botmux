@@ -36618,7 +36618,13 @@ function setupWorkerHandlers(
               logger.warn(`[${t}] Advisor rejection notice failed: ${String(replyError)}`);
             });
           }
-          break;
+          // Only own the generic fatal path when the advisor rejection was
+          // fully resolved: the choice was cleared now, or it is already gone
+          // (a duplicate delivery). A failed persist rolls the choice back, a
+          // model mismatch leaves a newer pick in place, or the choice is
+          // otherwise still present — fall through to the normal startup
+          // failure notification/recovery so that error is not swallowed.
+          if (droppedAdvisor || !ds.session.claudeAdvisor) break;
         }
         noteRemoteRunnerStartupFailure(ds.session.sessionId, msg.message);
         if (isPermanentRemoteRunnerStartupFailure(msg.message)) permanentStartupFailureHandler?.(ds);

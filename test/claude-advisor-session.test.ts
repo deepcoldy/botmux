@@ -549,11 +549,7 @@ describe('the worker report of what a new process carries', () => {
   });
 
   describe('the fatal error path clears a rejected choice exactly once', () => {
-    const seedRejectedChoice = (d: any, model = 'bogus') => {
-      d.session.claudeAdvisor = { mode: 'on', model, setAt: new Date().toISOString() };
-      store.updateSession(d.session);
-    };
-    function errorHandler(ds: any, workerGeneration: number, sessionReply: ReturnType<typeof vi.fn>) {
+    function errorHandler(ds: any, workerGeneration: number, sessionReply: ReturnType<typeof vi.fn>, notifyStartupFailure: ReturnType<typeof vi.fn> = vi.fn(async () => {})) {
       return loadWorkerPoolMessageHandlers(['error'], {
         ds, worker: ds.worker, workerGeneration, t: 'tag',
         logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
@@ -565,7 +561,7 @@ describe('the worker report of what a new process carries', () => {
         isPermanentRemoteRunnerStartupFailure: () => false,
         backendOutage: { onStartupFailure: () => false },
         scheduleTransientStartupRetry: () => false,
-        notifyStartupFailure: async () => {},
+        notifyStartupFailure,
       }, true);
     }
 
@@ -587,14 +583,17 @@ describe('the worker report of what a new process carries', () => {
       expect(latestClaudeAdvisorForRespawn(ds)).toEqual({ claudeAdvisor: null });
     });
 
-    it('does not clear when the rejected model differs from a newer pick', async () => {
+    it('does not clear when the rejected model differs from a newer pick, and falls through', async () => {
       const ds = fixture();
       setSessionClaudeAdvisor(ds, 'on:fable');
       const sessionReply = vi.fn();
-      const handle = errorHandler(ds, 1, sessionReply);
+      const notifyStartupFailure = vi.fn(async () => {});
+      const handle = errorHandler(ds, 1, sessionReply, notifyStartupFailure);
       await handle({ type: 'error', message: 'fatal', advisorRejected: true as const, advisorModel: 'bogus' });
       expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'fable' });
       expect(sessionReply).not.toHaveBeenCalled();
+      // The generic fatal path must still run (not swallowed by the break).
+      expect(notifyStartupFailure).toHaveBeenCalledTimes(1);
     });
 
     it('ignores a stale-generation fatal error', async () => {
@@ -603,10 +602,12 @@ describe('the worker report of what a new process carries', () => {
       ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
       store.updateSession(ds.session);
       const sessionReply = vi.fn();
-      const handle = errorHandler(ds, 1, sessionReply); // bound to generation 1
+      const notifyStartupFailure = vi.fn(async () => {});
+      const handle = errorHandler(ds, 1, sessionReply, notifyStartupFailure); // bound to generation 1
       await handle({ type: 'error', message: 'fatal', advisorRejected: true as const, advisorModel: 'bogus' });
       expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'bogus' });
       expect(sessionReply).not.toHaveBeenCalled();
+      expect(notifyStartupFailure).toHaveBeenCalledTimes(1);
     });
 
     it('does not clear on a fatal error without structured rejection evidence', async () => {
@@ -614,10 +615,46 @@ describe('the worker report of what a new process carries', () => {
       ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
       store.updateSession(ds.session);
       const sessionReply = vi.fn();
-      const handle = errorHandler(ds, 1, sessionReply);
+      const notifyStartupFailure = vi.fn(async () => {});
+      const handle = errorHandler(ds, 1, sessionReply, notifyStartupFailure);
       await handle({ type: 'error', message: 'some unrelated startup failure' });
       expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'bogus' });
       expect(sessionReply).not.toHaveBeenCalled();
+      expect(notifyStartupFailure).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls through to generic handling when the persist fails and rolls the choice back', async () => {
+      const ds = fixture();
+      ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
+      store.updateSession(ds.session);
+      const sessionReply = vi.fn();
+      const notifyStartupFailure = vi.fn(async () => {});
+      const updateSpy = vi.spyOn(store, 'updateSession').mockImplementation(() => { throw new Error('disk full'); });
+      try {
+        const handle = errorHandler(ds, 1, sessionReply, notifyStartupFailure);
+        await handle({ type: 'error', message: 'fatal', advisorRejected: true as const, advisorModel: 'bogus' });
+        // Memory choice rolled back so the loop is not silently lost; the generic
+        // fatal path still notifies exactly once.
+        expect(ds.session.claudeAdvisor).toMatchObject({ mode: 'on', model: 'bogus' });
+        expect(sessionReply).not.toHaveBeenCalled();
+        expect(notifyStartupFailure).toHaveBeenCalledTimes(1);
+      } finally {
+        updateSpy.mockRestore();
+      }
+    });
+
+    it('a duplicate delivery after a successful clear neither notices nor runs generic handling', async () => {
+      const ds = fixture();
+      ds.session.claudeAdvisor = { mode: 'on', model: 'bogus', setAt: new Date().toISOString() };
+      store.updateSession(ds.session);
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const notifyStartupFailure = vi.fn(async () => {});
+      const handle = errorHandler(ds, 1, sessionReply, notifyStartupFailure);
+      const fatal = { type: 'error', message: 'fatal', advisorRejected: true as const, advisorModel: 'bogus' };
+      await handle(fatal);
+      await handle(fatal);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(notifyStartupFailure).not.toHaveBeenCalled();
     });
 
     it('the direct drop is idempotent and model-scoped', () => {
