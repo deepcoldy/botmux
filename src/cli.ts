@@ -18974,7 +18974,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
       const unattendedRequest = parsed.command === 'request' && parsed.unattended === true;
       const authBody = {
         ...(provider ? { provider, ...(tenant ? { tenant } : {}), ...(unattendedRequest ? { unattended: true } : {}) }
-          : parsed.command === 'request'
+          : parsed.command === 'request' || parsed.command === 'check'
             ? { scopes: parsed.scopes, ...(parsed.allowUnknown ? { allowUnknown: true } : {}) }
             : { requestId: parsed.requestId }),
         // The speaker this call acts for (see BOTMUX_AS); the daemon accepts only a speaker of the current turn.
@@ -18982,14 +18982,15 @@ async function cmdAuth(rest: string[]): Promise<void> {
       };
       // A request may start a device login, or ask the platform to send a card, before it answers.
       const requestTimeout = Math.min(parsed.command === 'request' ? PROVIDER_AUTH_REQUEST_CLIENT_TIMEOUT_MS : 10_000, Math.max(1, remaining));
-      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`;
+      const authSuffix = parsed.command === 'wait' ? 'status' : parsed.command === 'check' ? 'check' : 'request';
+      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${authSuffix}`;
       const response = toolBinding
         ? await loopbackFetch(`http://127.0.0.1:${toolBinding.ipcPort}${authPath}`, {
           method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': toolBinding.accessKey },
           body: JSON.stringify(authBody), signal: AbortSignal.timeout(requestTimeout),
         })
         : await postCurrentSessionDaemonRoute({
-          path: `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`,
+          path: authPath,
           sessionId: sid,
           larkAppId,
           ...(claim ? { originClaim: claim } : {}),
@@ -19019,7 +19020,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
         continue;
       }
       console.log(JSON.stringify(body));
-      if (!response.ok || body.ok !== true || parsed.command === 'wait' && body.status !== 'ready') {
+      if (!response.ok || body.ok !== true || ((parsed.command === 'wait' || parsed.command === 'check') && body.status !== 'ready')) {
         process.exitCode = 1;
       }
       return;

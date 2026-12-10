@@ -454,6 +454,72 @@ export function userTokenAuthState(
   }
 }
 
+export interface UserTokenScopeCheckResult {
+  state: 'ready' | 'missing' | 'needs_login' | 'unknown';
+  grantedScopes: string[];
+  missingScopes: string[];
+  expiresAt?: string;
+  refreshExpiresAt?: string;
+}
+
+/**
+ * Pure read-only check of whether this person's local bot-app OAuth grant is
+ * still usable (active or refreshable) and records every requested scope.
+ *
+ * Strictly per-person and fail-closed:
+ * - An unusable open_id never falls through to an unattributed per-app file.
+ * - A token whose stored `scope` metadata is absent/empty reports `unknown`
+ *   rather than assuming scopes are present.
+ * - Never triggers network refresh, never mutates disk, and never returns
+ *   access/refresh token contents or unrelated granted scopes.
+ */
+export function checkUserTokenScopes(
+  appId: string,
+  brand: Brand = 'feishu',
+  openId: string | undefined,
+  requiredScopes: readonly string[],
+): UserTokenScopeCheckResult {
+  const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
+  if (!isUsableOpenId(openId)) {
+    return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+  try {
+    const loaded = loadTokenForApp(appId, brand, openId);
+    if (!loaded) {
+      return { state: 'needs_login', grantedScopes: [], missingScopes: required };
+    }
+    const { token } = loaded;
+    const accessValid = isValid(token.expires_at);
+    const refreshValid = isValid(token.refresh_expires_at) || (!token.refresh_expires_at && !!token.refresh_token);
+    if (!accessValid && !refreshValid) {
+      return { state: 'needs_login', grantedScopes: [], missingScopes: required };
+    }
+    const expiresAt = reportedExpiry(token.expires_at);
+    const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
+    const storedScopes = new Set(splitScopes(token.scope));
+    if (storedScopes.size === 0) {
+      return {
+        state: 'unknown',
+        grantedScopes: [],
+        missingScopes: required,
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      };
+    }
+    const grantedScopes = required.filter(scope => storedScopes.has(scope));
+    const missingScopes = required.filter(scope => !storedScopes.has(scope));
+    return {
+      state: missingScopes.length === 0 ? 'ready' : 'missing',
+      grantedScopes,
+      missingScopes,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+    };
+  } catch {
+    return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+}
+
 /**
  * 这个 app 下所有已授权的人。用于 Dashboard 的「已授权 N 人」与 /login status。
  * 只读文件名与内容里的归属字段，**不返回任何 token 内容**。

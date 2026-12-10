@@ -347,7 +347,7 @@ describe('routeHasNarrowUntrustedAuth session-route set invariant', () => {
     'slash', 'cd', 'close', 'preview', 'chat-rename', 'chat-manager', 'rename',
     'project', 'decision-board', 'project-dispatch-policy', 'continuation', 'durable-send',
     'turn-delivery', 'duty-publication', 'turn-reply', 'feedback-bind', 'deferred-topic', 'link-refs/register', 'link-refs/resolve',
-    'auth-request', 'auth-status',
+    'auth-request', 'auth-status', 'auth-check',
   ] as const;
 
   it.each([...sessionRoutes])('covers POST /api/sessions/:id/%s', (route) => {
