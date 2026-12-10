@@ -673,3 +673,119 @@ describe('bugfix-bot daemon handler', () => {
     expect(diagDms).toEqual([]); // neither follow-up DM is sent after disable
   });
 });
+
+describe('bugfix-bot daemon handler: remediation reports', () => {
+  it('tells the owner a fix happened instead of asking for help', async () => {
+    const { handler, dms, started } = handlerHarness({ diagnosisBotAppId: 'cli_core', diagnosisModel: 'gpt-x' });
+    await handler.accept(incident({ category: 'daemon_stalled', disposition: 'notify', remediation: { action: 'restart_bot', outcome: 'resolved', detail: '已自动重启卡死的 daemon，心跳已恢复，无需处理。' } }));
+    await handler.accept(incident({ id: 'pr000000000000000000000a', remediation: { action: 'code_fix', outcome: 'pr_opened', detail: '所有门禁通过，已自动提交 PR。', url: 'https://example.test/pr/1', humanStep: '审阅并合并该 PR。' } }));
+    await handler.idle();
+    expect(dms[0]!.text).toMatch(/^✅ 已自动修复/);
+    expect(dms[0]!.text).not.toContain('下一步');
+    expect(dms[1]!.text).toMatch(/^🔧 已自动提交修复 PR/);
+    expect(dms[1]!.text).toContain('https://example.test/pr/1');
+    expect(started).toEqual([]); // an automatic fix needs no model diagnosis
+  });
+
+  it('marks escalations as needing a human, with the next step', async () => {
+    const { handler, dms } = handlerHarness({});
+    await handler.accept(incident({ category: 'host_disk', disposition: 'notify', remediation: { action: 'human', outcome: 'needs_human', detail: '磁盘占用方需要人判断。', humanStep: '执行 df -h 找出占用。' } }));
+    expect(dms[0]!.text).toMatch(/^⚠️ 需要人工介入/);
+    expect(dms[0]!.text).toContain('下一步：执行 df -h');
+  });
+});
+
+describe('bugfix-bot watcher with automatic remediation', () => {
+  const T = Date.parse('2026-12-10T09:00:00.000Z');
+  function autoHarness(options: { restart?: () => Promise<void>; codeFix?: () => Promise<import('../src/services/bugfix-bot/code-fix/pipeline.js').CodeFixResult>; config?: Record<string, unknown> } = {}) {
+    let now = T;
+    let buffered: string[] = [];
+    let descriptors: { larkAppId: string; ipcPort: number; pid?: number; lastHeartbeat?: number }[] = [];
+    let stalledFinding = false;
+    let state = emptyBugfixState();
+    const dispatched: BugfixIncident[] = [];
+    const restarts: string[] = [];
+    const codeFixes: BugfixIncident[] = [];
+    const watcher = new BugfixWatcher({
+      now: () => now,
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_notifier', ...options.config }),
+      listLogs: () => [{ path: '/logs/daemon-2-err.log', source: 'daemon-2', botAppId: 'cli_bot2' }],
+      tail: (_path, cursor) => {
+        if (!cursor) { buffered = []; return { cursor: { dev: 1, ino: 1, offset: 0 }, lines: [], baselined: true, truncatedByBudget: false }; }
+        const lines = buffered; buffered = [];
+        return { cursor: { dev: 1, ino: 1, offset: cursor.offset + lines.length }, lines, baselined: false, truncatedByBudget: false };
+      },
+      loadState: () => structuredClone(state),
+      saveState: next => { state = structuredClone(next); },
+      journal: () => undefined,
+      readDescriptors: () => descriptors,
+      checkLiveness: async () => (stalledFinding ? [{
+        source: 'supervisor-liveness', botAppId: 'cli_stuck',
+        classified: { ruleId: 'daemon-stalled', category: 'daemon_stalled', disposition: 'notify', reference: '#4004', signature: 'stall-sig', sample: 'heartbeat stale, no IPC answer' },
+      }] : []),
+      dispatch: async (_target, incident) => { dispatched.push(incident); return { ok: true }; },
+      log: () => undefined,
+      tunables: { livenessWarmupMs: 0 },
+      remediation: {
+        restartBot: async bot => { restarts.push(bot); await options.restart?.(); },
+        runCodeFix: async incident => { codeFixes.push(incident); return options.codeFix ? options.codeFix() : { outcome: 'pr_opened', detail: 'ok', url: 'https://example.test/pr/7', branch: 'bugfix-bot/x', gates: [] }; },
+      },
+    });
+    return {
+      watcher, dispatched, restarts, codeFixes,
+      feed: (...lines: string[]) => { buffered.push(...lines); },
+      setStalled: (value: boolean) => { stalledFinding = value; },
+      setDescriptors: (value: typeof descriptors) => { descriptors = value; },
+      advance: (ms: number) => { now += ms; },
+      now: () => now,
+    };
+  }
+
+  it('restarts a stalled daemon without asking anyone, then reports it as resolved', async () => {
+    const h = autoHarness();
+    await h.watcher.tick();
+    h.setStalled(true);
+    await h.watcher.tick();
+    h.setStalled(false);
+    expect(h.restarts).toEqual(['cli_stuck']);
+    expect(h.dispatched).toEqual([]); // no human message while the fix is in progress
+    h.advance(30_000);
+    h.setDescriptors([{ larkAppId: 'cli_stuck', ipcPort: 1, lastHeartbeat: h.now() }]);
+    await h.watcher.tick();
+    await h.watcher.tick();
+    expect(h.dispatched).toHaveLength(1);
+    expect(h.dispatched[0]).toMatchObject({ category: 'daemon_stalled', disposition: 'notify', remediation: { action: 'restart_bot', outcome: 'resolved' } });
+  });
+
+  it('opens a PR for a code defect and reports the PR, not a request for help', async () => {
+    const h = autoHarness({ config: { autoRemediation: { codeFix: { enabled: true, repoDir: '/repo', agentCommand: ['agent'] } } } });
+    await h.watcher.tick();
+    h.feed('[2026-12-10T09:00:01.000Z] [ERROR] Unhandled promise rejection in daemon: TypeError: x is undefined', '    at parse (dist/services/a.js:10:5)');
+    await h.watcher.tick();
+    await h.watcher.tick();
+    await h.watcher.tick();
+    expect(h.codeFixes).toHaveLength(1);
+    expect(h.dispatched.filter(incident => incident.remediation?.outcome === 'pr_opened')).toHaveLength(1);
+    expect(h.dispatched[0]!.remediation).toMatchObject({ url: 'https://example.test/pr/7' });
+  });
+
+  it('asks a human, with a next step, only for the uncertain classes', async () => {
+    const h = autoHarness();
+    await h.watcher.tick();
+    h.feed('[2026-12-10T09:00:01.000Z] [WARN] [605db360] Worker user_notify: ⚠️ 消息提交自动确认失败', '错误码：submit_unconfirmed');
+    await h.watcher.tick();
+    await h.watcher.tick();
+    expect(h.dispatched).toHaveLength(1);
+    expect(h.dispatched[0]!.remediation).toMatchObject({ action: 'human', outcome: 'needs_human' });
+    expect(h.dispatched[0]!.remediation!.humanStep).toBeTruthy();
+  });
+
+  it('stays silent for upstream overload: nothing to fix, nothing to decide', async () => {
+    const h = autoHarness();
+    await h.watcher.tick();
+    h.feed('[2026-12-10T09:00:01.000Z] [WARN] [abcd1234] turn failed: 529 Overloaded (provider_server_error)');
+    await h.watcher.tick();
+    await h.watcher.tick();
+    expect(h.dispatched).toEqual([]);
+  });
+});

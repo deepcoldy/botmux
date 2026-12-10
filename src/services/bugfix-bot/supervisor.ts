@@ -29,6 +29,8 @@ export interface SupervisorBugfixOptions {
   logDir: string;
   dataDir: string;
   log: (message: string) => void;
+  /** Restart one bot daemon through the supervisor's own serialized fleet ops. */
+  restartBot?: (botAppId: string) => Promise<void>;
 }
 
 export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions): Promise<BugfixWatcher> {
@@ -130,6 +132,38 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
     checkLiveness: (descriptors, state, now, signal) => checkDaemonLiveness(descriptors, state, now, { isPidAlive, ping }, signal),
     dispatch,
     log,
+    ...(opts.restartBot ? {
+      remediation: {
+        restartBot: async botAppId => {
+          // Re-checked at execution time: `auto off` must also stop a restart
+          // that was queued before the switch.
+          const auto = readConfig()?.autoRemediation;
+          if (auto?.enabled === false || auto?.restartStalledDaemon === false) throw new Error('自动修复已被关闭，未执行重启');
+          await opts.restartBot!(botAppId);
+        },
+        runCodeFix: async (incident, signal) => {
+          const config = readConfig()?.autoRemediation?.codeFix;
+          if (!config?.enabled || !config.repoDir || !config.agentCommand?.length) {
+            return { outcome: 'failed', detail: '自动修复配置已被移除。', gates: [] };
+          }
+          const { runCodeFix } = await import('./code-fix/pipeline.js');
+          const { spawnRunner } = await import('./code-fix/runner.js');
+          return runCodeFix({
+            incident,
+            config,
+            workRoot: join(opts.dataDir, 'bugfix-bot', 'worktrees'),
+            ...(incident.source.startsWith('daemon-') ? { logHint: join(opts.logDir, `${incident.source}-err.log`) } : {}),
+          }, {
+            run: spawnRunner,
+            log,
+            stillEnabled: () => {
+              const current = readConfig();
+              return current?.enabled === true && current.autoRemediation?.enabled !== false && current.autoRemediation?.codeFix?.enabled === true;
+            },
+          }, signal);
+        },
+      },
+    } : {}),
   });
   watcher.start();
   const config = readConfig();

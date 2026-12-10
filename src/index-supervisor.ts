@@ -142,6 +142,15 @@ async function main(): Promise<void> {
   // is answered by actually stopping it, and the reconcile then removes its row.
   // Without any WeCom configuration the reconcile resolves no members and holds
   // none, so it changes nothing.
+  // Fleet mutations (SIGHUP queue drains and bugfix-bot restarts) run one at
+  // a time so an automatic restart can never interleave with an operator's
+  // start-bot / stop-bot.
+  let fleetOps: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = fleetOps.then(fn, fn);
+    fleetOps = run.catch(() => undefined);
+    return run;
+  };
   let draining = false;
   let drainAgain = false;
   const drain = async () => {
@@ -154,7 +163,7 @@ async function main(): Promise<void> {
         const commands = drainFleetCommands(fleetCommandPath());
         if (commands.length > 0) {
           logger.info(`[supervisor] SIGHUP → draining ${commands.length} command(s)`);
-          await supervisor.drainCommands(commands);
+          await exclusive(() => supervisor.drainCommands(commands));
         }
         await supervisor.reconcileGroup('wecom');
         await supervisor.reconcileGroup('dingtalk');
@@ -201,7 +210,28 @@ async function main(): Promise<void> {
   if (process.env.BOTMUX_BUGFIX_BOT !== '0') {
     try {
       const { startSupervisorBugfixWatcher } = await import('./services/bugfix-bot/supervisor.js');
-      const watcher = await startSupervisorBugfixWatcher({ logDir: fleetLogDir(), dataDir: resolveBotmuxDataDir(), log });
+      const restartBot = (appId: string) => exclusive(async () => {
+        const bot = resolveFleetBots().find(candidate => candidate.appId === appId);
+        if (!bot) throw new Error(`bot ${appId} is not in the fleet`);
+        const at = new Date().toISOString();
+        const base = { name: bot.name, appId: bot.appId, botIndex: bot.botIndex, at };
+        logger.info(`[supervisor] [bugfix-bot] restarting stalled ${bot.name}`);
+        // Bounded: a hung stop must not hold the fleet queue (and every
+        // operator start-bot / stop-bot behind it) forever.
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            supervisor.drainCommands([
+              { ...base, id: `bugfix-stop-${Date.now()}`, op: 'stop-bot' },
+              { ...base, id: `bugfix-start-${Date.now()}`, op: 'start-bot' },
+            ]),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('restart timed out after 120s')), 120_000); }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      });
+      const watcher = await startSupervisorBugfixWatcher({ logDir: fleetLogDir(), dataDir: resolveBotmuxDataDir(), log, restartBot });
       if (shuttingDown) await watcher.stop();
       else bugfixWatcher = watcher;
     } catch (error) {

@@ -8,7 +8,9 @@ import { createHash } from 'node:crypto';
 import { classifyEntry, isEntryStart, type ClassifiedEntry } from './rules.js';
 import type { FileCursor, TailOptions, TailResult } from './log-tailer.js';
 import type { BugfixWatcherState, JournalEntry, SignatureRecord } from './state.js';
-import type { BugfixCategory, BugfixDisposition, BugfixIncident } from './protocol.js';
+import type { BugfixCategory, BugfixDisposition, BugfixIncident, BugfixRemediation } from './protocol.js';
+import { planRemediation, type RemediationPlan } from './remediation-policy.js';
+import { DEFAULT_REMEDIATOR_LIMITS, Remediator, type RemediatorDeps, type RemediatorLimits } from './remediator.js';
 import type { BugfixBotGlobalConfig } from '../../global-config.js';
 import type { DaemonDescriptorSnapshot, LivenessFinding } from './liveness.js';
 
@@ -77,6 +79,8 @@ export interface BugfixWatcherDeps {
   dispatch: (targetBotAppId: string, incident: BugfixIncident, signal: AbortSignal) => Promise<DispatchOutcome>;
   log: (message: string) => void;
   tunables?: Partial<BugfixWatcherTunables>;
+  /** Auto-remediation hooks. Without them every incident is reported for a human. */
+  remediation?: Pick<RemediatorDeps, 'restartBot' | 'runCodeFix'> & { limits?: Partial<RemediatorLimits> };
 }
 
 const HOUR = 60 * 60_000;
@@ -101,6 +105,8 @@ const SEVERITY: Record<BugfixCategory, number> = {
 };
 
 function clearPending(record: SignatureRecord): void {
+  delete record.pendingRemediation;
+  delete record.pendingReport;
   delete record.pendingIncidentId;
   delete record.pendingDisposition;
   delete record.pendingSince;
@@ -121,6 +127,7 @@ export class BugfixWatcher {
   /** Journal "budget exhausted" once per episode, not once per tick. */
   private budgetSuppressed = false;
   private readonly startedAt: number;
+  private readonly remediator: Remediator | null;
   /** Multi-line entries carried across ticks, per file. */
   private readonly pendingEntry = new Map<string, string>();
   /** Paths present at the first active (re)enable tick; those are baselined. */
@@ -144,6 +151,17 @@ export class BugfixWatcher {
     this.startedAt = deps.now();
     const bootConfig = deps.readConfig();
     this.bootBirthGrace = bootConfig?.enabled === true && !!bootConfig.targetBotAppId;
+    this.remediator = deps.remediation
+      ? new Remediator(
+        {
+          now: deps.now, log: deps.log, restartBot: deps.remediation.restartBot, runCodeFix: deps.remediation.runCodeFix,
+          onSettled: () => { this.deps.saveState(this.state); },
+        },
+        { ...DEFAULT_REMEDIATOR_LIMITS, ...deps.remediation.limits },
+        this.abort.signal,
+      )
+      : null;
+    this.remediator?.recoverInterrupted(this.state.remediation);
   }
 
   start(): void {
@@ -160,6 +178,7 @@ export class BugfixWatcher {
     this.timer = null;
     this.abort.abort();
     const running = this.running;
+    void this.remediator?.settle();
     if (!running) return;
     let timeout: NodeJS.Timeout | undefined;
     await Promise.race([
@@ -203,9 +222,13 @@ export class BugfixWatcher {
     }
     const now = this.deps.now();
     this.ingestLogs(now);
+    const descriptors = this.deps.readDescriptors();
     if (now - this.startedAt >= this.t.livenessWarmupMs) {
-      const findings = await this.deps.checkLiveness(this.deps.readDescriptors(), this.state, now, this.abort.signal);
-      for (const finding of findings) this.record(finding.classified, finding.source, finding.botAppId, now);
+      const findings = await this.deps.checkLiveness(descriptors, this.state, now, this.abort.signal);
+      for (const finding of findings) {
+        if (this.remediator?.isRestarting(this.state.remediation, finding.botAppId)) continue;
+        this.record(finding.classified, finding.source, finding.botAppId, now);
+      }
     }
     // The liveness probe is async; a disable/target change during it must not
     // let this tick claim and deliver against the stale target. Re-read before
@@ -213,7 +236,8 @@ export class BugfixWatcher {
     const current = this.deps.readConfig();
     const currentTarget = current?.enabled === true ? current.targetBotAppId : undefined;
     if (!currentTarget || currentTarget !== target) return;
-    this.selectDispatches(now);
+    this.selectDispatches(now, current ?? {});
+    this.collectReports(descriptors, now);
     // Persist the claims before telling anyone (crash ⇒ retry same id). If the
     // durable write failed, do NOT dispatch: an unpersisted claim could be
     // rebuilt with a new id after a restart and duplicate the DM. The claim
@@ -398,7 +422,7 @@ export class BugfixWatcher {
     this.journal('dropped_overflow', victim);
   }
 
-  private selectDispatches(now: number): void {
+  private selectDispatches(now: number, config: BugfixBotGlobalConfig): void {
     for (const record of Object.values(this.state.signatures)) {
       if (record.pendingIncidentId || record.windowCount === 0) continue;
       const cooldown = this.t.categoryCooldownMs[record.category]
@@ -414,11 +438,64 @@ export class BugfixWatcher {
         }
         if (record.windowCount < this.t.unknownErrorRepeat) continue;
       }
-      record.pendingIncidentId = incidentId(record.signature, record.windowStartedAt);
+      const id = incidentId(record.signature, record.windowStartedAt);
+      const plan = planRemediation({ category: record.category, samples: record.samples, config: config.autoRemediation });
+      if (this.applyPlan(record, plan, id, now)) continue;
+      record.pendingIncidentId = id;
       record.pendingDisposition = record.disposition;
       record.pendingSince = now;
       record.dispatchAttempts = 0;
+      record.pendingRemediation = plan.action === 'human' || !this.remediator
+        ? { action: 'human', outcome: 'needs_human', detail: plan.action === 'human' ? plan.reason : `${plan.reason}（自动修复未接入，交人处理）`, ...(plan.humanStep ? { humanStep: plan.humanStep } : {}) }
+        : record.pendingRemediation;
     }
+  }
+
+  /** Returns true when the incident was fully handled without a human message
+   *  now: either no action is needed, or an automatic action started (its
+   *  outcome is reported once it completes). */
+  private applyPlan(record: SignatureRecord, plan: RemediationPlan, id: string, now: number): boolean {
+    if (plan.action === 'none') {
+      this.journal('no_action', record, plan.reason);
+      record.lastDispatchedAt = now;
+      record.windowCount = 0;
+      record.samples = [];
+      return true;
+    }
+    if (plan.action === 'human' || !this.remediator) return false;
+    const { remediation: _stale, ...incident } = this.toIncident({ ...record, pendingIncidentId: id, pendingRemediation: undefined, pendingReport: undefined }, record.disposition);
+    const decision = this.remediator.start(this.state.remediation, { ...plan, action: plan.action }, incident, record.signature, now);
+    if (!decision.started) {
+      record.pendingRemediation = decision.remediation;
+      return false;
+    }
+    this.journal('remediation_started', record, plan.action);
+    record.lastDispatchedAt = now;
+    record.windowCount = 0;
+    record.samples = [];
+    return true;
+  }
+
+  /** Completed remediations become one report each. */
+  private collectReports(descriptors: DaemonDescriptorSnapshot[], now: number): void {
+    if (!this.remediator) return;
+    for (const task of this.remediator.poll(this.state.remediation, descriptors, now)) {
+      let record = this.state.signatures[task.signature];
+      if (record?.pendingIncidentId) continue; // busy: report next tick
+      record ??= this.state.signatures[task.signature] = {
+        signature: task.signature, ruleId: task.incident.ruleId, category: task.category, disposition: 'notify',
+        source: task.incident.source, ...(task.incident.botAppId ? { botAppId: task.incident.botAppId } : {}),
+        windowStartedAt: now, lastSeenAt: now, windowCount: 0, totalCount: 0, samples: [],
+      };
+      record.pendingIncidentId = `${task.id}`.slice(0, 64);
+      record.pendingDisposition = 'notify';
+      record.pendingSince = now;
+      record.dispatchAttempts = 0;
+      record.pendingReport = task.incident;
+      record.pendingRemediation = task.result!;
+      task.reported = true;
+    }
+    this.remediator.prune(this.state.remediation, now);
   }
 
   private async deliverPending(target: string, now: number): Promise<void> {
@@ -477,7 +554,12 @@ export class BugfixWatcher {
   }
 
   private toIncident(record: SignatureRecord, disposition: BugfixDisposition): BugfixIncident {
+    const remediation: { remediation?: BugfixRemediation } = record.pendingRemediation ? { remediation: record.pendingRemediation } : {};
+    if (record.pendingReport) {
+      return { ...record.pendingReport, id: record.pendingIncidentId!, disposition: 'notify', ...remediation };
+    }
     return {
+      ...remediation,
       id: record.pendingIncidentId!,
       category: record.category,
       disposition,

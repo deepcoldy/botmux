@@ -4,13 +4,35 @@
 import { readBugfixJournalTail, bugfixJournalPath, bugfixStatePath, loadBugfixState } from '../services/bugfix-bot/state.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { BugfixBotGlobalConfig } from '../global-config.js';
+import { existsSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 
 const USAGE = [
   'usage:',
   '  botmux bugfix-bot status [--json]',
   '  botmux bugfix-bot enable --bot <appId> [--diagnosis-bot <appId> --model <modelId>]',
   '  botmux bugfix-bot disable',
+  '  botmux bugfix-bot auto on|off                      # all automatic remediation',
+  '  botmux bugfix-bot autofix enable --repo <dir> --agent claude|codex|--agent-json \'["cmd",...]\'',
+  '      [--submit-json \'["cmd",...]\'] [--base origin/master] [--max-per-day 2]',
+  '  botmux bugfix-bot autofix disable',
 ].join('\n');
+
+/** Agent presets: prompt arrives on stdin; edits only, no shell beyond tests/git reads. */
+export const AGENT_PRESETS: Record<string, string[]> = {
+  claude: ['claude', '-p', '--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Glob,Grep,Bash(bun test:*),Bash(git diff:*),Bash(git status:*),Bash(git log:*)'],
+  codex: ['codex', 'exec', '--sandbox', 'workspace-write', '-'],
+};
+
+function jsonArgv(value: string | undefined, name: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); } catch { throw new Error(`${name} must be a JSON array of strings`); }
+  if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every(item => typeof item === 'string' && item)) {
+    throw new Error(`${name} must be a non-empty JSON array of strings`);
+  }
+  return parsed as string[];
+}
 
 export interface BugfixBotTargetCheck {
   ok: boolean;
@@ -53,6 +75,8 @@ export async function cmdBugfixBot(args: string[]): Promise<number> {
     if (sub === 'status') return await status(args.includes('--json'));
     if (sub === 'enable') return await enable(args.slice(1));
     if (sub === 'disable') return await disable();
+    if (sub === 'auto') return await auto(args[1]);
+    if (sub === 'autofix') return await autofix(args.slice(1));
     process.stderr.write(`${USAGE}\n`);
     return 2;
   } catch (error) {
@@ -77,11 +101,13 @@ async function enable(args: string[]): Promise<number> {
     const check = validateDiagnosisBot(bots, diagnosisBot, implemented);
     if (!check.ok) throw new Error(`${check.error}: ${diagnosisBot}`);
   }
-  const { writeBugfixBotConfig } = await import('../global-config.js');
+  const { readGlobalConfig, writeBugfixBotConfig } = await import('../global-config.js');
+  const current = readGlobalConfig({ fresh: true }).bugfixBot ?? {};
   const next: BugfixBotGlobalConfig = {
     enabled: true,
     targetBotAppId: bot,
     ...(diagnosisBot && model ? { diagnosisBotAppId: diagnosisBot, diagnosisModel: model } : {}),
+    ...(current.autoRemediation ? { autoRemediation: current.autoRemediation } : {}),
   };
   const saved = writeBugfixBotConfig(next);
   process.stdout.write(`bugfix-bot enabled: notifier ${saved.targetBotAppId}${saved.diagnosisBotAppId ? `, diagnosis ${saved.diagnosisBotAppId} (${saved.diagnosisModel})` : ', notify-only'}\n`);
@@ -94,6 +120,52 @@ async function disable(): Promise<number> {
   const current = readGlobalConfig({ fresh: true }).bugfixBot ?? {};
   writeBugfixBotConfig({ ...current, enabled: false });
   process.stdout.write('bugfix-bot disabled; the watcher goes dormant and forgets its read positions.\n');
+  return 0;
+}
+
+async function auto(value: string | undefined): Promise<number> {
+  if (value !== 'on' && value !== 'off') throw new Error(`usage: botmux bugfix-bot auto on|off`);
+  const { readGlobalConfig, writeBugfixBotConfig } = await import('../global-config.js');
+  const current = readGlobalConfig({ fresh: true }).bugfixBot ?? {};
+  writeBugfixBotConfig({ ...current, autoRemediation: { ...current.autoRemediation, enabled: value === 'on' } });
+  process.stdout.write(value === 'on'
+    ? 'automatic remediation on: stalled daemons are restarted; code fixes run when autofix is configured.\n'
+    : 'automatic remediation off: every incident is reported for a human.\n');
+  return 0;
+}
+
+async function autofix(args: string[]): Promise<number> {
+  const { readGlobalConfig, writeBugfixBotConfig } = await import('../global-config.js');
+  const current = readGlobalConfig({ fresh: true }).bugfixBot ?? {};
+  if (args[0] === 'disable') {
+    const codeFix = { ...current.autoRemediation?.codeFix, enabled: false };
+    writeBugfixBotConfig({ ...current, autoRemediation: { ...current.autoRemediation, codeFix } });
+    process.stdout.write('code auto-fix disabled; code-level incidents are reported for a human.\n');
+    return 0;
+  }
+  if (args[0] !== 'enable') throw new Error(USAGE);
+  const repo = flag(args, '--repo');
+  if (!repo || !isAbsolute(repo) || !existsSync(join(repo, '.git'))) throw new Error('--repo must be the absolute path of a BotMux git checkout');
+  if (!existsSync(join(repo, 'node_modules'))) throw new Error(`${repo} has no node_modules: install dependencies there first`);
+  const preset = flag(args, '--agent');
+  const agentCommand = jsonArgv(flag(args, '--agent-json'), '--agent-json') ?? (preset ? AGENT_PRESETS[preset] : undefined);
+  if (!agentCommand) throw new Error(`--agent ${Object.keys(AGENT_PRESETS).join('|')} or --agent-json is required`);
+  const submitCommand = jsonArgv(flag(args, '--submit-json'), '--submit-json');
+  const maxPerDayRaw = flag(args, '--max-per-day');
+  const maxPerDay = maxPerDayRaw === undefined ? undefined : Number(maxPerDayRaw);
+  if (maxPerDay !== undefined && !(Number.isInteger(maxPerDay) && maxPerDay >= 0 && maxPerDay <= 20)) throw new Error('--max-per-day must be 0..20');
+  const baseRef = flag(args, '--base');
+  const codeFix = {
+    ...current.autoRemediation?.codeFix,
+    enabled: true,
+    repoDir: repo,
+    agentCommand,
+    ...(submitCommand ? { submitCommand } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(maxPerDay !== undefined ? { maxPerDay } : {}),
+  };
+  writeBugfixBotConfig({ ...current, autoRemediation: { ...current.autoRemediation, codeFix } });
+  process.stdout.write(`code auto-fix enabled in ${repo} with ${agentCommand[0]}; ${submitCommand ? 'passing fixes are submitted as PRs' : 'passing fixes stay on a local branch (no --submit-json)'}.\n`);
   return 0;
 }
 
@@ -117,6 +189,12 @@ async function status(json: boolean): Promise<number> {
     trackedSignatures: records.length,
     pending: pending.map(record => ({ category: record.category, source: record.source, count: record.windowCount, attempts: record.dispatchAttempts ?? 0 })),
     stallSuspects: Object.keys(state.stallSuspects),
+    remediation: {
+      auto: config.autoRemediation?.enabled !== false,
+      restartStalledDaemon: config.autoRemediation?.restartStalledDaemon !== false,
+      codeFix: config.autoRemediation?.codeFix?.enabled === true ? { repoDir: config.autoRemediation.codeFix.repoDir, agent: config.autoRemediation.codeFix.agentCommand?.[0], submits: !!config.autoRemediation.codeFix.submitCommand } : null,
+      tasks: Object.values(state.remediation.tasks).map(task => ({ action: task.action, status: task.status, outcome: task.result?.outcome ?? null, url: task.result?.url ?? null })),
+    },
     recent,
   };
   if (json) {
@@ -132,6 +210,8 @@ async function status(json: boolean): Promise<number> {
     ...(summary.configured && targetOnline === false
       ? ['⚠️  通知 Bot 当前心跳陈旧或不在线：若它正是被探测到卡死的 Bot，本机会无法经它投递自身卡死告警；请配置第二个健康 Bot 作为 fallback（见设计文档“限制”）。']
       : []),
+    `auto remediation: ${summary.remediation.auto ? 'on' : 'off'}; restart stalled daemon: ${summary.remediation.restartStalledDaemon ? 'on' : 'off'}; code auto-fix: ${summary.remediation.codeFix ? `${summary.remediation.codeFix.agent} in ${summary.remediation.codeFix.repoDir}${summary.remediation.codeFix.submits ? ' → PR' : ' (local branch only)'}` : 'off'}`,
+    ...summary.remediation.tasks.map(task => `  ${task.action} ${task.status}${task.outcome ? ` → ${task.outcome}` : ''}${task.url ? ` ${task.url}` : ''}`),
     ...(recent.length ? ['recent:', ...recent.map(entry => `  ${entry.at} ${entry.event} ${entry.category ?? ''} ${entry.source ?? ''}${entry.detail ? ` — ${entry.detail}` : ''}`)] : []),
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
