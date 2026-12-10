@@ -722,4 +722,60 @@ describe('recovering from an unreadable version response', () => {
       await page.close();
     }
   });
+
+  // P2-3 回归：设置页已持有 sourceReleasePending（待重启）快照时，顶部刷新收到
+  // 502 会经共享 store 写入 error；UpdateCard 不得因此退化成纯错误分支而移除
+  // Restart。有缓存快照时应保留 Restart 等必要动作，只对更新/回滚 fail-closed，
+  // 并在卡片内展示失败原因与重试入口。
+  it('keeps the restart action for a pending source release after a shared refresh failure', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [];
+    let failManualRefresh = false;
+    const pending = {
+      ...status, current: '3.66.0', latest: '3.66.0', behind: false,
+      sourceReleasePending: true, sourceReleaseAvailable: true,
+      updateSupported: true, rollbackSupported: true,
+    };
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const path = url.pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') {
+          if (failManualRefresh && url.searchParams.has('refresh')) {
+            return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          }
+          return route.fulfill({ json: pending });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      const restart = card.locator('[data-up=restart]');
+      await restart.waitFor();
+      await expect.poll(() => restart.isEnabled()).toBe(true);
+
+      // 顶部手动刷新失败（共享 store 记录 error，但保留 pending 快照）。
+      await page.locator('.dashboard-version-chip').click();
+      failManualRefresh = true;
+      await page.locator('.dashboard-version-refresh').click();
+      await page.locator('.dashboard-version-message[role=alert]').first().waitFor();
+
+      // 设置页仍必须能执行重启，且失败原因可见、检查入口仍在。
+      await expect.poll(() => restart.count()).toBe(1);
+      await expect.poll(() => restart.isEnabled()).toBe(true);
+      await expect.poll(() => card.textContent()).toContain('检查失败');
+      expect(await card.locator('[data-up=check]').count()).toBeGreaterThan(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
 });

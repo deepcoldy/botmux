@@ -2855,7 +2855,8 @@ export function UpdateCard(props: {
   let inner: React.ReactNode;
   if (!props.canWrite) {
     inner = <p className="hint-warn">{tr('update.loginRequired')}</p>;
-  } else if (props.statusError) {
+  } else if (props.statusError && !props.status) {
+    // 首次读取就失败、没有任何缓存快照：只给错误与重试。
     inner = (
       <>
         <p className="hint-warn">{tr('update.checkFailed')}: {props.statusError}</p>
@@ -2866,14 +2867,20 @@ export function UpdateCard(props: {
     inner = <LoadingState label={tr('update.loading')} compact />;
   } else {
     const s = props.status;
+    // 已有缓存快照但最近一次读取失败（可能由顶部刷新等共享读取触发）：保留
+    // 版本、待重启等必要动作，只把更新/回滚按 readFailed fail-closed，并在卡内
+    // 显示失败原因与重试入口，不能用纯错误分支把 Restart 一并移除。
+    const errorBanner = props.statusError ? (
+      <p className="hint-warn" role="alert">{tr('update.checkFailed')}: {props.statusError}</p>
+    ) : null;
     // Local-dev: enable the button only when the checkout is a git worktree we
     // can pull; the generic path still requires a supported package manager.
-    const updateDisabled = props.busy || s.sourceReleasePending === true || (s.localDevInstall
-      ? !s.localDevUpdatable
-      : !s.updateSupported);
+    const updateDisabled = props.busy || s.sourceReleasePending === true
+      || (s.localDevInstall ? !s.localDevUpdatable : !s.updateSupported);
     const updateLabel = s.localDevInstall ? tr('update.btnUpdateLocalDev') : tr('update.btnUpdate');
     inner = (
       <>
+        {errorBanner}
         <p className="update-version">
           <span>{tr('update.current')}: <strong>v{s.current}</strong></span>{' '}
           <UpdateBadge status={s} />
