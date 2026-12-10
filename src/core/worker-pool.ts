@@ -6055,8 +6055,13 @@ function sessionAgentConfig(
     // the frozen branch below must never back-fill today's bot profile. An adopted
     // session wraps an external CLI that already runs on its own (default) data
     // root, so it never takes the bot's profile either.
-    ds.session.cliConfigDir = cliSupportsConfigDir(ds.session.cliId) && !ds.session.adoptedFrom
-      && (!ds.session.cliInstanceBinding || ds.session.cliInstanceBinding.source === 'legacy')
+    // Any instance binding (including a legacy migration binding) owns the
+    // routing home: never back-fill the live Bot cliConfigDir/profile onto a
+    // bound session during first freeze. Legacy sessions with a real frozen
+    // cliConfigDir keep it via the returned ds.session.cliConfigDir below and
+    // effectiveCodexInstanceBinding; this back-fill only runs for the
+    // never-bound ordinary path.
+    ds.session.cliConfigDir = cliSupportsConfigDir(ds.session.cliId) && !ds.session.adoptedFrom && !ds.session.cliInstanceBinding
       ? ds.session.cliConfigDir ?? (ds.session.cliId === 'codex' && ds.session.codexProfileHome
         ? ds.session.codexProfileHome : botCfg.cliConfigDir)
       : undefined;
