@@ -61,6 +61,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
   const failureWriteChecks: boolean[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
   let resultSendError: Error | undefined;
+  let proposalSendError: Error | undefined;
   let loseResultReceipt = false;
   const startNotices: string[] = [];
   const startAttempts: string[] = [];
@@ -100,6 +101,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
       await before?.wait();
       if (!current()) throw new Error('stale');
       proposalNotices.push(proposal);
+      if (proposalSendError) throw proposalSendError;
       const id = 'om_fixture_' + ++notifications;
       await deferredNotification?.wait();
       return id;
@@ -147,6 +149,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
     failureWriteChecks, startWriteChecks, startAttempts,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
     failResultNotice: (error: Error | undefined) => { resultSendError = error; },
+    failProposalNotice: (error: Error | undefined) => { proposalSendError = error; },
     loseResultReceipt: (value: boolean) => { loseResultReceipt = value; },
     advanceTime: (ms: number) => { now += ms; },
     blockBeforeProposalNotice: () => beforeProposalNotice = heldOperation(),
@@ -549,7 +552,7 @@ it('keeps an ambiguous receipt without sending a duplicate after the remote UUID
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(f.resultAttempts).toHaveLength(1);
     expect(f.store.read().resultNotices).toHaveLength(1);
-    expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 1 });
+    expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 0, unconfirmed: 1 });
   } finally { resumed?.stop(); f.dispose(); }
 });
 
@@ -586,7 +589,7 @@ it('persists backoff for a transient rate limit across runtime restart', async (
     f.answerWith('{"edits":[]}');
     await claimRun(f.runtime, 'backoff');
     await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.retryCount).toBe(1));
-    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 0 });
+    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 0, unconfirmed: 0 });
     f.runtime.stop();
     resumed = f.create();
     for (const [index, delay] of [30_000, 60_000].entries()) {
@@ -612,7 +615,7 @@ it('parks all cards after a recipient rejection and only the owner can retry the
     f.failResultNotice(new LarkApiError('send user message', LARK_CODE_USER_OUT_OF_AVAILABILITY));
     f.answerWith('{"edits":[]}');
     await claimRun(f.runtime, 'blocked-recipient');
-    await vi.waitFor(() => expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 1, unconfirmed: 0 }));
+    await vi.waitFor(() => expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 1, unconfirmed: 0 }));
     const first = f.store.read().run!.id;
     expect(f.store.read().resultNotices?.[0]?.attemptedAt).toBeUndefined();
     f.runtime.stop();
@@ -620,8 +623,10 @@ it('parks all cards after a recipient rejection and only the owner can retry the
     f.advanceTime(61 * 60_000);
     resumed = f.create();
     await claimRun(resumed, 'new-run-while-parked');
-    await vi.waitFor(() => expect(resumed!.status(owner).resultDelivery).toEqual({ blocked: 2, unconfirmed: 0 }));
+    await vi.waitFor(() => expect(resumed!.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 1, unconfirmed: 0 }));
+    await waitForRunToSettle(resumed);
     const second = f.store.read().run!.id;
+    expect(f.store.read().resultNotices?.map(notice => notice.runId)).toEqual([second]);
     await resumed.tick();
     expect(f.resultAttempts).toEqual([first]);
     expect(f.startAttempts).toEqual([first]);
@@ -629,9 +634,50 @@ it('parks all cards after a recipient rejection and only the owner can retry the
 
     f.failResultNotice(undefined);
     resumed.retryResultDelivery(owner);
-    await vi.waitFor(() => expect(f.resultNotices.map(notice => notice.runId)).toEqual([first, second]));
-    expect(f.resultAttempts).toEqual([first, first, second]);
-    expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 0 });
+    await vi.waitFor(() => expect(f.resultNotices.map(notice => notice.runId)).toEqual([second]));
+    expect(f.resultAttempts).toEqual([first, second]);
+    expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 0, unconfirmed: 0 });
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it('restores only the latest pending proposal for explicit retry after parked coalescing', async () => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    f.failProposalNotice(new LarkApiError('send user message', LARK_CODE_USER_OUT_OF_AVAILABILITY));
+    await claimRun(f.runtime, 'parked-proposal-old');
+    await vi.waitFor(() => expect(f.store.read().resultNotices?.[0]?.retiredAt).toEqual(expect.any(Number)));
+    await waitForRunToSettle(f.runtime);
+    const first = f.store.read().run!.id;
+    expect(f.store.readProposal(first)).toMatchObject({ state: 'pending', notification: { state: 'failed' } });
+    f.runtime.stop();
+
+    resumed = f.create();
+    await claimRun(resumed, 'parked-proposal-latest');
+    await waitForRunToSettle(resumed);
+    const second = f.store.read().run!.id;
+    expect(f.store.read().resultNotices?.map(notice => notice.runId)).toEqual([second]);
+    expect(f.store.readProposal(first)?.notification.state).toBe('failed');
+    expect(f.store.readProposal(second)).toMatchObject({ state: 'pending', notification: { state: 'failed' } });
+    resumed.stop();
+
+    resumed = f.create();
+    await resumed.tick();
+    expect(f.store.read().resultNotices?.map(notice => notice.runId)).toEqual([second]);
+    expect(f.store.readProposal(first)?.notification.state).toBe('failed');
+    expect(f.proposalNotices.map(proposal => proposal.id)).toEqual([first]);
+
+    const delivery = f.blockBeforeProposalNotice();
+    f.failProposalNotice(undefined);
+    resumed.retryResultDelivery(owner);
+    await delivery.entered;
+    // The explicit retry restores a sendable proposal before transport starts.
+    expect(f.store.readProposal(second)?.notification.state).toBe('pending');
+    expect(f.store.readProposal(first)?.notification.state).toBe('failed');
+    delivery.complete();
+    await vi.waitFor(() => expect(f.store.readProposal(second)?.notification.state).toBe('sent'));
+    expect(f.proposalNotices.map(proposal => proposal.id)).toEqual([first, second]);
+    expect(f.store.read().resultNotices).toEqual([]);
   } finally { resumed?.stop(); f.dispose(); }
 });
 
@@ -793,7 +839,7 @@ it.each(['legacy-scheduled', 'older-same-cause'])(
     });
     f.advanceTime(receiptId === 'legacy-scheduled' ? 61 * 60_000 : 60_000);
     await f.runtime.tick();
-    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, unconfirmed: 1 });
+    expect(f.runtime.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 0, unconfirmed: 1 });
     expect(f.store.read().resultNotices?.map(notice => notice.legacyUuid)).toEqual([`failure-${receiptId}`]);
     expect(f.resultAttempts).toEqual([]);
   } finally { f.dispose(); }

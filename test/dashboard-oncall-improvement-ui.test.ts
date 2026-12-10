@@ -500,7 +500,7 @@ it('shows completed run coverage summary when a run finishes with no proposals a
     candidates: [],
     proposals: [],
     run: currentRun,
-    resultDelivery: { blocked: 1, unconfirmed: 2 },
+    resultDelivery: { blocked: 0, retired: 1, unconfirmed: 2 },
   }));
   vi.stubGlobal('fetch', fetch);
 

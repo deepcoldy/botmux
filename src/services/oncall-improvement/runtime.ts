@@ -30,7 +30,18 @@ import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovemen
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
-import { ImprovementStore, sha256, type ImprovementProposal, type ImprovementResultNotice, type ImprovementRun, type ImprovementState } from './store.js';
+import {
+  IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS,
+  ImprovementStore,
+  isResultDeliveryParked,
+  parkResultDelivery,
+  resultNoticeUnconfirmed,
+  sha256,
+  type ImprovementProposal,
+  type ImprovementResultNotice,
+  type ImprovementRun,
+  type ImprovementState,
+} from './store.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from './playbook-skill.js';
 import { repairOncallPermissions } from './permission-repair.js';
 import { oncallAuthorizationDiagnostics } from './authorization-diagnostics.js';
@@ -163,15 +174,11 @@ function stableFailure(error: unknown): string {
 }
 
 // Feishu deduplicates message UUIDs for one hour. Replay only within that window.
-const noticeUuidWindowMs = 60 * 60_000;
+const noticeUuidWindowMs = IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS;
 const blockedDeliveryCodes = new Set([LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USER_SCOPE_MISSING, LARK_CODE_USER_OUT_OF_AVAILABILITY]);
 const rejectedDeliveryCodes = new Set([...blockedDeliveryCodes, LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED]);
-const noticeIsUnconfirmed = (notice: ImprovementResultNotice, now: number) =>
-  notice.legacyUnconfirmed === true || notice.attemptedAt !== undefined && now - notice.attemptedAt >= noticeUuidWindowMs;
-
-function resultDeliveryBlocked(state: ImprovementState, owner: string): boolean {
-  return state.resultNotices?.some(notice => notice.owner === owner && notice.blocked) ?? false;
-}
+const noticeIsUnconfirmed = resultNoticeUnconfirmed;
+const resultDeliveryBlocked = isResultDeliveryParked;
 function definitelyUnsent(error: unknown): boolean {
   return [...getLarkGatePriorAttemptErrors(error), error].every(attempt =>
     recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
@@ -244,14 +251,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       // without one cannot be distinguished from results already seen.
       if (disk.run.startedNoticeSent && !manual?.sent) {
         (disk.resultNotices ??= []).push({ runId: run.id, owner, error: run.error ?? 'run_failed',
-          attemptedAt: manual?.attemptedAt, legacyUuid: `failed-${run.id}` });
+          attemptedAt: manual?.attemptedAt, recordedAt: deps.now(), legacyUuid: `failed-${run.id}` });
       }
       if (scheduled?.epoch === run.epoch && !scheduled.sent && (!disk.run.startedNoticeSent || scheduled.runId !== run.id)) {
         // Old releases could reuse the first failure's ID for subsequent runs.
         // Without that run's timestamps, preserve the unknown receipt without
         // retrying outside a provable deduplication window.
         (disk.resultNotices ??= []).push({ runId: scheduled.runId, owner, error: scheduled.error,
-          legacyUuid: `failure-${scheduled.runId}`,
+          recordedAt: deps.now(), legacyUuid: `failure-${scheduled.runId}`,
           ...(scheduled.runId === run.id ? { attemptedAt: run.startedAt } : { legacyUnconfirmed: true }) });
       }
       delete disk.run.manualFailureNotice;
@@ -271,7 +278,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       const existing = new Set(disk.resultNotices?.map(notice => notice.runId));
       const pending = disk.proposals.filter(proposal => needsNotice(proposal) && !existing.has(proposal.id));
       for (const p of pending) {
-        (disk.resultNotices ??= []).push({ proposal: true, runId: p.id, owner: p.owner, attemptedAt: p.notification.attemptedAt });
+        (disk.resultNotices ??= []).push({ proposal: true, runId: p.id, owner: p.owner,
+          attemptedAt: p.notification.attemptedAt, recordedAt: deps.now() });
       }
       return { value: undefined, changed: pending.length > 0 };
     });
@@ -345,6 +353,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               record.retryCount = (record.retryCount ?? 0) + 1;
               if (blocked) record.blocked = true;
               record.lastAttemptAt = deps.now();
+              if (blocked) parkResultDelivery(state, owner, record.lastAttemptAt);
               return { value: undefined };
             });
             // These responses apply to the app or recipient, so writing more
@@ -369,11 +378,21 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   function retryResultDelivery(owner: string): void {
     if (closed || deps.owner() !== owner || !eligible(deps.bot())) throw new Error('owner_required');
     store.transaction(state => {
-      const parked = state.resultNotices?.filter(notice => notice.owner === owner && notice.blocked);
-      if (!parked?.length) return { value: undefined, changed: false };
-      for (const notice of parked) {
+      const notices = state.resultNotices?.filter(notice => notice.owner === owner) ?? [];
+      if (!resultDeliveryBlocked(state, owner) && !notices.some(notice => notice.retiredAt !== undefined)) {
+        return { value: undefined, changed: false };
+      }
+      state.resultDeliveryParked = state.resultDeliveryParked?.filter(entry => entry.owner !== owner);
+      if (!state.resultDeliveryParked?.length) delete state.resultDeliveryParked;
+      for (const notice of notices) {
         delete notice.blocked;
+        delete notice.retiredAt;
         delete notice.lastAttemptAt;
+        if (!notice.proposal || noticeIsUnconfirmed(notice, deps.now())) continue;
+        const proposal = state.proposals.find(item => item.id === notice.runId);
+        if (proposal?.notification.state === 'failed') {
+          proposal.notification = { state: 'pending', attemptedAt: notice.attemptedAt };
+        }
       }
       return { value: undefined };
     });
@@ -703,13 +722,14 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const page = owned.slice(offset, offset + 6);
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
     const botCliUnavailableReason = currentBotCliUnavailableReason(ctx.bot, dataDir);
-    const resultDelivery = { blocked: 0, unconfirmed: 0 };
+    const resultDelivery = { blocked: 0, retired: 0, unconfirmed: 0 };
     const now = deps.now();
     const parked = resultDeliveryBlocked(ctx.state, owner);
     for (const notice of ctx.state.resultNotices ?? []) {
       if (notice.owner !== owner) continue;
       if (noticeIsUnconfirmed(notice, now)) resultDelivery.unconfirmed++;
-      else if (parked) resultDelivery.blocked++;
+      else if (parked || notice.retiredAt !== undefined) resultDelivery.retired++;
+      else if (notice.blocked) resultDelivery.blocked++;
     }
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,

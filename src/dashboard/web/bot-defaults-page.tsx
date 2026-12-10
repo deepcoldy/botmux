@@ -6563,7 +6563,7 @@ interface ImprovementView {
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   runHasProposal?: boolean;
-  resultDelivery?: { blocked: number; unconfirmed: number };
+  resultDelivery?: { blocked: number; retired: number; unconfirmed: number };
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -7366,8 +7366,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
-    {!!view?.resultDelivery?.blocked && <div className="oncall-v2-inline">
-      <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.blocked })}</p>
+    {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultRetrying', { count: view.resultDelivery.blocked })}
+    </p>}
+    {!!view?.resultDelivery?.retired && <div className="oncall-v2-inline">
+      <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.retired })}</p>
       <button type="button" className="btn-sm" disabled={disabled}
         onClick={() => void action('retry-result-delivery')}>{tr('botDefaults.oncallImproveRetryResultDelivery')}</button>
     </div>}
