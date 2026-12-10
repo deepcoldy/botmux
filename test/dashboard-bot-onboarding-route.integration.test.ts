@@ -68,9 +68,27 @@ describe('Dashboard bot onboarding HTTP route', () => {
           });
           responses.push({ status: response.status, body: await response.json() });
         }
+        const existingResponse = await loopbackFetch(origin + '/api/bot-onboarding/start', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: 'botmux_dashboard_token=' + token, origin },
+          body: JSON.stringify({
+            cliId: 'mira', workingDir: homedir(), registrationMode: 'web', sessionMode: 'qr',
+            appSource: 'existing', existingAppId: 'cli_existingweb', accessMode: 'auto',
+          }),
+          signal: AbortSignal.timeout(3_000),
+        });
+        responses.push({ status: existingResponse.status, body: await existingResponse.json() });
+        const invalidExistingResponse = await loopbackFetch(origin + '/api/bot-onboarding/start', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: 'botmux_dashboard_token=' + token, origin },
+          body: JSON.stringify({ cliId: 'mira', workingDir: homedir(), appSource: 'existing' }),
+          signal: AbortSignal.timeout(3_000),
+        });
+        responses.push({ status: invalidExistingResponse.status, body: await invalidExistingResponse.json() });
         console.log('ONBOARDING_RESULTS=' + JSON.stringify({
           startedModes: startedInputs.map(input => input.registrationMode),
           startedAutoAvoidApproval: startedInputs.map(input => input.autoAvoidApproval),
+          existingInput: startedInputs.at(-1),
           responses,
         }));
         process.exit(0);
@@ -97,12 +115,17 @@ describe('Dashboard bot onboarding HTTP route', () => {
       expect(line, String(child.stdout)).toBeDefined();
       const accepted = { status: 202, body: { job: { id: 'test-job' } } };
       expect(JSON.parse(line!.slice(prefix.length))).toMatchObject({
-        startedModes: ['web', 'sdk', 'web', 'compat', 'web', 'web'],
-        startedAutoAvoidApproval: [null, null, null, null, true, false],
+        startedModes: ['web', 'sdk', 'web', 'compat', 'web', 'web', 'web'],
+        startedAutoAvoidApproval: [null, null, null, null, true, false, null],
+        existingInput: {
+          registrationMode: 'web', sessionMode: 'qr', appSource: 'existing',
+          existingAppId: 'cli_existingweb', accessMode: 'auto',
+        },
         responses: [
           accepted, accepted, accepted, accepted,
           { status: 400, body: { ok: false, error: 'invalid_registration_mode' } },
-          accepted, accepted,
+          accepted, accepted, accepted,
+          { status: 400, body: { ok: false, error: 'invalid_existing_app_id' } },
         ],
       });
     } finally {
