@@ -11,6 +11,7 @@ import { readReactionEmoji } from '../core/reaction-emoji.js';
 import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
+import { normalizeHerdrBackendConfig, type HerdrBackendConfig } from '../adapters/backend/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { GRANT_DURATION_OPTIONS } from '../services/grant-policy.js';
 import { normalizeSparseReplyStyleConfig } from './reply-style.js';
@@ -491,6 +492,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
+  herdr: HerdrBackendConfig | null;
 } {
   return {
     defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
@@ -550,6 +552,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
     sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
+    // herdr 放置块同样要在 daemon 离线时从 bots.json 带回（#4994）：否则离线恢复行
+    // 会把已保存的放置配置显示成空草稿，用户再保存即覆盖。走与注册表解析同一个归一器，
+    // 手改的非法键/空白在这里被裁掉；缺省或全空 → null（与在线投影的缺省形状一致）。
+    herdr: normalizeHerdrBackendConfig(rawEntry?.herdr) ?? null,
   };
 }
 
