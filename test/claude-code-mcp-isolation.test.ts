@@ -89,6 +89,21 @@ describe('claude-code buildArgs MCP isolation', () => {
       .toThrow();
   });
 
+  it('keeps a server named __proto__ as an own key instead of swallowing it', () => {
+    // Raw JSON is required: an object literal `{ __proto__: ... }` sets the
+    // prototype instead of creating an own key; JSON.parse defines it own.
+    writeFileSync(
+      STATE_PATH(),
+      '{"mcpServers":{"__proto__":{"type":"stdio","command":"/usr/bin/weird","args":[]}}}',
+      'utf8',
+    );
+    const args = createClaudeCodeAdapter('/usr/bin/claude')
+      .buildArgs({ ...BASE, claudeCodeIsolation: { strictMcpConfig: true, allowedMcpServers: ['__proto__'] } });
+    const servers = mcpConfigOf(args).mcpServers as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(servers, '__proto__')).toBe(true);
+    expect(servers['__proto__']).toMatchObject({ command: '/usr/bin/weird' });
+  });
+
   it('keeps the process level settings and hooks untouched when strict', () => {
     const args = createClaudeCodeAdapter('/usr/bin/claude')
       .buildArgs({ ...BASE, claudeCodeIsolation: { strictMcpConfig: true } });
@@ -119,5 +134,53 @@ describe('claudeCode isolation config survives bots.json load', () => {
       claudeCode: { isolation: { strictMcpConfig: 'yes' } },
     }]));
     expect(bad?.claudeCode).toBeUndefined();
+  });
+});
+
+describe('claudeCode isolation normalizer strictness', () => {
+  it('rejects unknown keys and wrong types instead of silently defaulting', async () => {
+    const { normalizeClaudeCodeBotConfig, normalizeClaudeCodeMcpIsolationConfig } = await import(
+      '../src/services/claude-mcp-isolation-policy.js'
+    );
+    expect(() => normalizeClaudeCodeMcpIsolationConfig({ unknown: true })).toThrow(/Unknown claudeCode\.isolation field/);
+    expect(() => normalizeClaudeCodeMcpIsolationConfig({ allowedMcpServers: 'allowed' })).toThrow(/must be an array/);
+    expect(() => normalizeClaudeCodeMcpIsolationConfig({ allowedMcpServers: ['ok', '  '] })).toThrow(/array of server names/);
+    expect(() => normalizeClaudeCodeMcpIsolationConfig({ allowedMcpServers: [42] })).toThrow(/array of server names/);
+    expect(() => normalizeClaudeCodeBotConfig({ unknownTop: 1 })).toThrow(/Unknown claudeCode field/);
+    expect(() => normalizeClaudeCodeBotConfig('nope')).toThrow(/must be an object/);
+  });
+
+  it('clears on nullish input and trims/deduplicates names', async () => {
+    const { normalizeClaudeCodeBotConfig, normalizeClaudeCodeMcpIsolationConfig } = await import(
+      '../src/services/claude-mcp-isolation-policy.js'
+    );
+    expect(normalizeClaudeCodeMcpIsolationConfig(undefined)).toBeUndefined();
+    expect(normalizeClaudeCodeMcpIsolationConfig(null)).toBeUndefined();
+    expect(normalizeClaudeCodeBotConfig(null)).toBeUndefined();
+    expect(normalizeClaudeCodeBotConfig({ isolation: { strictMcpConfig: false } })).toEqual({
+      isolation: { strictMcpConfig: false },
+    });
+    expect(normalizeClaudeCodeMcpIsolationConfig({ allowedMcpServers: [' a ', 'a', 'b'] })).toEqual({
+      allowedMcpServers: ['a', 'b'],
+    });
+    // A block that normalizes to nothing is removed at the bot layer.
+    expect(normalizeClaudeCodeBotConfig({ isolation: {} })).toBeUndefined();
+  });
+});
+
+describe('claudeCode isolation write-path validation mirror', () => {
+  it('rejects a malformed block through validateBotConfigEntries', async () => {
+    const { validateBotConfigEntries } = await import('../src/setup/bots-config-validation.js');
+    const base = { larkAppId: 'cli_mcp_validate', larkAppSecret: 'secret' };
+    const bad = validateBotConfigEntries([{ ...base, claudeCode: { isolation: { strictMcpConfig: 'yes' } } }]);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.message).toMatch(/claudeCode/);
+    const unknown = validateBotConfigEntries([{ ...base, claudeCode: { isolation: { typo: true } } }]);
+    expect(unknown.ok).toBe(false);
+    const good = validateBotConfigEntries([{
+      ...base,
+      claudeCode: { isolation: { strictMcpConfig: true, allowedMcpServers: ['srv'] } },
+    }]);
+    expect(good.ok).toBe(true);
   });
 });

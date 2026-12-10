@@ -1155,7 +1155,9 @@ function strictMcpConfigArgs(
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') installed = {};
     else throw new Error(`claude-code MCP isolation: cannot read ${stateJsonPath}: ${(error as Error).message}`);
   }
-  const servers: Record<string, unknown> = {};
+  // Null prototype so a server literally named "__proto__" is kept as an own
+  // key instead of invoking Object.prototype's setter and vanishing from JSON.
+  const servers: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const name of names) {
     const entry = installed[name];
     if (entry !== undefined) {
