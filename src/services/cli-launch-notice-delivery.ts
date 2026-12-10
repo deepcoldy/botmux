@@ -58,7 +58,14 @@ export interface CliLaunchNoticeDeliveryHooks {
   deliver: (report: CliLaunchNoticeReport) => Promise<void>;
   /** Best-effort worker settlement. Failure is retryable on a later report. */
   acknowledge: (key: string) => void;
+  /** Normal trajectory trace (info). */
   log: (line: string) => void;
+  /** Genuine failure (ACK/delivery). Falls back to {@link log} when absent. */
+  warn?: (line: string) => void;
+}
+
+function warnLog(hooks: CliLaunchNoticeDeliveryHooks, line: string): void {
+  (hooks.warn ?? hooks.log)(line);
 }
 
 function safeAcknowledge(key: string, hooks: CliLaunchNoticeDeliveryHooks): void {
@@ -67,7 +74,7 @@ function safeAcknowledge(key: string, hooks: CliLaunchNoticeDeliveryHooks): void
   } catch (error) {
     // Delivery has already settled. Keep the daemon latch: a later report will
     // retry the ACK without posting a second user-visible notice.
-    hooks.log(`CLI launch notice ${key}: ACK failed (${String(error)})`);
+    warnLog(hooks, `CLI launch notice ${key}: ACK failed (${String(error)})`);
   }
 }
 
@@ -206,7 +213,7 @@ async function deliverVisible(
       try {
         await hooks.deliver(delivery);
       } catch (error) {
-        hooks.log(`CLI launch notice ${key}: delivery failed (${String(error)}); pending retained`);
+        warnLog(hooks, `CLI launch notice ${key}: delivery failed (${String(error)}); pending retained`);
         return false;
       }
       // Settle BEFORE resolving the shared attempt. Waiters then either see the
