@@ -44,6 +44,9 @@ export interface AskApiBody {
    * Never grants talk/approval authority. */
   answererOpenId?: string;
   asyncFailure?: 'limit' | 'invalid_questions';
+  /** Return after durable registration and card delivery instead of
+   *  waiting for the answer. Explicit invocations only. */
+  noWait?: boolean;
 }
 
 export type AskApiBodyError =
@@ -73,6 +76,7 @@ export type AskApiBodyError =
   | 'bad_originKind'
   | 'bad_mentionedOpenId'
   | 'bad_acknowledge'
+  | 'bad_noWait'
   | 'bad_asyncUserInput';
 
 /** Validate the request body. Returns either the parsed body or an error code
@@ -140,6 +144,9 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
 
   if (r.acknowledge !== undefined && typeof r.acknowledge !== 'boolean') return { error: 'bad_acknowledge' };
 
+  if (r.noWait !== undefined && (typeof r.noWait !== 'boolean' || (r.noWait && originKind !== 'explicit')
+    || (r.noWait && r.acknowledge === true))) return { error: 'bad_noWait' };
+
   if (r.asyncFailure !== undefined && (!isCodexAsyncAskOrigin(originKind)
     || (r.asyncFailure !== 'limit' && r.asyncFailure !== 'invalid_questions'))) return { error: 'bad_asyncUserInput' };
   let questions: AskQuestion[];
@@ -191,6 +198,7 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     ...(originKind !== undefined ? { originKind } : {}),
     ...(mentionedOpenId !== undefined ? { mentionedOpenId } : {}),
     ...(r.acknowledge !== undefined ? { acknowledge: r.acknowledge as boolean } : {}),
+    ...(r.noWait !== undefined ? { noWait: r.noWait as boolean } : {}),
     ...(asyncUserInput ? { asyncUserInput } : {}),
     ...(r.asyncFailure ? { asyncFailure: r.asyncFailure as 'limit' | 'invalid_questions' } : {}),
   };

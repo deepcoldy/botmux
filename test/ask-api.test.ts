@@ -47,6 +47,14 @@ describe('parseAskBody — happy path', () => {
   it('parses explicit result acknowledgement without treating it as a new Ask', () => {
     expect(parseAskBody(validBody({ requestId: 'stable', originKind: 'explicit', acknowledge: true }))).toMatchObject({ acknowledge: true, requestId: 'stable' });
   });
+  it('parses no-wait registration only for an explicit invocation', () => {
+    expect(parseAskBody(validBody({ originKind: 'explicit', requestId: 'stable', noWait: true })))
+      .toMatchObject({ noWait: true, originKind: 'explicit' });
+    expect(parseAskBody(validBody({ originKind: 'hook', noWait: true }))).toEqual({ error: 'bad_noWait' });
+    expect(parseAskBody(validBody({ originKind: 'explicit', noWait: 'yes' }))).toEqual({ error: 'bad_noWait' });
+    expect(parseAskBody(validBody({ originKind: 'explicit', acknowledge: true, noWait: true })))
+      .toEqual({ error: 'bad_noWait' });
+  });
   it.each(['true', 1, null])('rejects non-boolean acknowledgement %s', acknowledge => {
     expect(parseAskBody(validBody({ acknowledge }))).toEqual({ error: 'bad_acknowledge' });
   });

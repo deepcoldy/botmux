@@ -832,6 +832,7 @@ import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/to
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
@@ -7956,10 +7957,27 @@ function getActiveCount(): number {
 
 const autoCompactCoordinator = new AutoCompactCoordinator();
 
-function autoCompactThreshold(): number | undefined {
+function autoCompactPolicy(ds: DaemonSession) {
   const dashboard = readGlobalConfig().dashboard;
-  if (dashboard?.autoCompactEnabled !== true) return undefined;
-  return dashboard.autoCompactThreshold ?? 75;
+  return resolveAutoCompactPolicy(
+    dashboard
+      ? { enabled: dashboard.autoCompactEnabled, threshold: dashboard.autoCompactThreshold,
+          maxTokens: dashboard.autoCompactMaxTokens }
+      : undefined,
+    getBot(ds.larkAppId).config.autoCompact,
+  );
+}
+
+function autoCompactThreshold(ds: DaemonSession): number | undefined {
+  const policy = autoCompactPolicy(ds);
+  if (!policy.enabled) return undefined;
+  return policy.threshold ?? 75;
+}
+
+function autoCompactMaxTokens(ds: DaemonSession): number | undefined {
+  const policy = autoCompactPolicy(ds);
+  if (!policy.enabled) return undefined;
+  return policy.maxTokens;
 }
 
 function autoCompactPercent(ds: DaemonSession): number | undefined {
@@ -8035,9 +8053,12 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     idle: status === 'idle',
     workerGeneration: ds.workerGeneration,
     readCurrentWorkerGeneration: () => ds.workerGeneration,
-    threshold: autoCompactThreshold(),
-    readThreshold: autoCompactThreshold,
+    threshold: autoCompactThreshold(ds),
+    readThreshold: () => autoCompactThreshold(ds),
     readPercent: () => autoCompactPercent(ds),
+    maxTokens: autoCompactMaxTokens(ds),
+    readMaxTokens: () => autoCompactMaxTokens(ds),
+    readUsedTokens: () => idleAutoCompactContextTokens(ds),
     eligible: () => autoCompactEligible(ds),
     // Structured projection drives the skip reason log and the bounded retry
     // for self-clearing blockers (delivery drain, queued turns, away recap…).
@@ -8062,9 +8083,15 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
         inThread: ds.scope === 'thread',
         turnId,
         requireSafeComposer: true,
-        onDelivered: () => logger.info(
-          `[${tag(ds)}] Auto compact admitted at context >= ${threshold}%`,
-        ),
+        onDelivered: () => {
+          const usedTokens = idleAutoCompactContextTokens(ds);
+          const maxTokens = autoCompactMaxTokens(ds);
+          logger.info(
+            maxTokens !== undefined && usedTokens !== undefined && usedTokens >= maxTokens
+              ? `[${tag(ds)}] Auto compact admitted at ${usedTokens} used tokens >= cap ${maxTokens}`
+              : `[${tag(ds)}] Auto compact admitted at context >= ${threshold}%`,
+          );
+        },
       });
       return true;
     },
@@ -14140,6 +14167,34 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     });
     return result ? jsonRes(res, 200, result) : jsonRes(res, 409, { error: 'ask_result_not_ready' });
+  }
+  if (parsed.noWait === true) {
+    if (!managedExplicit) {
+      return jsonRes(res, 400, { ok: false, error: 'no_wait_requires_managed_explicit' });
+    }
+    try {
+      const pending = await explicitAskContinuation.registerPending(explicitInput, askOrigin?.turnId
+        ? { turnId: askOrigin.turnId,
+            dispatchAttempt: askOrigin.dispatchAttempt,
+            workerGeneration: askWorkerGeneration }
+        : undefined, presentation);
+      if (res.destroyed) return;
+      return jsonRes(res, 200, {
+        ok: true,
+        requestId: pending.requestId,
+        status: pending.status,
+        ...(pending.askId ? { askId: pending.askId } : {}),
+        ...(pending.status === 'pending' ? { cardMessageId: pending.cardMessageId } : {}),
+        ...(pending.status === 'settled' ? { result: pending.result } : {}),
+      });
+    } catch (error) {
+      if (res.destroyed) return;
+      return jsonRes(res, 502, {
+        ok: false,
+        error: 'ask_registration_failed',
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   const result = managedExplicit
     ? await explicitAskContinuation.wait(explicitInput, askOrigin?.turnId

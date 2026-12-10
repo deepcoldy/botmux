@@ -9667,6 +9667,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
+  '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑',
   '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
@@ -22392,7 +22393,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const mentionRaw = argValue(rest, '--mention');
   const useJson = rest.includes('--json') || questionsFile !== undefined;
   const multiSelect = rest.includes('--multi');
-  const positionalArgs = positionals(rest, ['--json', '--multi']);
+  const noWait = rest.some(arg => arg === '--no-wait' || arg === '--no-wait=true');
+  const positionalArgs = positionals(rest, ['--json', '--multi', '--no-wait']);
 
   let options;
   let questions;
@@ -22456,6 +22458,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     timeoutMs,
     // Stable invocation identity: reconnect without posting a second card.
     originKind: 'explicit',
+    ...(noWait ? { noWait: true } : {}),
     ...(answererOpenId ? { answererOpenId } : {}),
     requestId: requestId ?? randomUUID(),
     ...(liveAskOrigin?.turnId ? { originTurnId: liveAskOrigin.turnId } : {}),
@@ -22471,7 +22474,45 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const protectAskWait = () => {
     console.error('botmux ask: 正在等待真人回答；Ctrl-C 不取消确认，请等待回答或正常超时。');
   };
-  process.on('SIGINT', protectAskWait);
+  if (!noWait) process.on('SIGINT', protectAskWait);
+
+  if (noWait) {
+    // One registration attempt, no retry loop: a daemon that cannot confirm
+    // registration and card delivery is a failure, not a pending ask.
+    let pending: unknown;
+    try {
+      pending = await postAsk(body);
+    } catch (err) {
+      const message = (err as Error).message;
+      try {
+        await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: message }) + '\n');
+      } catch { /* stdout failure still exits non-zero below */ }
+      console.error(`botmux ask: --no-wait 登记失败：${message}`);
+      process.exit(3);
+    }
+    const meta = (pending ?? {}) as Record<string, unknown>;
+    const requestIdOut = typeof meta.requestId === 'string' ? meta.requestId : body.requestId;
+    if (meta.status === 'pending') {
+      const payload: Record<string, unknown> = { requestId: requestIdOut, status: 'pending' };
+      if (typeof meta.askId === 'string') payload.askId = meta.askId;
+      if (typeof meta.cardMessageId === 'string') payload.cardMessageId = meta.cardMessageId;
+      await writeAndFlush(process.stdout, JSON.stringify(payload) + '\n');
+      process.exit(0);
+    }
+    if (meta.status === 'settled') {
+      const resultKind = (meta.result as Record<string, unknown> | null | undefined)?.kind;
+      await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: meta.result ?? null }) + '\n');
+      if (resultKind === 'answered') process.exit(0);
+      console.error(`botmux ask: --no-wait 登记的卡片已落到 ${typeof resultKind === 'string' ? resultKind : '未知结局'}，未进入等待`);
+      process.exit(3);
+    }
+    try {
+      await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: 'daemon did not confirm a pending ask' }) + '\n');
+    } catch { /* fall through to the non-zero exit */ }
+    console.error('botmux ask: --no-wait 登记失败：daemon 未确认 pending 状态');
+    process.exit(3);
+  }
+
   let result: import('./core/ask-types.js').AskResult;
   try {
     const { waitForExplicitAskResult } = await import('./core/explicit-ask-continuation.js');
