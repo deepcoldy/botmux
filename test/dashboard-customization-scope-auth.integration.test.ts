@@ -197,6 +197,9 @@ it('sends a signed-out session link through the existing platform login and retu
 it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
   const path = '/api/sessions/test-guidance/private-guidance';
   const media = '/api/sessions/test-guidance/media/duty-image-fixture/0';
+  const guidanceV2 = `${path}-v2`;
+  const privateMedia = media.replace('/media/', '/private-history-media/');
+  let upgraded = false;
   const received: unknown[] = [];
   const mediaRequests: string[] = [];
   const daemon = createServer(async (request, response) => {
@@ -208,12 +211,14 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     response.setHeader('content-type', 'application/json');
     if (request.url === '/api/sessions') {
       response.end(JSON.stringify({ sessions: [{ sessionId: 'test-guidance', status: 'active', cliId: 'codex-app' }] }));
-    } else if (request.url === path && request.method === 'POST') {
+    } else if ((request.url === guidanceV2 || request.url === privateMedia) && !upgraded) {
+      response.writeHead(404).end('{"error":"unknown_route"}');
+    } else if ((request.url === path || request.url === guidanceV2) && request.method === 'POST') {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
-      received.push(JSON.parse(Buffer.concat(chunks).toString()));
+      received.push({ route: request.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
       response.end('{"ok":true}');
-    } else if (request.url?.startsWith(media)) {
+    } else if (request.url === privateMedia || request.url?.startsWith(media)) {
       mediaRequests.push(request.url);
       response.end('{"ok":true}');
     } else {
@@ -234,9 +239,13 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     const history = '/api/sessions/test-guidance/history';
     expect((await send(base, 'GET', caps, manager)).body.capabilities.canAppendPrivateHistory).toBe(true);
     expect((await send(base, 'GET', history, manager)).status).toBe(200);
-    expect((await send(base, 'GET', `${media}?historyOnly=0`, manager)).status).toBe(200);
     expect((await send(base, 'GET', '/api/sessions/test-guidance/turns', manager)).status).toBe(401);
     const input = { op: 'append', text: 'test' };
+    expect((await send(base, 'POST', path, headers, { op: 'open' })).status).toBe(404);
+    expect((await send(base, 'POST', path, headers, input)).status).toBe(404);
+    expect((await send(base, 'GET', media, manager)).status).toBe(404);
+    upgraded = true;
+    expect((await send(base, 'GET', `${media}?historyOnly=0`, manager)).status).toBe(200);
     expect((await send(base, 'POST', path, headers, { op: 'open', historyOnly: false })).status).toBe(200);
     expect((await send(base, 'POST', path, headers, { ...input, historyOnly: false, coManager: { unionId: 'on_other' } })).status).toBe(200);
     expect((await send(base, 'POST', path, headers, { ...input, allowPublish: true })).status).toBe(403);
@@ -254,11 +263,11 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     const adminHeaders = { ...admin, origin: base, 'x-botmux-csrf': await csrfFor(base, admin) };
     expect((await send(base, 'POST', path, adminHeaders, { op: 'open', historyOnly: true })).status).toBe(200);
     expect(received).toEqual([
-      { op: 'open', historyOnly: true, coManager: { unionId: 'on_manager' } },
-      { ...input, historyOnly: true, coManager: { unionId: 'on_manager' } },
-      { op: 'open' },
+      { route: guidanceV2, body: { op: 'open', historyOnly: true, coManager: { unionId: 'on_manager' } } },
+      { route: guidanceV2, body: { ...input, historyOnly: true, coManager: { unionId: 'on_manager' } } },
+      { route: path, body: { op: 'open' } },
     ]);
-    expect(mediaRequests).toEqual([`${media}?historyOnly=1`]);
+    expect(mediaRequests).toEqual([privateMedia]);
   } finally {
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));
