@@ -327,10 +327,15 @@ export async function requestHostedMachineClaim(
       || typeof record.handoffPath !== 'string') throw new Error('invalid claim');
     const target = new URL(record.handoffPath, binding.platformUrl);
     const allowedQuery = new Set(['machineId', 'appId', 'claimId', 'brand', 'source']);
+    const queryKeys = [...target.searchParams.keys()];
+    // Reject parameter pollution: searchParams.get returns the first value, so a
+    // duplicated claimId/brand could smuggle a conflicting value to the page.
+    const hasDuplicateQuery = queryKeys.length !== new Set(queryKeys).size;
     if (target.origin !== binding.platformUrl
       || target.pathname !== '/hosted-bots'
       || target.username || target.password || target.hash
-      || [...target.searchParams.keys()].some(key => !allowedQuery.has(key))
+      || hasDuplicateQuery
+      || queryKeys.some(key => !allowedQuery.has(key))
       || !['feishu', 'lark'].includes(target.searchParams.get('brand') ?? '')
       || target.searchParams.get('claimId') !== claimId
       || target.searchParams.get('appId') !== appId
@@ -388,6 +393,26 @@ function publicError(error: unknown): HostedEnrollmentError {
     : new HostedEnrollmentError('config_write_failed', '托管配置写入失败', 500);
 }
 
+/**
+ * Compare the in-memory record against a row read back from disk. The file is
+ * JSON, so an own key whose value is `undefined` (dropped by JSON.stringify)
+ * must not read as drift: Node's isDeepStrictEqual distinguishes
+ * `{ a: undefined }` from `{}` while the persisted row can only ever be the
+ * JSON-normalized shape.
+ */
+function samePersistedSnapshot(memoryRecord: unknown, diskRecord: unknown): boolean {
+  try {
+    return isDeepStrictEqual(JSON.parse(JSON.stringify(memoryRecord)), diskRecord);
+  } catch {
+    return false;
+  }
+}
+
+/** The onboarding manager's cooperative-cancel signal, defined without a cycle. */
+function isCancellationError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'OnboardingCancelledError';
+}
+
 export class HostedEnrollmentService {
   private readonly inFlight = new Map<string, Promise<HostedBotEnrollmentResult>>();
   private readonly readBinding: (platformUrl: string) => PlatformBinding | null;
@@ -425,23 +450,25 @@ export class HostedEnrollmentService {
     local.beforeCommit?.();
     if (this.isAlreadyApplied(request, credentialRef)) {
       local.onCommitted?.();
-      const running = this.options.isRunning(request.appId);
       const row = this.currentRow(request.appId);
+      const activationPending = row?.activationPending === true;
+      const running = this.options.isRunning(request.appId);
       try {
-        if (row?.activationPending !== true) {
-          if (running) {
-            const stopped = await this.options.stopBot(request.appId);
-            if (!stopped.ok) throw new Error('stop failed');
-          }
+        // An identical redelivery (the platform retries apply after a lost
+        // response) must not cycle a healthy bot: the first apply already
+        // committed this exact transport and started it. Reconcile only a
+        // stopped bot; activation-pending rows are owned by the permission
+        // activation reconciliation and must not be started here.
+        if (!activationPending && !running) {
           const started = await this.options.startBot(request.appId);
           if (!started.ok) throw new Error('start failed');
         }
       } catch {
-        throw new HostedEnrollmentError('lifecycle_failed', '托管配置已存在，但单 Bot 重启未确认成功', 500);
+        throw new HostedEnrollmentError('lifecycle_failed', '托管配置已存在，但单 Bot 启动未确认成功', 500);
       }
       return {
         ok: true, appId: request.appId, hostedBotId: request.hostedBotId,
-        transportMode: 'hosted', restarted: running && row?.activationPending !== true,
+        transportMode: 'hosted', restarted: false,
       };
     }
     const exchanged = await this.exchange(binding, request);
@@ -539,10 +566,11 @@ export class HostedEnrollmentService {
     try {
       await mutate();
     } catch (error) {
+      const cancelled = isCancellationError(error);
       // A durable coordinator can lose the post-rename ACK. Reconcile the exact
       // row before rolling back; otherwise a retry would consume another code.
       const committed = committedRecord && this.currentRow(request.appId);
-      if (!committedRecord || !isDeepStrictEqual(committed, committedRecord)) {
+      if (!committedRecord || !samePersistedSnapshot(committedRecord, committed)) {
         let restoreFailed = false;
         try { restoreCredential(credentialRef, previousCredential); } catch { restoreFailed = true; }
         if (restoreFailed) {
@@ -552,8 +580,12 @@ export class HostedEnrollmentService {
             500,
           );
         }
+        // Clean the staged credential, but preserve the cooperative-cancel
+        // identity so the manager treats it as a cancel rather than a 500.
+        if (cancelled) throw error;
         throw publicError(error);
       }
+      if (cancelled) throw error;
     }
 
     const wasRunning = this.options.isRunning(request.appId);
@@ -639,7 +671,7 @@ export class HostedEnrollmentService {
   ): Promise<void> {
     await this.runConfigMutation(async () => mutateBotsJsonAtomic(this.options.botsJsonPath, rows => {
       const index = rows.findIndex(row => row?.larkAppId === appId);
-      if (index < 0 || !isDeepStrictEqual(rows[index], expected)) {
+      if (index < 0 || !samePersistedSnapshot(expected, rows[index])) {
         throw new HostedEnrollmentError('enrollment_conflict', '回滚前目标 Bot 已被其它操作修改', 409);
       }
       const next = [...rows];

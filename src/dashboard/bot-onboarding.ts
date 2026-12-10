@@ -616,6 +616,11 @@ export class BotOnboardingManager {
   private readonly jobs = new Map<string, BotOnboardingSnapshot>();
   private readonly cancelledJobs = new Set<string>();
   private readonly committedJobs = new Set<string>();
+  // Refcount of platform apply calls still unresolved per onboarding job.
+  // A status poll must not finalize the job (and delete the owner draft) while
+  // an apply is between commit and lifecycle settlement; a later start failure
+  // rolls the row back and the draft must survive for retry.
+  private readonly hostedApplyInFlight = new Map<string, number>();
   private readonly jobAbortControllers = new Map<string, AbortController>();
   // needs_owner 状态下「待落盘」的 bot 配置（含 secret）——故意不写进 bots.json,
   // 避免在 owner 确认前就有一个空 allowlist 的可启动 bot 留在磁盘上（重启即 fail-open）。
@@ -1913,7 +1918,12 @@ export class BotOnboardingManager {
 
   get(id: string): BotOnboardingSnapshot | undefined {
     let job = this.jobs.get(id);
-    if (job?.status === 'needs_hosted_enrollment' && job.error !== 'rollback_failed' && job.appId) {
+    // While an apply is unresolved (commit → stop/start), a hosted row is not
+    // yet the final state: lifecycle failure rolls the row back. Finalizing
+    // here would delete the owner draft before the rollback, bricking retry.
+    const applyInFlight = (this.hostedApplyInFlight.get(id) ?? 0) > 0;
+    if (!applyInFlight
+      && job?.status === 'needs_hosted_enrollment' && job.error !== 'rollback_failed' && job.appId) {
       const appId = job.appId;
       const hosted = readBotsJsonOrEmpty(this.opts.botsJsonPath)
         .find(entry => entry?.larkAppId === appId && entry.larkTransport?.mode === 'hosted');
@@ -2665,6 +2675,8 @@ export class BotOnboardingManager {
     const pending = pendingMatches[0];
     const existingHosted = readBotsJsonOrEmpty(this.opts.botsJsonPath)
       .some(entry => entry?.larkAppId === request.appId && entry.larkTransport?.mode === 'hosted');
+    const jobId = pending?.[0];
+    if (jobId) this.beginHostedApply(jobId);
     try {
       if (!this.applyHostedEnrollmentFn) {
         throw new HostedEnrollmentError('platform_not_bound', '本机托管接入尚未就绪', 503);
@@ -2682,18 +2694,44 @@ export class BotOnboardingManager {
       return result;
     } catch (error) {
       if (pending && !(error instanceof OnboardingCancelledError)) {
-        this.committedJobs.delete(pending[0]);
-        this.patch(pending[0], {
-          status: 'needs_hosted_enrollment',
-          error: error instanceof HostedEnrollmentError ? error.code : 'hosted_enrollment_failed',
-          message: error instanceof HostedEnrollmentError
-            ? error.message
-            : '托管接入失败；已保留 App ID，可重试且不会重复创建应用',
-        });
-        this.savePendingJobs();
+        // A serialized concurrent apply (or a platform redelivery) may already
+        // have committed this app while this call lost or rolled back. Reconcile
+        // with the durable row before touching the shared job: a loser must not
+        // delete the winner's commit marker or reopen a completed job.
+        const rowStillHosted = readBotsJsonOrEmpty(this.opts.botsJsonPath)
+          .some(entry => entry?.larkAppId === request.appId && entry.larkTransport?.mode === 'hosted');
+        if (rowStillHosted) {
+          this.committedJobs.add(pending[0]);
+        } else {
+          // This apply's commit was rolled back or never landed. Re-arm the
+          // private owner draft so the job stays retryable instead of becoming
+          // an orphan that returns unknown_onboarding_job after a restart.
+          this.committedJobs.delete(pending[0]);
+          this.pendingBots.set(pending[0], pending[1]);
+          this.patch(pending[0], {
+            status: 'needs_hosted_enrollment',
+            error: error instanceof HostedEnrollmentError ? error.code : 'hosted_enrollment_failed',
+            message: error instanceof HostedEnrollmentError
+              ? error.message
+              : '托管接入失败；已保留 App ID，可重试且不会重复创建应用',
+          });
+          this.savePendingJobs();
+        }
       }
       throw error;
+    } finally {
+      if (jobId) this.endHostedApply(jobId);
     }
+  }
+
+  private beginHostedApply(id: string): void {
+    this.hostedApplyInFlight.set(id, (this.hostedApplyInFlight.get(id) ?? 0) + 1);
+  }
+
+  private endHostedApply(id: string): void {
+    const next = (this.hostedApplyInFlight.get(id) ?? 1) - 1;
+    if (next <= 0) this.hostedApplyInFlight.delete(id);
+    else this.hostedApplyInFlight.set(id, next);
   }
 
   private completeHostedJob(id: string, hostedBotId: string): void {

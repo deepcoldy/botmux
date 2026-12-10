@@ -166,6 +166,33 @@ describe('hosted enrollment route authentication', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it('rejects algorithm-confusion and missing-signature tokens', async () => {
+    const identity = hostedTestIdentity();
+    const peerPort = installPeer(identity);
+    const value = request();
+    const body = Buffer.from(JSON.stringify(value));
+    const claims = Buffer.from(JSON.stringify({
+      v: 1, iss: 'platform', aud: MACHINE_ID, requestId: 'r-alg',
+      appId: value.appId, hostedBotId: value.hostedBotId,
+      generation: value.generation, incarnation: value.incarnation,
+      requestSha256: createHash('sha256').update(body).digest('base64url'),
+      iat: NOW_SECONDS - 5, exp: NOW_SECONDS + 30,
+    })).toString('base64url');
+    const noneHeader = Buffer.from(JSON.stringify({
+      alg: 'none', typ: HOSTED_ENROLLMENT_TOKEN_TYPE, kid: identity.keyId,
+    })).toString('base64url');
+    const handler = (req: IncomingMessage, res: ServerResponse, url: URL) =>
+      handlePlatformHostedEnrollmentRoute(req, res, url, { apply: vi.fn(), now: () => HOSTED_TEST_NOW });
+    const noneToken = `${noneHeader}.${claims}.`;
+    expect((await call(handler, body, { token: noneToken, peerPort })).response.status).toBe(401);
+
+    const rsHeader = Buffer.from(JSON.stringify({
+      alg: 'RS256', typ: HOSTED_ENROLLMENT_TOKEN_TYPE, kid: identity.keyId,
+    })).toString('base64url');
+    const rsToken = `${rsHeader}.${claims}.${'A'.repeat(64)}`;
+    expect((await call(handler, body, { token: rsToken, peerPort })).response.status).toBe(401);
+  });
+
   it('requires local legacy admin + CSRF and never reflects sensitive apply errors', async () => {
     const body = Buffer.from(JSON.stringify(request()));
     const apply = vi.fn(async () => {

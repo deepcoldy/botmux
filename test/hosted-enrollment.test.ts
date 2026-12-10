@@ -154,6 +154,21 @@ describe('hosted enrollment service', () => {
     expect(existsSync(botsJsonPath)).toBe(false);
   });
 
+  it('rejects an unverifiable ou_ owner for a new client_assertion bot and removes the staged credential', async () => {
+    const { instance } = service();
+    await expect(instance.apply(request(), {
+      createBot: {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        allowedUsers: ['ou_cross_app_from_another_application'],
+      },
+    })).rejects.toMatchObject({ code: 'bot_owner_required' });
+    // The credential is staged before the bots.json mutation; the failed commit
+    // must roll it back so a retry does not inherit a half-applied enrollment.
+    expect(existsSync(credentialRef)).toBe(false);
+    expect(existsSync(botsJsonPath)).toBe(false);
+  });
+
   it('reconciles an identical retry without consuming the one-time code again', async () => {
     writeFileSync(botsJsonPath, JSON.stringify([{
       larkAppId: APP_ID, larkAppSecret: 'old-secret', cliId: 'claude-code',
@@ -166,6 +181,110 @@ describe('hosted enrollment service', () => {
     await expect(instance.apply(request())).resolves.toMatchObject({ ok: true, transportMode: 'hosted' });
     expect(exchange).toHaveBeenCalledTimes(1);
     expect(readFileSync(botsJsonPath, 'utf8')).toBe(committed);
+  });
+
+  it('does not cycle a healthy running bot on an identical redelivery', async () => {
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'old-secret', cliId: 'claude-code',
+      workingDir: '~', allowedUsers: ['owner@example.com'],
+    }]), { mode: 0o600 });
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-runtime-canary' }));
+    const stopBot = vi.fn(async () => ({ ok: true }));
+    const startBot = vi.fn(async () => ({ ok: true }));
+    const { instance } = service({ exchange, isRunning: true, stopBot, startBot });
+    await instance.apply(request());
+    await expect(instance.apply(request())).resolves.toMatchObject({
+      ok: true, transportMode: 'hosted', restarted: false,
+    });
+    // The first apply cycles the bot once; the platform's lost-response retry
+    // must not stop/start it a second time.
+    expect(stopBot).toHaveBeenCalledTimes(1);
+    expect(startBot).toHaveBeenCalledTimes(1);
+    expect(exchange).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts a stopped bot on an identical redelivery without stopping it', async () => {
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+    }]), { mode: 0o600 });
+    const { instance, stopBot, startBot } = service({ isRunning: false });
+    await instance.apply(request());
+    await instance.apply(request());
+    expect(stopBot).not.toHaveBeenCalled();
+    expect(startBot).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves the cooperative-cancel identity when cancel lands in the coordinator pre-commit wait', async () => {
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+    }]), { mode: 0o600 });
+    let releaseGate!: () => void;
+    const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+    const cancellation = Object.assign(new Error('已取消本次添加'), { name: 'OnboardingCancelledError' });
+    let cancelled = false;
+    const instance = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: url => url === PLATFORM_URL ? binding : null,
+      exchange: async () => ({ hbt: 'hbt-runtime-canary' }),
+      runConfigMutation: async mutation => { await gate; return mutation(); },
+      isRunning: () => false,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot: vi.fn(async () => ({ ok: true })),
+    });
+    const applying = instance.apply(request(), {
+      beforeCommit: () => { if (cancelled) throw cancellation; },
+    });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    cancelled = true;
+    releaseGate();
+    // The staged credential must be cleaned, but the original cancel error must
+    // survive (not be rebranded config_write_failed / 500).
+    await expect(applying).rejects.toBe(cancellation);
+    expect(existsSync(credentialRef)).toBe(false);
+    // The updater never ran, so the original direct row is untouched.
+    const rows = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].larkAppId).toBe(APP_ID);
+    expect(rows[0].larkTransport).toBeUndefined();
+  });
+
+  it('does not treat an explicit undefined record key as drift after a lost coordinator ACK', async () => {
+    let releaseAck!: () => void;
+    const ack = new Promise<void>(resolve => { releaseAck = resolve; });
+    const startBot = vi.fn(async () => ({ ok: true }));
+    const instance = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: url => url === PLATFORM_URL ? binding : null,
+      exchange: async () => ({ hbt: 'hbt-runtime-canary' }),
+      // Commit really happens, then the durable coordinator rejects the ACK.
+      runConfigMutation: async mutation => { await mutation(); await ack; throw new Error('ack lost'); },
+      isRunning: () => false,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot,
+    });
+    const applying = instance.apply(request(), {
+      createBot: {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['owner@example.com'],
+        // Own key with undefined value is dropped by JSON persistence but is a
+        // real own property on the in-memory record.
+        optionalUnset: undefined,
+      },
+    });
+    for (let i = 0; i < 100; i += 1) {
+      if (existsSync(botsJsonPath)) break;
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    releaseAck();
+    // The committed row must be recognized as ours and the apply proceed to
+    // lifecycle instead of rolling the credential away as "drift".
+    await expect(applying).resolves.toMatchObject({ ok: true, transportMode: 'hosted' });
+    expect(startBot).toHaveBeenCalledWith(APP_ID);
+    expect(existsSync(credentialRef)).toBe(true);
+    const row = JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0];
+    expect(row.larkTransport.mode).toBe('hosted');
   });
 
   it('reports rollback_failed when config commit fails and the previous credential cannot be restored', async () => {
@@ -290,6 +409,16 @@ describe('hosted enrollment platform clients', () => {
       claimId: 'hocl_test', appId: APP_ID, machineId: binding.machineId,
       expiresAt: '2026-12-11T13:00:00Z', platformUrl: PLATFORM_URL,
       handoffPath: `https://attacker.example/steal?claimId=hocl_test&appId=${APP_ID}&machineId=${binding.machineId}&source=dashboard`,
+    } }));
+    await expect(requestHostedMachineClaim(binding, APP_ID, { post }))
+      .rejects.toMatchObject({ code: 'invalid_enrollment_response' });
+  });
+
+  it('rejects duplicated handoff query parameters that could smuggle a conflicting value', async () => {
+    const handoffPath = `/hosted-bots?machineId=${binding.machineId}&appId=${APP_ID}&claimId=hocl_test&brand=feishu&brand=lark&source=dashboard`;
+    const post = vi.fn(async () => ({ status: 200, json: {
+      claimId: 'hocl_test', appId: APP_ID, machineId: binding.machineId,
+      expiresAt: '2026-12-11T13:00:00Z', platformUrl: PLATFORM_URL, handoffPath,
     } }));
     await expect(requestHostedMachineClaim(binding, APP_ID, { post }))
       .rejects.toMatchObject({ code: 'invalid_enrollment_response' });

@@ -542,6 +542,116 @@ describe('BotOnboardingManager', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('keeps the owner draft recoverable when a poll finalizes mid-apply and start later fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-poll-startfail-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const pendingPath = `${botsJsonPath}.onboarding-pending.json`;
+    let releaseStart!: (value: { ok: boolean }) => void;
+    const startGate = new Promise<{ ok: boolean }>(resolve => { releaseStart = resolve; });
+    const startBot = vi.fn(() => startGate);
+    const stopBot = vi.fn(async () => ({ ok: true }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'machine_dashboard', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-dashboard' }),
+      isRunning: () => false,
+      stopBot,
+      startBot,
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tspstartfail'),
+      readExistingApp: async () => keylessWebResult('cli_tspstartfail'),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_retry&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+
+    const applying = manager.applyHostedEnrollment(hostedRequest('cli_tspstartfail'));
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (existsSync(botsJsonPath)
+        && JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0]?.larkTransport?.mode === 'hosted') break;
+      await new Promise(resolve => setTimeout(resolve, 1));
+      if (attempt === 199) throw new Error('hosted row did not commit');
+    }
+
+    // The dashboard polls GET /:id while the apply is between commit and start.
+    // It must not finalize the job / delete the owner draft in that window.
+    expect(manager.get(job.id)?.status).toBe('needs_hosted_enrollment');
+    expect(existsSync(pendingPath)).toBe(true);
+
+    releaseStart({ ok: false });
+    await expect(applying).rejects.toMatchObject({ code: 'lifecycle_failed' });
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))).toEqual([]);
+
+    // The draft must be re-armed and survive a dashboard restart.
+    expect(manager.get(job.id)?.status).toBe('needs_hosted_enrollment');
+    const reopened = new BotOnboardingManager({
+      botsJsonPath,
+      readExistingApp: async () => keylessWebResult('cli_tspstartfail'),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_retry2&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+    });
+    expect(reopened.get(job.id)?.status).toBe('needs_hosted_enrollment');
+    await expect(reopened.retryHostedEnrollment(job.id)).resolves.toMatchObject({ ok: true });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('does not let a serialized losing apply undo the winner commit marker', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-loser-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    let releaseWinnerStart!: (value: { ok: boolean }) => void;
+    const winnerGate = new Promise<{ ok: boolean }>(resolve => { releaseWinnerStart = resolve; });
+    const startBot = vi.fn()
+      .mockReturnValueOnce(winnerGate)
+      .mockResolvedValue({ ok: true });
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'm', machineToken: 't',
+      }),
+      exchange: vi.fn(async () => ({ hbt: 'hbt' })),
+      isRunning: () => false,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot,
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tsploser'),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=c&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+
+    // Two concurrent identical applies; the service serializes them. The first
+    // is parked in lifecycle start; the second queues behind it.
+    const first = manager.applyHostedEnrollment(hostedRequest('cli_tsploser'));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = manager.applyHostedEnrollment(hostedRequest('cli_tsploser'));
+    releaseWinnerStart({ ok: true });
+    await Promise.allSettled([first, second]);
+
+    // The winner committed and started; the shared job must stay completed and
+    // a cancel must be rejected, not report success on a live hosted bot.
+    expect(manager.get(job.id)?.status).toBe('completed');
+    expect(manager.cancel(job.id)).toMatchObject({ ok: false, error: 'already_completed' });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('fails closed for an unverifiable cross-app open_id before keyless enrollment', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-tsp-owner-'));
     const botsJsonPath = join(dir, 'bots.json');
