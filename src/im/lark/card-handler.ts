@@ -133,6 +133,7 @@ import { retryCooldownRemaining, markRetryAttempt } from '../../services/failed-
 import { holdPurgeClickRollback } from '../../services/image-purge-recovery.js';
 import { buildTurnContinuePrompt } from '../../services/turn-failure-notice.js';
 import { AutoWorktreeFailClosedError } from '../../services/default-worktree.js';
+import { scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
 import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-store.js';
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
 import { cliHasNoRawPassthroughSurface, cliSupportsCompactAction } from '../../core/passthrough-commands.js';
@@ -797,6 +798,16 @@ export async function commitRepoSelection(
 ): Promise<boolean> {
   const { ds, rootId, cardMessageId, larkAppId, operatorOpenId, activeSessions, sessionReply, prepareTurn } = ctx;
   const locTarget = localeForBot(ds.larkAppId);
+  // #4961: a mid-session repo/worktree switch closes the old session and posts
+  // its closed card (old workingDir + resume command) and close-failure errors
+  // into the same group/topic anchor. Apply the same audience gate; the
+  // ephemeral attempt stays raw (private to the operator), only the visible
+  // reply fallback is scrubbed at its call site.
+  const repoRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, operatorOpenId);
+  const scrubRepoText = (s: string): string =>
+    repoRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, ds.session.workingDir, locTarget) : s;
+  const scrubRepoCard = (cardJson: string): string =>
+    scrubWorktreeCardForAudience(ds.larkAppId, ds.chatType, operatorOpenId, cardJson, ds.session.workingDir, locTarget);
   // `/close` deletes the active-map entry without touching sessionId or
   // pendingRepo — identity against the map is the only tell that the session
   // this flow captured is gone. Checked alongside the generation snapshots.
@@ -1109,7 +1120,7 @@ export async function commitRepoSelection(
       const reason = err instanceof Error ? err.message : String(err);
       logger.warn(`[${tag(ds)}] Repo switch refused because backing teardown was not proven: ${reason}`);
       try {
-        await sessionReply(rootId, t('cmd.repo.switch_close_failed', { error: reason }, locTarget));
+        await sessionReply(rootId, scrubRepoText(t('cmd.repo.switch_close_failed', { error: reason }, locTarget)));
       } catch (replyErr) {
         logger.warn(`[${tag(ds)}] Repo-switch teardown failure reply failed: ${replyErr instanceof Error ? replyErr.message : replyErr}`);
       }
@@ -1258,7 +1269,9 @@ export async function commitRepoSelection(
       operatorOpenId,
       switched.closedCard,
       'interactive',
-      () => sessionReply(rootId, switched.closedCard, 'interactive'),
+      // The ephemeral attempt above is private to the operator; the visible
+      // fallback (topic groups / ephemeral unsupported) must be redacted.
+      () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
     );
     if (!opts?.suppressConfirmReply) {
       try {
@@ -1314,6 +1327,16 @@ export async function runAutoWorktreeCommit(deps: {
 }): Promise<void> {
   const { ds, anchor, larkAppId, baseDir, title, prompt, operatorOpenId, activeSessions, notify, prepareTurn, force, worktreePath, branch, reuseExisting, targetSubdir } = deps;
   ds.worktreeCreating = true;
+  // #4961: decide the audience privacy posture ONCE for this commit. Group/topic
+  // chats are public regardless of the operator; a private chat keeps raw
+  // diagnostics only for a strict allowlist admin. The switch off → false and
+  // every notice keeps its historical wording. The scrub wrapper is the final
+  // boundary for notices composed in this function (fail-closed / force
+  // failure); the service additionally picks path-free templates.
+  const redactPaths = worktreeNoticeRedacted(larkAppId, ds.chatType, operatorOpenId);
+  const scrubForAudience = (message: string): string =>
+    redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir) : message;
+  const notifyForAudience = async (message: string): Promise<unknown> => notify(scrubForAudience(message));
   // Freeze the worker's sandbox decision on the session BEFORE the first
   // git/notice await: the fail-closed gate below and the later fork must consume
   // ONE snapshot. A dashboard `PUT /api/bot-sandbox` toggle landing during the
@@ -1354,7 +1377,8 @@ export async function runAutoWorktreeCommit(deps: {
       ));
     };
     const wt = await maybeCreateDefaultWorktree(larkAppId, baseDir, {
-      isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify, force, worktreePath, branch, reuseExisting,
+      isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify: notifyForAudience, force, worktreePath, branch, reuseExisting,
+      redactPaths,
       ...(reuseExisting && worktreePath ? { commitCreated } : {}),
       // The gate consumes the session's FROZEN decision (recorded above before
       // any await), never live bot config — see freezeSessionSandboxDecision.
@@ -1429,7 +1453,9 @@ export async function runAutoWorktreeCommit(deps: {
       }
       logger.warn(`[${tag(ds)}] auto-worktree fail-closed (oncall sandbox, session refused): ${e.reason}`);
       try {
-        await notify(t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)));
+        await notifyForAudience(redactPaths
+          ? t('worktree.auto_fail_closed_safe', { error: e.reason }, localeForBot(larkAppId))
+          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)));
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)
@@ -1465,8 +1491,8 @@ export async function runAutoWorktreeCommit(deps: {
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
       // （不提示「重发 /tw」：thread 入口不识别生命周期别名，那样发会被当普通输入暂存。）
       try {
-        await notify(t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)));
-        await notify(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
+        await notifyForAudience(t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)));
+        await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }
   } finally {
@@ -7006,9 +7032,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       !sessionStillActive() ||
       targetDs.session.sessionId !== startSessionId ||
       !!targetDs.pendingRepo !== wasPending;
+    // #4961: the interactive repo-card worktree flow echoes host paths to the
+    // same group/topic anchor; apply the audience gate (group → redact even for
+    // an admin; private admin → raw; switch off → raw).
+    const wtRedact = worktreeNoticeRedacted(targetDs.larkAppId, targetDs.chatType, operatorOpenId);
+    const replyWt = (content: string) =>
+      sessionReply(rootId, wtRedact ? scrubWorktreeNoticeText(targetDs.larkAppId, content, undefined, locTarget) : content);
     const notSwitched = async (creation: { path: string; branch: string }, when: string) => {
       logger.info(`[${tag(targetDs)}] Worktree ${creation.path} created but session changed ${when} — not switching`);
-      await sessionReply(rootId, t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget));
+      await replyWt(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget));
     };
     void (async () => {
       try {
@@ -7048,7 +7080,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             try { await removeRepoWorktree(c.repo, c.result.path); rolledBack++; }
             catch (re) { logger.warn(`[${tag(targetDs)}] rollback of ${c.result.path} failed: ${re instanceof Error ? re.message : re}`); }
           }
-          await sessionReply(rootId, rolledBack > 0
+          await replyWt(rolledBack > 0
             ? t('card.repo.worktree_rolled_back', { repo: pathBasename(failedRepo), error: errMsg, count: rolledBack }, locTarget)
             : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget));
           return;
@@ -7064,11 +7096,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
               logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${c.result.branch}): ${errMsg}`);
-              await sessionReply(rootId, t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget));
+              await replyWt(t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget));
             }
           }
         }
-        await sessionReply(rootId, t('cmd.repo.worktree_created', {
+        await replyWt(t('cmd.repo.worktree_created', {
           path: creation.path, branch: creation.branch, base: creation.baseRef,
         }, locTarget));
         // The reply above awaited a Lark round-trip — a plain switch (which is
@@ -7089,7 +7121,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // Don't report it as a creation failure, or the user retries and
           // trips over "worktree target already exists".
           logger.warn(`[${tag(targetDs)}] Worktree ${creation.path} created but switching failed: ${e instanceof Error ? e.message : e}`);
-          await sessionReply(rootId, t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget));
+          await replyWt(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget));
         }
       } finally {
         targetDs.worktreeCreating = false;

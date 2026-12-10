@@ -243,6 +243,7 @@ import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
+import { scrubWorktreeNoticeText, worktreeNoticeRedacted } from './services/worktree-notice-privacy.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
@@ -29141,9 +29142,15 @@ async function replyInvalidWorkingDirs(
     ds.session.sessionId,
     ds.session.closedAt ? Date.parse(ds.session.closedAt) : undefined,
   );
-  const msg = tr('cmd.repo.working_dir_not_exist', {
-    dirs: invalid.map(d => `\`${d}\``).join(', '),
-  }, localeForBot(larkAppId));
+  const locale = localeForBot(larkAppId);
+  // #4961: the invalid configured dir is host prose posted to the anchor.
+  // Group/topic chats must not reveal it; a private owner/admin keeps the raw
+  // path for troubleshooting (the server log below always retains it).
+  const redactDirs = worktreeNoticeRedacted(larkAppId, ds.chatType, ds.session.ownerOpenId);
+  const dirsText = invalid
+    .map(d => `\`${redactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, locale) : d}\``)
+    .join(', ');
+  const msg = tr('cmd.repo.working_dir_not_exist', { dirs: dirsText }, locale);
   await sessionReply(anchor, msg, 'text', larkAppId);
   logger.warn(`[${tag(ds)}] configured workingDir missing: ${invalid.join(', ')}`);
   return true;
@@ -31517,10 +31524,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       : getProjectScanDirsForBot(larkAppId);
     const invalidDirs = invalidWorkingDirs({ workingDirs: setupDirs });
     if (invalidDirs.length > 0) {
+      const tRedactDirs = worktreeNoticeRedacted(larkAppId, chatType, senderOpenId);
       await sessionReply(
         anchor,
         tr('cmd.repo.working_dir_not_exist', {
-          dirs: invalidDirs.map(d => `\`${d}\``).join(', '),
+          dirs: invalidDirs.map(d => `\`${tRedactDirs ? scrubWorktreeNoticeText(larkAppId, d) : d}\``).join(', '),
         }, localeForBot(larkAppId)),
         'text',
         larkAppId,

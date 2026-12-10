@@ -40,6 +40,7 @@ import {
   publishWorkingDirRecovery,
   workingDirRecoveryPending,
 } from '../src/core/working-dir-recovery.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { resolveDeletedWorktreeOrigin } from '../src/services/git-worktree.js';
 import { scanMultipleProjects } from '../src/services/project-scanner.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -97,6 +98,29 @@ describe('publishWorkingDirRecovery', () => {
     });
     expect(deps.lastRepoScan.get('oc_chat')).toHaveLength(1);
     expect(workingDirRecoveryPending(ds)).toBe(true);
+  });
+
+  it('redacts the missing worktree path in the recovery card/text for a group when hideLocalAddresses is on (#4961)', async () => {
+    const restore = setHideLocalAddressesResolver(() => true);
+    try {
+      const ds = makeDs();
+      const { deps, sessionReply } = makeDeps();
+      await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_turn', force: true });
+      const card = String(sessionReply.mock.calls[0]?.[1]);
+      expect(card).not.toContain(GONE);
+      expect(card).toContain('【内部文件】');
+      // Functional controls survive (opaque action values are not rendered).
+      expect(card).toContain('repo_rebuild_worktree');
+
+      // The repeat-path text line is scrubbed too.
+      sessionReply.mockClear();
+      await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_second' });
+      const textCall = sessionReply.mock.calls.find(c => c[2] === 'text');
+      expect(textCall).toBeTruthy();
+      expect(String(textCall![1])).not.toContain(GONE);
+    } finally {
+      restore();
+    }
   });
 
   it('does not repeat the card: a human message gets one line, a system start nothing', async () => {

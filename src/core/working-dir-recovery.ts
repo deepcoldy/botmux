@@ -23,6 +23,7 @@ import { buildRepoSelectCard, type RepoSelectRecovery } from '../im/lark/card-bu
 import { t, localeForBot } from '../i18n/index.js';
 import { resolveDeletedWorktreeOrigin } from '../services/git-worktree.js';
 import { scanMultipleProjects, type ProjectInfo } from '../services/project-scanner.js';
+import { scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
 import { logger } from '../utils/logger.js';
 
 export class MissingWorkingDirError extends Error {
@@ -171,11 +172,18 @@ export async function publishWorkingDirRecovery(
   const loc = localeForBot(ds.larkAppId);
   const anchor = sessionAnchorId(ds);
   const replyOpts = { sourceSessionId: ds.session.sessionId };
-  const missingText = (): string => t(
+  // #4961: the recovery text/card names the missing (often deleted worktree)
+  // absolute path. Group/topic audiences must not see it; p2p owner keeps it.
+  const redact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, ds.session.ownerOpenId);
+  const scrubText = (s: string): string =>
+    redact ? scrubWorktreeNoticeText(ds.larkAppId, s, path, loc) : s;
+  const scrubCard = (cardJson: string): string =>
+    scrubWorktreeCardForAudience(ds.larkAppId, ds.chatType, ds.session.ownerOpenId, cardJson, path, loc);
+  const missingText = (): string => scrubText(t(
     ds.pendingRepo || onlyUnstartedOpeningHolds(ds) ? 'worker.working_dir_missing_opening_text' : 'worker.working_dir_missing_text',
     { path },
     loc,
-  );
+  ));
   if (isDocNativeSession(ds)) {
     // A document comment thread cannot carry a card.
     await deps.sessionReply(anchor, missingText(), 'text', ds.larkAppId, ctx.turnId, replyOpts);
@@ -183,7 +191,7 @@ export async function publishWorkingDirRecovery(
   }
   if (!ctx.force && ds.workingDirRecovery?.path === path) {
     if (ctx.turnId?.startsWith('om_')) {
-      await deps.sessionReply(anchor, t('worker.working_dir_missing_again', { path }, loc), 'text', ds.larkAppId, ctx.turnId, replyOpts);
+      await deps.sessionReply(anchor, scrubText(t('worker.working_dir_missing_again', { path }, loc)), 'text', ds.larkAppId, ctx.turnId, replyOpts);
     }
     return undefined;
   }
@@ -204,7 +212,7 @@ export async function publishWorkingDirRecovery(
     recoveryCardForm(ds, state),
   );
   try {
-    const messageId = await deps.sessionReply(anchor, card, 'interactive', ds.larkAppId, ctx.turnId, replyOpts);
+    const messageId = await deps.sessionReply(anchor, scrubCard(card), 'interactive', ds.larkAppId, ctx.turnId, replyOpts);
     if (ds.workingDirRecovery !== state) return undefined;
     state.cardMessageId = messageId;
     ds.repoCardMessageId = messageId;

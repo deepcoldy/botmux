@@ -862,6 +862,7 @@ import { createGroupWithBots } from '../src/services/group-creator.js';
 import { registerGroupAutoTitle, scheduleGroupAutoTitle } from '../src/services/group-auto-title.js';
 import { recordCreatedGroup } from '../src/services/created-groups-store.js';
 import { getAllBots, getBot, loadBotConfigs, findOncallChat, effectiveDefaultWorkingDir, type ChatReplyMode } from '../src/bot-registry.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { getChatReplyModeState, resolveRegularGroupMode } from '../src/services/chat-reply-mode-store.js';
 import { config } from '../src/config.js';
 import { t } from '../src/i18n/index.js';
@@ -1761,6 +1762,70 @@ describe('/botconfig skills JSON text command', () => {
       expect(stored.skills).toEqual({ include: ['skill:deploy-runbook'] });
       expect(typeof stored.skills).toBe('object');
       expect(bot.config.skills).toEqual({ include: ['skill:deploy-runbook'] });
+    } finally {
+      delete process.env.BOTS_CONFIG;
+      rmSync(dir, { recursive: true, force: true });
+      vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+    }
+  });
+});
+
+describe('/botconfig defaultWorkingDirAutoWorktreeNotify boolean (#4961)', () => {
+  it('text get/set/unset round-trips the worktree notice toggle under the strict admin gate', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-botconfig-wt-notify-'));
+    const configPath = join(dir, 'bots.json');
+    process.env.BOTS_CONFIG = configPath;
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app-1',
+      larkAppSecret: 'secret-1',
+      cliId: 'codex',
+      allowedUsers: ['ou_sender'],
+    }]));
+    const bot = {
+      botName: 'Codex',
+      config: {
+        larkAppId: 'app-1',
+        larkAppSecret: 'secret-1',
+        cliId: 'codex' as const,
+        allowedUsers: ['ou_sender'],
+      },
+      resolvedAllowedUsers: ['ou_sender'],
+    };
+    vi.mocked(getBot).mockReturnValue(bot as any);
+    const deps = makeDeps();
+    const run = (content: string, senderId = 'ou_sender') => handleCommand(
+      '/botconfig',
+      ROOT_ID,
+      makeLarkMessage(content, { senderId }),
+      deps,
+      'app-1',
+    );
+    const lastReply = () => vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1] ?? '';
+
+    try {
+      // Default-on: an unset field reads as on.
+      await run('/botconfig get');
+      expect(lastReply()).toContain('defaultWorkingDirAutoWorktreeNotify = on');
+
+      // set off persists the explicit false and hot-updates memory.
+      await run('/botconfig set defaultWorkingDirAutoWorktreeNotify off');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].defaultWorkingDirAutoWorktreeNotify).toBe(false);
+      expect((bot.config as any).defaultWorkingDirAutoWorktreeNotify).toBe(false);
+      expect(lastReply()).toContain('defaultWorkingDirAutoWorktreeNotify');
+
+      await run('/botconfig get');
+      expect(lastReply()).toContain('defaultWorkingDirAutoWorktreeNotify = off');
+
+      // set on returns to the default-on representation (key removed).
+      await run('/botconfig set defaultWorkingDirAutoWorktreeNotify on');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+      expect((bot.config as any).defaultWorkingDirAutoWorktreeNotify).toBeUndefined();
+
+      // Strict admin gate: a non-allowlisted sender cannot change it.
+      vi.mocked(deps.sessionReply).mockClear();
+      await run('/botconfig set defaultWorkingDirAutoWorktreeNotify off', 'ou_stranger');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+      expect(lastReply()).toMatch(/owner|allowedUsers|管理员/);
     } finally {
       delete process.env.BOTS_CONFIG;
       rmSync(dir, { recursive: true, force: true });
@@ -7935,6 +8000,59 @@ describe('handleCommand', () => {
       expect(ds.worktreeCreating).toBe(false);
       const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join();
       expect(replies).toContain('worktree 已创建');
+    });
+
+    it('redacts host paths in /repo wt replies and the mid-session closed card for a group (#4961)', async () => {
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const oldWt = '/data00/secret-old-wt-abc';
+        const ds = makeDaemonSession({ pendingRepo: false, chatType: 'group', workingDir: oldWt });
+        ds.session.workingDir = oldWt;
+        const deps = makeDeps(ds);
+        deps.lastRepoScan.set(CHAT_ID, SCAN as any);
+        vi.mocked(createRepoWorktree).mockResolvedValue(CREATION);
+        // The global closed-card mock omits the cwd; make THIS case render the
+        // old workingDir so the visible-card scrub wiring is positively pinned.
+        vi.mocked(buildSessionClosedCard).mockImplementationOnce((...args: any[]) =>
+          JSON.stringify({ elements: [{ tag: 'markdown', content: `📁 工作目录：\`${args[4]}\`` }] }));
+
+        await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo wt 1'), deps, LARK_APP_ID);
+
+        // The deliverEphemeralOrReply stub invokes the visible reply fallback,
+        // so the mid-session closed card is included in sessionReply calls.
+        const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join('\n');
+        expect(replies).not.toContain('/home/testuser/project-a-wt-1');
+        expect(replies).not.toContain('/home/testuser/project-a');
+        expect(replies).not.toContain(oldWt);
+        // Branch/base signal stays useful.
+        expect(replies).toContain('wt/1');
+      } finally {
+        restoreResolver();
+      }
+    });
+
+    it('keeps raw /repo wt paths for a strict admin in a private chat (#4961)', async () => {
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      vi.mocked(getBot).mockImplementation(((id: string = LARK_APP_ID) => ({
+        botName: 'Bot',
+        config: { larkAppId: id, cliId: 'claude-code' },
+        resolvedAllowedUsers: ['ou_sender'],
+      })) as any);
+      try {
+        const ds = makeDaemonSession({ pendingRepo: false, chatType: 'p2p' });
+        const deps = makeDeps(ds);
+        deps.lastRepoScan.set(CHAT_ID, SCAN as any);
+        vi.mocked(createRepoWorktree).mockResolvedValue(CREATION);
+
+        await handleCommand('/repo', ROOT_ID,
+          makeLarkMessage('/repo wt 1', { senderId: 'ou_sender' }), deps, LARK_APP_ID);
+
+        const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join('\n');
+        expect(replies).toContain('/home/testuser/project-a-wt-1');
+      } finally {
+        restoreResolver();
+        vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+      }
     });
 
     it('keeps an explicit branch instead of auto semantic naming', async () => {
