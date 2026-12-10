@@ -50,18 +50,22 @@ export interface CreateRepoWorktreeOptions {
 }
 
 /**
- * A worktree failure whose message names the concrete target path. The path is
- * attached structurally so a chat-bound scrubber can redact the WHOLE value
- * (including spaces) instead of truncating the prose tokenizer at whitespace.
- * Callers read it via `attachedWorktreePath` in worktree-notice-privacy.ts (a
- * module the narrow git-worktree test mocks do not replace).
+ * A worktree failure whose message names one or more concrete host paths (a
+ * root plus a target, etc.). The paths are attached structurally so a
+ * chat-bound scrubber can redact the WHOLE values — including spaces — instead
+ * of truncating the prose tokenizer at whitespace. Callers read them via
+ * `attachedWorktreePaths` in worktree-notice-privacy.ts (a module the narrow
+ * git-worktree test mocks do not replace).
  */
 export class WorktreePathError extends Error {
-  readonly worktreePath: string;
-  constructor(message: string, worktreePath: string) {
+  readonly worktreePaths: string[];
+  constructor(message: string, worktreePath: string | readonly string[]) {
     super(message);
     this.name = 'WorktreePathError';
-    this.worktreePath = worktreePath;
+    this.worktreePaths = [...new Set((Array.isArray(worktreePath) ? worktreePath : [worktreePath]).filter(Boolean))];
+  }
+  get worktreePath(): string | undefined {
+    return this.worktreePaths[0];
   }
 }
 
@@ -222,7 +226,10 @@ function recordedWorktreeRootError(target: string): Error | undefined {
   for (const candidate of [root, pathWithMissingRoot(root)]) {
     const suffix = relative(candidate, target);
     if (!isAbsolute(suffix) && suffix.split(sep)[0] !== '..') {
-      return new Error(`worktreeRoot is unavailable: ${configured}. Restore the directory before retrying ${target}`);
+      return new WorktreePathError(
+        `worktreeRoot is unavailable: ${configured}. Restore the directory before retrying ${target}`,
+        [configured, target],
+      );
     }
   }
 }
@@ -502,7 +509,7 @@ export async function createRepoWorktreeAndCommit<T>(
     // Reused by branch from an earlier root: cleanup locks that real path,
     // not the requested one, and may have removed it before we got the lock.
     return withWorktreeTargetLock(creation.path, async () => {
-      if (!existsSync(creation.path)) throw new Error(`reused worktree was removed: ${creation.path}`);
+      if (!existsSync(creation.path)) throw new WorktreePathError(`reused worktree was removed: ${creation.path}`, creation.path);
       return finish();
     });
   };

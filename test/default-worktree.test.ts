@@ -28,7 +28,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 import * as registry from '../src/bot-registry.js';
 import * as mod from '../src/services/default-worktree.js';
 import * as worktrees from '../src/services/git-worktree.js';
-import { worktreeNoticeRedacted, scrubWorktreeNoticeText, scrubWorktreeCardForAudience } from '../src/services/worktree-notice-privacy.js';
+import { attachedWorktreePaths, worktreeNoticeRedacted, scrubWorktreeNoticeText, scrubWorktreeCardForAudience } from '../src/services/worktree-notice-privacy.js';
 import { t } from '../src/i18n/index.js';
 
 let tempRoot: string;
@@ -1061,6 +1061,31 @@ describe('worktree notice text scrubber (#4961)', () => {
     // The bare command example is preserved (boundary: `-` continues the name).
     expect(scrubWorktreeNoticeText('app_wt', '发送 `/repo <路径|项目名>`')).toContain('/repo <路径|项目名>');
   });
+
+  it('does not protect a command prefix followed by @ or Unicode path chars (Kimi R3 P2-2)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    expect(scrubWorktreeNoticeText('app_wt', 'see /repo@x now')).not.toContain('/repo@x');
+    expect(scrubWorktreeNoticeText('app_wt', 'see /repo中文 dir')).not.toContain('/repo中文');
+    expect(scrubWorktreeNoticeText('app_wt', 'see /repo+backup')).not.toContain('/repo+backup');
+    // A real command token followed by whitespace/argument still survives.
+    expect(scrubWorktreeNoticeText('app_wt', 'run /repo now')).toBe('run /repo now');
+    expect(scrubWorktreeNoticeText('app_wt', '`/cd <路径>`')).toContain('/cd <路径>');
+  });
+
+  it('redacts every path attached to a multi-path WorktreePathError (Kimi R3 P2-1)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const root = '/data00/Secret Root';
+    const target = '/data00/Secret Root/Target Dir';
+    const err = new worktrees.WorktreePathError(
+      `worktreeRoot is unavailable: ${root}. Restore the directory before retrying ${target}`,
+      [root, target],
+    );
+    const paths = attachedWorktreePaths(err);
+    expect(paths).toEqual([root, target]);
+    const out = scrubWorktreeNoticeText('app_wt', err.message, undefined, 'zh', paths);
+    expect(out).not.toContain('Secret Root');
+    expect(out).not.toContain('Target Dir');
+  });
 });
 
 describe('scrubWorktreeCardForAudience (#4961)', () => {
@@ -1180,6 +1205,27 @@ describe('maybeCreateDefaultWorktree privacy copy (#4961)', () => {
     expect(fallback).not.toContain('Secret Team');
     expect(fallback).not.toContain('proj-feat-taken');
     expect(fallback).not.toMatch(/Team\/proj/);
+  });
+
+  it('masks every attached root+target path in the worktreeRoot error fallback (Kimi R3 P2-1)', async () => {
+    const repo = makeRepo('priv-root-error');
+    await loadWithBot(repo, true, { hideLocalAddresses: true });
+    const root = '/data00/Secret Root';
+    const target = '/data00/Secret Root/Target Dir';
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(
+      new worktrees.WorktreePathError(
+        `worktreeRoot is unavailable: ${root}. Restore the directory before retrying ${target}`,
+        [root, target],
+      ),
+    );
+    const notices: string[] = [];
+    await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    const fallback = notices.find(n => n.includes('回退'))!;
+    expect(fallback).toBeTruthy();
+    expect(fallback).not.toContain('Secret Root');
+    expect(fallback).not.toContain('Target Dir');
   });
 
   it('group non-git fallback omits the base directory', async () => {

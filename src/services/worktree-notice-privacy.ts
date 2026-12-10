@@ -90,10 +90,15 @@ const ABSOLUTE_PATH_TOKEN = new RegExp(
  * (the `-` is a path-name continuation), so generated one-segment targets are
  * still masked.
  */
+/** Characters that can continue a path segment (Unicode letters/digits plus
+ *  filename punctuation). Used as the command token boundary so `/repo` is a
+ *  command after whitespace but `/repo@x` and `/repo中文` are path tokens that
+ *  the backstop must still mask. */
+const COMMAND_BOUNDARY = String.raw`\p{L}\p{N}_./@\-+`;
 const COMMAND_NAMES = [...new Set([...DAEMON_COMMANDS, ...FORCE_TOPIC_COMMANDS])].sort((a, b) => b.length - a.length);
 const COMMAND_TOKEN_RE = new RegExp(
-  `(?<![\\w./@-])(?:${COMMAND_NAMES.map(escapeRegExp).join('|')})(?![\\w./-])`,
-  'g',
+  `(?<![${COMMAND_BOUNDARY}])(?:${COMMAND_NAMES.map(escapeRegExp).join('|')})(?![${COMMAND_BOUNDARY}])`,
+  'gu',
 );
 /** Quoted absolute paths may contain spaces (git stderr wraps them in quotes).
  *  Run BEFORE the policy, whose tokenizer truncates at whitespace. */
@@ -145,16 +150,19 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Read a target path structurally attached to a caught worktree error
- *  (`WorktreePathError.worktreePath`). Kept here rather than imported from
- *  git-worktree so the many narrow vi.mock factories of that module do not
- *  need to expose the symbol. */
-export function attachedWorktreePath(e: unknown): string | undefined {
-  if (e && typeof e === 'object') {
-    const p = (e as { worktreePath?: unknown }).worktreePath;
-    if (typeof p === 'string' && p.length > 0) return p;
-  }
-  return undefined;
+/** Read all target paths structurally attached to a caught worktree error
+ *  (`WorktreePathError.worktreePaths`, with a legacy single `worktreePath`).
+ *  Kept here rather than imported from git-worktree so the many narrow
+ *  vi.mock factories of that module do not need to expose the symbol. */
+export function attachedWorktreePaths(e: unknown): string[] {
+  if (!e || typeof e !== 'object') return [];
+  const record = e as { worktreePaths?: unknown; worktreePath?: unknown };
+  const raw = Array.isArray(record.worktreePaths)
+    ? record.worktreePaths
+    : typeof record.worktreePath === 'string'
+      ? [record.worktreePath]
+      : [];
+  return raw.filter((p): p is string => typeof p === 'string' && p.length > 0);
 }
 
 /**
