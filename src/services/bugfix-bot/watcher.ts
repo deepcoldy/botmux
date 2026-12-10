@@ -1,0 +1,391 @@
+// Supervisor-side bugfix watcher. Dormant by design: it reads only the new
+// bytes of daemon error logs and a few descriptor files per tick, never calls
+// a model itself, and dispatches to the selected bot's daemon only when the
+// rule table, the repeat thresholds, the cooldowns and the hourly budget all
+// agree. Lifecycle is the supervisor's: started after it wins fleet
+// ownership, stopped first in its shutdown.
+import { createHash } from 'node:crypto';
+import { classifyEntry, isEntryStart, type ClassifiedEntry } from './rules.js';
+import type { FileCursor, TailResult } from './log-tailer.js';
+import type { BugfixWatcherState, JournalEntry, SignatureRecord } from './state.js';
+import type { BugfixCategory, BugfixDisposition, BugfixIncident } from './protocol.js';
+import type { BugfixBotGlobalConfig } from '../../global-config.js';
+import type { DaemonDescriptorSnapshot, LivenessFinding } from './liveness.js';
+
+export interface BugfixWatcherTunables {
+  tickMs: number;
+  notifyCooldownMs: number;
+  /** Per-category overrides: slow-changing classes need fewer reminders. */
+  categoryCooldownMs: Partial<Record<BugfixCategory, number>>;
+  diagnoseCooldownMs: number;
+  /** `unknown_error` must repeat this often inside `repeatWindowMs` first. */
+  unknownErrorRepeat: number;
+  repeatWindowMs: number;
+  maxDispatchesPerHour: number;
+  maxDiagnosesPerHour: number;
+  /** Attempts for failures that will not heal by waiting (bad request, auth). */
+  maxDispatchAttempts: number;
+  /** Transient failures (target restarting, queue busy, DM failed) retry until
+   *  the incident has been pending this long, then it is journaled undeliverable. */
+  maxPendingAgeMs: number;
+  /** Upper bound on how long stop() waits for an in-flight tick. */
+  stopTimeoutMs: number;
+  maxTrackedSignatures: number;
+  /** Liveness is skipped this long after start (fleet still booting, #4865). */
+  livenessWarmupMs: number;
+}
+
+export const DEFAULT_BUGFIX_TUNABLES: BugfixWatcherTunables = {
+  tickMs: 15_000,
+  notifyCooldownMs: 60 * 60_000,
+  categoryCooldownMs: { permission: 24 * 60 * 60_000, fixed_upstream: 24 * 60 * 60_000 },
+  diagnoseCooldownMs: 6 * 60 * 60_000,
+  unknownErrorRepeat: 3,
+  repeatWindowMs: 10 * 60_000,
+  maxDispatchesPerHour: 6,
+  maxDiagnosesPerHour: 3,
+  maxDispatchAttempts: 5,
+  maxPendingAgeMs: 30 * 60_000,
+  stopTimeoutMs: 2_000,
+  maxTrackedSignatures: 500,
+  livenessWarmupMs: 3 * 60_000,
+};
+
+export interface WatchedLog {
+  path: string;
+  source: string;
+  botAppId?: string;
+}
+
+/** `transient` failures are retried without consuming attempts. */
+export type DispatchOutcome = { ok: true } | { ok: false; reason: string; transient: boolean };
+
+export interface BugfixWatcherDeps {
+  now: () => number;
+  readConfig: () => BugfixBotGlobalConfig | undefined;
+  listLogs: () => WatchedLog[];
+  tail: (path: string, cursor: FileCursor | undefined) => TailResult | null;
+  loadState: () => BugfixWatcherState;
+  saveState: (state: BugfixWatcherState) => void;
+  journal: (entry: JournalEntry) => void;
+  checkLiveness: (descriptors: DaemonDescriptorSnapshot[], state: BugfixWatcherState, now: number, signal: AbortSignal) => Promise<LivenessFinding[]>;
+  readDescriptors: () => DaemonDescriptorSnapshot[];
+  dispatch: (targetBotAppId: string, incident: BugfixIncident, signal: AbortSignal) => Promise<DispatchOutcome>;
+  log: (message: string) => void;
+  tunables?: Partial<BugfixWatcherTunables>;
+}
+
+const HOUR = 60 * 60_000;
+
+const SEVERITY: Record<BugfixCategory, number> = {
+  daemon_stalled: 0,
+  daemon_crash: 1,
+  unhandled_rejection: 2,
+  unknown_error: 3,
+  submit_unconfirmed: 4,
+  host_disk: 5,
+  permission: 6,
+  upstream_overload: 7,
+  fixed_upstream: 8,
+};
+
+function clearPending(record: SignatureRecord): void {
+  delete record.pendingIncidentId;
+  delete record.pendingDisposition;
+  delete record.pendingSince;
+  delete record.dispatchAttempts;
+}
+
+function incidentId(signature: string, windowStartedAt: number): string {
+  return createHash('sha256').update(`${signature}:${windowStartedAt}`).digest('hex').slice(0, 24);
+}
+
+export class BugfixWatcher {
+  private readonly t: BugfixWatcherTunables;
+  private state: BugfixWatcherState;
+  private timer: NodeJS.Timeout | null = null;
+  private running: Promise<void> | null = null;
+  private stopped = false;
+  private readonly abort = new AbortController();
+  /** Journal "budget exhausted" once per episode, not once per tick. */
+  private budgetSuppressed = false;
+  private readonly startedAt: number;
+  /** Multi-line entries carried across ticks, per file. */
+  private readonly pendingEntry = new Map<string, string>();
+
+  constructor(private readonly deps: BugfixWatcherDeps) {
+    this.t = { ...DEFAULT_BUGFIX_TUNABLES, ...deps.tunables };
+    this.state = deps.loadState();
+    this.startedAt = deps.now();
+  }
+
+  start(): void {
+    if (this.timer || this.stopped) return;
+    this.timer = setInterval(() => { void this.tick(); }, this.t.tickMs);
+    this.timer.unref?.();
+  }
+
+  /** Stop reading and dispatching. Aborts in-flight IPC and waits at most
+   *  `stopTimeoutMs`, so it can never hold up the supervisor's shutdown. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.abort.abort();
+    const running = this.running;
+    if (!running) return;
+    let timeout: NodeJS.Timeout | undefined;
+    await Promise.race([
+      running,
+      new Promise<void>(resolve => { timeout = setTimeout(resolve, this.t.stopTimeoutMs); timeout.unref?.(); }),
+    ]);
+    if (timeout) clearTimeout(timeout);
+  }
+
+  /** One serialized pass. Never rejects: a failing tick is logged and the
+   *  next one starts clean, so the supervisor can never die of it. */
+  tick(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.running) return this.running;
+    this.running = this.runTick()
+      .catch(error => { this.deps.log(`tick failed: ${error instanceof Error ? error.message : String(error)}`); })
+      .finally(() => { this.running = null; });
+    return this.running;
+  }
+
+  snapshot(): BugfixWatcherState {
+    return structuredClone(this.state);
+  }
+
+  private async runTick(): Promise<void> {
+    const config = this.deps.readConfig();
+    const target = config?.enabled === true ? config.targetBotAppId : undefined;
+    if (!target) {
+      // Disabled: forget cursors so a later enable baselines instead of
+      // replaying everything logged while the feature was off.
+      if (Object.keys(this.state.cursors).length > 0) {
+        this.state = { ...this.state, cursors: {} };
+        this.pendingEntry.clear();
+        this.deps.saveState(this.state);
+      }
+      return;
+    }
+    const now = this.deps.now();
+    this.ingestLogs(now);
+    if (now - this.startedAt >= this.t.livenessWarmupMs) {
+      const findings = await this.deps.checkLiveness(this.deps.readDescriptors(), this.state, now, this.abort.signal);
+      for (const finding of findings) this.record(finding.classified, finding.source, finding.botAppId, now);
+    }
+    this.selectDispatches(now);
+    // Persist the claims before telling anyone (crash ⇒ retry same id).
+    this.deps.saveState(this.state);
+    if (this.stopped) return;
+    await this.deliverPending(target, now);
+    this.deps.saveState(this.state);
+  }
+
+  private ingestLogs(now: number): void {
+    const logs = this.deps.listLogs();
+    const live = new Set(logs.map(log => log.path));
+    for (const path of Object.keys(this.state.cursors)) {
+      if (!live.has(path)) delete this.state.cursors[path];
+    }
+    for (const log of logs) {
+      let result: TailResult | null;
+      try {
+        result = this.deps.tail(log.path, this.state.cursors[log.path]);
+      } catch (error) {
+        this.deps.log(`read ${log.source} failed: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      if (!result) { delete this.state.cursors[log.path]; continue; }
+      this.state.cursors[log.path] = result.cursor;
+      for (const entry of this.collectEntries(log.path, result.lines, result.truncatedByBudget)) {
+        const classified = classifyEntry(entry, log.source);
+        if (classified) this.record(classified, log.source, log.botAppId, now);
+      }
+    }
+  }
+
+  /** Group continuation lines with their header. The logger writes a whole
+   *  multi-line entry in one write, so a batch normally ends on a complete
+   *  entry; only a read cut short by the byte budget holds its last entry
+   *  back for the next tick. */
+  private collectEntries(path: string, lines: string[], cutByBudget: boolean): string[] {
+    const entries: string[] = [];
+    let current = this.pendingEntry.get(path);
+    for (const line of lines) {
+      if (isEntryStart(line)) {
+        if (current !== undefined) entries.push(current);
+        current = line;
+      } else if (current !== undefined) {
+        current = `${current}\n${line}`;
+      }
+    }
+    if (current !== undefined && cutByBudget) {
+      this.pendingEntry.set(path, current);
+    } else {
+      if (current !== undefined) entries.push(current);
+      this.pendingEntry.delete(path);
+    }
+    return entries;
+  }
+
+  private record(entry: ClassifiedEntry, source: string, botAppId: string | undefined, now: number): void {
+    const existing = this.state.signatures[entry.signature];
+    if (!existing && Object.keys(this.state.signatures).length >= this.t.maxTrackedSignatures) {
+      this.evictOldest();
+    }
+    const record: SignatureRecord = existing ?? {
+      signature: entry.signature,
+      ruleId: entry.ruleId,
+      category: entry.category,
+      disposition: entry.disposition,
+      ...(entry.reference ? { reference: entry.reference } : {}),
+      source,
+      ...(botAppId ? { botAppId } : {}),
+      windowStartedAt: now,
+      lastSeenAt: now,
+      windowCount: 0,
+      totalCount: 0,
+      samples: [],
+    };
+    // A repeat-gated class whose window lapsed starts a fresh window with this
+    // occurrence, instead of letting it be erased by the lapse check later.
+    if (
+      record.windowCount > 0
+      && !record.pendingIncidentId
+      && record.category === 'unknown_error'
+      && now - record.windowStartedAt > this.t.repeatWindowMs
+    ) {
+      record.windowCount = 0;
+      record.samples = [];
+    }
+    if (record.windowCount === 0) record.windowStartedAt = now;
+    record.windowCount += 1;
+    record.totalCount += 1;
+    record.lastSeenAt = now;
+    if (!record.samples.includes(entry.sample)) record.samples = [...record.samples, entry.sample].slice(-3);
+    this.state.signatures[entry.signature] = record;
+  }
+
+  private evictOldest(): void {
+    const victims = Object.values(this.state.signatures)
+      .filter(record => !record.pendingIncidentId)
+      .sort((a, b) => a.lastSeenAt - b.lastSeenAt);
+    const victim = victims[0];
+    if (!victim) return;
+    delete this.state.signatures[victim.signature];
+    this.journal('dropped_overflow', victim);
+  }
+
+  private selectDispatches(now: number): void {
+    for (const record of Object.values(this.state.signatures)) {
+      if (record.pendingIncidentId || record.windowCount === 0) continue;
+      const cooldown = this.t.categoryCooldownMs[record.category]
+        ?? (record.disposition === 'diagnose' ? this.t.diagnoseCooldownMs : this.t.notifyCooldownMs);
+      if (record.lastDispatchedAt !== undefined && now - record.lastDispatchedAt < cooldown) continue;
+      if (record.category === 'unknown_error') {
+        const inWindow = now - record.windowStartedAt <= this.t.repeatWindowMs;
+        if (!inWindow) {
+          // Lapsed (or accrued during a cooldown): stale counts never fire.
+          record.windowCount = 0;
+          record.samples = [];
+          continue;
+        }
+        if (record.windowCount < this.t.unknownErrorRepeat) continue;
+      }
+      record.pendingIncidentId = incidentId(record.signature, record.windowStartedAt);
+      record.pendingDisposition = record.disposition;
+      record.pendingSince = now;
+      record.dispatchAttempts = 0;
+    }
+  }
+
+  private async deliverPending(target: string, now: number): Promise<void> {
+    this.state.dispatchTimes = this.state.dispatchTimes.filter(at => now - at < HOUR);
+    this.state.diagnoseTimes = this.state.diagnoseTimes.filter(at => now - at < HOUR);
+    // Most severe first, then oldest: a crash must not starve behind a
+    // backlog of reminders when the hourly budget is tight.
+    const pending = Object.values(this.state.signatures)
+      .filter(record => record.pendingIncidentId)
+      .sort((a, b) => SEVERITY[a.category] - SEVERITY[b.category] || a.windowStartedAt - b.windowStartedAt);
+    for (const record of pending) {
+      if (this.stopped) return;
+      if (this.state.dispatchTimes.length >= this.t.maxDispatchesPerHour) {
+        if (!this.budgetSuppressed) this.journal('suppressed_budget', record, 'hourly dispatch budget reached; holding pending incidents');
+        this.budgetSuppressed = true;
+        return;
+      }
+      this.budgetSuppressed = false;
+      let disposition: BugfixDisposition = record.pendingDisposition ?? record.disposition;
+      if (disposition === 'diagnose' && this.state.diagnoseTimes.length >= this.t.maxDiagnosesPerHour) {
+        disposition = 'notify';
+        this.journal('downgraded_budget', record, 'hourly diagnosis budget reached; notifying only');
+      }
+      const incident = this.toIncident(record, disposition);
+      let outcome: DispatchOutcome;
+      try {
+        outcome = await this.deps.dispatch(target, incident, this.abort.signal);
+      } catch (error) {
+        outcome = { ok: false, reason: error instanceof Error ? error.message : String(error), transient: true };
+      }
+      if (this.stopped) return;
+      if (outcome.ok) {
+        this.state.dispatchTimes.push(now);
+        if (disposition === 'diagnose') this.state.diagnoseTimes.push(now);
+        this.journal('dispatched', record, undefined, disposition);
+        record.lastDispatchedAt = now;
+        record.windowCount = 0;
+        record.samples = [];
+        clearPending(record);
+        continue;
+      }
+      if (!outcome.transient) record.dispatchAttempts = (record.dispatchAttempts ?? 0) + 1;
+      const age = now - (record.pendingSince ?? now);
+      if ((record.dispatchAttempts ?? 0) >= this.t.maxDispatchAttempts || age >= this.t.maxPendingAgeMs) {
+        this.journal('undeliverable', record, outcome.reason);
+        this.deps.log(`incident ${record.pendingIncidentId} (${record.category}) undeliverable after ${Math.round(age / 1000)}s: ${outcome.reason}`);
+        record.lastDispatchedAt = now; // cool down instead of hammering a dead target
+        record.windowCount = 0;
+        clearPending(record);
+      } else {
+        this.journal('dispatch_failed', record, outcome.reason);
+      }
+      // Target unreachable: no point trying the rest this tick.
+      return;
+    }
+  }
+
+  private toIncident(record: SignatureRecord, disposition: BugfixDisposition): BugfixIncident {
+    return {
+      id: record.pendingIncidentId!,
+      category: record.category,
+      disposition,
+      ruleId: record.ruleId,
+      ...(record.reference ? { reference: record.reference } : {}),
+      source: record.source,
+      ...(record.botAppId ? { botAppId: record.botAppId } : {}),
+      firstSeenAt: new Date(record.windowStartedAt).toISOString(),
+      lastSeenAt: new Date(record.lastSeenAt).toISOString(),
+      count: Math.max(1, record.windowCount),
+      samples: record.samples.length > 0 ? record.samples : ['(no sample retained)'],
+    };
+  }
+
+  private journal(event: JournalEntry['event'], record: SignatureRecord, detail?: string, disposition?: BugfixDisposition): void {
+    try {
+      this.deps.journal({
+        at: new Date(this.deps.now()).toISOString(),
+        event,
+        ...(record.pendingIncidentId ? { incidentId: record.pendingIncidentId } : {}),
+        signature: record.signature,
+        category: record.category,
+        disposition: disposition ?? record.pendingDisposition ?? record.disposition,
+        source: record.source,
+        count: record.windowCount,
+        ...(detail ? { detail } : {}),
+      });
+    } catch { /* the journal is an audit aid, never a reason to stop */ }
+  }
+}

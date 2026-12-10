@@ -117,10 +117,14 @@ async function main(): Promise<void> {
   });
 
   let shuttingDown = false;
+  // Started only after this process wins fleet ownership (below); stopped
+  // first on shutdown so no incident is dispatched to a daemon being killed.
+  let bugfixWatcher: { stop(): Promise<void> } | null = null;
   const shutdown = async (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`[supervisor] ${sig} → stopping fleet`);
+    await bugfixWatcher?.stop().catch(() => undefined);
     await supervisor.stopAll();
     process.exit(0);
   };
@@ -175,6 +179,18 @@ async function main(): Promise<void> {
     // overlapped, e.g. the autostart watchdog and a slow first start). It keeps
     // supervising; this duplicate has spawned nothing and simply leaves.
     process.exit(0);
+  }
+  // Backend bugfix watcher (dormant unless `bugfixBot` is enabled in global
+  // config). Never allowed to take the supervisor down with it.
+  if (process.env.BOTMUX_BUGFIX_BOT !== '0') {
+    try {
+      const { startSupervisorBugfixWatcher } = await import('./services/bugfix-bot/supervisor.js');
+      const watcher = await startSupervisorBugfixWatcher({ logDir: fleetLogDir(), dataDir: resolveBotmuxDataDir(), log });
+      if (shuttingDown) await watcher.stop();
+      else bugfixWatcher = watcher;
+    } catch (error) {
+      logger.warn(`[supervisor] [bugfix-bot] watcher not started: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   if (process.env.BOTMUX_TOPIC_SEARCH === '0') {
     const directory = join(resolveBotmuxDataDir(), 'topic-search');

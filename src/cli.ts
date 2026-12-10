@@ -3714,6 +3714,17 @@ async function cmdStart(): Promise<void> {
   // there (see startConfiguredFleet).
   await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
     assertDeploymentCurrent: deploymentPermit?.assertCurrent });
+  // Explicit, non-blocking request to name the backend bugfix bot. Interactive
+  // starts only: boot/watchdog starts have no reader for stdout.
+  if (!bootHookStart && !watchdogStart && process.stdout.isTTY) {
+    try {
+      const bugfix = readGlobalConfig({ fresh: true }).bugfixBot;
+      if (!bugfix?.targetBotAppId) {
+        console.log('💡 尚未指定后端异常修复 Bot（bugfix-bot）。指定后它会在后端出现异常时私信 Bot 管理员：');
+        console.log('   botmux bugfix-bot enable --bot <appId>');
+      }
+    } catch { /* hint only */ }
+  }
 }
 
 async function cmdWatchdog(): Promise<void> {
@@ -26501,6 +26512,11 @@ switch (command) {
     }
     const { cmdSession } = await import('./cli/session-command.js');
     process.exitCode = await cmdSession(process.argv.slice(3));
+    break;
+  }
+  case 'bugfix-bot': {
+    const { cmdBugfixBot } = await import('./cli/bugfix-bot-command.js');
+    process.exitCode = await cmdBugfixBot(process.argv.slice(3));
     break;
   }
   case 'tag': {
