@@ -40,6 +40,15 @@ export interface TailResult {
   baselined: boolean;
   /** True when the per-call byte budget stopped the read early. */
   truncatedByBudget: boolean;
+  /** True when the inode changed since the previous cursor (rename rotation). */
+  rotated: boolean;
+}
+
+export interface TailOptions {
+  /** A file with no cursor that appeared at runtime (after the initial
+   *  baseline) must be read from offset 0, so an immediate startup FATAL is
+   *  not skipped. The default baseline-at-EOF is for pre-existing history. */
+  readNewFileFromStart?: boolean;
 }
 
 export const DEFAULT_TAIL_BUDGET_BYTES = 1024 * 1024;
@@ -47,8 +56,11 @@ export const DEFAULT_TAIL_BUDGET_BYTES = 1024 * 1024;
 /**
  * Read the complete new lines of `path` after `previous`.
  *
- * - No previous cursor → baseline at the current size, yield nothing.
- * - Different inode (rotated by rename) → read the new file from 0.
+ * - No previous cursor → baseline at the current size, yield nothing, unless
+ *   `readNewFileFromStart` is set (a runtime-created file), in which case the
+ *   whole file is read.
+ * - Different inode (rotated by rename) → read the new file from 0 and set
+ *   `rotated` so the caller can drain the old inode's `.1` sibling.
  * - Same inode but truncated (smaller than the offset, or the head bytes
  *   changed) → read from 0.
  * - A trailing partial line is left for the next call (offset stops before it).
@@ -58,6 +70,7 @@ export function tailNewLines(
   path: string,
   previous: FileCursor | undefined,
   budgetBytes: number = DEFAULT_TAIL_BUDGET_BYTES,
+  options: TailOptions = {},
 ): TailResult | null {
   let fd: number;
   try {
@@ -69,18 +82,25 @@ export function tailNewLines(
   try {
     const stat = fstatSync(fd);
     const identity = { dev: stat.dev, ino: stat.ino };
-    if (!previous) {
-      return { cursor: { ...identity, offset: stat.size, head: readHead(fd, stat.size) }, lines: [], baselined: true, truncatedByBudget: false };
+    let cursor = previous;
+    if (!cursor) {
+      if (options.readNewFileFromStart) {
+        // Treat the current file as a fresh generation at offset 0.
+        cursor = { ...identity, offset: 0, head: readHead(fd, stat.size) };
+      } else {
+        return { cursor: { ...identity, offset: stat.size, head: readHead(fd, stat.size) }, lines: [], baselined: true, truncatedByBudget: false, rotated: false };
+      }
     }
-    const sameFile = previous.dev === stat.dev && previous.ino === stat.ino;
-    const continues = sameFile && stat.size >= previous.offset && sameHead(fd, stat.size, previous.head);
-    const start = continues ? previous.offset : 0;
-    const head = continues && previous.head !== undefined && Buffer.from(previous.head, 'base64').length >= HEAD_BYTES
-      ? previous.head
+    const rotated = !!previous && (previous.dev !== stat.dev || previous.ino !== stat.ino);
+    const sameFile = cursor.dev === stat.dev && cursor.ino === stat.ino;
+    const continues = sameFile && stat.size >= cursor.offset && sameHead(fd, stat.size, cursor.head);
+    const start = continues ? cursor.offset : 0;
+    const head = continues && cursor.head !== undefined && Buffer.from(cursor.head, 'base64').length >= HEAD_BYTES
+      ? cursor.head
       : readHead(fd, stat.size);
     const available = stat.size - start;
     if (available <= 0) {
-      return { cursor: { ...identity, offset: start, head }, lines: [], baselined: false, truncatedByBudget: false };
+      return { cursor: { ...identity, offset: start, head }, lines: [], baselined: false, truncatedByBudget: false, rotated };
     }
     const length = Math.min(available, budgetBytes);
     const buffer = Buffer.alloc(length);
@@ -95,7 +115,7 @@ export function tailNewLines(
       // A single line longer than the whole budget: skip it rather than stall
       // forever on it; a partial line within budget just waits.
       const skip = read === budgetBytes ? read : 0;
-      return { cursor: { ...identity, offset: start + skip, head }, lines: [], baselined: false, truncatedByBudget: skip > 0 };
+      return { cursor: { ...identity, offset: start + skip, head }, lines: [], baselined: false, truncatedByBudget: skip > 0, rotated };
     }
     const consumed = lastNewline + 1;
     const text = buffer.subarray(0, consumed).toString('utf8');
@@ -106,6 +126,7 @@ export function tailNewLines(
       lines,
       baselined: false,
       truncatedByBudget: available > length,
+      rotated,
     };
   } finally {
     closeSync(fd);

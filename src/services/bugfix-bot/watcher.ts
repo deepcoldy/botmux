@@ -64,7 +64,7 @@ export interface BugfixWatcherDeps {
   now: () => number;
   readConfig: () => BugfixBotGlobalConfig | undefined;
   listLogs: () => WatchedLog[];
-  tail: (path: string, cursor: FileCursor | undefined) => TailResult | null;
+  tail: (path: string, cursor: FileCursor | undefined, options?: { readNewFileFromStart?: boolean }) => TailResult | null;
   loadState: () => BugfixWatcherState;
   /** Persist state. Return false when the write failed: the caller must not
    *  dispatch a claim it could not durably record (otherwise a restart would
@@ -116,6 +116,10 @@ export class BugfixWatcher {
   private readonly startedAt: number;
   /** Multi-line entries carried across ticks, per file. */
   private readonly pendingEntry = new Map<string, string>();
+  /** Paths present at the first active (re)enable tick; those are baselined. */
+  private readonly knownPaths = new Set<string>();
+  /** False until the first active ingest has baselined the existing files. */
+  private baselineComplete = false;
 
   constructor(private readonly deps: BugfixWatcherDeps) {
     this.t = { ...DEFAULT_BUGFIX_TUNABLES, ...deps.tunables };
@@ -167,9 +171,11 @@ export class BugfixWatcher {
     if (!target) {
       // Disabled: forget cursors so a later enable baselines instead of
       // replaying everything logged while the feature was off.
-      if (Object.keys(this.state.cursors).length > 0) {
+      if (Object.keys(this.state.cursors).length > 0 || this.baselineComplete) {
         this.state = { ...this.state, cursors: {} };
         this.pendingEntry.clear();
+        this.knownPaths.clear();
+        this.baselineComplete = false;
         this.deps.saveState(this.state);
       }
       return;
@@ -180,6 +186,12 @@ export class BugfixWatcher {
       const findings = await this.deps.checkLiveness(this.deps.readDescriptors(), this.state, now, this.abort.signal);
       for (const finding of findings) this.record(finding.classified, finding.source, finding.botAppId, now);
     }
+    // The liveness probe is async; a disable/target change during it must not
+    // let this tick claim and deliver against the stale target. Re-read before
+    // selecting claims; the next tick performs the disable cursor reset.
+    const current = this.deps.readConfig();
+    const currentTarget = current?.enabled === true ? current.targetBotAppId : undefined;
+    if (!currentTarget || currentTarget !== target) return;
     this.selectDispatches(now);
     // Persist the claims before telling anyone (crash ⇒ retry same id). If the
     // durable write failed, do NOT dispatch: an unpersisted claim could be
@@ -200,22 +212,50 @@ export class BugfixWatcher {
     const logs = this.deps.listLogs();
     const live = new Set(logs.map(log => log.path));
     for (const path of Object.keys(this.state.cursors)) {
-      if (!live.has(path)) delete this.state.cursors[path];
+      if (!live.has(path)) {
+        delete this.state.cursors[path];
+        this.knownPaths.delete(path);
+      }
     }
     for (const log of logs) {
+      const previousCursor = this.state.cursors[log.path];
+      // A path that first appears AFTER the initial baseline is a runtime-
+      // created log (e.g. a daemon that crashed at startup): read it from 0
+      // so its FATAL is not skipped by the baseline-to-EOF.
+      const isNewRuntimeFile = !previousCursor && this.baselineComplete && !this.knownPaths.has(log.path);
       let result: TailResult | null;
       try {
-        result = this.deps.tail(log.path, this.state.cursors[log.path]);
+        result = this.deps.tail(log.path, previousCursor, { readNewFileFromStart: isNewRuntimeFile });
       } catch (error) {
         this.deps.log(`read ${log.source} failed: ${error instanceof Error ? error.message : String(error)}`);
         continue;
       }
-      if (!result) { delete this.state.cursors[log.path]; continue; }
-      this.state.cursors[log.path] = result.cursor;
-      for (const entry of this.collectEntries(log.path, result.lines, result.truncatedByBudget)) {
-        const classified = classifyEntry(entry, log.source);
-        if (classified) this.record(classified, log.source, log.botAppId, now);
+      if (!result) {
+        delete this.state.cursors[log.path];
+        this.knownPaths.delete(log.path);
+        continue;
       }
+      // Rename rotation moves the old inode's unread tail to `path.1`; drain
+      // that sibling from the old offset before consuming the new generation.
+      if (result.rotated && previousCursor) {
+        try {
+          const sibling = this.deps.tail(`${log.path}.1`, previousCursor);
+          if (sibling) this.classifyLines(`${log.path}.1`, sibling, log, now);
+        } catch (error) {
+          this.deps.log(`read rotated ${log.source} sibling failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      this.state.cursors[log.path] = result.cursor;
+      this.knownPaths.add(log.path);
+      this.classifyLines(log.path, result, log, now);
+    }
+    this.baselineComplete = true;
+  }
+
+  private classifyLines(key: string, result: TailResult, log: WatchedLog, now: number): void {
+    for (const entry of this.collectEntries(key, result.lines, result.truncatedByBudget)) {
+      const classified = classifyEntry(entry, log.source);
+      if (classified) this.record(classified, log.source, log.botAppId, now);
     }
   }
 

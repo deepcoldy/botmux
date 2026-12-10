@@ -100,15 +100,19 @@ async function disable(): Promise<number> {
 async function status(json: boolean): Promise<number> {
   const { readGlobalConfig } = await import('../global-config.js');
   const { resolveBotmuxDataDir } = await import('../core/data-dir.js');
+  const { findOnlineDaemon } = await import('../utils/daemon-discovery.js');
   const dataDir = resolveBotmuxDataDir();
   const config = readGlobalConfig({ fresh: true }).bugfixBot ?? {};
   const state = loadBugfixState(bugfixStatePath(dataDir));
   const records = Object.values(state.signatures);
   const pending = records.filter(record => record.pendingIncidentId);
   const recent = readBugfixJournalTail(bugfixJournalPath(dataDir), 10);
+  const targetAppId = config.targetBotAppId;
+  const targetOnline = targetAppId ? findOnlineDaemon(targetAppId, dataDir) !== null : undefined;
   const summary = {
     configured: config.enabled === true && !!config.targetBotAppId,
     config,
+    targetOnline,
     watchedFiles: Object.keys(state.cursors).length,
     trackedSignatures: records.length,
     pending: pending.map(record => ({ category: record.category, source: record.source, count: record.windowCount, attempts: record.dispatchAttempts ?? 0 })),
@@ -125,6 +129,9 @@ async function status(json: boolean): Promise<number> {
       : 'bugfix-bot: not configured — run `botmux bugfix-bot enable --bot <appId>` to name the bot that receives backend incidents',
     `watched logs: ${summary.watchedFiles}, tracked signatures: ${summary.trackedSignatures}, pending: ${pending.length}`,
     ...(summary.stallSuspects.length ? [`stall suspects: ${summary.stallSuspects.join(', ')}`] : []),
+    ...(summary.configured && targetOnline === false
+      ? ['⚠️  通知 Bot 当前心跳陈旧或不在线：若它正是被探测到卡死的 Bot，本机会无法经它投递自身卡死告警；请配置第二个健康 Bot 作为 fallback（见设计文档“限制”）。']
+      : []),
     ...(recent.length ? ['recent:', ...recent.map(entry => `  ${entry.at} ${entry.event} ${entry.category ?? ''} ${entry.source ?? ''}${entry.detail ? ` — ${entry.detail}` : ''}`)] : []),
   ];
   process.stdout.write(`${lines.join('\n')}\n`);

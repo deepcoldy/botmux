@@ -104,6 +104,11 @@ describe('bugfix-bot rule table', () => {
       'access_token=abcdef0123456789abcdef0123456789',
       'DB_PASSWORD=supersecretvalue123456',
       'accessKeyId=AKIAIOSFODNN7EXAMPLE',
+      'larkAppSecret=abcdef0123456789abcdef0123456789',
+      'clientAssertion=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payloadsig',
+      "'app_secret': 's3cr3tvalue123'",
+      "'password' = 'p@ssw0rdvalue'",
+      '{"client_assertion":"eyJpayload"}',
       '{"refresh_token":"abcdef0123456789abcdef0123456789"}',
       'aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
     ];
@@ -113,6 +118,9 @@ describe('bugfix-bot rule table', () => {
       expect(out).not.toContain('supersecretvalue');
       expect(out).not.toContain('AKIAIOSFODNN7EXAMPLE');
       expect(out).not.toContain('wJalrXUtnFEMI');
+      expect(out).not.toContain('s3cr3tvalue123');
+      expect(out).not.toContain('p@ssw0rdvalue');
+      expect(out).not.toContain('eyJhbGciOiJSUzI1Ni');
     }
     // The AWS key id is masked even without a key= wrapper.
     expect(redactSample(`${ts(1)} [ERROR] key AKIAIOSFODNN7EXAMPLE leaked`)).not.toContain('AKIAIOSFODNN7EXAMPLE');
@@ -191,5 +199,32 @@ describe('bugfix-bot log tailer', () => {
 
   it('returns null for a missing file', () => {
     expect(tailNewLines(join(dir, 'nope.log'), undefined)).toBeNull();
+  });
+
+  it('reads a runtime-created file from offset 0 instead of baselining past its FATAL', () => {
+    writeFileSync(path, `${ts(1)} [FATAL] startup crash immediately\n`);
+    const baselined = tailNewLines(path, undefined)!;
+    expect(baselined.baselined).toBe(true);
+    expect(baselined.lines).toEqual([]);
+    // A file that appears after the initial baseline must be read in full.
+    const fresh = tailNewLines(path, undefined, undefined, { readNewFileFromStart: true })!;
+    expect(fresh.baselined).toBe(false);
+    expect(fresh.lines).toHaveLength(1);
+    expect(fresh.lines[0]).toContain('[FATAL]');
+  });
+
+  it('flags an inode rotation so the caller can drain the .1 sibling', () => {
+    writeFileSync(path, 'old line one\nold fatal\n');
+    const cursor = tailNewLines(path, undefined)!.cursor;
+    appendFileSync(path, 'unread tail\n');
+    // Rotate exactly like openRotatedAppendLog: rename to .1, create new file.
+    renameSync(path, `${path}.1`);
+    writeFileSync(path, 'new generation\n');
+    const rotated = tailNewLines(path, cursor)!;
+    expect(rotated.rotated).toBe(true);
+    expect(rotated.lines).toEqual(['new generation']);
+    // The old inode's unread bytes are reachable from the .1 sibling at offset.
+    const sibling = tailNewLines(`${path}.1`, cursor)!;
+    expect(sibling.lines).toEqual(['unread tail']);
   });
 });

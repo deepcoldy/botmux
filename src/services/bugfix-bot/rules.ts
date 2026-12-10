@@ -122,6 +122,19 @@ export function normaliseEntry(entry: string): string {
 
 const HOME = homedir();
 
+/** A key token naming a credential, matched inside larger camelCase/snake_case
+ *  compounds (larkAppSecret, clientAssertion, refresh_token, DB_PASSWORD). */
+const CREDENTIAL_KEY_WORD = [
+  'access[_-]?token', 'refresh[_-]?token', 'client[_-]?assertion', 'assertion',
+  'client[_-]?secret', 'app[_-]?secret', 'secret', 'password', 'passwd', 'pwd',
+  'api[_-]?key', 'access[_-]?key', 'secret[_-]?key', 'private[_-]?key',
+  'authorization', 'token',
+].join('|');
+const CREDENTIAL_KV_RE = new RegExp(
+  `(['"]?)([A-Za-z0-9_.-]*(?:${CREDENTIAL_KEY_WORD})[A-Za-z0-9_.-]*)\\1(\\s*[:=]\\s*)(['"]?)([^\\s"';,}]+)`,
+  'gi',
+);
+
 /** Strip identities and secrets from evidence before it leaves the log. */
 export function redactSample(entry: string): string {
   let text = entry.replace(TIMESTAMP, '');
@@ -134,20 +147,16 @@ export function redactSample(entry: string): string {
     // KV rule; this also catches an id printed without its key= wrapper).
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '<aws-key>')
     .replace(/\b(sk|ghp|gho|ghs|xox[abp]|t|at)[-_][A-Za-z0-9_-]{8,}/g, '<secret>')
-    // Quoted JSON-ish keys whose name CONTAINS a sensitive word, including
-    // compound names ("refresh_token", "DB_PASSWORD", "accessKeyId").
-    .replace(
-      /"([A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|secret[_-]?key|authorization|auth)[A-Za-z0-9_.-]*)"\s*:\s*"[^"]*"/gi,
-      '"$1":"<secret>"',
-    )
+    // PEM private-key blocks never belong in evidence.
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '<private-key>')
     .replace(/\b(Bearer|Basic)\s+\S+/gi, '$1 <secret>')
-    // Unquoted key=value / key: value. A leading \b before the keyword misses
-    // compound names because '_' is a word char (refresh_token=…); match the
-    // whole key token when it contains a sensitive word instead.
-    .replace(
-      /([A-Za-z0-9_.-]*(?:access[_-]?token|refresh[_-]?token|token|secret|password|passwd|api[_-]?key|access[_-]?key|secret[_-]?key|authorization)[A-Za-z0-9_.-]*)(\s*[=:]\s*)\S+/gi,
-      '$1$2<secret>',
-    )
+    // key=value / key: value for any key token that NAMES a credential,
+    // including camelCase/snake_case compounds (larkAppSecret, clientAssertion,
+    // refresh_token, DB_PASSWORD) and optional single/double quotes around the
+    // key and value. A leading \b before the keyword misses compounds because
+    // '_' is a word character, so the whole key token is matched instead.
+    .replace(CREDENTIAL_KV_RE, (_match, keyQuote: string, key: string, sep: string, valueQuote: string) =>
+      `${keyQuote}${key}${keyQuote}${sep}${valueQuote}<secret>`)
     .replace(/\s+/g, ' ')
     .trim();
   return text.length > BUGFIX_SAMPLE_MAX ? `${text.slice(0, BUGFIX_SAMPLE_MAX - 1)}…` : text;

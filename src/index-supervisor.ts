@@ -180,6 +180,22 @@ async function main(): Promise<void> {
     // supervising; this duplicate has spawned nothing and simply leaves.
     process.exit(0);
   }
+  // Topic search disabled: remove a real (non-symlink) index directory. This must
+  // stay synchronous immediately after start() and BEFORE any await below: the
+  // integration test sends SIGTERM as soon as the dashboard is online, and an
+  // await here previously let the shutdown handler exit before the cleanup ran,
+  // leaving the directory behind (quota-fallback-process).
+  if (process.env.BOTMUX_TOPIC_SEARCH === '0') {
+    const directory = join(resolveBotmuxDataDir(), 'topic-search');
+    try {
+      const stat = lstatSync(directory);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) logger.warn(`[supervisor] topic-index cleanup failed: ${String(error)}`);
+    }
+  }
   // Backend bugfix watcher (dormant unless `bugfixBot` is enabled in global
   // config). Never allowed to take the supervisor down with it.
   if (process.env.BOTMUX_BUGFIX_BOT !== '0') {
@@ -190,17 +206,6 @@ async function main(): Promise<void> {
       else bugfixWatcher = watcher;
     } catch (error) {
       logger.warn(`[supervisor] [bugfix-bot] watcher not started: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (process.env.BOTMUX_TOPIC_SEARCH === '0') {
-    const directory = join(resolveBotmuxDataDir(), 'topic-search');
-    try {
-      const stat = lstatSync(directory);
-      if (stat.isDirectory() && !stat.isSymbolicLink()) {
-        rmSync(directory, { recursive: true, force: true });
-      }
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) logger.warn(`[supervisor] topic-index cleanup failed: ${String(error)}`);
     }
   }
   // Keep the process alive supervising; children + timers hold the event loop.

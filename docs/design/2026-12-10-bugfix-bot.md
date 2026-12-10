@@ -51,6 +51,15 @@ supervisor（检测）                         通知 Bot 的 daemon（投递）
 
 两路信号同时成立，且连续两个 tick 都成立，才判为卡死：daemon 描述文件的心跳（由 daemon 自己的事件循环每 30 秒改写）超过 5 分钟，并且 5 秒内的 loopback IPC 请求得不到任何 HTTP 应答（哪怕 404 也说明事件循环在转）。supervisor 启动后 3 分钟内不做判断，避开冷启动窗口（#4865）。
 
+### 日志读取边界
+
+- 首次（重新）启用时，对当前已存在的日志只建基线到 EOF，不回放历史；基线完成后**新出现**的日志文件（例如新 Bot 的 daemon 启动即崩溃）从 offset 0 读取，避免启动 FATAL 被基线跳过。
+- 日志按 20MiB 轮转（`file.log → file.log.1`）。检测到 inode 变化时，先从旧游标 drain `file.log.1` 中尚未读取的尾部，再读新文件，避免轮转瞬间的 FATAL 永久丢失。
+
+### 已知限制：单通知 Bot 无法投递自身卡死
+
+投递依赖所选通知 Bot 的 daemon（只有它有飞书传输）。若这台机器只配置了这一个 Bot，且它正是事件循环卡死的那个 daemon，其心跳陈旧、IPC 无应答，supervisor 无法经它发出「它自己卡死」的私信；事件会以 `target_stalled_or_offline` 保留待重试并在 `bugfix-bot status` 中给出警告。要覆盖该场景，需要再配置一个健康的第二通知 Bot 作为 fallback（后续项，见「后续」）。
+
 ### 持久状态与幂等
 
 `<data>/bugfix-bot/state.json` 保存读位置（设备号、inode、偏移，外加文件头指纹，用来识别原地截断）、每个签名的窗口与冷却，以及待派发事件 ID。派发前先落盘认领，崩溃重启后用同一个 ID 重发。daemon 按 ID 去重，私信也用该 ID 作为飞书消息 uuid。关闭功能时清空读位置，重新开启从文件尾开始，不回放关闭期间的日志。
@@ -84,5 +93,6 @@ botmux bugfix-bot disable
 ## 后续
 
 - Dashboard 全局设置段（参照 `hostOverloadAlert`）。
+- 独立 fallback 通知 Bot：主通知 Bot 心跳陈旧/卡死时改投第二个健康 Bot，覆盖单 Bot 部署的自身卡死告警（见「已知限制」）。
 - 第 2 级动作（重启单个 daemon）在有影子期数据后逐项准入。
 - 代码级修复：由带工具的完整会话在隔离工作树出补丁，用户确认后合入。

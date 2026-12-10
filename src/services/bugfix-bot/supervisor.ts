@@ -81,7 +81,14 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
 
   const dispatch = async (target: string, incident: BugfixIncident, signal: AbortSignal): Promise<DispatchOutcome> => {
     const daemon = findOnlineDaemon(target, opts.dataDir);
-    if (!daemon) return { ok: false, reason: 'target_offline', transient: true };
+    if (!daemon) {
+      // Distinguish a target whose descriptor is stale (likely the very stall
+      // being reported — a single notifier cannot DM about its own blocked
+      // event loop) from a process that has no descriptor at all.
+      const descriptor = readDaemonDescriptors(opts.dataDir).find(item => item.larkAppId === target);
+      const reason = descriptor ? 'target_stalled_or_offline' : 'target_offline';
+      return { ok: false, reason, transient: true };
+    }
     let response: Response;
     try {
       response = await fetchDaemonIpc(daemon.ipcPort, BUGFIX_INCIDENT_PATH, {
@@ -105,7 +112,7 @@ export async function startSupervisorBugfixWatcher(opts: SupervisorBugfixOptions
     now: () => Date.now(),
     readConfig,
     listLogs,
-    tail: (path, cursor) => tailNewLines(path, cursor),
+    tail: (path, cursor, options) => tailNewLines(path, cursor, undefined, options),
     loadState: () => loadBugfixState(statePath),
     saveState: state => {
       try {

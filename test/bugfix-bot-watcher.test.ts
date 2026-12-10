@@ -21,6 +21,10 @@ function harness(options: {
   /** When true, the durable write fails: saveState returns false and the
    *  harness's persisted copy is not updated (simulates ENOSPC/EROFS). */
   saveFails?: () => boolean;
+  /** Override the tail seam (rotation / new-file scenarios). */
+  tail?: BugfixWatcherDeps['tail'];
+  /** Override the watched-log list (new-path scenarios). */
+  listLogs?: () => { path: string; source: string; botAppId?: string }[];
   tunables?: BugfixWatcherDeps['tunables'];
 } = {}) {
   let now = T0;
@@ -33,17 +37,17 @@ function harness(options: {
   const deps: BugfixWatcherDeps = {
     now: () => now,
     readConfig: () => (enabled ? { enabled: true, targetBotAppId: 'cli_notifier' } : { enabled: false, targetBotAppId: 'cli_notifier' }),
-    listLogs: () => [{ path: '/logs/daemon-0-err.log', source: 'daemon-0', botAppId: 'cli_bot0' }],
-    tail: (_path: string, cursor: FileCursor | undefined): TailResult => {
-      if (!cursor) {
+    listLogs: options.listLogs ?? (() => [{ path: '/logs/daemon-0-err.log', source: 'daemon-0', botAppId: 'cli_bot0' }]),
+    tail: options.tail ?? ((_path: string, cursor: FileCursor | undefined, tailOptions?: { readNewFileFromStart?: boolean }): TailResult => {
+      if (!cursor && !tailOptions?.readNewFileFromStart) {
         // A real baseline starts at the current end of file: earlier bytes are never read.
         buffered = [];
-        return { cursor: { dev: 1, ino: 1, offset: 0 }, lines: [], baselined: true, truncatedByBudget: false };
+        return { cursor: { dev: 1, ino: 1, offset: 0 }, lines: [], baselined: true, truncatedByBudget: false, rotated: false };
       }
       const lines = buffered;
       buffered = [];
-      return { cursor: { dev: 1, ino: 1, offset: cursor.offset + lines.length }, lines, baselined: false, truncatedByBudget: false };
-    },
+      return { cursor: { dev: 1, ino: 1, offset: (cursor?.offset ?? 0) + lines.length }, lines, baselined: false, truncatedByBudget: false, rotated: false };
+    }),
     loadState: () => structuredClone(state),
     saveState: next => {
       options.saveState?.();
@@ -242,6 +246,42 @@ describe('bugfix-bot watcher', () => {
     await h.watcher.tick();
     expect(h.dispatched).toHaveLength(1); // no duplicate after success
     expect(h.dispatched[0]!.id).toBe(id);
+  });
+
+  it('reads a log path that first appears after the baseline from offset 0 (startup FATAL)', async () => {
+    let paths = ['/logs/daemon-0-err.log'];
+    const h = harness({
+      listLogs: () => paths.map(p => ({ path: p, source: p.includes('daemon-1') ? 'daemon-1' : 'daemon-0' })),
+      tail: (path, cursor, tailOptions) => {
+        if (path.endsWith('daemon-1-err.log') && !cursor && tailOptions?.readNewFileFromStart) {
+          return { cursor: { dev: 1, ino: 2, offset: 1 }, lines: [line(0, '[FATAL] immediate startup crash')], baselined: false, truncatedByBudget: false, rotated: false };
+        }
+        if (!cursor) return { cursor: { dev: 1, ino: 1, offset: 0 }, lines: [], baselined: true, truncatedByBudget: false, rotated: false };
+        return { cursor: { dev: 1, ino: 1, offset: cursor.offset }, lines: [], baselined: false, truncatedByBudget: false, rotated: false };
+      },
+    });
+    await h.watcher.tick(); // baseline the existing file
+    paths.push('/logs/daemon-1-err.log'); // a new daemon log appears at runtime
+    await h.settle();
+    expect(h.dispatched.map(i => i.category)).toContain('daemon_crash');
+  });
+
+  it('drains the rotated .1 sibling unread tail before consuming the new generation', async () => {
+    const tailPaths: string[] = [];
+    const h = harness({
+      tail: (path, cursor) => {
+        tailPaths.push(path);
+        if (path.endsWith('.1')) {
+          return { cursor: cursor!, lines: [line(0, '[FATAL] crashed right at rotation')], baselined: false, truncatedByBudget: false, rotated: false };
+        }
+        if (!cursor) return { cursor: { dev: 1, ino: 1, offset: 10 }, lines: [], baselined: true, truncatedByBudget: false, rotated: false };
+        return { cursor: { dev: 1, ino: 2, offset: 1 }, lines: [line(1, '[ERROR] new generation oddity')], baselined: false, truncatedByBudget: false, rotated: true };
+      },
+    });
+    await h.watcher.tick(); // baseline
+    await h.settle();
+    expect(tailPaths.some(p => p.endsWith('.1'))).toBe(true);
+    expect(h.dispatched.map(i => i.category)).toContain('daemon_crash');
   });
 
   it('enforces the hourly diagnosis budget by downgrading to notify', async () => {
@@ -483,5 +523,36 @@ describe('bugfix-bot daemon handler', () => {
     expect(unconfigured.started).toEqual([]);
     expect(unconfigured.dms).toHaveLength(1);
     expect(unconfigured.dms[0]!.text).toContain('未配置诊断');
+  });
+
+  it('drops queued diagnoses and skips the follow-up DM once disabled', async () => {
+    let enabled = true;
+    let releaseCapabilities: () => void = () => undefined;
+    const capGate = new Promise<void>(resolve => { releaseCapabilities = resolve; });
+    const startCount: unknown[] = [];
+    const diagDms: string[] = [];
+    const handler = new BugfixIncidentHandler({
+      selfAppId: () => 'cli_notifier',
+      readConfig: () => ({ enabled, targetBotAppId: 'cli_notifier', diagnosisBotAppId: 'cli_core', diagnosisModel: 'gpt-x' }),
+      ownerOpenId: () => 'ou_owner',
+      sendDm: async (_app, _open, _text, uuid) => { if (uuid.endsWith('-diag')) diagDms.push(uuid); },
+      invocationBackend: () => ({
+        capabilities: async () => { await capGate; return { supported: true }; },
+        start: async request => { startCount.push(request); return completed({ rootCause: 'r', confidence: 'low', evidence: 'e', action: 'none', nextStep: 'n' }); },
+        get: async () => completed(null),
+        cancel: async () => undefined,
+      }),
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    const first = incident({ id: '111111111111111111111111' });
+    const second = incident({ id: '222222222222222222222222' });
+    await handler.accept(first);
+    await handler.accept(second); // queued behind the in-flight first diagnosis
+    enabled = false; // disable while the first model call is blocked in capabilities
+    releaseCapabilities();
+    await handler.idle();
+    expect(startCount).toHaveLength(1); // the queued second item never calls the model
+    expect(diagDms).toEqual([]); // neither follow-up DM is sent after disable
   });
 });

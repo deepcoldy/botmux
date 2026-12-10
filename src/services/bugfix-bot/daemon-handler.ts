@@ -171,13 +171,33 @@ export class BugfixIncidentHandler {
     if (this.seen.length > SEEN_LIMIT) this.seen.splice(0, this.seen.length - SEEN_LIMIT);
   }
 
+  /** True while this daemon is still the enabled configured target. Re-checked
+   *  around queued diagnoses so a disable/target change stops model calls and
+   *  follow-up DMs that were enqueued earlier. */
+  private isActiveTarget(self: string): boolean {
+    const config = this.deps.readConfig();
+    return config?.enabled === true && config.targetBotAppId === self;
+  }
+
   private async drainDiagnoses(self: string, owner: string): Promise<void> {
-    for (let incident = this.diagnosisQueue[0]; incident; incident = this.diagnosisQueue[0]) {
+    while (this.diagnosisQueue.length > 0) {
+      const incident = this.diagnosisQueue[0]!;
       try {
+        // Revalidate before spending a model call: a disable/target change
+        // while queued must drop the follow-up instead of calling the model.
+        if (!this.isActiveTarget(self)) {
+          this.diagnosisQueue.shift();
+          continue;
+        }
         const config = this.deps.readConfig() ?? {};
         const outcome = config.diagnosisBotAppId && config.diagnosisModel
           ? await this.diagnose(incident, config.diagnosisBotAppId, config.diagnosisModel)
           : { diagnosis: null, note: '诊断配置已被移除，跳过。' };
+        // The model call can take ~2 min; revalidate before the follow-up DM.
+        if (!this.isActiveTarget(self)) {
+          this.diagnosisQueue.shift();
+          continue;
+        }
         await this.deps.sendDm(self, owner, formatDiagnosisMessage(incident, outcome.diagnosis, outcome.note), `bugfix-${incident.id}-diag`);
       } catch (error) {
         // Best effort by contract: the base notice was already delivered.
