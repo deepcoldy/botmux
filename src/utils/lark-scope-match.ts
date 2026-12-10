@@ -13,12 +13,17 @@
  * that direction wrong turns a real missing permission into a false ready.
  * New aliases should be added here only when an actual API/runtime path proves
  * the broad grant is accepted for the narrower operation.
+ *
+ * The table is a Map rather than a plain object: granted names come from token
+ * scope strings / upstream rows and may be inherited property names such as
+ * `__proto__` or `constructor`. Indexing a plain object would read inherited
+ * members (e.g. a function without `.includes`) and throw.
  */
-const BROAD_GRANT_SATISFIES: Readonly<Record<string, readonly string[]>> = {
-  'im:chat': ['im:chat:read'],
-};
+const BROAD_GRANT_SATISFIES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['im:chat', ['im:chat:read']],
+]);
 
 export function larkScopeSatisfies(required: string, granted: string): boolean {
   if (required === granted) return true;
-  return BROAD_GRANT_SATISFIES[granted]?.includes(required) ?? false;
+  return BROAD_GRANT_SATISFIES.get(granted)?.includes(required) ?? false;
 }

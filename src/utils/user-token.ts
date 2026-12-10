@@ -492,14 +492,20 @@ export function checkUserTokenScopes(
     const { token } = loaded;
     // Expiry timestamps alone are not enough: a hand-edited or partially
     // written file can carry a future expires_at with no credential material.
-    // resolveUserToken() then yields null, so reporting ready would make the
-    // CLI exit 0 for a token that cannot be used.
+    // resolveUserToken() then yields an empty access token, so reporting ready
+    // would make the CLI exit 0 for a token that cannot be used.
     const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
     const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
     const accessValid = hasAccessToken && isValid(token.expires_at);
-    const refreshValid = hasRefreshToken
+    const refreshMetadataValid = hasRefreshToken
       && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
-    if (!accessValid && !refreshValid) {
+    // A refresh rescues the normal refresh-only shape: the stored access token
+    // is present but past its expiry. It must NOT rescue a record whose access
+    // material is empty while expires_at claims to be valid — that is the
+    // inconsistent corruption shape where the resolver short-circuits on the
+    // future expiry and hands back an empty access token.
+    const refreshOnly = hasAccessToken && !accessValid && refreshMetadataValid;
+    if (!accessValid && !refreshOnly) {
       return { state: 'needs_login', grantedScopes: [], missingScopes: required };
     }
     const expiresAt = reportedExpiry(token.expires_at);

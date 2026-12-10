@@ -27,4 +27,14 @@ describe('larkScopeSatisfies', () => {
     expect(larkScopeSatisfies('im:message:readonly', 'im:chat')).toBe(false);
     expect(larkScopeSatisfies('docx:document:read', 'docx:document')).toBe(false);
   });
+
+  it('treats inherited object property names as plain unknown granted keys without throwing', () => {
+    // Granted names come from token scope strings / upstream rows; a corrupt or
+    // adversarial value must not read Object.prototype members.
+    for (const inherited of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+      expect(() => larkScopeSatisfies('im:chat:read', inherited)).not.toThrow();
+      expect(larkScopeSatisfies('im:chat:read', inherited)).toBe(false);
+      expect(larkScopeSatisfies(inherited, 'im:chat')).toBe(false);
+    }
+  });
 });

@@ -153,6 +153,54 @@ describe('checkUserTokenScopes (pure read-only local store check)', () => {
     });
     expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_empty_refresh', ['im:chat:read']))
       .toMatchObject({ state: 'needs_login' });
+
+    // Composite corruption: empty access_token but a valid refresh token AND a
+    // future access expires_at. The resolver short-circuits on the future
+    // expiry and hands back an empty access token, so the check must not borrow
+    // the refresh branch to report ready.
+    writeTokenFile('ou_composite_empty_access', {
+      access_token: '',
+      refresh_token: 'usable-refresh',
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      refresh_expires_at: new Date(Date.now() + 86400_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_composite_empty_access', ['im:chat:read']))
+      .toMatchObject({ state: 'needs_login', grantedScopes: [], missingScopes: ['im:chat:read'] });
+
+    // Same composite with a legacy record that has no refresh_expires_at.
+    writeTokenFile('ou_composite_no_refresh_expiry', {
+      access_token: '',
+      refresh_token: 'usable-refresh',
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_composite_no_refresh_expiry', ['im:chat:read']))
+      .toMatchObject({ state: 'needs_login' });
+  });
+
+  it('keeps the normal refresh-only shape ready when a present access token expired but refresh is valid', () => {
+    // The accepted positive path: the stored access string is present but past
+    // expiry; a valid refresh token can renew it. This must stay ready.
+    writeTokenFile('ou_refresh_only', {
+      access_token: 'old-access',
+      refresh_token: 'refresh',
+      expires_at: new Date(Date.now() - 3600_000).toISOString(),
+      refresh_expires_at: new Date(Date.now() + 86400_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_refresh_only', ['im:chat:read']))
+      .toMatchObject({ state: 'ready', grantedScopes: ['im:chat:read'], missingScopes: [] });
+
+    // Legacy refresh metadata: no refresh_expires_at but a refresh token.
+    writeTokenFile('ou_refresh_legacy', {
+      access_token: 'old-access',
+      refresh_token: 'refresh',
+      expires_at: new Date(Date.now() - 3600_000).toISOString(),
+      scope: 'im:chat:read',
+    });
+    expect(tokens.checkUserTokenScopes(testApp, 'feishu', 'ou_refresh_legacy', ['im:chat:read']))
+      .toMatchObject({ state: 'ready' });
   });
 
   it('accepts legacy broad im:chat as satisfying im:chat:read, but never the reverse or a prefix overreach', () => {
