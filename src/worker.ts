@@ -24268,6 +24268,14 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
             verifiedColdResumeFinal ? {
               flushAntigravityTrailingFinal: true,
               expectedAntigravityTrailingFinal: verifiedColdResumeFinal,
+            } : scheduledRecoveryEntries.length > 0 ? {
+              // A fully detached/offset-replayed scheduled chain already has a
+              // complete terminal record. Flush it during attach instead of
+              // waiting for a quiet viewport tick: recovery must deliver the
+              // report deterministically even under a saturated runner, and
+              // canFlush + V2 stable-output dedupe guard premature/duplicate
+              // delivery.
+              flushAntigravityTrailingFinal: true,
             } : {},
           );
           const scheduledRecoveryFromOffset = scheduledRecoveryEntries.length > 0
