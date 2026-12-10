@@ -23,6 +23,17 @@ function wireChainScope(h: ReturnType<typeof workerSubmitHarness>) {
   return scope;
 }
 
+// Poll for the condition instead of a fixed sleep so a loaded CI runner cannot
+// turn a slow first cycle into a false failure.
+async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  if (!predicate()) throw new Error('timed out waiting for chain condition');
+}
+
 describe('argv start gate → submit warning chain', () => {
   it('finalizes (no submit_unconfirmed terminal) when the gate verdict is confirmed', async () => {
     const h = workerSubmitHarness();
@@ -49,7 +60,7 @@ describe('argv start gate → submit warning chain', () => {
       { argvStartGate },
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await waitFor(() => onConfirmed.mock.calls.length > 0);
 
     expect(argvStartGate).toHaveBeenCalled();
     expect(onConfirmed).toHaveBeenCalledWith('ses_opencode_1');
@@ -63,7 +74,7 @@ describe('argv start gate → submit warning chain', () => {
 
     const argvStartGate = vi.fn(() => ({ holds: true }));
 
-    h.schedule(
+    const chainKey = h.schedule(
       'hello from argv',
       async () => false,
       'transcript',
@@ -77,11 +88,16 @@ describe('argv start gate → submit warning chain', () => {
       { argvStartGate },
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
-
-    // Held: no terminal and the chain kept polling (more than one gate call).
-    expect(scope.emitTurnTerminal).not.toHaveBeenCalled();
-    expect(argvStartGate.mock.calls.length).toBeGreaterThan(1);
+    try {
+      // Held: the chain keeps polling (more than one gate evaluation) and never
+      // emits the terminal.
+      await waitFor(() => argvStartGate.mock.calls.length > 1);
+      expect(scope.emitTurnTerminal).not.toHaveBeenCalled();
+    } finally {
+      // The hold branch re-arms indefinitely; stop it so the timer does not
+      // leak into later cases.
+      if (chainKey) h.submitFailureChains.cancel(chainKey);
+    }
   });
 
   it('the real evaluator returns confirmed + latches when the durable store records', () => {
