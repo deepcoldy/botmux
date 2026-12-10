@@ -8,13 +8,15 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initWorkerPool, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { init as initSessionStore } from '../src/services/session-store.js';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
+import { writePromptContext } from '../src/services/prompt-context-store.js';
 import {
   markTypeAheadPromptClaimed,
   noteTypeAheadDelivery,
@@ -112,5 +114,62 @@ describe('turn_input_superseded retires type-ahead projection', () => {
     noteTypeAheadDelivery(ds, turnId, 'write-1', { channel: 'adapter-write' });
     expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).not.toBe(true);
     expect(sessionWaiting(ds, 1_001)?.dispatch).toEqual({ state: 'pending', cliId: 'claude-code' });
+  });
+});
+
+describe('attempt-less supersession preserves a live numeric retry sibling', () => {
+  it.each(['high-water', 'accepted-ledger'] as const)(
+    'does not tear down turn-scoped state when a numeric retry is live (%s)',
+    async (signal) => {
+      const { worker, ds } = makeHarness();
+      const turnId = 'om_retry_same_turn';
+      const sessionId = ds.session.sessionId;
+      ds.streamCardDisplayTarget = { ...ds.streamCardDisplayTarget, turnId };
+
+      noteTypeAheadPromptTurn(ds, turnId, 'write-old');
+      markTypeAheadPromptClaimed(ds, turnId);
+      noteTypeAheadDelivery(ds, turnId, 'write-old', { channel: 'adapter-write' });
+      writePromptContext(sessionId, turnId, '同一条追问的重试', '<sender name="A" />');
+      const sidecarDir = join(config.session.dataDir, 'prompt-ctx', sessionId);
+      const turnKey = createHash('sha256').update(turnId, 'utf8').digest('hex');
+      const hasSidecar = () => readdirSync(sidecarDir).some(f => f.endsWith(`${turnKey}.json`));
+      expect(hasSidecar()).toBe(true);
+
+      // A more-specific numeric retry (dispatchAttempt 2) is still live.
+      if (signal === 'high-water') {
+        ds.turnDispatchAttemptHighWater = { turnId, dispatchAttempt: 2 };
+      } else {
+        ds.acceptedInputTurns = new Map([[
+          `${turnId}\x00${2}`,
+          { workerGeneration: ds.workerGeneration, turnId, dispatchAttempt: 2, phase: 'queue-commit' as const, at: Date.now() },
+        ]]);
+      }
+
+      worker.emit('message', { type: 'turn_input_superseded', turnId, reason: 'structured_pre_start_expired' });
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // The retry owns the shared turnId projection: nothing was wiped.
+      expect(ds.typeAheadClaimedTurnIds?.has(turnId)).toBe(true);
+      expect(ds.typeAheadDeliveryByTurnId?.get(turnId)).toEqual({ channel: 'adapter-write' });
+      expect(liveTypeAheadTurnIds(ds)).toContain(turnId);
+      expect(sessionWaiting(ds, 1_000)?.dispatch).toEqual({ state: 'steer', cliId: 'claude-code' });
+      // The unclaimed sidecar for the retry must survive.
+      expect(existsSync(sidecarDir)).toBe(true);
+      expect(hasSidecar()).toBe(true);
+    },
+  );
+
+  it('still retires when the numeric high-water belongs to a different turn', async () => {
+    const { worker, ds } = makeHarness();
+    const turnId = 'om_single_old';
+    noteTypeAheadPromptTurn(ds, turnId, 'write-1');
+    markTypeAheadPromptClaimed(ds, turnId);
+    ds.turnDispatchAttemptHighWater = { turnId: 'om_other_turn', dispatchAttempt: 3 };
+
+    worker.emit('message', { type: 'turn_input_superseded', turnId, reason: 'structured_pre_start_expired' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(ds.typeAheadClaimedTurnIds?.has(turnId)).not.toBe(true);
+    expect(liveTypeAheadTurnIds(ds) ?? []).not.toContain(turnId);
   });
 });
