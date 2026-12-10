@@ -77,6 +77,11 @@ describe('parseTtadkCodeHelpSupportsDefaultModel & detectTtadkSupportsDefaultMod
     expect(parseTtadkCodeHelpSupportsDefaultModel('  -m, --model <model>  Model ID')).toBe(false);
   });
 
+  it('does not mistake a same-prefix option such as --default-model-extra for the flag', () => {
+    expect(parseTtadkCodeHelpSupportsDefaultModel('  --default-model-extra <id>  Extra selector')).toBe(false);
+    expect(parseTtadkCodeHelpSupportsDefaultModel('  --default-model=<id>  Inline form')).toBe(true);
+  });
+
   it('caches probe results per binary and fails soft to false on error', async () => {
     const okRunner = vi.fn(async () => 'Usage: ttadk code\n  --default-model  Use default model');
     expect(await detectTtadkSupportsDefaultModel('/opt/new/ttadk', undefined, okRunner)).toBe(true);

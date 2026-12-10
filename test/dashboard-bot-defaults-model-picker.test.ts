@@ -832,6 +832,90 @@ describe('TTADK Dashboard model pickers', () => {
     expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('');
   });
 
+  it('BotAgentSection keeps a saved TTADK model when the live default arrives', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_saved_model', cliId: 'codex', agentSelectionKey: codex.id, model: 'saved-model' },
+        sessionFallback: 'codex',
+        cliState: catalog,
+        patchBot: () => undefined,
+      }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('saved-model');
+  });
+
+  it('BotAgentSection never overwrites a manually chosen placeholder-shaped value with the live default', async () => {
+    const claude = { id: 'claude-code', label: 'Claude', modelChoices: ['sonnet'] } as const;
+    const withClaude = { ...cliState, options: [claude, codex] };
+    let resolveModels!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return new Promise<Response>(resolve => { resolveModels = resolve; });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_manual_model', cliId: 'claude-code', agentSelectionKey: claude.id, model: '' },
+        sessionFallback: 'claude-code',
+        cliState: withClaude,
+        patchBot: () => undefined,
+      }));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+    // User explicitly picks/types the very same static placeholder string after
+    // the auto-fill; the late live response must not replace an explicit edit.
+    await act(async () => {
+      renderer!.root.findByType(ModelPickerField).props.onChange(cliState.ttadkModelDefault);
+    });
+    await act(async () => {
+      resolveModels(Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe(cliState.ttadkModelDefault);
+  });
+
+  it('BotOnboardingDialog keeps a manually edited TTADK model when the live default arrives', async () => {
+    let resolveModels!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return new Promise<Response>(resolve => { resolveModels = resolve; });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(codex.id);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    await act(async () => {
+      renderer!.root.findByType(ModelPickerField).props.onChange('manual-model');
+    });
+    await act(async () => {
+      resolveModels(Response.json({ models: ['gateway-default'], defaultModel: 'gateway-default', source: 'live' }));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('manual-model');
+  });
+
   it('BotOnboardingDialog offers live Codex models and hides the picker for CoCo', async () => {
     stubCatalog();
     await act(async () => {

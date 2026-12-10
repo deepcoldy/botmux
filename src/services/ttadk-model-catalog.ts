@@ -71,7 +71,9 @@ export async function detectTtadkModels(tool: string, env?: NodeJS.ProcessEnv): 
 }
 
 export function parseTtadkCodeHelpSupportsDefaultModel(stdout: string): boolean {
-  return /(?:^|[\s,])--default-model(?:\b|$)/m.test(stdout);
+  // 后向边界排除同前缀的其它选项（如 --default-model-extra）；`\b` 在字母与
+  // `-` 之间也成立，会把这种前缀选项误判成目标开关。
+  return /(?:^|[\s,])--default-model(?![\w-])/m.test(stdout);
 }
 
 const defaultModelSupportCache = new Map<string, boolean>();
