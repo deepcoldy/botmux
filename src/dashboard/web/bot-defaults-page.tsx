@@ -2,6 +2,7 @@ import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-di
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
+import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
@@ -6562,6 +6563,7 @@ interface ImprovementView {
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   runHasProposal?: boolean;
+  resultDelivery?: { blocked: number; retired: number; unconfirmed: number };
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -6904,6 +6906,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
       }
+      if (command === 'retry-result-delivery' && Array.isArray(result.body?.proposals)) setView(result.body);
       if (command === 'check' || command === 'authorize' || command === 'oauth-callback' || command === 'repair-permissions') updateAuthorization();
       if (command === 'oauth-callback') {
         setCallbackUrl('');
@@ -7363,6 +7366,17 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
+    {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultRetrying', { count: view.resultDelivery.blocked })}
+    </p>}
+    {!!view?.resultDelivery?.retired && <div className="oncall-v2-inline">
+      <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.retired })}</p>
+      <button type="button" className="btn-sm" disabled={disabled}
+        onClick={() => void action('retry-result-delivery')}>{tr('botDefaults.oncallImproveRetryResultDelivery')}</button>
+    </div>}
+    {!!view?.resultDelivery?.unconfirmed && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultUnconfirmed', { count: view.resultDelivery.unconfirmed })}
+    </p>}
     {showRunStatusCard && latestRun && (latestRun.state === 'failed' ? (
       <section className="oncall-v2-auth is-warn" data-oncall-run-status="failed" role="status">
         <div className="oncall-v2-bar">
@@ -7412,8 +7426,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
         {latestRun.coverage?.expansionDirectory && latestRun.coverage.expansionDirectory.shown < latestRun.coverage.expansionDirectory.active
           && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', latestRun.coverage.expansionDirectory)}</p>}
-        {latestRun.coverage?.chatsSkipped.some(chat => chat.reason === 'expansion_selection_unavailable')
-          && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectorySelectionFailed')}</p>}
+        {latestRun.coverage?.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+        {latestRun.coverage?.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+          {[chat.name || chat.chatId, improvementCoverageGapReason(chat.reason, ui.locale === 'en')].filter(Boolean).join(' · ')}
+        </p>)}
       </section>
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
