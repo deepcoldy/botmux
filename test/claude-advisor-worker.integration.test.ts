@@ -218,6 +218,7 @@ describe.skipIf(!claudeHarnessRunnable)('per-session Advisor through a real work
         gen = await coldRestart(h, gen, {
           cliPathOverride: join(h.root, 'claude-advisor'),
           cliVersion: '2.1.305',
+          cliSessionId: h.sessionId,
         });
         await waitForLaunchCount(launches, before + 2, 60_000);
       } else {
