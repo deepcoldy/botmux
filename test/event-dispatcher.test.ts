@@ -11552,6 +11552,20 @@ describe('issue #4963 — missing-root native topic recovery', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
+  it('a throwing recovery lookup fails open to the legacy anchor instead of dropping the event', async () => {
+    start('new-topic');
+    handlers.resolveRootlessTopicReply.mockImplementation(() => {
+      throw new Error('session store locked');
+    });
+    const event = thinEvent('om_issue_4963_thin_lookup_throw', null);
+    await expect(deliver(event)).resolves.toBeUndefined();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', anchor: event.message.message_id,
+    }));
+    expect(handlers.handleNewTopic.mock.calls[0][1].recoveredThreadRootId).toBeUndefined();
+  });
+
   it('an explicit /t on a thin event starts fresh and drops the recovered root metadata', async () => {
     start('shared');
     handlers.resolveRootlessTopicReply.mockReturnValue({ scope: 'chat', anchor: CHAT, messageRootId: ROOT });

@@ -953,10 +953,18 @@ describe('自定义回复 findPendingAskByAnchor + submitCustomReply', () => {
     setCardDispatcher(d);
     void registerAsk(makeInput({ sessionId: 'sess-duplicate-a', requestId: 'duplicate-a' }));
     void registerAsk(makeInput({ sessionId: 'sess-duplicate-b', requestId: 'duplicate-b' }));
-    await Promise.resolve();
-    await Promise.resolve();
+    // Card delivery is fire-and-forget behind several microtask hops through the
+    // async dispatcher wrapper. Wait until BOTH records actually carry the same
+    // card id, otherwise the locator sees no match and the duplicate guard is
+    // never exercised (the assertion would stay green if the guard were removed).
+    for (let i = 0; i < 50; i += 1) {
+      await Promise.resolve();
+      const ids = _allAskIds();
+      if (ids.length === 2 && ids.every(id => _getPending(id)?.cardMessageId === 'om_duplicate_card')) break;
+    }
 
     expect(d.sendCalls).toHaveLength(2);
+    expect(_allAskIds().every(id => _getPending(id)?.cardMessageId === 'om_duplicate_card')).toBe(true);
     expect(findPendingAskByCardForRootlessTopic({
       larkAppId: 'cli_app', chatId: 'oc_chat', cardMessageId: 'om_duplicate_card',
     })).toBeUndefined();

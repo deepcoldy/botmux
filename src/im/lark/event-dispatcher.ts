@@ -6469,10 +6469,23 @@ function recoverRootlessTopicRouting(
   const parentMessageId = typeof message.parent_id === 'string' && message.parent_id.length > 0
     ? message.parent_id
     : undefined;
-  const match = handlers.resolveRootlessTopicReply?.({
-    threadId: message.thread_id,
-    ...(parentMessageId ? { parentMessageId } : {}),
-  }, message.chat_id, larkAppId) ?? null;
+  let match: RootlessTopicRoute | null;
+  try {
+    match = handlers.resolveRootlessTopicReply?.({
+      threadId: message.thread_id,
+      ...(parentMessageId ? { parentMessageId } : {}),
+    }, message.chat_id, larkAppId) ?? null;
+  } catch (err) {
+    // Recovery is an enhancement over the legacy messageId anchor, never the
+    // only path. A session-store/ask lookup failure must leave routing on the
+    // legacy fallback instead of aborting the whole event (the outer handler
+    // would otherwise drop the message).
+    logger.warn(
+      `[rootless-topic:${larkAppId}] recovery lookup failed, keeping legacy routing: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
   if (!match) return null;
   routing.scope = match.scope;
   routing.anchor = match.anchor;
