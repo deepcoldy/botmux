@@ -664,12 +664,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       } catch (err) {
         const errorText = err instanceof Error ? err.message : String(err);
         if (!leaseOwned(deps.larkAppId, convergeClaim.event)) return superseded();
-        db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', {
+        const failed = db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', {
           detail: errorText,
           expectedLeaseOwner: deliveryLeaseOwner,
           expectedLeaseAttempt: convergeClaim.event.leaseAttempt,
           now: now(),
         });
+        if (!failed) return superseded();
         log('warn', `converge ${message.chatId}/${message.messageId} -> ${resolvedHomeChatId} failed: ${errorText}`);
         await deps
           .replyText(
@@ -867,14 +868,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const errorText = error instanceof Error ? error.message : String(error);
       const currentEvent = getStore().getRoutingEvent(deps.larkAppId, message.messageId);
       if (currentEvent && !leaseOwned(deps.larkAppId, currentEvent)) return superseded();
-      try { getStore().settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', {
-        detail: `post_handoff_bookkeeping_failed: ${errorText}`,
-        deliveredTicketIds: [...handoff.ticketIds],
-        expectedLeaseOwner: deliveryLeaseOwner,
-        expectedLeaseAttempt: currentEvent?.leaseAttempt,
-        now: now(),
-      }); }
-      catch { /* 原始异常优先，恢复清扫/消息重投仍可接管 */ }
+      let failedSettle: SuperAgentRoutingEvent | undefined;
+      try {
+        failedSettle = getStore().settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', {
+          detail: `post_handoff_bookkeeping_failed: ${errorText}`,
+          deliveredTicketIds: [...handoff.ticketIds],
+          expectedLeaseOwner: deliveryLeaseOwner,
+          expectedLeaseAttempt: currentEvent?.leaseAttempt,
+          now: now(),
+        });
+      } catch { /* 原始异常优先，恢复清扫/消息重投仍可接管 */ }
+      if (!failedSettle) return superseded();
       await deps.replyText(message.messageId, `⚠️ 消息已交接，但后续记账失败（${errorText}）；重试将按原回合幂等处理。`, false).catch(() => undefined);
       if (handoff.routerHomeChatId) {
         return { handled: true, outcome: 'router_converge_failed', homeChatId: handoff.routerHomeChatId, error: errorText };
@@ -1405,6 +1409,24 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     };
   }
 
+  function completeRelayDelivery(
+    ticket: SuperAgentTicket,
+    content: string,
+    globalMessageId: string,
+    workerTurnId: string | undefined,
+    nowMs: number,
+  ): void {
+    const db = getStore();
+    // 这些完成步骤均可重复执行：receipt 已提交但任一半步崩溃时，重试必须补齐，
+    // 不能因 deduplicated 提前返回而让 external 请求永久 pending。
+    if (isTicketActiveStatus(ticket.status)) {
+      db.subscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', ticket.originChatId, globalMessageId, nowMs);
+    }
+    if (workerTurnId) {
+      db.settlePendingExternalTurnsForTicket(deps.larkAppId, ticket.ticketId, content, workerTurnId, nowMs);
+    }
+  }
+
   async function executeRelayAsRouter(
     req: SuperAgentCliRequest,
     context: { workerAppId?: string; workerChatId?: string; workerThreadRoot?: string; workerTurnId?: string; workerSessionId?: string },
@@ -1439,6 +1461,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ? db.getRelayReceipt(deps.larkAppId, relaySessionId, relayTurnId)
       : undefined;
     if (priorReceipt) {
+      completeRelayDelivery(ticket, content, priorReceipt.globalMessageId, relayTurnId, ts);
       return {
         action: 'relay',
         ticket,
@@ -1497,6 +1520,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         })
       : undefined;
     if (recordedReceipt && !recordedReceipt.created) {
+      completeRelayDelivery(updated, content, recordedReceipt.receipt.globalMessageId, relayTurnId, ts);
       return {
         action: 'relay',
         ticket: updated,
@@ -1509,15 +1533,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!req.autoRelay) {
       noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
     }
-    // 闭环关键：回传消息立即登记为 anchor_msg，用户引用即走 Fast Path 0 成本直通；
-    // 同时自动结算该工单下等待中的外部渠道请求（external turns）。
-    if (isTicketActiveStatus(updated.status)) {
-      db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', updated.originChatId, globalMessageId, ts);
-    }
-    const settlingTurnId = req.workerTurnId ?? context.workerTurnId;
-    if (settlingTurnId) {
-      db.settlePendingExternalTurnsForTicket(deps.larkAppId, updated.ticketId, content, settlingTurnId, ts);
-    }
+    // 闭环关键：回传消息立即登记为 anchor_msg，并按精确 Worker turn 结算 external 请求。
+    completeRelayDelivery(updated, content, globalMessageId, relayTurnId, ts);
 
     // 双向可见性：子话题在不同群且非宿主自动兜底（Worker 自己已在子话题发过 final 正文）时，同步在子话题内镜像展示完整回传卡
     let mirrorMessageId: string | undefined;

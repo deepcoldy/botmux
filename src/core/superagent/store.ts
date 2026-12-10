@@ -1102,7 +1102,7 @@ export class SuperAgentStore {
     return this.runInTx(() => {
       const existing = this.getRoutingEvent(routerAppId, sourceMessageId);
       if (!existing) return undefined;
-      this.db
+      const result = this.db
         .prepare(`
           UPDATE sa_routing_events
           SET status = ?,
@@ -1137,6 +1137,7 @@ export class SuperAgentStore {
           opts?.expectedLeaseAttempt ?? null,
           opts?.expectedLeaseAttempt ?? null,
         );
+      if (Number(result.changes ?? 0) === 0) return undefined;
       return this.getRoutingEvent(routerAppId, sourceMessageId);
     });
   }

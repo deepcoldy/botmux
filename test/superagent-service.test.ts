@@ -2352,4 +2352,106 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       h2.service.close();
     }
   });
+
+  it('leaseOwned 通过后 settle 前失租仍返回 superseded，不发旧租约回执', async () => {
+    const h1 = setupHarness();
+    const h2 = setupHarness(undefined, h1.dataDir);
+    const originalMatches = SuperAgentStore.prototype.routingEventLeaseMatches;
+    let stolen = false;
+    const spy = vi.spyOn(SuperAgentStore.prototype, 'routingEventLeaseMatches').mockImplementation(function (
+      this: SuperAgentStore,
+      appId: string,
+      messageId: string,
+      owner: string,
+      attempt: number,
+    ) {
+      if (messageId === 'om_lease_settle_race' && !stolen) {
+        stolen = true;
+        const other = h2.rawStore();
+        try {
+          other.settleRoutingEvent(appId, messageId, 'failed', { now: 20_000 });
+          other.claimRoutingEvent({
+            routerAppId: appId, sourceChatId: 'oc_dm_user', sourceMessageId: messageId,
+            path: 'passthrough_tag', ticketId: 'T-1', leaseOwner: 'daemon_B', now: 20_001,
+          });
+        } finally {
+          other.close();
+        }
+        return true;
+      }
+      return originalMatches.call(this, appId, messageId, owner, attempt);
+    });
+    try {
+      await h1.service.handleCli(
+        { action: 'route', isNew: true, title: 'settle 前失租', brief: 'CAS 必须检查 changes' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' },
+      );
+      const oldOutcome = await h1.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_lease_settle_race',
+        text: '#T-1 在 settle 前失租', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(stolen).toBe(true);
+      expect(oldOutcome).toMatchObject({ handled: true, outcome: 'superseded' });
+      await h2.service.recoverStale({ startup: true });
+      const receipts = [...h1.repliedTexts, ...h2.repliedTexts]
+        .filter(item => item.targetMessageId === 'om_lease_settle_race').length;
+      expect(receipts).toBe(1);
+    } finally {
+      spy.mockRestore();
+      h1.service.close();
+      h2.service.close();
+    }
+  });
+
+  it('relay receipt 提交后崩溃，重试先补齐 external 结算再返回去重结果', async () => {
+    const h1 = setupHarness();
+    const dataDir = h1.dataDir;
+    let threadRoot = '';
+    const originalSettle = SuperAgentStore.prototype.settlePendingExternalTurnsForTicket;
+    const spy = vi.spyOn(SuperAgentStore.prototype, 'settlePendingExternalTurnsForTicket').mockImplementation(function (
+      this: SuperAgentStore,
+      appId: string,
+      ticketId: string,
+      replyText: string,
+      workerTurnId: string,
+      nowMs?: number,
+    ) {
+      if (workerTurnId === 'sa-init:T-1:10000') throw new Error('crash_after_receipt_commit');
+      return originalSettle.call(this, appId, ticketId, replyText, workerTurnId, nowMs);
+    });
+    try {
+      await h1.service.handleExternalInbound({ requestId: 'req_receipt_crash', externalChatId: 'ec', externalThreadId: 'et', text: '先发起外部问题' });
+      const routed = await h1.service.handleCli(
+        { action: 'route', isNew: true, title: 'receipt 半步', brief: '补结算', externalChatId: 'ec', externalRefId: 'et', externalRequestId: 'req_receipt_crash' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      threadRoot = String(routed.threadRoot);
+      await expect(h1.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: '已经回传的答案', workerTurnId: 'sa-init:T-1:10000' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: 'sa-init:T-1:10000' },
+      )).rejects.toThrow('crash_after_receipt_commit');
+      spy.mockRestore();
+    } finally {
+      spy.mockRestore();
+      h1.service.close();
+    }
+
+    const h2 = setupHarness(undefined, dataDir);
+    try {
+      const result = await h2.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId: 'sa-init:T-1:10000', outcome: 'delivered', finalText: '已经回传的答案',
+      });
+      expect(result).toMatchObject({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h2.sentCards).toHaveLength(0);
+      const store = h2.rawStore();
+      try {
+        expect(store.getExternalTurn('cli_router', 'req_receipt_crash')).toMatchObject({ status: 'completed', replyText: '已经回传的答案' });
+      } finally {
+        store.close();
+      }
+    } finally {
+      h2.service.close();
+    }
+  });
 });
