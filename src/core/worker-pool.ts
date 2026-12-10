@@ -29272,7 +29272,10 @@ function setupWorkerHandlers(
       });
     },
     acknowledge: key => worker.send({ type: 'cli_launch_notice_ack', key }),
-    log: line => logger.warn(`[${t}] ${line}`),
+    // Resolution/report traces are informational; only onAttention (above) is
+    // a real user-visible warning. A supported launch used to log at WARN and
+    // look like the upgrade notice itself in CI.
+    log: line => logger.info(`[${t}] ${line}`),
   };
   const flushVisibleCliLaunchNotices = (turnId: string, dispatchAttempt?: number): void => {
     if (managedAuxUiSuppressed(turnId, dispatchAttempt)) return;

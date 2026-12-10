@@ -291,13 +291,20 @@ export function resolveCliLaunchNoticeForSupportedLaunch(input: {
     ...(resolution.workerGeneration !== undefined ? { workerGeneration: resolution.workerGeneration } : {}),
     ...(resolution.launchEpoch !== undefined ? { launchEpoch: resolution.launchEpoch } : {}),
   });
-  hooks.log(`CLI launch option ${group} supported by ${resolution.version}; pending notices settled`);
   const keys = new Set<string>();
   for (const [key, pending] of ds.cliLaunchNoticePending ?? []) {
     if (groupOf(pending) === group) keys.add(key);
   }
   for (const key of resolution.pendingKeys) {
     if (key.startsWith(`${group}\0`)) keys.add(key);
+  }
+  // A supported launch is normal (the common case: the installed CLI is new
+  // enough). Log it at info level; only say "settled" when an actual stale
+  // pending notice was superseded, so the line never reads as a warning/failure.
+  if (keys.size > 0) {
+    hooks.log(`CLI launch option ${group} supported by ${resolution.version}; ${keys.size} pending notice(s) settled`);
+  } else {
+    hooks.log(`CLI launch option ${group} supported by ${resolution.version}; no pending notices`);
   }
   for (const key of keys) supersede(ds, key, hooks, 'a known-supported launch resolved this option');
 }
