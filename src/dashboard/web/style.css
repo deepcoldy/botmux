@@ -39315,6 +39315,9 @@ dialog.workspace-agents-dialog.is-fullscreen {
 .sa-sub-section h3 { margin: 0 0 8px; font-size: 14px; }
 .sa-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .sa-table th, .sa-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, #e5e7eb); }
+@media (max-width: 900px) {
+  .sa-table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+}
 .sa-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; }
 .sa-sub-form { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .sa-sub-form select, .sa-sub-form input { padding: 5px 8px; border-radius: 8px; border: 1px solid var(--border, #d1d5db); background: transparent; color: inherit; font-size: 12px; }

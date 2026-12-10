@@ -79,6 +79,20 @@ describe('resolveSessionContext()', () => {
     expect(() => findAuthenticatedAncestorSessionContext(dir, process.pid)).toThrow();
   });
 
+  it('preserves the validated execution identity turn on an authenticated marker', () => {
+    const procStart = readProcessStartIdentity(process.pid);
+    expect(procStart).toBeTruthy();
+    const marker = {
+      sessionId: 'env-sid', turnId: 'om_envelope',
+      identityTurnId: 'schedule:deadbeef:12345678-1234-1234-1234-123456789abc', procStart,
+    };
+    writeMarker(process.pid, JSON.stringify(marker));
+    expect(findAuthenticatedAncestorSessionContext(dir, process.pid)).toMatchObject(marker);
+
+    writeMarker(process.pid, JSON.stringify({ ...marker, identityTurnId: 'om_bad\ninjection' }));
+    expect(findAuthenticatedAncestorSessionContext(dir, process.pid)).not.toHaveProperty('identityTurnId');
+  });
+
   it.each([0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1])(
     'ignores an invalid marker dispatchAttempt (%s)',
     (dispatchAttempt) => {

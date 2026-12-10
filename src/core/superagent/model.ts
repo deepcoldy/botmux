@@ -315,13 +315,22 @@ export function isGlobalRouterSurface(
   config: SuperAgentConfig | undefined,
   chatId: string | undefined,
   chatType: 'group' | 'p2p' | undefined,
-  opts?: { isOwner?: boolean },
+  opts?: { isOwner?: boolean; /**
+   * 私聊是否对任意人开放（bot 开了 p2pOpen，或未配白名单的 open 模式）。
+   * 此时私聊发送者未必是 Owner，必须叠加 isOwner 闸，与 all_chats 外部群同口径。
+   */ dmOpen?: boolean },
 ): boolean {
   if (config?.enabled !== true) return false;
   if (chatId && Array.isArray(config.excludedChatIds) && config.excludedChatIds.includes(chatId)) {
     return false;
   }
-  if (chatType === 'p2p') return config.includeDm !== false;
+  if (chatType === 'p2p') {
+    if (config.includeDm === false) return false;
+    // 默认白名单 bot 的私聊只可能来自 allowedUsers/授权者；一旦私聊对所有人开放
+    // （p2pOpen / 无白名单 open），就必须确认是已认证 Owner/管理员。
+    if (opts?.dmOpen === true) return opts?.isOwner === true;
+    return true;
+  }
   if (!chatId) return false;
   if (Array.isArray(config.globalChatIds) && config.globalChatIds.includes(chatId)) {
     return true;

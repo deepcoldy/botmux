@@ -11605,7 +11605,9 @@ function SessionModeSection(props: {
           ...(props.bot.superAgent ?? {}),
           enabled: true,
           routerSessionMode: props.bot.superAgent?.routerSessionMode ?? 'unified',
-          globalScope: props.bot.superAgent?.globalScope ?? 'all_chats',
+          // 与服务端归一化、完整配置表单一致，默认最小范围 allowlist；
+          // all_chats 是显式放宽，必须由用户在高级表单里主动选择。
+          globalScope: props.bot.superAgent?.globalScope ?? 'allowlist',
           includeDm: props.bot.superAgent?.includeDm !== false,
         }
       : null;

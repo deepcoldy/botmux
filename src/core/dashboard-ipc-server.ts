@@ -847,7 +847,7 @@ import {
   sameVerifiedBotActorOwner,
   type VerifiedBotActorOwner,
 } from './bot-actor-owner-actor.js';
-import { pickTurnReplyTarget } from './reply-target.js';
+import { pickTurnReplyTarget, registryCrossChatHumanSender } from './reply-target.js';
 import { isExternalTriggerTurn, isExternallySubmittedTriggerSource } from './turn-origin.js';
 import { resolveDispatchUser } from './dispatch-user-delegation.js';
 import {
@@ -2069,6 +2069,23 @@ async function handleManagedOriginAttestation(
   // The confined caller's own row, located by the live tuple just verified.
   // Dropped (never sent malformed) when a legacy row does not fit the shape.
   const live = ds.session;
+  // A cross-chat followed turn deliberately has no generic caller: publishing
+  // one would widen schedule/credential consumers to a person who spoke in a
+  // different chat. bots invite alone opts into the registry proof of the
+  // EXECUTION identity turn (identityTurnId ?? turnId), never a newer envelope
+  // that merely overtook a callerless schedule/trigger while preserving its
+  // principal. Its operator verdict uses the SAME live bot allowlist.
+  const crossChatHuman = origin.callerOpenId === undefined
+    ? registryCrossChatHumanSender(live, origin.identityTurnId ?? liveTurnId)
+    : undefined;
+  const botsInviteCrossChat = crossChatHuman ? {
+    callerOpenId: crossChatHuman.senderOpenId,
+    crossChatOrigin: crossChatHuman.crossChatOrigin,
+    operator: authorizeScheduleOperator({
+      ...scheduleCaller,
+      callerOpenId: crossChatHuman.senderOpenId,
+    }),
+  } : undefined;
   const turnRootMessageId = live.scope === 'chat'
     ? pickTurnReplyTarget(live, liveTurnId)?.rootMessageId
     : undefined;
@@ -2096,6 +2113,7 @@ async function handleManagedOriginAttestation(
         turnId: liveTurnId,
         scheduleCreator,
         scheduleOperator,
+        ...(botsInviteCrossChat ? { botsInviteCrossChat } : {}),
         ...(origin.callerOpenId ? { callerOpenId: origin.callerOpenId } : {}),
         larkAppId: ds.larkAppId,
         allowArbitraryMention: scheduleBot?.config.allowArbitraryMention === true,

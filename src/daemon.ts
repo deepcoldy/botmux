@@ -752,6 +752,7 @@ import {
   createSuperAgentService,
   type SuperAgentService,
 } from './core/superagent/service.js';
+import { botHasConfiguredAllowlist } from './core/bot-allowlist.js';
 import { createChatWithUuid, transferChatOwner } from './services/groups-store.js';
 
 let activeSuperAgentService: SuperAgentService | null = null;
@@ -797,19 +798,29 @@ async function tryDispatchSuperAgentInbound(
         }
       : undefined;
 
-  const result = await activeSuperAgentService.tryHandleInbound({
-    routerAppId: input.larkAppId,
-    chatId: input.chatId,
-    chatType: input.chatType,
-    routingScope: input.scope,
-    messageId: input.messageId,
-    ...(input.rootId ? { rootId: input.rootId } : {}),
-    ...(input.parentId ? { parentId: input.parentId } : {}),
-    text: input.text,
-    ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
-    ...(resolveAttachments ? { resolveAttachments } : {}),
-    isSlashCommand: false,
-  });
+  // 斜杠形状的文本（含 classifySlash 判为 forward/未知、需透传给 CLI 的命令）绝不进
+  // Super-Agent 分流，避免被汇聚/直通劫持；注册的 daemon 命令在调用本钩子前已处理并 return。
+  const looksLikeSlashCommand = /^\s*\//.test(input.text ?? '');
+  let result: Awaited<ReturnType<NonNullable<typeof activeSuperAgentService>['tryHandleInbound']>>;
+  try {
+    result = await activeSuperAgentService.tryHandleInbound({
+      routerAppId: input.larkAppId,
+      chatId: input.chatId,
+      chatType: input.chatType,
+      routingScope: input.scope,
+      messageId: input.messageId,
+      ...(input.rootId ? { rootId: input.rootId } : {}),
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      text: input.text,
+      ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+      ...(resolveAttachments ? { resolveAttachments } : {}),
+      isSlashCommand: looksLikeSlashCommand,
+    });
+  } catch (err) {
+    // Super-Agent 存储/编排异常不得拖垮普通会话管线：记录后按「未接管」回落原路径。
+    logger.warn(`[superagent] inbound dispatch failed for ${input.messageId} on ${input.larkAppId}, falling back to normal pipeline: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
   if (!result.handled) return false;
   markIngressAdmitted(ctx);
   return true;
@@ -43625,6 +43636,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     dataDir: config.session.dataDir,
     getConfig: () => getBot(cfg.larkAppId).config.superAgent,
     isOwnerOpenId: openId => !!openId && getDashboardAdminOpenIds(cfg.larkAppId).includes(openId),
+    // 私聊对任意人开放（p2pOpen 或未配白名单的 open 模式）时，Super-Agent 的 DM 面
+    // 与管理 CLI 必须再叠加 Owner 闸，防止非 Owner 私聊看到/操作全局工单。
+    isDmOpenToEveryone: () => {
+      const bot = getBot(cfg.larkAppId);
+      return bot.config.p2pOpen === true || !botHasConfiguredAllowlist(bot);
+    },
     sendText: (chatId, text, uuid) => sendMessage(cfg.larkAppId, chatId, text, 'text', uuid),
     sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
     getBrand: () => getBotBrand(cfg.larkAppId),

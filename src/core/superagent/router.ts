@@ -45,6 +45,8 @@ export interface SuperAgentInboundMessage {
   senderName?: string;
   /** 发送者是否为本 Bot 的权威 Owner/Admin（`globalScope === 'all_chats'` 外部群安全闸）。 */
   senderIsOwner?: boolean;
+  /** 私聊是否对任意人开放（p2pOpen / 无白名单 open）；为 true 时 DM 面叠加 Owner 闸。 */
+  dmOpen?: boolean;
   isSlashCommand: boolean;
   /** 已经由 Super-Agent 转发/合成的内部回合标记，防止重入死循环。 */
   isSuperAgentSynthetic?: boolean;
@@ -127,6 +129,7 @@ export function decideSuperAgentInboundRoute(input: {
 
   const onGlobalSurface = isGlobalRouterSurface(config, message.chatId, message.chatType, {
     isOwner: message.senderIsOwner === true,
+    dmOpen: message.dmOpen === true,
   });
 
   // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效，避免干扰普通子群讨论）

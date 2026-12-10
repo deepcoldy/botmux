@@ -73,11 +73,16 @@ describe('superagent model & config normalization', () => {
 
   it('isGlobalRouterSurface 准确区分 DM、白名单群、all_chats 外部群 Owner 闸与 excludedChatIds', () => {
     const cfg = { enabled: true, globalScope: 'allowlist' as const, includeDm: true, globalChatIds: ['oc_global'] };
+    // 默认白名单 bot 的私聊只可能来自授权者，按 Owner 入口处理。
     expect(isGlobalRouterSurface(cfg, 'oc_dm_1', 'p2p')).toBe(true);
     expect(isGlobalRouterSurface(cfg, 'oc_global', 'group')).toBe(true);
     expect(isGlobalRouterSurface(cfg, 'oc_other_group', 'group', { isOwner: true })).toBe(false);
     expect(isGlobalRouterSurface({ enabled: true, includeDm: false, globalChatIds: ['oc_global'] }, 'oc_dm_1', 'p2p')).toBe(false);
     expect(isGlobalRouterSurface(undefined, 'oc_dm_1', 'p2p')).toBe(false);
+    // p2pOpen / 无白名单 open 模式把私聊开放给任意人：必须叠加 Owner 闸（fail-closed）。
+    expect(isGlobalRouterSurface(cfg, 'oc_stranger_dm', 'p2p', { dmOpen: true, isOwner: true })).toBe(true);
+    expect(isGlobalRouterSurface(cfg, 'oc_stranger_dm', 'p2p', { dmOpen: true, isOwner: false })).toBe(false);
+    expect(isGlobalRouterSurface(cfg, 'oc_stranger_dm', 'p2p', { dmOpen: true })).toBe(false);
 
     const allChatsCfg = {
       enabled: true,
