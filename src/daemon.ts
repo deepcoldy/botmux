@@ -30676,8 +30676,11 @@ function noteInboundStopBeforeAdmission(
     const senderOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
     const senderUnionId = data?.sender?.sender_id?.union_id as string | undefined;
     const isBotSenderType = parsed.senderType === 'app' || parsed.senderType === 'bot';
-    const isForeignBot = isBotSenderType
-      || (!!senderOpenId && isKnownPeerBot(config.session.dataDir, ctx.larkAppId, senderOpenId));
+    // Mirror the canonical thread gate: the bot's own open_id is never a
+    // foreign peer bot even if a malformed event stamps it as a bot sender.
+    const selfBotOpenId = getBot(ctx.larkAppId).botOpenId;
+    const isForeignBot = !!senderOpenId && senderOpenId !== selfBotOpenId
+      && (isBotSenderType || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, senderOpenId));
     const teamTrustUnionId = (isBotSenderType || isForeignBot) ? senderUnionId : undefined;
     const teamTrustAppId = isBotSenderType ? (data?.sender?.sender_id?.app_id as string | undefined) : undefined;
     const effectiveChatId = ds.chatId ?? ctx.chatId ?? data?.message?.chat_id;
