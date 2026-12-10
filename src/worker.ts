@@ -265,6 +265,8 @@ import {
 } from './core/session-marker.js';
 import { readAttestedProcessStartIdentity } from './utils/process-identity.js';
 import { hostAuthorityPaths } from './services/project-authority-paths.js';
+
+import { PROC_STAT_STARTTIME_INDEX, procStatFieldsAfterComm } from './utils/proc-stat.js';
 import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity, type CodexAppEngineIdentity } from './services/codex-app-engine-identity.js';
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
 import { assertWorkingDirStaysInRoleLibrary, roleLibraryRoot, roleLibrarySubtree } from './core/role-library.js';
@@ -1168,6 +1170,7 @@ import {
   shouldRearmBusyProbeAfterSettleAbort,
   type PromptReadySkipReason,
 } from './utils/busy-ready-deferral.js';
+import type { WorkerWatchdogEvidence } from './core/worker-watchdog.js';
 import {
   ClaudeTranscriptTurnEnd,
   claudeTranscriptLatestTurnState,
@@ -11287,6 +11290,7 @@ let captureIdentityAnnounced = false;
  *  Keep it out of STOP target selection until the capture tuple really rotates. */
 let stopResidualCaptureIdentity: { turnId: string; dispatchAttempt?: number } | undefined;
 
+let watchdogCapture: { generation: number; revision: number; outputSequence: number } | undefined;
 /** The ONLY writer of the screenshot capture identity. Called at real CLI
  * write/activation points (IM/HTTP flush, raw input, adopt, opening argv,
  * queued-turn promotion and PID-marker restoration) and on CLI exit/kill.
@@ -11326,6 +11330,9 @@ function setCaptureIdentity(
     return;
   }
   captureIdentityAnnounced = true;
+  watchdogCapture = watchdogLocalHermes() && turnId !== undefined
+    ? { generation: cliSpawnGeneration, revision: captureRevision, outputSequence: ptyOutputGeneration.snapshot() }
+    : undefined;
   send({
     type: 'capture_identity',
     revision: captureRevision,
@@ -14163,7 +14170,10 @@ function restoreQueuedTurnsFromMarkerDisk(markerPath: string): void {
  */
 function bindCliPidMarker(markerPath: string, pid: number): void {
   cliPidMarker = markerPath;
-  let previousLiveTurn: { turnId: string; dispatchAttempt?: number } | undefined;
+  if (watchdogLocalHermes() && process.platform === 'linux') {
+    const birth = readProcessStartIdentity(pid);
+    watchdogCli = birth ? { pid, birth, generation: cliSpawnGeneration, backend } : undefined;
+  }
   if (sessionId && existsSync(markerPath)) {
     try {
       withPidMarkerLock(markerPath, () => {
@@ -27756,6 +27766,13 @@ function hermesBridgeAttach(mode: 'baseline-existing' | 'fresh-empty'): void {
   codexBridgeStartTimer();
 }
 
+// Shadow observer: preserve only same-generation attribution, not transcript text.
+let watchdogBridgeSequence = 0;
+let watchdogNativeTerminal: {
+  generation: number; revision: number; nativeSession: string; turnId: string;
+  dispatchAttempt?: number;
+} | undefined;
+
 function hermesBridgeIngest(): void {
   if (!hermesBridgeBaselineDone) return;
   const result = drainHermesStateDb(hermesBridgeOffset, currentHermesBridgeDbPath());
@@ -27780,7 +27797,19 @@ function hermesBridgeIngest(): void {
   if (filtered.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
   // Raw text alone owns source binding above; restored markers are match data,
   // never authority to rebind this worker to another native session.
+  const before = codexBridgeQueue.peek()[0];
+  const beforeFinal = before?.finalText;
   codexBridgeQueue.ingest(restoreFilteredHermesUserEvents(filtered.events, currentHermesBridgeDbPath()));
+  if (filtered.events.length > 0) watchdogBridgeSequence++;
+  const head = codexBridgeQueue.peek()[0];
+  if (head?.started && head === before && beforeFinal === undefined && !head.restoredFromJournal && !head.isLocal
+    && head.turnId === currentBotmuxTurnId && head.dispatchAttempt === currentBotmuxDispatchAttempt
+    && head.finalText !== undefined && (head.terminalStatus === undefined || head.terminalStatus === 'completed')
+    && head.sourceSessionId && head.sourceSessionId === hermesBridgeSourceSessionId
+    && filtered.events.some(event => event.kind === 'assistant_final' && event.sourceSessionId === head.sourceSessionId)) {
+    watchdogNativeTerminal = { generation: cliSpawnGeneration, revision: captureRevision,
+      nativeSession: head.sourceSessionId, turnId: head.turnId, dispatchAttempt: head.dispatchAttempt };
+  }
   pruneExpiredStructuredHeadsAndEmit('Hermes ingest');
   if (filtered.events.some(event => event.kind === 'assistant_final')) {
     idleDetector?.fireIdle();
@@ -41649,6 +41678,9 @@ function handlePiSubmitReadyMarker(event: { id?: string }): void {
 }
 
 function onPtyData(data: string, isLiveStream = true): void {
+  // A catch-up screen can paint a retained prompt in the current renderer.
+  // It cannot prove a new composer for the currently captured turn.
+  if (!isLiveStream && data.length > 0) watchdogCapture = undefined;
   if (!programStatusStream) {
     // Program Status parsing is off for this launch. A dedicated framer may
     // still recognize the transient submit-ready marker, but it deliberately
@@ -41945,6 +41977,7 @@ function handlePtyDataChunk(data: string): void {
  * and workflow history while still failing to express a reset.
  */
 async function onBackendScreenResync(snapshot: string): Promise<void> {
+  watchdogCapture = undefined;
   const revision = ++backendScreenRevision;
   if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -46319,7 +46352,10 @@ async function flushPending(): Promise<void> {
     if (pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0) return;
   }
   if (!isPromptReady && pendingMessages.length === 0) return;
-  if (!isPromptReady && !typeAheadAllowed) return;
+  if (!isPromptReady && !typeAheadAllowed) {
+    noteWatchdogBusyHead();
+    return;
+  }
   // While an unconfirmed startup command holds the queue, bail BEFORE
   // `beginCliWriteCycle()` so we do not revoke `isPromptReady` or reset
   // `idleDetector`'s OSC 7501 authority on every idle/poll re-kick without
@@ -49581,6 +49617,7 @@ function sendToPty(
     }
     flushPending();  // fire-and-forget async; no-op if already flushing
   } else {
+    if (!supportsTypeAhead) noteWatchdogBusyHead();
     if (!mergedQueued) log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
     if (typeof shouldArmArgvFirstTurnTypeAheadRecheck === 'function'
       && typeof armFirstWriteLivenessRecheck === 'function'
@@ -49605,6 +49642,99 @@ function sendToPty(
   // page: no drain looks at the hold until that write returns.
   if (traexQuestionDraftWaiting && hookReviewInputHold) notifyHookReviewInputHold();
   return true;
+}
+
+// The ordinary serial Hermes queue has a known busy hold. Other adapters,
+// adopted panes and independently owned queues are not inferred from depth.
+const watchdogBusyHeads = new WeakMap<PendingCliInput, { at: number; seq: number; generation: number; revision: number }>();
+let watchdogCli: { pid: number; birth: string; generation: number; backend: SessionBackend | null } | undefined;
+let watchdogHeadSequence = 0;
+
+function watchdogLocalHermes(): boolean {
+  return lastInitConfig?.cliId === 'hermes' && !lastInitConfig.adoptMode
+    && lastInitConfig.cliRuntime?.source !== 'configured' && !lastInitConfig.existingAppServerEndpoint
+    // Managed tmux also has a live renderer; isPipeMode is true for its backend.
+    && (effectiveBackendType === 'pty' || effectiveBackendType === 'tmux');
+}
+
+function watchdogWorkerHold(): boolean {
+  return closeRequested || cliRestartInProgress || awaitingFirstPrompt || !initPromptMaterialized
+    || !idleDetector || idleDetector.isStartupPending() || reattachOpenTurnGate
+    || idleDetector.programStatusBlock() !== null || idleDetector.programStatusHeldWorking()
+    || tuiPromptBlocking || backgroundWaitTasks > 0 || isFlushing || !backend
+    || initialInputOwnershipPending || isSettlingFirstFlush || awaitingPostSessionStartPromptEvidence
+    || readyGate.shouldHold() || nativeSessionForkPending() || durableTurnInFlight
+    || !!ambiguousSubmissionRecoveryHold || !!inputDeliveryQuarantine || !!postTerminalInputFence
+    || commandLineWritesPending > 0 || injectionFlushing || pendingInjections.length > 0
+    || pendingRawInputs.length > 0 || sessionRenameInFlight() || pendingSessionRename !== null
+    || remoteRunnerRecoveredTurnInFlight || rpcLifecycleFailClosedOwners.size > 0;
+}
+
+function noteWatchdogBusyHead(): void {
+  if (!watchdogLocalHermes() || isPromptReady || watchdogWorkerHold()) return;
+  const head = pendingMessages[0];
+  if (!head || !isUnsentInputReplayable(head) || head.queueAfterActiveTurn) return;
+  const prior = watchdogBusyHeads.get(head);
+  if (!prior || prior.generation !== cliSpawnGeneration || prior.revision !== captureRevision) {
+    watchdogBusyHeads.set(head, { at: performance.now(), seq: ++watchdogHeadSequence,
+      generation: cliSpawnGeneration, revision: captureRevision });
+  }
+}
+
+function readLocalWorkerWatchdogEvidence(): WorkerWatchdogEvidence | undefined {
+  if (!watchdogLocalHermes() || !backend || !currentBotmuxTurnId) return;
+  const terminal = watchdogNativeTerminal;
+  const ended = !!terminal && terminal.generation === cliSpawnGeneration && terminal.revision === captureRevision
+    && terminal.turnId === currentBotmuxTurnId && terminal.dispatchAttempt === currentBotmuxDispatchAttempt
+    && terminal.nativeSession === hermesBridgeSourceSessionId;
+  const head = codexBridgeQueue.peek()[0];
+  const open = !!head?.started && !head.restoredFromJournal && !head.isLocal
+    && head.turnId === currentBotmuxTurnId && head.dispatchAttempt === currentBotmuxDispatchAttempt
+    && head.finalText === undefined && !!head.sourceSessionId && head.sourceSessionId === hermesBridgeSourceSessionId;
+  const hold = watchdogWorkerHold();
+  const queued = pendingMessages[0] && watchdogBusyHeads.get(pendingMessages[0]);
+  const busyHead = !hold && !isPromptReady && queued?.generation === cliSpawnGeneration
+    && queued.revision === captureRevision;
+  const cli = watchdogCli;
+  let cliAlive: boolean | undefined;
+  if (cli?.generation === cliSpawnGeneration && cli.backend === backend) {
+    try {
+      // Use one local stat read: separate start/state reads can span a PID
+      // recycling (or read failure). The backend PID getter can invoke tmux.
+      const fields = procStatFieldsAfterComm(readFileSync(`/proc/${cli.pid}/stat`, 'utf8'));
+      const state = fields?.[0];
+      const birth = fields?.[PROC_STAT_STARTTIME_INDEX];
+      if (state && /^[RSDTtZXxKWPIN]$/.test(state) && birth && /^\d+$/.test(birth)) {
+        cliAlive = birth === cli.birth && state !== 'Z' && state !== 'X' && state !== 'x';
+      }
+    } catch { /* Missing or unreadable is not proof of death or liveness. */ }
+  }
+  const outputSequence = ptyOutputGeneration.snapshot();
+  // A retained screen or an empty renderer is not current prompt evidence.
+  // Require output after the exact input boundary. The prompt can redraw
+  // before the SQLite poll picks up the terminal, so don't time it from that
+  // poll. Read the real cursor line without changing the renderer/readiness.
+  const b = renderer?.xterm.buffer.active;
+  const line = b?.getLine(b.baseY + b.cursorY)?.translateToString(true);
+  const capture = watchdogCapture;
+  const composer = ended && capture?.generation === cliSpawnGeneration && capture.revision === captureRevision
+    && outputSequence > capture.outputSequence && idleDetector?.isIdleNow() && typeof line === 'string' && /^\s*❯\s*$/.test(line)
+    ? 'ready' : 'unknown';
+  return { cliGeneration: cliSpawnGeneration, captureRevision, turnId: currentBotmuxTurnId,
+    dispatchAttempt: currentBotmuxDispatchAttempt, started: ended || open,
+    readyAfterStartup: promptReadyEdges > promptReadyEdgesAtFreshCliStart && !awaitingFirstPrompt,
+    queueDepth: pendingMessages.length,
+    queueGate: busyHead ? 'busy' : hold || isPromptReady || pendingMessages.length === 0 ? 'other' : 'unknown',
+    ...(busyHead && queued ? { eligibleAgeMs: Math.max(0, performance.now() - queued.at), headSequence: queued.seq } : {}),
+    turn: ended ? 'ended' : open ? 'open' : 'unknown', composer,
+    wait: hold ? 'waiting' : ended ? 'clear' : 'unknown',
+    cliAlive,
+    ...(ptyOutputSeenThisSpawn && renderer ? { pty: { source: 'pty', epoch: backendScreenRevision, sequence: outputSequence } } : {}),
+    // The bridge cursor observes only the supported transcript projection. It
+    // cannot certify zero state writes, zero API calls, or the absence of a tool
+    // running in a shared gateway. Unavailable domains remain unpopulated.
+    outputSequence, bridgeSequence: watchdogBridgeSequence, capabilityVersion: 1,
+  };
 }
 
 // ─── Screen Update Timer ─────────────────────────────────────────────────────
@@ -68754,6 +68884,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         unavailableReason: msg.unavailableReason,
         ...(msg.readContextKey !== undefined ? { readContextKey: msg.readContextKey } : {}),
       });
+    case 'worker_watchdog_probe': {
+      if (!Number.isSafeInteger(msg.sequence) || msg.sequence < 0) break;
+      let evidence: WorkerWatchdogEvidence | undefined;
+      try { evidence = readLocalWorkerWatchdogEvidence(); } catch { /* Unavailable observation. */ }
+      send({ type: 'worker_watchdog_sample', sequence: msg.sequence, evidence });
       break;
     }
     case 'protected_mcp_secret_channel_result': {

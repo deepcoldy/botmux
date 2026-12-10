@@ -3154,6 +3154,7 @@ type DaemonToWorkerBase =
   | { type: 'traex_model_pool_prune_result'; requestId: string; result: import('./services/traex-model-pool-prune.js').TraexModelPoolPruneResult }
   | { type: 'traex_model_load_result'; requestId: string; snapshot: import('./services/traex-model-load-cache.js').SerializedTraexModelLoadSnapshot | null; source?: import('./services/traex-model-load-cache.js').TraexModelLoadSource; unavailableReason?: string; readContextKey?: string }
   | { type: 'plugin_result_delivery_check'; requestId: string; deliveryRequestId: string }
+  | { type: 'worker_watchdog_probe'; sequence: number }
   | { type: 'plugin_result_delivery_result'; requestId: string; ok: boolean; messageIds?: string[]; error?: string }
   | { type: 'link_ref_register_result'; requestId: string; ok: boolean; companion?: string; stats?: Partial<import('./services/link-ref-types.js').LinkRefExtractionStats>; error?: string }
   | { type: 'link_ref_resolve_result'; requestId: string; ok: boolean; payload?: import('./services/link-ref-resolver.js').ResolvedOutboundLinkRefs; error?: string }
