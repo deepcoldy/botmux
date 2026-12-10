@@ -15,6 +15,7 @@ import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.j
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
+  flushExecutionCapacityTerminals, type ExecutionCapacityState,
   markExecutionCapacitySpawn, failExecutionCapacityStart, observeExecutionCapacityInput,
   settleExecutionCapacityTurn, observeExecutionCapacityScreen, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
@@ -23641,7 +23642,6 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
 
 /** Enable dequeue only after restore has reconciled backing processes. */
 export function resumeExecutionCapacityQueue(): void {
-  executionCapacityRecoveryReady = true;
   const appId = callbacks?.larkAppId ?? executionCapacityDriverReceiver();
   const records = appId ? sessionStore.readExecutionCapacityState(appId)?.records : undefined;
   for (const ds of activeSessionsRegistry?.values() ?? []) {
@@ -23653,21 +23653,39 @@ export function resumeExecutionCapacityQueue(): void {
       }
     }
   }
-  drainExecutionCapacityQueue();
+  // Publish readiness only after all restored owners can be resolved. A ledger
+  // read failure above must leave startup fail-closed. Initial drain can fail
+  // after reservations commit: ordinary ticks only select waiting requests,
+  // so they cannot recover that prefix. Let boot recovery reconcile it instead
+  // of claiming startup succeeded with a permanently reserved request.
+  const wasReady = executionCapacityRecoveryReady;
+  executionCapacityRecoveryReady = true;
+  try { drainExecutionCapacityQueue(); }
+  catch (error) {
+    executionCapacityRecoveryReady = false;
+    throw error;
+  }
+  if (!wasReady) logger.info(`[capacity] Recovery complete; queue dispatch enabled for ${appId ?? 'local'}`);
 }
 export function drainExecutionCapacityQueue(maxDispatch = 100): void {
   if (executionCapacityDrainRunning || (!executionCapacityRecoveryReady && callbacks?.larkAppId)) return;
   const appId = callbacks?.larkAppId ?? executionCapacitySessionOwners.values().next().value?.larkAppId ?? executionCapacityDriverReceiver();
   if (!appId) return;
   const policy = executionPolicyFor(appId);
-  if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)) return;
   executionCapacityDrainRunning = true;
   try {
+    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)) {
+      // Disabling admission policy does not cancel durable result obligations,
+      // including those restored without a live session/worker owner.
+      flushExecutionCapacityTerminals(appId);
+      return;
+    }
     // Retry native terminal/stop obligations separately from housekeeping.
     for (const ds of executionCapacityObservations.keys()) flushCapacityObservations(ds);
     const admissions: Array<NonNullable<ReturnType<typeof dequeueExecutionCapacity>>> = [];
     const notices: Array<{ ds: DaemonSession; notice: NonNullable<ReturnType<typeof claimExecutionCapacityQueueNotice>> }> = [];
     const rejectedSubjects: Array<{ driver: NonNullable<ReturnType<typeof executionCapacitySubjectDriver>>; reason: string }> = [];
+    let terminalRecords: ExecutionCapacityState['records'] = {};
     sessionStore.runExecutionCapacityHousekeeping(appId, () => {
       if (policy.enabled) seedLiveExecutionCapacity(appId);
       for (let count = 0; count < maxDispatch; count++) {
@@ -23693,6 +23711,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       }
       // Filter once; claims remain CAS decisions in the same fresh transaction.
       const records = sessionStore.readExecutionCapacityState(appId)?.records ?? {};
+      terminalRecords = records;
       for (const [id, driver] of executionCapacitySubjectDrivers(appId)) {
         const record = records[id];
         if (record?.phase === 'rejected' || record?.phase === 'cancelled') {
@@ -23796,6 +23815,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       }
       publishExecutionCapacity(ds);
     }
+    flushExecutionCapacityTerminals(appId, terminalRecords);
   } finally { executionCapacityDrainRunning = false; }
 }
 
