@@ -734,7 +734,7 @@ export const messages: Record<string, string> = {
   'cmd.close.tag_failed': '⚠️ The session is closed, but its tag update did not complete. The chat and history are kept; check tag authorization or adjust the groups manually.',
   'cmd.dismiss.owner_only': '⚠️ Only the human who created this session group, with Bot operator permission, may dismiss it.',
   'cmd.dismiss.operator_only': '⚠️ Only users with Bot operator permission may disband this group.',
-  'cmd.dismiss.no_permission': '⚠️ This Bot has no permission to disband the group (the Bot must be the group owner and the only Bot in the group). No session was closed.',
+  'cmd.dismiss.no_permission': '⚠️ Cannot prove that every Bot in this group is controlled by this machine (there must be no human owner or Agent, and every Bot must be verified through a local online daemon). No session was closed.',
   'cmd.dismiss.unsupported': '⚠️ /dismiss does not work in DMs; in a dedicated session group created by this Bot it only works at the top level, and not for adopted sessions.',
   'cmd.dismiss.usage': 'Send `/dismiss`, read the impact notice on the confirmation card, then click "Disband".',
   'cmd.dismiss.card_title': 'Disband session group',
@@ -754,7 +754,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.changed': '⚠️ The group\'s sessions changed (e.g. a new session appeared during closing); it was not disbanded. Send /dismiss again to confirm.',
   'cmd.dismiss.close_failed': '⚠️ Safe session closure could not be verified; the group was not disbanded. Sessions already closed stay closed. Check them before retrying /dismiss.',
   'cmd.dismiss.residual': '⚠️ Runtime resources remain unverified after closure; the group was not disbanded. Inspect the residuals first.',
-  'cmd.dismiss.disband_failed': '⚠️ The group\'s sessions are closed, but Feishu did not confirm group deletion. Check the Bot owner/creator operate-as-owner permission, then retry /dismiss.',
+  'cmd.dismiss.disband_failed': '⚠️ The group\'s sessions are closed, but Feishu did not confirm group deletion. Check a local Bot\'s owner/creator operate-as-owner permission, then retry /dismiss. Retained worktree cleanup offers will be merged into the successful receipt.',
   'cmd.dismiss.receipt_title': 'Session group disbanded',
   'cmd.dismiss.group_receipt_title': 'Group disbanded',
   'cmd.dismiss.receipt_body': 'The Feishu group is disbanded.',
@@ -1636,7 +1636,7 @@ export const messages: Record<string, string> = {
 
   // ─── /help ───────────────────────────────────────────────────────────────
   'help.heading_session': '📌 Session management:',
-  'help.dismiss': '/dismiss    - Confirm on a card, close every local Bot session in the group and disband it (a dedicated session group, or an ordinary group the Bot owns as its only Bot)',
+  'help.dismiss': '/dismiss    - Confirm on a card, close every local Bot session in the group and disband it (a dedicated session group, or an ordinary group whose Bots are all verified through local online daemons)',
   'help.close': '/close      - Close current session, kill {cliName}',
   'help.cleanup_wt': '/cleanup-wt <ID> - Retry a failed worktree cleanup job',
   'help.lane': '/lane status|close - Inspect or safely close your isolated lane (protects uncommitted and unpushed work)',
