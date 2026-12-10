@@ -3353,6 +3353,52 @@ it('#4810 R32: structural closers only in JSON context; raw opaque closers consu
   expect(scrubTraceArtifactText('Cookie=abc}SECRET-COOKIE')).not.toContain('SECRET-COOKIE');
 });
 
+it('#4810 R33: cross-line cookie value, prose END, in-string cookie, siblings, dash keys and JSON.parse', () => {
+  // review 6286194877 P2-1: cookie value on the next line must be scrubbed.
+  expect(scrubTraceArtifactText('Cookie:\nSESSION-SECRET')).not.toContain('SESSION-SECRET');
+  expect(scrubTraceArtifactText('Cookie:\r\nSESSION-SECRET-CRLF')).not.toContain('SESSION-SECRET-CRLF');
+
+  // P2-2: END inside prose words is not an orphan marker.
+  for (const t of [
+    'we recommend private key rotation',
+    'my friend private key rotation notes',
+    'amend private key notes',
+  ]) {
+    expect(scrubTraceArtifactText(t)).toBe(t);
+  }
+
+  // P2-3: Cookie text inside a JSON string/array preserves quotes/siblings.
+  const obj = '{"header":"Cookie: a=b","after":"PUBLIC-R33"}';
+  const objOut = scrubTraceArtifactText(obj);
+  expect(objOut).toContain('"after":"PUBLIC-R33"');
+  expect(objOut.endsWith('}')).toBe(true);
+  const arrOut = scrubTraceArtifactText('["Cookie: a=b", "PUBLIC-R33"]');
+  expect(arrOut).toContain('"PUBLIC-R33"');
+  expect(arrOut.endsWith(']')).toBe(true);
+
+  // P2-4: unquoted comma sibling and ampersand fields preserved.
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R33"')).toContain('after="PUBLIC-R33"');
+  expect(scrubTraceArtifactText('sessionId=abc&user=alice')).toBe('sessionId=<redacted>&user=alice');
+  expect(scrubTraceArtifactText('Cookie=foo=bar&user=alice')).toBe('Cookie=<redacted>&user=alice');
+
+  // P2-5A: dash-prefixed quoted JSON keys keep the closing brace.
+  for (const t of ['{"--sessionId":123}', '{"-sessionId":123}', '{"--cookie":123}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(() => JSON.parse(out)).not.toThrow();
+  }
+  // P2-5B: JSON scalar redaction is a balanced quoted placeholder (parseable).
+  for (const k of ['sessionId', 'Cookie', 'sessionIds']) {
+    for (const v of ['123', 'true', 'false', 'null']) {
+      const out = scrubTraceArtifactText(`{"${k}":${v},"after":"P"}`);
+      expect(() => JSON.parse(out)).not.toThrow();
+    }
+  }
+  // Double-stringified inner JSON is also parseable after one outer parse.
+  const dbl = JSON.stringify(JSON.stringify({ sessionId: 123 }));
+  const dblOut = scrubTraceArtifactText(dbl);
+  expect(() => JSON.parse(JSON.parse(dblOut))).not.toThrow();
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

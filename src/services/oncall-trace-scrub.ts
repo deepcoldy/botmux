@@ -322,13 +322,13 @@ function regexCanStart(prevSig: string): boolean {
   return !/[A-Za-z0-9_$\])]/.test(prevSig);
 }
 
-/** Whether a comma at `commaIndex` separates a JSON object sibling
- *  (`,"key":` / `,\"key\":` for double-stringified text) rather than a list
- *  item (`"a", "b"` / `one,two`). A bounded quote-key-colon shape is enough;
- *  optional backslashes around the quotes cover escaped JSON. */
+/** Whether a comma at `commaIndex` separates a JSON/form sibling
+ *  (`,"key":…` / `,after=…` / `,\"key\":…` for double-stringified text) rather
+ *  than a list item (`"a", "b"` / `one,two`). A bounded key-separator shape is
+ *  enough; optional backslashes around the quotes cover escaped JSON. */
 function commaIntroducesJsonObjectSibling(text: string, commaIndex: number): boolean {
   const head = text.slice(commaIndex + 1, commaIndex + 1 + 160);
-  return /^\s*\\?["'][A-Za-z_][\w.\-]*\\?["']\s*:/.test(head);
+  return /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*[=:]/.test(head);
 }
 
 /** Whether a line break at `br` is a list continuation: the next line is
@@ -396,15 +396,17 @@ function listValueEnd(text: string, start: number, opts: { jsonStructural?: bool
       return closeQuote;
     }
     // Unquoted item: run until a delimiter / horizontal ws / line break. JSON
-    // structural closers only stop in quoted-JSON-key context.
+    // structural closers only stop in quoted-JSON-key context; `&` separates
+    // form/query sibling fields and always terminates the value.
     while (i < n) {
       const c = text[i]!;
-      if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
+      if (c === ',' || c === ';' || c === '&' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
       if (opts.jsonStructural && (c === '}' || c === ']')) break;
       i++;
     }
     if (i >= n) return n;
     const c = text[i]!;
+    if (c === '&') return i; // preserve `&user=alice`
     if (c === ';') { i++; continue; }
     if (c === ',') {
       // JSON object sibling after a scalar (`null,"after":…`): stop at comma.
@@ -448,10 +450,22 @@ function scrub(text: string, includeUrls: boolean): string {
       if (sepChar === '=' || sepChar === ':') start = scan(text, start + 1, /\s/);
       else if (start === matches.lastIndex || !match[1]) continue;
       // A quoted JSON key with a ':' separator is a real structural context: a
-      // trailing `}`/`]` closes the enclosing JSON and must survive. A raw
-      // `key=value` token may contain those chars opaquely (`abc)SECRET`).
-      const quotedJsonKey = match[2] !== undefined && (head[0] === '"' || head[0] === "'");
-      const jsonStructural = quotedJsonKey && sepChar === ':';
+      // trailing `}`/`]` closes the enclosing JSON and must survive, and an
+      // unquoted scalar value gets a balanced quoted placeholder so the result
+      // still parses. A raw `key=value` token may contain those chars opaquely
+      // (`abc)SECRET`). Detect the key quote across both capture branches
+      // (dash-prefixed JSON keys such as `"--sessionId":123` go through match[1]).
+      let keyQuote = '';
+      if (match[2] !== undefined && (head[0] === '"' || head[0] === "'")) keyQuote = head[0]!;
+      else if (match[1] !== undefined && (text[match.index - 1] === '"' || text[match.index - 1] === "'")) {
+        keyQuote = text[match.index - 1]!;
+      }
+      // The key quote is backslash-escaped in a serialized (double-stringify) JSON.
+      const keyQuoteEscaped = keyQuote !== '' && (
+        (match[2] !== undefined && text[match.index - 1] === '\\')
+        || (match[1] !== undefined && text[match.index - 2] === '\\')
+      );
+      const jsonStructural = keyQuote !== '' && sepChar === ':';
       // Serialized JSON escapes the value quotes as one or more backslashes +
       // quote (\" for one layer, \\\" for two). Record the opener run length so
       // the matching-layer closer is distinguished from deeper inner quotes.
@@ -467,6 +481,12 @@ function scrub(text: string, includeUrls: boolean): string {
         }
       }
       const quoted = escapedQuote !== null || text[start] === '"' || text[start] === "'";
+      // In JSON structural context an unquoted scalar (number/bool/null) is
+      // replaced with a balanced quoted placeholder so the output still parses.
+      // For serialized JSON the placeholder quotes stay backslash-escaped.
+      if (jsonStructural && !quoted) {
+        substitute = keyQuoteEscaped ? '\\"' + redacted + '\\"' : '"' + redacted + '"';
+      }
       // Cookie values carry ';'-pairs and ID lists carry commas; span the whole
       // run so a later item cannot survive. Quoted values end at their quote.
       if (escapedQuote) {
@@ -539,6 +559,17 @@ export function scrubTraceArtifactText(value: string): string {
   return scrub(userInfoScrubbed, true);
 }
 
+/** Index of the next unescaped `quote` at/after `from`, or -1. Backslash
+ *  escapes the following char (so `\"` does not terminate a JSON string). */
+function findUnescapedQuote(text: string, from: number, quote: string): number {
+  const n = text.length;
+  for (let i = from; i < n; i++) {
+    if (text[i] === '\\') { i++; continue; }
+    if (text[i] === quote) return i;
+  }
+  return -1;
+}
+
 function scrubCookieHeaders(text: string): string {
   // Linear scan for Cookie/Set-Cookie headers. Unlike a single regex this can
   // pair an escaped/quoted value across literal CR/LF (multi-line serialized
@@ -570,9 +601,21 @@ function scrubCookieHeaders(text: string): string {
     if (text[p] !== ':' && text[p] !== '=') continue; // not a cookie assignment
     p++; // consume ':' / '='
     while (p < text.length && (text[p] === ' ' || text[p] === '\t')) p++;
+    // A value on the next physical line (`Cookie:\nSECRET`) is left to the
+    // generic assignment scanner, which already crosses newlines; emitting an
+    // empty redaction here would strand the real value on the following line.
+    if (p < text.length && (text[p] === '\n' || text[p] === '\r')) continue;
     const valueStart = p;
+    // The Cookie text occurs inside a quoted JSON/array string value
+    // (`{"header":"Cookie: a=b",…}` / `["Cookie: a=b", …]`): bound the redaction
+    // to the enclosing string's closing quote so the quote and siblings survive.
+    const insideString = (prefix === '"' || prefix === "'") && !plainQuotedKey && !escapedQuotedKey;
 
     let valueEnd: number;
+    if (insideString) {
+      const close = findUnescapedQuote(text, valueStart, prefix);
+      valueEnd = close === -1 ? text.length : close; // exclusive; keep the quote
+    } else {
     let bs = 0;
     let q = valueStart;
     while (q < text.length && text[q] === '\\') { bs++; q++; }
@@ -598,8 +641,16 @@ function scrubCookieHeaders(text: string): string {
       const structured = structuredValueEnd(text, valueStart);
       valueEnd = structured >= 0 ? structured : listValueEnd(text, valueStart);
     }
+    }
 
-    out += text.slice(last, m.index) + prefix + name + text.slice(nameEnd, valueStart) + redacted;
+    if (insideString) {
+      // Drop the whole `Cookie: value` text (including the Cookie word) so the
+      // generic pass cannot re-match it, while keeping the enclosing quote
+      // `prefix` and the closing quote at valueEnd.
+      out += text.slice(last, m.index) + prefix + redacted;
+    } else {
+      out += text.slice(last, m.index) + prefix + name + text.slice(nameEnd, valueStart) + redacted;
+    }
     last = valueEnd;
     nameRe.lastIndex = Math.max(nameRe.lastIndex, valueEnd);
   }
@@ -1482,12 +1533,19 @@ function scrubPemBlocks(text: string): string {
       // A private END confirms the earliest loose BEGIN on any line.
       if (marker.kind === 'END' && marker.privateKey) {
         if (idlePendingStart !== null) return failClosed(idlePendingStart);
-        // A malformed orphan END (trailing token / bad closing dash) is not a
-        // safe boundary: fail closed over the whole unconsumed tail to EOF,
-        // exactly like a malformed END inside an active block. Only a canonical
+        // An END glued inside a prose word (`recommend`/`friend`/`amend` all
+        // contain the case-insensitive END substring) is not a marker.
+        if (marker.wordGlued) continue;
+        // A bare (dash-less) non-canonical END is prose too; only a dash-led
+        // malformed orphan (`-----END PRIVATE KEY----- trailing`) is a strong
+        // structural signal and fails closed over the unconsumed tail.
+        const dashLed = text[marker.start] === '-';
+        if (!marker.canonical && !dashLed) continue;
+        // A dash-led malformed orphan END (trailing token / bad closing dash)
+        // is not a safe boundary: fail closed over the whole unconsumed tail to
+        // EOF, exactly like a malformed END inside an active block. A canonical
         // orphan END is a clean boundary: redact the prefix through it and keep
-        // the tail after the marker. An ordinary non-private orphan END
-        // (PUBLIC/CERTIFICATE) is ignored below and stays intact.
+        // the tail after the marker.
         if (!marker.canonical) return failClosed(last);
         output += redacted;
         last = marker.end;
