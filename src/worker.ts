@@ -46877,6 +46877,7 @@ async function spawnCliBody(
     replyDelivery: cfg.replyDelivery,
     promptInjection: cfg.promptInjection,
     promptCacheTtl: cfg.promptCacheTtl,
+    claudeCodeIsolation: cfg.claudeCodeIsolation,
     solo: cfg.solo,
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
