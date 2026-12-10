@@ -66,8 +66,8 @@ describe('extractHttpUrlSpans', () => {
     });
 
     it('detects unclosed brackets spread below the old density ratio', () => {
-      // Kimi review P2-2: one '[' every 16 chars stays under a 1/16 ratio but
-      // still leaves 62,500 unmatched opens.
+      // One '[' every 16 chars stays under the old 1/16 ratio but still leaves
+      // tens of thousands of unmatched opens.
       const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
       expect(source.length).toBeGreaterThan(1_000_000);
       expect(hasExcessiveUnclosedBrackets(source)).toBe(true);
@@ -107,8 +107,8 @@ describe('extractHttpUrlSpans', () => {
     });
 
     it('trims a long unmatched paren run followed by bold markers in linear time', () => {
-      // Kimi review P2-1: the emphasis strip unlocked an O(n^2) recount loop
-      // over a long run of unmatched ')'.
+      // The emphasis strip unlocked an O(n^2) recount loop over a long run of
+      // unmatched ')' before the suffix trim was made linear.
       const source = 'see https://example.test/' + ')'.repeat(40_000) + '** tail';
       const started = Date.now();
       const spans = extractHttpUrlSpans(source);
