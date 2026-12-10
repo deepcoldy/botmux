@@ -40,7 +40,11 @@ afterEach(async () => {
   }
 });
 
-function launch(missingHome = false, readIsolation = false) {
+function launch(
+  missingHome = false,
+  readIsolation = false,
+  initOverrides: Partial<Extract<DaemonToWorker, { type: 'init' }>> = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-worker-instance-')));
   const home = join(root, 'instance-a');
   const dataDir = join(root, 'session');
@@ -54,7 +58,7 @@ function launch(missingHome = false, readIsolation = false) {
   const cli = join(root, 'fake-codex');
   writeFileSync(cli, `#!/usr/bin/env node
 const fs = require('node:fs');
-fs.appendFileSync(${JSON.stringify(observation)}, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2), home: process.env.CODEX_HOME, key: process.env.OPENAI_API_KEY, codexKey: process.env.CODEX_API_KEY, base: process.env.OPENAI_BASE_URL, gatewayConfigured: fs.readFileSync(process.env.CODEX_HOME + '/config.toml', 'utf8').includes('[mcp_servers.botmux]') }) + '\\n');
+fs.appendFileSync(${JSON.stringify(observation)}, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2), home: process.env.CODEX_HOME, key: process.env.OPENAI_API_KEY, codexKey: process.env.CODEX_API_KEY, base: process.env.OPENAI_BASE_URL, gatewayConfigured: fs.existsSync(process.env.CODEX_HOME + '/config.toml') && fs.readFileSync(process.env.CODEX_HOME + '/config.toml', 'utf8').includes('[mcp_servers.botmux]') }) + '\\n');
 if (process.argv.includes('--version')) { console.log('codex-cli 0.1.0'); process.exit(0); }
 process.stdin.resume();
 setTimeout(() => process.stdout.write('›\\n'), 50);
@@ -75,6 +79,7 @@ setInterval(() => {}, 1000);
     cliId: 'codex', cliPathOverride: cli, backendType: 'pty', prompt: '', readIsolation,
     cliInstanceBinding: { version: 1, source: 'default', instanceId: 'a', cliId: 'codex', codexHome: home, authMode: 'isolated' },
     larkAppId: 'app_test', larkAppSecret: 'fixture-secret',
+    ...initOverrides,
   } satisfies DaemonToWorker);
   return { root, home, observation, child, logs, messages };
 }
@@ -128,5 +133,47 @@ describe('frozen Codex instance through real worker IPC (workflow PTY path)', ()
     expect(f.messages.some(m => m.type === 'ready')).toBe(false);
     expect(f.logs.join('')).toContain('Codex instance routing does not support sandbox/readIsolation');
     expect(existsSync(f.observation)).toBe(false);
+  }, TEST_TIMEOUT_MS);
+  it('preserves a frozen cliConfigDir when spawning a legacy-migrated session even with a stale synthesized legacy binding', async () => {
+    const customHome = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-worker-legacy-frozen-')));
+    try {
+      mkdirSync(customHome, { recursive: true, mode: 0o700 });
+      writeFileSync(join(customHome, 'config.toml'), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
+      const staleDefaultHome = join(tmpdir(), 'botmux-stale-legacy-default-home');
+      const f = launch(false, false, {
+        cliConfigDir: customHome,
+        cliInstanceBinding: {
+          version: 1,
+          source: 'legacy',
+          instanceId: null,
+          cliId: 'codex',
+          codexHome: staleDefaultHome,
+          authMode: 'global',
+        },
+      });
+      await waitForWorkerMessage(f.child, f.messages, 'ready', f.logs, WORKER_BOOT_TIMEOUT_MS);
+      await until(() => readJsonLines(f.observation).length > 0, f.logs);
+      const invocations = readJsonLines<{ home: string }>(f.observation);
+      expect(invocations.length).toBeGreaterThan(0);
+      for (const invocation of invocations) {
+        expect(invocation.home).toBe(customHome);
+      }
+      expect(existsSync(staleDefaultHome)).toBe(false);
+      expect(existsSync(join(f.root, 'wrong-global-home'))).toBe(false);
+    } finally {
+      rmSync(customHome, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+  it('still rejects cliConfigDir when paired with an explicit non-legacy instance binding', async () => {
+    const customHome = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-worker-explicit-conflict-')));
+    try {
+      const f = launch(false, false, { cliConfigDir: customHome });
+      await until(() => f.child.exitCode !== null || f.child.signalCode !== null || f.messages.some(m => m.type === 'error'), f.logs, WORKER_BOOT_TIMEOUT_MS);
+      expect(f.messages.some(m => m.type === 'ready')).toBe(false);
+      expect(f.logs.join('')).toContain('Codex cliConfigDir');
+      expect(existsSync(f.observation)).toBe(false);
+    } finally {
+      rmSync(customHome, { recursive: true, force: true });
+    }
   }, TEST_TIMEOUT_MS);
 });

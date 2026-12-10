@@ -1,7 +1,10 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { homedir } from 'node:os';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validateCodexConfigHome } from '../src/services/codex-config-home.js';
+import { codexLaunchCatalogEnv } from '../src/services/codex-launch-catalog-env.js';
+import type { SessionCliInstanceBindingV1 } from '../src/services/codex-instance-pool.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { resolveCodexProfileHome } from '../src/services/codex-profiles.js';
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
@@ -60,5 +63,56 @@ describe('managed Codex config directory', () => {
     const invalid = { larkAppId: 'legacy', cliId: 'codex', cliConfigDir: home, sandbox: true };
     expect(() => assertChangedBotConfigInvariants([], [invalid])).toThrow('codex_config_home_conflict');
     expect(() => assertChangedBotConfigInvariants([invalid], [invalid, { larkAppId: 'valid', cliId: 'codex', cliConfigDir: home }])).not.toThrow();
+  });
+
+  it('allows a legacy migration binding alongside frozen cliConfigDir while still rejecting explicit pool/default/goal bindings', () => {
+    const legacy: SessionCliInstanceBindingV1 = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: join(homedir(), '.codex'), authMode: 'global',
+    };
+    expect(validateCodexConfigHome({ cliId: 'codex', backendType: 'tmux', cliConfigDir: home, cliInstanceBinding: legacy })).toBe(home);
+    expect(() => validateCodexConfigHome({ cliId: 'codex', backendType: 'tmux', cliConfigDir: home, codexProfileHome: '/other-home', cliInstanceBinding: legacy })).toThrow(/frozen profile/);
+    expect(() => validateCodexConfigHome({ cliId: 'codex', backendType: 'tmux', cliConfigDir: home, sandbox: true, cliInstanceBinding: legacy })).toThrow(/Codex cliConfigDir/);
+    expect(() => validateCodexConfigHome({ cliId: 'codex', backendType: 'tmux', cliConfigDir: home, codexAuthSync: 'isolated', cliInstanceBinding: legacy })).toThrow(/Codex cliConfigDir/);
+    for (const source of ['pool', 'default', 'goal'] as const) {
+      const explicit: SessionCliInstanceBindingV1 = {
+        version: 1, source, instanceId: source === 'goal' ? null : 'a', cliId: 'codex', codexHome: '/pool-home', authMode: source === 'goal' ? 'shared' : 'isolated',
+      };
+      expect(() => validateCodexConfigHome({ cliId: 'codex', backendType: 'tmux', cliConfigDir: home, cliInstanceBinding: explicit })).toThrow(/Codex cliConfigDir/);
+    }
+  });
+
+  it('keeps frozenCodexHome in codexLaunchCatalogEnv over a stale legacy binding, while explicit bindings still win', () => {
+    const staleLegacy: SessionCliInstanceBindingV1 = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: join(homedir(), '.codex'), authMode: 'global',
+    };
+    const legacyEnv = codexLaunchCatalogEnv({
+      base: { CODEX_HOME: '/ambient-wrong', OPENAI_API_KEY: 'keep-for-legacy' },
+      botEnv: {},
+      instanceBinding: staleLegacy,
+      frozenCodexHome: home,
+    });
+    expect(legacyEnv.CODEX_HOME).toBe(home);
+    expect(legacyEnv.OPENAI_API_KEY).toBe('keep-for-legacy');
+
+    const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-catalog-pool-')));
+    try {
+      const poolHome = join(tempRoot, 'pool-a');
+      mkdirSync(poolHome, { mode: 0o700 });
+      writeFileSync(join(poolHome, 'config.toml'), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
+      writeFileSync(join(poolHome, 'auth.json'), JSON.stringify({ tokens: { access_token: 'fixture-only' } }), { mode: 0o600 });
+      const explicitPool: SessionCliInstanceBindingV1 = {
+        version: 1, source: 'pool', instanceId: 'a', cliId: 'codex', codexHome: poolHome, authMode: 'isolated',
+      };
+      const poolEnv = codexLaunchCatalogEnv({
+        base: { CODEX_HOME: '/ambient-wrong', OPENAI_API_KEY: 'strip-me' },
+        botEnv: {},
+        instanceBinding: explicitPool,
+        frozenCodexHome: home,
+      });
+      expect(poolEnv.CODEX_HOME).toBe(poolHome);
+      expect(poolEnv.OPENAI_API_KEY).toBeUndefined();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

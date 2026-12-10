@@ -6,6 +6,7 @@ import { selectWeighted } from '../utils/weighted-choice.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { resolveCliRuntime, snapshotCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
+import { expandHomePath } from '../utils/working-dir.js';
 
 export type SessionCreationSource = 'ordinary-feishu' | 'schedule' | 'http' | 'workflow' | 'other' | 'fork' | 'external';
 export interface CodexInstanceConfig { id: string; codexHome: string; enabled?: boolean; weight?: number }
@@ -29,6 +30,14 @@ function invalid(detail: string): never { throw new Error(`codexInstancePool: ${
 function pathSyntax(path: unknown): asserts path is string {
   if (typeof path !== 'string' || !isAbsolute(path) || path !== path.trim()
       || /[\0\r\n$~]/.test(path) || path.split(sep).includes('..')) invalid('codexHome must be an explicit absolute path');
+}
+/** Legacy cliConfigDir/codexProfileHome values may legitimately contain literal
+ *  `$` or embedded `~` (accepted by normalizeCliConfigDir); keep strict `$`/`~`
+ *  rejection on explicit pool/default/goal homes while preventing migration from
+ *  aborting an entire bot startup over an existing valid legacy directory. */
+function legacyPathSyntax(path: unknown): asserts path is string {
+  if (typeof path !== 'string' || !isAbsolute(path) || path !== path.trim()
+      || /[\0\r\n]/.test(path) || path.split(sep).includes('..')) invalid('codexHome must be an explicit absolute path');
 }
 function overlap(a: string, b: string): boolean {
   const r = relative(a, b);
@@ -192,9 +201,74 @@ export function newSessionCodexInstanceState(bot: BotConfig, source: SessionCrea
   };
 }
 
+export interface FrozenCodexHomeCarrier {
+  cliConfigDir?: string;
+  codexProfileHome?: string;
+  adoptedFrom?: unknown;
+  adoptMode?: boolean;
+}
+
+/**
+ * Resolve the frozen custom Codex home carried by a legacy session or worker
+ * init payload (`cliConfigDir` first, then `codexProfileHome`). Adopted
+ * sessions wrap an external CLI on its own root and never consume these fields.
+ */
+export function resolveSessionFrozenCodexHome(carrier?: FrozenCodexHomeCarrier): string | undefined {
+  if (!carrier || carrier.adoptedFrom || carrier.adoptMode) return undefined;
+  const rawDir = typeof carrier.cliConfigDir === 'string' ? carrier.cliConfigDir.trim() : '';
+  const rawProfile = typeof carrier.codexProfileHome === 'string' ? carrier.codexProfileHome.trim() : '';
+  const raw = rawDir || rawProfile;
+  if (!raw || raw.includes('\0')) return undefined;
+  if (!(raw.startsWith('/') || raw === '~' || raw.startsWith('~/'))) return undefined;
+  return resolve(expandHomePath(raw));
+}
+
+/**
+ * Resolve the effective Codex instance binding for runtime consumers.
+ * Explicit pool/default/goal bindings retain durable authority; `legacy`
+ * migration bindings yield to the session's explicitly frozen `cliConfigDir`
+ * or `codexProfileHome`, even if an already-persisted legacy row still carries
+ * an older synthesized bot default home.
+ */
+export function effectiveCodexInstanceBinding(
+  binding: SessionCliInstanceBindingV1 | undefined,
+  carrier?: FrozenCodexHomeCarrier,
+): SessionCliInstanceBindingV1 | undefined {
+  if (!binding || binding.source !== 'legacy') return binding;
+  const frozenHome = resolveSessionFrozenCodexHome(carrier);
+  if (!frozenHome) return binding;
+  if (binding.codexHome === frozenHome && binding.authMode === 'global') return binding;
+  return { ...binding, codexHome: frozenHome, authMode: 'global' };
+}
+
+/**
+ * Repair an already-persisted `legacy` migration binding whose synthesized
+ * default/isolated home drifted from the session's real frozen `cliConfigDir`
+ * or `codexProfileHome`. Safe to run even after a bot removes `codexInstancePool`.
+ */
+export function repairLegacyCodexInstanceBinding(session: Session): SessionCliInstanceBindingV1 | undefined {
+  const existing = session.cliInstanceBinding;
+  if (!existing || existing.source !== 'legacy' || existing.cliId !== 'codex') return undefined;
+  if (session.creationSource === 'external' || session.cliLaunchSnapshot || session.adoptedFrom) return undefined;
+  if (session.cliId && session.cliId !== 'codex') return undefined;
+  const frozenHome = resolveSessionFrozenCodexHome(session);
+  if (!frozenHome) return undefined;
+  legacyPathSyntax(frozenHome);
+  if (existing.codexHome === frozenHome && existing.authMode === 'global') return undefined;
+  return { ...existing, codexHome: frozenHome, authMode: 'global' };
+}
+
 export function legacyCodexInstanceBinding(session: Session, bot: BotConfig, botHome: string): SessionCliInstanceBindingV1 | undefined {
-  if (session.cliInstanceBinding || session.creationSource === 'external' || session.cliLaunchSnapshot || session.adoptedFrom || (session.cliId ?? bot.cliId) !== 'codex') return undefined;
+  if (session.creationSource === 'external' || session.cliLaunchSnapshot || session.adoptedFrom || (session.cliId ?? bot.cliId) !== 'codex') return undefined;
+  if (session.cliInstanceBinding) {
+    return repairLegacyCodexInstanceBinding(session);
+  }
   if (session.wrapperCli || bot.wrapperCli || bot.env?.CODEX_HOME) invalid(`legacy session ${session.sessionId}: home is ambiguous`);
+  const frozenHome = resolveSessionFrozenCodexHome(session);
+  if (frozenHome) {
+    legacyPathSyntax(frozenHome);
+    return { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: frozenHome, authMode: 'global' };
+  }
   const isolated = bot.codexAuthSync === 'isolated' || (session.sandbox === true || session.sandbox === 'oncall' || session.sandbox === 'scratch');
   const home = isolated ? join(botHome, 'codex') : join(homedir(), '.codex');
   return { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: home,
@@ -202,27 +276,38 @@ export function legacyCodexInstanceBinding(session: Session, bot: BotConfig, bot
 }
 
 /** Merge this LAST, after all configurable environment sources. Never mutates the parent. */
-export function codexInstanceEnv(env: NodeJS.ProcessEnv, binding?: SessionCliInstanceBindingV1): NodeJS.ProcessEnv {
-  if (!binding) return { ...env };
-  if (binding.version !== 1 || binding.cliId !== 'codex') invalid('unsupported binding');
-  const home = binding.source === 'legacy'
-    ? binding.codexHome
-    : binding.source === 'goal'
-      ? validateCodexGoalHome(binding.codexHome)
-      : validateCodexInstanceHome(binding.codexHome);
-  if (binding.source !== 'legacy' && home !== binding.codexHome) invalid('frozen instance home no longer resolves to its original directory');
-  pathSyntax(home);
+export function codexInstanceEnv(
+  env: NodeJS.ProcessEnv,
+  binding?: SessionCliInstanceBindingV1,
+  carrier?: FrozenCodexHomeCarrier,
+): NodeJS.ProcessEnv {
+  const resolved = effectiveCodexInstanceBinding(binding, carrier);
+  if (!resolved) return { ...env };
+  if (resolved.version !== 1 || resolved.cliId !== 'codex') invalid('unsupported binding');
+  const home = resolved.source === 'legacy'
+    ? resolved.codexHome
+    : resolved.source === 'goal'
+      ? validateCodexGoalHome(resolved.codexHome)
+      : validateCodexInstanceHome(resolved.codexHome);
+  if (resolved.source !== 'legacy' && home !== resolved.codexHome) invalid('frozen instance home no longer resolves to its original directory');
+  if (resolved.source === 'legacy') legacyPathSyntax(home);
+  else pathSyntax(home);
   const result: NodeJS.ProcessEnv = { ...env, CODEX_HOME: home };
-  if (binding.source !== 'legacy') {
+  if (resolved.source !== 'legacy') {
     for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) delete result[key];
   }
   return result;
 }
 
-export function applyCodexInstanceEnv(env: NodeJS.ProcessEnv, binding?: SessionCliInstanceBindingV1): void {
-  if (!binding) return;
-  const effective = codexInstanceEnv(env, binding);
-  if (binding.source !== 'legacy') {
+export function applyCodexInstanceEnv(
+  env: NodeJS.ProcessEnv,
+  binding?: SessionCliInstanceBindingV1,
+  carrier?: FrozenCodexHomeCarrier,
+): void {
+  const resolved = effectiveCodexInstanceBinding(binding, carrier);
+  if (!resolved) return;
+  const effective = codexInstanceEnv(env, resolved);
+  if (resolved.source !== 'legacy') {
     for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) delete env[key];
   }
   Object.assign(env, effective);

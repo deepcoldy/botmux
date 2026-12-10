@@ -78,7 +78,7 @@ import {
   type PrincipalWorkspaceGroup,
   type PrincipalWorkspaceMember,
 } from '../core/principal-workspace-admission.js';
-import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
+import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, repairLegacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
 import { isCodexServiceTierCliId } from './codex-service-tier.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
@@ -91,6 +91,7 @@ let sessions: Map<string, Session> = new Map();
 let loaded = false;
 let currentAppId: string | undefined;
 let migratedCodexInstanceConfig: string | undefined;
+let repairedLegacyCodexBindings = false;
 let resolveGroupDefaultModels: ((chatId: string) => Session['groupDefaultModels']) | undefined;
 // Only the store-owning daemon process may create/import the SQLite store.
 // Workers spawned from a NEWER dist by a still-running OLDER daemon must not
@@ -1173,6 +1174,7 @@ export function init(appId: string, opts: {
 } = {}): void {
   if (!appId) throw new Error('session store init(appId) requires a non-empty appId');
   migratedCodexInstanceConfig = undefined;
+  repairedLegacyCodexBindings = false;
   currentAppId = appId;
   resolveGroupDefaultModels = opts.groupDefaultModels;
   sqliteBootstrapAllowed = opts.owner !== false;
@@ -1956,8 +1958,33 @@ function loadForWrite(): void {
 
 /** Migrate all recoverable rows before first admission/restore, not just active ones. */
 function migrateCodexInstanceBindings(): void {
+  if (!sqliteBootstrapAllowed || !ownStore) return;
   const bot = configuredCodexInstanceBot(currentAppId);
-  if (!sqliteBootstrapAllowed || !ownStore || !bot?.codexInstancePool) return;
+  if (!bot?.codexInstancePool) {
+    if (repairedLegacyCodexBindings) return;
+    if (!readOwnStoreAllRows(ownStore).some(([, row]) => repairLegacyCodexInstanceBinding(row))) {
+      repairedLegacyCodexBindings = true;
+      return;
+    }
+    const repairs: Session[] = [];
+    ownStore.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
+        const binding = repairLegacyCodexInstanceBinding(durable);
+        if (!binding) continue;
+        repairs.push({ ...durable, cliInstanceBinding: binding });
+      }
+      for (const next of repairs) persistRow(next, { legacyCodexInstanceBindingRepair: true });
+      ownStore.db.exec('COMMIT');
+    } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
+    repairedLegacyCodexBindings = true;
+    for (const next of repairs) {
+      const cached = sessions.get(next.sessionId);
+      if (cached) Object.assign(cached, next);
+      else sessions.set(next.sessionId, next);
+    }
+    return;
+  }
   const configKey = JSON.stringify([bot.codexInstancePool, bot.cliId, bot.cliRuntime, bot.cliPathOverride, bot.codexAuthSync]);
   if (migratedCodexInstanceConfig === configKey) return;
   const changes: Session[] = [];
@@ -1975,10 +2002,11 @@ function migrateCodexInstanceBindings(): void {
         context: 'legacy Codex instance migration' })) };
     changes.push(next);
    }
-    for (const next of changes) persistRow(next);
+    for (const next of changes) persistRow(next, { legacyCodexInstanceBindingRepair: true });
     ownStore.db.exec('COMMIT');
   } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
   migratedCodexInstanceConfig = configKey;
+  repairedLegacyCodexBindings = true;
   for (const next of changes) {
     const cached = sessions.get(next.sessionId);
     if (cached) Object.assign(cached, next);
@@ -2206,8 +2234,9 @@ function persistRow(session: Session, options: {
   executionCapacityWrite?: true;
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
+  legacyCodexInstanceBindingRepair?: true;
 } = {}): void {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite } = options;
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2313,14 +2342,19 @@ function persistRow(session: Session, options: {
       };
     }
     if (durable.cliInstanceBinding) {
-      if (session.cliInstanceBinding && JSON.stringify(session.cliInstanceBinding) !== JSON.stringify(durable.cliInstanceBinding)) {
-        throw new Error('Codex instance binding is immutable');
+      const allowedLegacyRepair = legacyCodexInstanceBindingRepair === true
+        && durable.cliInstanceBinding.source === 'legacy'
+        && session.cliInstanceBinding?.source === 'legacy';
+      if (!allowedLegacyRepair) {
+        if (session.cliInstanceBinding && JSON.stringify(session.cliInstanceBinding) !== JSON.stringify(durable.cliInstanceBinding)) {
+          throw new Error('Codex instance binding is immutable');
+        }
+        // Whole-row writers may hold pre-migration objects. Carry forward the
+        // complete routing identity rather than letting them erase one field.
+        session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
+          cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
+          wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
       }
-      // Whole-row writers may hold pre-migration objects. Carry forward the
-      // complete routing identity rather than letting them erase one field.
-      session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
-        cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
-        wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
   } else {
     if (options.initialEntryAgentHit) session.entryAgentHit = options.initialEntryAgentHit;

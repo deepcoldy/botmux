@@ -12,9 +12,17 @@ export function codexLaunchCatalogEnv(input: {
   botEnv: NodeJS.ProcessEnv;
   isolatedCodexHome?: string;
   instanceBinding?: SessionCliInstanceBindingV1;
+  frozenCodexHome?: string;
 }): NodeJS.ProcessEnv {
   const env = buildEffectiveChildEnv({ base: input.base, botEnv: input.botEnv });
   if (input.isolatedCodexHome) env.CODEX_HOME = input.isolatedCodexHome;
-  applyCodexInstanceEnv(env, input.instanceBinding);
+  applyCodexInstanceEnv(
+    env,
+    input.instanceBinding,
+    input.frozenCodexHome ? { cliConfigDir: input.frozenCodexHome } : undefined,
+  );
+  if (input.frozenCodexHome && (!input.instanceBinding || input.instanceBinding.source === 'legacy')) {
+    env.CODEX_HOME = input.frozenCodexHome;
+  }
   return env;
 }
