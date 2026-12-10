@@ -3043,6 +3043,98 @@ it('#4810 R25: per-candidate split resolution, marker exclusion, truncation cont
   expect(Date.now() - t0).toBeLessThan(2000);
 });
 
+it('#4810 R26: boundary-aware labels, barriers, structured values and quote layers', () => {
+  // review 6283609406 P2-1: compact PRIVATEKEY inside strict base64 is not a label.
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nAAABEGINCCCPRIVATEKEYAAA\n-----END PRIVATE KEY-----\nAFTER-COMPACT-B64',
+  )).toBe('<redacted>\nAFTER-COMPACT-B64');
+
+  // P2-2A: a following base64 line must not complete the slash-BEGIN label.
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\n/BEGIN/A\nPRIVATEKEYAA\n-----END PRIVATE KEY-----\nAFTER-CROSSLABEL-B64',
+  )).toBe('<redacted>\nAFTER-CROSSLABEL-B64');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nAAABEGINCCC\nPRIVATEKEYAA\n-----END PRIVATE KEY-----\nAFTER2',
+  )).toBe('<redacted>\nAFTER2');
+
+  // P2-2B: the embedded base64 candidate must not anchor past the real BEGIN;
+  // the common token `1BEGIN0=` stays intact.
+  const multiPrefix = '1BEGIN0= BEGIN \nPRIVATE\nKEY\nSECRET-MULTI-PREFIX-NOEND';
+  const multiOut = scrubTraceArtifactText(multiPrefix);
+  expect(multiOut).not.toContain('SECRET-MULTI-PREFIX-NOEND');
+  expect(multiOut.startsWith('1BEGIN0=')).toBe(true);
+
+  // P2-3: a standalone bare BEGIN line inside an active block closes even with
+  // no second END (length-5 `BEGIN` is not valid base64).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nBEGIN\ninner\n-----END PRIVATE KEY-----\nLEAK-BARE-BEGIN',
+  )).not.toContain('LEAK-BARE-BEGIN');
+  // Glued base64 controls still keep the post-block tail.
+  for (const body of ['/BEGIN/A', 'AAABEGINCCC', 'BEGINNING', '/BEGIN/CERT/']) {
+    const out = scrubTraceArtifactText(`-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\nAFTER-KEEP`);
+    expect(out.endsWith('\nAFTER-KEEP')).toBe(true);
+  }
+
+  // P2-4: PUBLICFOO/PUBLICLY/CERTAIN are unknown labels; a deep PRIVATE KEY past
+  // the continuation budget must still fail closed (no orphan END).
+  for (const word of ['PUBLICFOO', 'PUBLICLY', 'CERTAIN']) {
+    const input = `-----BEGIN ${word}\n${'GLUELINE\n'.repeat(12)}PRIVATE KEY-----\nSECRET-DEEP-${word}`;
+    expect(scrubTraceArtifactText(input)).not.toContain(`SECRET-DEEP-${word}`);
+  }
+  // The genuine bounded PUBLIC truncation control is preserved verbatim.
+  const publicTrunc = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL-R26';
+  expect(scrubTraceArtifactText(publicTrunc)).toBe(publicTrunc);
+
+  // Supplementary 6283802294 #8: escaped Cookie with a literal multi-line value.
+  const cookieMulti = String.raw`{\"Cookie\":\"foo=FIRST` + '\n' + String.raw`bar=SECOND-R26\"`;
+  expect(scrubTraceArtifactText(cookieMulti)).not.toContain('SECOND-R26');
+  expect(scrubTraceArtifactText(cookieMulti)).toContain('Cookie');
+
+  // #9: keyed multi-line sessionIds array (unindented and indented) is consumed
+  // to its matching close.
+  for (const arr of [
+    'sessionIds=[\nopaque-a-r26,\nopaque-b-r26\n]',
+    'sessionIds = [\n  opaque-a-r26,\n  opaque-b-r26,\n]',
+  ]) {
+    const out = scrubTraceArtifactText(arr);
+    expect(out).not.toContain('opaque-a-r26');
+    expect(out).not.toContain('opaque-b-r26');
+  }
+
+  // #10: raw dotted assignment uses the full path classifier.
+  expect(scrubTraceArtifactText('session.id=OPAQUE-DOT')).toBe('session.id=<redacted>');
+  expect(scrubTraceArtifactText('request.sid=OPAQUE-SID')).not.toContain('OPAQUE-SID');
+  expect(scrubTraceArtifactText('status.id=KEEP-ID')).toBe('status.id=KEEP-ID');
+
+  // #11: malformed orphan private END fails closed to EOF; canonical keeps tail.
+  const malformedOrphan = 'KEY-BEFORE\n-----END PRIVATE KEY----- trailing\nKEY-AFTER-R26';
+  const malformedOut = scrubTraceArtifactText(malformedOrphan);
+  expect(malformedOut).not.toContain('KEY-AFTER-R26');
+  expect(malformedOut).not.toContain('KEY-BEFORE');
+  const canonicalOrphan = 'SECRET-MID\n-----END PRIVATE KEY-----\nKEY-AFTER-CANON';
+  const canonicalOut = scrubTraceArtifactText(canonicalOrphan);
+  expect(canonicalOut).not.toContain('SECRET-MID');
+  expect(canonicalOut).toContain('KEY-AFTER-CANON');
+
+  // #12: exactly two JSON.stringify layers with a trailing content backslash.
+  const bsSecret = JSON.stringify(JSON.stringify({ password: 'SECRET-BS\\' })) + '\nPUBLIC-AFTER-R26';
+  const bsOut = scrubTraceArtifactText(bsSecret);
+  expect(bsOut).not.toContain('SECRET-BS');
+  expect(bsOut).toContain('PUBLIC-AFTER-R26');
+  // No-trailing-backslash control keeps the same shape and the tail.
+  const plainSecret = JSON.stringify(JSON.stringify({ password: 'SECRET-PLAIN' })) + '\nPUBLIC-AFTER-R26B';
+  const plainOut = scrubTraceArtifactText(plainSecret);
+  expect(plainOut).not.toContain('SECRET-PLAIN');
+  expect(plainOut).toContain('PUBLIC-AFTER-R26B');
+
+  // Perf #5: many candidates sharing one huge continuation line stay linear and
+  // leave the non-eligible storm unchanged.
+  const perfInput = 'BEGIN '.repeat(100) + '\n' + ('PRIVATEKEY' + ' '.repeat(8000)).repeat(100) + 'A';
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(perfInput)).toBe(perfInput);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
