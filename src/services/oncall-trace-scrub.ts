@@ -381,18 +381,21 @@ const EMPTY_KEYS: ReadonlyArray<PrivateKeyOccurrence> = [];
 /** Bounded cross-line lookahead for a PRIVATE KEY label split across lines in a
  *  dash-less header (`BEGIN PRIVATE` / `KEY`, `BEGIN PGP` / `PRIVATE KEY BLOCK`).
  *  The first physical line is scanned in full (so long same-line glue does not
- *  truncate); continuation across lines is capped. `truncated` means the bound
- *  was exhausted before a definitive key/EOF result while a private prefix was
- *  seen, so the caller must fail closed rather than ignore the candidate. */
+ *  truncate); continuation across lines is capped. `eligible` mirrors the
+ *  same-line rule: the completing KEY is terminal on its line or followed by a
+ *  dash run; trailing label prose (`KEY migration notes`) is not eligible and the
+ *  caller defers it like the single-line case. `truncated` means the bound was
+ *  exhausted before a definitive result while a private prefix was seen. */
 function bareSplitPrivateLabel(
   text: string,
   kwEnd: number,
-): { found: boolean; closed: boolean; truncated: boolean } {
+): { found: boolean; eligible: boolean; closed: boolean; truncated: boolean } {
   let p = kwEnd;
   let compact = '';
+  const compactOffset: number[] = [];
   let lines = 0;
   let chars = 0;
-  let closed = false;
+  let anyDash = false;
   const MAX_LINES = 8;
   const MAX_CHARS = 2048;
   while (p < text.length && chars < MAX_CHARS) {
@@ -403,25 +406,57 @@ function bareSplitPrivateLabel(
     }
     for (let q = p; q < e; q++) {
       const c = text[q]!;
-      if (/[A-Za-z0-9]/.test(c)) compact += c.toUpperCase();
+      if (/[A-Za-z0-9]/.test(c)) {
+        compact += c.toUpperCase();
+        compactOffset.push(q);
+      }
     }
-    if (/-{1,}/.test(text.slice(p, e))) closed = true;
-    if (compact.includes('PRIVATEKEY')) return { found: true, closed, truncated: false };
-    if (e >= text.length) return { found: false, closed, truncated: false }; // definitive EOF
+    if (/-{1,}/.test(text.slice(p, e))) anyDash = true;
+    const at = compact.indexOf('PRIVATEKEY');
+    if (at >= 0) {
+      const keyEnd = compactOffset[at + 9]! + 1;
+      // End of the physical line carrying the final Y of KEY.
+      let keyLineEnd = keyEnd;
+      while (keyLineEnd < text.length && text[keyLineEnd] !== '\n' && text[keyLineEnd] !== '\r') keyLineEnd++;
+      let terminal = true;
+      let closed = false;
+      for (let q = keyEnd; q < keyLineEnd; q++) {
+        const c = text[q]!;
+        if (/[A-Za-z0-9]/.test(c)) terminal = false;
+        if (c === '-') closed = true;
+      }
+      return { found: true, eligible: terminal || closed, closed: closed || anyDash, truncated: false };
+    }
+    if (e >= text.length) return { found: false, eligible: false, closed: anyDash, truncated: false }; // EOF
     if (text[e] === '\r' && text[e + 1] === '\n') p = e + 2;
     else p = e + 1;
     lines++;
     if (lines >= MAX_LINES) {
       return {
-        found: false,
-        closed,
+        found: false, eligible: false, closed: anyDash,
         truncated: compact.includes('PRIVATE') || compact.includes('PGP'),
       };
     }
   }
-  // Char budget exhausted mid-region with a private prefix seen: unresolved
-  // split candidate -> caller fails closed.
-  return { found: false, closed, truncated: compact.includes('PRIVATE') || compact.includes('PGP') };
+  return {
+    found: false, eligible: false, closed: anyDash,
+    truncated: compact.includes('PRIVATE') || compact.includes('PGP'),
+  };
+}
+
+/** Whether a regex-matched `BEGIN` is a structural nested marker rather than a
+ *  substring of base64 body. A token at a word boundary is structural; a
+ *  letter-glued match (`XBEGIN …`, `BEGINX …`) only counts when the remainder of
+ *  its line carries a PEM label word or a closing dash run — so `AAABEGINCCC` in
+ *  a base64 body does not swallow the following public text. */
+function looksLikeNestedBegin(text: string, bs: number, be: number): boolean {
+  if (!isAsciiLetter(text[bs - 1]) && !isAsciiLetter(text[be])) return true;
+  let eol = be;
+  while (eol < text.length && text[eol] !== '\n' && text[eol] !== '\r') eol++;
+  const window = text.slice(be, Math.min(eol, be + 96));
+  // A glue letter plus a PEM label word (CERT covers CERTIFICATE) or any dash
+  // run is a declaration; a bare base64 substring (`AAABEGINCCC`) has neither.
+  return /(PRIVATE|PUBLIC|CERT|PGP|RSA|DSA|EC)/i.test(window) || /-{1,}/.test(window);
 }
 
 /** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
@@ -564,7 +599,7 @@ function parsePemMarker(
     }
     if (linePrivatePrefix.has(lineIndex) || tailBlank) {
       const split = bareSplitPrivateLabel(text, kwEnd);
-      if (split.found) {
+      if (split.found && split.eligible) {
         return {
           kind,
           start: kwStart,
@@ -578,6 +613,24 @@ function parsePemMarker(
           deferred: false,
           lineIndex,
           splitLabel: true,
+        };
+      }
+      // Cross-line completion with trailing label prose after KEY (`BEGIN PRIVATE`
+      // / `KEY migration notes`) is the split analogue of the same-line deferred
+      // prose case: record a pending candidate rather than force-redact.
+      if (split.found) {
+        return {
+          kind,
+          start: kwStart,
+          end: kwEnd,
+          label: 'PRIVATE KEY',
+          privateKey: true,
+          canonical: false,
+          adjacentKeyword: false,
+          wordGlued,
+          markerClosed: false,
+          deferred: true,
+          lineIndex,
         };
       }
       // Budget exhausted after a private prefix: fail closed at the start.
@@ -874,14 +927,14 @@ function scrubPemBlocks(text: string): string {
   while ((markerMatch = pemKeywordPattern.exec(text))) {
     const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys, linePrivateKeys, linePrivatePrefix);
     if (!marker) {
-      // Inside an active private block, ANY nested BEGIN the bare parser did not
-      // classify as a private marker is structural and must converge closed:
-      // standalone (`BEGIN PUBLIC KEY`), letter-glued with marker form
-      // (`XBEGIN PUBLIC KEY-----`, `BEGINX CERTIFICATE-----`), etc. A block is
-      // already being redacted, so fail-closed on an unclassified BEGIN cannot
-      // leak; idle prose is unaffected because this branch requires active.
+      // Inside an active private block, a structural nested BEGIN the bare parser
+      // did not classify (e.g. bare `BEGIN PUBLIC KEY`, or a glued
+      // `XBEGIN PUBLIC KEY-----`) converges closed. A mere BEGIN substring in
+      // base64 body (`AAABEGINCCC`) is not structural and must leave the block
+      // end and trailing public text intact.
       if (activeLabel !== null && markerMatch[1]!.toUpperCase() === 'BEGIN') {
-        return failClosed(markerMatch.index);
+        const bs = markerMatch.index;
+        if (looksLikeNestedBegin(text, bs, bs + 5)) return failClosed(bs);
       }
       continue;
     }

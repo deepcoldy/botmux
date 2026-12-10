@@ -2854,6 +2854,25 @@ it('#4810 R22: recognized split at EOF truncates; continuation cap exhaustion fa
   expect(Date.now() - t0).toBeLessThan(2000);
 });
 
+it('#4810 R23: base64 BEGIN substring is not nested; cross-line trailing prose defers', () => {
+  // review 6279045986 P2-1: an unclassified BEGIN inside legal base64 body must
+  // not trigger fail-closed-to-EOF; the real END closes and AFTER survives.
+  const base64 = '-----BEGIN PRIVATE KEY-----\n\nAAABEGINCCC\n\n-----END PRIVATE KEY-----\n\nAFTER';
+  expect(scrubTraceArtifactText(base64)).toBe('<redacted>\n\nAFTER');
+  // A glued marker that DOES carry label/dash evidence still converges in active.
+  const gluedDecl = '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN PUBLIC KEY-----\ninner\n-----END PRIVATE KEY-----\nLEAK-GLUE';
+  expect(scrubTraceArtifactText(gluedDecl)).not.toContain('LEAK-GLUE');
+  // A base64-style glued substring with no label evidence does not.
+  const b64 = '-----BEGIN PRIVATE KEY-----\nAAABEGINCCC\n-----END PRIVATE KEY-----\nKEEP';
+  expect(scrubTraceArtifactText(b64)).toBe('<redacted>\nKEEP');
+
+  // P2-2: cross-line completion followed by trailing label prose is the split
+  // analogue of the single-line deferred case and stays preserved.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\n\nKEY migration notes')).toBe('BEGIN PRIVATE\n\nKEY migration notes');
+  // A clean cross-line label (KEY ends the line) still redacts.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE\nKEY\nSECRET-CLEAN-SPLIT')).not.toContain('SECRET-CLEAN-SPLIT');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
