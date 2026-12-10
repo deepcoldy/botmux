@@ -2873,9 +2873,15 @@ export function UpdateCard(props: {
     const errorBanner = props.statusError ? (
       <p className="hint-warn" role="alert">{tr('update.checkFailed')}: {props.statusError}</p>
     ) : null;
+    // 最近一次状态读取失败时，缓存快照的能力字段可能已过期：所有会改版本的
+    // 动作（普通更新、本地更新、强制更新、Install Release）一律禁用，只保留
+    // Check（重试）与 Restart（应用已安装版本）。store 失败时已把
+    // updateSupported/rollbackSupported 置 false，但本地开发与 source-release
+    // 分支不看这两个字段，这里用 statusError 统一兜住。
+    const versionActionBlocked = props.statusError !== null;
     // Local-dev: enable the button only when the checkout is a git worktree we
     // can pull; the generic path still requires a supported package manager.
-    const updateDisabled = props.busy || s.sourceReleasePending === true
+    const updateDisabled = props.busy || versionActionBlocked || s.sourceReleasePending === true
       || (s.localDevInstall ? !s.localDevUpdatable : !s.updateSupported);
     const updateLabel = s.localDevInstall ? tr('update.btnUpdateLocalDev') : tr('update.btnUpdate');
     inner = (
@@ -2900,7 +2906,7 @@ export function UpdateCard(props: {
           </button>
           <button type="button" className="page-primary-action" data-up="update" disabled={updateDisabled} onClick={props.onUpdate}>{updateLabel}</button>
           {s.localDevInstall && props.onForceUpdate ? <button type="button" data-up="force-update" disabled={updateDisabled} onClick={props.onForceUpdate}>{tr('update.forceButton')}</button> : null}
-          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
+          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || versionActionBlocked || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
           <button type="button" data-up="restart" disabled={props.busy} onClick={props.onRestart}>{tr('update.btnRestart')}</button>
         </div>
         {s.localDevInstall && props.onForceUpdate ? <p className="hint-warn">{tr('update.forceHint')}</p> : null}

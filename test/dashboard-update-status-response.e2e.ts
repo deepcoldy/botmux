@@ -778,4 +778,68 @@ describe('recovering from an unreadable version response', () => {
       await page.close();
     }
   });
+
+  // 第四轮 P2（fail-open）：缓存错误态下所有「会改版本」的按钮都必须禁用，
+  // 包括不走 updateSupported 的本地更新/强制更新与 Install Release；Check 与
+  // Restart 保持可用。正对照：失败前这些按钮是可用的。
+  it.each([
+    ['local-dev', {
+      patch: { current: '3.60.0', latest: '3.60.0', localDevInstall: true, localDevUpdatable: true, updateSupported: true },
+      buttons: ['[data-up=update]', '[data-up=force-update]'],
+    }],
+    ['source-release', {
+      patch: { current: '3.66.0', latest: '3.61.0', behind: true, sourceReleaseAvailable: true },
+      buttons: ['[data-up=install-release]'],
+    }],
+  ] as const)('disables version-changing actions in the cached error state (%s)', async (_kind, variant) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [];
+    let failManualRefresh = false;
+    const healthy = { ...status, ...variant.patch };
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const path = url.pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') {
+          if (failManualRefresh && url.searchParams.has('refresh')) {
+            return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          }
+          return route.fulfill({ json: healthy });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      await card.locator('.update-version strong').waitFor();
+      for (const selector of variant.buttons) {
+        const btn = card.locator(selector);
+        await btn.waitFor();
+        // 正对照：健康缓存下这些版本变更动作可用。
+        await expect.poll(() => btn.isDisabled()).toBe(false);
+      }
+
+      await page.locator('.dashboard-version-chip').click();
+      failManualRefresh = true;
+      await page.locator('.dashboard-version-refresh').click();
+      await page.locator('.dashboard-version-message[role=alert]').first().waitFor();
+
+      for (const selector of variant.buttons) {
+        await expect.poll(() => card.locator(selector).isDisabled(), { timeout: 3000 }).toBe(true);
+      }
+      // 重试（Check）与应用已安装版本（Restart）不受读取失败阻断。
+      await expect.poll(() => card.locator('[data-up=check]').isDisabled()).toBe(false);
+      await expect.poll(() => card.locator('[data-up=restart]').isDisabled()).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
 });
