@@ -9667,6 +9667,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
+  '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',
   '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
@@ -22395,7 +22396,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const mentionRaw = argValue(rest, '--mention');
   const useJson = rest.includes('--json') || questionsFile !== undefined;
   const multiSelect = rest.includes('--multi');
-  const positionalArgs = positionals(rest, ['--json', '--multi']);
+  const noWait = rest.some(arg => arg === '--no-wait' || arg === '--no-wait=true');
+  const positionalArgs = positionals(rest, ['--json', '--multi', '--no-wait']);
 
   let options;
   let questions;
@@ -22459,6 +22461,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     timeoutMs,
     // Stable invocation identity: reconnect without posting a second card.
     originKind: 'explicit',
+    ...(noWait ? { noWait: true } : {}),
     ...(answererOpenId ? { answererOpenId } : {}),
     requestId: requestId ?? randomUUID(),
     ...(liveAskOrigin?.turnId ? { originTurnId: liveAskOrigin.turnId } : {}),
@@ -22474,7 +22477,90 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const protectAskWait = () => {
     console.error('botmux ask: 正在等待真人回答；Ctrl-C 不取消确认，请等待回答或正常超时。');
   };
-  process.on('SIGINT', protectAskWait);
+  const protectNoWait = () => {
+    console.error('botmux ask: --no-wait 正在确认登记与卡片送达；Ctrl-C 不会取消已登记的卡片。');
+  };
+  if (!noWait) process.on('SIGINT', protectAskWait);
+  else process.on('SIGINT', protectNoWait);
+
+  if (noWait) {
+    // The registration is idempotent by requestId (the daemon joins the live
+    // registration / replays the terminal result). A transport error whose
+    // outcome is unknown (socket reset after the daemon committed, 5xx,
+    // startup window) is therefore retried with the SAME requestId so a
+    // lost response does not make the caller report failure while the card is
+    // in fact live. Deterministic 4xx fails immediately.
+    const maxRegistrationAttempts = 3;
+    let pending: unknown;
+    let registrationError: unknown;
+    for (let attempt = 1; attempt <= maxRegistrationAttempts; attempt++) {
+      try {
+        pending = await postAsk(body);
+        registrationError = undefined;
+        break;
+      } catch (err) {
+        registrationError = err;
+        const retryable = (err as { retryable?: boolean } | null)?.retryable === true;
+        if (!retryable || attempt === maxRegistrationAttempts) break;
+        await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+      }
+    }
+    if (registrationError) {
+      const message = (registrationError as Error).message;
+      try {
+        await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: message }) + '\n');
+      } catch { /* stdout failure still exits non-zero below */ }
+      console.error(`botmux ask: --no-wait 登记失败：${message}`);
+      process.exit(3);
+    }
+    const meta = (pending ?? {}) as Record<string, unknown>;
+    const requestIdOut = typeof meta.requestId === 'string' ? meta.requestId : body.requestId;
+    if (meta.status === 'pending') {
+      const payload: Record<string, unknown> = { requestId: requestIdOut, status: 'pending' };
+      if (typeof meta.askId === 'string') payload.askId = meta.askId;
+      if (typeof meta.cardMessageId === 'string') payload.cardMessageId = meta.cardMessageId;
+      await writeAndFlush(process.stdout, JSON.stringify(payload) + '\n');
+      process.exit(0);
+    }
+    // An older daemon (or a native-gateway `ended` route) answers with a raw
+    // terminal AskResult instead of the {status} registration envelope. Accept
+    // that shape as an already-settled registration rather than reporting a
+    // misleading confirmation failure.
+    const rawResultKind = typeof meta.kind === 'string' ? meta.kind : undefined;
+    const settledResult = meta.status === 'settled'
+      ? (meta.result ?? null)
+      : (rawResultKind === 'answered' || rawResultKind === 'timedOut' || rawResultKind === 'invalidated'
+        ? meta
+        : undefined);
+    if (meta.status === 'settled' || settledResult !== undefined) {
+      const resultKind = (settledResult as Record<string, unknown> | null | undefined)?.kind;
+      try {
+        await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: settledResult }) + '\n');
+      } catch (writeError) {
+        // Do not acknowledge: the daemon sweep can still recover the receipt.
+        console.error(`botmux ask: stdout 输出失败：${writeError instanceof Error ? writeError.message : String(writeError)}`);
+        process.exit(1);
+      }
+      // The caller consumed the terminal result over stdout, exactly like the
+      // blocking path. Acknowledge transport delivery so the receipt is marked
+      // consumed and the sweep does not dispatch a duplicate recovery turn.
+      // Best effort: a lost ack leaves the durable sweep as at-least-once.
+      try {
+        const ackBody: Record<string, unknown> = { ...body, acknowledge: true };
+        delete ackBody.noWait;
+        await postAsk(ackBody);
+      } catch { /* durable receipt + sweep handles ambiguous delivery */ }
+      if (resultKind === 'answered') process.exit(0);
+      console.error(`botmux ask: --no-wait 登记的卡片已落到 ${typeof resultKind === 'string' ? resultKind : '未知结局'}，未进入等待`);
+      process.exit(3);
+    }
+    try {
+      await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: 'daemon did not confirm a pending ask' }) + '\n');
+    } catch { /* fall through to the non-zero exit */ }
+    console.error('botmux ask: --no-wait 登记失败：daemon 未确认 pending 状态');
+    process.exit(3);
+  }
+
   let result: import('./core/ask-types.js').AskResult;
   try {
     const { waitForExplicitAskResult } = await import('./core/explicit-ask-continuation.js');

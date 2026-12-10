@@ -1242,3 +1242,54 @@ describe('submitCustomReply actor context — bot / union 身份透传给 checke
     })).toBe('unauthorized');
   });
 });
+
+describe('single-fire settlement for no-wait wake', () => {
+  it('a duplicate submit is an idempotent ack with one settle notification', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'single', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).toBe('accepted');
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).toBe('already_settled');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', answers: [['yes']] });
+    expect(dispatcher.settleCalls).toHaveLength(1);
+  });
+
+  it('a submit that wins the race keeps the timeout from settling a second time', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'race-submit', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).toBe('accepted');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', answers: [['yes']] });
+    expect(dispatcher.settleCalls).toHaveLength(1);
+  });
+
+  it('a timeout that wins the race keeps a late submit from settling anything', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'race-timeout', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(waiting).resolves.toMatchObject({ kind: 'timedOut', timedOut: true });
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).not.toBe('accepted');
+    expect(dispatcher.settleCalls).toHaveLength(1);
+    expect(dispatcher.settleCalls[0]!.result.kind).toBe('timedOut');
+  });
+
+  it('an invalidation that wins keeps a later submit from waking the session', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'race-invalid', timeoutMs: 5_000 }));
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    invalidateAll('session closed');
+    await expect(waiting).resolves.toMatchObject({ kind: 'invalidated' });
+    expect(submitAsk({ askId: card.askId, nonce: card.nonce, by: 'ou_owner', selections: [['yes']] })).not.toBe('accepted');
+    expect(dispatcher.settleCalls).toHaveLength(1);
+  });
+});

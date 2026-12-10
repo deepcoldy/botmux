@@ -44,6 +44,9 @@ export interface AskApiBody {
    * Never grants talk/approval authority. */
   answererOpenId?: string;
   asyncFailure?: 'limit' | 'invalid_questions';
+  /** Return after durable registration and card delivery instead of
+   *  waiting for the answer. Explicit invocations only. */
+  noWait?: boolean;
 }
 
 export type AskApiBodyError =
@@ -73,6 +76,7 @@ export type AskApiBodyError =
   | 'bad_originKind'
   | 'bad_mentionedOpenId'
   | 'bad_acknowledge'
+  | 'bad_noWait'
   | 'bad_asyncUserInput';
 
 /** Validate the request body. Returns either the parsed body or an error code
@@ -140,6 +144,9 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
 
   if (r.acknowledge !== undefined && typeof r.acknowledge !== 'boolean') return { error: 'bad_acknowledge' };
 
+  if (r.noWait !== undefined && (typeof r.noWait !== 'boolean' || (r.noWait && originKind !== 'explicit')
+    || (r.noWait && r.acknowledge === true))) return { error: 'bad_noWait' };
+
   if (r.asyncFailure !== undefined && (!isCodexAsyncAskOrigin(originKind)
     || (r.asyncFailure !== 'limit' && r.asyncFailure !== 'invalid_questions'))) return { error: 'bad_asyncUserInput' };
   let questions: AskQuestion[];
@@ -191,6 +198,7 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     ...(originKind !== undefined ? { originKind } : {}),
     ...(mentionedOpenId !== undefined ? { mentionedOpenId } : {}),
     ...(r.acknowledge !== undefined ? { acknowledge: r.acknowledge as boolean } : {}),
+    ...(r.noWait !== undefined ? { noWait: r.noWait as boolean } : {}),
     ...(asyncUserInput ? { asyncUserInput } : {}),
     ...(r.asyncFailure ? { asyncFailure: r.asyncFailure as 'limit' | 'invalid_questions' } : {}),
   };
@@ -202,6 +210,28 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     return { error: 'unsupported_fields' };
   }
   return parsed;
+}
+
+/**
+ * `--no-wait` depends on the explicit-Ask receipt plus the sweep to deliver
+ * the later answer as a recovery turn in the same session. Two delivery modes
+ * intentionally have NO such consumer: native-gateway asks are polled by the
+ * gateway inside the original execution and are never re-dispatched, and
+ * document / `doc:` asks are delivered privately and explicitly skipped by the
+ * sweep. Returning `pending` for those would lose the answer after the CLI
+ * exits, so callers must reject `noWait` up front for them.
+ */
+export function noWaitUnsupportedReason(input: {
+  nativeGatewayOrigin?: unknown;
+  deliveryTarget?: unknown;
+  chatId?: string;
+}): 'no_wait_native_gateway_unsupported' | 'no_wait_document_delivery_unsupported' | undefined {
+  if (input.nativeGatewayOrigin !== undefined) return 'no_wait_native_gateway_unsupported';
+  if (input.deliveryTarget !== undefined) return 'no_wait_document_delivery_unsupported';
+  if (typeof input.chatId === 'string' && input.chatId.startsWith('doc:')) {
+    return 'no_wait_document_delivery_unsupported';
+  }
+  return undefined;
 }
 
 /** The requested mention, or undefined when it may not be drawn. A card that mentions a bot is

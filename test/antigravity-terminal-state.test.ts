@@ -45,6 +45,7 @@ describe('Antigravity terminal topic state isolation', () => {
     const { home, shared } = fixture();
     writeFileSync(join(shared, 'settings.json'), '{"trustedWorkspaces":["/repo"]}');
     writeFileSync(join(shared, 'antigravity-oauth-token'), 'token-v1');
+    writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"mcp-v1"}}');
     writeFileSync(join(shared, 'installation_id'), 'install-1');
     writeFileSync(join(shared, 'cache', 'onboarding.json'), '{"onboardingComplete":true}');
     writeFileSync(join(shared, 'cache', 'default_project_id.txt'), 'default-cli-project');
@@ -59,7 +60,7 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(a).not.toBe(b);
 
     // Relative symlinks keep links valid across symlinked homes and sandbox overlays.
-    for (const rel of ['settings.json', 'antigravity-oauth-token', 'installation_id', join('cache', 'onboarding.json'), join('cache', 'default_project_id.txt')]) {
+    for (const rel of ['settings.json', 'antigravity-oauth-token', 'mcp_oauth_tokens.json', 'installation_id', join('cache', 'onboarding.json'), join('cache', 'default_project_id.txt')]) {
       const target = join(b, rel);
       expect(lstatSync(target).isSymbolicLink()).toBe(true);
       expect(isAbsolute(readlinkSync(target))).toBe(false);
@@ -71,6 +72,8 @@ describe('Antigravity terminal topic state isolation', () => {
     // Token rotation in shared store is visible immediately through the link.
     writeFileSync(join(shared, 'antigravity-oauth-token'), 'token-v2');
     expect(readFileSync(join(b, 'antigravity-oauth-token'), 'utf8')).toBe('token-v2');
+    writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"mcp-v2"}}');
+    expect(readFileSync(join(b, 'mcp_oauth_tokens.json'), 'utf8')).toContain('"token":"mcp-v2"');
 
     // Never share restart-recovery databases, history or per-topic conversation caches.
     mkdirSync(join(a, 'conversations'));
@@ -298,18 +301,25 @@ describe('Antigravity terminal topic state isolation', () => {
     // Shared live oauth token is absent when prepareAntigravityTerminalState runs.
     const root = prepareAntigravityTerminalState({ home, sessionId: 'pool-topic' });
     expect(existsSync(join(root, 'antigravity-oauth-token'))).toBe(false);
+    expect(existsSync(join(root, 'mcp_oauth_tokens.json'))).toBe(false);
 
     // Managed account pool later restores the live token to the shared dir.
     writeFileSync(join(shared, 'antigravity-oauth-token'), 'restored-active-token');
+    writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"restored"}}');
     syncAntigravityTerminalSharedLinks(root, home);
 
     const linkPath = join(root, 'antigravity-oauth-token');
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
     expect(isAbsolute(readlinkSync(linkPath))).toBe(false);
     expect(readFileSync(linkPath, 'utf8')).toBe('restored-active-token');
+    const mcpLinkPath = join(root, 'mcp_oauth_tokens.json');
+    expect(lstatSync(mcpLinkPath).isSymbolicLink()).toBe(true);
+    expect(isAbsolute(readlinkSync(mcpLinkPath))).toBe(false);
+    expect(readFileSync(mcpLinkPath, 'utf8')).toContain('"token":"restored"');
     // Calling again is a safe no-op (no EEXIST).
     syncAntigravityTerminalSharedLinks(root, home);
     expect(readFileSync(linkPath, 'utf8')).toBe('restored-active-token');
+    expect(readFileSync(mcpLinkPath, 'utf8')).toContain('"token":"restored"');
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {
