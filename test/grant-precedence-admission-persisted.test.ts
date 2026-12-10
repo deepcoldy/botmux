@@ -38,6 +38,7 @@ const chatKey = `chat:${CHAT}:${BOT}`;
 const globalKey = `global:${BOT}`;
 
 let dir: string;
+let savedMode: string | undefined;
 
 async function boot(extra: { globalQuota?: boolean; globalExpiry?: boolean; chatUsed: number }) {
   const quotaState: Record<string, { limit: number; used: number }> = { [chatKey]: { limit: 3, used: extra.chatUsed } };
@@ -70,10 +71,15 @@ describe('global-over-chat precedence on the persisted admission path', () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-prec-db-'));
     process.env.BOTS_CONFIG = join(dir, 'bots.json');
     process.env.SESSION_DATA_DIR = dir;
+    // 固定为非 primary：primary 模式会选 bots.json 后端并在准入处 fail closed（见 initGrantStateForDaemon）。
+    savedMode = process.env.BOTMUX_COORDINATION_MODE;
+    process.env.BOTMUX_COORDINATION_MODE = 'disabled';
   });
   afterEach(() => {
     delete process.env.BOTS_CONFIG;
     delete process.env.SESSION_DATA_DIR;
+    if (savedMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+    else process.env.BOTMUX_COORDINATION_MODE = savedMode;
     rmSync(dir, { recursive: true, force: true });
   });
 
