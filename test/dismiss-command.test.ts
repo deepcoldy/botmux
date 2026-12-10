@@ -528,6 +528,42 @@ describe('dismissSessionGroup in an ordinary group', () => {
     expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'unknown'))
       .toThrow(ChatDeletionInProgressError);
     expect(getPendingDismiss(TEST_DATA_DIR, CHAT)).toBeDefined();
+    expect(await dismissSessionGroup(group)).toMatchObject({
+      status: 'disband_failed', error: 'deletion_guard_unconfirmed',
+    });
+    expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'still-unknown'))
+      .toThrow(ChatDeletionInProgressError);
+  });
+
+  it.each(['retained', 'disbanded'] as const)('recovers a sticky pending marker on explicit retry: %s', async outcome => {
+    const { state } = await groupConfirmed();
+    h.disband.mockResolvedValue({ ok: false, error: 'timeout' });
+    h.retained.mockResolvedValue(undefined);
+    expect((await dismissSessionGroup({ ...group, confirmedState: state })).status).toBe('disband_failed');
+    expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'before-retry'))
+      .toThrow(ChatDeletionInProgressError);
+
+    if (outcome === 'retained') {
+      h.gone.mockResolvedValue(undefined);
+      h.retained.mockResolvedValue(true);
+      h.disband.mockResolvedValue({ ok: true });
+    } else {
+      h.gone.mockResolvedValue('disbanded');
+      h.owns.mockResolvedValue({ ok: false, reason: 'not_bot_owned' });
+      h.owns.mockClear();
+    }
+    const next = outcome === 'retained' ? await groupConfirmed() : undefined;
+    const result = await dismissSessionGroup(outcome === 'retained'
+      ? { ...group, confirmedState: next!.state }
+      : group);
+    expect(result).toEqual({
+      status: 'dismissed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 2, ordinaryGroup: true,
+    });
+    expect(h.disband).toHaveBeenCalledTimes(outcome === 'retained' ? 2 : 1);
+    if (outcome === 'disbanded') expect(h.owns).not.toHaveBeenCalled();
+    expect(getPendingDismiss(TEST_DATA_DIR, CHAT)).toBeUndefined();
+    expect(() => withChatSessionCreationFenceSync(TEST_DATA_DIR, CHAT, false, () => 'completed'))
+      .toThrow(ChatDeletionInProgressError);
   });
 
   it('completes the tombstone and merges the receipt when read-back proves disbanding', async () => {

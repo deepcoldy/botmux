@@ -17,9 +17,9 @@ import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon, type OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 import { getSessionGroup, removeSessionGroup } from '../services/session-groups-store.js';
 import { listSessionsStrict, findActiveSessionsByChatStrict } from '../services/session-store.js';
-import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
+import { acquireChatDeletionGuardSync, getChatDeletionGuardSync, type ChatDeletionGuard } from '../services/chat-deletion-guard.js';
 import { disbandChat, probeChatGone, probeChatRetained, proveLocalBotOnlyChat, type LocalBotOnlyChatProof } from '../services/groups-store.js';
-import { clearPendingDismiss, mergePendingDismiss, type PendingDismissRecord } from '../services/pending-dismiss-store.js';
+import { clearPendingDismiss, getPendingDismiss, mergePendingDismiss, type PendingDismissRecord } from '../services/pending-dismiss-store.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -221,6 +221,76 @@ async function disbandWithLocalPeers(
   return { ok: false, error: errors.filter(Boolean).join('; ') };
 }
 
+function completeDismissal(args: {
+  request: DismissRequest;
+  dataDir: string;
+  deletionGuard: ChatDeletionGuard;
+  pending: PendingDismissRecord;
+  ordinaryGroup?: true;
+  cleanupWorkingDirs?: string[];
+  disbandedByAppId?: string;
+  afterDisbanded?: () => void;
+}): DismissResult {
+  const { request, dataDir, deletionGuard, pending, ordinaryGroup } = args;
+  try { deletionGuard.complete(); }
+  catch (error) { logger.warn(`[dismiss] cannot finalize deletion tombstone: ${error}`); }
+  args.afterDisbanded?.();
+  try {
+    clearPendingDismiss(dataDir, request.chatId);
+  } catch (error) {
+    // The chat is already gone. Keep the successful outcome truthful and leave
+    // the stale record to expire rather than hiding the completed dismissal.
+    logger.warn(`[dismiss] cannot clear retry context: ${error}`);
+  }
+  return {
+    status: 'dismissed',
+    workingDirs: pending.workingDirs,
+    closedSessionCount: pending.closedSessionCount,
+    ...(request.trustedHost ? { cleanupWorkingDirs: args.cleanupWorkingDirs ?? [] } : {}),
+    ...(request.trustedHost && args.disbandedByAppId ? { disbandedByAppId: args.disbandedByAppId } : {}),
+    ...(ordinaryGroup ? { ordinaryGroup } : {}),
+  };
+}
+
+/** Recover an already-finished deletion before ordinary ownership is checked:
+ * a dissolved chat can no longer prove Bot ownership, but its operation-owned
+ * marker and authoritative read-back still prove the successful outcome. */
+async function recoverDismissedGroup(args: DismissRequest): Promise<DismissResult | undefined> {
+  if (args.disbandChat === false) return undefined;
+  const dataDir = args.dataDir ?? config.session.dataDir;
+  const previousGuard = getChatDeletionGuardSync(dataDir, args.chatId);
+  if (!previousGuard) return undefined;
+  const pending = getPendingDismiss(dataDir, args.chatId);
+  // A completed tombstone is permanent history, not a reason to send a second
+  // receipt. Recover it only while a failed-disband journal still needs settling.
+  if (previousGuard.phase === 'completed' && !pending) return undefined;
+  const pendingContext = pending ?? {
+    workingDirs: [], closedSessionCount: 0, createdAt: Date.now(), updatedAt: Date.now(),
+  };
+  if (previousGuard.phase === 'pending') {
+    const gone = await probeChatGone(args.larkAppId, args.chatId);
+    if (gone !== 'disbanded') {
+      const retained = gone === 'bot_removed' || await probeChatRetained(args.larkAppId, args.chatId) === true;
+      if (retained) return undefined;
+      return {
+        status: 'disband_failed', error: 'deletion_guard_unconfirmed',
+        workingDirs: pendingContext.workingDirs, closedSessionCount: pendingContext.closedSessionCount,
+        ...(args.trustedHost ? { cleanupWorkingDirs: [] } : {}),
+      };
+    }
+  }
+  const entry = getSessionGroup(args.chatId);
+  return completeDismissal({
+    request: args,
+    dataDir,
+    deletionGuard: previousGuard,
+    pending: pendingContext,
+    ordinaryGroup: entry ? undefined : true,
+    cleanupWorkingDirs: [],
+    afterDisbanded: entry ? () => removeSessionGroup(args.chatId) : undefined,
+  });
+}
+
 /** Persist the fully-closed context before disbanding, then merge every failed
  *  attempt into the eventual receipt. Cleanup-only calls deliberately neither
  *  create nor consume pending state. */
@@ -247,18 +317,11 @@ async function finishDismissal(args: {
   }
 
   const dataDir = request.dataDir ?? config.session.dataDir;
-  // The durable marker, not a repeated inventory read, closes the async window
-  // through pending writes, membership revalidation and peer disband fallback.
-  // Any creator that committed before this fence is visible to inventorySettled;
-  // later create/resume/transfer writes fail at the session-store boundary.
-  const deletionGuard = acquireChatDeletionGuardSync(dataDir, request.chatId, inventorySettled);
-  if (!deletionGuard) return { status: 'changed' };
-  const abortGuard = (): boolean => {
-    try { deletionGuard.abort(); return true; }
-    catch (error) {
-      logger.warn(`[dismiss] cannot release deletion guard: ${error}`);
-      return false;
-    }
+  let pending: PendingDismissRecord = getPendingDismiss(dataDir, request.chatId) ?? {
+    workingDirs: currentDirs,
+    closedSessionCount: newlyClosed,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
   };
   const failed = (error: string): DismissResult => ({
     status: 'disband_failed', error,
@@ -266,7 +329,57 @@ async function finishDismissal(args: {
     ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
   });
 
-  let pending: PendingDismissRecord;
+  // An earlier invocation may have failed with an unknown Lark outcome. Only a
+  // new explicit dismissal (already serialized by withDismissChatLock) may
+  // recover that marker, after an authoritative read-back. Ordinary creators
+  // still treat every pending/completed marker as a hard refusal.
+  let deletionGuard: ChatDeletionGuard | undefined;
+  let recoveredDisbanded: { ok: true; larkAppId?: string } | undefined;
+  const previousGuard = getChatDeletionGuardSync(dataDir, request.chatId);
+  if (previousGuard?.phase === 'completed') {
+    deletionGuard = previousGuard;
+    recoveredDisbanded = { ok: true };
+  } else if (previousGuard) {
+    const gone = await probeChatGone(request.larkAppId, request.chatId);
+    if (gone === 'disbanded') {
+      deletionGuard = previousGuard;
+      recoveredDisbanded = { ok: true };
+    } else {
+      const retained = gone === 'bot_removed' || await probeChatRetained(request.larkAppId, request.chatId) === true;
+      if (!retained) return failed('deletion_guard_unconfirmed');
+      try { previousGuard.abort(); }
+      catch (error) {
+        logger.warn(`[dismiss] cannot take over stale deletion guard: ${error}`);
+        return failed('deletion_guard_abort_failed');
+      }
+    }
+  }
+
+  if (deletionGuard && recoveredDisbanded) {
+    return completeDismissal({
+      request, dataDir, deletionGuard, pending, ordinaryGroup,
+      cleanupWorkingDirs: currentDirs,
+      afterDisbanded: args.afterDisbanded,
+    });
+  }
+
+  // The durable marker, not a repeated inventory read, closes the async window
+  // through pending writes, membership revalidation and peer disband fallback.
+  // Any creator that committed before this fence is visible to inventorySettled;
+  // later create/resume/transfer writes fail at the session-store boundary.
+  if (!deletionGuard && !recoveredDisbanded) {
+    deletionGuard = acquireChatDeletionGuardSync(dataDir, request.chatId, inventorySettled);
+    if (!deletionGuard) return { status: 'changed' };
+  }
+  if (!deletionGuard) return { status: 'unavailable' };
+  const abortGuard = (): boolean => {
+    try { deletionGuard.abort(); return true; }
+    catch (error) {
+      logger.warn(`[dismiss] cannot release deletion guard: ${error}`);
+      return false;
+    }
+  };
+
   try {
     pending = mergePendingDismiss(dataDir, request.chatId, currentDirs, newlyClosed);
   } catch (error) {
@@ -310,22 +423,16 @@ async function finishDismissal(args: {
       return failed(disbanded.error);
     }
   }
-  try { deletionGuard.complete(); }
-  catch (error) { logger.warn(`[dismiss] cannot finalize deletion tombstone: ${error}`); }
-  args.afterDisbanded?.();
-  try {
-    clearPendingDismiss(dataDir, request.chatId);
-  } catch (error) {
-    // The chat is already gone. Keep the successful outcome truthful and leave
-    // the stale record to expire rather than hiding the completed dismissal.
-    logger.warn(`[dismiss] cannot clear retry context: ${error}`);
-  }
-  return {
-    status: 'dismissed', workingDirs: pending.workingDirs, closedSessionCount: pending.closedSessionCount,
-    ...hostFields,
-    ...(request.trustedHost && disbanded.larkAppId ? { disbandedByAppId: disbanded.larkAppId } : {}),
-    ...(ordinaryGroup ? { ordinaryGroup } : {}),
-  };
+  return completeDismissal({
+    request,
+    dataDir,
+    deletionGuard,
+    pending,
+    ordinaryGroup,
+    cleanupWorkingDirs: currentDirs,
+    disbandedByAppId: disbanded.ok ? disbanded.larkAppId : undefined,
+    afterDisbanded: args.afterDisbanded,
+  });
 }
 
 /**
@@ -379,8 +486,10 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
  */
 export async function dismissSessionGroup(args: DismissRequest): Promise<DismissResult> {
   try {
-    return await withDismissChatLock(args.dataDir ?? config.session.dataDir, args.chatId, async () =>
-      withBotTurnMutation(args.larkAppId, async (): Promise<DismissResult> => {
+    return await withDismissChatLock(args.dataDir ?? config.session.dataDir, args.chatId, async () => {
+      const recovered = await recoverDismissedGroup(args);
+      if (recovered) return recovered;
+      return withBotTurnMutation(args.larkAppId, async (): Promise<DismissResult> => {
       const entry = getSessionGroup(args.chatId);
       if (!entry) return await dismissOrdinaryGroup(args);
       if (args.rootId !== args.chatId) return { status: 'unsupported' };
@@ -440,7 +549,8 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
         },
         afterDisbanded: () => removeSessionGroup(args.chatId),
       });
-    }));
+    });
+    });
   } catch (err) {
     logger.warn(`[dismiss] group preserved or deletion unconfirmed: ${err}`);
     return { status: 'unavailable' };
