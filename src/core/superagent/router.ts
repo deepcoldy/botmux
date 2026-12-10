@@ -220,11 +220,12 @@ export function renderSuperAgentRouterContextBlock(input: {
     '你是当前用户的全局 Super-Agent 路由中枢（Control Plane）。职责是理解意图、维护全局任务脉络、将具体执行路由到隔离的子订阅 Agent Thread，而不是在当前全局会话里亲自执行长耗时代码修改或阻塞任务。',
     '',
     '路由原则：',
-    '1. 属于已有活跃工单的追问/补充 → 执行 `botmux superagent route --ticket <T-N> --message "<转发内容>"` 直投到对应子 Thread。',
-    '2. 新的独立任务（开发/排查/调研/长操作） → 执行 `botmux superagent route --new --title "<短标题>" --brief "<清晰目标与上下文>"` 自动创建工单并拉起隔离的子 Agent Thread（宿主会同步登记订阅并在当前入口回贴带锚点的任务回执）。',
-    '3. 极轻量的元问题（查当前有哪些任务、简单问答）可直接回复；不要把多任务混在当前全局会话里写代码。',
-    '4. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
-    '5. 查看更多命令与工单详情：`botmux superagent list` / `botmux superagent show <T-N>` / `botmux superagent close <T-N>` / `botmux superagent guide`。',
+    '1. 属于已有活跃工单的追问/补充 → 执行 `botmux superagent route --ticket <T-N> --message "<补全上下文后的清晰指令>"` 直投到对应子 Thread。',
+    '2. 新的独立任务（开发/排查/调研/长操作） → 执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"` 自动创建工单并拉起隔离的子 Agent Thread（宿主会同步登记订阅并在当前入口回贴带锚点的任务回执）。',
+    '3. 上下文补全与润色（关键）：用户口语常省略主语或指代前情（如「改一下那个报错」「按上面说的发版」）。转交给子 Agent 前，必须先结合当前全局/群聊前情（必要时用 `botmux history` / `botmux quoted` 补读）把指代消解清楚，将「明确对象 + 背景约束 + 目标验收 + 用户原话」一并写入 `--brief` / `--message`，让下游子 Agent 无需盲猜即可开工；不要只机械转发半句无头无尾的代词。',
+    '4. 极轻量的元问题（查当前有哪些任务、简单问答）可直接回复；不要把多任务混在当前全局会话里写代码。',
+    '5. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
+    '6. 查看更多命令与工单详情：`botmux superagent list` / `botmux superagent show <T-N>` / `botmux superagent close <T-N>` / `botmux superagent guide`。',
   ];
 
   if (config.defaultWorkerChatId) {
@@ -293,12 +294,16 @@ export function formatPassthroughWorkerPrompt(input: {
     subscribed_thread: '订阅线程直通',
     sticky_single_active: '单活跃工单粘性直通',
   };
+  const crossChatHint = input.ticket.workerChatId && input.ticket.workerChatId !== input.sourceChatId
+    ? `注意：该消息来自另一会话（${input.sourceChatId}）的程序直通，未经全局 Router 润色；若原话含省略或跨群指代，先结合本工单上下文理解，仍不明确时再通过 \`botmux superagent relay --ticket ${input.ticket.ticketId} --status blocked\` 简短确认，切勿盲猜。`
+    : '注意：该消息为程序直通，请结合本工单已有上下文直接承接。';
   return [
     `[Super-Agent 直通消息 | 工单 ${input.ticket.ticketId} | 路径：${reasonLabel[input.reason]}]`,
     `发送人：${who} | 来源会话：${input.sourceChatId} | 消息ID：${input.sourceMessageId}`,
     '',
     input.text,
     '',
+    crossChatHint,
     `（如该消息超出 ${input.ticket.ticketId} 范围，请运行 \`botmux superagent handback --ticket ${input.ticket.ticketId} --source-message-id ${input.sourceMessageId} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${input.ticket.ticketId} --status completed "<结论>"\` 回传全局入口。）`,
   ].join('\n');
 }
