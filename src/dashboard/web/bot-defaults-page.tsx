@@ -2123,7 +2123,7 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('super-agent')}><SuperAgentSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('super-agent')}><SuperAgentSection bot={bot} bots={props.bots} patchBot={patchBot} active={activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
               {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
@@ -11991,12 +11991,8 @@ export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: Patch
   );
 }
 
-function parseChatIdLines(text: string): string[] {
-  return [...new Set(text.split(/[\s,，]+/).map(s => s.trim()).filter(Boolean))];
-}
-
 /** Per-bot Super-Agent global router configuration section. */
-export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+export function SuperAgentSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow[]; patchBot: PatchBot; active?: boolean }) {
   const tr = useT();
   const appId = props.bot.larkAppId;
   const current = props.bot.superAgent ?? null;
@@ -12006,8 +12002,8 @@ export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchB
   const savedIncludeDm = current?.includeDm !== false;
   const savedWorkerChat = current?.defaultWorkerChatId ?? '';
   const savedWorkerApp = current?.defaultWorkerAppId ?? '';
-  const savedGlobalChats = (current?.globalChatIds ?? []).join('\n');
-  const savedExcludedChats = (current?.excludedChatIds ?? []).join('\n');
+  const savedGlobalChatsKey = JSON.stringify(current?.globalChatIds ?? []);
+  const savedExcludedChatsKey = JSON.stringify(current?.excludedChatIds ?? []);
   const savedInlineTickets = String(current?.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets);
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
@@ -12017,23 +12013,29 @@ export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchB
   const [includeDm, setIncludeDm] = useState<boolean>(savedIncludeDm);
   const [defaultWorkerChatId, setDefaultWorkerChatId] = useState(savedWorkerChat);
   const [defaultWorkerAppId, setDefaultWorkerAppId] = useState(savedWorkerApp);
-  const [globalChatsText, setGlobalChatsText] = useState(savedGlobalChats);
-  const [excludedChatsText, setExcludedChatsText] = useState(savedExcludedChats);
+  const [globalChatIds, setGlobalChatIds] = useState<string[]>(() => current?.globalChatIds ?? []);
+  const [excludedChatIds, setExcludedChatIds] = useState<string[]>(() => current?.excludedChatIds ?? []);
   const [maxInlineTickets, setMaxInlineTickets] = useState(savedInlineTickets);
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
   const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [chats, setChats] = useState<GroupChat[] | null>(null);
+  const chatsGateRef = useRef(createOncePerKeyGate());
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [formStatus, setFormStatus] = useState<StatusMessage>(null);
+  const workerChatPickerId = useId();
+  const workerBotPickerId = useId();
+  const globalChatsPickerId = useId();
+  const excludedChatsPickerId = useId();
 
   useEffect(() => {
     setGlobalScope(savedScope);
     setIncludeDm(savedIncludeDm);
     setDefaultWorkerChatId(savedWorkerChat);
     setDefaultWorkerAppId(savedWorkerApp);
-    setGlobalChatsText(savedGlobalChats);
-    setExcludedChatsText(savedExcludedChats);
+    setGlobalChatIds(JSON.parse(savedGlobalChatsKey) as string[]);
+    setExcludedChatIds(JSON.parse(savedExcludedChatsKey) as string[]);
     setMaxInlineTickets(savedInlineTickets);
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
@@ -12042,20 +12044,33 @@ export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchB
     setFormStatus(null);
   }, [
     appId, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
-    savedGlobalChats, savedExcludedChats, savedInlineTickets, savedMaxHandbacks,
+    savedGlobalChatsKey, savedExcludedChatsKey, savedInlineTickets, savedMaxHandbacks,
     savedStickyMs, savedRouterPrompt,
   ]);
 
+  useEffect(() => {
+    if (props.active === false || ineligible) return;
+    if (!chatsGateRef.current.claim(appId)) return;
+    setChats(null);
+    void fetchGroupsSnapshot().then(snapshot => {
+      if (!chatsGateRef.current.claimed(appId)) return;
+      setChats(snapshot.chats.filter(chat => chat.memberBots.some(member => member.larkAppId === appId && member.inChat)));
+    }).catch(() => {
+      setChats([]);
+      chatsGateRef.current.release(appId);
+    });
+  }, [appId, props.active, ineligible]);
+
   function buildPayload(enabled: boolean): Record<string, unknown> | null {
     if (!enabled) return null;
-    const globalChatIds = parseChatIdLines(globalChatsText);
-    const excludedChatIds = parseChatIdLines(excludedChatsText);
+    const cleanGlobalChats = [...new Set(globalChatIds.map(s => s.trim()).filter(Boolean))];
+    const cleanExcludedChats = [...new Set(excludedChatIds.map(s => s.trim()).filter(Boolean))];
     return {
       enabled: true,
       globalScope,
       includeDm,
-      ...(globalChatIds.length > 0 ? { globalChatIds } : {}),
-      ...(excludedChatIds.length > 0 ? { excludedChatIds } : {}),
+      ...(cleanGlobalChats.length > 0 ? { globalChatIds: cleanGlobalChats } : {}),
+      ...(cleanExcludedChats.length > 0 ? { excludedChatIds: cleanExcludedChats } : {}),
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
@@ -12064,6 +12079,14 @@ export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchB
       stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
     };
   }
+
+  const noWorkerChat = '__superagent_no_worker_chat__';
+  const knownChatIds = new Set((chats ?? []).map(chat => chat.chatId));
+  const extraChatEntries = [...new Set([defaultWorkerChatId, ...globalChatIds, ...excludedChatIds].filter(id => id && !knownChatIds.has(id)))]
+    .map(chatId => ({ chatId }));
+  const allGroupOptions = [...(chats ?? []), ...extraChatEntries];
+  const workerChatOptions = [{ chatId: noWorkerChat, name: tr('botDefaults.superAgentWorkerChatDefault') }, ...allGroupOptions];
+  const workerBotOptions = (props.bots ?? []).filter(item => item.larkAppId !== appId && item.larkAppId.startsWith('cli_'));
 
   async function saveEnabled(enabled: boolean): Promise<void> {
     await saveBotField({
@@ -12138,49 +12161,77 @@ export function SuperAgentSection(props: { bot: BotDefaultsRow; patchBot: PatchB
 
           <div className="bd-field">
             <FieldTitle help={tr('botDefaults.superAgentDefaultWorkerChatHelp')}>{tr('botDefaults.superAgentDefaultWorkerChat')}</FieldTitle>
-            <input
-              type="text"
-              data-input="super-agent-worker-chat"
-              disabled={busy}
-              value={defaultWorkerChatId}
-              placeholder="oc_..."
-              onChange={e => setDefaultWorkerChatId(e.currentTarget.value)}
+            <SearchableGroupPicker
+              id={workerChatPickerId}
+              label={tr('botDefaults.superAgentDefaultWorkerChat')}
+              groups={workerChatOptions}
+              value={defaultWorkerChatId || noWorkerChat}
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentWorkerChatDefault')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => String(count)}
+              onChange={value => setDefaultWorkerChatId(value === noWorkerChat ? '' : String(value))}
             />
           </div>
 
           <div className="bd-field">
             <FieldTitle help={tr('botDefaults.superAgentDefaultWorkerAppHelp')}>{tr('botDefaults.superAgentDefaultWorkerApp')}</FieldTitle>
-            <input
-              type="text"
-              data-input="super-agent-worker-app"
-              disabled={busy}
-              value={defaultWorkerAppId}
-              placeholder="cli_...（留空则使用本 Bot 隔离子线程）"
-              onChange={e => setDefaultWorkerAppId(e.currentTarget.value)}
-            />
+            <div className="connector-group-picker">
+              <select
+                id={workerBotPickerId}
+                className="connector-group-picker-trigger"
+                data-input="super-agent-worker-app"
+                aria-label={tr('botDefaults.superAgentDefaultWorkerApp')}
+                disabled={busy}
+                value={defaultWorkerAppId}
+                onChange={e => setDefaultWorkerAppId(e.currentTarget.value)}
+              >
+                <option value="">{tr('botDefaults.superAgentWorkerAppSelf')}</option>
+                {defaultWorkerAppId && !workerBotOptions.some(item => item.larkAppId === defaultWorkerAppId)
+                  ? <option value={defaultWorkerAppId}>{defaultWorkerAppId}</option>
+                  : null}
+                {workerBotOptions.map(item => (
+                  <option key={item.larkAppId} value={item.larkAppId}>
+                    {item.botName ? `${item.botName} (${item.larkAppId})` : item.larkAppId}
+                  </option>
+                ))}
+              </select>
+              <span className="connector-group-picker-chevron" aria-hidden="true" />
+            </div>
           </div>
 
           <div className="bd-field">
             <FieldTitle help={tr('botDefaults.superAgentGlobalChatsHelp')}>{tr('botDefaults.superAgentGlobalChats')}</FieldTitle>
-            <textarea
-              className="bd-tr-textarea"
-              rows={2}
-              disabled={busy}
-              value={globalChatsText}
-              placeholder="oc_...（每行或逗号分隔）"
-              onChange={e => setGlobalChatsText(e.currentTarget.value)}
+            <SearchableGroupPicker
+              id={globalChatsPickerId}
+              label={tr('botDefaults.superAgentGlobalChats')}
+              groups={allGroupOptions}
+              value={globalChatIds}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setGlobalChatIds(Array.isArray(value) ? value : [])}
             />
           </div>
 
           <div className="bd-field">
             <FieldTitle help={tr('botDefaults.superAgentExcludedChatsHelp')}>{tr('botDefaults.superAgentExcludedChats')}</FieldTitle>
-            <textarea
-              className="bd-tr-textarea"
-              rows={2}
-              disabled={busy}
-              value={excludedChatsText}
-              placeholder="oc_...（排除群，即便 all_chats 也不触发）"
-              onChange={e => setExcludedChatsText(e.currentTarget.value)}
+            <SearchableGroupPicker
+              id={excludedChatsPickerId}
+              label={tr('botDefaults.superAgentExcludedChats')}
+              groups={allGroupOptions}
+              value={excludedChatIds}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setExcludedChatIds(Array.isArray(value) ? value : [])}
             />
           </div>
 
