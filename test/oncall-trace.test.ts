@@ -2481,6 +2481,57 @@ it('#4810 R12: bare-path keyword boundaries and declaration position avoid prose
   expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
 });
 
+it('#4810 R13: bare marker with closing dashes plus trailing comment fails closed; KEY suffix is cached per line', () => {
+  // review 6276634211 P2-1: `BEGIN PRIVATE KEY----- trailing-comment` is marker
+  // form (a closing dash run) with malformed trailing content; it must be treated
+  // as a nested malformed declaration and converge closed, not be dismissed as
+  // prose and leak material after the first END.
+  for (const tail of ['trailing-comment', 'was rotated', 'x']) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      `BEGIN PRIVATE KEY----- ${tail}`,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      `LEAK-${tail}`,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(`LEAK-${tail}`);
+    expect(out).not.toContain('inner');
+  }
+  // A space before the closing run is still marker form.
+  const spacedClose = '-----BEGIN PRIVATE KEY-----\no\nBEGIN PRIVATE KEY ----- note\ni\n-----END PRIVATE KEY-----\nLEAK-SPACE\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(spacedClose)).not.toContain('LEAK-SPACE');
+  // Dash-less prose with trailing words stays intact (the R12 precision bound).
+  for (const text of [
+    'BEGIN the private key was rotated',
+    'BEGIN PRIVATE KEY migration notes',
+    'BEGINNING notes about a private key',
+  ]) {
+    expect(scrubTraceArtifactText(text)).toBe(text);
+  }
+
+  // P2-2: with many bare keywords before a late KEY and a long non-alphanumeric
+  // tail whose first letter is far away, the KEY-suffix scan must be computed
+  // once per line, not sliced/scanned per keyword (the old inline regex was
+  // quadratic on Node: ~3.1s at ~216KB). The trailing X makes the line
+  // non-terminal prose, so the fixed result is the input unchanged.
+  const quadraticShape = 'BEGIN '.repeat(16_000) + 'PRIVATE KEY' + ' '.repeat(120_000) + 'X';
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(quadraticShape);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).toBe(quadraticShape);
+
+  // A long tail AFTER a closing run must not rescale either; marker form wins and
+  // the whole nested region converges closed.
+  const markerPerf = 'BEGIN '.repeat(40_000) + 'PRIVATE KEY----- ' + 'C'.repeat(240_000);
+  const t1 = Date.now();
+  const markerOut = scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\n' + markerPerf + '\n-----END PRIVATE KEY-----');
+  expect(Date.now() - t1).toBeLessThan(2000);
+  expect(markerOut).not.toContain('C'.repeat(64));
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
