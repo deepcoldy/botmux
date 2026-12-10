@@ -43726,6 +43726,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   });
   activeSuperAgentService = superAgent;
   setSuperAgentService(superAgent);
+  superAgent.startRecovery();
   setSuperAgentContextBlockProvider(input => (
     input.larkAppId === cfg.larkAppId ? superAgent.renderContextBlock(input) : ''
   ));

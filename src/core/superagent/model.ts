@@ -46,6 +46,13 @@ export const SUPERAGENT_LIMITS = {
   maxTitleChars: 120,
   maxSummaryChars: 500,
   maxReasonChars: 600,
+  /** 入站认领只覆盖“交接给 Worker/Router”这一小段；启动时上一轮租约立即到期。 */
+  routingEventLeaseMs: 120_000,
+  /** 外部请求投递崩溃恢复与等待结果使用不同租约，避免重投正常执行的长任务。 */
+  externalDispatchTimeoutMs: 120_000,
+  externalResultTimeoutMs: 30 * 60_000,
+  externalMaxDeliveryAttempts: 3,
+  recoverySweepIntervalMs: 30_000,
 } as const;
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -121,6 +128,8 @@ export interface SuperAgentTicket {
   createdAt: number;
   updatedAt: number;
   lastRoutedAt: number;
+  /** 当前原始消息链路内已发生的 Handback 数；新真人回合路由进来时清零。 */
+  handbackCount: number;
 }
 
 export interface SuperAgentSubscription {
@@ -169,6 +178,7 @@ export type SuperAgentCliAction =
   | 'guide';
 
 export type SuperAgentExternalTurnStatus = 'pending' | 'completed' | 'failed';
+export type SuperAgentExternalTurnDeliveryState = 'dispatching' | 'accepted';
 
 export interface SuperAgentExternalTurn {
   requestId: string;
@@ -179,6 +189,9 @@ export interface SuperAgentExternalTurn {
   ticketId?: string;
   path: SuperAgentRoutingPath;
   status: SuperAgentExternalTurnStatus;
+  /** dispatching 可崩溃重投；accepted 只等待结果，超时失败而不自动重复执行。 */
+  deliveryState: SuperAgentExternalTurnDeliveryState;
+  deliveryAttempts: number;
   replyText?: string;
   error?: string;
   createdAt: number;

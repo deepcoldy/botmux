@@ -6803,6 +6803,23 @@ export interface OwnerBatchTurnInput {
   expectedSessionId?: string;
 }
 
+const SUPERAGENT_ACCEPTED_TURN_MEMORY = 256;
+
+/** sa-* 是崩溃恢复会复用的稳定回合 ID；历史 Worker commit 或本 daemon 的交接记录都可证明幂等。 */
+function superAgentTurnAlreadyAccepted(ds: DaemonSession, turnId: string): boolean {
+  return turnId.startsWith('sa-')
+    && (ds.session.superAgentAcceptedTurnIds?.includes(turnId) === true
+      || ds.session.dispatchInputReceipts?.[turnId] !== undefined);
+}
+
+function noteSuperAgentTurnAccepted(ds: DaemonSession, turnId: string): void {
+  if (!turnId.startsWith('sa-') || ds.session.superAgentAcceptedTurnIds?.includes(turnId)) return;
+  const ids = [...(ds.session.superAgentAcceptedTurnIds ?? []), turnId];
+  ds.session.superAgentAcceptedTurnIds = ids.slice(-SUPERAGENT_ACCEPTED_TURN_MEMORY);
+  try { sessionStore.updateSession(ds.session); }
+  catch (error) { logger.warn(`[superagent] failed to persist accepted turn ${turnId}: ${String(error)}`); }
+}
+
 /**
  * 把看板批次作为一个回合送进管家群的 chat 级会话：会话在跑就续接（忙时走 worker 现有排队），
  * 挂起就冷启续接，没有就新建。落点规则与定时任务的 chat 级顶层执行相同（话题群 /
@@ -6918,6 +6935,11 @@ export async function deliverOwnerBatchTurn(
     if (input.expectedSessionId && existing?.session.sessionId !== input.expectedSessionId) {
       throw new Error('self_continue_session_changed');
     }
+    if (existing && superAgentTurnAlreadyAccepted(existing, turnId)) {
+      // 历史 Worker 收据补记到本 daemon 的有界交接表；重投只回相同 session，不再注入。
+      noteSuperAgentTurnAccepted(existing, turnId);
+      return { sessionId: existing.session.sessionId, created: false };
+    }
     if (existing) {
       runtime?.assertTurnAdmission?.(existing);
       const reservedState = existing.pendingRepo
@@ -6988,6 +7010,7 @@ export async function deliverOwnerBatchTurn(
               ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
             })) {
               noteAcceptedSelfContinue();
+              noteSuperAgentTurnAccepted(existing, turnId);
               logger.info(`[decision-board] Batch turn ${turnId} injected into steward session ${existing.session.sessionId}`);
               return { sessionId: existing.session.sessionId, created: false };
             }
@@ -7015,6 +7038,7 @@ export async function deliverOwnerBatchTurn(
           throw err;
         }
         noteAcceptedSelfContinue();
+        noteSuperAgentTurnAccepted(existing, turnId);
         logger.info(`[decision-board] Batch turn ${turnId} cold-resumed steward session ${existing.session.sessionId}`);
         return { sessionId: existing.session.sessionId, created: false };
       }
@@ -7104,6 +7128,7 @@ export async function deliverOwnerBatchTurn(
     }
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
+    noteSuperAgentTurnAccepted(ds, turnId);
     logger.info(`[decision-board] Batch turn ${turnId} spawned steward session ${session.sessionId} (anchor ${anchor})`);
     return { sessionId: session.sessionId, created: true };
   });

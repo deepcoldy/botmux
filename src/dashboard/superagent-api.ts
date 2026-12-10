@@ -365,6 +365,7 @@ export async function handleSuperAgentApi(
     try {
       const bots = deps.bots();
       const result = withStore(deps.dataDir, store => {
+        store.expireStaleExternalTurns(Date.now());
         const turn = store.getExternalTurn(requestId);
         if (!turn) return null;
         let jumpUrl: string | undefined;

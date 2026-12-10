@@ -265,6 +265,10 @@ export interface SuperAgentService {
   handleExternalInbound(payload: SuperAgentExternalInboundPayload): Promise<SuperAgentExternalInboundResult>;
   /** 宿主层回合结束兜底：若活跃工单子 Worker 结束本轮但未显式调用 relay/handback，则自动把最终答复同步回主入口。 */
   onWorkerTurnSettled(input: SuperAgentWorkerTurnSettledInput): Promise<SuperAgentAutoRelayResult>;
+  /** 启动时立即接管上一轮未交接租约；之后只处理到期租约。 */
+  recoverStale(opts?: { startup?: boolean }): Promise<void>;
+  /** daemon 启动完成后开启一次启动恢复与周期清扫；测试可直接调用 recoverStale。 */
+  startRecovery(): void;
   /** 关闭底层 SQLite 连接（测试 / daemon 优雅退出用）。 */
   close(): void;
 }
@@ -289,6 +293,61 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   const explicitCallbackAt = new Map<string, number>();
   const autoRelayedTurns = new Set<string>();
   const MAX_CALLBACK_TRACK_ENTRIES = 500;
+  const activeInboundMessages = new Map<string, number>();
+  const activeExternalRequests = new Map<string, number>();
+  let recoveryTimer: ReturnType<typeof setInterval> | undefined;
+  let recoveryRunning = false;
+  let closed = false;
+
+  function trackActive(map: Map<string, number>, key: string, delta: 1 | -1): void {
+    const next = (map.get(key) ?? 0) + delta;
+    if (next <= 0) map.delete(key);
+    else map.set(key, next);
+  }
+
+  function serializeInboundRecovery(
+    message: SuperAgentInboundMessage,
+    resolvedAttachments?: SuperAgentResolvedAttachments,
+  ): string {
+    // Owner/开放私聊判定在恢复时按当前配置重算，绝不持久化旧授权结论。
+    const {
+      resolveAttachments: _resolve,
+      now: _originalNow,
+      senderIsOwner: _senderIsOwner,
+      dmOpen: _dmOpen,
+      ...persistedMessage
+    } = message;
+    return JSON.stringify({ message: persistedMessage, resolvedAttachments });
+  }
+
+  function parseInboundRecovery(raw: string): SuperAgentInboundMessage | undefined {
+    try {
+      const parsed = JSON.parse(raw) as {
+        message?: SuperAgentInboundMessage;
+        resolvedAttachments?: SuperAgentResolvedAttachments;
+      };
+      const message = parsed.message;
+      if (!message || message.routerAppId !== deps.larkAppId || !message.messageId || !message.chatId) return undefined;
+      const resolved = parsed.resolvedAttachments;
+      return {
+        ...message,
+        isSlashCommand: false,
+        ...(resolved ? { resolveAttachments: async () => resolved } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  function externalResult(turn: SuperAgentExternalTurn): SuperAgentExternalInboundResult {
+    return {
+      requestId: turn.requestId,
+      path: turn.ticketId ? 'passthrough_external' : 'router_eval',
+      ...(turn.ticketId ? { ticketId: turn.ticketId } : {}),
+      status: turn.status,
+      turn,
+    };
+  }
 
   function noteExplicitCallback(routerAppId: string, ticketId: string, at: number): void {
     const key = `${routerAppId}:${ticketId}`;
@@ -458,11 +517,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     return { sessionId: peerRes.sessionId };
   }
 
-  async function tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
+  async function tryHandleInboundImpl(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
     const cfg = deps.getConfig();
     if (cfg?.enabled !== true) {
       return { handled: false, decision: { kind: 'disabled' } };
     }
+    startRecovery();
     const db = getStore();
     const ts = message.now ?? now();
     const senderIsOwner = message.senderIsOwner ?? (deps.isOwnerOpenId ? deps.isOwnerOpenId(message.senderOpenId) : false);
@@ -511,6 +571,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         targetAppId: deps.larkAppId,
         targetChatId: resolvedHomeChatId,
         detail: `converge:${message.chatId}->${resolvedHomeChatId}`,
+        recoveryPayload: serializeInboundRecovery(message, resolvedAttachments),
         now: ts,
       });
       if (!convergeClaim.claimed) {
@@ -572,6 +633,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       targetChatId: primaryTicket.workerChatId,
       targetThreadRoot: primaryTicket.workerThreadRoot,
       detail: decision.reason,
+      recoveryPayload: serializeInboundRecovery(message, resolvedAttachments),
       now: ts,
     });
     if (!claim.claimed) {
@@ -615,6 +677,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         // 条件写回：若投递 await 期间工单被人工关闭/完成，不得用旧快照把终态复活成 running。
         const routed = db.markRoutedIfActive(deps.larkAppId, fresh.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
+          sourceMessageId: message.messageId,
           now: now(),
         });
         // 将用户自己的这条全局消息也登记为 anchor_msg，方便后续直接引用链式直通；
@@ -622,7 +685,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         if (routed && isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner, dmOpen })) {
           db.subscribe(deps.larkAppId, fresh.ticketId, 'anchor_msg', message.chatId, message.messageId, now());
         }
-        deliveredTickets.push(fresh);
+        deliveredTickets.push(routed ?? fresh);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${fresh.ticketId}: ${msg}`);
@@ -702,6 +765,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     };
   }
 
+  async function tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
+    const key = `${message.routerAppId}:${message.messageId}`;
+    trackActive(activeInboundMessages, key, 1);
+    try {
+      return await tryHandleInboundImpl(message);
+    } finally {
+      trackActive(activeInboundMessages, key, -1);
+    }
+  }
+
   function renderContextBlock(input: {
     chatId: string;
     chatType?: 'group' | 'p2p';
@@ -766,6 +839,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       : (isUnifiedRouterMode(cfg) && homeChatId && caller.chatId === homeChatId && routerState?.lastOriginChatId
           ? routerState.lastOriginChatId
           : caller.chatId);
+    const routeSourceMessageId = req.externalRequestId?.trim()
+      ? `external:${req.externalRequestId.trim()}`
+      : routerState?.lastOriginChatId === effectiveOriginChatId
+        ? routerState.lastOriginMessageId
+        : caller.rootMessageId;
 
     if (req.isNew) {
       const title = truncateField(req.title, SUPERAGENT_LIMITS.maxTitleChars);
@@ -846,6 +924,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
         status: 'running',
         originChatId: effectiveOriginChatId,
+        ...(routeSourceMessageId ? { originMessageId: routeSourceMessageId } : {}),
         ownerOpenId: caller.ownerOpenId,
         workerAppId,
         workerChatId,
@@ -978,12 +1057,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ownerOpenId: workerAppId === deps.larkAppId ? (caller.ownerOpenId ?? ticket.ownerOpenId) : undefined,
     });
 
-    const updated = db.updateTicket(deps.larkAppId, ticket.ticketId, {
-      status: 'running',
+    const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
-      lastRoutedAt: now(),
+      ...(routeSourceMessageId ? { sourceMessageId: routeSourceMessageId } : {}),
       now: now(),
-    })!;
+    });
+    if (!updated) {
+      throw new SuperAgentError(409, 'ticket_not_active', `工单 ${ticketId} 在投递期间已关闭，停止后续回执与订阅变更`);
+    }
     if (req.externalChatId?.trim() && req.externalRefId?.trim()) {
       db.subscribe(deps.larkAppId, updated.ticketId, 'external', req.externalChatId.trim(), req.externalRefId.trim(), now());
     }
@@ -1144,7 +1225,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!reason) throw new SuperAgentError(400, 'missing_reason', 'handback 必须提供 --reason');
     if (!originalMessage) throw new SuperAgentError(400, 'missing_message', 'handback 必须提供 --message（原始用户消息）');
 
-    const sourceMessageId = req.sourceMessageId?.trim() || `handback:${ticket.ticketId}:${ts}`;
+    // 省略参数时沿用该工单当前原始消息链路，绝不把时间戳当新链路 ID；
+    // recordHandback 另有同工单硬顶，伪造不同显式 ID 也不能绕过。
+    const sourceMessageId = req.sourceMessageId?.trim()
+      || ticket.originMessageId
+      || `handback:${ticket.ticketId}`;
     const maxHandbacks = cfg.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage;
     const hb = db.recordHandback({
       routerAppId: deps.larkAppId,
@@ -1507,7 +1592,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
   }
 
-  async function handleExternalInbound(payload: SuperAgentExternalInboundPayload): Promise<SuperAgentExternalInboundResult> {
+  async function dispatchExternalInbound(
+    payload: SuperAgentExternalInboundPayload,
+    requestId: string,
+    claimed?: SuperAgentExternalTurn,
+  ): Promise<SuperAgentExternalInboundResult> {
     const cfg = getEnabledConfigOrThrow();
     const externalChatId = payload.externalChatId?.trim();
     const externalThreadId = payload.externalThreadId?.trim();
@@ -1521,17 +1610,26 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     const db = getStore();
     const ts = now();
-    const requestId = payload.requestId?.trim() || `sa_ext_${randomUUID()}`;
-    const existing = db.getExternalTurn(requestId);
-    if (existing) {
-      return {
-        requestId: existing.requestId,
-        path: existing.ticketId ? 'passthrough_external' : 'router_eval',
-        ...(existing.ticketId ? { ticketId: existing.ticketId } : {}),
-        status: existing.status,
-        turn: existing,
-      };
-    }
+    const persistedPayload = JSON.stringify({ ...payload, requestId });
+    const claimRoute = (route: { ticketId?: string; path: SuperAgentRoutingEvent['path'] }) => {
+      if (claimed) {
+        return {
+          created: true,
+          turn: db.prepareExternalTurnDispatch(requestId, route, ts) ?? claimed,
+        };
+      }
+      return db.createExternalTurn({
+        requestId,
+        routerAppId: deps.larkAppId,
+        externalChatId: externalChatId!,
+        externalThreadId: externalThreadId!,
+        externalMessageId: payload.externalMessageId,
+        ticketId: route.ticketId,
+        path: route.path,
+        requestPayload: persistedPayload,
+        now: ts,
+      });
+    };
 
     // Fast Path：优先按显式 #T-N 标签或已有 `external` 订阅直接命中活跃子工单（零 Router LLM 成本）
     const tagged = parseExplicitTicketTag(text);
@@ -1552,16 +1650,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     if (matchedTicket) {
-      const { turn } = db.createExternalTurn({
-        requestId,
-        routerAppId: deps.larkAppId,
-        externalChatId,
-        externalThreadId,
-        externalMessageId: payload.externalMessageId,
+      const claimedRoute = claimRoute({
         ticketId: matchedTicket.ticketId,
         path: tagged ? 'passthrough_tag' : 'passthrough_thread',
-        now: ts,
       });
+      if (!claimedRoute.created) return externalResult(claimedRoute.turn);
+      const turn = claimedRoute.turn;
       const workerAppId = matchedTicket.workerAppId ?? deps.larkAppId;
       const prompt = formatPassthroughWorkerPrompt({
         ticket: matchedTicket,
@@ -1583,25 +1677,22 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           prompt,
           ownerOpenId: workerAppId === deps.larkAppId ? matchedTicket.ownerOpenId : undefined,
         });
-        db.updateTicket(deps.larkAppId, matchedTicket.ticketId, {
-          status: 'running',
+        db.markExternalTurnAccepted(requestId, now());
+        const routed = db.markRoutedIfActive(deps.larkAppId, matchedTicket.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
-          lastRoutedAt: now(),
+          sourceMessageId: `external:${requestId}`,
           now: now(),
         });
+        if (!routed) {
+          throw new SuperAgentError(409, 'ticket_not_active', `工单 ${matchedTicket.ticketId} 在投递期间已关闭`);
+        }
         db.subscribe(deps.larkAppId, matchedTicket.ticketId, 'external', externalChatId, externalThreadId, ts);
-        await mirrorToWorkerSubThread(matchedTicket, {
+        await mirrorToWorkerSubThread(routed, {
           label: '外部渠道直通',
           body: strippedText,
           senderName: payload.senderName,
         });
-        return {
-          requestId,
-          path: 'passthrough_external',
-          ticketId: matchedTicket.ticketId,
-          status: turn.status,
-          turn,
-        };
+        return externalResult(db.getExternalTurn(requestId) ?? turn);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         const failed = db.settleExternalTurn(requestId, 'failed', { error: errMsg, now: now() }) ?? turn;
@@ -1624,15 +1715,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       );
     }
 
-    const { turn } = db.createExternalTurn({
-      requestId,
-      routerAppId: deps.larkAppId,
-      externalChatId,
-      externalThreadId,
-      externalMessageId: payload.externalMessageId,
-      path: 'router_eval',
-      now: ts,
-    });
+    const claimedRoute = claimRoute({ path: 'router_eval' });
+    if (!claimedRoute.created) return externalResult(claimedRoute.turn);
+    const turn = claimedRoute.turn;
     const prompt = formatExternalInboundRouterPrompt({
       requestId,
       externalChatId,
@@ -1650,17 +1735,148 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         prompt,
         sessionTitle: 'Super-Agent 全局唯一路由',
       });
-      return {
-        requestId,
-        path: 'router_eval',
-        status: turn.status,
-        turn,
-      };
+      db.markExternalTurnAccepted(requestId, now());
+      return externalResult(db.getExternalTurn(requestId) ?? turn);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       db.settleExternalTurn(requestId, 'failed', { error: errMsg, now: now() });
       throw new SuperAgentError(502, 'external_router_deliver_failed', `外部渠道汇聚至全局 Router 失败：${errMsg}`);
     }
+  }
+
+  async function handleExternalInbound(payload: SuperAgentExternalInboundPayload): Promise<SuperAgentExternalInboundResult> {
+    getEnabledConfigOrThrow();
+    const requestId = payload.requestId?.trim() || `sa_ext_${randomUUID()}`;
+    trackActive(activeExternalRequests, requestId, 1);
+    startRecovery();
+    try {
+      const db = getStore();
+      const existing = db.getExternalTurn(requestId);
+      if (existing?.status === 'completed') return externalResult(existing);
+      if (existing?.status === 'pending' && existing.deliveryState === 'accepted') {
+        // accepted 超期只先把超时结果暴露给本轮轮询；下一次显式重投才接管，避免
+        // 调用方把 POST 当轮询时在长任务边界反复重投同一请求。
+        db.expireStaleExternalTurns(now(), deps.larkAppId);
+        return externalResult(db.getExternalTurn(requestId) ?? existing);
+      }
+      if (existing?.status === 'pending') {
+        db.expireStaleExternalTurns(now(), deps.larkAppId);
+        const current = db.getExternalTurn(requestId) ?? existing;
+        if (current.status === 'pending'
+          && now() - current.updatedAt < SUPERAGENT_LIMITS.externalDispatchTimeoutMs) {
+          return externalResult(current);
+        }
+      }
+
+      const beforeRetry = db.getExternalTurn(requestId);
+      if (beforeRetry) {
+        const claim = db.claimExternalTurnRetry(requestId, { now: now() });
+        if (!claim.claimed) return externalResult(claim.turn);
+        let replay: SuperAgentExternalInboundPayload = { ...payload, requestId };
+        const raw = db.getExternalTurnRequestPayload(requestId);
+        if (raw) {
+          try {
+            const persisted = JSON.parse(raw) as SuperAgentExternalInboundPayload;
+            if (persisted.externalChatId === beforeRetry.externalChatId
+              && persisted.externalThreadId === beforeRetry.externalThreadId) {
+              replay = { ...persisted, requestId };
+            }
+          } catch { /* 损坏恢复载荷时退回本次显式重投正文 */ }
+        }
+        return dispatchExternalInbound(replay, requestId, claim.turn);
+      }
+      return dispatchExternalInbound({ ...payload, requestId }, requestId);
+    } finally {
+      trackActive(activeExternalRequests, requestId, -1);
+    }
+  }
+
+  async function recoverStale(opts: { startup?: boolean } = {}): Promise<void> {
+    if (closed || recoveryRunning || deps.getConfig()?.enabled !== true) return;
+    recoveryRunning = true;
+    try {
+      const db = getStore();
+      const ts = now();
+      db.expireStaleExternalTurns(ts, deps.larkAppId);
+      const routingRecoveries = db.listStaleRoutingRecoveries(deps.larkAppId, {
+        updatedBefore: ts - SUPERAGENT_LIMITS.routingEventLeaseMs,
+        includeAllAdmitted: opts.startup === true,
+        limit: 50,
+      });
+      for (const recovery of routingRecoveries) {
+        const event = recovery.event;
+        if (activeInboundMessages.has(`${event.routerAppId}:${event.sourceMessageId}`)) continue;
+        const replay = recovery.recoveryPayload ? parseInboundRecovery(recovery.recoveryPayload) : undefined;
+        const failed = db.failRoutingEventIfAdmitted(
+          event.routerAppId,
+          event.sourceMessageId,
+          event.updatedAt,
+          opts.startup === true ? 'daemon_restart_before_delivery_settled' : 'routing_event_lease_expired',
+          now(),
+        );
+        if (!failed || !replay) continue;
+        try {
+          await tryHandleInbound({ ...replay, now: now() });
+        } catch (error) {
+          log('warn', `startup replay ${event.sourceMessageId} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      const externalRecoveries = db.listStaleExternalRecoveries(deps.larkAppId, {
+        includeAllDispatching: opts.startup === true,
+        now: now(),
+        limit: 50,
+      });
+      for (const recovery of externalRecoveries) {
+        const requestId = recovery.turn.requestId;
+        if (activeExternalRequests.has(requestId)) continue;
+        if (!recovery.requestPayload) {
+          db.failExternalTurnIfDispatching(requestId, recovery.turn.updatedAt, 'external_recovery_payload_missing', now());
+          continue;
+        }
+        let replay: SuperAgentExternalInboundPayload | undefined;
+        try {
+          const parsed = JSON.parse(recovery.requestPayload) as SuperAgentExternalInboundPayload;
+          if (parsed.externalChatId === recovery.turn.externalChatId
+            && parsed.externalThreadId === recovery.turn.externalThreadId) {
+            replay = { ...parsed, requestId };
+          }
+        } catch { /* 下方按不可重放处理 */ }
+        if (!replay) {
+          db.failExternalTurnIfDispatching(requestId, recovery.turn.updatedAt, 'external_recovery_payload_invalid', now());
+          continue;
+        }
+        const claim = db.claimExternalTurnRetry(requestId, {
+          now: now(),
+          automatic: true,
+          includeAllDispatching: opts.startup === true,
+        });
+        if (!claim.claimed) continue;
+        trackActive(activeExternalRequests, requestId, 1);
+        try {
+          await dispatchExternalInbound(replay, requestId, claim.turn);
+        } catch (error) {
+          log('warn', `external recovery ${requestId} failed: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          trackActive(activeExternalRequests, requestId, -1);
+        }
+      }
+    } finally {
+      recoveryRunning = false;
+    }
+  }
+
+  function startRecovery(): void {
+    if (recoveryTimer || closed || deps.getConfig()?.enabled !== true) return;
+    void recoverStale({ startup: true }).catch(error => {
+      log('warn', `startup recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    recoveryTimer = setInterval(() => {
+      void recoverStale().catch(error => {
+        log('warn', `periodic recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }, SUPERAGENT_LIMITS.recoverySweepIntervalMs);
+    recoveryTimer.unref?.();
   }
 
   return {
@@ -1671,7 +1887,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     handleRouterCallback,
     handleExternalInbound,
     onWorkerTurnSettled,
+    recoverStale,
+    startRecovery,
     close: () => {
+      closed = true;
+      if (recoveryTimer) clearInterval(recoveryTimer);
+      recoveryTimer = undefined;
       store?.close();
       store = null;
     },
