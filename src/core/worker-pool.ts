@@ -39772,7 +39772,11 @@ function setupWorkerHandlers(
           ? antigravityBackgroundDeliveryPath(config.session.dataDir, ds.session.sessionId) : undefined;
         const backgroundIdentity = {
           turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
-          chatId: ds.chatId, rootMessageId: ds.session.rootMessageId,
+          // Must mirror the anchor the worker received in init (sessionAnchorId):
+          // chat-scope sessions store the banner/chat seed in session.rootMessageId
+          // for audit only, while the worker keys scope on ds.chatId. Using the raw
+          // field here would make the durable receipt unreadable across the boundary.
+          chatId: ds.chatId, rootMessageId: sessionAnchorId(ds),
           text: bridgePostText(msg.answer, ds.adoptedFrom != null),
         };
         if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
