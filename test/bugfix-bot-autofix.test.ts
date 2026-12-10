@@ -164,6 +164,7 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     ];
     return agent(String.raw`printf 'export const value = "fixed";\n' > src/a.ts; printf '%s\n' ${lines.map(line => `'${line}'`).join(' ')} > test/a.test.ts; printf 'fix(a): reference regression\n' > .bugfix-bot-title`);
   };
+  const dynamicImportAgent = agent(String.raw`printf 'export const value = "fixed";\n' > src/a.ts; printf '%s\n' 'import { expect, it } from "bun:test";' 'import { value } from "../src/a";' 'it("dynamic missing module", async () => {' '  if (value !== "fixed") {' '    const missing = "./definitely-" + "missing";' '    await import(missing);' '  }' '  expect(value).toBe("fixed");' '});' > test/a.test.ts; printf 'fix(a): dynamic import regression\n' > .bugfix-bot-title`);
   // The "test" passes only when the source is fixed and the test file exists.
   const TEST = ['sh', '-c', 'test -f test/a.test.ts && grep -q fixed src/a.ts', 'gate', '{files}'];
   const config = (overrides: Partial<BugfixCodeFixConfig>): BugfixCodeFixConfig => ({
@@ -373,6 +374,14 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     ]));
     expect(result.gates.find(gate => gate.name === 'red-load')).toMatchObject({ ok: false });
     expect(result.gates.some(gate => gate.name === 'red')).toBe(false);
+  }, SLOW_MS);
+
+  it('rejects a dynamic module-resolution failure after the static load-only probe', async () => {
+    const result = await run({ agentCommand: dynamicImportAgent, testCommand: ['bun', 'test', '{files}'] });
+    expect(result.outcome).toBe('gate_failed');
+    expect(result.gates.find(gate => gate.name === 'red-load')).toMatchObject({ ok: true });
+    expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: false, detail: expect.stringContaining('load/syntax') });
+    expect(result.gates.some(gate => gate.name === 'submit')).toBe(false);
   }, SLOW_MS);
 
   it('reports an abstaining agent without producing a branch commit', async () => {

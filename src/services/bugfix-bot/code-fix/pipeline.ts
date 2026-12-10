@@ -61,8 +61,12 @@ export const TITLE_FILE = '.bugfix-bot-title';
 /** Conventional title from a safe charset only: no shell metacharacters, so
  *  a prompt-injected agent cannot smuggle commands into a submit script. */
 const TITLE_PATTERN = /^(fix|test)\([\w./-]{1,40}\): [\p{L}\p{N} ()./:,，。、“”‘’_-]{4,90}$/u;
-/** A red run that died before asserting anything proves nothing. */
-const NOT_AN_ASSERTION = /Cannot find module|Module not found|ERR_MODULE_NOT_FOUND|SyntaxError|is not exported|does not provide an export|Export named|Could not resolve|failed to load|ReferenceError: \w+ is not defined/i;
+/** Module resolution/grammar failures never prove a red assertion, including
+ * dynamic import()/require() failures that a static load-only probe cannot see. */
+const MODULE_LOAD_FAILURE = /Cannot find module|Module not found|ERR_MODULE_NOT_FOUND|SyntaxError|is not exported|does not provide an export|Export named|Could not resolve|failed to load/i;
+/** A top-level ReferenceError is a load failure for custom runners. Bun's
+ * load-only probe can exempt it only when no module-resolution error also fired. */
+const REFERENCE_LOAD_FAILURE = /ReferenceError: \w+ is not defined/i;
 
 export function buildAgentPrompt(job: CodeFixJob, testCommand: readonly string[]): string {
   const { incident } = job;
@@ -239,7 +243,8 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
       const failedForRealReason = typeof result.code === 'number'
         && result.code !== 0
         && !result.timedOut
-        && (loadProven || !NOT_AN_ASSERTION.test(output));
+        && !MODULE_LOAD_FAILURE.test(output)
+        && (loadProven || !REFERENCE_LOAD_FAILURE.test(output));
       const ok = expectSuccess ? result.code === 0 && !result.timedOut : failedForRealReason;
       const why = result.timedOut ? 'timeout'
         : !expectSuccess && result.code === null ? 'red run was killed by a signal, not an assertion failure'
