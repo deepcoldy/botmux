@@ -60,10 +60,20 @@ class DashboardVersionStatus {
       } : null),
       error,
     };
-    for (const listener of this.listeners) listener();
     const ok = status !== null && status.versionLookupOk !== false;
+    // 先结算等待者：UI 监听器（顶部渲染）即使抛错也不能把 refresh() 调用方永久
+    // 挂住。重构前 runBadgeCheck 的结算位于渲染 try/catch 之后仍会执行，这里
+    // 必须保住同一条保证。
     for (const resolve of this.waiters) resolve(ok);
     this.waiters.clear();
+    // 顶部与设置页共用本 store；单个监听器抛错不能阻断其它消费者的通知。
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.error('botmux dashboard version status listener failed', error);
+      }
+    }
   }
 }
 
