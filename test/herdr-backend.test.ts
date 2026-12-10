@@ -2729,21 +2729,27 @@ describe('HerdrBackend callbacks', () => {
   });
 
   describe('idle agent-list skip while an agent wait watcher is live', () => {
-    function idleWatchedBackend() {
+    function idleWatchedBackend(extraOpts: Record<string, unknown> = {}) {
       vi.useFakeTimers();
       const waits = captureAgentWaits();
-      const state = { paneText: 'idle', agentGone: false };
+      const state = { paneText: 'idle', agentGone: false, failListOnce: false };
       setHerdrResponses([
         { match: a => a.includes('wait') && a.includes('--help'), reply: () => AGENT_WAIT_HELP },
         { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },
         { match: a => a.includes('agent') && a.includes('get'), reply: () => AGENT_GET_REPLY('1-1') },
         {
           match: a => a.includes('agent') && a.includes('list'),
-          reply: () => state.agentGone ? JSON.stringify({ result: { agents: [] } }) : AGENT_LIST_REPLY('1-1'),
+          reply: () => {
+            if (state.failListOnce) {
+              state.failListOnce = false;
+              throw new Error('injected agent list failure');
+            }
+            return state.agentGone ? JSON.stringify({ result: { agents: [] } }) : AGENT_LIST_REPLY('1-1');
+          },
         },
         { match: a => a.includes('read') && (a.includes('agent') || a.includes('pane')), reply: () => PANE_READ_REPLY(state.paneText) },
       ]);
-      const be = new HerdrBackend(SESSION, { isReattach: true });
+      const be = new HerdrBackend(SESSION, { isReattach: true, ...extraOpts });
       const seen: string[] = [];
       const exits: Array<[number | null, string | null]> = [];
       be.onData(d => seen.push(d));
@@ -2841,6 +2847,43 @@ describe('HerdrBackend callbacks', () => {
       }).length;
       const before = lists();
       vi.advanceTimersByTime(60_000);
+      expect(lists() - before).toBe(12);
+      be.kill();
+    });
+
+    it('still lists every poll during the doubling ramp before the 5s cap', () => {
+      const { be, lists } = idleWatchedBackend();
+      const start = lists();
+      // Six 500 ms polls, then the 7th runs at a 1 s delay (cap not reached).
+      vi.advanceTimersByTime(4_500);
+      expect(lists() - start).toBe(7);
+      be.kill();
+    });
+
+    it('retries agent list after a failure even when the skip window would apply', () => {
+      const { be, state, lists } = idleWatchedBackend();
+      // Reach the fully backed-off skip state (~15 s; no watcher re-arm needed).
+      vi.advanceTimersByTime(15_000);
+      // A changed screen forces a list; make that list fail once.
+      state.paneText = 'idle-changed';
+      state.failListOnce = true;
+      vi.advanceTimersByTime(5_000);
+      // The failed probe leaves lastText unchanged; the screen is idle again.
+      state.paneText = 'idle';
+      const retryBefore = lists();
+      vi.advanceTimersByTime(5_000);
+      // The uncleared failure count forbids skipping: the next poll re-probes.
+      expect(lists() - retryBefore).toBe(1);
+      be.kill();
+    });
+
+    it('never skips for an adopted external pane even at full backoff', () => {
+      const { be, lists, advanceWithRearm } = idleWatchedBackend({
+        externalTarget: { sessionName: SESSION, target: '1-1', paneId: '1-1' },
+      });
+      advanceWithRearm(60_000);
+      const before = lists();
+      advanceWithRearm(60_000);
       expect(lists() - before).toBe(12);
       be.kill();
     });
