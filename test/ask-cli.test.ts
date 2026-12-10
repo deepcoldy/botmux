@@ -871,6 +871,42 @@ describe('botmux ask buttons --no-wait', () => {
     expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled', result: { kind: 'invalidated' } });
   });
 
+  it('acknowledges a settled no-wait result after flush so the sweep does not re-dispatch', async () => {
+    const { result, requests } = await withFakeDaemon(() => ({
+      status: 200,
+      payload: { requestId: 'rid', status: 'settled', askId: 'ask-1',
+        result: { kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false } },
+    }));
+    expect(result.status).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toMatchObject({ acknowledge: true, requestId: requests[0]!.requestId });
+    expect(requests[1]!.noWait).toBeUndefined();
+  });
+
+  it('retries a retryable transport failure with the same requestId and confirms pending', async () => {
+    let calls = 0;
+    const { result, requests } = await withFakeDaemon(body => {
+      calls += 1;
+      if (calls === 1) return { status: 503, payload: { ok: false, error: 'startup_not_ready' } };
+      return { status: 200, payload: { requestId: body.requestId, status: 'pending', askId: 'ask-1', cardMessageId: 'om_card' } };
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'pending', cardMessageId: 'om_card' });
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.requestId).toBe(requests[0]!.requestId);
+    expect(requests[1]!.noWait).toBe(true);
+  });
+
+  it('does not retry a deterministic 4xx registration failure', async () => {
+    let calls = 0;
+    const { result, requests } = await withFakeDaemon(() => {
+      calls += 1;
+      return { status: 400, payload: { ok: false, error: 'bad_noWait' } };
+    });
+    expect(result.status).toBe(3);
+    expect(requests).toHaveLength(1);
+  });
+
   it('without --no-wait the same daemon answer still blocks, prints the key and acknowledges', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-sync-'));
     tempDirs.push(dataDir);

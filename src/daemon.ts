@@ -1419,7 +1419,7 @@ import {
 } from './core/completion-proposal.js';
 import { runCompletionProposalContinuation } from './core/completion-proposal-continuation.js';
 import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
-import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
+import { askResponseBody, handleCliResolvedRequest, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
 import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
 import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type ProtectedToolObjectsRequest } from './services/protected-tool-objects.js';
 import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
@@ -14171,6 +14171,18 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   if (parsed.noWait === true) {
     if (!managedExplicit) {
       return jsonRes(res, 400, { ok: false, error: 'no_wait_requires_managed_explicit' });
+    }
+    const noWaitBlocked = noWaitUnsupportedReason({
+      nativeGatewayOrigin: askInput.nativeGatewayOrigin,
+      deliveryTarget: askInput.deliveryTarget,
+      chatId: askInput.chatId,
+    });
+    if (noWaitBlocked) {
+      return jsonRes(res, 400, {
+        ok: false,
+        error: noWaitBlocked,
+        detail: 'this Ask delivery mode has no same-session recovery consumer; use the blocking `botmux ask` instead',
+      });
     }
     try {
       const pending = await explicitAskContinuation.registerPending(explicitInput, askOrigin?.turnId

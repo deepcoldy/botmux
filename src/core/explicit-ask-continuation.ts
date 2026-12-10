@@ -385,17 +385,26 @@ export function createExplicitAskContinuation(deps: {
       if (now() >= deadline) {
         // The caller has already been told the registration failed (the
         // daemon returns 502 and the CLI exits 3). The card dispatch may
-        // still be in flight, so tear the registration down: invalidate the
-        // broker ask so a late card cannot be answered as if live, and mark
-        // the receipt consumed so the sweep does not dispatch a recovery
-        // turn for a failure the caller already observed. The detached wait
-        // re-reads this receipt when it settles and preserves the marker.
-        try { deps.invalidate?.(input, 'explicit Ask card acknowledgement timed out'); }
-        catch (error) { deps.onError(error); }
-        const deadlineKey = keyFor(input);
-        const deadlineReceipt = read(deadlineKey);
-        if (deadlineReceipt && !deadlineReceipt.acknowledged) {
-          write(deadlineKey, { ...deadlineReceipt, acknowledged: true });
+        // still be in flight, so tear the registration down. Only mark the
+        // receipt consumed once invalidation is confirmed: if the broker
+        // settlement/persist throws, the ask may still be live and a late
+        // answer must remain recoverable by the sweep (fail open toward
+        // delivery) rather than being silently swallowed by an acknowledged
+        // marker. The detached wait re-reads this receipt when it settles
+        // and preserves the marker.
+        let invalidated = false;
+        try {
+          deps.invalidate?.(input, 'explicit Ask card acknowledgement timed out');
+          invalidated = true;
+        } catch (error) {
+          deps.onError(error);
+        }
+        if (invalidated) {
+          const deadlineKey = keyFor(input);
+          const deadlineReceipt = read(deadlineKey);
+          if (deadlineReceipt && !deadlineReceipt.acknowledged) {
+            write(deadlineKey, { ...deadlineReceipt, acknowledged: true });
+          }
         }
         throw new Error('explicit Ask card delivery acknowledgement timed out');
       }

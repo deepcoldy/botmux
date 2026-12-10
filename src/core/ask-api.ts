@@ -212,6 +212,28 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
   return parsed;
 }
 
+/**
+ * `--no-wait` depends on the explicit-Ask receipt plus the sweep to deliver
+ * the later answer as a recovery turn in the same session. Two delivery modes
+ * intentionally have NO such consumer: native-gateway asks are polled by the
+ * gateway inside the original execution and are never re-dispatched, and
+ * document / `doc:` asks are delivered privately and explicitly skipped by the
+ * sweep. Returning `pending` for those would lose the answer after the CLI
+ * exits, so callers must reject `noWait` up front for them.
+ */
+export function noWaitUnsupportedReason(input: {
+  nativeGatewayOrigin?: unknown;
+  deliveryTarget?: unknown;
+  chatId?: string;
+}): 'no_wait_native_gateway_unsupported' | 'no_wait_document_delivery_unsupported' | undefined {
+  if (input.nativeGatewayOrigin !== undefined) return 'no_wait_native_gateway_unsupported';
+  if (input.deliveryTarget !== undefined) return 'no_wait_document_delivery_unsupported';
+  if (typeof input.chatId === 'string' && input.chatId.startsWith('doc:')) {
+    return 'no_wait_document_delivery_unsupported';
+  }
+  return undefined;
+}
+
 /** The requested mention, or undefined when it may not be drawn. A card that mentions a bot is
  *  rejected whole (100290) and bot open_ids share the `ou_` format, so only an id the contact
  *  lookup confirms as a human of this app is kept. Any doubt drops just the mention: the card

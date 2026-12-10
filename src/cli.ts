@@ -22474,16 +22474,36 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const protectAskWait = () => {
     console.error('botmux ask: 正在等待真人回答；Ctrl-C 不取消确认，请等待回答或正常超时。');
   };
+  const protectNoWait = () => {
+    console.error('botmux ask: --no-wait 正在确认登记与卡片送达；Ctrl-C 不会取消已登记的卡片。');
+  };
   if (!noWait) process.on('SIGINT', protectAskWait);
+  else process.on('SIGINT', protectNoWait);
 
   if (noWait) {
-    // One registration attempt, no retry loop: a daemon that cannot confirm
-    // registration and card delivery is a failure, not a pending ask.
+    // The registration is idempotent by requestId (the daemon joins the live
+    // registration / replays the terminal result). A transport error whose
+    // outcome is unknown (socket reset after the daemon committed, 5xx,
+    // startup window) is therefore retried with the SAME requestId so a
+    // lost response does not make the caller report failure while the card is
+    // in fact live. Deterministic 4xx fails immediately.
+    const maxRegistrationAttempts = 3;
     let pending: unknown;
-    try {
-      pending = await postAsk(body);
-    } catch (err) {
-      const message = (err as Error).message;
+    let registrationError: unknown;
+    for (let attempt = 1; attempt <= maxRegistrationAttempts; attempt++) {
+      try {
+        pending = await postAsk(body);
+        registrationError = undefined;
+        break;
+      } catch (err) {
+        registrationError = err;
+        const retryable = (err as { retryable?: boolean } | null)?.retryable === true;
+        if (!retryable || attempt === maxRegistrationAttempts) break;
+        await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+      }
+    }
+    if (registrationError) {
+      const message = (registrationError as Error).message;
       try {
         await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: message }) + '\n');
       } catch { /* stdout failure still exits non-zero below */ }
@@ -22511,7 +22531,22 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
         : undefined);
     if (meta.status === 'settled' || settledResult !== undefined) {
       const resultKind = (settledResult as Record<string, unknown> | null | undefined)?.kind;
-      await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: settledResult }) + '\n');
+      try {
+        await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: settledResult }) + '\n');
+      } catch (writeError) {
+        // Do not acknowledge: the daemon sweep can still recover the receipt.
+        console.error(`botmux ask: stdout 输出失败：${writeError instanceof Error ? writeError.message : String(writeError)}`);
+        process.exit(1);
+      }
+      // The caller consumed the terminal result over stdout, exactly like the
+      // blocking path. Acknowledge transport delivery so the receipt is marked
+      // consumed and the sweep does not dispatch a duplicate recovery turn.
+      // Best effort: a lost ack leaves the durable sweep as at-least-once.
+      try {
+        const ackBody: Record<string, unknown> = { ...body, acknowledge: true };
+        delete ackBody.noWait;
+        await postAsk(ackBody);
+      } catch { /* durable receipt + sweep handles ambiguous delivery */ }
       if (resultKind === 'answered') process.exit(0);
       console.error(`botmux ask: --no-wait 登记的卡片已落到 ${typeof resultKind === 'string' ? resultKind : '未知结局'}，未进入等待`);
       process.exit(3);
