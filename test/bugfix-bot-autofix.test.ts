@@ -236,6 +236,16 @@ describe('code-fix pipeline (real git, scripted agent)', () => {
     expect(result.gates.some(gate => gate.name === 'submit')).toBe(false);
   });
 
+  it('does not accept a red run that died by signal with no assertion as a real failure', async () => {
+    // Green passes once the source is fixed; with the fix reverted the test
+    // kills itself with SIGKILL (exit code null). A signal death proves nothing
+    // about the defect and must not count as a valid red gate.
+    const signalTest = ['sh', '-c', 'if grep -q fixed src/a.ts; then exit 0; else kill -9 $$; fi', 'gate', '{files}'];
+    const result = await run({ testCommand: signalTest });
+    expect(result.outcome).toBe('gate_failed');
+    expect(result.gates.find(gate => gate.name === 'red')).toMatchObject({ ok: false });
+  });
+
   it('reports an abstaining agent without producing a branch commit', async () => {
     const result = await run({ agentCommand: agent(`printf 'cannot reproduce' > .bugfix-bot-abstain`) });
     expect(result).toMatchObject({ outcome: 'abstained' });

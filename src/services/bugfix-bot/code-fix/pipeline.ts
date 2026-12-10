@@ -189,11 +189,18 @@ export async function runCodeFix(job: CodeFixJob, deps: CodeFixDeps, signal?: Ab
       }
       const result = await deps.run(argv, { cwd: worktree, cleanEnv: true, env: { HOME: gateHome }, timeoutMs: commandTimeoutMs, ...(signal ? { signal } : {}) });
       const output = `${result.stdout}\n${result.stderr}`;
-      const failedForRealReason = result.code !== 0 && !result.timedOut && !NOT_AN_ASSERTION.test(output);
+      // A red must be a real failing test run: a numeric non-zero exit. A
+      // signal death (code === null, e.g. the test kills its own process group)
+      // proves nothing about the defect and must not count as red.
+      const failedForRealReason = typeof result.code === 'number'
+        && result.code !== 0
+        && !result.timedOut
+        && !NOT_AN_ASSERTION.test(output);
       const ok = expectSuccess ? result.code === 0 && !result.timedOut : failedForRealReason;
       const why = result.timedOut ? 'timeout'
-        : !expectSuccess && result.code !== 0 ? 'failed on a load/syntax error, not an assertion'
-          : `exit ${result.code}: ${tail(result.stderr || result.stdout, 300)}`;
+        : !expectSuccess && result.code === null ? 'red run was killed by a signal, not an assertion failure'
+          : !expectSuccess && result.code !== 0 ? 'failed on a load/syntax error, not an assertion'
+            : `exit ${result.code}: ${tail(result.stderr || result.stdout, 300)}`;
       gates.push({ name, ok, ...(ok ? {} : { detail: why }) });
       return ok;
     };
