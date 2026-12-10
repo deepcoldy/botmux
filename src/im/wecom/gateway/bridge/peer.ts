@@ -426,6 +426,10 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
     if (prior.operation !== 'mention' || prior.hash !== hash || prior.sourceId !== input.sourceId || prior.sourceUser !== input.sourceUser) {
       throw new Error('wecom_peer_request_conflict');
     }
+    // A durable cancellation is terminal for every replay (lost response, retry, restart).
+    if (prior.status === 'cancelled') {
+      return refuseMention('cancelled');
+    }
     return { ok: true, accepted: true };
   }
   // A second copy while the first is still being taken: the source asks again later.
@@ -470,17 +474,27 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
   bridge.mentionAdmissions.add(input.requestId);
   try {
     const policy = bridge.policy();
-    // A `/stop` for this route+user may arrive while the repository lookup is
+    // A `/stop` for this chat+user may arrive while the repository lookup is
     // awaited and the task does not exist yet; remember the generation so the
     // post-wait section can cancel instead of writing the task.
-    const stopGenBefore = bridge.routeStopGen(route, message.userId);
+    const stopGenBefore = bridge.routeStopGen(message.chatType, message.conversationId, message.userId);
     const repository = await turnRepository.call(bridge, { route, message, key, policy, sessionId });
     if (bridge.halted || bridge.poisoned) {
       throw new Error('wecom_gateway_unavailable');
     }
-    if (bridge.routeStopGen(route, message.userId) !== stopGenBefore) {
-      // The initiator stopped this conversation while we waited: take nothing,
-      // persist no receipt, and tell the source a definite silent cancellation.
+    if (bridge.routeStopGen(message.chatType, message.conversationId, message.userId) !== stopGenBefore) {
+      // The initiator stopped this conversation while we waited: persist the
+      // cancellation as the request id's terminal receipt so a lost response,
+      // a retry or a restart replays the same refusal instead of accepting.
+      (native.peerReceipts ??= {})[input.requestId] = {
+        hash,
+        sourceId: input.sourceId,
+        sourceUser: input.sourceUser,
+        status: 'cancelled',
+        operation: 'mention',
+        at: Date.now(),
+      };
+      bridge.save();
       return refuseMention('cancelled');
     }
     if (!sourceAccepted(bridge, input.sourceId, input.sourceBotId, 'mention')) {

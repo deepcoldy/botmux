@@ -285,8 +285,9 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
   const route = this.routeForMessage(message);
   if (this.capability(message, false) !== 'denied') {
     // Covers an off-lane peer hand-over parked in repository selection before
-    // its task exists: acceptMention re-checks this generation after its wait.
-    this.noteRouteStop(route, message.userId);
+    // its task exists. Keyed by the stable chat+user tuple so a session-mode
+    // switch during the wait cannot separate the stop from the admission.
+    this.noteRouteStop(message.chatType, message.conversationId, message.userId);
   }
   if (candidates.length && this.capability(message, false) !== 'denied') {
     // Cancel every admission already received for this requester in this

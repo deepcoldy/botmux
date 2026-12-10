@@ -70,12 +70,15 @@ export class WecomBridge {
   /** Request ids of group hand-overs a peer asked for that are being taken now (bridge/peer.ts acceptMention). */
   readonly mentionAdmissions = new Set<string>();
   /**
-   * Monotonic `/stop` generations per route+user, bumped by the off-lane stop
-   * fast path. A peer hand-over is accepted off the lane and may be parked in
-   * repository selection before its task exists; a `/stop` in that window has
-   * no task to set `stopRequested` on, so acceptMention compares the generation
-   * captured before its wait and cancels itself when it changed. Memory only:
-   * the wait is short, like the media-admission stop latch.
+   * Monotonic `/stop` generations per stable chat+user identity, bumped by the
+   * off-lane stop fast path. A peer hand-over is accepted off the lane and may
+   * be parked in repository selection before its task exists; a `/stop` in that
+   * window has no task to set `stopRequested` on, so acceptMention compares the
+   * generation captured before its wait and cancels itself when it changed. The
+   * key is the stable chat tuple, not the mode/epoch-derived route, so a
+   * session-mode switch during the wait cannot separate the two sides. Memory
+   * only: the wait is short, like the media-admission stop latch; the durable
+   * cancelled receipt covers replays.
    */
   readonly routeStopGens = new Map<string, number>();
   poisoned = false;
@@ -342,19 +345,19 @@ export class WecomBridge {
     return peer.mentionTargets.call(this);
   }
 
-  private routeStopKey(route: string, userId: string): string {
-    return `${route}\u0000${userId}`;
+  private routeStopKey(chatType: string, conversationId: string, userId: string): string {
+    return `${chatType}\u0000${conversationId}\u0000${userId}`;
   }
 
-  /** Record that an authorized `/stop` for this route+user was received. */
-  noteRouteStop(route: string, userId: string): void {
-    const key = this.routeStopKey(route, userId);
+  /** Record that an authorized `/stop` for this chat+user was received. */
+  noteRouteStop(chatType: string, conversationId: string, userId: string): void {
+    const key = this.routeStopKey(chatType, conversationId, userId);
     this.routeStopGens.set(key, (this.routeStopGens.get(key) ?? 0) + 1);
   }
 
   /** The `/stop` generation an off-lane admission compares against. */
-  routeStopGen(route: string, userId: string): number {
-    return this.routeStopGens.get(this.routeStopKey(route, userId)) ?? 0;
+  routeStopGen(chatType: string, conversationId: string, userId: string): number {
+    return this.routeStopGens.get(this.routeStopKey(chatType, conversationId, userId)) ?? 0;
   }
 
   sendPeer(peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {

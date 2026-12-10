@@ -165,7 +165,7 @@ function host() {
       },
       policy: () => {
         const config = parseWecomConfig(JSON.parse(readFileSync(file, 'utf8')));
-        return { ...config.native, allowedUsers: config.allowedUsers, blockedUsers: config.blockedUsers, workingDirectory: root, disableStreamingCard: true, ...extra };
+        return { ...config.native, sessionMode: config.sessionMode, sessionModeEpoch: config.sessionModeEpoch, allowedUsers: config.allowedUsers, blockedUsers: config.blockedUsers, workingDirectory: root, disableStreamingCard: true, ...extra };
       },
     };
   };
@@ -794,13 +794,116 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     await relay;
     await n.tickAll(2);
     expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
-    expect(Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention')).toEqual([]);
+    // The cancellation is persisted as the request id's terminal receipt (durable across replay/restart).
+    const cancelledReceipts = Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention');
+    expect(cancelledReceipts).toHaveLength(1);
+    expect(cancelledReceipts[0]).toMatchObject({ status: 'cancelled' });
     expect(n.core(1).requests).toHaveLength(0);
     // The source got a definite cancellation and does not retry the request.
     expect(mentionCalls(n.events)).toHaveLength(1);
     const intent = n.tasks(0).flatMap(t => t.mentions ?? [])[0];
     expect(intent).toMatchObject({ status: 'rejected', reason: 'cancelled' });
   });
+
+  // K3：cancelled 必须是 requestId 的持久幂等终态——响应丢失后同 id 重试、
+  // 以及取消回执落盘后的重启重放，都不得重新受理。变异：取消不落回执即变红。
+  it('keeps a cancellation durable across a lost response, retry and restart', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    // The first cancelled answer is produced and persisted, then its HTTP response is lost.
+    let loseFirst = true;
+    n.channel.set('target bot', async body => {
+      const result = await n.bot(1).receivePeer(body);
+      if (loseFirst && body.operation === 'mention') {
+        loseFirst = false;
+        throw new Error('socket hang up');
+      }
+      return result;
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    await n.bot(1).receive(groupMessage('stop-durable', '/stop', 'alice', 'room'));
+    lookup.open();
+    await relay;
+    // The source retries the same request id after the first backoff.
+    vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[0]);
+    await n.bot(0).tick();
+    const calls = mentionCalls(n.events);
+    expect(calls).toHaveLength(2);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    const receipts = Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention');
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({ status: 'cancelled' });
+    expect(n.core(1).requests).toHaveLength(0);
+    expect(n.tasks(0).flatMap(t => t.mentions ?? [])[0]).toMatchObject({ status: 'rejected', reason: 'cancelled' });
+    // Restart from the persisted state: the replay still answers cancelled.
+    const restarted = n.restart(1);
+    const replay = await restarted.receivePeer(calls[0].body);
+    expect(replay).toMatchObject({ ok: false, reason: 'cancelled' });
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+  });
+
+  // The stop identity must be the stable chat+user tuple, not the mode/epoch-derived route.
+  const SHARED_MODE = {
+    p2pMode: 'chat' as const,
+    regularGroupReplyMode: 'chat' as const,
+    regularGroupMentionMode: 'never' as const,
+  };
+  const EPOCH_A = '00000000-0000-4000-8000-00000000000a';
+  const EPOCH_B = '00000000-0000-4000-8000-00000000000b';
+  const setGroupMode = (net: ReturnType<typeof network>, index: number, shared: boolean, epoch: string): void => {
+    const conn = net.connections[index];
+    const cfg = JSON.parse(readFileSync(conn.file, 'utf8'));
+    if (shared) {
+      cfg.sessionMode = SHARED_MODE;
+      cfg.sessionModeEpoch = epoch;
+    } else {
+      delete cfg.sessionMode;
+      delete cfg.sessionModeEpoch;
+    }
+    writeFileSync(conn.file, JSON.stringify(cfg));
+  };
+  async function stopDuringSessionModeSwitch(startShared: boolean): Promise<void> {
+    const n = network();
+    await n.greet(1);
+    if (startShared) {
+      setGroupMode(n, 1, true, EPOCH_A);
+    }
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    // Switch the group session mode (and epoch) while acceptance is parked.
+    setGroupMode(n, 1, !startShared, EPOCH_B);
+    await n.bot(1).receive(groupMessage('stop-mode-switch', '/stop', 'alice', 'room'));
+    lookup.open();
+    await relay;
+    await n.tickAll(2);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+  }
+  it('still cancels when the group mode switches per-user to shared during the wait', () => stopDuringSessionModeSwitch(false));
+  it('still cancels when the group mode switches shared to per-user during the wait', () => stopDuringSessionModeSwitch(true));
 
   // Mutation: handing over only to the peers running when the reply is read (mentionablePeers) turns this red.
   it('hands over to a peer that was restarting when the reply named it, once it is back', async () => {

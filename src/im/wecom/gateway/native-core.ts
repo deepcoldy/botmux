@@ -55,7 +55,7 @@ export interface NativeCoreState {
     sourceUser: string;
     sessionId?: string;
     triggerId?: string;
-    status: 'pending' | 'accepted' | 'uncertain';
+    status: 'pending' | 'accepted' | 'uncertain' | 'cancelled';
     request?: unknown;
     /** `mention`: a group hand-over taken as task `taskKey` at `at`. Absent: a quota-limit hand-over. */
     operation?: 'mention';
