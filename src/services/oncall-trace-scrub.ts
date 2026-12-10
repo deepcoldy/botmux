@@ -31,9 +31,9 @@ const uriAuthorityEnd = /[\s<>"`/?#]/;
 // Linear keyword scan for PEM markers. The old `-{3,}*(BEGIN|END)` pattern
 // backtracked quadratically on long dash runs (32KB ~2.3s); here the regex is
 // literal alternation with no quantifier, and dash shape is validated locally
-// by parsePemMarker. No trailing `\b`: `BEGIN_PRIVATE`/`BEGIN2` are still
-// recognizable (and fail closed) via the dash run + PRIVATE KEY label.
-const pemKeywordPattern = /\b(BEGIN|END)/gi;
+// by parsePemMarker. No word boundaries: `BEGIN_PRIVATE`/`BEGIN2` on the label
+// side and `-----_BEGIN`/`-----2BEGIN` on the dash side must still be found.
+const pemKeywordPattern = /(BEGIN|END)/gi;
 // Cookie/Set-Cookie whole-value header. Accept ':' (HTTP header) or '='
 // (assignment/query form) and an optional backslash before the closing quote
 // so double-serialized JSON (`\"Cookie\":\"...\"`) is still caught. The value
@@ -75,7 +75,10 @@ function normalizeKeyParts(key: string): string[] {
 
 /** Cookie-carrier keys whose unquoted value may contain ';'-separated pairs. */
 function isCookieFamilyKey(key: string): boolean {
-  return normalizeKeyParts(key).some(part => part === 'cookie' || part === 'cookies');
+  if (normalizeKeyParts(key).some(part => part === 'cookie' || part === 'cookies')) return true;
+  // Compact one-token forms without separators/case (`setcookie`,
+  // `requestcookie`): "cookie" is an unambiguous suffix morpheme.
+  return /cookies?$/.test(key.toLowerCase().replace(/[-_\s]+/g, ''));
 }
 
 /** Session/SID keys whose value may be a comma-separated list of IDs.
@@ -90,7 +93,10 @@ function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boo
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
   }
-  return false;
+  // Whole-token compact session form (`sessionid`, `sessionids`) that the
+  // segment tokenizer keeps as one part; anchored so `obsessionid` does not
+  // match. Bare `sid`/`sids` are handled by the exact segment check above.
+  return /^sessionids?$/.test(key.toLowerCase().replace(/[-_\s]+/g, ''));
 }
 
 /** Whether an unquoted value may itself contain separator-delimited items
@@ -318,9 +324,11 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
   const kwStart = kw.index;
   const kwEnd = kwStart + kw[0].length;
 
-  // Leading dash run (allow horizontal whitespace between dashes and keyword).
+  // Leading dash run. Allow horizontal whitespace and a short malformed
+  // adjacency run (`-----_BEGIN`, `-----2BEGIN`) between dashes and keyword.
   let p = kwStart;
-  while (p > 0 && (text[p - 1] === ' ' || text[p - 1] === '\t')) p--;
+  let leadGuard = 0;
+  while (p > 0 && leadGuard++ < 16 && /[\w \t]/.test(text[p - 1]!)) p--;
   const leadEnd = p;
   let leadStart = p;
   while (leadStart > 0 && text[leadStart - 1] === '-') leadStart--;

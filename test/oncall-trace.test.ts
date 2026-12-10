@@ -2184,6 +2184,37 @@ it('#4810 R4: double-serialized values with inner quotes and overlapping dash-ke
   expect(out).toBe(overlap); // non-private certificate-shaped input is preserved
 });
 
+it('#4810 R5: lowercase sessionids, compact list keys and leading PEM adjacency', () => {
+  // All-lowercase plural compact form is classified in raw text and structured
+  // artifacts alike.
+  expect(isTraceSecretKey('sessionids')).toBe(true);
+  expect(scrubTraceArtifactText('sessionids=opaque-a,opaque-b')).toBe('sessionids=<redacted>');
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r5' },
+    { input: { sessionids: ['opaque-a', 'opaque-b'] } },
+  );
+  expect(encoded).not.toContain('opaque-a');
+  expect(encoded).toContain('<redacted>');
+
+  // Compact keys already classified by the exact regex must also span list items.
+  expect(isTraceSecretKey('sessionid')).toBe(true);
+  expect(isTraceSecretKey('setcookie')).toBe(true);
+  expect(scrubTraceArtifactText('sessionid=one,two')).toBe('sessionid=<redacted>');
+  expect(scrubTraceArtifactText('sessionid=abc; tail=KEEPSECRET')).not.toContain('KEEPSECRET');
+  expect(scrubTraceArtifactText('setcookie=a=1; bar=HIDDEN')).not.toContain('HIDDEN');
+
+  // Leading adjacency between dashes and keyword still enters the PEM pass.
+  expect(scrubTraceArtifactText('-----_BEGIN PRIVATE KEY-----\nSECRET-U\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-U');
+  expect(scrubTraceArtifactText('-----2BEGIN PRIVATE KEY-----\nSECRET-2\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-2');
+
+  // Boundary precision: compact session regex stays anchored (no obsession match).
+  expect(isTraceSecretKey('obsessionid')).toBe(false);
+  expect(isTraceSecretKey('nonsessionids')).toBe(false);
+  expect(scrubTraceArtifactText('obsessionid=public-value')).toBe('obsessionid=public-value');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
