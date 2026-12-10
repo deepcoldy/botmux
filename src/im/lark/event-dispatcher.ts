@@ -3125,6 +3125,11 @@ function hasChatGrant(larkAppId: string, chatId: string | undefined, openId: str
   return grantNotExpired(larkAppId, 'chat', chatId, openId, chatQuotaKey(chatId, openId));
 }
 
+/** 授权 key 既无额度记录也无有效期（永久不限额）。 */
+function isUnmeteredGrantKey(larkAppId: string, grantKey: string): boolean {
+  return !getBot(larkAppId).config.quotaState?.[grantKey] && getGrantExpiresAt(larkAppId, grantKey) === undefined;
+}
+
 /** 全局对话授权命中判断（人/bot 通用，仅用于 canTalk / bot 路由闸 —— 不给管理命令权）。 */
 function hasGlobalGrant(larkAppId: string, openId: string | undefined): boolean {
   if (!openId || !getBot(larkAppId).config.globalGrants?.includes(openId)) return false;
@@ -3348,6 +3353,11 @@ export function evaluateTalk(
   // 但解析失败时也保持限制态, 不 fail-open。
   if (!botHasConfiguredAllowlist(bot)) return { allowed: true, reason: 'open' };
 
+  // 不限额、不过期的全局对话授权优先于有额度的本群授权：否则旧的本群额度会盖住 owner
+  // 给的永久全局授权，额度用完即拒消息并撤销（跨机 bot 互聊场景）。有限额的全局授权维持原位。
+  if (hasGlobalGrant(larkAppId, senderOpenId) && isUnmeteredGrantKey(larkAppId, globalQuotaKey(senderOpenId!))) {
+    return { allowed: true, reason: 'globalGrant', quotaKey: globalQuotaKey(senderOpenId!) };
+  }
   if (hasChatGrant(larkAppId, chatId, senderOpenId)) {
     return { allowed: true, reason: 'chatGrant', quotaKey: chatQuotaKey(chatId!, senderOpenId!) };
   }
