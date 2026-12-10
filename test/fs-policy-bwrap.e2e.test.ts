@@ -133,7 +133,9 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
       'echo SANDBOX_READY',
       `mount -o remount,rw,bind ${JSON.stringify(bucket)}; echo remount=$?`,
       `(echo changed > ${JSON.stringify(attachment)}); echo write=$?`,
-      'unshare -Ur true; echo unshare=$?',
+      // 用 `unshare -U` 而非 `-Ur`：后者还要写 uid_map，root + --cap-drop ALL 下会在
+      // 写映射阶段独立失败，守卫被摘除时 unshare= 仍非零而假绿；-U 只触发 NEWUSER 闸门。
+      'unshare -U true; echo unshare=$?',
     ].join('\n'));
     expect(result.out).toMatch(/^SANDBOX_READY$/m);
     expect(result.status, result.out).toBe(0);
