@@ -301,14 +301,90 @@ export function registryTurnMayAuthenticateHuman(
   },
   turnId: string,
 ): boolean {
-  if (!isHumanInboundTurnId(turnId)) return false;
   if (s.replyTargets?.[turnId]?.crossChatOrigin || s.turnReplyContexts?.[turnId]?.crossChatOrigin) return false;
+  return turnIdIsFreshHumanInbound(s, turnId);
+}
+
+/** The recovery / synthetic-id half of registryTurnMayAuthenticateHuman, shared
+ *  with the cross-chat opt-in below so both paths exclude the same clones. */
+function turnIdIsFreshHumanInbound(
+  s: {
+    ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
+    failedTurnRecovery?: { turnId: string };
+    readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
+  },
+  turnId: string,
+): boolean {
+  if (!isHumanInboundTurnId(turnId)) return false;
   const ordinary = s.ordinaryTurnRecovery;
   if (ordinary && ordinary.currentTurnId === turnId && turnId !== ordinary.logicalTurnId) return false;
   if (s.failedTurnRecovery?.turnId === turnId) return false;
   const readonly = s.readonlyTaskContinuation;
   if (readonly && readonly.currentTurnId === turnId && turnId !== readonly.logicalTurnId) return false;
   return true;
+}
+
+export interface CrossChatTurnOrigin {
+  sourceChatId: string;
+  followedChatId: string;
+  followedRootMessageId: string;
+}
+
+function asCrossChatTurnOrigin(value: unknown): CrossChatTurnOrigin | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const v = value as Record<string, unknown>;
+  const ok = (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0;
+  if (!ok(v.sourceChatId) || !ok(v.followedChatId) || !ok(v.followedRootMessageId)) return undefined;
+  return { sourceChatId: v.sourceChatId, followedChatId: v.followedChatId, followedRootMessageId: v.followedRootMessageId };
+}
+
+/**
+ * Opt-in counterpart of registryTurnMayAuthenticateHuman + registryEntryProvesHumanSender
+ * for a turn the daemon routed in from a cross-chat followed thread.
+ *
+ * Those two helpers deliberately refuse such turns: the sender spoke in a
+ * DIFFERENT chat, so they must never be published as "the human of this
+ * session" to consumers that act on the session's chat or borrow the sender's
+ * credentials. A narrow consumer that applies its own operator gate (allowlist)
+ * and explicitly bounds every target may still need the sender's identity:
+ * this returns it together with the followed-chat origin, and only when the
+ * registry origin is the session's own chat, any retained reply context agrees,
+ * the sender is a recorded non-bot participant, and the turn is a fresh human
+ * inbound turn (no recovery clone / synthetic id). A pruned/missing context
+ * does not erase an authoritative registry record; the source-chat anchor is
+ * still mandatory in that case.
+ */
+export function registryCrossChatHumanSender(
+  s: {
+    chatId?: string;
+    ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
+    failedTurnRecovery?: { turnId: string };
+    readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
+    replyTargets?: Record<string, {
+      crossChatOrigin?: unknown;
+      senderOpenId?: string;
+      participants?: Array<{ openId?: string; isBot?: boolean }>;
+    }>;
+    turnReplyContexts?: Record<string, { crossChatOrigin?: unknown }>;
+  },
+  turnId: string,
+): { senderOpenId: string; crossChatOrigin: CrossChatTurnOrigin } | undefined {
+  if (!turnIdIsFreshHumanInbound(s, turnId)) return undefined;
+  const entry = s.replyTargets?.[turnId];
+  const origin = asCrossChatTurnOrigin(entry?.crossChatOrigin);
+  if (!entry || !origin) return undefined;
+  if (!s.chatId || origin.sourceChatId !== s.chatId || origin.followedChatId === s.chatId) return undefined;
+  const contextRaw = s.turnReplyContexts?.[turnId]?.crossChatOrigin;
+  if (contextRaw !== undefined) {
+    const context = asCrossChatTurnOrigin(contextRaw);
+    if (!context || context.sourceChatId !== origin.sourceChatId || context.followedChatId !== origin.followedChatId
+      || context.followedRootMessageId !== origin.followedRootMessageId) return undefined;
+  }
+  const sender = entry.senderOpenId;
+  if (typeof sender !== 'string' || !sender.trim()) return undefined;
+  const senderRows = entry.participants?.filter(p => p.openId === sender) ?? [];
+  if (senderRows.length === 0 || senderRows.some(p => p.isBot !== false)) return undefined;
+  return { senderOpenId: sender, crossChatOrigin: origin };
 }
 
 /** Whether a per-turn registry entry proves a human opened its turn — the same

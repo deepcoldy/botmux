@@ -1,32 +1,22 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll } from 'vitest';
 // @ts-expect-error Build metadata helper is shared with the JavaScript build entry.
-import { createWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, snapshotPermissions, UnsupportedWorkerInput, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-module-snapshot.mjs';
+import { createWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, UnsupportedWorkerInput, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-module-snapshot.mjs';
 export { WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS };
 import { resolveNodeExecutable, spawnNodeTsScript } from './ts-runner.js';
 
-const snapshots = new Map<string, { root: string; source: { id: string; revision: string }; artifact: { id: string; revision: string } }>();
+const snapshots = new Map<string, { root: string; source: { id: string; revision: string }; artifact: { id: string; revision: string }; cleanup(): void }>();
 const failedSnapshots = new Map<string, unknown>();
-function removeSnapshot(root: string): void {
-  if (!existsSync(root)) return;
-  snapshotPermissions(root, false);
-  rmSync(root, { recursive: true, force: true });
-}
 export function disposeWorkerTestModules(): void {
-  for (const snapshot of snapshots.values()) removeSnapshot(snapshot.root);
+  for (const snapshot of snapshots.values()) snapshot.cleanup();
   snapshots.clear();
   failedSnapshots.clear();
 }
 /** Owners register cleanup once per test file, after their worker teardown. */
 export function useWorkerTestModulesCleanup(): void {
-  afterAll(() => {
-    try { disposeWorkerTestModules(); }
-    finally { process.removeListener('exit', disposeWorkerTestModules); }
-  });
+  afterAll(() => { disposeWorkerTestModules(); });
 }
-process.once('exit', disposeWorkerTestModules);
 
 /** Resolve once per fixture: bootstrap and hooks share one frozen module tree. */
 export function workerTestModules(options: { root?: string; forceSource?: boolean; afterSourceCopy?: (root: string) => void } = {}) {

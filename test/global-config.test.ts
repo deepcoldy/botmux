@@ -592,6 +592,30 @@ describe('global dashboard config', () => {
     }
   });
 
+  it('round-trips sessionTmpRoot and the default-off idle retention setting', () => {
+    expect(readGlobalConfig().sessionTmpRoot).toBeUndefined();
+    expect(readGlobalConfig().sessionTmpIdleMaxDays).toBeUndefined();
+    mergeGlobalConfig({ sessionTmpRoot: '~/session-tmp', sessionTmpIdleMaxDays: 7 });
+    expect(readGlobalConfig()).toMatchObject({ sessionTmpRoot: '~/session-tmp', sessionTmpIdleMaxDays: 7 });
+    expect(JSON.parse(readFileSync(globalConfigPath(), 'utf8'))).toMatchObject({ sessionTmpIdleMaxDays: 7 });
+    mergeGlobalConfig({ sessionTmpRoot: null, sessionTmpIdleMaxDays: null });
+    expect(readGlobalConfig().sessionTmpRoot).toBeUndefined();
+    expect(readGlobalConfig().sessionTmpIdleMaxDays).toBeUndefined();
+    expect(readGlobalConfig().sessionTmpRootHistory).toEqual(['~/session-tmp']);
+  });
+
+  it('keeps session temp defaults for malformed hand-edited values', () => {
+    for (const [root, days] of [['relative', '7'], ['~other/tmp', -1], [42, 1.5]] as const) {
+      writeFileSync(globalConfigPath(), JSON.stringify({ sessionTmpRoot: root, sessionTmpIdleMaxDays: days }));
+      invalidateGlobalConfigCache();
+      expect(readGlobalConfig().sessionTmpRoot).toBeUndefined();
+      expect(readGlobalConfig().sessionTmpIdleMaxDays).toBeUndefined();
+    }
+    writeFileSync(globalConfigPath(), JSON.stringify({ sessionTmpIdleMaxDays: 0 }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().sessionTmpIdleMaxDays).toBe(0);
+  });
+
   it('preserves separator whitespace in groupNamePrefix', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({ groupNamePrefix: '  [AI] ' }));
     expect(readGlobalConfig().groupNamePrefix).toBe('  [AI] ');

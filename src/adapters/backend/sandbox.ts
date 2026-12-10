@@ -1,4 +1,6 @@
 import { executableDirectoryPath, executableLinks } from '../../utils/executable-links.js';
+import { mountsAtOrUnder } from '../../utils/mounts.js';
+export { mountsAtOrUnder } from '../../utils/mounts.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -31,7 +33,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
-import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
+import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
 import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
@@ -1035,34 +1037,6 @@ function entryExistsNoFollow(path: string): boolean {
   try { lstatSync(path); return true; } catch { return false; }
 }
 
-function decodeMountinfoPath(raw: string): string {
-  return raw.replace(/\\([0-7]{3})/g, (_m, oct: string) => String.fromCharCode(parseInt(oct, 8)));
-}
-
-/** Mount points AT or BELOW `root` in this process's mount namespace (the host
- *  namespace for the daemon and workers — botmux never unshares mounts there),
- *  deepest first. null = cannot tell (Linux without a readable mountinfo):
- *  callers that are about to delete must then treat the tree as mounted. Only
- *  Linux scratch puts host-side mounts into a session tree; elsewhere botmux
- *  creates none, so other platforms answer "none". */
-export function mountsAtOrUnder(rootInput: string): string[] | null {
-  if (process.platform !== 'linux') return [];
-  let raw: string;
-  try { raw = readFileSync('/proc/self/mountinfo', 'utf8'); } catch { return null; }
-  // mountinfo lists canonical paths; a symlinked prefix must not hide a mount.
-  let root = rootInput;
-  try { root = realpathSync(rootInput); } catch { /* absent: lexical */ }
-  const prefix = root.endsWith('/') ? root : `${root}/`;
-  const out: string[] = [];
-  for (const line of raw.split('\n')) {
-    const separator = line.indexOf(' - ');
-    if (separator < 0) continue;
-    const mountPoint = decodeMountinfoPath(line.slice(0, separator).split(' ')[4] ?? '');
-    if (mountPoint === root || mountPoint.startsWith(prefix)) out.push(mountPoint);
-  }
-  return out.sort((a, b) => b.length - a.length);
-}
-
 /** Remove the known-empty mode-000 mask before recursive traversal. rmdir
  * needs write permission on its parent, not read permission on the mask itself.
  * Keep the mask mode unchanged and never follow a replacement symlink.
@@ -1261,6 +1235,8 @@ export function bwrapLarkCliDataDirArgs(dataDir: string | null | undefined): str
     : ['--unsetenv', 'LARKSUITE_CLI_DATA_DIR'];
 }
 
+const warnedUsernsFallbackPaths = new Set<string>();
+
 export function prepareDirectSandbox(opts: {
   /** Broker credentials live on the host: PID namespace degradation is forbidden. */
   bytedcliBroker?: boolean;
@@ -1341,7 +1317,13 @@ export function prepareDirectSandbox(opts: {
   if (opts.networkPolicy) sandboxNetworkLaunch(opts.networkPolicy, '/bin/true', []);
 
   // Validate marker support before creating any session files or deny masks.
-  const launch = linuxIsolationLaunch(bwrap, []);
+  const usernsSealMode = opts.networkPolicy || bwrapSupportsDisableUserns(bwrap) ? 'native' : 'seccomp';
+  const blockUserns = usernsSealMode === 'seccomp';
+  if (blockUserns && !warnedUsernsFallbackPaths.has(bwrap)) {
+    warnedUsernsFallbackPaths.add(bwrap);
+    console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
+  }
+  const launch = linuxIsolationLaunch(bwrap, [], { blockUserns });
   // --seccomp and --add-seccomp-fd are mutually exclusive. Stack both trusted
   // filters using the repeatable form for this opt-in path.
   if (opts.networkPolicy) launch.args = launch.args.map(arg => arg === '--seccomp' ? '--add-seccomp-fd' : arg);
@@ -1450,6 +1432,7 @@ export function prepareDirectSandbox(opts: {
   }
 
   const compileOptions = {
+    disableUserns: usernsSealMode === 'native',
     symlinks,
     emptyDir,
     emptiesDir: empties,
@@ -1738,7 +1721,7 @@ export function prepareDirectSandbox(opts: {
   let compactLaunch: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | null = null;
   try {
     compactLaunch = opts.useBwrapArgsFile && !opts.networkPolicy
-      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot)
+      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, { blockUserns })
       : null;
   } catch (error) {
     rollbackSandboxSetup(sessionRoot, createdMasks);

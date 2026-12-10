@@ -145,13 +145,93 @@ describe('detectModels（live 探测，fail-soft）', () => {
     expect(await detectModels('cursor')).toBeNull();
   });
 
-  it('ttadk 网关项（ttadk-x-claude）→ null（模型由网关建议列表承载）', async () => {
+  it.each([
+    ['ttadk-x-codex', 'codex', false],
+    ['ttadk-x-claude', 'claude', false],
+    ['ttadk-x-opencode', 'opencode', true],
+    ['ttadk-x-cursor', 'cursor-cli', true],
+  ] as const)('%s probes its gateway with the requested environment', async (key, tool, isolatedProbeEnv) => {
     const catalog = createModelCatalog();
-    let calls = 0;
-    const factory = () => { calls++; return fakeAdapter(async () => ['must-not-run']); };
-    expect(await catalog.detectModels('ttadk-x-claude', { adapterFactory: factory })).toBeNull();
-    expect(await catalog.detectModels('ttadk-x-coco', { adapterFactory: factory })).toBeNull();
-    expect(calls).toBe(0);
+    const live = {
+      models: ['gateway-live'],
+      modelCapabilities: [{ slug: 'gateway-live', serviceTiers: [], reasoningEfforts: ['high'] }],
+    };
+    const ttadkModelsDetector = vi.fn(async () => live);
+    const supportsModelDiscovery = vi.fn(() => false);
+    const adapterFactory = vi.fn(() => fakeAdapter(async () => ['native-model']));
+    const capabilitiesDetector = vi.fn(async () => [{ slug: 'custom-launcher-model', serviceTiers: [] }]);
+    const resolveExecutable = vi.fn((command: string) => command);
+    const probeEnv = { PATH: '/gateway/bin', HOME: '/gateway/home' };
+    expect(await catalog.detectModelCatalog(key, {
+      ttadkModelsDetector, supportsModelDiscovery, adapterFactory, capabilitiesDetector,
+      resolveExecutable, probeEnv, isolatedProbeEnv,
+    })).toEqual(live);
+    expect(ttadkModelsDetector).toHaveBeenCalledExactlyOnceWith(tool, probeEnv);
+    expect(supportsModelDiscovery).not.toHaveBeenCalled();
+    expect(adapterFactory).not.toHaveBeenCalled();
+    expect(capabilitiesDetector).not.toHaveBeenCalled();
+    expect(resolveExecutable).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates concurrent TTADK probes and expires each tool’s cache independently', async () => {
+    const catalog = createModelCatalog();
+    let now = 1_000;
+    const ttadkModelsDetector = vi.fn(async (tool: string) => ({ models: [`${tool}-${now}`] }));
+    const opts = { now: () => now, ttadkModelsDetector };
+    expect(await Promise.all([
+      catalog.detectModels('ttadk-x-codex', opts),
+      catalog.detectModels('ttadk-x-codex', opts),
+      catalog.detectModels('ttadk-x-claude', opts),
+    ])).toEqual([['codex-1000'], ['codex-1000'], ['claude-1000']]);
+    expect(ttadkModelsDetector.mock.calls).toEqual([['codex', undefined], ['claude', undefined]]);
+
+    now += 1;
+    expect(await catalog.detectModels('ttadk-x-cursor', opts)).toEqual(['cursor-cli-1001']);
+    now += MODEL_DETECT_TTL_MS - 1;
+    expect(await catalog.detectModels('ttadk-x-codex', opts)).toEqual([`codex-${now}`]);
+    expect(await catalog.detectModels('ttadk-x-cursor', opts)).toEqual(['cursor-cli-1001']);
+    expect(ttadkModelsDetector).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not reuse TTADK models across probe environments', async () => {
+    const catalog = createModelCatalog();
+    const ttadkModelsDetector = vi.fn(async (_tool: string, env?: NodeJS.ProcessEnv) => ({
+      models: [env?.HOME ?? 'host'],
+    }));
+    const bot = { ttadkModelsDetector, runtimeContext: 'bot' };
+    expect(await catalog.detectModels('ttadk-x-codex', { ...bot, probeEnv: { HOME: '/old' } })).toEqual(['/old']);
+    expect(await catalog.detectModels('ttadk-x-codex', { ...bot, probeEnv: { HOME: '/new' } })).toEqual(['/new']);
+    expect(ttadkModelsDetector).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to static after a failed TTADK probe and retries the next request', async () => {
+    const catalog = createModelCatalog();
+    const ttadkModelsDetector = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ models: [] })
+      .mockResolvedValueOnce({ models: ['gateway-recovered'] });
+    const opts = { ttadkModelsDetector };
+    const key = 'ttadk-x-codex';
+    const failed = await catalog.detectModels(key, opts);
+    expect(failed).toBeNull();
+    expect(mergeModelChoices(staticModelChoices(key), failed))
+      .toEqual({ models: [...TTADK_MODEL_SUGGESTIONS], source: 'static' });
+    expect(await catalog.detectModels(key, opts)).toBeNull();
+    expect(await catalog.detectModels(key, opts)).toEqual(['gateway-recovered']);
+    expect(ttadkModelsDetector).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not probe TTADK CoCo', async () => {
+    const catalog = createModelCatalog();
+    const ttadkModelsDetector = vi.fn(async () => ({ models: ['unexpected'] }));
+    const adapterFactory = vi.fn(() => fakeAdapter(async () => ['unexpected']));
+    const supportsModelDiscovery = vi.fn(() => true);
+    expect(await catalog.detectModels('ttadk-x-coco', {
+      ttadkModelsDetector, adapterFactory, supportsModelDiscovery,
+    })).toBeNull();
+    expect(ttadkModelsDetector).not.toHaveBeenCalled();
+    expect(adapterFactory).not.toHaveBeenCalled();
+    expect(supportsModelDiscovery).not.toHaveBeenCalled();
   });
 
   it.each(['aiden-x-claude', 'cjadk-x-claude'])(
@@ -708,10 +788,23 @@ describe('buildModelChoicesResponse（端点 200 响应体构造）', () => {
   });
 
   it('ttadk 网关项：静态建议列表 + source=static（不探测底层 CLI）', async () => {
-    const body = await buildModelChoicesResponse('ttadk-x-claude', { now: () => 7_000 });
+    const body = await buildModelChoicesResponse('ttadk-x-claude', {
+      now: () => 7_000,
+      ttadkModelsDetector: async () => null,
+    });
     expect(body.models).toEqual([...TTADK_MODEL_SUGGESTIONS]);
     expect(body.source).toBe('static');
     expect(body.detectedAt).toBe(7_000);
+  });
+
+  it('skipRuntimeProbe=true 时对 TTADK 网关项 fail-closed，不执行外部探测', async () => {
+    const catalog = createModelCatalog();
+    const ttadkModelsDetector = vi.fn(async () => ({ models: ['ambient-host'] }));
+    expect(await catalog.detectModels('ttadk-x-codex', {
+      skipRuntimeProbe: true,
+      ttadkModelsDetector,
+    })).toBeNull();
+    expect(ttadkModelsDetector).not.toHaveBeenCalled();
   });
 
   it('live 非空：只使用 live 权威目录，source=live，detectedAt 取注入时钟', async () => {

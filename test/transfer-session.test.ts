@@ -14,6 +14,10 @@
  */
 import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
 
 vi.mock('../src/services/session-store.js', () => {
   const updateSession = vi.fn();
@@ -2443,6 +2447,65 @@ describe('closeSession concurrency', () => {
       'Typing',
       { identity: undefined },
     );
+  });
+
+  it('keeps synchronous doc-target and reaction cleanup when a cold TTADK closed card probes asynchronously', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'close-cold-ttadk-'));
+    try {
+      const fakeTtadk = join(dir, 'ttadk');
+      writeFileSync(fakeTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  --default-model  Use default model"\n');
+      chmodSync(fakeTtadk, 0o755);
+      resetTtadkDefaultModelSupportCache();
+
+      const registry = new Map<string, DaemonSession>();
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      ds.session.cliSessionId = 'codex-native-1';
+      ds.session.wrapperCli = `${fakeTtadk} codex`;
+      const target = {
+        fileToken: 'doc-token',
+        fileType: 'docx',
+        commentId: 'comment-1',
+        turnId: 'turn-1',
+        replyId: 'reply-1',
+        reactionId: 'reaction-1',
+      };
+      ds.docCommentTurns = new Map([['turn-1', target]]);
+      ds.session.docCommentTargets = { 'turn-1': target };
+      registry.set(sessionKey('om_source_root', 'cli_app_test'), ds);
+      setActiveSessionsRegistry(registry);
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValue(ds.session);
+
+      let releaseReaction!: () => void;
+      removeCommentReactionMock.mockImplementation(() => new Promise<void>((resolve) => {
+        releaseReaction = resolve;
+      }));
+
+      let closedReceipt: Promise<boolean> | undefined;
+      const closing = closeSession(ds.session.sessionId, {
+        onClosedCardQueued: receipt => { closedReceipt = receipt; },
+      });
+
+      // Even with a cold TTADK capability cache, closeSession must not yield
+      // before synchronous cleanup, onClosedCardQueued, or starting reaction removal.
+      expect(ds.session.status).toBe('closed');
+      expect(ds.docCommentTurns).toBeUndefined();
+      expect(closedReceipt).toBeDefined();
+      expect(typeof releaseReaction).toBe('function');
+
+      releaseReaction();
+      await closing;
+      expect(await closedReceipt).toBe(true);
+      expect(updateMessageMock).toHaveBeenCalledWith(
+        'cli_app_test',
+        ds.streamCardId,
+        expect.stringContaining(`${fakeTtadk} codex --default-model --skip-check resume codex-native-1`),
+        expect.objectContaining({ beforeWrite: expect.any(Function) }),
+      );
+    } finally {
+      resetTtadkDefaultModelSupportCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('persists stale per-turn cleanup when re-closing an already-closed owned row', async () => {

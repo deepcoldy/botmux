@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import type { WriteInputContext } from '../src/adapters/cli/types.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { HcBackend } from '../src/adapters/backend/hc-backend.js';
@@ -72,6 +73,13 @@ function buildWideResolvedViewport(cols: number, opts: {
     footerLine2,
   ];
   return `${lines.join('\n')}\n`;
+}
+
+/** A custom prompt-builtin.py status line replaces both native footer rows.
+ * The live tmux pane is wider than the worker's stale long-lived renderer. */
+function buildCustomStatuslineViewport(cols: number): string {
+  const lines = buildWideResolvedViewport(cols).trimEnd().split('\n');
+  return `${lines.slice(0, -2).concat('  ✻ prompt-builtin.py · custom status line · no native context cells').join('\n')}\n`;
 }
 
 /** Flush microtasks cleanly across both Vitest and bun test. */
@@ -399,7 +407,13 @@ function createFullTraexColdResumeHarness(opts: {
     ...realAdapter,
     startupReadyFromHistory: (screen: string) => traexRestoredComposerReady(screen, { resumedSession: true }),
     settleInputBox: undefined,
-    writeInput: vi.fn(async (_be: unknown, content: string) => {
+    writeInput: vi.fn(async (_be: unknown, content: string, context?: WriteInputContext) => {
+      context?.submitGuard?.beforeWrite?.();
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'beforeSubmit veto',
+      };
       const idx = submittedWrites.length;
       submittedWrites.push(content);
       if (opts.submitResult) return opts.submitResult(content, idx);
@@ -479,6 +493,7 @@ function createFullTraexColdResumeHarness(opts: {
     traexNativeStartupInputPending: true,
     traexFirstInputAdmissionPending: true,
     traexFirstSubmitConfirmed: false,
+    traexNativeStartupTurnCompleted: false,
     traexNativeStartupHoldLogged: false,
     traexFirstPromptDeadlineAt: Date.now() + 90_000,
     traexStartupRendererWebInputGeneration: -1,
@@ -506,6 +521,7 @@ function createFullTraexColdResumeHarness(opts: {
     lastWebTerminalSubmitAtMs: 0,
     webTerminalSubmitGeneration: 0,
     backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+    captureBackendScreen: () => nativeScreen,
     pendingWebTerminalInput: () => webInputController.pending,
     webTerminalInputWireDirty: () => false,
     hookReviewInputHold: false,
@@ -705,6 +721,7 @@ function createFullTraexColdResumeHarness(opts: {
     scope.traexNativeStartupInputPending = false;
     scope.traexFirstInputAdmissionPending = false;
     scope.traexFirstSubmitConfirmed = false;
+    scope.traexNativeStartupTurnCompleted = false;
     if (scope.traexStartupWebRecheck) {
       clearTimeout(scope.traexStartupWebRecheck);
       scope.traexStartupWebRecheck = undefined;
@@ -1310,5 +1327,74 @@ describe('TraeX cold-resume 90s recovery and native viewport evidence propagatio
     teardown.simulateKillCli();
     expect(vi.getTimerCount()).toBe(0);
     expect(teardown.scope.traexNativeViewportEvidence.hasEntry()).toBe(false);
+  });
+
+  it('Scenario 10: native fallback admits an idle custom statusline at the resized tmux geometry', async () => {
+    const custom = buildCustomStatuslineViewport(211);
+    expect(traexRestoredComposerReady(custom, { resumedSession: true })).toBe(false);
+    expect(traexStartupInputReady({
+      screen: custom,
+      readyPattern: TRAEX_READY_PATTERN,
+      nativeState: 'idle',
+      webInputUnchanged: true,
+      blockingOwner: false,
+    })).toBe(true);
+
+    const h = track(createFullTraexColdResumeHarness({
+      backendKind: 'tmux',
+      rendererCols: 160,
+      rendererRows: 50,
+      nativeSize: { cols: 211, rows: 45 },
+      nativeScreen: custom,
+      nativeState: 'idle',
+      queuedPrompt: 'custom-statusline-after-web-resize',
+    }));
+    // The long-lived pipe renderer missed the native footer. Recovery must use
+    // the real 211x45 viewport, not reject it through the stale 160x50 grid.
+    await feedRealRenderer(h.renderer, '  TRAE CLI (v0.216.0)\r\n  initializing...\r\n');
+    h.scope.lastPtyOutputAtMs = Date.now() - 5_000;
+    h.startReadiness();
+    await vi.advanceTimersByTimeAsync(1_200);
+    await settleMicrotasks();
+
+    expect(h.submittedWrites).toEqual(['custom-statusline-after-web-resize']);
+    expect(h.scope.awaitingFirstPrompt).toBe(false);
+    expect(h.scope.traexFirstInputAdmissionPending).toBe(false);
+  });
+
+  it('Scenario 11: post-timeout pending input drives native refresh even before awaitingFirstPrompt clears', async () => {
+    const h = track(createFullTraexColdResumeHarness({
+      backendKind: 'tmux',
+      nativeScreen: RESUME_RESOLVED,
+      nativeState: 'idle',
+      queuedPrompt: 'post-timeout-native-refresh',
+    }));
+    // Model the state after the hard-timeout warning. The separate first-input
+    // recovery path must not wait for the very ready edge it is meant to unlock.
+    h.scope.traexFirstPromptDeadlineAt = Date.now() - 1;
+    await h.flushPending();
+    await settleMicrotasks();
+
+    expect(h.captureCalls).toBeGreaterThan(0);
+    expect(h.submittedWrites).toEqual(['post-timeout-native-refresh']);
+    expect(h.scope.awaitingFirstPrompt).toBe(false);
+    expect(h.scope.traexFirstInputAdmissionPending).toBe(false);
+  });
+
+  it('Scenario 12: an unknown custom statusline without native idle stays queued', async () => {
+    const h = track(createFullTraexColdResumeHarness({
+      backendKind: 'tmux',
+      rendererCols: 160,
+      nativeSize: { cols: 211, rows: 45 },
+      nativeScreen: buildCustomStatuslineViewport(211),
+      queuedPrompt: 'must-not-trust-screen-only-custom-footer',
+    }));
+    h.startReadiness();
+    await vi.advanceTimersByTimeAsync(5_500);
+    await settleMicrotasks();
+
+    expect(h.submittedWrites).toEqual([]);
+    expect(h.scope.pendingMessages.map((m: any) => m.content)).toEqual(['must-not-trust-screen-only-custom-footer']);
+    expect(h.scope.traexNativeStartupInputPending).toBe(true);
   });
 });

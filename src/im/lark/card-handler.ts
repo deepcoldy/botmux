@@ -118,7 +118,7 @@ import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { readClaudeReplaceCatalogue } from '../../adapters/cli/claude-model-catalog.js';
 import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
 import { sessionCardSandboxMode } from '../../adapters/cli/sandbox-mode.js';
-import { buildClosedSessionCard } from '../../core/closed-session-card.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync } from '../../core/closed-session-card.js';
 import { cleanupSessionWorktree } from '../../core/session-worktree-cleanup.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } from './session-worktree-cleanup-card.js';
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
@@ -1160,7 +1160,7 @@ export async function commitRepoSelection(
         if (hasProtectedSessionMutationOwnership(current)) {
           return { ok: false as const, error: 'dispatch_pending' as const };
         }
-        const closedCard = buildClosedSessionCard(current, locTarget);
+        const closedCard = await buildClosedSessionCardAsync(current, locTarget);
         // Preserve the old card in memory before durable close clears its old
         // frozen-card file; it is re-keyed under the replacement session below.
         parkStreamCard(current);
@@ -3576,7 +3576,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       {
         canOperate,
         getSession: sessionId => sessionStore.getSession(sessionId),
-        buildCard: (session, state) => buildClosedSessionCard(session, loc, state),
+        buildCard: (session, state) => state.phase === 'running'
+          // ACK the progress card immediately. A model-less TTADK resume command
+          // is hidden until the deferred build can prove its capability; never
+          // substitute the legacy -m fallback merely to meet the ACK window.
+          ? buildClosedSessionCard(session, loc, state, { suppressUnprobedTtadkResume: true })
+          : buildClosedSessionCardAsync(session, loc, state),
         cleanup: (sessionId, appId) => cleanupSessionWorktree(sessionId, appId),
         updateCard: (messageId, card) => updateMessage(larkAppId!, messageId, card),
         sendToOperator: (openId, card) => sendUserMessage(larkAppId!, openId, card, 'interactive'),
@@ -4681,7 +4686,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const botCfg = getBot(current.larkAppId).config;
         // Build the closed card BEFORE closeWorkerPoolSession — it reads the
         // live session's identity off `current`.
-        const card = buildClosedSessionCard(current, localeForBot(current.larkAppId));
+        const card = await buildClosedSessionCardAsync(current, localeForBot(current.larkAppId));
         // The clicked card IS the live streaming card in the common in-thread
         // (non-private) case. When so, patch it in place via the callback return
         // below instead of sending a separate closed card — a stray extra card

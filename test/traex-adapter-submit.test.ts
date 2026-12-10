@@ -184,7 +184,7 @@ describe.sequential('TRAE adapter submit verification (history.jsonl)', () => {
     expect(resolution).toEqual({ kind: 'unavailable' });
 
     const blocked = await createTraexAdapter().writeInput(pty, 'queued task');
-    expect(blocked).toMatchObject({ submitted: false });
+    expect(blocked).toMatchObject({ submitted: false, submissionDisposition: 'untouched' });
     expect(blocked.failureReason).toContain('status');
     expect(pty.pasteText).not.toHaveBeenCalled();
     expect(pty.write).not.toHaveBeenCalled();
