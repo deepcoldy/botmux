@@ -16630,6 +16630,10 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
         ...(result.ok ? {} : { error: 'oauth_exchange_failed' }),
       });
     }
+    if (action === 'retry-result-delivery') {
+      runtime.retryResultDelivery(owner);
+      return jsonRes(res, 202, { ok: true, ...runtime.status(owner) });
+    }
     if (action === 'run') {
       if (typeof body.key !== 'string' || !/^[a-zA-Z0-9_-]{16,80}$/.test(body.key)) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_idempotency_key' });
@@ -16673,7 +16677,7 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   }
 }
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
-for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill']) {
+for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill', 'retry-result-delivery']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));
 }
 

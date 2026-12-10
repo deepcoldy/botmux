@@ -57,6 +57,21 @@ it('ignores browser-supplied actor headers and requires a management session plu
   expect(proxy.mock.calls[1]?.[1]).toBe('/api/oncall-self-improvement/oauth-callback');
 });
 
+it('routes retry delivery through the same CSRF and trusted owner attribution as approval', async () => {
+  identity = { ...identity, kind: 'platform-dashboard', principalUnionId: 'on_verified' };
+  const endpoint = `${base}/api/bots/cli_test/oncall-self-improvement/retry-result-delivery`;
+  const denied = await fetch(endpoint, { method: 'POST', headers: { origin: 'https://example.test', 'x-botmux-csrf': csrf }, body: '{}' });
+  expect(denied.status).toBe(403);
+  expect(proxy).not.toHaveBeenCalled();
+  const retried = await fetch(endpoint, {
+    method: 'POST', headers: { origin: base, 'x-botmux-csrf': csrf, 'x-botmux-oncall-owner-union': 'on_forged' }, body: '{}',
+  });
+  expect(retried.status).toBe(200);
+  expect(proxy).toHaveBeenCalledWith('cli_test', '/api/oncall-self-improvement/retry-result-delivery', expect.objectContaining({
+    method: 'POST', headers: expect.objectContaining({ 'x-botmux-oncall-owner-union': 'on_verified' }),
+  }));
+});
+
 it('forwards a platform-attributed read without trusting actor identity in the request', async () => {
   identity = { ...identity, kind: 'platform-dashboard', principalUnionId: 'on_verified' };
   const result = await fetch(`${base}/api/bots/cli_test/oncall-self-improvement`, {
