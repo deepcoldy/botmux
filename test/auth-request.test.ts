@@ -358,6 +358,56 @@ describe('auth request CLI', () => {
     expect(invalid.stderr).not.toContain('用法:');
     expect(requests).toHaveLength(0);
   });
+
+  it('maps auth check outcomes to the promised exit codes and posts to auth-check', async () => {
+    delete env.BOTMUX_ORIGIN_CHANNEL_ID;
+    const binding = prepareLarkToolEnv({ env, dataDir, sessionId: 'session', appId: 'cli_auth' });
+    responseBody = {
+      ok: true, status: 'ready', credentialSource: 'local',
+      requestedScopes: ['im:chat:read'], grantedScopes: ['im:chat:read'], missingScopes: [],
+    };
+    const ready = await run(['check', '--scope', 'im:chat:read']);
+    expect(ready.code, ready.stderr).toBe(0);
+    expect(JSON.parse(ready.stdout)).toMatchObject({ status: 'ready', grantedScopes: ['im:chat:read'] });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      method: 'POST', url: '/api/sessions/session/auth-check',
+      body: { scopes: ['im:chat:read'] },
+      headers: { 'x-botmux-lark-session': binding.accessKey },
+    });
+
+    responseBody = { ok: true, status: 'missing', credentialSource: 'local', missingScopes: ['im:chat:read'] };
+    const missing = await run(['check', '--scope', 'im:chat:read']);
+    expect(missing.code, missing.stderr).toBe(1);
+    expect(JSON.parse(missing.stdout)).toMatchObject({ status: 'missing' });
+
+    responseBody = { ok: true, status: 'unavailable', reason: 'platform_scopes_unverifiable' };
+    const unavailable = await run(['check', '--scope', 'im:chat:read']);
+    expect(unavailable.code, unavailable.stderr).toBe(1);
+
+    status = 400;
+    responseBody = { ok: false, error: 'unknown_scopes' };
+    const rejected = await run(['check', '--scope', 'im:chat:read']);
+    expect(rejected.code, rejected.stderr).toBe(1);
+  });
+
+  it('forwards allowUnknown on auth check and exits 2 for missing --scope', async () => {
+    delete env.BOTMUX_ORIGIN_CHANNEL_ID;
+    prepareLarkToolEnv({ env, dataDir, sessionId: 'session', appId: 'cli_auth' });
+    responseBody = { ok: true, status: 'ready' };
+    const allowed = await run(['check', '--scope', 'im:chat:read', '--allow-unknown']);
+    expect(allowed.code, allowed.stderr).toBe(0);
+    expect(requests.at(-1)?.body).toMatchObject({ scopes: ['im:chat:read'], allowUnknown: true });
+
+    const noScope = await run(['check']);
+    expect(noScope.code).toBe(2);
+    expect(noScope.stderr).toContain('--scope');
+    expect(requests).toHaveLength(1);
+
+    const help = await run(['check', '--help']);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain('botmux auth check');
+  });
 });
 
 describe('auth request --unattended', () => {
