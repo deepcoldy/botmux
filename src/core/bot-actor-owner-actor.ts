@@ -103,7 +103,7 @@ export function resolveConfiguredBotOwnerActor(
 }
 
 export function botActorOwnerAuditLine(args: {
-  route: 'current-actor' | 'lark-tool-identity' | 'auth-request' | 'provider-auth-request' | 'turn-cli-identity';
+  route: 'current-actor' | 'lark-tool-identity' | 'auth-request' | 'auth-check' | 'provider-auth-request' | 'turn-cli-identity';
   appId: string;
   sessionId: string;
   turnId: string;

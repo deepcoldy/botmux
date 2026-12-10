@@ -12,6 +12,7 @@ import { nativePolicyRevision, type NativeCoreState } from '../native-core.js';
 import { scanWecomRepositories, wecomRepositoryStillValid, type WecomRepository, type WecomRepositoryScan } from '../native-repos.js';
 import { wecomTurnChannelInstruction } from '../presentation.js';
 import { wecomPromptLine } from '../prompt-lines.js';
+import { wecomMentionPeersLine, wecomMentionRelayLine } from '../mention-relay.js';
 import { wecomAttachmentsBlock, type WecomLocalAttachment } from '../media.js';
 import { wecomReplyDelivery } from '../../config/message-config.js';
 import type { TriggerRequest } from '../../../../services/trigger-types.js';
@@ -99,6 +100,9 @@ export async function turnRepository(
  * The frozen request of a task keyed `key`: a turn of `sessionId`, or of a new
  * session (in `selected`, when there is one) without it. Also the working
  * directory and model that turn runs with, which the task records.
+ *
+ * A group turn names the same-host peers it may mention (mention-relay.ts);
+ * a turn a peer handed over (`relay`) says which peer mentioned this bot.
  */
 export function wecomTurnRequest(
   this: WecomBridge,
@@ -109,12 +113,14 @@ export function wecomTurnRequest(
     policy: WecomBridgePolicy;
     sessionId?: string;
     selected?: SelectedRepository;
+    relay?: { sourceName: string; kind?: 'mention' | 'reply'; noReturn?: true };
     /** Downloaded by the gateway (gateway/media.ts): listed in the trusted task, never in the user's text. */
     attachments?: readonly WecomLocalAttachment[];
   },
 ): { request: TriggerRequest; workingDirectory?: string; model?: string } {
-  const { message, key, envelope, policy, sessionId, selected, attachments } = input;
+  const { message, key, envelope, policy, sessionId, selected, relay, attachments } = input;
   const role = wecomRoleBlock(policy.role && (policy.role.injectMode !== 'once' || !sessionId) ? policy.role.content : '');
+  const peers = message.chatType === 'group' ? this.mentionablePeers().map(peer => peer.name) : [];
   const request: TriggerRequest = {
     source: { type: 'webhook', connectorId: `wecom:${this.options.botId}`, requestId: message.messageId },
     target: { kind: 'turn', ...(sessionId ? { sessionId } : {}) },
@@ -126,6 +132,8 @@ export function wecomTurnRequest(
       // gateway post the turn's output.
       wecomPromptLine(wecomReplyDelivery(policy) === 'send' ? 'wecom.task.delivery_self_send' : 'wecom.task.delivery_auto'),
       wecomTurnChannelInstruction(message.chatType),
+      relay ? wecomMentionRelayLine(relay.sourceName, relay.kind, !relay.noReturn) : '',
+      wecomMentionPeersLine(peers),
       attachments?.length ? `${wecomPromptLine('wecom.task.attachments')}\n${wecomAttachmentsBlock(attachments)}` : '',
       role,
     ].filter(Boolean).join('\n\n'),

@@ -24,6 +24,14 @@ import { describe, expect, it } from 'vitest';
 import { spawnSyncTsScript, spawnTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
+import {
+  managedOriginCapabilityPath,
+  replaceManagedOriginCapabilityFile,
+} from '../src/core/managed-origin-capability.js';
+import {
+  MANAGED_ORIGIN_PROOF_DOMAIN,
+  writeManagedOriginAttestationProof,
+} from '../src/core/managed-origin-attestation.js';
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -76,7 +84,7 @@ function seedMarkerTurn(f: Fixture, callerOpenId: string): void {
  *  Entries carry a placeholder secret because loadBotConfigs() validates the
  *  registry shape (larkAppSecret/clientAssertion required), exactly like a
  *  real daemon-loaded registry; the operator path under test never calls Lark. */
-function writeRegistry(f: Fixture, allowedUsers: string[], path?: string): string {
+function writeRegistry(f: Fixture, allowedUsers: string[], path?: string, openApiBaseUrl?: string): string {
   const file = path ?? join(f.root, '.botmux', 'bots.json');
   mkdirSync(join(file, '..'), { recursive: true });
   writeFileSync(file, JSON.stringify([{
@@ -84,6 +92,7 @@ function writeRegistry(f: Fixture, allowedUsers: string[], path?: string): strin
     cliId: 'claude-code',
     larkAppSecret: 'test-secret-review-only',
     allowedUsers,
+    ...(openApiBaseUrl ? { openApiBaseUrl } : {}),
   }]));
   return file;
 }
@@ -174,6 +183,129 @@ async function startFakeActorDaemon(): Promise<{ server: Server; port: number; s
 
 function closeServer(server: Server): Promise<void> {
   return new Promise(resolve => server.close(() => resolve()));
+}
+
+/** A confined pane with no visible PID marker and no readable session row.
+ *  The fake owning daemon answers only with a nonce-bound host proof; the HTTP
+ *  response itself carries no authority. */
+async function startFakeManagedOriginDaemon(
+  f: Fixture,
+  proof: Record<string, unknown> | ((requestIndex: number) => Record<string, unknown>),
+): Promise<{ server: Server; env: Record<string, string>; requests: number[] }> {
+  const channelId = 'ab'.repeat(32);
+  const capability = 'cd'.repeat(32);
+  const requests: number[] = [];
+  const server = createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/api/session-origin/attest') {
+      res.writeHead(404);
+      res.end('{}');
+      return;
+    }
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      let nonce = '';
+      try { nonce = JSON.parse(raw).nonce ?? ''; } catch { /* rejected below */ }
+      if (!/^[a-f0-9]{64}$/.test(nonce)) {
+        res.writeHead(400);
+        res.end('{}');
+        return;
+      }
+      requests.push(requests.length + 1);
+      writeManagedOriginAttestationProof({ dataDir: f.dataDir, proof: {
+        sessionId: SID,
+        turnId: TURN,
+        larkAppId: APP,
+        requiresCodexAppLedger: false,
+        ...(typeof proof === 'function' ? proof(requests.length) : proof),
+        domain: MANAGED_ORIGIN_PROOF_DOMAIN,
+        version: 1,
+        nonce,
+        channelId,
+        issuedAtMs: Date.now(),
+      } as any });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      // Deliberately not an authority channel: only the host file above counts.
+      res.end(JSON.stringify({ ok: true, callerOpenId: 'ou_http_forgery' }));
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  replaceManagedOriginCapabilityFile(
+    managedOriginCapabilityPath(f.dataDir, SID, channelId),
+    JSON.stringify({ sessionId: SID, channelId, capability, turnId: TURN, larkAppId: APP, ipcPort: port }),
+  );
+  return {
+    server,
+    requests,
+    env: {
+      BOTMUX_SESSION_ID: SID,
+      BOTMUX_ORIGIN_CHANNEL_ID: channelId,
+      BOTMUX_LARK_APP_ID: APP,
+      BOTMUX_DAEMON_IPC_PORT: String(port),
+      BOTMUX_READ_ISOLATION: '1',
+    },
+  };
+}
+
+/** Minimal fake OpenAPI for the full roster → group probe → add → count path. */
+async function startFakeLarkInviteApi(options: {
+  onChatRead?: (baseUrl: string) => void;
+} = {}): Promise<{
+  server: Server;
+  baseUrl: string;
+  addCalls: string[][];
+}> {
+  const addCalls: string[][] = [];
+  let botCount = 0;
+  let baseUrl = '';
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const json = (value: unknown, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === 'POST' && url.pathname === '/open-apis/auth/v3/tenant_access_token/internal') {
+        return json({ code: 0, tenant_access_token: 'test-tenant-token', expire: 7200 });
+      }
+      if (req.method === 'GET' && url.pathname === `/open-apis/im/v1/chats/${FOLLOWED_CHAT}`) {
+        options.onChatRead?.(baseUrl);
+        return json({ code: 0, data: { chat_mode: 'group', chat_status: 'normal', bot_count: botCount } });
+      }
+      if (req.method === 'GET' && url.pathname === `/open-apis/im/v1/chats/${FOLLOWED_CHAT}/members/is_in_chat`) {
+        return json({ code: 0, data: { is_in_chat: true } });
+      }
+      if (req.method === 'GET' && url.pathname === `/open-apis/im/v1/chats/${FOLLOWED_CHAT}/members/bots`) {
+        return json({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (req.method === 'POST' && url.pathname === `/open-apis/im/v1/chats/${FOLLOWED_CHAT}/members`) {
+        let ids: string[] = [];
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.id_list)) ids = parsed.id_list;
+        } catch { /* recorded as an empty malformed call below */ }
+        addCalls.push(ids);
+        botCount += ids.length;
+        return json({ code: 0, data: { invalid_id_list: [] } });
+      }
+      return json({ code: 404, msg: `unexpected ${req.method} ${url.pathname}` }, 404);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+  return { server, baseUrl, addCalls };
 }
 
 /** Seed a scheduled-turn marker + active session + per-bot schedules.json + registry. */
@@ -449,4 +581,357 @@ describe('bots invite --bot incomplete remote roster gate (R4 P2-2 / R7 strict a
       rmSync(f.root, { recursive: true, force: true });
     }
   }, 240_000);
+});
+
+const FOLLOWED_CHAT = 'oc_followed_chat';
+
+/** A turn the daemon routed in from a cross-chat followed thread: the human
+ *  spoke in FOLLOWED_CHAT, the live quote slot still names an older same-chat
+ *  turn, and only the per-turn registry records this turn's sender. */
+function seedCrossChatMarkerTurn(
+  f: Fixture,
+  callerOpenId: string,
+  chatType: 'group' | 'p2p' = 'group',
+  identityTurnId?: string,
+): void {
+  const crossChatOrigin = {
+    sourceChatId: CHAT, followedChatId: FOLLOWED_CHAT, followedRootMessageId: 'om_followed_root',
+  };
+  seedPersistedSessionRows(f.dataDir, APP, {
+    [SID]: {
+      sessionId: SID,
+      status: 'active',
+      larkAppId: APP,
+      chatId: CHAT,
+      rootMessageId: 'om_root',
+      scope: 'chat',
+      chatType,
+      workingDir: f.root,
+      cliId: 'claude-code',
+      quoteTargetId: 'om_previous_same_chat',
+      lastCallerOpenId: callerOpenId,
+      replyTargets: {
+        [TURN]: {
+          updatedAt: '2026-12-01T08:00:00.000Z',
+          senderOpenId: callerOpenId,
+          participants: [{ openId: callerOpenId, isBot: false }],
+          crossChatOrigin,
+        },
+      },
+      turnReplyContexts: {
+        [TURN]: { target: { mode: 'plain', chatId: CHAT }, crossChatOrigin },
+      },
+    },
+  });
+  const procStart = readProcessStartIdentity(process.pid);
+  if (!procStart) throw new Error('cannot read test process start identity');
+  const marker: Record<string, unknown> = { sessionId: SID, turnId: TURN, procStart };
+  if (identityTurnId) marker.identityTurnId = identityTurnId;
+  writeFileSync(
+    join(f.dataDir, '.botmux-cli-pids', String(process.pid)),
+    JSON.stringify(marker),
+    { mode: 0o600 },
+  );
+}
+
+describe('bots invite --bot from a cross-chat followed turn (real CLI)', () => {
+  it('lets the allowed operator who spoke in the followed chat invite into that chat', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      // Stops at roster resolution: provenance, operator gate and chat scope passed.
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('无法核验本轮的发起人');
+      expect(r.out).not.toContain('会话内只能往当前群补人');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('refuses the overtaking human when the visible marker preserves a scheduled execution identity', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(
+        f, 'ou_owner', 'group', 'schedule:deadbeef:12345678-1234-1234-1234-123456789abc',
+      );
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法核验本轮的发起人');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('keeps the explicitly supported source-chat target available to the same allowed operator', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('会话内只能往当前群补人');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('validates the followed target group instead of rejecting a p2p source session', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner', 'p2p');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('私聊里不能补人');
+
+      const sourceP2p = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', CHAT, '--bot', 'cli_target']);
+      expect(sourceP2p.code, sourceP2p.out).toBe(1);
+      expect(sourceP2p.out).toContain('私聊里不能补人');
+      expect(sourceP2p.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('refuses a third chat that is neither the session chat nor the followed chat', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', 'oc_unrelated', '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('会话内只能往当前群补人');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('still applies the operator gate to a cross-chat sender', () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_stranger');
+      writeRegistry(f, ['ou_owner']);
+      const r = runInvite(f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('会话内补人只允许');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('reloads the local allowlist after asynchronous reads before writing without managed capability', async () => {
+    const f = makeFixture();
+    let revoked = false;
+    let baseUrl = '';
+    const lark = await startFakeLarkInviteApi({
+      onChatRead: () => {
+        if (revoked) writeRegistry(f, [], undefined, baseUrl);
+      },
+    });
+    baseUrl = lark.baseUrl;
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner'], undefined, baseUrl);
+      writeFileSync(join(f.dataDir, 'bots-info.json'), JSON.stringify([
+        { larkAppId: 'cli_target', botName: 'Target' },
+      ]));
+      const allowed = await runInviteAsync(
+        f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target'],
+      );
+      // Reaching the add result is the positive control for this no-capability
+      // marker + local-registry path (the fake SDK need not ACK the HTTP write).
+      expect(allowed.out).toContain('加群请求');
+      expect(allowed.out).not.toContain('补人前无法重新核验本会话授权');
+
+      revoked = true;
+      const blocked = await runInviteAsync(
+        f, { BOTMUX_LARK_APP_ID: APP }, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target'],
+      );
+      expect(blocked.code, blocked.out).toBe(1);
+      expect(blocked.out).toContain('补人前无法重新核验本会话授权');
+      expect(blocked.out).toContain('not an allowed bot operator');
+      expect(blocked.out).not.toContain('加群请求');
+      expect(lark.addCalls).toEqual([]);
+    } finally {
+      await closeServer(lark.server);
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 300_000);
+});
+
+describe('bots invite --bot callerless managed proof (bwrap / assistant mode)', () => {
+  const origin = {
+    sourceChatId: CHAT,
+    followedChatId: FOLLOWED_CHAT,
+    followedRootMessageId: 'om_followed_root',
+  };
+  const location = (root: string) => ({
+    status: 'active', chatId: CHAT, rootMessageId: 'om_root',
+    scope: 'chat', chatType: 'group', workingDir: root,
+  });
+
+  it('uses only the proof\'s bots-invite-scoped cross-chat identity and operator verdict', async () => {
+    const f = makeFixture();
+    const daemon = await startFakeManagedOriginDaemon(f, {
+      // No generic callerOpenId and no session row on disk: this is the actual
+      // callerless/confined shape, not a visible-marker test in disguise.
+      botsInviteCrossChat: { callerOpenId: 'ou_owner', crossChatOrigin: origin, operator: { ok: true } },
+      session: location(f.root),
+    });
+    try {
+      const r = await runInviteAsync(f, daemon.env, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法解析的 --bot 引用');
+      expect(r.out).not.toContain('无法核验本轮的发起人');
+      expect(r.out).not.toContain('会话内补人只允许');
+    } finally {
+      await closeServer(daemon.server);
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it('does not turn a callerless proof into an operator when its scoped verdict denies the sender', async () => {
+    const f = makeFixture();
+    const daemon = await startFakeManagedOriginDaemon(f, {
+      botsInviteCrossChat: {
+        callerOpenId: 'ou_stranger', crossChatOrigin: origin, operator: { ok: false, error: 'caller_not_allowed' },
+      },
+      session: location(f.root),
+    });
+    try {
+      const r = await runInviteAsync(f, daemon.env, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('会话内补人只允许');
+      expect(r.out).toContain('not an allowed bot operator');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      await closeServer(daemon.server);
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it('keeps a callerless proof without the scoped grant fail-closed', async () => {
+    const f = makeFixture();
+    const daemon = await startFakeManagedOriginDaemon(f, { session: location(f.root) });
+    try {
+      const r = await runInviteAsync(f, daemon.env, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('无法核验本轮的发起人');
+      expect(r.out).not.toContain('无法解析的 --bot 引用');
+    } finally {
+      await closeServer(daemon.server);
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it('keeps the local allowlist fallback for a visible marker with a legacy callerless proof', async () => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner']);
+      const daemon = await startFakeManagedOriginDaemon(f, { session: location(f.root) });
+      try {
+        const r = await runInviteAsync(f, daemon.env, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+        expect(r.code, r.out).toBe(1);
+        expect(r.out).toContain('无法解析的 --bot 引用');
+        expect(r.out).not.toContain('caller provenance changed during authorization');
+      } finally {
+        await closeServer(daemon.server);
+      }
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it.each([
+    ['sender', { callerOpenId: 'ou_intruder', crossChatOrigin: origin, operator: { ok: true } }],
+    ['followed origin', {
+      callerOpenId: 'ou_owner',
+      crossChatOrigin: { ...origin, followedChatId: 'oc_other' },
+      operator: { ok: true },
+    }],
+  ])('rejects a scoped proof whose %s disagrees with the marker turn', async (_label, scoped) => {
+    const f = makeFixture();
+    try {
+      seedCrossChatMarkerTurn(f, 'ou_owner');
+      writeRegistry(f, ['ou_owner', 'ou_intruder']);
+      const daemon = await startFakeManagedOriginDaemon(f, {
+        botsInviteCrossChat: scoped,
+        session: location(f.root),
+      });
+      try {
+        const r = await runInviteAsync(f, daemon.env, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target']);
+        expect(r.code, r.out).toBe(1);
+        expect(r.out).toContain('caller provenance changed during authorization');
+        expect(r.out).not.toContain('无法解析的 --bot 引用');
+      } finally {
+        await closeServer(daemon.server);
+      }
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  it('re-attests immediately before the Lark write and refuses a revoked second proof', async () => {
+    const runScenario = async (secondProofAllowed: boolean) => {
+      const f = makeFixture();
+      const lark = await startFakeLarkInviteApi();
+      try {
+        writeRegistry(f, ['ou_owner'], undefined, lark.baseUrl);
+        writeFileSync(join(f.dataDir, 'bots-info.json'), JSON.stringify([
+          { larkAppId: 'cli_target', botName: 'Target' },
+        ]));
+        const daemon = await startFakeManagedOriginDaemon(f, requestIndex => ({
+          botsInviteCrossChat: {
+            callerOpenId: 'ou_owner', crossChatOrigin: origin,
+            operator: requestIndex === 1 || secondProofAllowed
+              ? { ok: true }
+              : { ok: false, error: 'caller_not_allowed' },
+          },
+          session: location(f.root),
+        }));
+        try {
+          const result = await runInviteAsync(
+            f, daemon.env, ['--chat', FOLLOWED_CHAT, '--bot', 'cli_target'],
+          );
+          return {
+            result,
+            requests: [...daemon.requests],
+            addCalls: [...lark.addCalls],
+          };
+        } finally {
+          await closeServer(daemon.server);
+        }
+      } finally {
+        await closeServer(lark.server);
+        rmSync(f.root, { recursive: true, force: true });
+      }
+    };
+
+    const allowed = await runScenario(true);
+    // The SDK's path filler rejects a numeric loopback port before HTTP on some
+    // versions. Either its transport result or an ACK still proves this control
+    // reached the post-reauthorization add path; the revoked arm must not.
+    expect(allowed.result.out).toContain('加群请求');
+    expect(allowed.result.out).not.toContain('补人前无法重新核验本会话授权');
+    expect(allowed.requests).toEqual([1, 2]);
+    if (allowed.result.code === 0) expect(allowed.addCalls).toEqual([['cli_target']]);
+
+    const revoked = await runScenario(false);
+    expect(revoked.result.code, revoked.result.out).toBe(1);
+    expect(revoked.result.out).toContain('补人前无法重新核验本会话授权');
+    expect(revoked.result.out).toContain('not an allowed bot operator');
+    expect(revoked.result.out).not.toContain('加群请求');
+    expect(revoked.requests).toEqual([1, 2]);
+    expect(revoked.addCalls).toEqual([]);
+  }, 300_000);
 });
