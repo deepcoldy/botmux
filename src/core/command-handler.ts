@@ -4456,16 +4456,19 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.cd.remote_unsupported', undefined, loc));
           break;
         }
+        // #4961: /cd resolves the target to an absolute path and echoes it in
+        // success/validation replies posted to the same anchor. Decide the
+        // audience once for the whole case; group/topic always redact, a
+        // strict allowlist admin in p2p keeps the raw diagnostics.
+        const cdRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, message.senderId);
+        const scrubCd = (s: string, baseDir?: string): string =>
+          cdRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, baseDir, loc) : s;
         // Only a first message refused for its missing directory holds the
         // session: no turn to wait for, the message waits for a directory.
         // Point at `/repo <路径>`, which starts it there (as bare `/repo` does).
         const replyOpeningNeedsRepo = () => {
           const raw = t('worker.working_dir_missing_opening_text', { path: getSessionWorkingDir(ds) }, loc);
-          // #4961: same host-cwd prose as the /repo twin; redact for the audience.
-          const cdRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, message.senderId);
-          return sessionReply(rootId, cdRedact
-            ? scrubWorktreeNoticeText(ds.larkAppId, raw, ds.session?.workingDir, loc)
-            : raw);
+          return sessionReply(rootId, scrubCd(raw, ds.session?.workingDir));
         };
         if (onlyUnstartedOpeningHolds(ds)) {
           await replyOpeningNeedsRepo();
@@ -4483,7 +4486,7 @@ export async function handleCommand(
         }
         const validation = validateWorkingDir(targetPath, loc, { autoCreate: true });
         if (!validation.ok) {
-          await sessionReply(rootId, validation.error);
+          await sessionReply(rootId, scrubCd(validation.error));
           break;
         }
         const resolvedPath = validation.resolvedPath;
@@ -4523,9 +4526,9 @@ export async function handleCommand(
           break;
         }
         if (validation.created) {
-          await sessionReply(rootId, t('cmd.cd.created_switched', { path: resolvedPath }, loc));
+          await sessionReply(rootId, scrubCd(t('cmd.cd.created_switched', { path: resolvedPath }, loc)));
         } else {
-          await sessionReply(rootId, t('cmd.cd.switched', { path: resolvedPath }, loc));
+          await sessionReply(rootId, scrubCd(t('cmd.cd.switched', { path: resolvedPath }, loc)));
         }
         logger.info(`[${logTag}] Working directory changed to ${resolvedPath} by /cd command${validation.created ? ' (auto-created)' : ''}`);
         break;

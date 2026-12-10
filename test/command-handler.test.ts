@@ -7025,6 +7025,65 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('工作目录已切换');
     });
 
+    it('redacts the resolved absolute path in /cd success replies for a group when hideLocalAddresses is on (#4961)', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ chatType: 'group' });
+        const deps = makeDeps(ds);
+
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /data00/secret-cd-target'), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('工作目录已切换');
+        expect(replyContent).not.toContain('/data00/secret-cd-target');
+        expect(replyContent).toContain('【内部文件】');
+      } finally {
+        restoreResolver();
+      }
+    });
+
+    it('redacts the resolved path in /cd validation errors for a group (#4961)', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      vi.mocked(mkdirSync).mockImplementationOnce(() => { throw new Error('EACCES: permission denied'); });
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ chatType: 'group' });
+        const deps = makeDeps(ds);
+
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /data00/secret-cd-denied'), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('无法创建目录');
+        expect(replyContent).not.toContain('/data00/secret-cd-denied');
+      } finally {
+        restoreResolver();
+      }
+    });
+
+    it('keeps the raw resolved path in /cd replies for a strict allowlist admin in a p2p chat (#4961)', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      vi.mocked(getBot).mockImplementation(((id: string = LARK_APP_ID) => ({
+        botName: 'Bot',
+        config: { larkAppId: id, cliId: 'claude-code' },
+        resolvedAllowedUsers: ['ou_sender'],
+      })) as any);
+      try {
+        const ds = makeDaemonSession({ chatType: 'p2p' });
+        const deps = makeDeps(ds);
+
+        await handleCommand('/cd', ROOT_ID,
+          makeLarkMessage('/cd /data00/secret-cd-target', { senderId: 'ou_sender' }), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('/data00/secret-cd-target');
+      } finally {
+        restoreResolver();
+        vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+      }
+    });
+
     it('should cold-suspend a persistent worker so cwd-scoped history can resume', async () => {
       vi.mocked(existsSync).mockReturnValue(true);
       vi.mocked(suspendWorker).mockReturnValueOnce(true);

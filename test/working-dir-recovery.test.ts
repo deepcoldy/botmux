@@ -36,6 +36,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import {
+  answerRestartWithoutWorkingDir,
   onlyUnstartedOpeningHolds,
   publishWorkingDirRecovery,
   workingDirRecoveryPending,
@@ -302,5 +303,59 @@ describe('onlyUnstartedOpeningHolds', () => {
     expect(onlyUnstartedOpeningHolds(refusedOpening({ pendingRepoSetup: undefined }))).toBe(false);
     expect(onlyUnstartedOpeningHolds(refusedOpening({}, { pendingRepo: true }))).toBe(false);
     expect(onlyUnstartedOpeningHolds(refusedOpening({}, { worker: { killed: false } as any }))).toBe(false);
+  });
+});
+
+describe('answerRestartWithoutWorkingDir privacy (#4961)', () => {
+  const GONE_RESTART = '/data00/pr4992-no-such-restart-dir';
+
+  it('redacts the repeat-restart missing-dir line for a group when the switch is on', async () => {
+    const restore = setHideLocalAddressesResolver(() => true);
+    try {
+      const ds = makeDs({ workingDir: GONE_RESTART, workingDirRecovery: { path: GONE_RESTART } as any });
+      const reply = vi.fn(async () => {});
+      const { deps } = makeDeps();
+
+      const handled = await answerRestartWithoutWorkingDir(ds, reply, deps);
+
+      expect(handled).toBe(true);
+      const text = String(reply.mock.calls[0]?.[0] ?? '');
+      expect(text).toContain('工作目录已不存在');
+      expect(text).not.toContain(GONE_RESTART);
+      expect(text).toContain('【内部文件】');
+    } finally {
+      restore();
+    }
+  });
+
+  it('redacts the unstarted-opening restart line for a group when the switch is on', async () => {
+    const restore = setHideLocalAddressesResolver(() => true);
+    try {
+      const ds = makeDs({ pendingRepo: false, initialStartPending: true, workingDir: GONE_RESTART });
+      Object.assign(ds.session, {
+        queued: true,
+        pendingRepoSetup: { mode: 'picker', linkRefMode: 'disabled', prompt: 'first', turnId: 'om_opening' },
+      });
+      const reply = vi.fn(async () => {});
+      const { deps } = makeDeps();
+
+      await answerRestartWithoutWorkingDir(ds, reply, deps);
+
+      const text = String(reply.mock.calls[0]?.[0] ?? '');
+      expect(text).not.toContain(GONE_RESTART);
+      expect(text).toContain('【内部文件】');
+    } finally {
+      restore();
+    }
+  });
+
+  it('keeps the raw path when the switch is off', async () => {
+    const ds = makeDs({ workingDir: GONE_RESTART, workingDirRecovery: { path: GONE_RESTART } as any });
+    const reply = vi.fn(async () => {});
+    const { deps } = makeDeps();
+
+    await answerRestartWithoutWorkingDir(ds, reply, deps);
+
+    expect(String(reply.mock.calls[0]?.[0] ?? '')).toContain(GONE_RESTART);
   });
 });

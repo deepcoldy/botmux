@@ -123,14 +123,22 @@ export async function answerRestartWithoutWorkingDir(
   deps: WorkingDirRecoveryDeps,
 ): Promise<boolean> {
   const loc = localeForBot(ds.larkAppId);
+  // #4961: the two direct refusal lines below echo the missing absolute path
+  // through the caller's reply (visible /restart or ephemeral-or-reply). Apply
+  // the same audience gate as publishWorkingDirRecovery so a group anchor never
+  // receives the raw host path; the caller keeps its own ephemeral/visible split.
+  const redact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, ds.session.ownerOpenId);
+  const scrub = (text: string, baseDir?: string): string =>
+    redact ? scrubWorktreeNoticeText(ds.larkAppId, text, baseDir, loc) : text;
   if (onlyUnstartedOpeningHolds(ds)) {
-    await reply(t('worker.working_dir_missing_opening_text', { path: getSessionWorkingDir(ds) }, loc));
+    const openingPath = getSessionWorkingDir(ds);
+    await reply(scrub(t('worker.working_dir_missing_opening_text', { path: openingPath }, loc), openingPath));
     return true;
   }
   const path = missingStartDir(ds);
   if (!path) return false;
   if (ds.workingDirRecovery?.path === path) {
-    await reply(t('cmd.restart.working_dir_missing', { path }, loc));
+    await reply(scrub(t('cmd.restart.working_dir_missing', { path }, loc), path));
   } else {
     await publishWorkingDirRecovery(ds, path, deps);
   }
