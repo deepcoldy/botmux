@@ -31,8 +31,9 @@ const uriAuthorityEnd = /[\s<>"`/?#]/;
 // Linear keyword scan for PEM markers. The old `-{3,}*(BEGIN|END)` pattern
 // backtracked quadratically on long dash runs (32KB ~2.3s); here the regex is
 // literal alternation with no quantifier, and dash shape is validated locally
-// by parsePemMarker.
-const pemKeywordPattern = /\b(BEGIN|END)\b/gi;
+// by parsePemMarker. No trailing `\b`: `BEGIN_PRIVATE`/`BEGIN2` are still
+// recognizable (and fail closed) via the dash run + PRIVATE KEY label.
+const pemKeywordPattern = /\b(BEGIN|END)/gi;
 // Cookie/Set-Cookie whole-value header. Accept ':' (HTTP header) or '='
 // (assignment/query form) and an optional backslash before the closing quote
 // so double-serialized JSON (`\"Cookie\":\"...\"`) is still caught. The value
@@ -56,15 +57,18 @@ const traceSecretSegments = new Set([
 ]);
 
 /** Normalize an identifier to lower-case `[-_]` segments, splitting
- *  camelCase / acronyms / digit boundaries. */
+ *  camelCase / acronyms / digit boundaries. A trailing lower-case plural `s`
+ *  after an upper-case acronym (`SIDs`, `IDsList`) is split off first so the
+ *  acronym itself stays intact instead of being re-split into `si`/`ds`. */
 function normalizeKeyParts(key: string): string[] {
   return key
     .replace(/^-+/, '')
-    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]{2,})s(?=[A-Z]|$)/g, '$1_s')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
     .replace(/([A-Za-z])([0-9])/g, '$1_$2')
     .replace(/([0-9])([A-Za-z])/g, '$1_$2')
-    .split(/[-_]+/)
+    .split(/[-_\s]+/)
     .filter(Boolean)
     .map(part => part.toLowerCase());
 }
@@ -74,14 +78,19 @@ function isCookieFamilyKey(key: string): boolean {
   return normalizeKeyParts(key).some(part => part === 'cookie' || part === 'cookies');
 }
 
-/** Session/SID keys whose value may be a comma-separated list of IDs. */
+/** Session/SID keys whose value may be a comma-separated list of IDs.
+ *  Matching is segment-based so a word merely containing "session"
+ *  (`obsessionId`, `nonsessionIds`) is not treated as a session id. */
 function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (parts.includes('sid') || parts.includes('sids')) return true;
-  for (let i = 0; i + 1 < parts.length; i++) {
-    if (parts[i] === 'session' && (parts[i + 1] === 'id' || parts[i + 1] === 'ids')) return true;
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] !== 'session') continue;
+    // The id segment may be `id`/`ids`, or `id` followed by a split plural `s`.
+    const next = parts[i + 1];
+    if (next === 'id' || next === 'ids') return true;
+    if (next === 'id' && parts[i + 2] === 's') return true;
   }
-  // Acronym casing (sessionIDs -> session_I_Ds) can split "id".
-  return /sessionids?$/.test(key.toLowerCase().replace(/[-_]+/g, ''));
+  return false;
 }
 
 /** Whether an unquoted value may itself contain separator-delimited items
@@ -140,6 +149,23 @@ function assignmentEnd(text: string, start: number): number {
   return scan(text, start, /[^\s&,"'`\])}<>;]/);
 }
 
+/** End of an escaped-quoted value in double-serialized JSON: start points just
+ *  after the opening `\"`/`\'`. Return the index of the backslash that begins
+ *  the closing `\quote` (so the caller redacts only the inner value). Linear. */
+function escapedQuotedValueEnd(text: string, start: number, quote: string): number {
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      if (text[i + 1] === quote) return i;
+      i += 2; // skip an escaped pair such as \\
+      continue;
+    }
+    if (text[i] === '\n' || text[i] === '\r') return i; // do not cross an unclosed line
+    i++;
+  }
+  return text.length; // unclosed -> consume to EOF (fail closed)
+}
+
 /** Unquoted list value (cookie ';'-pairs or comma-separated IDs): the run may
  *  contain separators and spaces, so it extends to end of line plus folded
  *  continuation lines. Linear. */
@@ -180,11 +206,23 @@ function scrub(text: string, includeUrls: boolean): string {
       start = scan(text, matches.lastIndex, /\s/);
       if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /\s/);
       else if (start === matches.lastIndex || !match[1]) continue;
-      const quoted = text[start] === '"' || text[start] === "'";
+      // Double-serialized JSON escapes the value quotes as \" or \'.
+      let escapedQuote: string | null = null;
+      if (text[start] === '\\' && (text[start + 1] === '"' || text[start + 1] === "'")) {
+        escapedQuote = text[start + 1]!;
+        start += 2; // inner content starts after the opening \quote
+      }
+      const quoted = escapedQuote !== null || text[start] === '"' || text[start] === "'";
       // Cookie values carry ';'-pairs and ID lists carry commas; span the whole
-      // run so a later item cannot survive. Quoted values end at the quote.
-      end = !quoted && valueSpansList(keyName) ? listValueEnd(text, start) : assignmentEnd(text, start);
-      if (quoted) start++;
+      // run so a later item cannot survive. Quoted values end at their quote.
+      if (escapedQuote) {
+        end = escapedQuotedValueEnd(text, start, escapedQuote);
+      } else if (!quoted && valueSpansList(keyName)) {
+        end = listValueEnd(text, start);
+      } else {
+        end = assignmentEnd(text, start);
+      }
+      if (quoted && escapedQuote === null) start++;
     } else {
       end = directEnd(text, head, matches.lastIndex);
       if (end === matches.lastIndex && authPrefix.test(head)) continue;
@@ -274,16 +312,33 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
   const leadDashes = leadEnd - leadStart;
   if (leadDashes < 3) return null; // prose keyword, not a marker
 
-  // Label runs from after the keyword to the first closing dash/newline.
+  // Label runs from after the keyword to the closing dash run. A dash run
+  // directly followed by a label character is an intra-label hyphen (e.g.
+  // `BEGIN-PRIVATE`); the closing run is followed by whitespace/newline/end.
   let f = kwEnd;
   while (f < text.length && (text[f] === ' ' || text[f] === '\t')) f++;
   const labelStart = f;
-  while (f < text.length && text[f] !== '-' && text[f] !== '\n' && text[f] !== '\r') f++;
-  const labelRaw = text.slice(labelStart, f);
-
-  let closeEnd = f;
-  while (closeEnd < text.length && text[closeEnd] === '-') closeEnd++;
-  const closeDashes = closeEnd - f;
+  let closeStart = -1;
+  while (f < text.length && text[f] !== '\n' && text[f] !== '\r') {
+    if (text[f] === '-') {
+      const runStart = f;
+      let runEnd = f;
+      while (runEnd < text.length && text[runEnd] === '-') runEnd++;
+      const after = text[runEnd];
+      if (after !== undefined && /[A-Za-z0-9_]/.test(after)) {
+        f = runEnd;
+        continue;
+      }
+      closeStart = runStart;
+      f = runEnd;
+      break;
+    }
+    f++;
+  }
+  if (closeStart === -1) closeStart = f; // no closing dash run on the line
+  const labelRaw = text.slice(labelStart, closeStart);
+  const closeEnd = f;
+  const closeDashes = closeEnd - closeStart;
 
   // The END header is clean only if nothing but horizontal/CR whitespace follows
   // its closing dash run on the line. A directly appended token

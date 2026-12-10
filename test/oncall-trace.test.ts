@@ -2124,6 +2124,38 @@ it('#4810 R2: PEM marker and scheme scans stay linear on long separator/token ru
   expect(out).not.toContain('ZZSECRETZZ');
 });
 
+it('#4810 R3: escaped JSON values, underscore/digit PEM adjacency and plural SID acronyms', () => {
+  // Double-serialized JSON: escaped opening/closing value quotes must be paired
+  // and the full value redacted while the `\"` delimiters survive.
+  expect(scrubTraceArtifactText(String.raw`{\"password\":\"secret-value\"}`))
+    .toBe(String.raw`{\"password\":\"<redacted>\"}`);
+  expect(scrubTraceArtifactText(String.raw`{\"accessToken\":\"opaque-access\"}`))
+    .toBe(String.raw`{\"accessToken\":\"<redacted>\"}`);
+  expect(scrubTraceArtifactText(String.raw`{\"api_key\":\"abc123key\"}`))
+    .toBe(String.raw`{\"api_key\":\"<redacted>\"}`);
+
+  // Malformed private declarations with `_`/digit adjacency still fail closed.
+  expect(scrubTraceArtifactText('-----BEGIN_PRIVATE KEY-----\nsecret-material\n-----END_PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN2 PRIVATE KEY-----\nsecret-digit\n-----END2 PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  // A hyphen directly attached to BEGIN is an intra-label run, not the close.
+  expect(scrubTraceArtifactText('-----BEGIN-PRIVATE KEY-----\nsecret-hyphen\n-----END PRIVATE KEY-----'))
+    .not.toContain('secret-hyphen');
+
+  // Plural SID acronyms and trailing List suffix classify and redact comma lists.
+  for (const key of ['SIDs', 'requestSIDs', 'sessionIDsList', 'requestSIDsList']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+    expect(scrubTraceArtifactText(`${key}=opaque-a,opaque-b`)).toBe(`${key}=<redacted>`);
+  }
+
+  // P3 boundary precision: words merely containing "session" are not session ids.
+  for (const key of ['obsessionId', 'nonsessionIds']) {
+    expect(isTraceSecretKey(key)).toBe(false);
+    expect(scrubTraceArtifactText(`${key}=public-value`)).toBe(`${key}=public-value`);
+  }
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
