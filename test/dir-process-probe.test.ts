@@ -128,6 +128,26 @@ describe('findLiveProcessReferences', () => {
     expect(await findLiveProcessReferences(['/x'], { platform: 'linux', procRoot: proc })).toBeNull();
   });
 
+  it.runIf(process.platform === 'linux')('returns unknown when a same-user process denies evidence reads', async () => {
+    // PR_SET_DUMPABLE=0 / missing CAP_SYS_PTRACE makes cwd/environ/fd EACCES
+    // even for the process owner. A global "some process was observed" flag
+    // must not turn that incomplete proof into a proven-empty reference set.
+    // Root bypasses DAC, so this is a no-op locally; the unprivileged CI runner
+    // exercises the real EACCES path (verified separately with a nobody probe).
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const proc = tempDir();
+    const pidDir = join(proc, '777');
+    mkdirSync(pidDir, { recursive: true });
+    writeFileSync(join(pidDir, 'cmdline'), 'cli\0');
+    chmodSync(pidDir, 0o000);
+    try {
+      await expect(findLiveProcessReferences(['/scratch/p/k'], { platform: 'linux', procRoot: proc }))
+        .resolves.toBeNull();
+    } finally {
+      chmodSync(pidDir, 0o700);
+    }
+  });
+
   it('reads one ps listing with start environments off Linux, and cannot tell when ps fails', async () => {
     const listing = [
       '  101 /usr/local/bin/node daemon.js PATH=/usr/bin:/bin HOME=/Users/u',

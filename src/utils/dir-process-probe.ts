@@ -11,7 +11,7 @@
  * `unknown` and callers must not treat the directory as unused.
  */
 import { execFile } from 'node:child_process';
-import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { PROCESS_TABLE_MAX_BUFFER } from './exec-limits.js';
 
@@ -75,9 +75,32 @@ function defaultRunLsof(allFiles = false): Promise<string> {
   });
 }
 
-/** Pid entries of a procfs root. Throws when the root cannot be listed. */
 function listProcPids(procRoot: string): string[] {
   return readdirSync(procRoot).filter(entry => /^\d+$/.test(entry));
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null | undefined)?.code;
+}
+
+/** ENOENT/ESRCH/ENOTDIR mean the process raced away; EACCES/EPERM mean the
+ * evidence is unreadable. Only the latter is an incomplete proof. */
+function isDeniedRead(error: unknown): boolean {
+  const code = errnoCode(error);
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+/** Real uid of a proc entry. `/proc/<pid>/status` keeps the Uid line readable
+ * even for a PR_SET_DUMPABLE=0 process whose cwd/environ/fd are locked down;
+ * fall back to the proc directory owner (the fake-proc tests have no status). */
+function procEntryUid(procRoot: string, pid: string): number | undefined {
+  try {
+    const status = readFileSync(`${procRoot}/${pid}/status`, 'utf8');
+    const line = status.split('\n').find(candidate => candidate.startsWith('Uid:'));
+    const realUid = Number.parseInt(line?.slice(4).trim().split(/\s+/)[0] ?? '', 10);
+    if (Number.isInteger(realUid)) return realUid;
+  } catch { /* fall through to stat */ }
+  try { return statSync(`${procRoot}/${pid}`).uid; } catch { return undefined; }
 }
 
 export async function findProcessesWithCwdUnder(
@@ -167,21 +190,40 @@ export async function findLiveProcessReferences(
   const found = new Set<string>();
   if (needles.length === 0) return found;
   let observedAnyProcess = false;
+  // A denied read from a process OWNED BY THIS USER means the evidence is
+  // incomplete (e.g. PR_SET_DUMPABLE=0 / missing CAP_SYS_PTRACE): that process
+  // may still hold a cwd/fd/environ reference to the private root, so a zero
+  // result must be "unknown", never a proven-empty set. Denied reads from other
+  // users stay tolerable: they cannot traverse this user's 0700 scratch root.
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let incompleteSameUser = false;
+  const noteReadError = (error: unknown, pid: string): void => {
+    if (!isDeniedRead(error)) return; // ENOENT/ESRCH = the process raced away
+    const uid = procEntryUid(procRoot, pid);
+    if (myUid === undefined || uid === undefined || uid === myUid) incompleteSameUser = true;
+  };
   for (const pid of pids) {
     let blob = '';
     // Each read is independent: a process may exit, or deny one file, midway.
-    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); observedAnyProcess = true; } catch { /* gone */ }
-    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; observedAnyProcess = true; } catch { /* gone / not ours */ }
+    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); observedAnyProcess = true; }
+    catch (error) { noteReadError(error, pid); }
+    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; observedAnyProcess = true; }
+    catch (error) { noteReadError(error, pid); }
     let cwd = '';
-    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); observedAnyProcess = true; } catch { /* gone / not ours */ }
+    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); observedAnyProcess = true; }
+    catch (error) { noteReadError(error, pid); }
     const openPaths: string[] = [];
     try {
       const fds = readdirSync(`${procRoot}/${pid}/fd`);
       observedAnyProcess = true;
       for (const fd of fds) {
-        try { openPaths.push(readlinkSync(`${procRoot}/${pid}/fd/${fd}`)); } catch { /* fd raced */ }
+        try { openPaths.push(readlinkSync(`${procRoot}/${pid}/fd/${fd}`)); }
+        catch (error) {
+          // A vanished fd is a race; a denied read on a live same-user fd is not.
+          if (isDeniedRead(error)) noteReadError(error, pid);
+        }
       }
-    } catch { /* fd table unavailable; other evidence may still decide */ }
+    } catch (error) { noteReadError(error, pid); /* fd table unavailable */ }
     for (const needle of needles) {
       if (found.has(needle)) continue;
       if (blob.includes(needle) || cwd === needle || cwd.startsWith(`${needle}/`)
@@ -189,5 +231,6 @@ export async function findLiveProcessReferences(
     }
     if (found.size === needles.length) break;
   }
+  if (incompleteSameUser) return null;
   return observedAnyProcess ? found : null;
 }

@@ -633,15 +633,39 @@ async function removeSessionTempTree(path: string): Promise<void> {
 }
 
 const SESSION_TEMP_CLAIM_LOCK_STALE_MS = 5 * 60_000;
+const SESSION_TEMP_CLAIM_OWNER_FILE = 'owner';
 
 /** Serialize a normal claim with the final path-based rename. Asynchronous rm
- * happens OUTSIDE it; a final whole-tree scan may hold it, with heartbeat. */
-function withSessionTempClaimLock<T>(path: string, body: (heartbeat: () => void) => T): T {
+ * happens OUTSIDE it; a final whole-tree scan may hold it, with heartbeat.
+ *
+ * The lock directory alone carries no owner identity: a holder stalled past the
+ * stale window can have its lock reclaimed by a successor, and an unconditional
+ * `rmSync(lock)` in the old holder's `finally` would then delete the
+ * successor's fresh lock and let a third party walk in. Every acquisition writes
+ * an unforgeable token into `lock/owner`; heartbeat and release only act while
+ * the token still matches, so a displaced holder can neither refresh nor remove
+ * the successor's lock. */
+export function withSessionTempClaimLock<T>(path: string, body: (heartbeat: () => void) => T): T {
   const lock = `${path}.claim-lock`;
+  const ownerFile = join(lock, SESSION_TEMP_CLAIM_OWNER_FILE);
+  const token = `${process.pid}-${randomBytes(12).toString('hex')}`;
   const deadline = Date.now() + SESSION_TEMP_CLAIM_LOCK_STALE_MS;
+  const readOwner = (): string | undefined => {
+    try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
+  };
   for (;;) {
-    try { mkdirSync(lock, { mode: 0o700 }); break; }
-    catch (error) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      try {
+        writeFileSync(ownerFile, token, { mode: 0o600, flag: 'wx' });
+      } catch (error) {
+        // Another writer won the owner file inside the directory we just made;
+        // drop our empty directory and re-observe the lock.
+        rmSync(lock, { recursive: true, force: true });
+        throw error;
+      }
+      break;
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       let ageMs = 0;
       try { ageMs = Date.now() - lstatSync(lock).mtimeMs; } catch { continue; }
@@ -655,11 +679,19 @@ function withSessionTempClaimLock<T>(path: string, body: (heartbeat: () => void)
   }
   const heartbeat = () => {
     // A disappearing/replaced lock is not a healthy cleanup lease: fail the
-    // operation instead of continuing an unprotected final scan.
+    // operation instead of continuing an unprotected final scan or refreshing
+    // a successor's lock mtime.
+    if (readOwner() !== token) throw new Error(`session temp claim lock ownership lost: ${lock}`);
     utimesSync(lock, new Date(), new Date());
   };
   try { return body(heartbeat); }
-  finally { try { rmSync(lock, { recursive: true, force: true }); } catch { /* next claimant handles a stale lock */ } }
+  finally {
+    // Release only a lock this acquisition still owns. A stale takeover may
+    // already have replaced `lock` with a successor's directory/token.
+    if (readOwner() === token) {
+      try { rmSync(lock, { recursive: true, force: true }); } catch { /* next claimant handles a stale lock */ }
+    }
+  }
 }
 
 async function retireSessionTempPath(

@@ -19,6 +19,7 @@ import {
   sessionTempCacheRoot,
   sessionTempRootForSession,
   sweepOrphanSessionTempDirs,
+  withSessionTempClaimLock,
 } from '../src/core/session-temp.js';
 import { defaultSessionTempCacheRoot } from '../src/core/session-temp-config.js';
 import { invalidateGlobalConfigCache, mergeGlobalConfig, readGlobalConfig } from '../src/global-config.js';
@@ -862,6 +863,31 @@ describe('orphan scratch sweep (#1748)', () => {
     expect(existsSync(join(bPhys, 'LIVE'))).toBe(true);
     expect(existsSync(bPhys)).toBe(true);
     expect(existsSync(aPhys)).toBe(false);
+  });
+
+  it('does not heartbeat or release a claim lock a stale takeover replaced', () => {
+    // P2-2: without an owner token a stalled holder's unconditional finally
+    // deletes the successor's fresh lock, letting a third claimant through.
+    const dir = dataDir();
+    const target = join(dir, 'leaf');
+    mkdirSync(target, { recursive: true });
+    const lock = `${target}.claim-lock`;
+    const successorToken = 'successor-owner-token';
+
+    const result = withSessionTempClaimLock(target, heartbeat => {
+      // A successor reclaimed the stale lock while this holder was stalled.
+      rmSync(lock, { recursive: true, force: true });
+      mkdirSync(lock, { mode: 0o700 });
+      writeFileSync(join(lock, 'owner'), successorToken, { mode: 0o600 });
+      expect(() => heartbeat()).toThrow(/ownership lost/);
+      return 'held';
+    });
+
+    expect(result).toBe('held');
+    // The displaced holder must not remove the successor's lock.
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf8')).toBe(successorToken);
+    rmSync(lock, { recursive: true, force: true });
   });
 
   it('lets a resumed session recreate the scratch the sweep removed', async () => {
