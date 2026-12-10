@@ -25533,6 +25533,34 @@ function maybeFollowEbsdTranscriptRotation(): void {
   codexBridgeAttach(next, 'fresh-empty');
 }
 
+/** Rollout abandonment must never pre-empt an exact RPC lifecycle. Pending
+ * terminals and fail-closed/awaiting owners are just as live as rpcActive or
+ * transcript hydration. A steer also keeps its SAME-native predecessor
+ * protected until the successor's transcript or RPC lifecycle owns the rows;
+ * otherwise the predecessor's synthetic tombstone would reject that answer. */
+function codexRolloutTurnHasRpcOwnership(turn: CodexPendingTurn): boolean {
+  const ownerKey = rpcTurnOwnerKey({
+    turnId: turn.turnId,
+    ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+  });
+  if (rpcTurnsAwaitingActivation.has(ownerKey)
+    || pendingRpcTurnTerminals.has(ownerKey)
+    || rpcLifecycleFailClosedOwners.has(ownerKey)
+    || rpcActiveOwners.has(ownerKey)
+    || settlingRpcTerminalOwners.has(ownerKey)
+    || rpcTerminalHydrationOwners.has(ownerKey)) return true;
+  if (!turn.sourceTurnId) return false;
+  const generations = [
+    ...rpcTurnsAwaitingActivation.values(),
+    ...rpcLifecycleFailClosedOwners.values(),
+    ...rpcActiveOwners.values(),
+    ...settlingRpcTerminalOwners.values(),
+    ...rpcTerminalHydrationOwners.values(),
+    ...[...pendingRpcTurnTerminals.values()].map(pending => pending.generation),
+  ];
+  return generations.some(generation => generation.steerNativeTurnId === turn.sourceTurnId);
+}
+
 /** Follow a new file for the already-bound native session, including local
  * resume/App-Server rotations that produce no writeInput notification. */
 let codexRolloutLastCheckedAtMs = 0;
@@ -25561,14 +25589,7 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
   // stable event ids suppress copied history without discarding a live final.
   codexBridgeAttach(next, 'fresh-empty');
   if (codexBridgeRolloutPath === next) {
-    // An RPC-completed turn still inside its bounded transcript hydration
-    // window has its own ~11.6s resolution path; the 5s rollout handoff must
-    // not abandon and tombstone it before its output is hydrated.
-    codexBridgeQueue.noteCodexRolloutRotation(next, sid, turn =>
-      rpcTerminalHydrationOwners.has(rpcTurnOwnerKey({
-        turnId: turn.turnId,
-        dispatchAttempt: turn.dispatchAttempt,
-      })));
+    codexBridgeQueue.noteCodexRolloutRotation(next, sid, codexRolloutTurnHasRpcOwnership);
   }
 }
 

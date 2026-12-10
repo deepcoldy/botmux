@@ -451,6 +451,18 @@ describe('forkSession — frozen launch posture inheritance', () => {
     expect(sharedForkMock.requestImpl).toHaveBeenCalledTimes(1);
   });
 
+  it('does not fall back to full history for an unknown list parameter enum', async () => {
+    sharedForkMock.requestImpl = vi.fn(async () => {
+      throw Object.assign(new Error(
+        'thread/turns/list: Invalid request: unknown variant `definitelyUnknown`, expected one of `notLoaded`, `summary`, `full`',
+      ), { code: -32600 });
+    });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+    expect(sharedForkMock.requestImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('returns fork_source_unavailable without minting when the shared source read throws', async () => {
     sharedForkMock.requestImpl = async () => { throw new Error('websocket disconnected'); };
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });

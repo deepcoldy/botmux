@@ -22344,7 +22344,7 @@ async function forkFromSource(
           last = page.data[0];
         } catch (error) {
           // Older shared App Servers may not support paginated turn reads.
-          if (!isUnsupportedAppServerMethodError(error)) throw error;
+          if (!isUnsupportedAppServerMethodError(error, 'thread/turns/list')) throw error;
           const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
           if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
             return { ok: false, error: 'fork_source_unavailable' };

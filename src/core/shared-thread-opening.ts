@@ -8,11 +8,15 @@ import type { Session } from '../types.js';
  * rejects an unknown method with -32600 "Invalid request: unknown variant
  * `<method>`" (verified against the real App Server), so both shapes count.
  * Arbitrary -32600 errors (bad params etc.) must not trigger the legacy read. */
-export function isUnsupportedAppServerMethodError(error: unknown): boolean {
+export function isUnsupportedAppServerMethodError(error: unknown, method: string): boolean {
   if (!(error instanceof Error) || !('code' in error)) return false;
   const code = (error as { code?: unknown }).code;
   if (code === -32601) return true;
-  return code === -32600 && /unknown variant/i.test(error.message);
+  if (code !== -32600) return false;
+  // The same decoder wording is also used for an unknown PARAMETER enum.
+  // Only the exact method name in the variant position proves method absence.
+  const variant = /unknown variant\s+`([^`]+)`/i.exec(error.message)?.[1];
+  return variant === method;
 }
 
 /** A short-lived client of the existing server, never a server subprocess. */
