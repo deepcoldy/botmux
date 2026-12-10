@@ -57,7 +57,17 @@ export interface NativeCoreState {
     triggerId?: string;
     status: 'pending' | 'accepted' | 'uncertain';
     request?: unknown;
+    /** `mention`: a group hand-over taken as task `taskKey` at `at`. Absent: a quota-limit hand-over. */
+    operation?: 'mention';
+    taskKey?: string;
+    at?: number;
   }>;
+  /**
+   * Groups a person messaged this bot in, by chat id: when, last (epoch ms).
+   * The platform lets a bot post in a conversation only after someone wrote
+   * to it there, so a group hand-over is taken only for these.
+   */
+  seenGroups?: Record<string, number>;
   epoch: number;
 }
 

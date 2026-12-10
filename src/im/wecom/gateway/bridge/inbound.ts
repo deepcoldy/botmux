@@ -94,8 +94,8 @@ interface InboundCommand {
 const GRANT_COMMAND = /^\/(grant|revoke|grant-approve)(?:\s+([\s\S]+))?$/;
 const FEEDBACK_COMMENT = /^\/feedback ([a-f0-9]{64}-final) ([\s\S]+)$/;
 
-/** The task key of a message: its msgid under this bot. */
-function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
+/** The task key of a message: its msgid under this bot. A group hand-over's task (bridge/peer.ts) is keyed by its request id the same way. */
+export function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
   return createHash('sha256').update(JSON.stringify([bridge.options.botId, message.messageId])).digest('hex');
 }
 
@@ -152,6 +152,12 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     if (this.halted) {
       this.admission('halted', message);
       return;
+    }
+    if (message.chatType === 'group') {
+      // Someone wrote to this bot here, whoever it is: the platform now lets it
+      // post in this group, which a peer's group hand-over needs (bridge/peer.ts).
+      // Saved with the first save of this message's handling.
+      (this.state.native!.seenGroups ??= {})[message.conversationId] = Date.now();
     }
     const capability = this.capability(message, false);
     if (capability === 'denied') {

@@ -67,6 +67,8 @@ export class WecomBridge {
   readonly reminders: WecomReminderController;
   /** Per route, the repositories its latest bare `/repo` listed: what `/repo <n>` picks from. Memory only. */
   readonly repoListings = new Map<string, WecomRepository[]>();
+  /** Request ids of group hand-overs a peer asked for that are being taken now (bridge/peer.ts acceptMention). */
+  readonly mentionAdmissions = new Set<string>();
   poisoned = false;
   halted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
@@ -317,6 +319,14 @@ export class WecomBridge {
 
   localPeerIds(): string[] {
     return peer.localPeerIds.call(this);
+  }
+
+  selfDisplayName(): string | undefined {
+    return peer.selfDisplayName.call(this);
+  }
+
+  mentionablePeers(): Array<{ id: string; name: string }> {
+    return peer.mentionablePeers.call(this);
   }
 
   sendPeer(peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {
