@@ -146,31 +146,83 @@ function lineAt(starts: readonly number[], offset: number): number {
   return low - 1;
 }
 
-// markdown-it 的链接规则会对每个 "[" 调 parseLinkLabel 向前扫描标签；大量 "["
-// 会让整段解析产生秒级同步阻塞，卡住 daemon 主线程，见 #3249。计数必须基于
-// 原始 "["（解析尝试次数），不能用 "[" 减 "]" 的净额：转义的 "\]" 和代码区里
-// 的 "]" 会被 markdown-it 当作普通字符、并不闭合标签，却能抵消净额从而绕过守卫
-// （实测 34.9 万个 "[" + 34.9 万个 "\]" 仍阻塞约 1.7s）。绝对上限对任何伪闭合
-// 都免疫；在 1MiB 输入下，4000 个尽量散开的 "[" 实测最坏约 150ms，而真实消息
-// 极少出现上千个 "["，配对的普通链接列表（如 700 条）远低于此、仍走精确解析。
-const INLINE_PARSE_MAX_BRACKET_OPENS = 4_000;
+// markdown-it 的链接规则会对每个 "[" 调 parseLinkLabel 向前扫描标签；二次方
+// 只来自大量「没有真实闭合 ]」的 "["（每个都扫到文末）。因此阈值按 Markdown
+// 语义下真正未闭合的 "[" 计数，而不是原始 "[" 总数：
+// - 转义的 "\]" 与行内/围栏代码区里的 "]" 是普通字符，不闭合标签，不能抵消；
+// - 平衡的相邻链接（如 4001 个无空格 [l](u) 相连）未闭合数为 0，必须继续走
+//   精确解析，否则回退的通用扫描会把相邻链接合并成一个 span，绕过
+//   final-link integrity 的逐 URL 比对。
+// 在 1MiB 输入下，4000 个尽量散开的未闭合 "[" 实测最坏约 150ms。
+const INLINE_PARSE_MAX_UNMATCHED_BRACKETS = 4_000;
 
-export function hasExcessiveBracketWorkload(text: string): boolean {
-  let opens = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    if (text[index] === '[') {
-      opens += 1;
-      if (opens > INLINE_PARSE_MAX_BRACKET_OPENS) return true;
+export function hasExcessiveUnmatchedBrackets(text: string): boolean {
+  const n = text.length;
+  let depth = 0;
+  let i = 0;
+  let fence: string | null = null;
+  let fenceRun = 0;
+  let codeTick = 0; // opener backtick-run length while inside an inline code span
+  while (i < n) {
+    const ch = text[i]!;
+    if (fence) {
+      const lineEnd = text.indexOf('\n', i);
+      const end = lineEnd < 0 ? n : lineEnd;
+      const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(text.slice(i, end));
+      if (match && match[1]![0] === fence && match[1]!.length >= fenceRun) fence = null;
+      i = end < n ? end + 1 : n;
+      continue;
     }
+    if (i === 0 || text[i - 1] === '\n') {
+      const match = /^ {0,3}(`{3,}|~{3,})/.exec(text.slice(i, Math.min(n, i + 10)));
+      if (match) {
+        fence = match[1]![0]!;
+        fenceRun = match[1]!.length;
+        const lineEnd = text.indexOf('\n', i);
+        i = lineEnd < 0 ? n : lineEnd + 1;
+        continue;
+      }
+    }
+    if (ch === '`') {
+      let run = 1;
+      while (i + run < n && text[i + run] === '`') run += 1;
+      if (codeTick === 0) codeTick = run;
+      else if (run === codeTick) codeTick = 0;
+      i += run;
+      continue;
+    }
+    if (codeTick > 0) {
+      // Inside an inline code span: brackets and escapes are literal.
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < n) { i += 2; continue; }
+    if (ch === '[') {
+      depth += 1;
+    } else if (ch === ']' && depth > 0) {
+      depth -= 1;
+    }
+    i += 1;
   }
-  return false;
+  // Decide on the final net depth, not the transient peak: a balanced run of
+  // 4001 '[' followed by 4001 ']' must stay on the precise parser.
+  return depth > INLINE_PARSE_MAX_UNMATCHED_BRACKETS;
 }
 
 function inlineLinkDestinations(text: string): { ends: Map<number, number>; boundaries: number[] } {
   const ends = new Map<number, number>();
   const boundaries = new Set<number>();
   if (!text.includes('](')) return { ends, boundaries: [] };
-  if (hasExcessiveBracketWorkload(text)) return { ends, boundaries: [] };
+  if (hasExcessiveUnmatchedBrackets(text)) {
+    // Degraded generic scan has no precise ends/boundaries. Keep adjacent inline
+    // links separated: ')[ ' introduces a new label, so cap the scan at that '['
+    // instead of merging neighbouring URLs into one candidate span.
+    const fallbackBoundaries: number[] = [];
+    for (let i = 1; i < text.length; i += 1) {
+      if (text[i] === '[' && text[i - 1] === ')') fallbackBoundaries.push(i);
+    }
+    return { ends, boundaries: fallbackBoundaries };
+  }
   const rawStarts = lineStarts(text);
   const env = {};
   let row: { text: string; offsets: number[]; cursor: number } | undefined;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractHttpUrlSpans, hasExcessiveBracketWorkload } from '../src/services/link-ref-extractor.js';
+import { extractHttpUrlSpans, hasExcessiveUnmatchedBrackets } from '../src/services/link-ref-extractor.js';
 
 describe('extractHttpUrlSpans', () => {
   it.each([
@@ -53,26 +53,31 @@ describe('extractHttpUrlSpans', () => {
     expect(extractHttpUrlSpans(source)).toEqual([{ start: 0, end: source.length, originalUrl: source }]);
   });
 
-  describe('pathological bracket workload guard (#3249)', () => {
-    it('uses the absolute raw-open boundary', () => {
-      expect(hasExcessiveBracketWorkload('['.repeat(4_000))).toBe(false);
-      expect(hasExcessiveBracketWorkload('['.repeat(4_001))).toBe(true);
+  describe('pathological unmatched-bracket guard (#3249)', () => {
+    it('uses the unmatched-open boundary', () => {
+      expect(hasExcessiveUnmatchedBrackets('['.repeat(4_000))).toBe(false);
+      expect(hasExcessiveUnmatchedBrackets('['.repeat(4_001))).toBe(true);
     });
 
-    it('does not trip below the cap even with many balanced brackets', () => {
-      expect(hasExcessiveBracketWorkload('['.repeat(4_000) + ']'.repeat(4_000))).toBe(false);
+    it('does not trip on balanced brackets, however many', () => {
+      expect(hasExcessiveUnmatchedBrackets('['.repeat(4_001) + ']'.repeat(4_001))).toBe(false);
       const longLabels = Array.from({ length: 4_000 }, () => '[x]').join('x'.repeat(240));
-      expect(hasExcessiveBracketWorkload(longLabels)).toBe(false);
+      expect(hasExcessiveUnmatchedBrackets(longLabels)).toBe(false);
+      // Adjacent well-formed links stay balanced even past the raw-open cap.
+      const adjacent = Array.from({ length: 4_001 }, (_, i) => `[l${i}](https://example.test/p${i})`).join('');
+      expect(hasExcessiveUnmatchedBrackets(adjacent)).toBe(false);
     });
 
-    it('trips on raw opens even when escaped or code-region ] cancel the net count', () => {
+    it('trips when escaped or code-region ] cancel the close count', () => {
       // A net '[' - ']' counter is fooled by '\]' (markdown-it consumes it as an
       // escaped char, not a close) and by ']' inside code spans/fences.
-      const escaped = '['.repeat(349_000) + String.raw`\]`.repeat(349_000) + '](https://example.test/path)';
+      const escaped = '['.repeat(349_000) + '\\]'.repeat(349_000) + '](https://example.test/path)';
       expect(escaped.length).toBeLessThan(1024 * 1024);
-      expect(hasExcessiveBracketWorkload(escaped)).toBe(true);
+      expect(hasExcessiveUnmatchedBrackets(escaped)).toBe(true);
       const codeSpan = '['.repeat(349_000) + '`' + ']'.repeat(349_000) + '`' + '](https://example.test/path)';
-      expect(hasExcessiveBracketWorkload(codeSpan)).toBe(true);
+      expect(hasExcessiveUnmatchedBrackets(codeSpan)).toBe(true);
+      const codeFence = '['.repeat(349_000) + '```\n' + ']'.repeat(349_000) + '\n```\n](https://example.test/path)';
+      expect(hasExcessiveUnmatchedBrackets(codeFence)).toBe(true);
     });
 
     it('detects unclosed brackets spread below the old density ratio', () => {
@@ -80,24 +85,46 @@ describe('extractHttpUrlSpans', () => {
       // tens of thousands of parseLinkLabel attempts.
       const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
       expect(source.length).toBeGreaterThan(1_000_000);
-      expect(hasExcessiveBracketWorkload(source)).toBe(true);
+      expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
     });
 
     it('keeps precise parsing for large realistic Markdown link lists', () => {
       const prefix = Array.from({ length: 700 }, (_, index) => `[item ${index}](https://example.test/p${index})`).join(' ');
       expect(prefix.length).toBeGreaterThan(16_000);
-      expect(hasExcessiveBracketWorkload(prefix)).toBe(false);
+      expect(hasExcessiveUnmatchedBrackets(prefix)).toBe(false);
       const source = `${prefix} and **[docs](https://example.test/zzz)**`;
       expect(extractHttpUrlSpans(source).at(-1)?.originalUrl).toBe('https://example.test/zzz');
     });
 
-    it('extracts every URL from a very large balanced link list through generic fallback', () => {
+    it('extracts every URL from a very large balanced link list via precise parsing', () => {
       const source = Array.from({ length: 6_000 }, (_, index) => `[l${index}](https://example.test/p${index})`).join(' ');
-      expect(hasExcessiveBracketWorkload(source)).toBe(true);
+      expect(hasExcessiveUnmatchedBrackets(source)).toBe(false);
       const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
       expect(urls).toHaveLength(6_000);
       expect(urls[0]).toBe('https://example.test/p0');
       expect(urls[5999]).toBe('https://example.test/p5999');
+    });
+
+    it('keeps adjacent links as separate spans past the raw-open cap (integrity boundary)', () => {
+      // Regression: a raw '[' count guard fired at 4001 adjacent links and the
+      // empty-boundary fallback merged them into one span, bypassing final-link
+      // integrity. Balanced adjacent links must stay on the precise path.
+      for (const n of [4_000, 4_001, 4_002]) {
+        const source = Array.from({ length: n }, (_, i) => `[l${i}](https://example.test/p${i})`).join('');
+        const spans = extractHttpUrlSpans(source);
+        expect(spans).toHaveLength(n);
+        expect(spans[n - 1]!.originalUrl).toBe(`https://example.test/p${n - 1}`);
+      }
+    });
+
+    it('separates adjacent links even when the degraded fallback is active', () => {
+      // Mixed pathological input: many unclosed brackets trigger the fallback,
+      // but adjacent inline links after them must not merge.
+      const links = Array.from({ length: 5 }, (_, i) => `[l${i}](https://example.test/q${i})`).join('');
+      const source = '['.repeat(4_001) + 'x ' + links;
+      expect(hasExcessiveUnmatchedBrackets(source)).toBe(true);
+      const urls = extractHttpUrlSpans(source).map((span) => span.originalUrl);
+      expect(urls).toEqual(['https://example.test/q0', 'https://example.test/q1', 'https://example.test/q2', 'https://example.test/q3', 'https://example.test/q4']);
     });
 
     it('bounds the escaped-pseudo-close bypass at 1MB', () => {
