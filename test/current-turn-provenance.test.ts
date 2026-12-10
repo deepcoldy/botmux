@@ -759,6 +759,14 @@ describe('resolveCurrentTurnProvenance', () => {
       ['a bot sender', { replyTargets: { om_cross: crossEntry('ou_peer_bot', { participants: [{ openId: 'ou_peer_bot', isBot: true }] }) } }],
       ['a sender missing from the participant window', { replyTargets: { om_cross: crossEntry('ou_owner', { participants: [] }) } }],
       ['an origin that is not this session\'s chat', { replyTargets: { om_cross: crossEntry('ou_owner', { crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } }) } }],
+      ['both registry and context agree on another source chat', {
+        replyTargets: { om_cross: crossEntry('ou_owner', { crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } }) },
+        turnReplyContexts: { om_cross: { target: { mode: 'plain', chatId: 'oc_real' }, crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } } },
+      }],
+      ['a missing reply context still anchors the origin to this session chat', {
+        replyTargets: { om_cross: crossEntry('ou_owner', { crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } }) },
+        turnReplyContexts: {},
+      }],
       ['a reply context that disagrees with the registry', {
         turnReplyContexts: { om_cross: { target: { mode: 'plain', chatId: 'oc_real' }, crossChatOrigin: { ...origin, followedChatId: 'oc_other' } } },
       }],
