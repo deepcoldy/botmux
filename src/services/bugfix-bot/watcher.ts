@@ -84,6 +84,9 @@ const HOUR = 60 * 60_000;
 /** A log file born within this window before watcher construction is treated
  *  as a startup generation and read from offset 0 (catches boot-time FATAL). */
 const STARTUP_FILE_FRESH_GRACE_MS = 2 * 60_000;
+/** Max 1 MiB budget chunks drained from a rotated `.1` archive per tick; the
+ *  remainder resumes on the next tick from the persisted cursor. */
+const ROTATION_DRAIN_MAX_CHUNKS = 64;
 
 const SEVERITY: Record<BugfixCategory, number> = {
   daemon_stalled: 0,
@@ -122,6 +125,10 @@ export class BugfixWatcher {
   private readonly pendingEntry = new Map<string, string>();
   /** Paths present at the first active (re)enable tick; those are baselined. */
   private readonly knownPaths = new Set<string>();
+  /** Paths enumerated during the first baseline sweep. A read that fails on
+   *  the first sweep still belongs to the baseline generation and must be
+   *  EOF-baselined on retry rather than promoted to a runtime-new file. */
+  private readonly initialPaths = new Set<string>();
   /** False until the first active ingest has baselined the existing files. */
   private baselineComplete = false;
   /** Birth-time grace only applies to a supervisor-boot baseline when the
@@ -183,10 +190,12 @@ export class BugfixWatcher {
     if (!target) {
       // Disabled: forget cursors so a later enable baselines instead of
       // replaying everything logged while the feature was off.
-      if (Object.keys(this.state.cursors).length > 0 || this.baselineComplete) {
-        this.state = { ...this.state, cursors: {} };
+      if (Object.keys(this.state.cursors).length > 0 || this.baselineComplete
+        || Object.keys(this.state.rotationDrain).length > 0) {
+        this.state = { ...this.state, cursors: {}, rotationDrain: {} };
         this.pendingEntry.clear();
         this.knownPaths.clear();
+        this.initialPaths.clear();
         this.baselineComplete = false;
         this.deps.saveState(this.state);
       }
@@ -229,12 +238,19 @@ export class BugfixWatcher {
         this.knownPaths.delete(path);
       }
     }
+    // Every path present on the first sweep belongs to the baseline generation;
+    // record them before reading so a transient read failure still EOF-baselines
+    // on retry instead of being mistaken for a later runtime-new file.
+    if (!this.baselineComplete) for (const log of logs) this.initialPaths.add(log.path);
     for (const log of logs) {
+      // Resume a rotated `.1` drain interrupted by a budget cap or restart.
+      const pendingDrain = this.state.rotationDrain[log.path];
+      if (pendingDrain) this.drainRotationSibling(log, now, pendingDrain);
       const previousCursor = this.state.cursors[log.path];
-      // A path that first appears AFTER the initial baseline is a runtime-
-      // created log (e.g. a daemon that crashed at startup): read it from 0
-      // so its FATAL is not skipped by the baseline-to-EOF.
-      const isNewRuntimeFile = !previousCursor && this.baselineComplete && !this.knownPaths.has(log.path);
+      // A path that first appears AFTER the baseline sweep is a runtime-created
+      // log (e.g. a daemon that crashed at startup): read it from 0. Paths from
+      // the initial generation (even if their first read failed) baseline EOF.
+      const isNewRuntimeFile = !previousCursor && this.baselineComplete && !this.initialPaths.has(log.path);
       // Boot-only birth grace; consumed after the first ingest. Never granted
       // on a late enable or a disable→enable cycle (those EOF-baseline).
       const birthThreshold = this.bootBirthGrace && !this.birthGraceConsumed
@@ -255,15 +271,12 @@ export class BugfixWatcher {
         this.knownPaths.delete(log.path);
         continue;
       }
-      // Rename rotation moves the old inode's unread tail to `path.1`; drain
-      // that sibling from the old offset before consuming the new generation.
-      if (result.rotated && previousCursor) {
-        try {
-          const sibling = this.deps.tail(`${log.path}.1`, previousCursor);
-          if (sibling) this.classifyLines(`${log.path}.1`, sibling, log, now);
-        } catch (error) {
-          this.deps.log(`read rotated ${log.source} sibling failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
+      // Rename rotation moves the old inode's unread tail to `path.1`. Drain
+      // that archive from the old offset with persisted, chunked progress
+      // (handles >1 MiB and restart) unless a drain is already in progress.
+      if (result.rotated && previousCursor && !pendingDrain) {
+        this.state.rotationDrain[log.path] = previousCursor;
+        this.drainRotationSibling(log, now, previousCursor);
       }
       this.state.cursors[log.path] = result.cursor;
       this.knownPaths.add(log.path);
@@ -271,6 +284,39 @@ export class BugfixWatcher {
     }
     this.baselineComplete = true;
     this.birthGraceConsumed = true;
+  }
+
+  /** Drain the archived `path.1` in budget chunks. Progress is persisted in
+   *  state.rotationDrain so a >1 MiB archive spans ticks and restarts; when
+   *  the archive is fully consumed the entry is removed. */
+  private drainRotationSibling(log: WatchedLog, now: number, startCursor: FileCursor): void {
+    const siblingPath = `${log.path}.1`;
+    let cursor = startCursor;
+    for (let chunk = 0; chunk < ROTATION_DRAIN_MAX_CHUNKS; chunk += 1) {
+      let result: TailResult | null;
+      try {
+        result = this.deps.tail(siblingPath, cursor, { flushAtEof: true });
+      } catch (error) {
+        this.deps.log(`read rotated ${log.source} sibling failed: ${error instanceof Error ? error.message : String(error)}`);
+        this.state.rotationDrain[log.path] = cursor;
+        return;
+      }
+      if (!result) {
+        // The archive is gone (e.g. superseded by another rotation).
+        delete this.state.rotationDrain[log.path];
+        return;
+      }
+      this.classifyLines(siblingPath, result, log, now);
+      cursor = result.cursor;
+      this.state.rotationDrain[log.path] = cursor;
+      // Persist per chunk so a restart resumes rather than re-reading/dropping.
+      this.deps.saveState(this.state);
+      if (!result.truncatedByBudget) {
+        delete this.state.rotationDrain[log.path];
+        return;
+      }
+    }
+    // Hit the per-tick chunk cap; the cursor remains for the next tick.
   }
 
   private classifyLines(key: string, result: TailResult, log: WatchedLog, now: number): void {

@@ -53,6 +53,11 @@ export interface TailOptions {
    *  epoch ms (a log created around supervisor/daemon startup). Old files are
    *  still baselined to avoid replaying history. */
   readIfBornAfterMs?: number;
+  /** Emit a trailing line that has no newline when the read reaches EOF.
+   *  Used for static rotated `.1` archives, whose final record is complete
+   *  even without a trailing newline. Live files leave this false so a
+   *  half-written line waits for the next append. */
+  flushAtEof?: boolean;
 }
 
 export const DEFAULT_TAIL_BUDGET_BYTES = 1024 * 1024;
@@ -119,19 +124,29 @@ export function tailNewLines(
       if (n <= 0) break;
       read += n;
     }
+    const reachedEof = available <= budgetBytes;
     const lastNewline = buffer.lastIndexOf(0x0a, read - 1);
     if (lastNewline < 0) {
       // A single line longer than the whole budget: skip it rather than stall
-      // forever on it; a partial line within budget just waits.
-      const skip = read === budgetBytes ? read : 0;
-      return { cursor: { ...identity, offset: start + skip, head }, lines: [], baselined: false, truncatedByBudget: skip > 0, rotated };
+      // forever on it. A short read reaching EOF is either a partial live line
+      // (wait) or, for a static archive with flushAtEof, its complete final line.
+      if (read === budgetBytes) {
+        return { cursor: { ...identity, offset: start + read, head }, lines: [], baselined: false, truncatedByBudget: true, rotated };
+      }
+      if (options.flushAtEof && read > 0) {
+        return { cursor: { ...identity, offset: start + read, head }, lines: [buffer.subarray(0, read).toString('utf8')], baselined: false, truncatedByBudget: false, rotated };
+      }
+      return { cursor: { ...identity, offset: start, head }, lines: [], baselined: false, truncatedByBudget: false, rotated };
     }
     const consumed = lastNewline + 1;
     const text = buffer.subarray(0, consumed).toString('utf8');
     const lines = text.split('\n');
     lines.pop(); // the empty string after the final newline
+    // A static archive may end with a complete record lacking a trailing newline.
+    const trailing = buffer.subarray(consumed, read).toString('utf8');
+    if (options.flushAtEof && reachedEof && trailing.length > 0) lines.push(trailing);
     return {
-      cursor: { ...identity, offset: start + consumed, head },
+      cursor: { ...identity, offset: start + (options.flushAtEof && reachedEof ? read : consumed), head },
       lines,
       baselined: false,
       truncatedByBudget: available > length,

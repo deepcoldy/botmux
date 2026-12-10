@@ -40,10 +40,13 @@ export interface BugfixWatcherState {
   diagnoseTimes: number[];
   /** First tick at which a daemon looked stalled (debounce). */
   stallSuspects: Record<string, number>;
+  /** Resumable cursors for draining a rotated `path.1` archive, keyed by the
+   *  main log path. Lets a >1 MiB archive span ticks and survive restart. */
+  rotationDrain: Record<string, FileCursor>;
 }
 
 export function emptyBugfixState(): BugfixWatcherState {
-  return { version: 1, cursors: {}, signatures: {}, dispatchTimes: [], diagnoseTimes: [], stallSuspects: {} };
+  return { version: 1, cursors: {}, signatures: {}, dispatchTimes: [], diagnoseTimes: [], stallSuspects: {}, rotationDrain: {} };
 }
 
 export function bugfixStateDir(dataDir: string): string {
@@ -71,6 +74,7 @@ export function loadBugfixState(path: string): BugfixWatcherState {
       dispatchTimes: numbers(raw.dispatchTimes),
       diagnoseTimes: numbers(raw.diagnoseTimes),
       stallSuspects: isRecord(raw.stallSuspects) ? raw.stallSuspects as Record<string, number> : {},
+      rotationDrain: isRecord(raw.rotationDrain) ? raw.rotationDrain as Record<string, FileCursor> : {},
     };
   } catch {
     return emptyBugfixState();

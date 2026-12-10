@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BugfixWatcher, type BugfixWatcherDeps, type DispatchOutcome } from '../src/services/bugfix-bot/watcher.js';
@@ -318,6 +318,68 @@ describe('bugfix-bot watcher', () => {
     const watcher = new BugfixWatcher(deps);
     await watcher.tick();
     expect(dispatched.map(i => i.category)).toContain('daemon_crash');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('drains a >1 MiB rotated .1 archive whose FATAL is at the tail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bugfix-big-rotate-'));
+    const logPath = join(dir, 'daemon-0-err.log');
+    writeFileSync(logPath, 'baseline\n');
+    const dispatched: BugfixIncident[] = [];
+    const deps: BugfixWatcherDeps = {
+      now: () => Date.now(),
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_n' }),
+      listLogs: () => [{ path: logPath, source: 'daemon-0' }],
+      tail: (p, c, o) => tailNewLines(p, c, undefined, o),
+      loadState: () => emptyBugfixState(),
+      saveState: () => true,
+      journal: () => undefined,
+      readDescriptors: () => [],
+      checkLiveness: async () => [],
+      dispatch: async (_t, inc) => { dispatched.push(inc); return { ok: true }; },
+      log: () => undefined,
+    };
+    const watcher = new BugfixWatcher(deps);
+    await watcher.tick(); // baseline the small file
+    // >1 MiB of benign lines followed by the FATAL at the very tail.
+    const padding = 'x'.repeat(500);
+    let big = '';
+    for (let i = 0; i < 3000; i += 1) big += `[WARN] benign noise ${i} ${padding}\n`;
+    appendFileSync(logPath, big);
+    appendFileSync(logPath, `[${new Date().toISOString()}] [FATAL] crash at rotation tail\n`);
+    renameSync(logPath, `${logPath}.1`);
+    writeFileSync(logPath, 'new generation\n');
+    await watcher.tick();
+    expect(dispatched.map(i => i.category)).toContain('daemon_crash');
+    rmSync(dir, { recursive: true, force: true });
+  }, 30_000);
+
+  it('EOF-baselines an initial path whose first read failed transiently (no replay next tick)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bugfix-eio-'));
+    const logPath = join(dir, 'daemon-0-err.log');
+    writeFileSync(logPath, `[${new Date().toISOString()}] [FATAL] old crash present at start\n`);
+    let failNext = true;
+    const dispatched: BugfixIncident[] = [];
+    const deps: BugfixWatcherDeps = {
+      now: () => Date.now(),
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_n' }),
+      listLogs: () => [{ path: logPath, source: 'daemon-0' }],
+      tail: (p, c, o) => {
+        if (p === logPath && failNext) { failNext = false; throw new Error('EIO'); }
+        return tailNewLines(p, c, undefined, o);
+      },
+      loadState: () => emptyBugfixState(),
+      saveState: () => true,
+      journal: () => undefined,
+      readDescriptors: () => [],
+      checkLiveness: async () => [],
+      dispatch: async (_t, inc) => { dispatched.push(inc); return { ok: true }; },
+      log: () => undefined,
+    };
+    const watcher = new BugfixWatcher(deps);
+    await watcher.tick(); // first read throws
+    await watcher.tick(); // retry must EOF-baseline, not read from 0
+    expect(dispatched).toEqual([]);
     rmSync(dir, { recursive: true, force: true });
   });
 
