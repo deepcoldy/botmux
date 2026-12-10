@@ -2828,6 +2828,32 @@ it('#4810 R21: same-line converging private BEGIN anchors to earliest pending st
   expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
 });
 
+it('#4810 R22: recognized split at EOF truncates; continuation cap exhaustion fails closed', () => {
+  // review 6278757022 P2-1: a word-glued cross-line split with no close/END is a
+  // truncated private declaration, not pending prose that survives to EOF.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE\nKEY\nSECRET-GLUED-EOF')).not.toContain('SECRET-GLUED-EOF');
+  expect(scrubTraceArtifactText('BEGINNING PRIVATE\nKEY\nSECRET-BEGINNING-EOF')).not.toContain('SECRET-BEGINNING-EOF');
+  // The single-line glued prose control is still preserved.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+
+  // P2-2: more than the continuation line budget between BEGIN and PRIVATE KEY
+  // must fail closed at the recognizable dash-led start.
+  const dashCap = '-----BEGIN\n' + 'GLUELINE\n'.repeat(12) + 'PRIVATE KEY-----\nSECRET-DASH-CAP\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(dashCap)).not.toContain('SECRET-DASH-CAP');
+
+  // Long cross-line glue past the lookahead budget after a private prefix must
+  // truncate -> fail closed (the bound is exhausted on a private-shaped label).
+  const bareLongGlue = 'BEGIN PRIVATE\n' + 'A'.repeat(3000) + '\nKEY\nSECRET-BARE-LONG';
+  expect(scrubTraceArtifactText(bareLongGlue)).not.toContain('SECRET-BARE-LONG');
+
+  // Dense non-private BEGIN keywords stay linear and unchanged (no per-keyword
+  // whole-line slice / helper storm).
+  const dense = 'BEGIN ' + 'A'.repeat(4000) + '\n' + 'BEGIN '.repeat(40_000);
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

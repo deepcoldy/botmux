@@ -350,6 +350,11 @@ interface PemMarker {
   deferred: boolean;
   /** Physical line index of the matched keyword (index into lineStarts). */
   lineIndex: number;
+  /** Label was assembled across a line break (malformed split header). */
+  splitLabel?: boolean;
+  /** Cross-line scan hit its budget before resolving a private label; the
+   *  recognizable start must fail closed rather than be ignored. */
+  splitTruncated?: boolean;
 }
 
 /** A compact PRIVATEKEY phrase on one line with its original offsets.
@@ -375,21 +380,24 @@ const EMPTY_KEYS: ReadonlyArray<PrivateKeyOccurrence> = [];
 
 /** Bounded cross-line lookahead for a PRIVATE KEY label split across lines in a
  *  dash-less header (`BEGIN PRIVATE` / `KEY`, `BEGIN PGP` / `PRIVATE KEY BLOCK`).
- *  The window is capped (4 lines / 512 chars) so the per-keyword call stays
- *  linear; returns whether the concatenated label contains PRIVATEKEY and whether
- *  a closing dash run was seen. */
+ *  The first physical line is scanned in full (so long same-line glue does not
+ *  truncate); continuation across lines is capped. `truncated` means the bound
+ *  was exhausted before a definitive key/EOF result while a private prefix was
+ *  seen, so the caller must fail closed rather than ignore the candidate. */
 function bareSplitPrivateLabel(
   text: string,
   kwEnd: number,
-): { found: boolean; closed: boolean } {
+): { found: boolean; closed: boolean; truncated: boolean } {
   let p = kwEnd;
   let compact = '';
   let lines = 0;
   let chars = 0;
   let closed = false;
-  while (p < text.length && lines < 4 && chars < 512) {
+  const MAX_LINES = 8;
+  const MAX_CHARS = 2048;
+  while (p < text.length && chars < MAX_CHARS) {
     let e = p;
-    while (e < text.length && text[e] !== '\n' && text[e] !== '\r') {
+    while (e < text.length && text[e] !== '\n' && text[e] !== '\r' && chars < MAX_CHARS) {
       e++;
       chars++;
     }
@@ -397,15 +405,23 @@ function bareSplitPrivateLabel(
       const c = text[q]!;
       if (/[A-Za-z0-9]/.test(c)) compact += c.toUpperCase();
     }
-    // A dash run on this label line after the words is marker-form closure.
     if (/-{1,}/.test(text.slice(p, e))) closed = true;
-    if (compact.includes('PRIVATEKEY')) return { found: true, closed };
-    if (e >= text.length) break;
+    if (compact.includes('PRIVATEKEY')) return { found: true, closed, truncated: false };
+    if (e >= text.length) return { found: false, closed, truncated: false }; // definitive EOF
     if (text[e] === '\r' && text[e + 1] === '\n') p = e + 2;
     else p = e + 1;
     lines++;
+    if (lines >= MAX_LINES) {
+      return {
+        found: false,
+        closed,
+        truncated: compact.includes('PRIVATE') || compact.includes('PGP'),
+      };
+    }
   }
-  return { found: false, closed };
+  // Char budget exhausted mid-region with a private prefix seen: unresolved
+  // split candidate -> caller fails closed.
+  return { found: false, closed, truncated: compact.includes('PRIVATE') || compact.includes('PGP') };
 }
 
 /** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
@@ -426,6 +442,7 @@ function parsePemMarker(
   lineStarts: ReadonlyArray<number>,
   lineEligibleKeys: ReadonlyMap<number, ReadonlyArray<PrivateKeyOccurrence>>,
   linePrivateKeys: ReadonlyMap<number, ReadonlyArray<PrivateKeyOccurrence>>,
+  linePrivatePrefix: ReadonlySet<number>,
 ): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
@@ -535,11 +552,9 @@ function parsePemMarker(
     }
     // Cross-line partial label (`BEGIN PRIVATE` / `KEY`, `BEGIN PGP` /
     // `PRIVATE KEY BLOCK`): the same-line cache cannot see the completed KEY.
-    // Only invoke the bounded lookahead for plausible private prefixes so ordinary
-    // prose (`BEGIN NOTE …`) stays cheap.
-    const head = text.slice(kwEnd, Math.min(text.length, kwEnd + 32)).toUpperCase();
-    const plausiblePrefix = head.includes('PRIVATE') || head.includes('PGP') || head.trim() === '';
-    if (plausiblePrefix) {
+    // Gate on the O(1) precomputed line-prefix set (never slice the rest of the
+    // line per keyword, which was quadratic on dense BEGIN lines).
+    if (linePrivatePrefix.has(lineIndex)) {
       const split = bareSplitPrivateLabel(text, kwEnd);
       if (split.found) {
         return {
@@ -554,6 +569,24 @@ function parsePemMarker(
           markerClosed: split.closed,
           deferred: false,
           lineIndex,
+          splitLabel: true,
+        };
+      }
+      // Budget exhausted after a private prefix: fail closed at the start.
+      if (split.truncated) {
+        return {
+          kind,
+          start: kwStart,
+          end: kwEnd,
+          label: 'PRIVATE KEY',
+          privateKey: true,
+          canonical: false,
+          adjacentKeyword: false,
+          wordGlued,
+          markerClosed: false,
+          deferred: false,
+          lineIndex,
+          splitTruncated: true,
         };
       }
     }
@@ -628,7 +661,8 @@ function parsePemMarker(
   let splitLabel = false;
   let continuationLines = 0;
   let cursor = closeEnd;
-  while (!scanned.closed && continuationLines < 4
+  const MAX_CONTINUATION_LINES = 8;
+  while (!scanned.closed && continuationLines < MAX_CONTINUATION_LINES
     && (text[cursor] === '\n' || text[cursor] === '\r')) {
     let nl = cursor;
     if (text[nl] === '\r' && text[nl + 1] === '\n') nl += 2;
@@ -644,6 +678,11 @@ function parsePemMarker(
     splitLabel = true;
     continuationLines++;
   }
+  // Budget exhausted with the split still unresolved at a line break: fail closed
+  // at the recognizable dash-led start rather than ignore a deeper split label.
+  const splitTruncated = splitLabel && !scanned.closed
+    && continuationLines >= MAX_CONTINUATION_LINES
+    && (text[cursor] === '\n' || text[cursor] === '\r');
   const labelRaw = labelSegments.join(' ');
   const closeDashes = closeEnd - closeStart;
   // The label swallowed another marker keyword (possibly with `2`/`_` glue,
@@ -689,6 +728,8 @@ function parsePemMarker(
     markerClosed: closeDashes >= 1,
     deferred: false,
     lineIndex,
+    splitLabel,
+    splitTruncated,
   };
 }
 
@@ -752,6 +793,10 @@ function scrubPemBlocks(text: string): string {
   // All PRIVATEKEY occurrences (including non-eligible trailing prose), used to
   // surface a deferred idle candidate that a later matching END may confirm.
   const linePrivateKeys = new Map<number, PrivateKeyOccurrence[]>();
+  // Lines whose compact label contains a PRIVATE/PGP prefix even without a full
+  // PRIVATEKEY (partial split label). O(1) per-keyword gate for the cross-line
+  // lookahead; avoids slicing the whole line for every dense BEGIN keyword.
+  const linePrivatePrefix = new Set<number>();
   for (let li = 0; li < lineStarts.length; li++) {
     const s = lineStarts[li]!;
     const e = lineStarts[li + 1] ?? text.length;
@@ -765,6 +810,7 @@ function scrubPemBlocks(text: string): string {
         compactOffset.push(p);
       }
     }
+    if (compact.includes('PRIVATE') || compact.includes('PGP')) linePrivatePrefix.add(li);
     const firstAt = compact.indexOf('PRIVATEKEY');
     if (firstAt < 0 || compactOffset === null) continue;
     const occurrences: PrivateKeyOccurrence[] = [];
@@ -818,7 +864,7 @@ function scrubPemBlocks(text: string): string {
 
   let markerMatch: RegExpExecArray | null;
   while ((markerMatch = pemKeywordPattern.exec(text))) {
-    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys, linePrivateKeys);
+    const marker = parsePemMarker(text, markerMatch, dashRuns, lineStarts, lineEligibleKeys, linePrivateKeys, linePrivatePrefix);
     if (!marker) {
       // Inside an active private block, ANY nested BEGIN the bare parser did not
       // classify as a private marker is structural and must converge closed:
@@ -849,7 +895,17 @@ function scrubPemBlocks(text: string): string {
       return failClosed(guardStart);
     }
 
+    // A cross-line scan hit its budget on an unresolved private-shaped split
+    // label: fail closed at the recognizable start in either state.
+    if (marker.splitTruncated) {
+      return failClosed(activeLabel !== null ? activeBegin : (idlePendingStart ?? marker.start));
+    }
+
     if (activeLabel === null) {
+      // A label genuinely assembled across line breaks is strong structural
+      // evidence (even when the keyword is glued, e.g. `XBEGIN PRIVATE`/`KEY`
+      // with no close/END): converge rather than leave it pending to EOF.
+      if (marker.splitLabel) return failClosed(idlePendingStart ?? marker.start);
       // A private END confirms the earliest loose BEGIN on any line.
       if (marker.kind === 'END' && marker.privateKey) {
         if (idlePendingStart !== null) return failClosed(idlePendingStart);
