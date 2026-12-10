@@ -1,3 +1,5 @@
+import * as asyncTriggerStore from './async-trigger-store.js';
+import { logger } from '../utils/logger.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { creatorBirthKey, type CreatorBirth } from './creator-birth.js';
@@ -41,6 +43,16 @@ export interface CapacityRequest {
   generation?: number;
   admittedAt: number;
   outcome?: 'not_started' | 'cancelled' | 'rejected';
+  /** Frozen pre-dispatch terminal evidence; the session can accept later turns. */
+  terminalReason?: string;
+  terminalAt?: number;
+  /** The async result authority has durably accepted this terminal outcome. */
+  terminalAcknowledged?: boolean;
+  /** True only when the terminal was decided before any IPC dispatch (still in
+   * pending, or a `prepared` inFlight). Post-dispatch `attempted/submitted`
+   * teardown keeps the native completion/dispatch-unknown recovery semantics and
+   * must not be promoted to a non-overridable `turn_terminal`. */
+  terminalPreDispatch?: boolean;
 }
 export function executionCapacityTrustedCaller(request: CapacityRequest): TrustedCaller | undefined {
   // Legacy queued forks/adopts already carry their authenticated caller in
@@ -103,6 +115,21 @@ export type CapacityAdmission =
   | { kind: 'waiting' | 'duplicate' }
   | { kind: 'rejected'; reason: string };
 
+/** Read an exact turn's durable outcome, never infer it from a session's latest
+ * projection (which may already describe a different queued/running turn). */
+export function executionCapacityTerminalForTurn(botId: string, sessionId: string, turnId: string): {
+  triggerId: string; reason: string; finishedAt?: number;
+} | undefined {
+  const record = readExecutionCapacityState(botId)?.records[sessionId];
+  if (!record || record.subject?.kind === 'v3_attempt') return;
+  const request = [...record.history].reverse().find(input => input.turnId === turnId && input.state === 'terminal'
+    && input.terminalPreDispatch === true
+    && (input.outcome === 'rejected' || input.outcome === 'cancelled'));
+  if (!request) return;
+  return { triggerId: turnId, reason: request.terminalReason ?? `capacity_request_${request.outcome}`,
+    finishedAt: request.terminalAt };
+}
+
 const held = (record: ExecutionCapacityRecord): boolean => record.token !== undefined;
 const creatorId = (row: Session): string | undefined => row.creatorBirth
   ? row.creatorBirth.kind === 'unattributed' ? undefined : row.creatorBirth.stableId : row.creatorOpenId;
@@ -154,9 +181,62 @@ function retainLatestResolved<T>(values: T[], resolved: (value: T) => boolean): 
 }
 function appendExecutionCapacityHistory(record: ExecutionCapacityRecord, requests: CapacityRequest[]): void {
   record.history.push(...requests);
-  // Existing native turn/idempotency ledgers remain the stronger authority.
-  record.history = retainLatestResolved(record.history, input => input.state === 'terminal' || input.outcome !== undefined);
+  trimExecutionCapacityHistory(record);
 }
+function trimExecutionCapacityHistory(record: ExecutionCapacityRecord): void {
+  // Pre-dispatch rejection has no native terminal. Keep the durable outbox
+  // until its exact outcome has reached the async result authority, including
+  // turns nobody has polled yet. Only acknowledged history uses the window.
+  record.history = retainLatestResolved(record.history, input =>
+    !executionCapacityTerminalPending(record, input) && (input.state === 'terminal' || input.outcome !== undefined));
+}
+export function executionCapacityTerminalPending(record: ExecutionCapacityRecord, input: CapacityRequest): boolean {
+  return record.subject?.kind !== 'v3_attempt' && input.state === 'terminal'
+    && input.terminalPreDispatch === true
+    && (input.outcome === 'rejected' || input.outcome === 'cancelled') && !input.terminalAcknowledged;
+}
+/** Transfer committed rejections to the existing per-turn result authority. */
+export function flushExecutionCapacityTerminals(appId: string, committedRecords?: ExecutionCapacityState['records']): void {
+  const records = committedRecords ?? readExecutionCapacityState(appId)?.records ?? {};
+  const acknowledged = new Map<string, Set<string>>();
+  for (const record of Object.values(records)) {
+    for (const request of record.history) {
+      if (!executionCapacityTerminalPending(record, request)) continue;
+      try {
+        // Ordinary IM inputs have no async poll obligation. Existing completion,
+        // interrupt and worker failures are stronger than capacity cancellation.
+        asyncTriggerStore.settlePendingCapacityTrigger(record.sessionId, request.turnId,
+          request.terminalAt ?? Date.now(), appId, request.terminalReason ?? `capacity_request_${request.outcome}`);
+        // This is deliberately AFTER the strict result write and OUTSIDE the
+        // capacity transaction. Crash/write failure leaves retryable evidence;
+        // a repeated handoff never redispatches the rejected input.
+        let ids = acknowledged.get(record.sessionId);
+        if (!ids) acknowledged.set(record.sessionId, ids = new Set());
+        ids.add(request.id);
+      } catch (error) {
+        logger.warn(`[capacity] Terminal handoff remains pending: ${String(error)}`);
+      }
+    }
+  }
+  if (!acknowledged.size) return;
+  try {
+    // One ledger transaction for the batch, not one full rewrite per rejected
+    // input. A failed ACK preserves all evidence and retries idempotently.
+    mutateExecutionCapacity(appId, state => {
+      for (const [sessionId, ids] of acknowledged) {
+        const record = state.records[sessionId];
+        if (!record) continue;
+        for (const request of record.history) {
+          if (ids.has(request.id) && executionCapacityTerminalPending(record, request)) request.terminalAcknowledged = true;
+        }
+        trimExecutionCapacityHistory(record);
+      }
+    });
+  } catch (error) {
+    logger.warn(`[capacity] Terminal acknowledgement remains pending: ${String(error)}`);
+  }
+}
+
 function trimExecutionCapacityPriorNotices(record: ExecutionCapacityRecord): void {
   if (record.priorQueueNotices) record.priorQueueNotices = retainLatestResolved(record.priorQueueNotices,
     notice => notice.state === 'sent' || notice.state === 'suppressed');
@@ -310,7 +390,8 @@ export function dequeueExecutionCapacity(args: {
         : args.policy.enabled && (perCreatorLimit(args.policy, record.creatorOpenId, record.scheduled) === 0 || args.policy.totalPerBot === 0) ? 'execution_disabled_by_limit' : undefined;
       if (reason) {
         appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const,
-          outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const })));
+          outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const,
+          terminalReason: reason, terminalAt: args.now, terminalPreDispatch: true })));
         record.pending = [];
         record.phase = reason === 'session_closed' ? 'cancelled' : 'rejected';
         record.reason = reason;
@@ -332,7 +413,8 @@ export function dequeueExecutionCapacity(args: {
       }
       followup.reason = 'permission_revoked';
       // Preserve rejected exact inputs, not a synthetic replay.
-      appendExecutionCapacityHistory(followup, followup.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'rejected' as const })));
+      appendExecutionCapacityHistory(followup, followup.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'rejected' as const,
+        terminalReason: 'permission_revoked', terminalAt: args.now, terminalPreDispatch: true })));
       followup.pending = [];
       publish(rows, followup);
     }
@@ -491,7 +573,8 @@ export function cancelWaitingExecutionCapacity(botId: string, sessionId: string)
   return mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record || held(record) || record.phase === 'reconciliation_required' || record.inFlight.length) return false;
-    appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const })));
+    appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
+      terminalReason: 'capacity_wait_cancelled', terminalAt: Date.now(), terminalPreDispatch: true })));
     record.pending = [];
     record.phase = 'cancelled';
     record.reason = 'capacity_wait_cancelled';
@@ -629,7 +712,16 @@ export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: 
     }
     if (record.workerGeneration !== generation) return false;
     const wasHeld = record.token !== undefined;
-    appendExecutionCapacityHistory(record, [...record.inFlight, ...record.pending].map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const })));
+    const teardownAt = Date.now();
+    // Only `prepared` (never reached IPC dispatch) is a provable pre-dispatch
+    // cancel eligible for the strict async terminal outbox. `attempted/submitted`
+    // already reached a worker: preserve native completion / dispatch-unknown
+    // recovery instead of sealing it as a non-overridable turn_terminal.
+    appendExecutionCapacityHistory(record, [...record.inFlight, ...record.pending].map(input => ({
+      ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
+      terminalReason: 'execution_teardown_confirmed', terminalAt: teardownAt,
+      terminalPreDispatch: input.state === 'prepared',
+    })));
     record.inFlight = [];
     record.pending = [];
     record.token = undefined;

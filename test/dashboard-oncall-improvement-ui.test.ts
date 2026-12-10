@@ -493,16 +493,24 @@ it('shows completed run coverage summary when a run finishes with no proposals a
     id: 'run-done', state: 'done', startedAt: 1796731900000,
     coverage: { chatsRead: 5, chatsSkipped: [], sessionsRead: 3, sessionsSkipped: 0, truncated: false },
   };
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+  const fetch = vi.fn(async () => Response.json({
     config: enabledConfig,
     available: true,
     readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
     candidates: [],
     proposals: [],
     run: currentRun,
-  })));
+    resultDelivery: { blocked: 0, retired: 1, unconfirmed: 2 },
+  }));
+  vi.stubGlobal('fetch', fetch);
 
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const statusText = mounted!.root.findAllByProps({ role: 'status' }).flatMap(node => node.children).join(' ');
+  expect(statusText).toContain(t('botDefaults.oncallImproveResultBlocked', { count: 1 }));
+  expect(statusText).toContain(t('botDefaults.oncallImproveResultUnconfirmed', { count: 2 }));
+  const retry = mounted!.root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallImproveRetryResultDelivery')))!;
+  await act(async () => { retry.props.onClick(); });
+  expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/retry-result-delivery'), expect.objectContaining({ method: 'POST' }));
   const doneCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'done' });
   expect(doneCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunDoneCoverage', { chats: 5, sessions: 3 }))).toBe(true);
 
