@@ -20,7 +20,8 @@ const {
   claimPromptContextAmongTurns,
 } = await import('../src/services/prompt-context-store.js');
 const {
-  dropTypeAheadPromptTurn, noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
+  dropTypeAheadPromptTurn, liveTypeAheadTurnIds, markTypeAheadPromptClaimed,
+  noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
 } = await import('../src/core/type-ahead-prompt-queue.js');
 
 function makeDs(turnIds: string[], activeTurnId = 'om_running') {
@@ -164,6 +165,73 @@ describe('type-ahead prompt queue lifecycle', () => {
     noteTypeAheadPromptTurn(ds, 'om_A', 'write-new');
     noteTypeAheadDelivery(ds, 'om_A', 'write-new', { channel: 'adapter-write' });
     noteTypeAheadPromptTurn(ds, 'om_A');
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
+  });
+
+  it('preserves delivery tracking when prompt context is claimed before or after type_ahead_delivered', () => {
+    const ds = makeDs([]);
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-A');
+    noteTypeAheadPromptTurn(ds, 'om_B', 'write-B');
+
+    // Ordering 1 (Claude Code common case): UserPromptSubmit claims before writeInput confirms.
+    markTypeAheadPromptClaimed(ds, 'om_A');
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_B']);
+    expect(liveTypeAheadTurnIds(ds)).toEqual(['om_B', 'om_A']);
+    noteTypeAheadDelivery(ds, 'om_A', 'write-A', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId?.get('om_A')).toEqual({ channel: 'adapter-write' });
+
+    // Ordering 2: delivery arrives first, then UserPromptSubmit claims.
+    noteTypeAheadDelivery(ds, 'om_B', 'write-B', { channel: 'adapter-write' });
+    markTypeAheadPromptClaimed(ds, 'om_B');
+    expect(ds.typeAheadPromptTurnIds).toEqual([]);
+    expect(liveTypeAheadTurnIds(ds)).toEqual(['om_A', 'om_B']);
+    expect(ds.typeAheadDeliveryByTurnId?.get('om_B')).toEqual({ channel: 'adapter-write' });
+
+    // Duplicate pre-write observation for the same physical write stays claimed and keeps receipt.
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-A');
+    expect(ds.typeAheadPromptTurnIds).toEqual([]);
+    expect(ds.typeAheadDeliveryByTurnId?.get('om_A')).toEqual({ channel: 'adapter-write' });
+
+    // Reconcile keeps claimed live turns out of unclaimed candidates while retaining receipts.
+    reconcileTypeAheadPromptTurns(ds, ['om_A', 'om_B']);
+    expect(ds.typeAheadPromptTurnIds).toEqual([]);
+    expect(liveTypeAheadTurnIds(ds)).toEqual(['om_A', 'om_B']);
+    expect(ds.typeAheadDeliveryByTurnId?.get('om_A')).toEqual({ channel: 'adapter-write' });
+
+    // Dropping or promoting retires claimed state and blocks late receipts.
+    dropTypeAheadPromptTurn(ds, 'om_A');
+    expect(liveTypeAheadTurnIds(ds)).toEqual(['om_B']);
+    noteTypeAheadDelivery(ds, 'om_A', 'write-A', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId?.has('om_A')).toBe(false);
+
+    promoteTypeAheadPromptTurn(ds, 'om_B');
+    expect(ds.typeAheadClaimedTurnIds).toBeUndefined();
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
+  });
+
+  it('resets claimed state and stale delivery on a new physical write of the same turn', () => {
+    const ds = makeDs([]);
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-1');
+    markTypeAheadPromptClaimed(ds, 'om_A');
+    noteTypeAheadDelivery(ds, 'om_A', 'write-1', { channel: 'adapter-write' });
+
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-2');
+    expect(ds.typeAheadPromptTurnIds).toEqual(['om_A']);
+    expect(ds.typeAheadClaimedTurnIds).toBeUndefined();
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+
+    // Old receipt is rejected; new receipt lands.
+    noteTypeAheadDelivery(ds, 'om_A', 'write-1', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    noteTypeAheadDelivery(ds, 'om_A', 'write-2', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId?.get('om_A')).toEqual({ channel: 'adapter-write' });
+
+    // Reconciling with an empty snapshot clears claimed state too.
+    markTypeAheadPromptClaimed(ds, 'om_A');
+    reconcileTypeAheadPromptTurns(ds, []);
+    expect(ds.typeAheadClaimedTurnIds).toBeUndefined();
     expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
     expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
   });
