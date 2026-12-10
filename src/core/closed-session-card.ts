@@ -14,7 +14,7 @@ import { sessionAnchorId, storedSessionAnchorId, type DaemonSession } from './ty
 import { resumeStartsFresh } from '../services/resume-fresh-policy.js';
 import { remoteContextRetentionSeconds } from './remote-runner-reopen.js';
 import { resolveSessionLaunchModel } from './session-model.js';
-import { probeTtadkDefaultModelFlag } from '../services/ttadk-model-catalog.js';
+import { cachedTtadkDefaultModelFlag, probeTtadkDefaultModelFlag } from '../services/ttadk-model-catalog.js';
 import { botInjectedEnv, buildSessionChildEnv } from './env-policy.js';
 import type { Locale } from '../i18n/index.js';
 import { sessionWorktreeOffer } from './session-worktree-cleanup.js';
@@ -220,6 +220,41 @@ export function buildClosedSessionCard(
   );
 }
 
+function readClosedCardProbeInput(source: DaemonSession | Session): {
+  wrapperCli: string | undefined;
+  model: string | undefined;
+  env: NodeJS.ProcessEnv;
+} {
+  const live = 'session' in source ? source : undefined;
+  const session = live?.session ?? (source as Session);
+  const larkAppId = live?.larkAppId ?? session.larkAppId;
+  if (!larkAppId) throw new Error('closed session card requires a Lark application id');
+  const botCfg = getBot(larkAppId).config;
+  const wrapperCli = session.wrapperCli
+    ?? (session.agentFrozen ? undefined : botCfg.wrapperCli);
+  const model = resolveSessionLaunchModel(live ?? { session }, botCfg);
+  const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
+  const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
+  const envPolicy = live?.initConfig?.envPolicy ?? botCfg.envPolicy;
+  const env = {
+    ...buildSessionChildEnv(process.env, envPolicy, live?.initConfig?.envUnset ?? botCfg.envUnset),
+    ...botInjectedEnv(configuredEnv, envPolicy),
+  };
+  return { wrapperCli, model, env };
+}
+
+/**
+ * Synchronous cache-only lookup of the TTADK `--default-model` decision for
+ * this closed card. Returns `false` when no probe is needed, the cached boolean
+ * when this binary was already probed, or `undefined` when an async probe is
+ * needed so latency-sensitive close preambles never introduce an `await`
+ * before synchronous identity/reaction cleanup.
+ */
+export function cachedClosedCardTtadkDefaultModelFlag(source: DaemonSession | Session): boolean | undefined {
+  const input = readClosedCardProbeInput(source);
+  return cachedTtadkDefaultModelFlag(input.wrapperCli, input.model, input.env);
+}
+
 /** Production closed-card builder. TTADK capability discovery is asynchronous;
  * keep it out of the synchronous card renderer and out of persistent sessions. */
 export async function buildClosedSessionCardAsync(
@@ -227,27 +262,9 @@ export async function buildClosedSessionCardAsync(
   locale: Locale,
   worktreeCleanupState?: ClosedCardCleanupState,
 ): Promise<string> {
-  const readProbeInput = () => {
-    const live = 'session' in source ? source : undefined;
-    const session = live?.session ?? (source as Session);
-    const larkAppId = live?.larkAppId ?? session.larkAppId;
-    if (!larkAppId) throw new Error('closed session card requires a Lark application id');
-    const botCfg = getBot(larkAppId).config;
-    const wrapperCli = session.wrapperCli
-      ?? (session.agentFrozen ? undefined : botCfg.wrapperCli);
-    const model = resolveSessionLaunchModel(live ?? { session }, botCfg);
-    const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
-    const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
-    const envPolicy = live?.initConfig?.envPolicy ?? botCfg.envPolicy;
-    const env = {
-      ...buildSessionChildEnv(process.env, envPolicy, live?.initConfig?.envUnset ?? botCfg.envUnset),
-      ...botInjectedEnv(configuredEnv, envPolicy),
-    };
-    return { wrapperCli, model, env };
-  };
-  const before = readProbeInput();
+  const before = readClosedCardProbeInput(source);
   const probed = await probeTtadkDefaultModelFlag(before.wrapperCli, before.model, before.env);
-  const after = readProbeInput();
+  const after = readClosedCardProbeInput(source);
   // A capability answer belongs only to the exact launch shape that was probed.
   // Human config edits can land while help is running; never apply a stale true
   // to a different wrapper or binary selected by a new PATH. Fallback is safe.

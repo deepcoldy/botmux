@@ -31,11 +31,12 @@ vi.mock('../src/bot-registry.js', () => ({
   })),
 }));
 vi.mock('../src/services/ttadk-model-catalog.js', () => ({
+  cachedTtadkDefaultModelFlag: vi.fn(() => undefined),
   probeTtadkDefaultModelFlag: vi.fn(async () => true),
 }));
 
-import { buildClosedSessionCard, buildClosedSessionCardAsync } from '../src/core/closed-session-card.js';
-import { probeTtadkDefaultModelFlag } from '../src/services/ttadk-model-catalog.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from '../src/core/closed-session-card.js';
+import { cachedTtadkDefaultModelFlag, probeTtadkDefaultModelFlag } from '../src/services/ttadk-model-catalog.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function makeSession(): DaemonSession {
@@ -243,6 +244,12 @@ describe('buildClosedSessionCard — frozen runtime resume identity', () => {
   it('uses the probed default-model capability for a model-less TTADK resume command', async () => {
     const ds = makeSession();
     ds.session.wrapperCli = 'ttadk codex';
+
+    vi.mocked(cachedTtadkDefaultModelFlag).mockReturnValueOnce(undefined);
+    expect(cachedClosedCardTtadkDefaultModelFlag(ds)).toBeUndefined();
+
+    vi.mocked(cachedTtadkDefaultModelFlag).mockReturnValueOnce(true);
+    expect(cachedClosedCardTtadkDefaultModelFlag(ds)).toBe(true);
 
     const content = markdown(await buildClosedSessionCardAsync(ds, 'en'));
     expect(content).toContain('ttadk codex --default-model --skip-check resume codex-thread');

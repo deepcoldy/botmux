@@ -735,7 +735,7 @@ describe('closed live card lifecycle', () => {
     config.session.dataDir = dataDir;
     sessionStore.init('app-close-card');
     vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: { cliId, larkAppId: 'app-close-card' } } as any);
-    vi.spyOn(closedCard, 'buildClosedSessionCardAsync').mockResolvedValue('closed-card');
+    vi.spyOn(closedCard, 'buildClosedSessionCard').mockReturnValue('closed-card');
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const patch = vi.spyOn(larkClient, 'updateMessage').mockImplementationOnce(() => gate as any).mockResolvedValue(undefined as any);

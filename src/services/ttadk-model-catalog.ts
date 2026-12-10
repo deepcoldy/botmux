@@ -183,6 +183,21 @@ function ttadkHelpProbeEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEn
   return out;
 }
 
+/** Synchronous cache-only read of the model-less TTADK `--default-model`
+ * decision: returns `false` when no probe is needed, the cached boolean when
+ * this binary was already probed, or `undefined` when an async probe is required. */
+export function cachedTtadkDefaultModelFlag(
+  wrapperCli: string | undefined,
+  model: string | undefined,
+  env?: NodeJS.ProcessEnv,
+): boolean | undefined {
+  if (!ttadkAcceptsModel(wrapperCli) || (model ?? '').trim()) return false;
+  const bin = wrapperCli ? parseWrapperCli(wrapperCli)[0] : undefined;
+  const probeEnv = ttadkHelpProbeEnv(env);
+  const executable = resolveTtadkExecutable(bin || 'ttadk', probeEnv);
+  return defaultModelSupportCache.get(ttadkBinaryIdentity(executable, probeEnv));
+}
+
 /** Resolve the model-less launch/resume decision without blocking the event
  * loop. Explicit models and subcommands without managed models never probe. */
 export async function probeTtadkDefaultModelFlag(
