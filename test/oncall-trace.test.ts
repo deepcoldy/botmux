@@ -2235,6 +2235,33 @@ it('#4810 R6: an outside END must not swallow an adjacent private BEGIN', () => 
   expect(legitOut).toContain('CERTIFICATE');
 });
 
+it('#4810 R7: forged glued END cannot close, arbitrary lead glue recognized, compact cookie classified', () => {
+  // A glued fake END (`XEND`/`_END`/`2END`/space-glue) is non-canonical and
+  // must not close the real block; material after it is still redacted.
+  for (const fakeEnd of ['XEND', '_END', '2END', ' END']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nSECRET-BEFORE\n-----${fakeEnd} PRIVATE KEY-----\nSECRET-AFTER\n-----END PRIVATE KEY-----`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('SECRET-BEFORE');
+    expect(out).not.toContain('SECRET-AFTER');
+  }
+  // Long alphabetic glue and punctuation glue before BEGIN are still recognized.
+  expect(scrubTraceArtifactText('-----ABCDEFGHIJKLMNOPQBEGIN PRIVATE KEY-----\nSECRET-LONG\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-LONG');
+  expect(scrubTraceArtifactText('-----!BEGIN PRIVATE KEY-----\nSECRET-BANG\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-BANG');
+
+  // Compact lowercase cookie forms are sensitive keys (raw + structured).
+  for (const key of ['requestcookie', 'httpcookie', 'setcookies', 'setcookie']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(scrubTraceArtifactText('requestcookie=abc=1; bar=HIDDEN')).not.toContain('HIDDEN');
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r7' },
+    { input: { requestcookie: 'a=1; b=secret' } },
+  );
+  expect(encoded).not.toContain('secret');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

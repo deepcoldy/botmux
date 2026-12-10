@@ -28,11 +28,11 @@ const uriAuthorityEnd = /[\s<>"`/?#]/;
 // covered too. Case-insensitive: PEM headers are uppercase by convention, but a
 // lowercased copy in a trace is still key material. All label quantifiers are
 // bounded so a long marker cannot backtrack.
-// Linear keyword scan for PEM markers. The old `-{3,}*(BEGIN|END)` pattern
-// backtracked quadratically on long dash runs (32KB ~2.3s); here the regex is
-// literal alternation with no quantifier, and dash shape is validated locally
-// by parsePemMarker. No word boundaries: `BEGIN_PRIVATE`/`BEGIN2` on the label
-// side and `-----_BEGIN`/`-----2BEGIN` on the dash side must still be found.
+// Linear keyword discovery for PEM markers (literal alternation, no quantifier
+// backtracking on dash runs). Lead dash/glue is resolved from a precomputed
+// dash-run index so arbitrary glue (`-----XEND`, `-----!BEGIN`, long letters)
+// is recognized without a capped backward scan. The cursor jumps past each
+// parsed header, so overlapping `---BEGIN` runs are consumed once.
 const pemKeywordPattern = /(BEGIN|END)/gi;
 // Cookie/Set-Cookie whole-value header. Accept ':' (HTTP header) or '='
 // (assignment/query form) and an optional backslash before the closing quote
@@ -110,6 +110,9 @@ function hasTraceSecretSegment(key: string): boolean {
   if (parts.some(part => traceSecretSegments.has(part))) return true;
   // requestSessionId / session_id / sessionIds: the adjacent session+id(s) pair.
   if (isIdListKey(key, parts)) return true;
+  // Compact cookie forms (`requestcookie`, `setcookies`, `--setcookie` group
+  // captures the bare name) must be classified, not only used for value bounds.
+  if (isCookieFamilyKey(key)) return true;
   return false;
 }
 
@@ -320,24 +323,39 @@ interface PemMarker {
   adjacentKeyword: boolean;
 }
 
-/** Parse a PEM marker whose BEGIN/END keyword match starts at kw.index.
- *  All scans are bounded to the marker header; total work across markers is
- *  linear in the input (no per-marker scan to a shared newline). */
-function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
+/** Parse a PEM marker for a linear keyword regex match. `dashRuns` is the
+ *  precomputed list of `[start,end)` runs of >=3 dashes; the nearest run on the
+ *  same line before the keyword supplies the lead dashes and any glue. The
+ *  forward label scan is cursor-consumed by the caller, so total work is linear
+ *  even for overlapping dash-keyword runs. */
+function parsePemMarker(
+  text: string,
+  kw: RegExpExecArray,
+  dashRuns: ReadonlyArray<readonly [number, number]>,
+): PemMarker | null {
   const kind = kw[1]!.toUpperCase() as 'BEGIN' | 'END';
   const kwStart = kw.index;
-  const kwEnd = kwStart + kw[0].length;
+  const kwEnd = kwStart + kind.length;
 
-  // Leading dash run. Allow horizontal whitespace and a short malformed
-  // adjacency run (`-----_BEGIN`, `-----2BEGIN`) between dashes and keyword.
-  let p = kwStart;
-  let leadGuard = 0;
-  while (p > 0 && leadGuard++ < 16 && /[\w \t]/.test(text[p - 1]!)) p--;
-  const leadEnd = p;
-  let leadStart = p;
-  while (leadStart > 0 && text[leadStart - 1] === '-') leadStart--;
+  // Nearest dash run ending at or before the keyword (binary search).
+  let lo = 0;
+  let hi = dashRuns.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (dashRuns[mid]![1] <= kwStart) lo = mid + 1;
+    else hi = mid;
+  }
+  const lead = lo > 0 ? dashRuns[lo - 1] : undefined;
+  if (!lead) return null;
+  const [leadStart, leadEnd] = lead;
+  if (kwStart - leadEnd > 0 && /[\r\n]/.test(text.slice(leadEnd, kwStart))) return null; // different line
+  const leadGlue = text.slice(leadEnd, kwStart);
   const leadDashes = leadEnd - leadStart;
   if (leadDashes < 3) return null; // prose keyword, not a marker
+  // Strict PEM has the keyword directly after the dash run. Any lead glue
+  // (`X`/`_`/`2`/`!`/letters, even a space) makes the header malformed, so a
+  // forged `-----XEND` or `----- END` cannot close a real block as canonical.
+  const leadCanonical = leadGlue.length === 0;
 
   // Label runs from after the keyword to the closing dash run. A dash run
   // directly followed by a label character is an intra-label hyphen (e.g.
@@ -381,6 +399,7 @@ function parsePemMarker(text: string, kw: RegExpExecArray): PemMarker | null {
 
   const label = labelRaw.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
   const canonical = leadDashes === 5 && closeDashes === 5
+    && leadCanonical
     && /^[A-Z0-9 ]*$/i.test(labelRaw) && tailClean;
 
   return {
@@ -404,6 +423,17 @@ function scrubPemBlocks(text: string): string {
   let last = 0;
   let activeBegin = -1;
   let activeLabel: string | null = null;
+  // One linear pass to index every >=3-dash run for O(log D) lead lookup.
+  const dashRuns: Array<[number, number]> = [];
+  for (let q = 0; q < text.length;) {
+    if (text[q] === '-') {
+      const s = q;
+      while (q < text.length && text[q] === '-') q++;
+      if (q - s >= 3) dashRuns.push([s, q]);
+    } else {
+      q++;
+    }
+  }
   pemKeywordPattern.lastIndex = 0;
 
   const failClosed = (badMarker: number): string => {
@@ -414,7 +444,7 @@ function scrubPemBlocks(text: string): string {
 
   let markerMatch: RegExpExecArray | null;
   while ((markerMatch = pemKeywordPattern.exec(text))) {
-    const marker = parsePemMarker(text, markerMatch);
+    const marker = parsePemMarker(text, markerMatch, dashRuns);
     if (!marker) continue;
     // Consume this whole header so overlapping keywords inside its label are
     // not re-parsed (that overlap made the label scan O(n^2)). A later marker
