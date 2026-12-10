@@ -109,13 +109,23 @@ export function selfDisplayName(this: WecomBridge): string | undefined {
 }
 
 /**
- * The peers a group reply of this connection may mention now, by display
- * name: the other connections of this host with a display name that is not
- * this connection's and no other connection's (an ambiguous name names
- * nobody), that accept a `mention` from this connection, and whose gateway is
- * running. Whether a peer may post in the group is the peer's to judge.
+ * The peers a group reply of this connection may mention now: the mention
+ * targets (below) whose gateway is running. A turn's instruction names these.
  */
 export function mentionablePeers(this: WecomBridge): Array<{ id: string; name: string }> {
+  return this.mentionTargets().filter(peer => this.peerOnline(peer.id));
+}
+
+/**
+ * The peers a group reply of this connection hands a mention over to, by
+ * display name: the other connections of this host with a display name that
+ * is not this connection's and no other connection's (an ambiguous name names
+ * nobody), that accept a `mention` from this connection. Running or not: a
+ * peer that is down (a restart) is asked again and the group told if it never
+ * comes back (mention-delivery.ts). Whether a peer may post in the group is
+ * the peer's to judge.
+ */
+export function mentionTargets(this: WecomBridge): Array<{ id: string; name: string }> {
   let connections: Array<{ id: string; config: { displayName?: string } }>;
   try {
     connections = readLocalWecomConnections(root(this));
@@ -136,7 +146,7 @@ export function mentionablePeers(this: WecomBridge): Array<{ id: string; name: s
     if (id === me || !name || name === own || uses.get(name) !== 1) {
       return [];
     }
-    return this.peerAccepted(id, 'mention') && this.peerOnline(id) ? [{ id, name }] : [];
+    return this.peerAccepted(id, 'mention') ? [{ id, name }] : [];
   });
 }
 
@@ -479,6 +489,9 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
       return refuseMention('denied');
     }
     const sourceName = readLocalWecomConnection(input.sourceId, root(bridge))?.displayName?.trim() || '同机机器人';
+    // The answer to a mention goes back only if this bot may hand over to the
+    // source (trust both ways, a unique display name): the turn is told so.
+    const noReturn = kind === 'mention' && !bridge.mentionTargets().some(peer => peer.id === input.sourceId);
     const current = bridge.policy();
     const header = kind === 'reply'
       ? `[同机机器人「${sourceName}」在群里回复了你对它的 @；这次协作由企业微信用户 ${input.sourceUser} 发起]`
@@ -490,7 +503,7 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
       policy: current,
       sessionId,
       selected: repository.selected,
-      relay: { sourceName, kind },
+      relay: { sourceName, kind, ...(noReturn ? { noReturn: true as const } : {}) },
     });
     bridge.state.tasks[key] = {
       message,
@@ -503,7 +516,15 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
       admissionNotice: 'none',
       proactive: true,
       workingDirectory: frozen.workingDirectory,
-      relay: { sourceId: input.sourceId, sourceName, requestId: input.requestId, chainId: mention.chainId, budget: mention.budget, kind },
+      relay: {
+        sourceId: input.sourceId,
+        sourceName,
+        requestId: input.requestId,
+        chainId: mention.chainId,
+        budget: mention.budget,
+        kind,
+        ...(noReturn ? { noReturn: true as const } : {}),
+      },
     };
     (native.peerReceipts ??= {})[input.requestId] = {
       hash,

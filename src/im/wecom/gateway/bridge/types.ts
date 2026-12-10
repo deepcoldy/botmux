@@ -160,6 +160,12 @@ export interface Task {
     budget: number;
     /** Absent: `mention` (written before replies went back). */
     kind?: WecomMentionKind;
+    /**
+     * The answer to this mention does not go back to the peer: when it was
+     * taken, this bot could not hand over to it (trust one way only, or no
+     * unique display name). Absent: it goes back.
+     */
+    noReturn?: true;
   };
   /** A handed-over task's 「正在处理…」 line was attempted (once; mention-relay.ts wecomMentionAck). */
   relayAckSent?: boolean;
@@ -194,6 +200,10 @@ export interface WecomMentionIntent {
   attempts: number;
   /** No request before this time (epoch ms) after one that failed. */
   nextAttemptAt?: number;
+  /** Set at the first request: no request after it (WECOM_MENTION_DEADLINE_MS). */
+  deadline?: number;
+  /** A request may have reached the peer without an answer coming back. */
+  uncertain?: boolean;
   /** The group was told (or need not be) why the peer did not take it. */
   noticeSent?: boolean;
 }

@@ -113,7 +113,7 @@ export function wecomTurnRequest(
     policy: WecomBridgePolicy;
     sessionId?: string;
     selected?: SelectedRepository;
-    relay?: { sourceName: string; kind?: 'mention' | 'reply' };
+    relay?: { sourceName: string; kind?: 'mention' | 'reply'; noReturn?: true };
     /** Downloaded by the gateway (gateway/media.ts): listed in the trusted task, never in the user's text. */
     attachments?: readonly WecomLocalAttachment[];
   },
@@ -132,7 +132,7 @@ export function wecomTurnRequest(
       // gateway post the turn's output.
       wecomPromptLine(wecomReplyDelivery(policy) === 'send' ? 'wecom.task.delivery_self_send' : 'wecom.task.delivery_auto'),
       wecomTurnChannelInstruction(message.chatType),
-      relay ? wecomMentionRelayLine(relay.sourceName, relay.kind) : '',
+      relay ? wecomMentionRelayLine(relay.sourceName, relay.kind, !relay.noReturn) : '',
       wecomMentionPeersLine(peers),
       attachments?.length ? `${wecomPromptLine('wecom.task.attachments')}\n${wecomAttachmentsBlock(attachments)}` : '',
       role,

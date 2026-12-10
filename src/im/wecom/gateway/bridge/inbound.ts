@@ -762,6 +762,14 @@ async function admitTask(
     await saveThenReply.call(this, ctx, '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
     return;
   }
+  // A same-host peer's mention is taken off the lane (peer.ts acceptMention):
+  // it may have become this route's task while this message waited on the
+  // repository lookup. One task per route — judged again here, as it does.
+  if (Object.values(this.state.tasks).some(task => task.route === route && !task.delivered)) {
+    if (attachments?.length) discardWecomAttachments(attachments);
+    await refuseTurn.call(this, ctx, 'busy', '当前任务仍在处理，请等待结果，或使用 /stop。');
+    return;
+  }
   if ('refusal' in repository) {
     if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, repository.refusal);

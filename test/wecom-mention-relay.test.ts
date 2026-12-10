@@ -24,12 +24,14 @@ import {
   wecomMentionReplyPrefix,
   WECOM_MENTION_BUSY_RETRY_DELAYS_MS,
   WECOM_MENTION_CHAIN_BUDGET,
+  WECOM_MENTION_DEADLINE_MS,
   WECOM_MENTION_RETRY_DELAYS_MS,
   WECOM_MENTION_TEXT_MAX,
 } from '../src/im/wecom/gateway/mention-relay.js';
 import { pruneWecomState, WECOM_DEDUPE_RETENTION_MS, WECOM_TASK_RETENTION_MS } from '../src/im/wecom/gateway/bridge/prune.js';
 import { WECOM_SILENT_TURN_CLOSE } from '../src/im/wecom/gateway/bridge/answer-delivery.js';
-import type { NativePeerRequest } from '../src/im/wecom/gateway/native-peers.js';
+import { wecomPeerControl, type NativePeerRequest } from '../src/im/wecom/gateway/native-peers.js';
+import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
 import { invalidateCustomizationCache, setPromptOverride } from '../src/services/customization-store.js';
 import { blockWecomStateWrites } from './helpers/wecom-state-writes.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
@@ -49,6 +51,11 @@ describe('which peers a reply mentions', () => {
   });
 
   // Mutation: dropping the longest-first order turns this red (the shorter name would match the prefix).
+  // Mutation: trying the names in their given order instead of the longest first turns this red.
+  it('takes the longer of two names where the shorter one is followed by a space', () => {
+    expect(findWecomMentions('@Code Bot Pro 请看', ['Code Bot', 'Code Bot Pro'])).toEqual(['Code Bot Pro']);
+  });
+
   it('prefers the longer name, and needs a space, punctuation or the end after a name', () => {
     expect(findWecomMentions('@评审机器人二号 你来', names)).toEqual(['评审机器人二号']);
     expect(findWecomMentions('@评审机器人请看', names)).toEqual([]);
@@ -111,7 +118,9 @@ interface Connection {
   file: string;
   write(native: Record<string, unknown>, allowedUsers?: string[]): void;
   policy(): WecomBridgePolicy;
-  online(): string;
+  /** Settings this bot's gateway runs with on top of its configuration file. */
+  override(extra: Partial<WecomBridgePolicy>): void;
+  online(phase?: string): string;
 }
 
 function host() {
@@ -130,24 +139,26 @@ function host() {
     };
     write({});
     const id = wecomConfigId(file);
+    let extra: Partial<WecomBridgePolicy> = {};
     return {
       id,
       name,
       file,
       write,
-      online: () => {
+      override: next => { extra = next; },
+      online: (phase = 'running') => {
         const dir = wecomBotRoot(`${key}-bot`, root);
         mkdirSync(dir, { recursive: true });
         const record = join(dir, 'runtime.json');
         writeFileSync(record, JSON.stringify({
           version: 1, configId: id, pid: process.pid, processStart: 'fixture', instanceId: 'fixture',
-          control: { port: port + 100, instanceId: 'fixture' }, connection: 'connected', phase: 'running', updatedAt: Date.now(),
+          control: { port: port + 100, instanceId: 'fixture' }, connection: 'connected', phase, updatedAt: Date.now(),
         }));
         return record;
       },
       policy: () => {
         const config = parseWecomConfig(JSON.parse(readFileSync(file, 'utf8')));
-        return { ...config.native, allowedUsers: config.allowedUsers, blockedUsers: config.blockedUsers, workingDirectory: root, disableStreamingCard: true };
+        return { ...config.native, allowedUsers: config.allowedUsers, blockedUsers: config.blockedUsers, workingDirectory: root, disableStreamingCard: true, ...extra };
       },
     };
   };
@@ -235,6 +246,8 @@ function network(count = 2) {
         if (body.operation === 'mention') {
           events.push({ bot: key, kind: 'peer', to: target.name, body });
         }
+        // As the real channel: a peer whose gateway is not running is not asked.
+        wecomPeerControl(peerId, h.root);
         const custom = channel.get(target.name);
         return custom ? custom(body) : bridges.get(target.name)!.receivePeer(body);
       },
@@ -692,6 +705,330 @@ describe('a group reply that mentions a trusted peer', () => {
     await n.tickAll(2);
     await n.bot(1).receive(groupMessage('stop-target', '/stop'));
     expect(n.tasks(1).find(t => t.relay)).toMatchObject({ stopRequested: true });
+  });
+});
+
+/** A wait the test opens; `waiting` resolves once something waits on it. */
+function gate() {
+  let open!: () => void;
+  let reached!: () => void;
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  const waiting = new Promise<void>(resolve => { reached = resolve; });
+  return { open, waiting, wait: () => { reached(); return opened; } };
+}
+
+describe('a hand-over when the peer, the trust or the conversation changes under it', () => {
+  // Mutation: dropping the per-route task check in admitTask turns this red (two tasks on one route).
+  it('refuses a person\'s message as busy when a peer\'s hand-over became the conversation\'s task while it waited', async () => {
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    // The person's own message to the peer waits on its repository lookup (it asks the other bots for their directory).
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const own = n.bot(1).receive(groupMessage('h1', '帮我看看日志'));
+    await lookup.waiting;
+    // Meanwhile the source's answer is handed over: the peer takes it off its lane.
+    await n.bot(0).tick();
+    await n.bot(0).tick();
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+    lookup.open();
+    await own;
+    const open = n.tasks(1).filter(t => !t.delivered);
+    expect(open).toHaveLength(1);
+    expect(open[0].relay).toMatchObject({ sourceName: 'source bot' });
+    expect(n.tasks(1).some(t => t.message.messageId === 'h1')).toBe(false);
+  });
+
+  // Mutation: handing over only to the peers running when the reply is read (mentionablePeers) turns this red.
+  it('hands over to a peer that was restarting when the reply named it, once it is back', async () => {
+    const n = network();
+    await n.greet(1);
+    n.connections[1].online('starting');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(2);
+    // The turn was not offered the peer that is not running; its reply is still read for it.
+    expect(n.core(0).requests[0].instruction).not.toContain(wecomMentionPeersLine(['target bot']));
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    n.connections[1].online();
+    vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[0]);
+    await n.tickAll(2);
+    expect(mentionCalls(n.events)).toHaveLength(2);
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+    expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'accepted' });
+    expect(sends(n.events, 'source bot')).toEqual([]);
+  });
+
+  // Mutation: telling every handed-over turn that its answer goes back (no noReturn in acceptMention) turns this red.
+  it('tells the peer its answer will not go back when it may not hand over to the bot that mentioned it, and heads it so', async () => {
+    const n = network();
+    // The source lets fewer people talk than the peer: the peer takes its mentions, not the other way round.
+    n.connections[0].write({}, ['alice']);
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(2);
+    expect(n.core(1).requests.at(-1)!.instruction).toContain(wecomMentionRelayLine('source bot', 'mention', false));
+    n.core(1).answer('看过了，没有问题。');
+    await n.tickAll(3);
+    // The peer says it is at work, then answers without an @ to the source; nothing goes back, and nothing is said about that.
+    const peerPosts = sends(n.events, 'target bot').map(e => e.text);
+    expect(peerPosts).toHaveLength(2);
+    expect(peerPosts[0]).toBe(wecomMentionAck('source bot'));
+    expect(peerPosts[1].startsWith(wecomMentionReplyPrefix('source bot', 'mention', false))).toBe(true);
+    expect(peerPosts[1]).toContain('看过了');
+    expect(mentionCalls(n.events).map(c => c.to)).toEqual(['target bot']);
+  });
+
+  // Mutation: dropping a reply whose source can no longer be handed over to (planMentions, `gone`) turns this red.
+  it('tells the group when the answer cannot go back because trust changed after the peer took the mention', async () => {
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(2);
+    expect(n.core(1).requests.at(-1)!.instruction).toContain(wecomMentionRelayLine('source bot'));
+    // The source now lets fewer people talk: it no longer takes the peer's hand-overs.
+    n.connections[0].write({}, ['alice']);
+    n.core(1).answer('看过了。');
+    await n.tickAll(3);
+    expect(mentionCalls(n.events).map(c => c.to)).toEqual(['target bot']);
+    expect(sends(n.events, 'target bot').map(e => e.text)).toContain(wecomMentionNotice('unavailable', ['source bot']));
+  });
+
+  // Mutation: dropping the proactive check in emitProgressFrame turns this red.
+  it('does not stream progress on a handed-over task, which has no platform callback to stream on', async () => {
+    const n = network();
+    n.connections[1].override({ disableStreamingCard: false });
+    (n.core(1).core as any).progress = vi.fn(async (_sid: string, turnId: string) => ({ turnId, workerGeneration: 1, entries: [{ kind: 'text', text: '正在读代码' }] }));
+    await n.greet(1);
+    const start = n.events.length;
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(3);
+    expect(n.tasks(1).filter(t => t.relay && !t.delivered)).toHaveLength(1);
+    expect((n.core(1).core as any).progress).toHaveBeenCalled();
+    n.core(1).answer('看过了。');
+    await n.tickAll(2);
+    expect(n.events.slice(start).filter(e => e.bot === 'target bot' && e.kind === 'reply')).toEqual([]);
+    expect(sends(n.events, 'target bot').some(e => e.text.includes('看过了'))).toBe(true);
+  });
+
+  // Mutation: telling every last failure as unavailable (no `uncertain` in relayMentions) turns this red.
+  it('says it is not known whether the peer took it when the hand-over reached it but no answer ever came back', async () => {
+    const n = network();
+    await n.greet(1);
+    n.channel.set('target bot', async body => {
+      const answer = await n.bot(1).receivePeer(body);
+      if (body.operation === 'mention') throw new Error('socket hang up');
+      return answer;
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.bot(0).tick();
+    await n.bot(0).tick();
+    for (const delay of WECOM_MENTION_RETRY_DELAYS_MS) {
+      vi.setSystemTime(Date.now() + delay);
+      await n.bot(0).tick();
+    }
+    expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+    expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'failed', reason: 'uncertain' });
+    expect(sends(n.events, 'source bot').map(e => e.text)).toEqual([wecomMentionNotice('uncertain', ['target bot'])]);
+  });
+
+  // Mutation: keeping the doubt of an unanswered attempt after the peer answered busy (relayMentions) turns this red.
+  it('once the asker answered busy, no longer doubts an earlier unanswered attempt of the reply going back', async () => {
+    const n = network();
+    await n.greet(1);
+    let calls = 0;
+    n.channel.set('source bot', async body => {
+      if (body.operation !== 'mention') return n.bot(0).receivePeer(body);
+      calls += 1;
+      if (calls === 1) throw new Error('socket hang up');
+      if (calls === 2) return { ok: false, reason: 'busy' };
+      throw new Error('wecom_peer_offline');
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    n.core(0).answer('@target bot 请看');
+    n.core(1).answer('看过了。');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(4);
+    expect(calls).toBe(1);
+    vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[0]);
+    await n.bot(1).tick();
+    expect(calls).toBe(2);
+    for (const delay of [WECOM_MENTION_BUSY_RETRY_DELAYS_MS[0], ...WECOM_MENTION_RETRY_DELAYS_MS]) {
+      vi.setSystemTime(Date.now() + delay);
+      await n.bot(1).tick();
+    }
+    expect(calls).toBe(2 + WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
+    expect(n.tasks(1).find(t => t.relay)!.mentions[0]).toMatchObject({ kind: 'reply', status: 'failed', reason: 'unavailable' });
+    expect(sends(n.events, 'target bot').map(e => e.text)).toContain(wecomMentionNotice('unavailable', ['source bot']));
+  });
+
+  // Mutation: rebuilding a handed-over turn for a new session without noReturn (tick.ts renewSession) turns this red.
+  it('keeps telling a handed-over turn its answer will not go back when its session is renewed', async () => {
+    const n = network();
+    n.connections[0].write({}, ['alice']);
+    // The person already has a session with the peer; the core has lost it by the time the hand-over runs.
+    n.core(1).answer('你好');
+    await n.bot(1).receive(groupMessage('h0', '你好'));
+    await n.tickAll(2);
+    const trigger = n.core(1).core.trigger;
+    let lost = true;
+    n.core(1).core.trigger = vi.fn(async (request: TriggerRequest) => {
+      if (lost && request.target.sessionId) {
+        lost = false;
+        throw new CoreRejectedError('session not found', 404, 'session_not_found');
+      }
+      return trigger(request);
+    });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(2);
+    expect(lost).toBe(false);
+    const renewed = n.core(1).requests.at(-1)!;
+    expect(renewed.target.sessionId).toBeUndefined();
+    expect(renewed.instruction).toContain(wecomMentionRelayLine('source bot', 'mention', false));
+  });
+
+  // Mutation: dropping the attempts cap before a request (relayMentions) turns this red (a seventh request).
+  it('after the source went down during its last attempt, does not ask again and says it is not known whether the peer took it', async () => {
+    const n = network();
+    await n.greet(1);
+    n.connections[1].online('starting');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.bot(0).tick();
+    await n.bot(0).tick();
+    for (const delay of WECOM_MENTION_RETRY_DELAYS_MS.slice(0, -1)) {
+      vi.setSystemTime(Date.now() + delay);
+      await n.bot(0).tick();
+    }
+    expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length);
+    // The peer is back; the source goes down while its last request is out.
+    n.connections[1].online();
+    const out = gate();
+    n.channel.set('target bot', async () => out.wait().then(() => ({})));
+    vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS.at(-1)!);
+    void n.bot(0).tick();
+    await out.waiting;
+    n.bot(0).halt();
+    n.channel.delete('target bot');
+    const restarted = n.restart(0);
+    vi.setSystemTime(Date.now() + 60_000);
+    await restarted.tick();
+    await restarted.tick();
+    expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
+    expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'failed', reason: 'uncertain' });
+    expect(sends(n.events, 'source bot').map(e => e.text)).toEqual([wecomMentionNotice('uncertain', ['target bot'])]);
+  });
+
+  // Mutation: dropping the deadline check in relayMentions turns this red (handed over long after the reply).
+  it('gives a hand-over up, and tells the group, when the source comes back past its deadline', async () => {
+    const n = network();
+    await n.greet(1);
+    n.connections[1].online('starting');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.bot(0).tick();
+    await n.bot(0).tick();
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    // The source is down past the deadline; meanwhile the peer is back.
+    n.bot(0).halt();
+    n.connections[1].online();
+    vi.setSystemTime(Date.now() + WECOM_MENTION_DEADLINE_MS + 1000);
+    const restarted = n.restart(0);
+    await restarted.tick();
+    await restarted.tick();
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    expect(sends(n.events, 'source bot').map(e => e.text)).toEqual([wecomMentionNotice('expired', ['target bot'])]);
+  });
+
+  // Mutation: dropping the in-progress check of a request id in acceptMention turns this red (the copy answers busy).
+  it('answers a second copy of a request still being taken as not known yet, so the source asks again', async () => {
+    const n = network();
+    await n.greet(1);
+    let captured: NativePeerRequest | undefined;
+    n.channel.set('target bot', async body => {
+      if (body.operation === 'mention') {
+        captured = body;
+        throw new Error('socket hang up');
+      }
+      return n.bot(1).receivePeer(body);
+    });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.bot(0).tick();
+    await n.bot(0).tick();
+    expect(captured).toBeDefined();
+    // The peer's taking of the first copy waits on its repository lookup.
+    const lookup = gate();
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory') await lookup.wait();
+      return n.bot(0).receivePeer(body);
+    });
+    const first = n.bot(1).receivePeer(captured!);
+    await lookup.waiting;
+    const second = n.bot(1).receivePeer(captured!);
+    lookup.open();
+    const [a, b] = await Promise.allSettled([first, second]);
+    expect(a).toEqual({ status: 'fulfilled', value: { ok: true, accepted: true } });
+    expect(b).toMatchObject({ status: 'rejected', reason: { message: 'wecom_peer_dispatch_uncertain' } });
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+  });
+
+  // Mutation: dropping the second refusal check after the repository lookup (acceptMention) turns this red (two tasks).
+  it('takes one of two bots\' hand-overs to the same conversation arriving together, and refuses the other as busy', async () => {
+    const n = network(3);
+    await n.greet(1);
+    const captured: NativePeerRequest[] = [];
+    n.channel.set('target bot', async body => {
+      if (body.operation === 'mention') {
+        captured.push(body);
+        throw new Error('socket hang up');
+      }
+      return n.bot(1).receivePeer(body);
+    });
+    n.core(0).answer('@target bot 一');
+    n.core(2).answer('@target bot 二');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.bot(2).receive(groupMessage('m2'));
+    await n.bot(0).tick();
+    await n.bot(0).tick();
+    await n.bot(2).tick();
+    await n.bot(2).tick();
+    expect(captured.map(body => body.sourceId)).toEqual([n.connections[0].id, n.connections[2].id]);
+    // Both wait on the peer's repository lookup, which asks the other two bots.
+    const lookup = gate();
+    for (const index of [0, 2]) {
+      n.channel.set(n.connections[index].name, async body => {
+        if (body.operation === 'directory') await lookup.wait();
+        return n.bot(index).receivePeer(body);
+      });
+    }
+    const answers = Promise.all(captured.map(body => n.bot(1).receivePeer(body)));
+    await lookup.waiting;
+    await new Promise(resolve => setImmediate(resolve));
+    lookup.open();
+    expect(await answers).toEqual([{ ok: true, accepted: true }, { ok: false, reason: 'busy' }]);
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
   });
 });
 

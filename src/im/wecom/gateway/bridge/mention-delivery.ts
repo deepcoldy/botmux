@@ -14,6 +14,7 @@ import {
   wecomMentionNotice,
   WECOM_MENTION_BUSY_RETRY_DELAYS_MS,
   WECOM_MENTION_CHAIN_BUDGET,
+  WECOM_MENTION_DEADLINE_MS,
   WECOM_MENTION_PEER_REASONS,
   WECOM_MENTION_RETRY_DELAYS_MS,
   WECOM_MENTION_TEXT_MAX,
@@ -39,16 +40,13 @@ export function planMentions(bridge: WecomBridge, task: Task): void {
   if (task.message.chatType !== 'group' || task.mentions) {
     return;
   }
-  const peers = bridge.mentionablePeers();
-  if (!peers.length) {
-    return;
-  }
-  const targets: Array<{ id: string; name: string; kind: WecomMentionKind }> = [];
-  if (task.relay && (task.relay.kind ?? 'mention') === 'mention') {
+  const peers = bridge.mentionTargets();
+  const targets: Array<{ id: string; name: string; kind: WecomMentionKind; gone?: true }> = [];
+  if (task.relay && (task.relay.kind ?? 'mention') === 'mention' && !task.relay.noReturn) {
+    // The turn was told its answer goes back: if the source can no longer be
+    // handed over to (trust or its name changed since), the group is told.
     const source = peers.find(peer => peer.id === task.relay!.sourceId);
-    if (source) {
-      targets.push({ ...source, kind: 'reply' });
-    }
+    targets.push(source ? { ...source, kind: 'reply' } : { id: task.relay.sourceId, name: task.relay.sourceName, kind: 'reply', gone: true });
   }
   for (const name of findWecomMentions(task.result ?? '', peers.map(peer => peer.name), bridge.selfDisplayName())) {
     const peer = peers.find(candidate => candidate.name === name)!;
@@ -61,7 +59,9 @@ export function planMentions(bridge: WecomBridge, task: Task): void {
   }
   const budget = task.relay?.budget ?? WECOM_MENTION_CHAIN_BUDGET;
   const chainId = task.relay?.chainId ?? `chain_${task.streamId.slice(0, 24)}`;
-  const shares = splitWecomMentionBudget(budget, targets.length);
+  // A reply that can no longer go back takes no share of the budget.
+  const shares = splitWecomMentionBudget(budget, targets.filter(target => !target.gone).length);
+  let live = 0;
   task.mentions = targets.map((target, index): WecomMentionIntent => {
     const base = {
       peerId: target.id,
@@ -71,8 +71,12 @@ export function planMentions(bridge: WecomBridge, task: Task): void {
       attempts: 0,
       ...(target.kind === 'reply' ? { kind: 'reply' as const } : {}),
     };
-    return index < shares.length
-      ? { ...base, budget: shares[index], status: 'pending' }
+    if (target.gone) {
+      return { ...base, budget: 0, status: 'rejected', reason: 'unavailable' };
+    }
+    const share = live++;
+    return share < shares.length
+      ? { ...base, budget: shares[share], status: 'pending' }
       : { ...base, budget: 0, status: 'rejected', reason: 'chain_limit' };
   });
 }
@@ -116,7 +120,21 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
       bridge.save();
       continue;
     }
-    // Counted before the request: a restart never sends more than the attempts allow.
+    // Every attempt is counted (and saved) before its request, so one cut short
+    // by a restart counts too: past the last, no request is sent again — and
+    // that last one may have reached the peer.
+    if (intent.attempts > WECOM_MENTION_RETRY_DELAYS_MS.length) {
+      settle(intent, 'failed', 'uncertain');
+      bridge.save();
+      continue;
+    }
+    // A hand-over the source could not make in time (it was down) is given up.
+    if (intent.deadline !== undefined && Date.now() > intent.deadline) {
+      settle(intent, 'failed', 'expired');
+      bridge.save();
+      continue;
+    }
+    intent.deadline ??= Date.now() + WECOM_MENTION_DEADLINE_MS;
     intent.attempts += 1;
     bridge.save();
     let response: Record<string, unknown> | undefined;
@@ -130,7 +148,12 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
           ...(intent.kind === 'reply' ? { kind: 'reply' as const } : {}),
         },
       });
-    } catch {
+    } catch (error) {
+      // Only a peer found not running (or not configured) was certainly not
+      // asked; a request that failed after it was sent may have been taken.
+      if (!(error instanceof Error && (error.message === 'wecom_peer_offline' || error.message === 'wecom_peer_not_found'))) {
+        intent.uncertain = true;
+      }
       response = undefined;
     }
     if (response?.ok === true && response.accepted === true) {
@@ -146,10 +169,11 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
       intent.busyWaits = (intent.busyWaits ?? 0) + 1;
       // A definite answer: the unanswered attempts start over.
       intent.attempts = 0;
+      delete intent.uncertain;
     } else if (response?.ok === false && WECOM_MENTION_PEER_REASONS.includes(response.reason as WecomMentionRejection)) {
       settle(intent, 'rejected', response.reason as WecomMentionRejection);
     } else if (intent.attempts > WECOM_MENTION_RETRY_DELAYS_MS.length) {
-      settle(intent, 'failed', 'unavailable');
+      settle(intent, 'failed', intent.uncertain ? 'uncertain' : 'unavailable');
     } else {
       intent.nextAttemptAt = Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[intent.attempts - 1];
     }

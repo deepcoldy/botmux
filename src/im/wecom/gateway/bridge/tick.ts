@@ -86,7 +86,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     envelope: task.request.envelope,
     policy,
     selected: repository.selected,
-    ...(task.relay ? { relay: { sourceName: task.relay.sourceName, kind: task.relay.kind } } : {}),
+    ...(task.relay ? { relay: { sourceName: task.relay.sourceName, kind: task.relay.kind, noReturn: task.relay.noReturn } } : {}),
     attachments: task.attachments,
   });
   task.request = turn.request;

@@ -33,6 +33,13 @@ export const WECOM_MENTION_RETRY_DELAYS_MS: readonly number[] = [2000, 4000, 800
 export const WECOM_MENTION_BUSY_RETRY_DELAYS_MS: readonly number[] = [15000, 30000, 60000, 120000, 240000];
 
 /**
+ * How long a hand-over may take from its first request: past it — the source
+ * was down in between — it is given up and the group told, rather than handed
+ * over long after the reply. Room for every wait above (about nine minutes).
+ */
+export const WECOM_MENTION_DEADLINE_MS = 15 * 60_000;
+
+/**
  * `mention`: a reply mentioned the peer. `reply`: the answer of a task a peer
  * handed over by mentioning this bot, going back to that peer. Only a
  * `mention`'s answer goes back on its own; the answer to a `reply` goes on
@@ -40,7 +47,12 @@ export const WECOM_MENTION_BUSY_RETRY_DELAYS_MS: readonly number[] = [15000, 300
  */
 export type WecomMentionKind = 'mention' | 'reply';
 
-/** Why a peer did not take a hand-over; each but `cancelled` is told in the group. */
+/**
+ * Why a peer did not take a hand-over; each but `cancelled` is told in the
+ * group. `unavailable`: no attempt reached the peer. `uncertain`: an attempt
+ * may have reached it, but no answer came back (the peer may have taken it).
+ * `expired`: the hand-over ran past WECOM_MENTION_DEADLINE_MS.
+ */
 export type WecomMentionRejection =
   | 'chain_limit'
   | 'busy'
@@ -48,6 +60,8 @@ export type WecomMentionRejection =
   | 'denied'
   | 'repository'
   | 'unavailable'
+  | 'uncertain'
+  | 'expired'
   | 'cancelled';
 
 /** The reasons a peer may answer with (the rest are decided by the source). */
@@ -120,21 +134,28 @@ export function wecomMentionPeersLine(names: readonly string[]): string {
   return names.length ? `本群可以 @ 的同机机器人：${names.join('、')}。${wecomPromptLine('wecom.task.mention_peers')}` : '';
 }
 
-/** The trusted line of a turn a peer handed over: it mentioned this bot, or replied to this bot's mention. */
-export function wecomMentionRelayLine(sourceName: string, kind: WecomMentionKind = 'mention'): string {
+/**
+ * The trusted line of a turn a peer handed over: it mentioned this bot, or
+ * replied to this bot's mention. `returns`: the answer to a mention goes back
+ * to the peer (this bot may hand over to it, judged when the mention was taken).
+ */
+export function wecomMentionRelayLine(sourceName: string, kind: WecomMentionKind = 'mention', returns = true): string {
   const head = kind === 'reply'
     ? `同机机器人「${sourceName}」回复了你之前在企业微信群里对它的 @。请在群里简短回应它（例如采纳了哪些意见、接下来怎么做），不要不回复；不需要它继续时不要再 @ 它。`
-    : `你在企业微信群里被同机机器人「${sourceName}」@ 了；你的回复会发到群里，并自动交回给「${sourceName}」。`;
+    : returns
+      ? `你在企业微信群里被同机机器人「${sourceName}」@ 了；你的回复会发到群里，并自动交回给「${sourceName}」。`
+      : `你在企业微信群里被同机机器人「${sourceName}」@ 了；你的回复会发到群里，不会交回给「${sourceName}」。`;
   return `${head}${wecomPromptLine('wecom.task.mention_relay')}`;
 }
 
 /**
  * The head of a handed-over task's answer in the group, in place of the
  * requester's. The answer to a `mention` goes back to the peer, and its head
- * says so with an @; the answer to a `reply` does not, and its head has none.
+ * says so with an @; the answer to a `reply` — or to a mention that cannot go
+ * back (`returns` false) — does not, and its head has none.
  */
-export function wecomMentionReplyPrefix(sourceName: string, kind: WecomMentionKind = 'mention'): string {
-  return kind === 'reply' ? `回应「${sourceName}」：` : `回复 @${sourceName}：`;
+export function wecomMentionReplyPrefix(sourceName: string, kind: WecomMentionKind = 'mention', returns = true): string {
+  return kind === 'reply' ? `回应「${sourceName}」：` : returns ? `回复 @${sourceName}：` : `回复「${sourceName}」：`;
 }
 
 /**
@@ -145,10 +166,10 @@ export function wecomMentionReplyPrefix(sourceName: string, kind: WecomMentionKi
  */
 export function wecomGroupAnswerHead(task: {
   message: { userId: string };
-  relay?: { sourceName: string; kind?: WecomMentionKind };
+  relay?: { sourceName: string; kind?: WecomMentionKind; noReturn?: boolean };
 }): string {
   return task.relay
-    ? wecomMentionReplyPrefix(task.relay.sourceName, task.relay.kind)
+    ? wecomMentionReplyPrefix(task.relay.sourceName, task.relay.kind, !task.relay.noReturn)
     : `用户 ${task.message.userId.slice(0, 256)} 的任务结果：`;
 }
 
@@ -173,6 +194,10 @@ export function wecomMentionNotice(reason: WecomMentionRejection, names: readonl
       return `${who}需要先在本群用 /repo 选择仓库，这次没有接手。`;
     case 'unavailable':
       return `${who}当前不可用，这次没有接手。`;
+    case 'uncertain':
+      return `没能确认${who}是否接手了这次请求：转交没有收到回应。`;
+    case 'expired':
+      return `${who}没能在规定时间内接手，这次转交已取消。`;
     case 'cancelled':
       return '';
   }

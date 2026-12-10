@@ -329,6 +329,10 @@ export class WecomBridge {
     return peer.mentionablePeers.call(this);
   }
 
+  mentionTargets(): Array<{ id: string; name: string }> {
+    return peer.mentionTargets.call(this);
+  }
+
   sendPeer(peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {
     return peer.sendPeer.call(this, peerId, body);
   }
