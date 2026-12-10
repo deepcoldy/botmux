@@ -56,6 +56,8 @@ import {
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../../src/services/antigravity-background-reply.js';
+import { antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../../src/services/antigravity-background-delivery.js';
+import { bridgePostText } from '../../src/services/bridge-fallback-gate.js';
 
 /** Untracked handler fixtures still have the daemon's empty delivery registry.
  * Resolve settlement through production functions so fixtures exercise its
@@ -123,6 +125,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
   if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
   if (key === 'isAntigravityOrdinaryProgress') return isAntigravityOrdinaryProgress;
+  if (key === 'antigravityBackgroundDeliveryPath') return antigravityBackgroundDeliveryPath;
+  if (key === 'beginAntigravityBackgroundDelivery') return beginAntigravityBackgroundDelivery;
+  if (key === 'completeAntigravityBackgroundDelivery') return completeAntigravityBackgroundDelivery;
+  if (key === 'skipAntigravityBackgroundDelivery') return skipAntigravityBackgroundDelivery;
+  if (key === 'bridgePostText') return bridgePostText;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;

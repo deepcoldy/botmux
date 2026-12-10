@@ -27,9 +27,10 @@ import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
-import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
+import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../services/antigravity-background-reply.js';
+import { antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../services/antigravity-background-delivery.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
@@ -39767,7 +39768,22 @@ function setupWorkerHandlers(
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+        const backgroundPath = backgroundProgress
+          ? antigravityBackgroundDeliveryPath(config.session.dataDir, ds.session.sessionId) : undefined;
+        const backgroundIdentity = {
+          turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+          chatId: ds.chatId, rootMessageId: ds.session.rootMessageId,
+          text: bridgePostText(msg.answer, ds.adoptedFrom != null),
+        };
+        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          if (backgroundProgress) skipAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid);
+          if (backgroundProgress && !worker.killed) worker.send({
+            type: 'absorbed_reply_skipped', turnId: msg.turnId,
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            replyUuid: msg.replyUuid,
+          });
+          break;
+        }
         if (!msg.answer.trim()) break;
         // Said only in a thinking summary, the answer is thinking content: a
         // bot or chat with the thinking display off does not get it.
@@ -39809,7 +39825,9 @@ function setupWorkerHandlers(
         const replyTarget = isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
-        const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, msg.replyUuid);
+        const backgroundReceipt = backgroundProgress
+          ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid) : undefined;
+        const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, backgroundReceipt?.replyUuid ?? msg.replyUuid);
         if (msg.progress && !backgroundProgress) {
           // Progress is best effort: the turn's final does not wait for it,
           // nor does a graceful shutdown. A newer progress or the exact turn
@@ -39849,6 +39867,7 @@ function setupWorkerHandlers(
         try {
           const result = await deliverWithRetry(
             async () => {
+              if (backgroundReceipt?.status === 'delivered') return backgroundReceipt.messageId!;
               const messageId = await scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
               // 后台等待正文可能是用户最终需要的完整报告。新输入会结束旧轮次，
               // 因此卡片截断时必须同时交付全文，且两者均送达后才确认。
@@ -39858,10 +39877,11 @@ function setupWorkerHandlers(
                 backgroundReplyFile.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: backgroundReplyFile.bytes });
                 if (!ownsLifecycleMutation()) throw new Error('Background reply owner changed');
                 await scopedReply(JSON.stringify({ file_key: backgroundReplyFile.key }), 'file', msg.turnId, {
-                  uuid: absorbedReplyUuid(ds.session.sessionId, msg.turnId, `${msg.replyUuid}:file`),
+                  uuid: absorbedReplyUuid(ds.session.sessionId, msg.turnId, `${backgroundReceipt?.replyUuid ?? msg.replyUuid}:file`),
                   ...(replyTarget ? { replyTarget } : {}),
                 });
               }
+              if (backgroundProgress) completeAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, messageId);
               return messageId;
             },
             ownsLifecycleMutation,

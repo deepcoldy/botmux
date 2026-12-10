@@ -1,11 +1,13 @@
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { WorkerToDaemon } from '../types.js';
 import { bridgeGateInputForTurn, bridgePostText, shouldSuppressBridgeEmit, type BridgeSendMarker } from './bridge-fallback-gate.js';
+import { readAntigravityBackgroundDelivery } from './antigravity-background-delivery.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 
 /** 展示普通进度或后台等待正文；是否完成仍由原有终态证据决定。 */
 export class AntigravityBackgroundReplyPreview {
+  constructor(private readonly deliveryJournal?: () => string | undefined) {}
   private ownerKey: string | undefined;
   private seen = new Set<string>();
   /** In-flight (unacknowledged) deliveries by uuid, with last send timestamp
@@ -35,6 +37,13 @@ export class AntigravityBackgroundReplyPreview {
       replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number } = {},
   ): BackgroundReply | undefined {
     if (owner.isLocal) return;
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
+      ...owner, ...delivery, text: bridgePostText(candidate.text, delivery.adoptMode === true),
+    });
+    if (receipt && receipt.status !== 'pending') return;
+    // A rebind may change the transcript UUID. An unconfirmed POST must retry
+    // the original provider key instead of creating a second visible card.
+    if (receipt) candidate = { ...candidate, uuid: receipt.replyUuid };
     const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
     if (key !== this.ownerKey) {
       this.ownerKey = key;
@@ -119,6 +128,30 @@ export class AntigravityBackgroundReplyPreview {
     }
   }
 
+  skip(turnId: string, dispatchAttempt: number | undefined, uuid: string): void {
+    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
+    this.pending.delete(uuid);
+    this.seen.add(uuid);
+  }
+
+  /** A quiet-final must not race an unacknowledged preview of the same body.
+   * Keep retrying that delivery until its receipt arrives; only then may the
+   * terminal path settle the turn and suppress its duplicate final. */
+  hasUnacknowledgedText(
+    owner: { turnId: string; dispatchAttempt?: number },
+    text: string,
+    adoptMode = false,
+    scope: { chatId?: string; rootMessageId?: string } = {},
+  ): boolean {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
+      ...owner, ...scope, text: bridgePostText(text, adoptMode),
+    });
+    if (receipt) return receipt.status === 'pending';
+    if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
+    const visible = bridgePostText(text, adoptMode);
+    return [...this.pending.values()].some(entry => entry.text === visible);
+  }
+
   /**
    * Whether the exact visible text was already delivered as an acknowledged
    * background preview for this same turn attempt (within the ack TTL). The
@@ -132,7 +165,10 @@ export class AntigravityBackgroundReplyPreview {
     owner: { turnId: string; dispatchAttempt?: number },
     text: string,
     now: number = Date.now(),
+    scope: { chatId?: string; rootMessageId?: string } = {},
   ): boolean {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), { ...owner, ...scope, text });
+    if (receipt) return receipt.status === 'delivered';
     if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
     return this.acknowledgedTextHas(text, now);
   }
