@@ -3938,6 +3938,43 @@ it('#4810 R42: escaped JSON keys, END tails, BEGIN glue/nesting, prose barriers,
   expect(outIf).toContain('PUBLIC-IFCALL-R42');
 });
 
+it('#4810 R43: double-layer weird keys kept, END structural chars are content, strict BEGIN prefix', () => {
+  // review 6288829241.
+  // 1: double-serialized escaped quote / apostrophe sibling keys survive (field
+  // retained, outer+inner JSON parse).
+  const dblEscQ = JSON.stringify(JSON.stringify({ sessionId: 123, 'api"key': 'SECRET-DQ-R43' }));
+  const outDq = scrubTraceArtifactText(dblEscQ);
+  expect(outDq).not.toContain('SECRET-DQ-R43');
+  expect(outDq).toContain('api');
+  expect(() => { const outer = JSON.parse(outDq) as string; JSON.parse(outer); }).not.toThrow();
+
+  const dblApos = JSON.stringify(JSON.stringify({ sessionId: 123, "api'key": 'SECRET-DA-R43' }));
+  const outDa = scrubTraceArtifactText(dblApos);
+  expect(outDa).not.toContain('SECRET-DA-R43');
+  expect(outDa).toContain('api');
+  expect(() => { const outer = JSON.parse(outDa) as string; JSON.parse(outer); }).not.toThrow();
+
+  // 2: `, } ]` directly after the END run are still string content, not outer
+  // structural punctuation; the tail secret must be sealed.
+  for (const [tail, tag] of [[',LEAK-C-R43', 'C'], ['}LEAK-B-R43', 'B'], [']LEAK-K-R43', 'K']] as const) {
+    const t = JSON.stringify({ pem: `-----BEGIN PRIVATE KEY-----\nS-R43\n-----END PRIVATE KEY-----${tail}` });
+    expect(scrubTraceArtifactText(t)).not.toContain(`LEAK-${tag}-R43`);
+  }
+  // Canonical END + real closing quote still preserves the sibling.
+  const canon = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nS-R43\n-----END PRIVATE KEY-----', after: 'PUB-R43' });
+  expect(scrubTraceArtifactText(canon)).toContain('PUB-R43');
+
+  // 3: space / dot / slash immediately before the lead dash run are not a
+  // canonical line/string start -> fail closed.
+  for (const [pre, tag] of [[' ', 'SP'], ['X.', 'DT'], ['/', 'SL']] as const) {
+    const t = JSON.stringify({ pem: `${pre}-----BEGIN PRIVATE KEY-----\nIN-R43\n-----END PRIVATE KEY-----\nLEAK-${tag}-R43` });
+    expect(scrubTraceArtifactText(t)).not.toContain(`LEAK-${tag}-R43`);
+  }
+  // Canonical start (right after the opening quote) settles and keeps sibling.
+  const canonBegin = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nIN-R43\n-----END PRIVATE KEY-----', after: 'PUBB-R43' });
+  expect(scrubTraceArtifactText(canonBegin)).toContain('PUBB-R43');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

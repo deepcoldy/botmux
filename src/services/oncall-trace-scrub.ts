@@ -452,30 +452,29 @@ const RAW_ASSIGN_SHAPE_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=/;
 const RAW_QUOTED_ASSIGN_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/;
 
 /** Whether `head` (text just after a comma) starts with a JSON object key
- *  followed by `:`. Quoted keys are scanned with a real quote-pair state so an
- *  escaped quote (`"api\"key"`) and the other quote type (`"api'key"`) are
- *  handled; keys may contain spaces/punctuation. A leading backslash marks a
- *  serialization layer (`\"key\":`), for which the permissive legacy match
- *  covers the common simple-key case (deeper escaping stays a follow-up). */
+ *  followed by `:`. Quoted keys are scanned to the closing quote; the first
+ *  quote whose next non-space char is `:` is the key terminator, which is
+ *  correct across serialization layers (`"api\"key":`, `\"api\\\"key\":`)
+ *  because inner/escaped quotes are followed by key content rather than `:`.
+ *  Keys may contain spaces/punctuation and the other quote type. A bare
+ *  identifier is also accepted. */
 function jsonKeyIntroducesColon(head: string): boolean {
   let i = 0;
   while (i < head.length && /\s/.test(head[i]!)) i++;
-  if (head[i] === '\\') {
-    return /^\\?["'][^"']*?\\?["']\s*:|^\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*:/.test(head.slice(i));
-  }
+  // One optional serialization backslash before the opening quote.
+  if (head[i] === '\\') i++;
   const q = head[i];
   if (q === '"' || q === "'") {
     i++;
     while (i < head.length) {
-      const ch = head[i]!;
-      if (ch === '\\') { i += 2; continue; } // escaped pair; inner quote is not the close
-      if (ch === q) break;
+      if (head[i] === q) {
+        let j = i + 1;
+        while (j < head.length && /\s/.test(head[j]!)) j++;
+        if (head[j] === ':') return true;
+      }
       i++;
     }
-    if (i >= head.length || head[i] !== q) return false;
-    i++;
-    while (i < head.length && /\s/.test(head[i]!)) i++;
-    return head[i] === ':';
+    return false;
   }
   const ident = /^[A-Za-z_][\w.\-]*/.exec(head.slice(i));
   if (!ident) return false;
@@ -1757,6 +1756,19 @@ function isEscapedBreakLetter(text: string, idx: number): boolean {
   return idx > 0 && text[idx - 1] === '\\' && (text[idx] === 'n' || text[idx] === 'r');
 }
 
+/** Whether the lead dash run of an escaped BEGIN sits at a canonical line/string
+ *  start: start of text, the enclosing JSON quote, or right after a serialized
+ *  line-break escape. A leading space, `.`, `/` or alnum glue (` `, `X.`, `/`,
+ *  `X`) is not a canonical start and must fail closed rather than settle the
+ *  pre-pass (review 6288829241 P3). */
+function escapedBeginPrefixCanonical(text: string, start: number): boolean {
+  const p = start - 1;
+  if (p < 0) return true;
+  const ch = text[p]!;
+  if (ch === '"' || ch === "'") return true; // enclosing string opener
+  return isEscapedBreakLetter(text, p); // after \n / \r escape
+}
+
 /** Whether a keyword starting at `start` has a token boundary immediately before
  *  it: start-of-text / non-identifier char, or the trailing letter of a
  *  serialized `\n`/`\r` escape. */
@@ -1805,21 +1817,25 @@ function regionHasBareDeclaration(text: string, from: number, to: number): boole
  *  structural punctuation after the dashes is a legal boundary. */
 function escapedEndIsCanonical(text: string, mm: RegExpExecArray): boolean {
   if (mm.index > 0 && text[mm.index - 1] === '-') return false; // longer lead dash run
-  const end = mm.index + mm[0]!.length;
-  // Inspect the full region after the closing run, not just one char. Only
-  // horizontal whitespace followed by a legal boundary is allowed; any token
-  // content (`!LEAK`, `_LEAK`, `.LEAK`, ` LEAK`) makes the END malformed and
-  // must not settle the pre-pass (review 6288402862 P2).
-  let j = end;
-  while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++;
-  if (j >= text.length) return true;
-  const c = text[j]!;
-  if (c === '\\') {
-    // Escaped line break / quote / backslash (serialized JSON layer).
-    const nxt = text[j + 1];
-    return nxt === 'n' || nxt === 'r' || nxt === '"' || nxt === "'" || nxt === '\\';
+  let j = mm.index + mm[0]!.length;
+  const n = text.length;
+  // Walk the tail after the closing run. Only horizontal whitespace, trailing
+  // escaped line breaks and the matching string-close quote are legal. A bare
+  // structural char (` , } ]`) or token punctuation before that quote is still
+  // string CONTENT and must fail closed (review 6288829241 P2).
+  while (j < n) {
+    const c = text[j]!;
+    if (c === ' ' || c === '\t') { j++; continue; }
+    if (c === '\\') {
+      const nx = text[j + 1];
+      if (nx === 'n' || nx === 'r') { j += 2; continue; } // trailing escaped newline
+      if (nx === '"' || nx === "'" || nx === '\\') return true; // layer-escaped close quote
+      return false;
+    }
+    if (c === '"' || c === "'") return true; // enclosing JSON string close
+    return false;
   }
-  return c === '"' || c === "'" || c === ',' || c === ']' || c === '}';
+  return true; // end of text
 }
 
 /** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
@@ -1855,10 +1871,11 @@ function scrubEscapedPemBlocks(text: string): string {
     while (p < text.length && text[p] === '\\') { bs++; p++; }
     // Must be an escaped line break (one-or-more backslashes + n/r).
     if (bs === 0 || (text[p] !== 'n' && text[p] !== 'r')) continue;
-    // Reject an alnum glue prefix directly on the lead dash run (`X-----BEGIN`):
-    // the marker is malformed and the main state machine fail-closes, whereas
-    // settling here would release the post-END tail (review 6288448435 P3A).
-    if (!keywordHasBoundaryBefore(text, bStart)) break;
+    // Require a canonical BEGIN prefix (line/string start or escaped newline);
+    // a space, `.`, `/` or alnum glue (` X-----BEGIN`, `X.-----BEGIN`) makes
+    // the marker malformed and the main state machine fail-closes, whereas
+    // settling here would release the post-END tail (review 6288829241 P3).
+    if (!escapedBeginPrefixCanonical(text, bStart)) break;
     // Exact case-insensitive normalized label stack (review 6287557178): an END
     // must match the stack top, not merely contain PRIVATE/PGP, so
     // PRIVATE→RSA / RSA→EC / PGP-BLOCK→PRIVATE / NOTPRIVATE mismatches cannot
@@ -1875,8 +1892,13 @@ function scrubEscapedPemBlocks(text: string): string {
       if (kind === 'BEGIN') { stack.push(label); continue; }
       const top = stack.pop();
       if (top === undefined || label !== top) break; // underflow / label mismatch
-      if (!escapedEndIsCanonical(text, mm)) break; // malformed tail/dashes -> fail closed
-      if (stack.length === 0) { closeEnd = markerEnd; proven = true; break; }
+      if (stack.length === 0) {
+        // Only the OUTERMOST close needs the canonical tail check: an
+        // intermediate nested END may legitimately be followed by outer body
+        // across an escaped newline (review R37 nested-closed regression).
+        if (!escapedEndIsCanonical(text, mm)) break; // malformed tail/dashes -> fail closed
+        closeEnd = markerEnd; proven = true; break;
+      }
       // Matched a nested block; the outer label is still on the stack.
     }
     // A bare (non-dash-led) nested declaration makes the close ambiguous; do
