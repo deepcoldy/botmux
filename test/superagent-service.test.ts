@@ -29,7 +29,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
 
   const sentTexts: Array<{ chatId: string; text: string; messageId: string }> = [];
   const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
-  const repliedTexts: Array<{ targetMessageId: string; text: string; messageId: string }> = [];
+  const repliedTexts: Array<{ targetMessageId: string; text: string; replyInThread?: boolean; messageId: string }> = [];
   const localWorkerTurns: Array<{ chatId: string; threadRootId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string }> = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
@@ -80,9 +80,9 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       });
       return { chatId };
     },
-    replyText: async (targetMessageId, text) => {
+    replyText: async (targetMessageId, text, replyInThread) => {
       const messageId = `om_reply_${msgSeq++}`;
-      repliedTexts.push({ targetMessageId, text, messageId });
+      repliedTexts.push({ targetMessageId, text, replyInThread, messageId });
       return messageId;
     },
     deliverLocalWorkerTurn: async (input) => {
@@ -761,7 +761,7 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       expect((routed.ticket as { originChatId: string }).originChatId).toBe('oc_ext_biz');
       expect(h.sentCards[h.sentCards.length - 1].chatId).toBe('oc_ext_biz');
 
-      // 4. 在外部群 oc_ext_biz 直接引用该回执卡 → Fast Path 0 成本直通到 T-1
+      // 4. 在外部群 oc_ext_biz 直接引用该回执卡 → Fast Path 0 成本直通到 T-1，并在子话题镜像留痕
       const receiptId = String(routed.receiptMessageId);
       const extQuotePt = await h.service.tryHandleInbound({
         routerAppId: 'cli_router',
@@ -771,9 +771,28 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         parentId: receiptId,
         text: '顺便看下延迟 P99',
         senderOpenId: 'ou_owner',
+        senderName: 'Owner',
         isSlashCommand: false,
       });
       expect(extQuotePt.handled && extQuotePt.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.repliedTexts.some(r =>
+        r.targetMessageId === String(routed.threadRoot)
+        && r.replyInThread === true
+        && r.text.includes('主入口直通 · T-1')
+        && r.text.includes('顺便看下延迟 P99'),
+      )).toBe(true);
+
+      // 4b. Router 追投 route --ticket → 同样在子话题镜像留痕
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '补充：同时对比一下昨日基线' },
+        { sessionId: 'sess_home', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      expect(h.repliedTexts.some(r =>
+        r.targetMessageId === String(routed.threadRoot)
+        && r.replyInThread === true
+        && r.text.includes('Router 追投 · T-1')
+        && r.text.includes('对比一下昨日基线'),
+      )).toBe(true);
 
       // 5. Worker Handback → 唤醒的依然是统一主会话 oc_dm_user（而不是在 oc_ext_biz 新起会话）
       await h.service.handleCli(

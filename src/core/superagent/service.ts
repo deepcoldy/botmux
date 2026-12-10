@@ -237,6 +237,32 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
   }
 
+  /** 将来自主入口的直通/追投消息镜像留痕到对应飞书子话题（无 @ 不会重入触发 Worker）。 */
+  async function mirrorToWorkerSubThread(
+    ticket: SuperAgentTicket,
+    input: {
+      label: string;
+      body: string;
+      senderName?: string;
+      skipIfSameChatAndRoot?: { chatId: string; rootId?: string };
+    },
+  ): Promise<void> {
+    if (!ticket.workerThreadRoot) return;
+    if (
+      input.skipIfSameChatAndRoot
+      && ticket.workerChatId === input.skipIfSameChatAndRoot.chatId
+      && ticket.workerThreadRoot === input.skipIfSameChatAndRoot.rootId
+    ) {
+      return;
+    }
+    const preview = truncateField(input.body, 800);
+    if (!preview) return;
+    const who = input.senderName ? `（${input.senderName}）` : '';
+    await deps
+      .replyText(ticket.workerThreadRoot, `↪ [${input.label} · ${ticket.ticketId}]${who}\n${preview}`, true)
+      .catch(err => log('warn', `mirror to sub-thread ${ticket.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
   function getStore(): SuperAgentStore {
     if (!store) {
       store = new SuperAgentStore(superAgentDbPath(deps.dataDir));
@@ -506,6 +532,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       && deliveredTickets[0].workerChatId === message.chatId
       && deliveredTickets[0].workerThreadRoot === message.rootId,
     );
+    if (!typedDirectlyInsideSubThread) {
+      for (const t of deliveredTickets) {
+        await mirrorToWorkerSubThread(t, {
+          label: '主入口直通',
+          body: decision.strippedText,
+          senderName: message.senderName,
+          skipIfSameChatAndRoot: { chatId: message.chatId, rootId: message.rootId },
+        });
+      }
+    }
+
     if (isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner }) && !typedDirectlyInsideSubThread) {
       const ticketLabel = deliveredTickets.map(t => `${t.ticketId}（${t.title}）`).join('、');
       const partialNote = errors.length > 0 ? `\n⚠️ 部分投递失败：${errors.join('；')}` : '';
@@ -646,7 +683,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
 
       // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
-      const seedText = `🧵 [Super-Agent 子任务] ${title}\n来源入口：${effectiveOriginChatId}`;
+      const briefPreview = truncateField(brief, 300);
+      const seedText = [
+        `🧵 [Super-Agent 子任务] ${title}`,
+        ...(briefPreview ? [briefPreview] : []),
+        `来源入口：${effectiveOriginChatId}`,
+      ].join('\n');
       const threadRoot = await deps.sendText(workerChatId, seedText);
       const workerThreadId = await tryResolveThreadId(threadRoot);
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg'; chatId: string; refId: string }> = [
@@ -798,6 +840,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       lastRoutedAt: now(),
       now: now(),
     })!;
+
+    await mirrorToWorkerSubThread(updated, {
+      label: 'Router 追投',
+      body: message,
+    });
 
     let receiptMessageId: string | undefined;
     try {
