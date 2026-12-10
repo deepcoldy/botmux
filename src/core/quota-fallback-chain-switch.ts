@@ -261,12 +261,15 @@ const SWITCHED_SESSION_FIELDS = [
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];
 
+type ActiveQuotaFallbackSwitch = NonNullable<DaemonSession['quotaFallbackChainSwitch']>;
+
 async function runSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger, plan: PlannedSwitch, locale: Locale,
-  progress: { committed: boolean }): Promise<SwitchOutcome> {
+  activeSwitch: ActiveQuotaFallbackSwitch): Promise<SwitchOutcome> {
   const gate = await tryWithBotTurnMutation(ds.larkAppId, MUTATION_ACQUIRE_TIMEOUT_MS, async (): Promise<SwitchOutcome> => {
     const registered = (): boolean => findActiveBySessionId(ds.session.sessionId) === ds && ds.session.status === 'active';
     const owned = (): boolean => registered() && ds.worker === trigger.worker
-      && ds.lastCliInputTurnId === plan.sourceTurnId && !hasNewerInput(ds);
+      && ds.lastCliInputTurnId === plan.sourceTurnId && !hasNewerInput(ds)
+      && !activeSwitch.cancelled;
     if (!owned()) return 'declined';
 
     const { sourceTurnId, userPrompt, caller } = plan;
@@ -357,7 +360,7 @@ async function runSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger, 
 
     // A held refusal turn is settled while its worker still owns the session:
     // from here on the continuation is its answer.
-    progress.committed = true;
+    activeSwitch.committed = true;
     if (trigger.settleRefusedTurn) {
       try {
         await trigger.settleRefusedTurn('switched');
@@ -588,21 +591,29 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
       return true;
     }
   }
-  ds.quotaFallbackChainRetries = undefined;
-  ds.quotaFallbackChainSwitching = true;
-  ds.quotaFallbackChainSwitchFallThrough = trigger.fallThrough;
+  const activeSwitch: ActiveQuotaFallbackSwitch = {
+    sourceTurnId: plan.sourceTurnId,
+    worker: trigger.worker,
+    cancelled: false,
+    committed: false,
+  };
   const refusal = trigger.kind === 'refusal';
+  ds.quotaFallbackChainRetries = undefined;
+  ds.quotaFallbackChainSwitch = activeSwitch;
+  ds.quotaFallbackChainSwitching = true;
+  ds.quotaFallbackChainSwitchFallThrough = refusal ? undefined : trigger.fallThrough;
   logger.info(`${tagged}: ${plan.from} -> ${plan.to} (step ${plan.next.step}, kind=${trigger.kind}, freshCli=${plan.freshCli})`
     + (refusal ? ' after an API safety refusal' : ''));
-  const switchProgress = { committed: false };
   const settle = (outcome: SwitchOutcome): void => {
-    logger.info(`${tagged}: switch to ${plan.to} ${outcome}`);
-    if (refusal && !switchProgress.committed) {
+    logger.info(`${tagged}: switch to ${plan.to} ${outcome}${activeSwitch.cancelled ? ' (cancelled by stop)' : ''}`);
+    if (refusal && !activeSwitch.committed) {
       // Declined before the point of no return: the held turn fails exactly
-      // as it would have without the chain.
+      // as it would have without the chain. Also settle any overlapping quota
+      // episode absorbed while this switch held the in-flight latch.
       void trigger.settleRefusedTurn?.('failed').catch(error => {
         logger.warn(`${tagged}: refused turn not settled: ${error instanceof Error ? error.message : String(error)}`);
       });
+      ds.quotaFallbackChainSwitchFallThrough?.();
       return;
     }
     if (outcome === 'switched') {
@@ -624,14 +635,17 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
       reply(owner ? `<at id=${owner}></at> ${body}` : body);
     }
   };
-  void runSwitch(ds, trigger, plan, locale, switchProgress)
+  void runSwitch(ds, trigger, plan, locale, activeSwitch)
     .then(settle, error => {
       logger.error(`${tagged}: switch to ${plan.to} threw: ${error instanceof Error ? error.message : String(error)}`);
       settle('declined');
     })
     .finally(() => {
-      ds.quotaFallbackChainSwitching = false;
-      ds.quotaFallbackChainSwitchFallThrough = undefined;
+      if (ds.quotaFallbackChainSwitch === activeSwitch) {
+        ds.quotaFallbackChainSwitch = undefined;
+        ds.quotaFallbackChainSwitching = false;
+        ds.quotaFallbackChainSwitchFallThrough = undefined;
+      }
     });
   return true;
 }
