@@ -181,4 +181,14 @@ describe('mcode ACP questionnaire bridge', () => {
     }, controller.signal, abortedAsk)).rejects.toThrow();
     expect(abortedAsk).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['http wrapper', new Error('ask broker HTTP 503: upstream said ask not answered (timedOut)')],
+    ['delivery wrapper', new Error('Confirmation card could not be delivered: feishu detail ask not answered (cancelled: x)')],
+  ])('does not fold a wrapped transport/delivery error into cancellation (%s)', async (_name, wrapped) => {
+    const ask = vi.fn().mockRejectedValue(wrapped);
+    await expect(bridgeMinimaxPermission(context, {
+      options: [{ optionId: 'allow', name: 'Allow' }, { optionId: 'deny', name: 'Deny' }],
+    }, signal(), ask)).rejects.toBe(wrapped);
+  });
 });

@@ -7,7 +7,11 @@ const unsupported = () => new Error('mcode ACP 表单包含不支持或不完整
 
 function isAskCancellationError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return /ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i.test(error.message);
+  // Anchor to the exact message prefix produced by codexUserInputAnswer.
+  // Transport/delivery errors wrap remote body/detail text (e.g.
+  // "ask broker HTTP 503: …" or "Confirmation card could not be delivered: …")
+  // which must stay propagated even if the remote text contains this phrase.
+  return /^ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i.test(error.message);
 }
 
 /** Accept the native questionnaire's bounded schema subset. Preserve native
