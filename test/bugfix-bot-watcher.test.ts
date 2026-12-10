@@ -769,6 +769,18 @@ describe('bugfix-bot watcher with automatic remediation', () => {
     expect(h.dispatched[0]!.remediation).toMatchObject({ url: 'https://example.test/pr/7' });
   });
 
+  it('honours the configured codeFix.maxPerDay cap instead of the constructor default', async () => {
+    const h = autoHarness({ config: { autoRemediation: { codeFix: { enabled: true, repoDir: '/repo', agentCommand: ['agent'], maxPerDay: 0 } } } });
+    await h.watcher.tick();
+    h.feed('[2026-12-10T09:00:01.000Z] [ERROR] Unhandled promise rejection in daemon: TypeError: x is undefined', '    at parse (dist/services/a.js:10:5)');
+    await h.watcher.tick();
+    await h.watcher.tick();
+    expect(h.codeFixes).toHaveLength(0);
+    expect(h.dispatched).toHaveLength(1);
+    expect(h.dispatched[0]!.remediation).toMatchObject({ action: 'code_fix', outcome: 'needs_human' });
+    expect(h.dispatched[0]!.remediation!.detail).toContain('0 次');
+  });
+
   it('asks a human, with a next step, only for the uncertain classes', async () => {
     const h = autoHarness();
     await h.watcher.tick();

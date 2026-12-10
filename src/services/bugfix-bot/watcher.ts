@@ -423,6 +423,13 @@ export class BugfixWatcher {
   }
 
   private selectDispatches(now: number, config: BugfixBotGlobalConfig): void {
+    // The daily code-fix cap is operator-configurable and re-read every tick;
+    // keep the long-lived remediator's limit in sync instead of freezing the
+    // constructor default (otherwise `autofix enable --max-per-day` is a no-op).
+    const maxPerDay = config.autoRemediation?.codeFix?.maxPerDay;
+    if (typeof maxPerDay === 'number' && Number.isInteger(maxPerDay) && maxPerDay >= 0) {
+      this.remediator?.updateLimits({ maxCodeFixesPerDay: maxPerDay });
+    }
     for (const record of Object.values(this.state.signatures)) {
       if (record.pendingIncidentId || record.windowCount === 0) continue;
       const cooldown = this.t.categoryCooldownMs[record.category]

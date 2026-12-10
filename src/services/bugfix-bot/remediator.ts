@@ -74,9 +74,15 @@ export class Remediator {
 
   constructor(
     private readonly deps: RemediatorDeps,
-    private readonly limits: RemediatorLimits,
+    private limits: RemediatorLimits,
     private readonly signal: AbortSignal,
   ) {}
+
+  /** Apply operator-configurable limits that may change between ticks
+   *  (e.g. codeFix.maxPerDay via `bugfix-bot autofix enable`). */
+  updateLimits(partial: Partial<RemediatorLimits>): void {
+    this.limits = { ...this.limits, ...partial };
+  }
 
   /** A task left `running` by a previous supervisor process can never finish:
    *  report it to a human instead of silently dropping it. */
