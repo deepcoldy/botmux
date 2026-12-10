@@ -27,43 +27,50 @@ const CLOSING_TO_OPENING = new Map([
   ['}', '{'],
 ]);
 
-function occurrences(value: string, needle: string): number {
-  let count = 0;
-  for (const char of value) {
-    if (char === needle) count += 1;
-  }
-  return count;
-}
+const BRACKET_CHARS = new Set(['(', ')', '[', ']', '{', '}']);
 
 function trimExternalUrlSuffix(candidate: string): string {
-  let value = candidate;
-  while (value) {
-    const last = value.at(-1)!;
+  // Count the three bracket pairs once. The balance test is O(1) per removed
+  // char and the result is sliced once at the end; recomputing the counts over
+  // the whole shrinking string per trim was quadratic on a long run of
+  // unmatched closing brackets (review #5027 P2).
+  const counts: Record<string, number> = {};
+  for (const char of candidate) {
+    if (BRACKET_CHARS.has(char)) counts[char] = (counts[char] ?? 0) + 1;
+  }
+  let end = candidate.length;
+  while (end > 0) {
+    const last = candidate[end - 1]!;
     // 强调标记（** / __）贴在右括号或尾随标点之外时属于 Markdown 语法，
     // 先剥掉这层标记再走括号配对；标记前是普通字符（如 ?wild=**）时保留。
     if (last === '*' || last === '_') {
-      let runStart = value.length - 1;
-      while (runStart > 0 && (value[runStart - 1] === '*' || value[runStart - 1] === '_')) runStart -= 1;
-      const beforeRun = value[runStart - 1];
+      let runStart = end - 1;
+      while (runStart > 0 && (candidate[runStart - 1] === '*' || candidate[runStart - 1] === '_')) runStart -= 1;
+      const beforeRun = candidate[runStart - 1];
       if (beforeRun !== undefined
         && (CLOSING_TO_OPENING.has(beforeRun) || TRAILING_EXTERNAL_PUNCTUATION_RE.test(beforeRun))) {
-        value = value.slice(0, runStart);
+        end = runStart;
         continue;
       }
       break;
     }
     const opening = CLOSING_TO_OPENING.get(last);
-    if (opening && occurrences(value, last) > occurrences(value, opening)) {
-      value = value.slice(0, -1);
-      continue;
+    if (opening) {
+      if ((counts[last] ?? 0) > (counts[opening] ?? 0)) {
+        counts[last] = (counts[last] ?? 0) - 1;
+        end -= 1;
+        continue;
+      }
+      // A balanced ASCII closing bracket is not in TRAILING_EXTERNAL_PUNCTUATION_RE.
+      break;
     }
     if (TRAILING_EXTERNAL_PUNCTUATION_RE.test(last)) {
-      value = value.slice(0, -1);
+      end -= 1;
       continue;
     }
     break;
   }
-  return value;
+  return candidate.slice(0, end);
 }
 
 function isValidHttpUrl(originalUrl: string): boolean {
@@ -139,28 +146,31 @@ function lineAt(starts: readonly number[], offset: number): number {
   return low - 1;
 }
 
-// markdown-it 的链接/图片规则会对每个未闭合的 "[" 反复尝试解析链接标签。
-// 大段连续方括号会让整段解析退化为近似平方复杂度（实测 1MB 连续 "[" 加一个
-// "](url)" 在开发机上约 5-6s），同步阻塞 daemon 主线程，见 #3249。
-// 现实 Markdown 中 "[" 的密度上限约为每 18 个码元一个（"[a](https://x.co)"）。
-// 对超过长度下限且 "[" 密度高于该量级的输入跳过精确解析，回退到通用 scheme 扫描。
-const INLINE_PARSE_BRACKET_SCAN_MIN_LENGTH = 16_000;
-const INLINE_PARSE_MAX_BRACKETS_PER_CHARS = 16;
+// markdown-it 的链接规则会对每个未闭合的 "[" 调 parseLinkLabel 向前扫描标签，
+// 大量未闭合 "[" 会让整段解析产生秒级同步阻塞，卡住 daemon 主线程，见 #3249。
+// 实测决定耗时的是「未配对的 "[" 数量」而不是 "[" 的密度：把 "[" 用间隔字符
+// 稀释到密度阈值以下仍有 6 万余个未闭合的 "["，1MB 输入约 1.2-1.6s；而等量
+// 配对的 "[]" 即使有 3 万多个也约 0ms（嵌套会被 disableNested 快速短路）。
+// 因此这里线性统计贪心配对后仍未闭合的 "[" 数，超过绝对上限就跳过精确解析、
+// 回退到通用 scheme 扫描。间隔字符无法稀释这个计数；上限在 1MB 输入下把
+// 最坏耗时压到约 120ms（实测 4000 个尽量散开的未闭合 "["）。
+const INLINE_PARSE_MAX_UNMATCHED_BRACKETS = 4_000;
 
-export function hasExcessiveOpenBracketDensity(text: string): boolean {
-  if (text.length < INLINE_PARSE_BRACKET_SCAN_MIN_LENGTH) return false;
-  let openBrackets = 0;
+export function hasExcessiveUnclosedBrackets(text: string): boolean {
+  let unmatched = 0;
   for (let index = 0; index < text.length; index += 1) {
-    if (text[index] === '[') openBrackets += 1;
+    const char = text[index]!;
+    if (char === '[') unmatched += 1;
+    else if (char === ']' && unmatched > 0) unmatched -= 1;
   }
-  return openBrackets * INLINE_PARSE_MAX_BRACKETS_PER_CHARS > text.length;
+  return unmatched > INLINE_PARSE_MAX_UNMATCHED_BRACKETS;
 }
 
 function inlineLinkDestinations(text: string): { ends: Map<number, number>; boundaries: number[] } {
   const ends = new Map<number, number>();
   const boundaries = new Set<number>();
   if (!text.includes('](')) return { ends, boundaries: [] };
-  if (hasExcessiveOpenBracketDensity(text)) return { ends, boundaries: [] };
+  if (hasExcessiveUnclosedBrackets(text)) return { ends, boundaries: [] };
   const rawStarts = lineStarts(text);
   const env = {};
   let row: { text: string; offsets: number[]; cursor: number } | undefined;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractHttpUrlSpans, hasExcessiveOpenBracketDensity } from '../src/services/link-ref-extractor.js';
+import { extractHttpUrlSpans, hasExcessiveUnclosedBrackets } from '../src/services/link-ref-extractor.js';
 
 describe('extractHttpUrlSpans', () => {
   it.each([
@@ -53,29 +53,37 @@ describe('extractHttpUrlSpans', () => {
     expect(extractHttpUrlSpans(source)).toEqual([{ start: 0, end: source.length, originalUrl: source }]);
   });
 
-  describe('pathological bracket density guard (#3249)', () => {
-    it('only applies above the length floor', () => {
-      expect(hasExcessiveOpenBracketDensity('['.repeat(15_999))).toBe(false);
-      expect(hasExcessiveOpenBracketDensity('['.repeat(16_000))).toBe(true);
+  describe('pathological unclosed-bracket guard (#3249)', () => {
+    it('uses the absolute unmatched-bracket boundary', () => {
+      expect(hasExcessiveUnclosedBrackets('['.repeat(4_000))).toBe(false);
+      expect(hasExcessiveUnclosedBrackets('['.repeat(4_001))).toBe(true);
     });
 
-    it('uses the one-bracket-per-16-chars density boundary', () => {
-      expect(hasExcessiveOpenBracketDensity('['.repeat(1250) + 'x'.repeat(18_750))).toBe(false);
-      expect(hasExcessiveOpenBracketDensity('['.repeat(1251) + 'x'.repeat(18_749))).toBe(true);
+    it('does not trip on many balanced brackets, even when densely packed', () => {
+      expect(hasExcessiveUnclosedBrackets('['.repeat(4_000) + ']'.repeat(4_000))).toBe(false);
+      const longLabels = Array.from({ length: 4_000 }, () => '[x]').join('x'.repeat(240));
+      expect(hasExcessiveUnclosedBrackets(longLabels)).toBe(false);
+    });
+
+    it('detects unclosed brackets spread below the old density ratio', () => {
+      // Kimi review P2-2: one '[' every 16 chars stays under a 1/16 ratio but
+      // still leaves 62,500 unmatched opens.
+      const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
+      expect(source.length).toBeGreaterThan(1_000_000);
+      expect(hasExcessiveUnclosedBrackets(source)).toBe(true);
     });
 
     it('keeps precise parsing for large realistic Markdown link lists', () => {
       const prefix = Array.from({ length: 700 }, (_, index) => `[item ${index}](https://example.test/p${index})`).join(' ');
       expect(prefix.length).toBeGreaterThan(16_000);
-      expect(hasExcessiveOpenBracketDensity(prefix)).toBe(false);
+      expect(hasExcessiveUnclosedBrackets(prefix)).toBe(false);
       const source = `${prefix} and **[docs](https://example.test/zzz)**`;
       expect(extractHttpUrlSpans(source).at(-1)?.originalUrl).toBe('https://example.test/zzz');
     });
 
-    it('falls back to generic scanning for a bracket run plus a markdown link', () => {
+    it('falls back to generic scanning for a 1MB consecutive bracket run', () => {
       // 1MB is the upstream per-input cap; without the guard this shape takes
-      // seconds of synchronous markdown-it parsing (measured >4s), so a 1s bound
-      // actually fails when the guard is removed.
+      // seconds of synchronous markdown-it parsing (measured >4s).
       const source = '['.repeat(1024 * 1024) + '](https://example.test/path?x=1)';
       const started = Date.now();
       const spans = extractHttpUrlSpans(source);
@@ -83,10 +91,29 @@ describe('extractHttpUrlSpans', () => {
       expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path?x=1']);
     });
 
-    it('keeps bold-link boundaries exact even when the density guard engages', () => {
+    it('bounds the spaced unclosed-bracket bypass at 1MB', () => {
+      const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
+      const started = Date.now();
+      const spans = extractHttpUrlSpans(source);
+      // Without the unmatched-count guard this takes ~1.2-1.6s synchronously.
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
+    });
+
+    it('keeps bold-link boundaries exact even when the guard engages', () => {
       const source = '['.repeat(20_000) + ' and **[docs](https://example.test/zzz)**';
       const spans = extractHttpUrlSpans(source);
       expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/zzz']);
+    });
+
+    it('trims a long unmatched paren run followed by bold markers in linear time', () => {
+      // Kimi review P2-1: the emphasis strip unlocked an O(n^2) recount loop
+      // over a long run of unmatched ')'.
+      const source = 'see https://example.test/' + ')'.repeat(40_000) + '** tail';
+      const started = Date.now();
+      const spans = extractHttpUrlSpans(source);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/']);
     });
 
     it('still extracts bare URLs around a bracket run in generic mode', () => {
