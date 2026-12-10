@@ -1141,6 +1141,49 @@ describe("Codex spawn_agent refusal settlement (#4987)", () => {
     expect(firstState(entries)).toBe("running");
   });
 
+  // An authoritative structured `status: failed` (e.g. the wait/status tool
+  // result) is a different failure source from the spawn-output heuristic and
+  // must stay pinned against late/duplicate authoritative activity (#5009 R2).
+  const waitStatusOutput = (agentKey: string, status: unknown) => ({
+    type: "response_item",
+    payload: {
+      type: "function_call_output",
+      call_id: "wait-call-1",
+      output: JSON.stringify({ status: { [agentKey]: status } }),
+    },
+  });
+
+  it("keeps an authoritative status=failed pinned through a later completed", () => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      waitStatusOutput(threadId, "failed"),
+      activity("completed", "comp1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+    expect(settled(entries)).toBe(true);
+  });
+
+  it("keeps an authoritative status=failed pinned through a duplicate late started", () => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      waitStatusOutput(threadId, "failed"),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+  });
+
+  it("also pins an authoritative object-form errored status against late started", () => {
+    const entries = [
+      spawnCall("c1"),
+      activity("started", "c1"),
+      waitStatusOutput(threadId, { errored: true }),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+  });
+
   it("models the real rollout: rejected first spawn stays failed, retry spawn tracks the agent", () => {
     const cid1 = "call_yRMOfXrjeWrlkysITv9fOpbU";
     const cid2 = "call_4cdAbQb6gr7JSDyqXyYGAanq";

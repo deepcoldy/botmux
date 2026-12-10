@@ -238,6 +238,11 @@ interface SubagentRecord {
   state: TaskProgressChildItem['state'];
   /** Durable id emitted by the async launch ack and later <task-id>. */
   agentId?: string;
+  /** True only while `failed` came from the uncertain spawn-output phrase
+   *  heuristic (#4987). Such a row may be corrected by a later authoritative
+   *  started/completed event. Authoritative failures (structured `status`
+   *  `failed`/`errored`, CLI is_error) leave this false and stay pinned. */
+  spawnRejection?: boolean;
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
   /** Lets an untimestamped resume still reject the previous generation's notice. */
@@ -425,7 +430,13 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         if (activity.agentPath) state.byAgentId.set(activity.agentPath, item);
         // A rejection-shaped output may have settled the row as failed; a real
         // start is authoritative and revives it so the agent is tracked (#4987).
-        if (item.state === 'failed') item.state = 'running';
+        // Only the heuristic spawn-rejection failure is revivable: an
+        // authoritative structured `status: failed` must stay pinned even when a
+        // duplicate/late started record arrives (the parent fold keeps failed).
+        if (item.state === 'failed' && item.spawnRejection) {
+          item.state = 'running';
+          item.spawnRejection = false;
+        }
       }
       return;
     }
@@ -467,9 +478,11 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       // Completed is authoritative for a successful finish. It settles a running
       // row and also an interrupt-closed row whose resumed turn finished (the
       // interacted reopen is the common path; this covers a missing interacted).
-      // It likewise overrides a heuristic/structured `failed` from the spawn
-      // output when a real completion activity proves the agent actually ran.
-      if (item.state === 'running' || item.state === 'closed' || item.state === 'failed') {
+      // A `failed` row is never rewritten here: an authoritative structured
+      // failure must stay failed, and a heuristic spawn-rejection failure is
+      // already revived to running by the correlated `started` before completion
+      // can correlate it by thread id.
+      if (item.state === 'running' || item.state === 'closed') {
         item.state = 'done';
       }
       return;
@@ -522,6 +535,9 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         if (!hasIdentity && !spawned.agentId && spawned.state === 'running'
           && codexSpawnOutputLooksRejected(payload, outObj)) {
           spawned.state = 'failed';
+          // Mark the failure as heuristic-sourced so a later authoritative start
+          // can correct it; authoritative structured failures never set this.
+          spawned.spawnRejection = true;
         }
         if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
         if (taskName && !state.byAgentId.has(taskName)) {
@@ -534,7 +550,10 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           if (rawSt === 'completed' || (rawSt && typeof rawSt === 'object' && ('completed' in rawSt || 'shutdown' in rawSt))) {
             item.state = 'done';
           } else if (rawSt === 'errored' || rawSt === 'failed' || (rawSt && typeof rawSt === 'object' && 'errored' in rawSt)) {
+            // Authoritative failure: pin it and clear any heuristic marker so a
+            // duplicate/late started cannot revive the row (#5009 review P2).
             item.state = 'failed';
+            item.spawnRejection = false;
           }
         }
       }
