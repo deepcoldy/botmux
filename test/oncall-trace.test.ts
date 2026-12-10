@@ -2873,6 +2873,57 @@ it('#4810 R23: base64 BEGIN substring is not nested; cross-line trailing prose d
   expect(scrubTraceArtifactText('XBEGIN PRIVATE\nKEY\nSECRET-CLEAN-SPLIT')).not.toContain('SECRET-CLEAN-SPLIT');
 });
 
+it('#4810 R24: structural index fixes long glue, base64 adjacency, CR canonical and dotted keys', () => {
+  // review 6279717424 P2-1: glued label evidence beyond the old 96-char window.
+  const beyond = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', `XBEGIN ${'A'.repeat(200)} PUBLIC KEY`,
+    'inner', '-----END PRIVATE KEY-----', 'LEAK-BEYOND-WINDOW', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(beyond)).not.toContain('LEAK-BEYOND-WINDOW');
+
+  // P2-2: non-empty ordinary glue on the bare split first line still continues.
+  const nonblank = 'BEGIN ' + 'A'.repeat(100) + '\nPRIVATE\nKEY\nSECRET-NONBLANK-SPLIT\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(nonblank)).not.toContain('SECRET-NONBLANK-SPLIT');
+
+  // P2-3: base64 variants with incidental EC / digit adjacency keep AFTER.
+  for (const body of ['AAABEGINECCC', '1BEGIN0=', 'AAABEGINCCC']) {
+    const o = scrubTraceArtifactText(`-----BEGIN PRIVATE KEY-----\n\n${body}\n\n-----END PRIVATE KEY-----\n\nAFTER`);
+    expect(o.endsWith('\nAFTER')).toBe(true);
+    expect(o).not.toContain(body);
+  }
+
+  // P2-4: non-private PUBLIC split is preserved with trailing public text.
+  const pub = '-----BEGIN PUBLIC KEY\nMFkwEwYH\n-----END PUBLIC KEY-----\nAFTER-PUBLIC';
+  expect(scrubTraceArtifactText(pub)).toBe(pub);
+
+  // P2-5: CR-only complete canonical PEM closes and keeps post-block text.
+  const cr = '-----BEGIN PRIVATE KEY-----\rSECRET-CR\r-----END PRIVATE KEY-----\rAFTER-CR';
+  const crOut = scrubTraceArtifactText(cr);
+  expect(crOut).not.toContain('SECRET-CR');
+  expect(crOut).toContain('AFTER-CR');
+
+  // P2-6: flattened dotted session/SID keys classify; ordinary status.id stays.
+  expect(isTraceSecretKey('session.id')).toBe(true);
+  expect(isTraceSecretKey('request.sid')).toBe(true);
+  expect(isTraceSecretKey('status.id')).toBe(false);
+  const enc = encodeTraceArtifact({ schemaVersion: 1, turnId: 'om_r24' }, {
+    input: { 'session.id': 'DOT-A', 'request.sid': 'DOT-B', 'status.id': 'KEEP' },
+  });
+  expect(enc).not.toContain('DOT-A');
+  expect(enc).not.toContain('DOT-B');
+  expect(enc).toContain('KEEP');
+
+  // P2-7: dense repeated glued BEGIN stays linear and unchanged.
+  const repeated = 'XBEGIN '.repeat(16_000);
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(repeated)).toBe(repeated);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  const dense = 'BEGIN '.repeat(16_000) + 'PRIVATE';
+  const t1 = Date.now();
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+  expect(Date.now() - t1).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
