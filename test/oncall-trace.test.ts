@@ -3975,6 +3975,29 @@ it('#4810 R43: double-layer weird keys kept, END structural chars are content, s
   expect(scrubTraceArtifactText(canonBegin)).toContain('PUBB-R43');
 });
 
+it('#4810 R44: escaped backslash/quote content after END is not the string close', () => {
+  // review 6289041249: in single-layer JSON these escaped sequences are string
+  // CONTENT before the real closing quote; the tail secret must be sealed.
+  const cases: Array<[string, string]> = [
+    ['-----BEGIN PRIVATE KEY-----\nSECRET-A\n-----END PRIVATE KEY-----\\LEAK-BACKSLASH-R44', 'LEAK-BACKSLASH-R44'],
+    ["-----BEGIN PRIVATE KEY-----\nSECRET-B\n-----END PRIVATE KEY-----\\'LEAK-APOSTROPHE-R44", 'LEAK-APOSTROPHE-R44'],
+    ['-----BEGIN PRIVATE KEY-----\nSECRET-C\n-----END PRIVATE KEY-----\\"LEAK-QUOTE-R44', 'LEAK-QUOTE-R44'],
+  ];
+  for (const [pem, leak] of cases) {
+    const t = JSON.stringify({ pem, after: 'PUB-R44' });
+    const out = scrubTraceArtifactText(t);
+    expect(out).not.toContain(leak);
+  }
+  // A genuine close (optionally after a trailing escaped newline) still settles
+  // precisely and keeps the sibling.
+  const ok = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nS-R44\n-----END PRIVATE KEY-----', after: 'PUBOK-R44' });
+  const outOk = scrubTraceArtifactText(ok);
+  expect(outOk).toContain('PUBOK-R44');
+  expect(outOk).not.toContain('S-R44');
+  const okNl = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nS-R44\n-----END PRIVATE KEY-----\n', after: 'PUB-NL-R44' });
+  expect(scrubTraceArtifactText(okNl)).toContain('PUB-NL-R44');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

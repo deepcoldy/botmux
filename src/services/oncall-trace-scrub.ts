@@ -1808,34 +1808,71 @@ function regionHasBareDeclaration(text: string, from: number, to: number): boole
   return false;
 }
 
-/** Whether an END marker match is canonical enough to prove a close in the
- *  serialized form: exactly five lead/closing dashes and no trailing token
- *  glued to the closing run. `-----END PRIVATE KEY-----SECRET-TAIL` and a
- *  six-dash close are malformed and must not settle the pre-pass (review
- *  6288148355 P2); the caller then hands the region to the fail-closed main
- *  state machine. A backslash (escaped `\n`/`\"`), quote, whitespace or
- *  structural punctuation after the dashes is a legal boundary. */
-function escapedEndIsCanonical(text: string, mm: RegExpExecArray): boolean {
-  if (mm.index > 0 && text[mm.index - 1] === '-') return false; // longer lead dash run
-  let j = mm.index + mm[0]!.length;
-  const n = text.length;
-  // Walk the tail after the closing run. Only horizontal whitespace, trailing
-  // escaped line breaks and the matching string-close quote are legal. A bare
-  // structural char (` , } ]`) or token punctuation before that quote is still
-  // string CONTENT and must fail closed (review 6288829241 P2).
-  while (j < n) {
-    const c = text[j]!;
-    if (c === ' ' || c === '\t') { j++; continue; }
-    if (c === '\\') {
-      const nx = text[j + 1];
-      if (nx === 'n' || nx === 'r') { j += 2; continue; } // trailing escaped newline
-      if (nx === '"' || nx === "'" || nx === '\\') return true; // layer-escaped close quote
-      return false;
+/** Locate the quote that opens the JSON/string value containing a BEGIN at
+ *  `beginStart`, along with its backslash-run layer (0 = single serialization,
+ *  1 = double). Returns null when no enclosing quote can be found. */
+function enclosingStringOpen(text: string, beginStart: number): { q: string; run: number; idx: number } | null {
+  const quoteAt = (k: number): { q: string; run: number } | null => {
+    if (k < 0 || (text[k] !== '"' && text[k] !== "'")) return null;
+    let run = 0;
+    let j = k - 1;
+    while (j >= 0 && text[j] === '\\') { run++; j--; }
+    return { q: text[k]!, run };
+  };
+  // Canonical direct prefix: the quote is immediately before the dash run.
+  let found = quoteAt(beginStart - 1);
+  if (found) return { ...found, idx: beginStart - 1 };
+  // Otherwise scan back for the nearest unescaped quote.
+  for (let k = beginStart - 1; k >= 0; k--) {
+    if (text[k] !== '"' && text[k] !== "'") continue;
+    let bs = 0;
+    let j = k - 1;
+    while (j >= 0 && text[j] === '\\') { bs++; j--; }
+    if (bs % 2 === 1) continue; // escaped quote
+    const run = quoteAt(k)!.run;
+    return { q: text[k]!, run, idx: k };
+  }
+  return null;
+}
+
+/** The region between the END closing run and the matching-layer string close
+ *  may contain only horizontal whitespace and serialized line-break escapes;
+ *  any other content (escaped backslash/quote + secret tail, punctuation, …)
+ *  means the END is not a clean terminator. */
+function tailOnlyTrailingBreaks(region: string): boolean {
+  let i = 0;
+  while (i < region.length) {
+    if (region[i] === ' ' || region[i] === '\t') { i++; continue; }
+    if (region[i] === '\\') {
+      let bs = 0;
+      while (i < region.length && region[i] === '\\') { bs++; i++; }
+      if (i >= region.length || (region[i] !== 'n' && region[i] !== 'r')) return false;
+      i++; // consume n/r
+      continue;
     }
-    if (c === '"' || c === "'") return true; // enclosing JSON string close
     return false;
   }
-  return true; // end of text
+  return true;
+}
+
+/** Whether the OUTERMOST END marker is canonical enough to prove a close in the
+ *  serialized form: exact five lead dashes, and the region from its closing run
+ *  to the matching-layer enclosing string quote contains only whitespace / a
+ *  trailing escaped newline. Escaped content such as `\\LEAK`, `\'LEAK`,
+ *  `\"LEAK`, or structural punctuation before the real close is string content
+ *  and must fail closed (reviews 6288148355 / 6289041249). */
+function escapedEndIsCanonical(text: string, mm: RegExpExecArray, beginStart: number): boolean {
+  if (mm.index > 0 && text[mm.index - 1] === '-') return false; // longer lead dash run
+  const end = mm.index + mm[0]!.length;
+  const open = enclosingStringOpen(text, beginStart);
+  if (!open) {
+    // No enclosing quote to pair against: only an empty/whitespace/break tail
+    // is acceptable.
+    return tailOnlyTrailingBreaks(text.slice(end));
+  }
+  const closeRunStart = escapedQuotedValueEnd(text, open.idx + 1, open.q, open.run);
+  if (closeRunStart >= text.length) return false; // unclosed -> fail closed
+  return tailOnlyTrailingBreaks(text.slice(end, closeRunStart));
 }
 
 /** Serialized (JSON.stringify) PEM blocks encode their line breaks as the
@@ -1896,7 +1933,7 @@ function scrubEscapedPemBlocks(text: string): string {
         // Only the OUTERMOST close needs the canonical tail check: an
         // intermediate nested END may legitimately be followed by outer body
         // across an escaped newline (review R37 nested-closed regression).
-        if (!escapedEndIsCanonical(text, mm)) break; // malformed tail/dashes -> fail closed
+        if (!escapedEndIsCanonical(text, mm, bStart)) break; // malformed tail/dashes -> fail closed
         closeEnd = markerEnd; proven = true; break;
       }
       // Matched a nested block; the outer label is still on the stack.
