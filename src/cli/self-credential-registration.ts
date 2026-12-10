@@ -16,6 +16,32 @@ import {
 import type { FeedbackPolicyInput } from '../services/feedback-policy.js';
 import { existsSync } from 'node:fs';
 
+/**
+ * Effective hosted verdict for a CLI invocation that must decide between the
+ * direct Lark path and the authenticated host relay.
+ *
+ * Precedence: the current-spawn `BOTMUX_LARK_HOSTED` marker first (the worker
+ * stamps/deletes it per spawn and the pane marker forces a cold spawn on a
+ * transport mismatch); then the LIVE bots.json transport when it is readable
+ * and matches this app — a stale per-spawn send-cred descriptor must not force
+ * hosted after the bot switched back to direct; only when the live registry is
+ * unavailable (filesystem isolation) do we fall back to the private cred
+ * descriptor written for the isolated spawn.
+ */
+export function resolveCliHostedTransport(
+  appId: string | undefined,
+  cred: { larkHosted?: boolean } | undefined,
+): boolean {
+  if (process.env.BOTMUX_LARK_HOSTED === '1') return true;
+  if (appId) {
+    try {
+      const live = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+      if (live) return live.larkTransport?.mode === 'hosted';
+    } catch { /* bots.json denied/unreadable => isolated spawn */ }
+  }
+  return cred?.larkHosted === true;
+}
+
 /** Under read isolation the CLI is denied bots.json, so the worker writes this
  *  bot's credential capability for the CURRENT isolated spawn. Hosted panes use
  *  only their authenticated relay; direct panes reconstruct the direct client.

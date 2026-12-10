@@ -55,7 +55,7 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
-import { registerSelfFromCredFile } from './cli/self-credential-registration.js';
+import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -11684,7 +11684,9 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   const cred = appId && sd
     ? readSendCredJsonWithRetry(sendCredFilePath(sd, appId))
     : undefined;
-  const hostedCredential = process.env.BOTMUX_LARK_HOSTED === '1' || cred?.larkHosted === true;
+  // Live transport wins over a stale hosted descriptor after a switch back to
+  // direct; only an unavailable registry (filesystem isolation) falls back to cred.
+  const hostedCredential = resolveCliHostedTransport(appId, cred);
   if (!relayDir) {
     if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
     return;
