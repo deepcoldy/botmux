@@ -551,10 +551,18 @@ function parsePemMarker(
       };
     }
     // Cross-line partial label (`BEGIN PRIVATE` / `KEY`, `BEGIN PGP` /
-    // `PRIVATE KEY BLOCK`): the same-line cache cannot see the completed KEY.
-    // Gate on the O(1) precomputed line-prefix set (never slice the rest of the
-    // line per keyword, which was quadratic on dense BEGIN lines).
-    if (linePrivatePrefix.has(lineIndex)) {
+    // `PRIVATE KEY BLOCK`, or a bare `BEGIN` whose label starts on the next
+    // line): the same-line cache cannot see the completed KEY. Gate on the O(1)
+    // precomputed line-prefix set, plus a bounded (<=16 char) tail-blank probe so
+    // a keyword at end-of-line is not missed. Never slice the whole line per
+    // keyword (that was quadratic on dense BEGIN lines).
+    let tailBlank = true;
+    const probeEnd = Math.min(lineStarts[lineIndex + 1] ?? text.length, kwEnd + 16);
+    for (let p = kwEnd; p < probeEnd; p++) {
+      const c = text[p]!;
+      if (c !== ' ' && c !== '\t' && c !== '\r' && c !== '\n') { tailBlank = false; break; }
+    }
+    if (linePrivatePrefix.has(lineIndex) || tailBlank) {
       const split = bareSplitPrivateLabel(text, kwEnd);
       if (split.found) {
         return {
