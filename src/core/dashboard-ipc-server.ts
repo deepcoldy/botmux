@@ -55,10 +55,12 @@ import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
 import {
+  SUPERAGENT_EXTERNAL_INBOUND_ROUTE,
   SUPERAGENT_IPC_MAX_BYTES,
   SUPERAGENT_ROUTER_CALLBACK_ROUTE,
   SUPERAGENT_WORKER_DELIVER_ROUTE,
   superAgentErrorStatus,
+  type SuperAgentExternalInboundPayload,
   type SuperAgentRouterCallbackPayload,
   type SuperAgentService,
   type SuperAgentWorkerDeliverPayload,
@@ -8443,6 +8445,24 @@ ipcRoute('POST', SUPERAGENT_ROUTER_CALLBACK_ROUTE, async (req, res) => {
   if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
   try {
     const result = await service.handleRouterCallback(body);
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    const mapped = superAgentErrorStatus(error);
+    return jsonRes(res, mapped.status, { ok: false, error: mapped.error, message: mapped.message });
+  }
+});
+
+/** 通用外部渠道入站路由（host HMAC 鉴权，由本机 Dashboard `/api/superagent/external/inbound` 转发）。 */
+ipcRoute('POST', SUPERAGENT_EXTERNAL_INBOUND_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<SuperAgentExternalInboundPayload>(req, SUPERAGENT_IPC_MAX_BYTES).catch(() => undefined);
+  if (!body || !body.externalChatId || !body.externalThreadId) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_external_inbound_payload' });
+  }
+  const service = superAgentService;
+  if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
+  try {
+    const result = await service.handleExternalInbound(body);
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (error) {
     const mapped = superAgentErrorStatus(error);

@@ -159,6 +159,7 @@ export type SuperAgentCliAction =
   | 'route'
   | 'relay'
   | 'handback'
+  | 'external-reply'
   | 'subscribe'
   | 'unsubscribe'
   | 'list'
@@ -166,6 +167,23 @@ export type SuperAgentCliAction =
   | 'close'
   | 'status'
   | 'guide';
+
+export type SuperAgentExternalTurnStatus = 'pending' | 'completed' | 'failed';
+
+export interface SuperAgentExternalTurn {
+  requestId: string;
+  routerAppId: string;
+  externalChatId: string;
+  externalThreadId: string;
+  externalMessageId?: string;
+  ticketId?: string;
+  path: SuperAgentRoutingPath;
+  status: SuperAgentExternalTurnStatus;
+  replyText?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface SuperAgentCliRequest {
   action: SuperAgentCliAction;
@@ -185,6 +203,10 @@ export interface SuperAgentCliRequest {
   workerChatId?: string;
   /** 显式指定本次路由的来源入口群（统一全局 Router 模式下原路回发回执卡与 relay）。 */
   originChatId?: string;
+  /** 通用外部渠道接入字段：将外部会话/话题绑定为 `external` 订阅，并关联异步等待的外部请求 ID。 */
+  externalChatId?: string;
+  externalRefId?: string;
+  externalRequestId?: string;
   workingDir?: string;
   /** relay / close */
   status?: SuperAgentTicketStatus | 'in_progress' | 'blocked' | 'completed' | 'failed';

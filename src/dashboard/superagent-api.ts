@@ -24,6 +24,7 @@ import {
   type SuperAgentTicket,
 } from '../core/superagent/model.js';
 import { SuperAgentStore, superAgentDbPath } from '../core/superagent/store.js';
+import type { SuperAgentExternalInboundPayload } from '../core/superagent/service.js';
 import { chatAppLink, threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 
 export interface SuperAgentBotSummary {
@@ -62,6 +63,11 @@ export interface SuperAgentApiDeps {
   readJsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<unknown>;
   /** 可选：为缺少 sourcePreview 的历史路由事件从飞书回补可读消息摘要。 */
   resolveMessagePreview?: (appId: string, chatId: string, messageId: string) => Promise<string | undefined>;
+  /** 可选：将通用外部渠道入站请求转发给目标 Router Bot daemon。 */
+  forwardExternalInbound?: (
+    appId: string,
+    payload: SuperAgentExternalInboundPayload,
+  ) => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>;
 }
 
 const PREFIX = '/api/superagent';
@@ -291,6 +297,81 @@ export async function handleSuperAgentApi(
       const msg = error instanceof Error ? error.message : String(error);
       const status = msg.includes('not found') ? 404 : 500;
       json(res, status, { ok: false, error: status === 404 ? 'ticket_not_found' : 'subscription_mutation_failed', message: msg });
+    }
+    return true;
+  }
+
+  // POST /api/superagent/external/inbound（通用外部渠道入站，渠道无关）
+  if (method === 'POST' && url.pathname === `${PREFIX}/external/inbound`) {
+    const rawBody = await deps.readJsonBody(req, MAX_BODY_BYTES).catch(() => undefined);
+    const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : undefined;
+    const appId = typeof body?.appId === 'string' ? body.appId.trim() : '';
+    const externalChatId = typeof body?.externalChatId === 'string' ? body.externalChatId.trim() : '';
+    const externalThreadId = typeof body?.externalThreadId === 'string' ? body.externalThreadId.trim() : '';
+    const text = typeof body?.text === 'string' ? body.text : '';
+    if (!isValidAppId(appId) || !externalChatId || !externalThreadId) {
+      json(res, 400, { ok: false, error: 'invalid_external_inbound_request' });
+      return true;
+    }
+    if (!deps.forwardExternalInbound) {
+      json(res, 503, { ok: false, error: 'external_inbound_unavailable' });
+      return true;
+    }
+    const payload: SuperAgentExternalInboundPayload = {
+      externalChatId,
+      externalThreadId,
+      text,
+      ...(typeof body?.requestId === 'string' && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
+      ...(typeof body?.externalMessageId === 'string' && body.externalMessageId.trim() ? { externalMessageId: body.externalMessageId.trim() } : {}),
+      ...(typeof body?.senderName === 'string' && body.senderName.trim() ? { senderName: body.senderName.trim() } : {}),
+      ...(typeof body?.senderId === 'string' && body.senderId.trim() ? { senderId: body.senderId.trim() } : {}),
+      ...(typeof body?.isOwner === 'boolean' ? { isOwner: body.isOwner } : {}),
+      ...(typeof body?.attachmentsBlock === 'string' && body.attachmentsBlock.trim() ? { attachmentsBlock: body.attachmentsBlock } : {}),
+    };
+    try {
+      const forwarded = await deps.forwardExternalInbound(appId, payload);
+      json(res, forwarded.status || (forwarded.ok ? 200 : 502), forwarded.body);
+    } catch (error) {
+      json(res, 502, { ok: false, error: 'external_inbound_forward_failed', message: error instanceof Error ? error.message : String(error) });
+    }
+    return true;
+  }
+
+  // GET /api/superagent/external/turns/:requestId（查询通用外部渠道请求状态与最终回复）
+  const extTurnMatch = /^\/api\/superagent\/external\/turns\/([^/]+)$/.exec(url.pathname);
+  if (method === 'GET' && extTurnMatch) {
+    const requestId = decodeURIComponent(extTurnMatch[1]).trim();
+    if (!requestId) {
+      json(res, 400, { ok: false, error: 'invalid_request_id' });
+      return true;
+    }
+    const dbFile = superAgentDbPath(deps.dataDir);
+    if (!existsSync(dbFile)) {
+      json(res, 404, { ok: false, error: 'external_turn_not_found' });
+      return true;
+    }
+    try {
+      const bots = deps.bots();
+      const result = withStore(deps.dataDir, store => {
+        const turn = store.getExternalTurn(requestId);
+        if (!turn) return null;
+        let jumpUrl: string | undefined;
+        if (turn.ticketId) {
+          const ticket = store.getTicket(turn.routerAppId, turn.ticketId);
+          if (ticket) {
+            const bot = bots.find(b => b.larkAppId === turn.routerAppId);
+            jumpUrl = buildJumpUrl(ticket, bot?.brand ?? 'feishu');
+          }
+        }
+        return { ...turn, ...(jumpUrl ? { jumpUrl } : {}) };
+      });
+      if (!result) {
+        json(res, 404, { ok: false, error: 'external_turn_not_found' });
+        return true;
+      }
+      json(res, 200, { ok: true, turn: result });
+    } catch (error) {
+      json(res, 500, { ok: false, error: 'external_turn_query_failed', message: error instanceof Error ? error.message : String(error) });
     }
     return true;
   }

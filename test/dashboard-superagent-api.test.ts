@@ -218,5 +218,64 @@ describe('Dashboard Super-Agent API (/api/superagent/*)', () => {
     );
     expect(reopenRes.status()).toBe(200);
     expect(reopenRes.json().ticket.status).toBe('running');
+
+    // 4. 通用外部渠道入站转发与外部请求状态查询
+    const extInboundReq = makeReq('POST', {
+      appId: 'cli_router',
+      requestId: 'req_api_1',
+      externalChatId: 'ext_chat_1',
+      externalThreadId: 'ext_thread_1',
+      text: '查一下导出状态',
+    });
+    const extInboundRes = makeRes();
+    const forwardedPayloads: unknown[] = [];
+    await handleSuperAgentApi(
+      extInboundReq.req,
+      extInboundRes.res,
+      new URL('http://localhost/api/superagent/external/inbound'),
+      {
+        canManageHost: true,
+        dataDir,
+        bots: () => sampleBots,
+        readJsonBody: extInboundReq.readJsonBody,
+        forwardExternalInbound: async (appId, payload) => {
+          forwardedPayloads.push({ appId, payload });
+          const s = new SuperAgentStore(superAgentDbPath(dataDir));
+          try {
+            const created = s.createExternalTurn({
+              requestId: payload.requestId!,
+              routerAppId: appId,
+              externalChatId: payload.externalChatId,
+              externalThreadId: payload.externalThreadId,
+              ticketId: 'T-1',
+              path: 'passthrough_thread',
+              now: 20_000,
+            });
+            s.settleExternalTurn(payload.requestId!, 'completed', { replyText: '导出已恢复正常', now: 21_000 });
+            return { ok: true, status: 200, body: { ok: true, requestId: created.turn.requestId, status: 'pending' } };
+          } finally {
+            s.close();
+          }
+        },
+      },
+    );
+    expect(extInboundRes.status()).toBe(200);
+    expect(forwardedPayloads).toHaveLength(1);
+
+    const extQueryRes = makeRes();
+    await handleSuperAgentApi(
+      makeReq('GET').req,
+      extQueryRes.res,
+      new URL('http://localhost/api/superagent/external/turns/req_api_1'),
+      { canManageHost: true, dataDir, bots: () => sampleBots, readJsonBody: async () => ({}) },
+    );
+    expect(extQueryRes.status()).toBe(200);
+    expect(extQueryRes.json().turn).toMatchObject({
+      requestId: 'req_api_1',
+      ticketId: 'T-1',
+      status: 'completed',
+      replyText: '导出已恢复正常',
+    });
+    expect(extQueryRes.json().turn.jumpUrl).toContain('open_thread_id=omt_topic_1');
   });
 });

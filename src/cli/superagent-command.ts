@@ -11,10 +11,11 @@ import {
 } from '../core/superagent/model.js';
 
 export const SUPERAGENT_CLI_USAGE = `用法:
-  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
-  botmux superagent route --ticket <T-N> --message "<追问内容>" [--origin-chat <oc_...>]
+  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  botmux superagent route --ticket <T-N> --message "<追问内容>" [--origin-chat <oc_...>] [--external-chat <id> --external-ref <id> --external-request <id>]
   botmux superagent relay [--ticket <T-N>] [--status in_progress|blocked|completed|failed] "<回传正文>"
   botmux superagent handback [--ticket <T-N>] --reason "<退回原因>" --message "<原用户消息>" [--source-message-id <om_...>] [--unsubscribe]
+  botmux superagent external-reply --request <requestId> "<回复正文>"
   botmux superagent subscribe --ticket <T-N> --kind thread|anchor_msg|external --ref <id> [--chat <oc_...>]
   botmux superagent unsubscribe --ticket <T-N> --kind thread|anchor_msg|external --ref <id> [--chat <oc_...>]
   botmux superagent list [--all] [--limit <N>]
@@ -44,6 +45,7 @@ const ACTIONS = new Set<SuperAgentCliAction>([
   'route',
   'relay',
   'handback',
+  'external-reply',
   'subscribe',
   'unsubscribe',
   'list',
@@ -173,6 +175,27 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
       i = r.next;
       continue;
     }
+    if (arg === '--external-chat') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.externalChatId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--external-ref') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.externalRefId = r.val;
+      i = r.next;
+      continue;
+    }
+    if (arg === '--external-request' || arg === '--request') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      req.externalRequestId = r.val;
+      i = r.next;
+      continue;
+    }
     if (arg === '--repo' || arg === '--cwd') {
       const r = takeValue(i, arg);
       if (!r.ok) return r;
@@ -245,7 +268,7 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
   if ((rawAction === 'show' || rawAction === 'close') && !req.ticketId && positional[0]) {
     req.ticketId = positional[0];
   }
-  if (rawAction === 'relay' && !req.message && positional.length > 0) {
+  if ((rawAction === 'relay' || rawAction === 'external-reply') && !req.message && positional.length > 0) {
     req.message = positional.join(' ');
   }
   if (rawAction === 'route' && !req.message && !req.brief && positional.length > 0) {

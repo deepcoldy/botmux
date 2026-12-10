@@ -1035,4 +1035,116 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       h.service.close();
     }
   });
+
+  it('通用外部渠道接入：首条走全局 Router 建单自动绑定 external 订阅，relay 自动结算结果，后续追问零成本直通', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_dm_user',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      // 1. 外部渠道首次发来请求 → 走 Slow Path 汇聚至全局 Router，记录 pending external turn
+      const first = await h.service.handleExternalInbound({
+        requestId: 'req_ext_1',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        senderName: '外部同事',
+        text: '帮忙查一下导出失败原因',
+      });
+      expect(first.path).toBe('router_eval');
+      expect(first.status).toBe('pending');
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.prompt).toContain('req_ext_1');
+      expect(h.localRouterTurns[0]!.prompt).toContain('--external-chat "ext_chat_99"');
+
+      // 2. Router 建单并附带 --external-chat / --external-ref / --external-request → 自动登记 external 订阅并绑定 req_ext_1
+      const routed = await h.service.handleCli(
+        {
+          action: 'route',
+          isNew: true,
+          title: '外部导出排障',
+          brief: '排查导出失败',
+          externalChatId: 'ext_chat_99',
+          externalRefId: 'ext_thread_1',
+          externalRequestId: 'req_ext_1',
+        },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+
+      // 3. Worker 结束本轮（或显式 relay）→ 自动结算 req_ext_1 为 completed 并写入答复
+      await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: '根因已定位：超时配置偏小。' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot },
+      );
+      const queried = await h.service.handleExternalInbound({
+        requestId: 'req_ext_1',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        text: '重复请求应幂等返回已结算结果',
+      });
+      expect(queried.status).toBe('completed');
+      expect(queried.turn.replyText).toBe('根因已定位：超时配置偏小。');
+
+      // 4. 同一外部话题追问（新 requestId）→ 命中 external 订阅，0 Router 成本直接投递子 Worker！
+      const routerTurnsBefore = h.localRouterTurns.length;
+      const followUp = await h.service.handleExternalInbound({
+        requestId: 'req_ext_2',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        senderName: '外部同事',
+        text: '那怎么改配置呢？',
+      });
+      expect(followUp.path).toBe('passthrough_external');
+      expect(followUp.ticketId).toBe('T-1');
+      expect(h.localRouterTurns.length).toBe(routerTurnsBefore);
+
+      // 5. Worker 忘调 relay，宿主兜底自动回传也应自动结算 req_ext_2！
+      await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: 'turn_ext_auto',
+        outcome: 'delivered',
+        startedAt: 80_000,
+        settledAt: 90_000,
+        finalText: '把 timeout_ms 改到 30000 即可。',
+      });
+      const settled2 = await h.service.handleExternalInbound({
+        requestId: 'req_ext_2',
+        externalChatId: 'ext_chat_99',
+        externalThreadId: 'ext_thread_1',
+        text: 'idempotent check',
+      });
+      expect(settled2.status).toBe('completed');
+      expect(settled2.turn.replyText).toBe('把 timeout_ms 改到 30000 即可。');
+
+      // 6. Router 直接回复外部请求（无需建单）
+      await h.service.handleExternalInbound({
+        requestId: 'req_ext_direct',
+        externalChatId: 'ext_chat_100',
+        externalThreadId: 'ext_thread_direct',
+        text: '现在几点了？',
+      });
+      await h.service.handleCli(
+        { action: 'external-reply', externalRequestId: 'req_ext_direct', message: '现在是 21:20。' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const directDone = await h.service.handleExternalInbound({
+        requestId: 'req_ext_direct',
+        externalChatId: 'ext_chat_100',
+        externalThreadId: 'ext_thread_direct',
+        text: 'idempotent check',
+      });
+      expect(directDone.status).toBe('completed');
+      expect(directDone.turn.replyText).toBe('现在是 21:20。');
+    } finally {
+      h.service.close();
+    }
+  });
 });

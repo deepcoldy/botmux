@@ -152,6 +152,7 @@ import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { handleSuperAgentApi } from './dashboard/superagent-api.js';
+import { SUPERAGENT_EXTERNAL_INBOUND_ROUTE } from './core/superagent/service.js';
 
 const superAgentMessagePreviewCache = new Map<string, string | null>();
 const SUPERAGENT_PREVIEW_CACHE_MAX = 500;
@@ -7335,6 +7336,16 @@ const server = createServer(async (req, res) => {
         } catch {
           return undefined;
         }
+      },
+      forwardExternalInbound: async (appId, payload) => {
+        const upstream = await proxyToDaemon(appId, SUPERAGENT_EXTERNAL_INBOUND_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = await upstream.json().catch(() => ({ ok: false, error: `http_${upstream.status}` })) as Record<string, unknown>;
+        return { ok: upstream.ok && body.ok === true, status: upstream.status, body };
       },
     })) {
       return;

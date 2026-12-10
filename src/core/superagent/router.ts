@@ -359,6 +359,33 @@ export function formatConvergedRouterPrompt(input: {
   ].join('\n');
 }
 
+/** 构造通用外部渠道入站至全局 Router 的包装提示（渠道无关，任何外部网关均可复用）。 */
+export function formatExternalInboundRouterPrompt(input: {
+  requestId: string;
+  externalChatId: string;
+  externalThreadId: string;
+  externalMessageId?: string;
+  senderName?: string;
+  senderId?: string;
+  text: string;
+  attachmentsBlock?: string;
+}): string {
+  const who = input.senderName
+    ? `${input.senderName}${input.senderId ? ` (${input.senderId})` : ''}`
+    : (input.senderId ?? '外部用户');
+  return [
+    `[Super-Agent 外部渠道入站 | requestId: ${input.requestId}]`,
+    `外部会话：${input.externalChatId} | 外部话题：${input.externalThreadId}${input.externalMessageId ? ` | 消息ID：${input.externalMessageId}` : ''} | 发送人：${who}`,
+    '',
+    input.text,
+    ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
+    '',
+    '处理指引（外部调用方正在等待本次 requestId 的最终答复）：',
+    `- 需要派发子任务（推荐）：运行 \`botmux superagent route --new --title "<短标题>" --brief "<补全上下文后的清晰任务简报>" --external-chat "${input.externalChatId}" --external-ref "${input.externalThreadId}" --external-request "${input.requestId}"\`（或追问已有工单加 \`--ticket <T-N> --message ...\`）。系统会自动登记 \`external\` 订阅（后续同话题追问零成本直通），并在子 Worker 回传（relay 或回合结束自动同步）时把答复自动交付给该外部请求。`,
+    `- 若只需直接回复（无需建单）：运行 \`botmux superagent external-reply --request "${input.requestId}" "<完整回复正文>"\` 立即向外部调用方交付结果。`,
+  ].join('\n');
+}
+
 /** 构造 Worker Handback 退回给全局 Router 的提示正文。 */
 export function formatHandbackRouterPrompt(input: {
   ticket: SuperAgentTicket;
