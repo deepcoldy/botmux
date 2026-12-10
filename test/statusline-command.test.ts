@@ -14,6 +14,7 @@ import { build } from 'esbuild';
 import { statuslineHookCommand } from '../src/adapters/hook-command.js';
 import {
   STATUSLINE_BUN_THREAD_ENV,
+  STATUSLINE_CHAIN_KILL_GRACE_MS,
   STATUSLINE_DEDUPE_MS,
   chainEnv,
   shouldSkipStatuslineWrite,
@@ -306,54 +307,103 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     }
   }, 30_000);
 
-  it('宽限期内收到第二次终止信号时立即 KILL 整组，父进程仍按原信号退出且 stdout EOF', async () => {
+  it('宽限期内第二次终止信号立即 KILL 整组（含抗 TERM 子孙），不等 1s 升级且按原信号退出', async () => {
     const dataDir = makeDir();
-    const pidFile = join(dataDir, 'chain-double.pid');
+    const leaderPidFile = join(dataDir, 'chain-double-leader.pid');
+    const childPidFile = join(dataDir, 'chain-double-child.pid');
     const env = baseEnv(dataDir, 'sess-double-signal');
-    env.BOTMUX_CHAIN_PID_FILE = pidFile;
-    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 30';
+    env.BOTMUX_CHAIN_LEADER_PID_FILE = leaderPidFile;
+    env.BOTMUX_CHAIN_CHILD_PID_FILE = childPidFile;
+    // 先安装忽略 TERM 再发布 readiness（leader pid），消除「pid 可见但 trap 未装」的窗口；
+    // 后台 sleep 继承 SIG_IGN，作为同样抗 TERM、且与 leader 同进程组的子孙，用来钉住整组 KILL。
+    env.BOTMUX_STATUSLINE_CHAIN = [
+      'trap "" TERM',
+      'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_LEADER_PID_FILE"',
+      'sleep 30 &',
+      'printf "%s\\n" "$!" > "$BOTMUX_CHAIN_CHILD_PID_FILE"',
+      'wait',
+    ].join('\n');
     const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'pipe', 'ignore'] });
-    let chainPid: number | undefined;
+    let leaderPid: number | undefined;
+    let grandchildPid: number | undefined;
     let stdoutEnded = false;
     child.stdout?.on('end', () => { stdoutEnded = true; });
+    const isAlive = (pid: number) => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
     try {
       child.stdin.end(JSON.stringify(PAYLOAD));
       const deadline = Date.now() + 10_000;
+      // 只等 leader readiness：它在 trap 安装之后才写出，信号此刻必被忽略。
       while (Date.now() < deadline) {
         try {
-          const parsed = Number(readFileSync(pidFile, 'utf-8').trim());
-          if (Number.isInteger(parsed) && parsed > 0) { chainPid = parsed; break; }
-        } catch { /* wait for chain to start */ }
+          const parsed = Number(readFileSync(leaderPidFile, 'utf-8').trim());
+          if (Number.isInteger(parsed) && parsed > 0) { leaderPid = parsed; break; }
+        } catch { /* wait for chain leader */ }
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      expect(chainPid).toBeGreaterThan(0);
+      expect(leaderPid).toBeGreaterThan(0);
 
-      const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      const t0 = Date.now();
+      // 立即发首信号：正确 fixture 里 leader pid 在 trap 安装之后才写出。不能先阻塞
+      // 等子孙 pid——那会跨过「pid 先于 trap 发布」变异的竞争窗口。
+      child.kill('SIGTERM');
+      // 等首信号送达并被整组忽略（远小于 1s 宽限）。
+      await new Promise(resolve => setTimeout(resolve, 200));
+
+      // 子孙 pid 在正确 fixture 中于 leader 之后立即写出；短轮询读到即可。
+      const childDeadline = Date.now() + 500;
+      while (Date.now() < childDeadline) {
+        try {
+          const parsed = Number(readFileSync(childPidFile, 'utf-8').trim());
+          if (Number.isInteger(parsed) && parsed > 0) { grandchildPid = parsed; break; }
+        } catch { /* wait for grandchild */ }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+
+      // 首信号必须被 trap '' TERM 与继承的 SIG_IGN 挡下：leader、子孙都应存活。
+      // 若 fixture 退化为「先写 pid 后装 trap」，leader 此刻已被首信号杀死 → 红。
+      expect(isAlive(leaderPid!)).toBe(true);
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(isAlive(grandchildPid!)).toBe(true);
+
+      // 第二次终止信号必须确实送达仍存活的父进程（而非打到已退出的进程）。
+      const secondDelivered = child.kill('SIGTERM');
+      expect(secondDelivered).toBe(true);
+
+      // 用 exit 而非 close：抗信号子孙若漏杀会继承 stdout，close 会被管道挂住。
+      const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; elapsedMs: number }>((resolve, reject) => {
         child.once('error', reject);
-        child.once('close', (code, signal) => resolve({ code, signal }));
-        child.kill('SIGTERM');
-        // 100ms 后再发一次：此时首次信号的 1s SIGKILL 宽限仍 pending。
-        setTimeout(() => child.kill('SIGTERM'), 100);
+        child.once('exit', (code, signal) => resolve({ code, signal, elapsedMs: Date.now() - t0 }));
       });
       expect(exitInfo.signal).toBe('SIGTERM');
-      expect(stdoutEnded).toBe(true);
+      // 立即分支：第二次信号（t0+~200ms）后很快收口；若退化为「忽略第二次、等 1s
+      // 定时器」则 exit 不早于 ~GRACE_MS。阈值取 GRACE-100：给正确路径留足调度余量，
+      // 又严格低于慢路径在结构上的最早时刻（setTimeout 不会提前）。
+      expect(exitInfo.elapsedMs).toBeLessThan(STATUSLINE_CHAIN_KILL_GRACE_MS - 100);
 
-      let alive = true;
+      // leader、抗 TERM 子孙、以及整个负 PGID 都必须消失（只杀 leader 不杀组会漏子孙）。
       const reapDeadline = Date.now() + 5_000;
+      let groupGone = false;
       while (Date.now() < reapDeadline) {
-        try {
-          process.kill(chainPid!, 0);
-          await new Promise(resolve => setTimeout(resolve, 25));
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === 'ESRCH') { alive = false; break; }
-          throw err;
+        if (!isAlive(leaderPid!) && !isAlive(grandchildPid!)) {
+          try { process.kill(-leaderPid!, 0); } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ESRCH') { groupGone = true; break; }
+          }
         }
+        await new Promise(resolve => setTimeout(resolve, 25));
       }
-      expect(alive).toBe(false);
+      expect(groupGone).toBe(true);
+
+      // stdout EOF 以有界轮询断言：漏杀的子孙持有继承管道时这里会在短预算内变红。
+      const eofDeadline = Date.now() + 2_000;
+      while (!stdoutEnded && Date.now() < eofDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(stdoutEnded).toBe(true);
     } finally {
-      if (chainPid) {
-        try { process.kill(-chainPid, 'SIGKILL'); } catch { /* already gone */ }
-      }
+      if (grandchildPid) { try { process.kill(grandchildPid, 'SIGKILL'); } catch { /* gone */ } }
+      if (leaderPid) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ } }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
   }, 30_000);

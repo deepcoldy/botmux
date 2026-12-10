@@ -34,7 +34,7 @@ import {
 
 const STATUSLINE_STDIN_TIMEOUT_MS = 5000;
 const STATUSLINE_CHAIN_TIMEOUT_MS = 10_000;
-const STATUSLINE_CHAIN_KILL_GRACE_MS = 1000;
+export const STATUSLINE_CHAIN_KILL_GRACE_MS = 1000;
 /**
  * 内容不变时的最短重写间隔。Claude 每条 assistant 消息都会调一次，大多数调用与上一份
  * 快照完全相同；跳过重写省掉 mkdir + tmp/fsync/rename。必须远小于读端的
