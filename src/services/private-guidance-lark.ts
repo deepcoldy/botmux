@@ -29,7 +29,7 @@ import { drainGrokUpdates } from './grok-transcript.js';
 import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
 import { resolveTraexChildHome } from './traex-paths.js';
 import { readTraexRolloutEvents } from './traex-transcript.js';
-import { privateGuidance, parseGuidanceDraftContent, recordGuidanceReplyTarget, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceMessage, type GuidanceView } from './private-guidance.js';
+import { privateGuidance, parseGuidanceDraftContent, recordGuidanceReplyTarget, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceMessage } from './private-guidance.js';
 import { hostRequiresCredentialIsolation } from './session-group-title.js';
 import { updateSession } from './session-store.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
@@ -54,16 +54,16 @@ export async function handlePrivateGuidance(
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
   }
 
-  const request = body as { op?: unknown; target?: unknown; allowPublish?: unknown; historyOnly?: boolean; coManager?: { unionId?: string } } | null;
+  const request = body as { op?: unknown; target?: unknown; allowPublish?: unknown; coManager?: { unionId?: string } } | null;
   if (request?.op === 'summary') return openingQuestion(session, deps.getMessageDetail);
 
-  const canAgentPublish = !request?.historyOnly && !privateReplyEnabled(session);
+  const canAgentPublish = !request?.coManager && !privateReplyEnabled(session);
   if (request?.allowPublish === true && !canAgentPublish) {
     throw new Error('此会话配置为私聊回复，无法发布到原群或话题。');
   }
   const ds = deps.findActiveBySessionId(session.sessionId);
   const native = privateGuidanceCliId(ds?.session ?? session) === 'codex-app';
-  const canGuideNatively = !request?.historyOnly && native && !bot.groupSerialInput?.[session.chatId];
+  const canGuideNatively = !request?.coManager && native && !bot.groupSerialInput?.[session.chatId];
   if (request?.op === 'guide') {
     if (!canGuideNatively || !ds || typeof request.target !== 'string'
       || await deps.guideCodexAppQueue(ds, request.target) !== 'delivered') {
@@ -89,14 +89,6 @@ export async function handlePrivateGuidance(
     conversation: () => readGuidanceConversation(session, deps),
     publish: (draft, id, target, beforeWrite) => deps.publishDutyReply(session.sessionId, draft, id, target, beforeWrite),
   });
-  if (request?.historyOnly) {
-    const turns = view.turns.filter(turn => turn.history).map(({
-      id, input, answer, askedAt, answeredAt, state, attachments, images,
-    }) => ({ id, input, answer, draft: '', history: true, askedAt, answeredAt, state, attachments, images }));
-    const history: GuidanceView = { title: view.title, question: view.question, topicUrl: view.topicUrl, revision: view.revision, turns,
-      busy: turns.some(turn => turn.state === 'pending' || turn.state === 'running'), canAgentPublish: false };
-    return history;
-  }
   view.canAgentPublish = canAgentPublish;
   const target = native ? ds?.codexAppInterruptTarget : undefined;
   if (target) {

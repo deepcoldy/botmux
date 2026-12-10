@@ -63,7 +63,7 @@ it('keeps internal turns off the group transport and publishes only the selected
   expect(publish.mock.calls).toEqual([[session.sessionId, 'answer for group', expect.stringMatching(/^duty_/), undefined, expect.any(Function)]]);
 });
 
-it('keeps legacy correction drafts out of terminal co-manager open and append responses', async () => {
+it('preserves existing guidance records when a co-manager opens or appends to private history', async () => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID() } as Session;
   const { call, open, dispatch, publish } = fixture(session);
@@ -71,19 +71,18 @@ it('keeps legacy correction drafts out of terminal co-manager open and append re
   await call({ op: 'ask', text: 'legacy correction', revision: (await open()).revision });
   await vi.waitFor(async () => expect((await open()).turns[0]?.draft).toBe('unpublished draft'));
   const coManager = { unionId: 'on_manager' };
-  const opened = await call({ op: 'open', coManager, historyOnly: true });
+  const opened = await call({ op: 'open', coManager });
   if (!('revision' in opened)) throw new Error('missing conversation');
   expect(opened.canAgentPublish).toBe(false);
-  expect(opened.turns).toEqual([]);
-  expect(opened.active).toBeUndefined();
+  expect(opened.turns).toMatchObject([{ input: 'legacy correction', draft: 'unpublished draft' }]);
   dispatch.mockResolvedValue({ ok: true, output: { content: 'private answer' } });
-  const appended = await call({ op: 'append', text: 'private question', revision: opened.revision, coManager, historyOnly: true });
+  const appended = await call({ op: 'append', text: 'private question', revision: opened.revision, coManager });
   if (!('revision' in appended)) throw new Error('missing conversation');
-  expect(appended.turns.map(turn => turn.input)).toEqual(['private question']);
+  expect(appended.turns.map(turn => turn.input)).toEqual(['legacy correction', 'private question']);
   await vi.waitFor(async () => {
-    const current = await call({ op: 'open', coManager, historyOnly: true });
+    const current = await call({ op: 'open', coManager });
     if (!('revision' in current)) throw new Error('missing conversation');
-    expect(current.turns.map(turn => turn.answer)).toEqual(['private answer']);
+    expect(current.turns.map(turn => turn.answer)).toEqual(['staff only', 'private answer']);
   });
   expect((await open()).turns.map(turn => turn.draft)).toEqual(['unpublished draft', '']);
   const [request, , options] = dispatch.mock.lastCall!;

@@ -9887,25 +9887,19 @@ ipcRoute('GET', '/api/sessions/:sessionId/history/:messageId/merge-forward', (re
   handleSessionHistoryMergeForwardGet(req, res, params.sessionId, params.messageId, sessionHistoryRouteDeps),
 );
 
-function guidanceMediaIpc(historyOnly: boolean): Handler {
-  return async (req, res, params) => {
+ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', async (req, res, params) => {
+  if (params.messageId.startsWith('duty-image-')) {
     if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
-    if (!params.messageId.startsWith('duty-image-')) return jsonRes(res, 404, { error: 'image_not_found' });
     const session = findOwnedSessionRecord(params.sessionId);
     const { readGuidanceImage } = await import('../services/private-guidance.js');
-    const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey, historyOnly);
+    const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey);
     if (!image) return jsonRes(res, 404, { error: 'image_not_found' });
     res.writeHead(200, { 'content-type': image.mimeType,
       ...(image.mimeType === 'application/octet-stream' ? { 'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(image.name) } : {}),
       'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
     res.end(image.bytes);
     return;
-  };
-}
-const legacyGuidanceMediaIpc = guidanceMediaIpc(false);
-ipcRoute('GET', '/api/sessions/:sessionId/private-history-media/:messageId/:resourceKey', guidanceMediaIpc(true));
-ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', async (req, res, params) => {
-  if (params.messageId.startsWith('duty-image-')) return legacyGuidanceMediaIpc(req, res, params);
+  }
   return handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps);
 });
 

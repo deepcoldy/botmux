@@ -123,7 +123,7 @@ it('retains an image-only input after a failed answer and restricts the original
   const [turn] = (await open()).turns;
   expect(io.generate).toHaveBeenCalledWith(expect.any(String), [image], undefined, turn.dispatchTurnId);
   expect(turn.images).toEqual([{ name: 'shot.png', mimeType: 'image/png' }]);
-  expect(readGuidanceImage(dir, session, turn.id, '0', true)?.bytes).toEqual(Buffer.from(image.dataBase64, 'base64'));
+  expect(readGuidanceImage(dir, session, turn.id, '0')?.bytes).toEqual(Buffer.from(image.dataBase64, 'base64'));
   expect(readGuidanceImage(dir, { ...session, sessionId: 'other' }, turn.id, '0')).toBeUndefined();
 });
 
