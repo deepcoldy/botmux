@@ -179,16 +179,38 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     try { child.kill(signal); } catch { /* */ }
   };
   let killTimer: NodeJS.Timeout | undefined;
+  const cleanupSignals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  const cleanup = () => {
+    clearTimeout(watchdog);
+    if (killTimer) clearTimeout(killTimer);
+    for (const sig of cleanupSignals) process.off(sig, onParentSignal);
+  };
+  let terminating = false;
+  const onParentSignal = (sig: NodeJS.Signals) => {
+    if (terminating) return;
+    terminating = true;
+    // statuslineHookCommand() 在 POSIX 下通过 `exec` 顶替外层 sh，宿主取消时的
+    // SIGTERM/SIGHUP/SIGINT 会直达本进程；同步清理 detached 的 chain 进程组，
+    // 防止用户状态栏子进程沦为孤儿，再按原信号退出以保留信号退出语义。
+    killGroup(sig);
+    cleanup();
+    try {
+      process.kill(process.pid, sig);
+    } catch {
+      process.exit(0);
+    }
+  };
+  for (const sig of cleanupSignals) process.on(sig, onParentSignal);
   const watchdog = setTimeout(() => {
     killGroup('SIGTERM');
     killTimer = setTimeout(() => {
       killGroup('SIGKILL');
+      cleanup();
       process.exit(0);
     }, STATUSLINE_CHAIN_KILL_GRACE_MS);
   }, STATUSLINE_CHAIN_TIMEOUT_MS);
   const finish = (code: number) => {
-    clearTimeout(watchdog);
-    if (killTimer) clearTimeout(killTimer);
+    cleanup();
     process.exit(code);
   };
   child.once('error', (error) => {

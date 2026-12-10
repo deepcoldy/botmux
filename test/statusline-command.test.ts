@@ -182,6 +182,80 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     expect((await runHookCommand(envGen2, raw)).status).toBe(0);
     expect(JSON.parse(readFileSync(file, 'utf-8')).launchGen).toBe('gen-2');
   }, 30_000);
+
+  it('经 /bin/sh -c 启动时通过 exec 原地顶替外层 sh（无中间 shell 进程，防止宿主杀外层 PID 产生孤儿）', async () => {
+    const dataDir = makeDir();
+    const env = baseEnv(dataDir, 'sess-exec-pid');
+    // chain 内的 $PPID 即运行 statusline-entry 的进程 PID；若 /bin/sh 未被 exec 替换
+    // （如 dash 执行不带 exec 的命令），$PPID 会是 fork 出的子进程，不等于 child.pid。
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s" "$PPID"';
+    const r = await new Promise<{ status: number | null; stdout: string; pid: number | undefined }>((resolve, reject) => {
+      const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+      let stdout = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (c: string) => { stdout += c; });
+      child.once('error', reject);
+      child.once('close', status => resolve({ status, stdout, pid: child.pid }));
+      child.stdin.end(JSON.stringify(PAYLOAD));
+    });
+    expect(r.status).toBe(0);
+    expect(r.pid).toBeDefined();
+    expect(Number(r.stdout.trim())).toBe(r.pid);
+  }, 30_000);
+
+  it('宿主向 statusline 进程发 SIGTERM 时，连同 detached 的 BOTMUX_STATUSLINE_CHAIN 进程组一并清理', async () => {
+    const dataDir = makeDir();
+    const pidFile = join(dataDir, 'chain.pid');
+    const env = baseEnv(dataDir, 'sess-sigterm-chain');
+    env.BOTMUX_CHAIN_PID_FILE = pidFile;
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; exec sleep 30';
+    const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'ignore', 'ignore'] });
+    let chainPid: number | undefined;
+    try {
+      child.stdin.end(JSON.stringify(PAYLOAD));
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = Number(readFileSync(pidFile, 'utf-8').trim());
+          if (Number.isInteger(parsed) && parsed > 0) {
+            chainPid = parsed;
+            break;
+          }
+        } catch { /* wait for chain to start */ }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(chainPid).toBeGreaterThan(0);
+
+      const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (code, signal) => resolve({ code, signal }));
+        child.kill('SIGTERM');
+      });
+      expect(exitInfo.signal).toBe('SIGTERM');
+
+      // Wait briefly for kernel to reap the detached chain process group.
+      let alive = true;
+      const reapDeadline = Date.now() + 3_000;
+      while (Date.now() < reapDeadline) {
+        try {
+          process.kill(chainPid!, 0);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+            alive = false;
+            break;
+          }
+          throw err;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (chainPid) {
+        try { process.kill(-chainPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 30_000);
 });
 
 describe('shouldSkipStatuslineWrite', () => {

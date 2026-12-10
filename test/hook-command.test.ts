@@ -81,15 +81,18 @@ describe('statuslineHookCommand', () => {
     expect(cmd).not.toContain('index-daemon');
   });
 
-  it('dist 态指向 dist/statusline-entry.js；Bun 运行时带 JSC 线程限制前缀，Node 不带', () => {
+  it('dist 态指向 dist/statusline-entry.js；POSIX 下带 exec 且 Bun 带 JSC 线程限制，Windows 不带', () => {
     const moduleUrl = pathToFileURL(join(tmpdir(), 'botmux', 'dist', 'adapters', 'hook-command.js')).href;
     const entry = join(tmpdir(), 'botmux', 'dist', 'statusline-entry.js');
     const quotedExec = `'${process.execPath}'`;
-    expect(statuslineHookCommand(false, moduleUrl, false, 'linux')).toBe(`${quotedExec} '${entry}'`);
+    expect(statuslineHookCommand(false, moduleUrl, false, 'linux')).toBe(`exec ${quotedExec} '${entry}'`);
     expect(statuslineHookCommand(false, moduleUrl, true, 'linux'))
-      .toBe(`BUN_JSC_numberOfGCMarkers=1 BUN_JSC_useConcurrentJIT=false ${quotedExec} '${entry}'`);
-    // Windows 的 shell 不支持 `A=b cmd` 前缀。
+      .toBe(`BUN_JSC_numberOfGCMarkers=1 BUN_JSC_useConcurrentJIT=false exec ${quotedExec} '${entry}'`);
+    expect(statuslineHookCommand(false, moduleUrl, true, 'darwin'))
+      .toBe(`BUN_JSC_numberOfGCMarkers=1 BUN_JSC_useConcurrentJIT=false exec ${quotedExec} '${entry}'`);
+    // Windows 的 shell 不支持 `A=b cmd` 前缀与 POSIX `exec`。
     expect(statuslineHookCommand(false, moduleUrl, true, 'win32')).toBe(`${quotedExec} '${entry}'`);
+    expect(statuslineHookCommand(false, moduleUrl, false, 'win32')).toBe(`${quotedExec} '${entry}'`);
   });
 });
 
