@@ -27,6 +27,8 @@ import {
 } from './model.js';
 import {
   SUPERAGENT_GUIDE_TEXT,
+  buildSuperAgentReceiptCard,
+  buildSuperAgentRelayCard,
   decideSuperAgentInboundRoute,
   formatHandbackRouterPrompt,
   formatPassthroughWorkerPrompt,
@@ -35,6 +37,7 @@ import {
   type SuperAgentInboundMessage,
   type SuperAgentRouteDecision,
 } from './router.js';
+import type { Brand } from '../../im/lark/lark-hosts.js';
 import { SuperAgentStore, superAgentDbPath } from './store.js';
 
 export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
@@ -80,6 +83,12 @@ export interface SuperAgentServiceDeps {
   getConfig: () => SuperAgentConfig | undefined;
   /** 在指定群/私聊发一条文本消息，返回飞书 messageId（om_...）。 */
   sendText: (chatId: string, text: string, uuid?: string) => Promise<string>;
+  /** 在指定群/私聊发一条飞书 JSON 2.0 卡片消息（可选，失败时回退 sendText）。 */
+  sendCard?: (chatId: string, cardJson: string, uuid?: string) => Promise<string>;
+  /** 查询某条种子消息对应的飞书话题 ID（omt_...），用于拼接直达子话题的 threadAppLink。 */
+  resolveThreadId?: (messageId: string) => Promise<string | undefined>;
+  /** 当前 Bot 所属飞书/Lark 品牌（决定 applink 域名）。 */
+  getBrand?: () => Brand;
   /** 回复指定消息，返回飞书 messageId（om_...）。 */
   replyText: (targetMessageId: string, text: string, replyInThread?: boolean, uuid?: string) => Promise<string>;
   /** 在本机当前 daemon 上投递一个 Worker 子 Thread 回合（复用 deliverOwnerBatchTurn）。 */
@@ -176,6 +185,28 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   let store: SuperAgentStore | null = null;
   const now = () => (deps.now ? deps.now() : Date.now());
   const log = (level: 'info' | 'warn', msg: string) => deps.log?.(level, `[superagent:${deps.larkAppId}] ${msg}`);
+  const brand = (): Brand => deps.getBrand?.() ?? 'feishu';
+
+  async function sendCardWithTextFallback(chatId: string, cardJson: string, fallbackText: string): Promise<string> {
+    if (deps.sendCard) {
+      try {
+        return await deps.sendCard(chatId, cardJson);
+      } catch (err) {
+        log('warn', `sendCard failed in ${chatId}, falling back to text: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return deps.sendText(chatId, fallbackText);
+  }
+
+  async function tryResolveThreadId(messageId: string): Promise<string | undefined> {
+    if (!deps.resolveThreadId) return undefined;
+    try {
+      const tid = await deps.resolveThreadId(messageId);
+      return typeof tid === 'string' && tid.startsWith('omt_') ? tid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   function getStore(): SuperAgentStore {
     if (!store) {
@@ -355,7 +386,15 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     db.settleRoutingEvent(deps.larkAppId, message.messageId, 'delivered', { detail, now: now() });
 
     let receiptMessageId: string | undefined;
-    if (isGlobalRouterSurface(cfg, message.chatId, message.chatType)) {
+    // 如果用户在私聊里直接点开子线程回复串发消息（rootId 正是该子线程的 workerThreadRoot），
+    // 不额外在子线程里刷「已直通」回执，让子线程内体验和原生直聊一致。
+    const typedDirectlyInsideSubThread = Boolean(
+      message.rootId
+      && deliveredTickets.length === 1
+      && deliveredTickets[0].workerChatId === message.chatId
+      && deliveredTickets[0].workerThreadRoot === message.rootId,
+    );
+    if (isGlobalRouterSurface(cfg, message.chatId, message.chatType) && !typedDirectlyInsideSubThread) {
       const ticketLabel = deliveredTickets.map(t => `${t.ticketId}（${t.title}）`).join('、');
       const partialNote = errors.length > 0 ? `\n⚠️ 部分投递失败：${errors.join('；')}` : '';
       receiptMessageId = await deps
@@ -444,9 +483,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ? (isValidChatId(req.workerChatId) ? req.workerChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_worker_chat', 'workerChatId 非法'); })())
         : (cfg.defaultWorkerChatId ?? caller.chatId);
 
-      // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId
+      // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
       const seedText = `🧵 [Super-Agent 子任务] ${title}\n来源入口：${caller.chatId}`;
       const threadRoot = await deps.sendText(workerChatId, seedText);
+      const workerThreadId = await tryResolveThreadId(threadRoot);
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg'; chatId: string; refId: string }> = [
         { kind: 'thread', chatId: workerChatId, refId: threadRoot },
       ];
@@ -465,6 +505,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         workerAppId,
         workerChatId,
         workerThreadRoot: threadRoot,
+        ...(workerThreadId ? { workerThreadId } : {}),
         workingDir: req.workingDir ?? caller.workingDir,
         initialSubscriptions: initialSubs,
         now: ts,
@@ -508,26 +549,40 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         );
       }
 
-      // 4. 在全局入口发带锚点的回执卡（若种子本身不在全局入口），自动订阅为 anchor_msg
+      // 4. 在全局入口发带直达子话题链接的 JSON 2.0 回执卡（若种子本身不在全局入口），自动订阅为 anchor_msg
+      let latestTicket = db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket;
+      if (!latestTicket.workerThreadId) {
+        const resolvedAfterSpawn = await tryResolveThreadId(threadRoot);
+        if (resolvedAfterSpawn) {
+          latestTicket = db.updateTicket(deps.larkAppId, ticket.ticketId, {
+            workerThreadId: resolvedAfterSpawn,
+            now: now(),
+          }) ?? latestTicket;
+        }
+      }
       let receiptMessageId: string | undefined = workerChatId === caller.chatId ? threadRoot : undefined;
       let warning: string | undefined;
       if (workerChatId !== caller.chatId) {
         try {
-          receiptMessageId = await deps.sendText(
-            caller.chatId,
-            `📌 已创建并路由至子线程 **${ticket.ticketId}** · ${ticket.title}\n后续直接**引用本消息**或发送 \`#${ticket.ticketId} ...\` 即可零延迟直通该子线程。`,
-          );
-          db.subscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
+          const fallbackText = `📌 已创建并路由至子线程 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`;
+          const cardJson = buildSuperAgentReceiptCard({
+            ticket: latestTicket,
+            mode: 'new',
+            brief,
+            brand: brand(),
+          });
+          receiptMessageId = await sendCardWithTextFallback(caller.chatId, cardJson, fallbackText);
+          db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
         } catch (err) {
           warning = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
-          log('warn', `ticket ${ticket.ticketId} receipt post failed: ${warning}`);
+          log('warn', `ticket ${latestTicket.ticketId} receipt post failed: ${warning}`);
         }
       }
 
       return {
         action: 'route',
         mode: 'new',
-        ticket: db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket,
+        ticket: latestTicket,
         threadRoot,
         ...(sessionId ? { sessionId } : {}),
         ...(receiptMessageId ? { receiptMessageId } : {}),
@@ -577,10 +632,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     let receiptMessageId: string | undefined;
     try {
-      receiptMessageId = await deps.sendText(
-        caller.chatId,
-        `↪ 已路由追问到 **${updated.ticketId}** · ${updated.title}（后续引用本消息可直接免推理直通）。`,
-      );
+      const fallbackText = `↪ 已路由追问到 **${updated.ticketId}** · ${updated.title}（后续引用本消息可直接免推理直通）。`;
+      const cardJson = buildSuperAgentReceiptCard({
+        ticket: updated,
+        mode: 'existing',
+        brief: message,
+        brand: brand(),
+      });
+      receiptMessageId = await sendCardWithTextFallback(caller.chatId, cardJson, fallbackText);
       db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', caller.chatId, receiptMessageId, now());
     } catch { /* best-effort receipt */ }
 
@@ -618,8 +677,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!content) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
 
     const mappedStatus = mapRelayStatusToTicketStatus(req.status);
+    let resolvedThreadId = ticket.workerThreadId;
+    if (!resolvedThreadId && ticket.workerThreadRoot) {
+      resolvedThreadId = await tryResolveThreadId(ticket.workerThreadRoot);
+    }
     const updated = db.updateTicket(deps.larkAppId, ticket.ticketId, {
       ...(mappedStatus ? { status: mappedStatus } : {}),
+      ...(resolvedThreadId && !ticket.workerThreadId ? { workerThreadId: resolvedThreadId } : {}),
       summary: truncateField(content, SUPERAGENT_LIMITS.maxSummaryChars),
       lastRoutedAt: ts,
       now: ts,
@@ -631,14 +695,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ? '⏸ 需关注'
         : '🔄 进展';
 
-    const globalText = [
+    const fallbackText = [
       `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
       content,
       '',
       `（直接**引用本消息**或发送 \`#${updated.ticketId} ...\` 可直通回该子线程）`,
     ].join('\n');
 
-    const globalMessageId = await deps.sendText(updated.originChatId, globalText);
+    const cardJson = buildSuperAgentRelayCard({
+      ticket: updated,
+      status: req.status,
+      content,
+      brand: brand(),
+    });
+    const globalMessageId = await sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText);
     // 闭环关键：回传消息立即登记为 anchor_msg，用户引用即走 Fast Path 0 成本直通
     if (isTicketActiveStatus(updated.status)) {
       db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', updated.originChatId, globalMessageId, ts);

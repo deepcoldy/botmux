@@ -28,6 +28,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
   };
 
   const sentTexts: Array<{ chatId: string; text: string; messageId: string }> = [];
+  const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
   const repliedTexts: Array<{ targetMessageId: string; text: string; messageId: string }> = [];
   const localWorkerTurns: Array<{ chatId: string; threadRootId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string }> = [];
@@ -35,6 +36,7 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
 
   let failNextLocalWorker = false;
   let failNextSendTextInChat: string | null = null;
+  let resolvedThreadIds: Record<string, string> = {};
 
   const service: SuperAgentService = createSuperAgentService({
     larkAppId: 'cli_router',
@@ -49,6 +51,16 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
       sentTexts.push({ chatId, text, messageId });
       return messageId;
     },
+    sendCard: async (chatId, cardJson) => {
+      if (failNextSendTextInChat === chatId) {
+        failNextSendTextInChat = null;
+        throw new Error('simulated_lark_card_failure');
+      }
+      const messageId = `om_card_${msgSeq++}`;
+      sentCards.push({ chatId, cardJson, messageId });
+      return messageId;
+    },
+    resolveThreadId: async (messageId) => resolvedThreadIds[messageId],
     replyText: async (targetMessageId, text) => {
       const messageId = `om_reply_${msgSeq++}`;
       repliedTexts.push({ targetMessageId, text, messageId });
@@ -83,12 +95,14 @@ function setupHarness(initialConfig?: SuperAgentConfig) {
     dataDir,
     service,
     sentTexts,
+    sentCards,
     repliedTexts,
     localWorkerTurns,
     localRouterTurns,
     peerDeliveries,
     setNow: (ms: number) => { currentNow = ms; },
     setConfig: (next: SuperAgentConfig | undefined) => { config = next; },
+    setResolvedThreadId: (msgId: string, threadId: string) => { resolvedThreadIds[msgId] = threadId; },
     failNextLocalWorkerOnce: () => { failNextLocalWorker = true; },
     failNextSendTextOnce: (chatId: string) => { failNextSendTextInChat = chatId; },
   };
@@ -130,7 +144,10 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       const threadRoot = String(routed.threadRoot);
       const receiptMsgId = String(routed.receiptMessageId);
       expect(threadRoot).toMatch(/^om_sent_/);
-      expect(receiptMsgId).toMatch(/^om_sent_/);
+      expect(receiptMsgId).toMatch(/^om_card_/);
+      expect(h.sentCards).toHaveLength(1);
+      // 尚未拿到 omt_ 时，卡片回落到打开子任务群深链
+      expect(h.sentCards[0].cardJson).toContain('applink.feishu.cn/client/chat/open');
       expect(h.localWorkerTurns).toHaveLength(1);
       expect(h.localWorkerTurns[0].chatId).toBe('oc_worker_pool');
       expect(h.localWorkerTurns[0].threadRootId).toBe(threadRoot);
@@ -164,7 +181,8 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       expect(h.localWorkerTurns[1].threadRootId).toBe(threadRoot);
       expect(h.localWorkerTurns[1].prompt).toContain('东南亚集群的超时配置');
 
-      // 4. Worker 通过 relay 回传阶段进展 → 自动把新回传消息登记为 anchor_msg
+      // 4. Worker 通过 relay 回传阶段进展 → 懒解析 omt_ 并发出带 threadAppLink 的飞书 JSON 2.0 卡片，同时登记 anchor_msg
+      h.setResolvedThreadId(threadRoot, 'omt_topic_001');
       const relayed = await h.service.handleCli(
         {
           action: 'relay',
@@ -181,6 +199,9 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       );
       const relayedGlobalMsgId = String(relayed.globalMessageId);
       expect(relayed.anchorSubscribed).toBe(true);
+      const relayCard = JSON.parse(h.sentCards[h.sentCards.length - 1].cardJson);
+      expect(relayCard.schema).toBe('2.0');
+      expect(JSON.stringify(relayCard)).toContain('open_thread_id=omt_topic_001');
 
       // 5. 用户直接引用这条 relay 进展消息 → 再次零成本直通进子 Thread
       const ptChain = await h.service.tryHandleInbound({
@@ -212,17 +233,61 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       expect(h.localWorkerTurns[3].prompt).toContain('确认下灰度范围');
       expect(h.localWorkerTurns[3].prompt).not.toContain('#T-1 确认下灰度范围');
 
-      // 7. 同一消息直接发在 Worker 自身线程内 → 不触发自回环直通
+      // 7. 同一消息直接发在群内 Worker 自身线程内（routingScope='thread'） → 不触发自回环直通
       const selfThreadMsg = await h.service.tryHandleInbound({
         routerAppId: 'cli_router',
         chatId: 'oc_worker_pool',
         chatType: 'group',
+        routingScope: 'thread',
         messageId: 'om_in_worker_thread',
         rootId: threadRoot,
         text: '我在子话题里直接和你聊',
         isSlashCommand: false,
       });
       expect(selfThreadMsg.handled).toBe(false);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('私聊无独立承载群时：用户点开私聊子回复串直接打字（routingScope=chat）可零噪音直通进子 Worker', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '私聊内子线程', brief: '排查内存泄漏' },
+        { sessionId: 'sess_dm_router', larkAppId: 'cli_router', chatId: 'oc_dm_only', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      const dmSeedRoot = String(routed.threadRoot);
+
+      // 私聊下 event-dispatcher 将所有 DM 消息折成 routingScope='chat'；用户在子回复串里打字必须直通子 Worker，且不刷多余回执
+      const replyInDmSubThread = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_only',
+        chatType: 'p2p',
+        routingScope: 'chat',
+        messageId: 'om_dm_sub_reply_1',
+        rootId: dmSeedRoot,
+        parentId: dmSeedRoot,
+        text: '顺便打个 heap snapshot',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(replyInDmSubThread).toEqual({
+        handled: true,
+        outcome: 'passthrough_delivered',
+        ticketIds: ['T-1'],
+      });
+      expect(h.localWorkerTurns).toHaveLength(2);
+      expect(h.localWorkerTurns[1].threadRootId).toBe(dmSeedRoot);
+      expect(h.localWorkerTurns[1].prompt).toContain('顺便打个 heap snapshot');
+      // 在子线程内部直接回复时，不额外发「已直通」噪音回执
+      expect(h.repliedTexts).toHaveLength(0);
     } finally {
       h.service.close();
     }
@@ -252,7 +317,7 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         chatId: 'oc_dm_user',
         chatType: 'p2p',
         messageId: 'om_cmd_1',
-        parentId: h.sentTexts[1].messageId,
+        parentId: h.sentCards[0].messageId,
         text: '/help',
         isSlashCommand: true,
       });
@@ -310,13 +375,14 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
   it('对抗场景 ② 半步失败恢复：Worker 投递失败可重试不永久静默；回执发送失败不丢工单；重复事件幂等', async () => {
     const h = setupHarness();
     try {
-      // 场景 2a：route --new 时回执发群失败，但 Worker 已启动 → 保留工单并返回 warning
+      // 场景 2a：route --new 时卡片发送失败 → 自动降级纯文本发送并保留锚点订阅
       h.failNextSendTextOnce('oc_dm_user');
       const routed = await h.service.handleCli(
         { action: 'route', isNew: true, title: '半步测试', brief: '验证回执容错' },
         { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' },
       );
-      expect(String(routed.warning)).toContain('receipt_post_failed');
+      expect(String(routed.receiptMessageId)).toMatch(/^om_sent_/);
+      expect(routed.warning).toBeUndefined();
       expect(h.localWorkerTurns).toHaveLength(1);
 
       // 场景 2b：直通投递首次失败 → 落盘 failed，同一消息重试可以接管成功

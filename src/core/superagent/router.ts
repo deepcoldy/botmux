@@ -21,11 +21,14 @@ import {
   type SuperAgentRoutingPath,
   type SuperAgentTicket,
 } from './model.js';
+import { chatAppLink, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 
 export interface SuperAgentInboundMessage {
   routerAppId: string;
   chatId: string;
   chatType: 'group' | 'p2p';
+  /** 当前消息经 event-dispatcher 路由后的作用域；仅 `thread` 时表明已落在子线程自身会话。 */
+  routingScope?: 'thread' | 'chat';
   messageId: string;
   rootId?: string;
   parentId?: string;
@@ -79,8 +82,12 @@ function isSameWorkerThread(
   routerAppId: string,
   chatId: string,
   rootId: string | undefined,
+  routingScope: 'thread' | 'chat' | undefined,
 ): boolean {
-  if (!rootId) return false;
+  // 只有当入站路由本身已落在该子线程的 thread-scope 会话时才跳过直通；
+  // 私聊模式下 DM 消息被 event-dispatcher 折叠为 chat-scope（指向全局 Router），
+  // 用户点开私聊子回复串发消息时 routingScope === 'chat'，必须继续走直通进入子 Worker！
+  if (!rootId || routingScope !== 'thread') return false;
   return (
     (ticket.workerAppId ?? routerAppId) === routerAppId
     && ticket.workerChatId === chatId
@@ -136,7 +143,7 @@ export function decideSuperAgentInboundRoute(input: {
       seen.add(refId);
       const matched = lookup
         .findTicketsBySubscription(message.routerAppId, 'anchor_msg', message.chatId, refId)
-        .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId));
+        .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
       if (matched.length > 0) {
         return {
           kind: 'passthrough',
@@ -153,7 +160,7 @@ export function decideSuperAgentInboundRoute(input: {
   if (message.rootId) {
     const subscribed = lookup
       .findTicketsBySubscription(message.routerAppId, 'thread', message.chatId, message.rootId)
-      .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId));
+      .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
     if (subscribed.length > 0) {
       return {
         kind: 'passthrough',
@@ -317,6 +324,84 @@ export function formatHandbackRouterPrompt(input: {
     }
   }
   return lines.join('\n');
+}
+
+export function buildSuperAgentThreadJumpMarkdown(ticket: SuperAgentTicket, brand: Brand = 'feishu'): string {
+  if (!ticket.workerChatId) return '';
+  if (ticket.workerThreadId) {
+    return `[🔗 打开子话题](${threadAppLink(ticket.workerChatId, ticket.workerThreadId, brand)})`;
+  }
+  if (ticket.workerChatId !== ticket.originChatId) {
+    return `[🔗 打开子任务群](${chatAppLink(ticket.workerChatId, brand)})`;
+  }
+  return '';
+}
+
+/** 构造全局入口的「已路由/新建子线程」飞书 JSON 2.0 卡片（带直达子话题深链）。 */
+export function buildSuperAgentReceiptCard(input: {
+  ticket: SuperAgentTicket;
+  mode: 'new' | 'existing';
+  brief?: string;
+  brand?: Brand;
+}): string {
+  const { ticket, mode, brief, brand = 'feishu' } = input;
+  const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand);
+  const titlePrefix = mode === 'new' ? '🧵 已创建子线程' : '↪ 已路由至子线程';
+  const bodyLines = [
+    mode === 'new'
+      ? `已将任务派发给隔离的子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`
+      : `已将追问转发给子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`,
+    ...(brief ? [`> ${escapeInline(brief).slice(0, 180)}`] : []),
+    ...(jumpLink ? [`${jumpLink}`] : []),
+    `<font color='grey'>直接**引用本卡片**或发送 #${ticket.ticketId} ... 即可零延迟直通该子线程</font>`,
+  ];
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `${titlePrefix} · ${ticket.ticketId}` },
+      template: 'blue',
+    },
+    body: {
+      direction: 'vertical',
+      elements: [{ tag: 'markdown', content: bodyLines.join('\n\n') }],
+    },
+  });
+}
+
+/** 构造子 Worker 回传给全局入口的飞书 JSON 2.0 进展/结果卡片（带直达子话题深链）。 */
+export function buildSuperAgentRelayCard(input: {
+  ticket: SuperAgentTicket;
+  status?: string;
+  content: string;
+  brand?: Brand;
+}): string {
+  const { ticket, status, content, brand = 'feishu' } = input;
+  const isDone = status === 'completed' || ticket.status === 'done';
+  const isWarn = status === 'blocked' || status === 'failed' || ticket.status === 'waiting';
+  const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
+  const badge = isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
+  const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand);
+  const footerParts = [
+    ...(jumpLink ? [jumpLink] : []),
+    `<font color='grey'>直接引用本卡片或发送 #${ticket.ticketId} ... 可直通回该子线程</font>`,
+  ];
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `${badge} · ${ticket.ticketId} ${escapeInline(ticket.title)}` },
+      template,
+    },
+    body: {
+      direction: 'vertical',
+      elements: [
+        { tag: 'markdown', content },
+        { tag: 'hr' },
+        { tag: 'markdown', content: footerParts.join(' ｜ ') },
+      ],
+    },
+  });
 }
 
 export const SUPERAGENT_GUIDE_TEXT = `# botmux Super-Agent 使用指南

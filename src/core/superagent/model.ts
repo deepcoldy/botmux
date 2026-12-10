@@ -89,6 +89,8 @@ export interface SuperAgentTicket {
   workerAppId?: string;
   workerChatId?: string;
   workerThreadRoot?: string;
+  /** 飞书话题 ID（omt_...），用于拼接点击直达子话题的 threadAppLink。 */
+  workerThreadId?: string;
   workerSessionId?: string;
   workingDir?: string;
   createdAt: number;

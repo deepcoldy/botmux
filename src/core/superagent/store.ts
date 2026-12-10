@@ -27,7 +27,7 @@ import {
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export interface CreateTicketInput {
   routerAppId: string;
@@ -40,6 +40,7 @@ export interface CreateTicketInput {
   workerAppId?: string;
   workerChatId?: string;
   workerThreadRoot?: string;
+  workerThreadId?: string;
   workerSessionId?: string;
   workingDir?: string;
   initialSubscriptions?: Array<{ kind: SuperAgentSubscriptionKind; chatId: string; refId: string }>;
@@ -53,6 +54,7 @@ export interface UpdateTicketInput {
   workerAppId?: string;
   workerChatId?: string;
   workerThreadRoot?: string;
+  workerThreadId?: string;
   workerSessionId?: string;
   workingDir?: string;
   lastRoutedAt?: number;
@@ -95,6 +97,7 @@ interface TicketRow {
   worker_app_id: string | null;
   worker_chat_id: string | null;
   worker_thread_root: string | null;
+  worker_thread_id: string | null;
   worker_session_id: string | null;
   working_dir: string | null;
   created_at: number;
@@ -147,6 +150,7 @@ function rowToTicket(row: TicketRow): SuperAgentTicket {
     ...(row.worker_app_id ? { workerAppId: row.worker_app_id } : {}),
     ...(row.worker_chat_id ? { workerChatId: row.worker_chat_id } : {}),
     ...(row.worker_thread_root ? { workerThreadRoot: row.worker_thread_root } : {}),
+    ...(row.worker_thread_id ? { workerThreadId: row.worker_thread_id } : {}),
     ...(row.worker_session_id ? { workerSessionId: row.worker_session_id } : {}),
     ...(row.working_dir ? { workingDir: row.working_dir } : {}),
     createdAt: Number(row.created_at),
@@ -236,6 +240,7 @@ export class SuperAgentStore {
           worker_app_id TEXT,
           worker_chat_id TEXT,
           worker_thread_root TEXT,
+          worker_thread_id TEXT,
           worker_session_id TEXT,
           working_dir TEXT,
           created_at INTEGER NOT NULL,
@@ -292,6 +297,12 @@ export class SuperAgentStore {
 
         PRAGMA user_version = ${SCHEMA_VERSION};
       `);
+    } else if (version < 2) {
+      const cols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+      if (!cols.some(c => c.name === 'worker_thread_id')) {
+        this.db.exec('ALTER TABLE sa_tickets ADD COLUMN worker_thread_id TEXT;');
+      }
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     }
   }
 
@@ -338,9 +349,9 @@ export class SuperAgentStore {
           INSERT INTO sa_tickets (
             router_app_id, ticket_id, seq, title, summary, status,
             origin_chat_id, origin_message_id, owner_open_id,
-            worker_app_id, worker_chat_id, worker_thread_root, worker_session_id,
+            worker_app_id, worker_chat_id, worker_thread_root, worker_thread_id, worker_session_id,
             working_dir, created_at, updated_at, last_routed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -355,6 +366,7 @@ export class SuperAgentStore {
           input.workerAppId ?? null,
           input.workerChatId ?? null,
           input.workerThreadRoot ?? null,
+          input.workerThreadId ?? null,
           input.workerSessionId ?? null,
           input.workingDir ?? null,
           now,
@@ -394,6 +406,7 @@ export class SuperAgentStore {
       const nextWorkerAppId = patch.workerAppId !== undefined ? patch.workerAppId : current.workerAppId;
       const nextWorkerChatId = patch.workerChatId !== undefined ? patch.workerChatId : current.workerChatId;
       const nextWorkerThreadRoot = patch.workerThreadRoot !== undefined ? patch.workerThreadRoot : current.workerThreadRoot;
+      const nextWorkerThreadId = patch.workerThreadId !== undefined ? patch.workerThreadId : current.workerThreadId;
       const nextWorkerSessionId = patch.workerSessionId !== undefined ? patch.workerSessionId : current.workerSessionId;
       const nextWorkingDir = patch.workingDir !== undefined ? patch.workingDir : current.workingDir;
       const nextLastRoutedAt = patch.lastRoutedAt ?? current.lastRoutedAt;
@@ -402,7 +415,7 @@ export class SuperAgentStore {
         .prepare(`
           UPDATE sa_tickets
           SET title = ?, summary = ?, status = ?,
-              worker_app_id = ?, worker_chat_id = ?, worker_thread_root = ?, worker_session_id = ?,
+              worker_app_id = ?, worker_chat_id = ?, worker_thread_root = ?, worker_thread_id = ?, worker_session_id = ?,
               working_dir = ?, updated_at = ?, last_routed_at = ?
           WHERE router_app_id = ? AND ticket_id = ?
         `)
@@ -413,6 +426,7 @@ export class SuperAgentStore {
           nextWorkerAppId ?? null,
           nextWorkerChatId ?? null,
           nextWorkerThreadRoot ?? null,
+          nextWorkerThreadId ?? null,
           nextWorkerSessionId ?? null,
           nextWorkingDir ?? null,
           now,

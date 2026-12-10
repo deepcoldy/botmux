@@ -31395,6 +31395,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       routerAppId: larkAppId,
       chatId,
       chatType,
+      routingScope: scope,
       messageId,
       ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
       ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
@@ -34718,6 +34719,7 @@ async function handleThreadReplyAdmittedInner(
       routerAppId: larkAppId,
       chatId: ctxChatId,
       chatType: ctxChatType,
+      routingScope: scope,
       messageId: parsed.messageId,
       ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
       ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
@@ -43393,6 +43395,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     dataDir: config.session.dataDir,
     getConfig: () => getBot(cfg.larkAppId).config.superAgent,
     sendText: (chatId, text, uuid) => sendMessage(cfg.larkAppId, chatId, text, 'text', uuid),
+    sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
+    getBrand: () => getBotBrand(cfg.larkAppId),
+    resolveThreadId: async messageId => {
+      const detail = await getMessageDetail(cfg.larkAppId, messageId, { userCardContent: false, timeoutMs: 5_000 });
+      const tid = detail?.items?.[0]?.thread_id;
+      return typeof tid === 'string' && tid.startsWith('omt_') ? tid : undefined;
+    },
     replyText: (targetMessageId, text, replyInThread, uuid) =>
       replyMessage(cfg.larkAppId, targetMessageId, text, 'text', replyInThread ?? false, uuid),
     deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
