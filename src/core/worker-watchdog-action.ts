@@ -15,7 +15,11 @@ export interface WatchdogProposal extends WatchdogTarget {
   case: 'A' | 'B';
 }
 
-type Attempt = { target: WatchdogTarget; issuedAt: number; exited: boolean; reportedTimeout: boolean };
+type Attempt = {
+  target: WatchdogTarget;
+  issuedAt: number;
+  exit: 'waiting' | 'confirmed' | 'unconfirmed' | 'reported';
+};
 
 export interface WatchdogActionDeps {
   now(): number;
@@ -44,6 +48,15 @@ export function createWorkerWatchdogActionPort(deps: WatchdogActionDeps) {
   let attempt: Attempt | undefined;
   let paused = false;
   const recent = new Map<string, number>();
+  function expireExitWindow(a: Attempt): boolean {
+    const elapsed = deps.now() - a.issuedAt;
+    if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < TERM_CONFIRM_MS) return false;
+    // The exit callback may run before the timeout tick. Latch the refusal
+    // here so delayed reporting or a regressed clock cannot reopen it.
+    a.exit = 'unconfirmed';
+    paused = true;
+    return true;
+  }
   const permits = (p: WatchdogPolicy, q: WatchdogProposal): boolean =>
     p.mode === 'enforce' && !p.invalid && watchdogPolicyKey(p) === q.policyKey
     && (q.case === 'A' || p.bEnforce);
@@ -63,7 +76,7 @@ export function createWorkerWatchdogActionPort(deps: WatchdogActionDeps) {
           return false;
         }
         // Claim before invoking the signaller, including reentrant requests.
-        attempt = { target: { ...p }, issuedAt: now, exited: false, reportedTimeout: false };
+        attempt = { target: { ...p }, issuedAt: now, exit: 'waiting' };
         recent.set(p.sessionKey, now);
         try {
           if (live.term('SIGTERM')) return true;
@@ -74,20 +87,21 @@ export function createWorkerWatchdogActionPort(deps: WatchdogActionDeps) {
     },
     observeExit(target: WatchdogTarget): boolean {
       // Called only from the exact ChildProcess's real exit event, never from .killed.
-      if (!attempt || !sameTarget(attempt.target, target)) return false;
-      attempt.exited = true;
+      if (attempt?.exit !== 'waiting' || !sameTarget(attempt.target, target) || expireExitWindow(attempt)) return false;
+      attempt.exit = 'confirmed';
       return true;
     },
     reconcile(target: WatchdogTarget, outcome: 'resumed_and_reconciled' | 'unconfirmed'): boolean {
-      if (!attempt || !sameTarget(attempt.target, target) || !attempt.exited) return false;
+      if (attempt?.exit !== 'confirmed' || !sameTarget(attempt.target, target)) return false;
       attempt = undefined;
       if (outcome !== 'resumed_and_reconciled') paused = true;
       return true;
     },
     tick(): 'term_unconfirmed' | undefined {
-      if (!attempt || attempt.exited || attempt.reportedTimeout || deps.now() - attempt.issuedAt < TERM_CONFIRM_MS) return;
-      attempt.reportedTimeout = true;
-      paused = true;
+      if (!attempt) return;
+      if (attempt.exit === 'waiting') expireExitWindow(attempt);
+      if (attempt.exit !== 'unconfirmed') return;
+      attempt.exit = 'reported';
       return 'term_unconfirmed';
     },
   };
