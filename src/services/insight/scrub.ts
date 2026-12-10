@@ -90,10 +90,20 @@ const IDENT_CORE = `[A-Za-z0-9_-]{0,48}${KEY}[A-Za-z0-9_-]{0,48}`;
 const ASSIGN_CANDIDATE_PATTERN = new RegExp(`\\b(${IDENT_CORE})\\s*([=:])\\s*`, 'gi');
 const FLAG_CANDIDATE_PATTERN = new RegExp(`(--?${IDENT_CORE})(\\s+)`, 'gi');
 const EXPLICIT_ENV_PATTERN = /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*(=|:)\s*([^\s&]+)/g;
-// Long unbroken ASCII alphanumerics can be opaque credentials, including
-// AWS secret access keys. Keep masking them even inside angle brackets.
-const PLACEHOLDER_VALUE = /^<(?![A-Za-z0-9]{20,}>$)[\p{L}\p{N}_.-]+>$/u;
+// Accept conventional doc labels, since opaque credentials can contain the
+// same characters as a placeholder and may also appear in angle brackets.
+const PLACEHOLDER_LABELS = new Set([
+  'key', 'id', 'uid', 'value', 'user_id', 'app_id',
+  'feature_key', 'fg_name', 'fg名称',
+  'token', 'your_token', 'secret', 'password', 'api_key',
+  'app_secret', 'access_key', 'secret_key', 'ssh_key',
+]);
 const URL_QUERY_PATTERN = /(https?:\/\/[^\s?]+)\?([^\s]+)/gi;
+
+function isPlaceholderValue(value: string): boolean {
+  return value.startsWith('<') && value.endsWith('>')
+    && PLACEHOLDER_LABELS.has(value.slice(1, -1).toLowerCase());
+}
 
 /** Scan key=value / --flag value candidates linearly. `valueIsDelimiter`
  *  defines the value run boundary (assign: whitespace or `&`; flag: any
@@ -124,7 +134,7 @@ function redactKeyCandidates(
     while (valueEnd < text.length && !valueIsDelimiter(text[valueEnd]!)) valueEnd++;
     if (valueEnd === prefixEnd) continue; // separator at end / no value
     re.lastIndex = valueEnd;
-    if (text[prefixEnd] === '<' && PLACEHOLDER_VALUE.test(text.slice(prefixEnd, valueEnd))) continue;
+    if (text[prefixEnd] === '<' && isPlaceholderValue(text.slice(prefixEnd, valueEnd))) continue;
     out += text.slice(last, match.index) + format(ident, match[2] ?? '');
     last = valueEnd;
   }
@@ -139,7 +149,7 @@ export function scrubSecrets(text: string): string {
   for (const re of DIRECT_SECRET_PATTERNS) out = out.replace(re, '<redacted>');
   out = redactKeyCandidates(out, ASSIGN_CANDIDATE_PATTERN, ch => /[\s&]/.test(ch), (ident, sep) => `${ident}${sep}<redacted>`);
   out = out.replace(EXPLICIT_ENV_PATTERN, (match, ident: string, sep: string, value: string) =>
-    PLACEHOLDER_VALUE.test(value) ? match : `${ident}${sep}<redacted>`);
+    isPlaceholderValue(value) ? match : `${ident}${sep}<redacted>`);
   out = redactKeyCandidates(out, FLAG_CANDIDATE_PATTERN, ch => /\s/.test(ch), ident => `${ident} <redacted>`);
   out = out.replace(URL_QUERY_PATTERN, (_m, a: string) => `${a}?<redacted>`);
   return out;

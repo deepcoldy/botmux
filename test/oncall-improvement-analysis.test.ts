@@ -684,11 +684,14 @@ describe('Oncall analyzer boundary', () => {
     expect(JSON.parse(prepared!.json).content).toBe(content);
   });
 
-  it('blocks a bracketed AWS-style credential in skill targets and scrubs it from evidence', () => {
-    const content = 'AWS_SECRET_ACCESS_KEY=<ExampleAccessKeyMaterialForTests01234567>';
+  it.each([
+    ['AWS_SECRET_ACCESS_KEY', 'ExampleAccessKeyMaterialForTests01234567'],
+    ['STRIPE_SECRET_KEY', 'sk_live_abcdefghijklmnop123456'],
+  ])('blocks a bracketed %s credential in skill targets and scrubs it from evidence', (name, value) => {
+    const content = `${name}=<${value}>`;
     expect(() => prepareImprovementTargets([{ id: 'skill-credential', kind: 'skill', content }]))
       .toThrow(SensitiveTargetContentError);
-    expect(evidenceText(content)).toBe('AWS_SECRET_ACCESS_KEY=<redacted>');
+    expect(evidenceText(content)).toBe(`${name}=<redacted>`);
   });
 
   it('blocks unknown concatenated *key credentials at the target gate but keeps ordinary -key words (R2 P2-1)', () => {

@@ -15,6 +15,7 @@ describe('insight scrub', () => {
 
   it.each([
     'token=<KEY>',
+    'token=<UID>',
     '--token <KEY>',
     '--token <your_token>',
     'api_key=<FG名称>',
@@ -44,6 +45,12 @@ describe('insight scrub', () => {
     ['OPENAI_API_KEY=', 'abcdefghijklmnop123456'],
     ['BOTMUX_CUSTOM=', 'abcdefghijklmnop123456'],
     ['--token ', 'abcdefghijklmnop123456'],
+    ['STRIPE_SECRET_KEY=', 'sk_live_abcdefghijklmnop123456'],
+    ['token=', 'abcdefghijklmnop_qrstuvwxyz123456'],
+    ['token=', 'abcdefghijklmnop-qrstuvwxyz123456'],
+    ['token=', 'abcdefghijklmnop.qrstuvwxyz123456'],
+    ['api_key=', 'aB3dE9fG2hI4jK6l'],
+    ['--token ', 'abcdefghijklmnopqrs'],
   ])('still redacts an opaque credential wrapped in angle brackets after %s', (prefix, value) => {
     expect(scrubSecrets(`${prefix}<${value}>`)).toBe(`${prefix}<redacted>`);
   });
