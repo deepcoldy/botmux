@@ -91,7 +91,11 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
   });
 }
 
-const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
+const failureReasons: Record<string, [zh: string, en: string]> = {
+  analyzer_timeout: [
+    '分析器在 10 分钟内未完成本批复盘（analyzer_timeout）。',
+    'The analyzer did not finish this batch within 10 minutes (analyzer_timeout).',
+  ],
   isolated_cli_unsupported: [
     '当前 Bot 的配置不支持所选的隔离 CLI 分析器。',
     'This Bot’s configuration does not support the selected isolated CLI analyzer.'],
@@ -114,7 +118,7 @@ const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
 export function buildOncallImprovementFailureCard(
   error: string, english: boolean, dashboardUrl?: string, mode: 'scheduled' | 'manual' = 'scheduled',
 ): string {
-  const messages = isCurrentBotCliFailure(error) ? currentBotCliFailureMessages[error] : isolatedFailureReasons[error];
+  const messages = isCurrentBotCliFailure(error) ? currentBotCliFailureMessages[error] : failureReasons[error];
   const reason = messages?.[english ? 1 : 0];
   const manual = mode === 'manual';
   const body = manual

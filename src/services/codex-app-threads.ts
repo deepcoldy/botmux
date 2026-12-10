@@ -41,6 +41,7 @@ interface PendingStructuredTurn {
   text: string;
   completed: boolean;
   rejectTools?: boolean;
+  maxOutputBytes: number;
   promise: Promise<string>;
   resolve: (text: string) => void;
   reject: (err: Error) => void;
@@ -210,7 +211,8 @@ export class CodexAppServerProbe {
       detached: this.useProcessGroup,
     });
     this.unregisterForceClose = registerForceClose?.(() => this.forceClose());
-    this.child.stdout.on('data', chunk => this.rpc.push(chunk.toString('utf8')));
+    this.child.stdout.setEncoding('utf8');
+    this.child.stdout.on('data', chunk => this.rpc.push(chunk));
     // An app-server that stops reading (crashed, closed stdin) makes the next
     // write fail asynchronously with EPIPE. Unhandled, that stream 'error' is
     // thrown at process level, and the daemon runs these probes with no
@@ -260,7 +262,8 @@ export class CodexAppServerProbe {
   }
 
   async generateStructuredTurn(
-    threadId: string, input: JsonObject[], outputSchema: JsonObject, effort: string, rejectTools = false,
+    threadId: string, input: JsonObject[], outputSchema: JsonObject | undefined, effort: string | undefined,
+    rejectTools = false, maxOutputBytes = 1_024,
   ): Promise<string> {
     if (this.structuredTurns.has(threadId)) throw new Error('Codex thread already has an active structured turn');
 
@@ -275,6 +278,7 @@ export class CodexAppServerProbe {
       text: '',
       completed: false,
       rejectTools,
+      maxOutputBytes,
       promise,
       resolve: resolveTurn,
       reject: rejectTurn,
@@ -494,14 +498,20 @@ export class CodexAppServerProbe {
 
     if (method === 'item/agentMessage/delta' && typeof event.delta === 'string') {
       titleTurn.text += event.delta;
-      if (titleTurn.rejectTools && titleTurn.text.length > 1_024) {
+      if (titleTurn.rejectTools && Buffer.byteLength(titleTurn.text) > titleTurn.maxOutputBytes) {
         titleTurn.text = '';
         titleTurn.reject(new Error('Oversized Codex classifier output'));
       }
       return;
     }
     if (method === 'item/completed' && event.item?.type === 'agentMessage') {
-      if (typeof event.item.text === 'string') titleTurn.text = event.item.text;
+      if (typeof event.item.text === 'string') {
+        if (titleTurn.rejectTools && Buffer.byteLength(event.item.text) > titleTurn.maxOutputBytes) {
+          titleTurn.reject(new Error('Oversized Codex structured output'));
+          return;
+        }
+        titleTurn.text = event.item.text;
+      }
       return;
     }
     if (method === 'turn/failed') {
