@@ -14105,8 +14105,12 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     sessionId: boundAsk.sessionId,
     questions: boundAsk.questions,
     // Async asks outlive their originating reply card; document asks are
-    // delivered privately; a native gateway shows its asks itself.
-    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway'
+    // delivered privately; a native gateway shows its asks itself. A --no-wait
+    // ask also parks across the turn boundary: the CLI exits and the agent turn
+    // ends immediately, which finalizes the unified reply card and marks its
+    // unanswered inline asks runtimeInvalidated/unclickable. It must therefore
+    // use a standalone card that survives the turn and is settled by the sweep.
+    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway' || parsed.noWait === true
       ? undefined
       : replyCardAskTarget(askSession, boundAsk, body),
     deliveryTarget: documentDelivery,
