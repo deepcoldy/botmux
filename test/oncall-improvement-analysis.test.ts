@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
-import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, selectImprovementChats, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { collectImprovementEvidence, evidenceText, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
@@ -52,10 +52,10 @@ describe('Oncall evidence collection', () => {
       sessions, conversation, read, signal,
       protection: { redactMessage: raw => raw, sessionHasProtection: () => false } });
     expect(conversation.mock.calls.map(([session]) => session.sessionId)).toEqual(['allowed']);
-    expect(result.evidence.map(item => item.text)).toEqual(['Earlier context', 'Owner asks to record reproduction', 'Trace stopped', '[redacted] Follow-up context']);
-    expect(result.evidence[0]?.context).toBe(true);
+    expect(result.evidence.map(item => item.text)).toEqual(['Trace stopped', '[redacted] Follow-up context', 'Earlier context', 'Owner asks to record reproduction']);
+    expect(result.evidence.find(item => item.text === 'Earlier context')?.context).toBe(true);
     expect(new Set(result.evidence.map(item => item.id)).size).toBe(result.evidence.length);
-    expect(result.coverage.chatsSkipped).toEqual([{ chatId: 'oc_extra', reason: 'history_unavailable' }]);
+    expect(result.coverage.chatsSkipped).toEqual([{ chatId: 'oc_extra', name: 'Oncall support', reason: 'history_unavailable' }]);
   });
 
   it.each(['delivered', 'pending', 'unknown'] as const)('keeps %s protected results out of analyzer input', async status => {
@@ -591,19 +591,29 @@ describe('Oncall analyzer boundary', () => {
       const cfg = normalizeOncallSelfImprovementConfig({ enabled: true, time: '09:00', timezone: 'UTC', teamRole: true, skillPaths: paths })!;
       const targets = readImprovementTargets('cli_fixture', dir, cfg.teamRole, cfg.skillPaths);
       const observations = Array.from({ length: 46 }, (_, i) => ({
-        ...evidence[0]!, id: `obs-${i}`, text: 'Record context. '.repeat(69),
+        ...evidence[0]!, id: `obs-${i}`, chatId: `oc_${i}`, text: 'Record context. '.repeat(69),
       }));
       const received: string[] = [];
+      const omittedByInput = new Set<string>();
+      const reportedOmissions = new Set<string>();
       const analyze = vi.fn(async (_system: string, payload: string) => {
         expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(160_000);
         const view = JSON.parse(payload) as { targets: typeof targets; evidence: Evidence[] };
         received.push(...view.targets.map(item => item.id));
+        const presented = new Set(view.evidence.map(item => item.id));
+        for (const observation of observations) {
+          if (!presented.has(observation.id)) omittedByInput.add(observation.chatId);
+        }
         return JSON.stringify({ edits: view.targets.map(item => ({
           targetId: item.id, content: item.kind === 'role' ? 'Record reproduction steps.' : item.content.slice(0, -1) + 'y',
           rationale: 'Capture repeatable context.', evidenceIds: [view.evidence[0]!.id, view.evidence[0]!.id],
         })) });
       });
-      const edits = await analyzeImprovement({ analyze }, targets, observations, signal);
+      const edits = await analyzeImprovement({ analyze }, targets, observations, signal, undefined, undefined, {
+        onEvidenceOmitted: items => items.forEach(item => reportedOmissions.add(item.chatId!)),
+      });
+      expect(omittedByInput.size).toBeGreaterThan(0);
+      expect(reportedOmissions).toEqual(omittedByInput);
       expect(analyze.mock.calls.length).toBeGreaterThan(1);
       expect(received).toEqual(targets.map(item => item.id));
       expect(edits.map(edit => edit.targetId)).toEqual(received);
@@ -656,6 +666,16 @@ describe('Oncall analyzer boundary', () => {
     await expect(result).rejects.toMatchObject({ analyzerOutput: answers[0] });
   });
 
+  it('asks for inclusive ranked selection and returns every selected ID', async () => {
+    const chatIds = Array.from({ length: 200 }, (_, index) => `oc_group_${index}`);
+    const analyze = vi.fn(async () => JSON.stringify({ chatIds }));
+    expect(await selectImprovementChats({ analyze }, '{}', signal)).toEqual(chatIds);
+    const [instructions] = analyze.mock.calls[0] as unknown as [string];
+    expect(instructions).toMatch(/exclude only clearly unrelated/i);
+    expect(instructions).toMatch(/highest to lowest priority/i);
+    expect(instructions).toMatch(/bot participation/i);
+  });
+
   it('sends only model HTTP authorization and rejects tool call responses', async () => {
     const request = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
@@ -667,6 +687,15 @@ describe('Oncall analyzer boundary', () => {
     const analyzer = httpAnalyzer({ kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions',
       model: 'test', apiKeyEnv: 'BOTMUX_ONCALL_MODEL_TEST' }, { BOTMUX_ONCALL_MODEL_TEST: 'fixture' }, request);
     await expect(analyzer.analyze('system', '{}', signal)).rejects.toThrow('invalid_model_response');
+  });
+
+  it.each([
+    [async () => { throw new TypeError('fetch failed'); }, 'model_request_failed'],
+    [async () => new Response('not JSON'), 'invalid_model_response'],
+  ] as const)('returns a stable reason for HTTP transport or decode failure (%s)', async (request, reason) => {
+    const analyzer = httpAnalyzer({ kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions',
+      model: 'fixture' }, {}, request);
+    await expect(analyzer.analyze('Review', '{}', signal)).rejects.toThrow(reason);
   });
 
   it('gives HTTP analysis more than 90 seconds and times out while reading the body', async () => {
