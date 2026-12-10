@@ -880,6 +880,29 @@ describe('buildConfigCard', () => {
     expect(select.initial_option).toBe('max');
   });
 
+  it('renders the auto-worktree notice toggle in its workspace section (#4961)', () => {
+    const data = {
+      ...configData(null),
+      booleans: [...configData(null).booleans, { key: 'defaultWorkingDirAutoWorktreeNotify', on: true }],
+    };
+    const zh = parse(buildConfigCard(data, 'zh'));
+    const actions = allActions(zh);
+    const btn = actions.find((a: any) => a.value?.action === 'config_toggle'
+      && a.value?.field === 'defaultWorkingDirAutoWorktreeNotify');
+    expect(btn).toBeTruthy();
+    expect(JSON.stringify(btn)).toContain('自动 worktree');
+    // Default-on renders active state.
+    expect(btn.text?.content ?? JSON.stringify(btn)).toMatch(/🟢/);
+
+    const en = parse(buildConfigCard({
+      ...data,
+      booleans: [{ key: 'defaultWorkingDirAutoWorktreeNotify', on: false }],
+    }, 'en'));
+    const enBtn = allActions(en).find((a: any) => a.value?.field === 'defaultWorkingDirAutoWorktreeNotify');
+    expect(JSON.stringify(enBtn)).toContain('Auto-worktree');
+    expect(JSON.stringify(enBtn)).toMatch(/⚪/);
+  });
+
   it('shows the shared-bot sandbox advice only when the data carries it, as short lines plus a folded CLI list', () => {
     const texts = (card: any) => JSON.stringify(card.elements ?? card.body?.elements ?? card);
     const plain = parse(buildConfigCard(configData(null), 'zh'));

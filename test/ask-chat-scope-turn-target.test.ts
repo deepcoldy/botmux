@@ -35,7 +35,7 @@ import {
   setExplicitAskSessionChecker,
   submitCustomReply,
 } from '../src/core/ask-broker.js';
-import { askResponseBody, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
+import { askResponseBody, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
 import { authorizeSessionScopedIpc, bindSessionScopedIpcIdentity } from '../src/core/daemon-ipc-session-auth.js';
 import { createExplicitAskContinuation, explicitAskOriginIsLive, explicitAskSessionBound } from '../src/core/explicit-ask-continuation.js';
 import { frozenReplyContextForTurn } from '../src/core/reply-target.js';
@@ -154,6 +154,28 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
     const done: Promise<void> = handler({}, { destroyed: false, once: () => {}, off: () => {} });
     return { done, responses };
   }
+
+  it('forces a standalone card for --no-wait so the ask survives turn finalization', async () => {
+    const ds = chatScopeSession({ status: 'active' });
+    const captured: any[] = [];
+    const fakeContinuation = {
+      registerPending: async (input: any) => {
+        captured.push(input);
+        return { status: 'pending', requestId: input.requestId, askId: 'ask-x', cardMessageId: 'om_x' };
+      },
+    };
+    const { done, responses } = post(ds, askBody(TURN, { noWait: true }), {
+      noWaitUnsupportedReason,
+      // Even when the normal inline reply-card target would be used, no-wait
+      // must strip it so the card is standalone and stays actionable.
+      replyCardAskTarget: () => ({ turnId: TURN, dispatchAttempt: 1 }),
+      explicitAskContinuation: fakeContinuation as any,
+    });
+    await done;
+    expect(responses).toEqual([{ status: 200, payload: expect.objectContaining({ status: 'pending' }) }]);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.replyCardTarget).toBeUndefined();
+  });
 
   it.each(['none', 'document lookup', 'before registration', 'waiting for answer', 'pending reservation'])(
     'routes a native question with no legacy thread mirror; replaces runtime during %s', async replace => {

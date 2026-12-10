@@ -8,6 +8,7 @@ export const WECOM_NATIVE_CORE_KEYS = [
   'writableTerminalLinkInCard',
   'trustSameOwnerBots',
   'botToBotSameDir',
+  'botToBotMention',
   'quotaFallbackBot',
 ] as const;
 
@@ -44,6 +45,13 @@ export interface WecomNativeCoreConfig {
   trustSameOwnerBots?: boolean;
   /** A new session may start in a trusted peer's directory. Unset = on. */
   botToBotSameDir?: boolean;
+  /**
+   * Group mentions between trusted same-host bots (gateway/mention-relay.ts):
+   * this bot may hand a group reply that mentions a peer over to it, and may
+   * take over one a peer hands it. Off on either side stops both. Unset = off:
+   * the feature makes another bot speak in a group, so it is opt-in.
+   */
+  botToBotMention?: boolean;
   quotaFallbackBot?: {
     enabled: boolean;
     /** The configuration id (wecomConfigId) of another WeCom connection on this host. */
@@ -71,6 +79,7 @@ export function validateWecomNativeCoreConfig(raw: unknown): WecomNativeCoreConf
       'writableTerminalLinkInCard',
       'trustSameOwnerBots',
       'botToBotSameDir',
+      'botToBotMention',
     ].includes(key)) {
       if (typeof value !== 'boolean') {
         throw new Error('wecom_invalid_native_configuration');

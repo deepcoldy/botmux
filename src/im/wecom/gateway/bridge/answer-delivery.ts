@@ -9,6 +9,7 @@
 import { rememberWecomSummary, writeWecomSummaryMemory } from '../native-platform.js';
 import { splitWecomText } from '../text-chunks.js';
 import { recordThenSend } from './outbox.js';
+import { wecomGroupAnswerHead } from '../mention-relay.js';
 import type { TaskStep } from './tick.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task, WecomBridgePolicy } from './types.js';
@@ -75,6 +76,24 @@ async function closeOpenStreamCard(bridge: WecomBridge, task: Task, text: string
   });
 }
 
+/**
+ * A handed-over task's 「正在处理…」 is a message of its own that cannot be
+ * edited: a silent end follows it with the same neutral line a stream card
+ * closes on, once, so the group does not wait for an answer that never comes.
+ */
+async function closeRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
+  if (!task.relay || !task.relayAckSent || task.relayCloseSent || task.stopRequested || task.revoked) {
+    return;
+  }
+  await recordThenSend(bridge, {
+    record: () => {
+      task.relayCloseSent = true;
+    },
+    send: () => bridge.options.transport.send(bridge.recipient(task), WECOM_SILENT_TURN_CLOSE),
+    onFailure: 'ignore',
+  });
+}
+
 /** Deliver a settled task's answer (or close its silent turn), then its auxiliary cards. */
 export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'proceed'>> {
   const policy = bridge.policy();
@@ -103,6 +122,7 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
     // No reply, no proactive fallback, no auxiliary card. Only what
     // admission put in front of the requester is closed.
     await closeOpenStreamCard(bridge, task, WECOM_SILENT_TURN_CLOSE);
+    await closeRelayAck(bridge, task);
     task.delivered = true;
     bridge.save();
     return 'nextTask';
@@ -174,9 +194,10 @@ async function finishStream(bridge: WecomBridge, task: Task, policy: WecomBridge
  * refused task, and drops the rest once the privacy of the rendering changed.
  */
 async function sendProactiveParts(bridge: WecomBridge, task: Task, result: string): Promise<Exclude<TaskStep, 'nextTask'>> {
-  const parts = splitWecomText(result).map(part => task.message.chatType === 'group'
-    ? `用户 ${task.message.userId.slice(0, 256)} 的任务结果：\n${part}`
-    : part);
+  // In a group each part says whose it is: the requester's, or — for a task a
+  // peer handed over by mentioning this bot — the reply to that peer.
+  const head = wecomGroupAnswerHead(task);
+  const parts = splitWecomText(result).map(part => task.message.chatType === 'group' ? `${head}\n${part}` : part);
   for (let index = task.nextPart ?? 0; index < parts.length; index++) {
     if (bridge.halted) {
       return 'endTick';

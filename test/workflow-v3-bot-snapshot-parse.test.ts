@@ -102,3 +102,59 @@ describe('parseFrozenBotSnapshots scratch sandbox replay (#3833)', () => {
     expect(snapshot?.sandboxNetwork).toBe(false);
   });
 });
+
+describe('v3 snapshot claudeCodeIsolation propagation (#4990)', () => {
+  const ISO = { strictMcpConfig: true, allowedMcpServers: ['srv'] };
+
+  it('freezes and replays the isolation config for a claude-code bot', () => {
+    const bot = {
+      larkAppId: 'app_mcp_iso',
+      cliId: 'claude-code',
+      workingDir: '/data00/mcp-wd',
+      claudeCode: { isolation: ISO },
+    } as unknown as BotConfig;
+
+    const frozen = botToSnapshot(bot, '/data00/mcp-wd');
+    expect(frozen.claudeCodeIsolation).toEqual(ISO);
+
+    const parsed = parseFrozenBotSnapshots({ sel: frozen });
+    expect(parsed.get('sel')?.claudeCodeIsolation).toEqual(ISO);
+  });
+
+  it('does not freeze isolation for non-claude CLIs', () => {
+    const bot = {
+      larkAppId: 'app_mcp_codex',
+      cliId: 'codex',
+      workingDir: '/data00/codex-wd',
+      claudeCode: { isolation: ISO },
+    } as unknown as BotConfig;
+    expect(botToSnapshot(bot).claudeCodeIsolation).toBeUndefined();
+  });
+
+  it('rejects a malformed or unknown isolation key in a frozen artifact', () => {
+    const base = {
+      sel: { larkAppId: 'a', cliId: 'claude-code', workingDir: '/w', claudeCodeIsolation: { strictMcpConfig: 'yes' } },
+    };
+    expect(() => parseFrozenBotSnapshots(base)).toThrow(/claudeCodeIsolation/);
+    const unknown = {
+      sel: { larkAppId: 'a', cliId: 'claude-code', workingDir: '/w', claudeCodeIsolation: { nope: 1 } },
+    };
+    expect(() => parseFrozenBotSnapshots(unknown)).toThrow(/claudeCodeIsolation/);
+  });
+
+  it('rejects isolation claimed by a non-claude snapshot', () => {
+    const raw = {
+      sel: { larkAppId: 'a', cliId: 'codex', workingDir: '/w', claudeCodeIsolation: ISO },
+    };
+    expect(() => parseFrozenBotSnapshots(raw)).toThrow(/not supported for codex/);
+  });
+
+  it('accepts absence and explicit null', () => {
+    expect(parseFrozenBotSnapshots({ sel: { larkAppId: 'a', cliId: 'claude-code', workingDir: '/w' } }).get('sel')
+      ?.claudeCodeIsolation).toBeUndefined();
+    const nulled = parseFrozenBotSnapshots({
+      sel: { larkAppId: 'a', cliId: 'claude-code', workingDir: '/w', claudeCodeIsolation: null },
+    }).get('sel');
+    expect(nulled?.claudeCodeIsolation).toBeUndefined();
+  });
+});

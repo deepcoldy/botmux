@@ -51,6 +51,7 @@
   "test/claude-api-error-after-prompt.integration.test.ts",
   "test/claude-background-wake-zero-prompt.integration.test.ts",
   "test/claude-code-effort-wiring.test.ts",
+  "test/claude-code-mcp-isolation.test.ts",
   "test/claude-unobserved-boundary-terminal.integration.test.ts",
   "test/cli-availability.test.ts",
   "test/cli-setup-app-just-created.test.ts",

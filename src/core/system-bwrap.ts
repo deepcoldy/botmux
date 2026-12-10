@@ -74,6 +74,42 @@ export function resolveBwrap(deps: BwrapResolveDeps = {}): BwrapResolution | und
   return { path, system: false, warning };
 }
 
+export interface BwrapCapabilityDeps {
+  readHelp?: (path: string) => {
+    status: number | null;
+    signal: NodeJS.Signals | null;
+    error?: Error;
+    stdout?: string | null;
+    stderr?: string | null;
+  };
+}
+
+const capabilityCache = new Map<string, boolean>();
+
+export function __testOnly_resetBwrapCapabilityCache(): void {
+  capabilityCache.clear();
+}
+
+/** 只有成功读取的帮助信息才能触发兼容模式。探测失败仍要求原生封堵。 */
+export function bwrapSupportsDisableUserns(bwrapPath?: string, deps: BwrapCapabilityDeps = {}): boolean {
+  const path = bwrapPath ?? bwrapExecutable();
+  if (!path) return true;
+  let key: string | undefined;
+  try {
+    const { dev, ino, mtimeMs, ctimeMs } = statSync(path);
+    key = `${path}\0${dev}\0${ino}\0${mtimeMs}\0${ctimeMs}`;
+    const cached = capabilityCache.get(key);
+    if (cached !== undefined) return cached;
+  } catch { /* 无法确认文件身份时，每次重新探测。 */ }
+  const result = deps.readHelp ? deps.readHelp(path) : spawnSync(path, ['--help'], { encoding: 'utf8', timeout: 2_000 });
+  if (result.error !== undefined || result.signal !== null || result.status !== 0) return true;
+  const help = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  if (!help.trim()) return true;
+  const supported = /(?:^|\s)--disable-userns(?:\s|$)/.test(help);
+  if (key !== undefined) capabilityCache.set(key, supported);
+  return supported;
+}
+
 const warnedPaths = new Set<string>();
 
 /**

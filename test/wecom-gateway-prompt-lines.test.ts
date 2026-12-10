@@ -82,12 +82,15 @@ function writeMarkers(prefix: string, scope: 'wecom' | 'feishu'): void {
   }
 }
 
+/** Lines only a group turn with a same-host peer to mention, or a handed-over one, carries: test/wecom-mention-relay.test.ts covers them. */
+const MENTION_LINES: readonly string[] = ['wecom.task.mention_peers', 'wecom.task.mention_relay'];
+
 describe('WeCom gateway lines through the WeCom customization store', () => {
   it('carries an override of every gateway line into the next admitted message', async () => {
     writeMarkers('WX', 'wecom');
     const got = await admitAll();
     const all = Object.values(got).map(r => r.instruction).join('\n');
-    for (const key of WECOM_GATEWAY_LINE_KEYS) expect(all, key).toContain(`WX:${key}`);
+    for (const key of WECOM_GATEWAY_LINE_KEYS.filter(key => !MENTION_LINES.includes(key))) expect(all, key).toContain(`WX:${key}`);
     // Every turn carries the line of its reply delivery, then the line of its audience.
     expect(got.private.instruction).toBe('WX:wecom.task.delivery_self_send\n\nWX:wecom.task.channel_private');
     expect(got.group.instruction).toBe('WX:wecom.task.delivery_self_send\n\nWX:wecom.task.channel_group');

@@ -21,6 +21,7 @@
  * file- vs dir-shaped denies, mode-000 the empty sources, pre-create missing
  * mask mountpoints, then invoke bwrap.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, rmdirSync, writeFileSync, mkdirSync, chmodSync, realpathSync, existsSync, statSync, lstatSync, readlinkSync, readFileSync, symlinkSync } from 'node:fs';
@@ -28,14 +29,13 @@ import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
-import { allowsLarkCliOwnKeys, buildFsPolicy, compileToBwrap, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin } from '../src/adapters/cli/fs-policy.js';
+import { allowsLarkCliOwnKeys, buildFsPolicy, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin } from '../src/adapters/cli/fs-policy.js';
 import { createOhMyPiAdapter, ompSessionDir } from '../src/adapters/cli/oh-my-pi.js';
 import { sessionSkillManifestPath } from '../src/core/skills/manifest-store.js';
 import { sessionSkillSnapshotRoot, snapshotSessionSkills, type SkillSnapshotTrust } from '../src/core/skills/snapshot.js';
 
 const bwrapUsable = process.platform === 'linux'
-  && spawnSync('sh', ['-c', 'command -v bwrap'], { stdio: 'ignore' }).status === 0
-  && spawnSync('bwrap', [
+  && spawnSync(hostBwrap(), [
     '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
     '--ro-bind', '/usr', '/usr', '--ro-bind', '/bin', '/bin',
     ...(existsSync('/lib') ? ['--ro-bind', '/lib', '/lib'] : []),
@@ -85,7 +85,7 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
       if (r.access !== 'deny') continue;
       try { if (statSync(r.path).isFile()) filePaths.add(r.path); } catch { /* absent → dir mask */ }
     }
-    const compiled = compileToBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: join(S, 'proj') });
+    const compiled = compileHostBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: join(S, 'proj') });
     chmodSync(emptyDir, 0o000);
     for (const f of compiled.emptyFiles) writeFileSync(f.path, '', { mode: 0o000 });
     // Mirror the worker: pre-create missing mask mountpoints (leaf + ancestors).
@@ -100,7 +100,7 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
   }
 
   function run(args: string[], cmd: string) {
-    const r = spawnSync('bwrap', [...args, '/bin/sh', '-c', cmd], { encoding: 'utf8' });
+    const r = spawnSync(...hostBwrapLaunch([...args, '/bin/sh', '-c', cmd]), { encoding: 'utf8' });
     return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
   }
 
@@ -123,12 +123,26 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
 
   it('host attachments cannot be remounted writable inside the sandbox', () => {
     const bucket = join(S, 'botmux-home/data/host-attachments/cli_e2e');
-    const escaped = join(S, 'escaped-host-write');
+    const attachment = join(bucket, 'original.txt');
     mkdirSync(bucket, { recursive: true });
+    writeFileSync(attachment, 'original');
     const { args } = build({});
-    const result = run(args, `mount -o remount,rw,bind ${JSON.stringify(bucket)} && ln -s ${JSON.stringify(bucket)} ${JSON.stringify(escaped)}`);
-    expect(result.status).not.toBe(0);
-    expect(existsSync(escaped)).toBe(false);
+    const result = run(args, [
+      'command -v mount >/dev/null && command -v unshare >/dev/null || exit 1',
+      `test "$(cat ${JSON.stringify(attachment)})" = original || exit 1`,
+      'echo SANDBOX_READY',
+      `mount -o remount,rw,bind ${JSON.stringify(bucket)}; echo remount=$?`,
+      `(echo changed > ${JSON.stringify(attachment)}); echo write=$?`,
+      // 用 `unshare -U` 而非 `-Ur`：后者还要写 uid_map，root + --cap-drop ALL 下会在
+      // 写映射阶段独立失败，守卫被摘除时 unshare= 仍非零而假绿；-U 只触发 NEWUSER 闸门。
+      'unshare -U true; echo unshare=$?',
+    ].join('\n'));
+    expect(result.out).toMatch(/^SANDBOX_READY$/m);
+    expect(result.status, result.out).toBe(0);
+    for (const op of ['remount', 'write', 'unshare']) {
+      expect(result.out).toMatch(new RegExp(`^${op}=[1-9][0-9]*$`, 'm'));
+    }
+    expect(readFileSync(attachment, 'utf8')).toBe('original');
   });
 
   it('readWrite: reads AND writes the project', () => {
@@ -252,8 +266,8 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     const go = join(S, 'proj/work/go-live');
     rmSync(go, { force: true });
     const { args } = build({}, { sessionOwnedReadonlyRoots: [snapshot] });
-    const child = spawn('bwrap', [...args, '/bin/sh', '-c',
-      `while [ ! -e ${JSON.stringify(go)} ]; do sleep 0.05; done; cat ${JSON.stringify(join(snapshot, 'live/SKILL.md'))}`]);
+    const child = spawn(...hostBwrapLaunch([...args, '/bin/sh', '-c',
+      `while [ ! -e ${JSON.stringify(go)} ]; do sleep 0.05; done; cat ${JSON.stringify(join(snapshot, 'live/SKILL.md'))}`]));
     let out = '';
     child.stdout.on('data', d => { out += d; });
     child.stderr.on('data', d => { out += d; });

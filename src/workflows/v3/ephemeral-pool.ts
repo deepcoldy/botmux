@@ -501,6 +501,9 @@ async function runNodeWithLogs(
     cliPathOverride: req.botSnapshot.cliPathOverride,
     credentialsSourceDir: req.botSnapshot.credentialsSourceDir,
     cliConfigDir: req.botSnapshot.cliConfigDir,
+    // Carried from the frozen snapshot so a strict-MCP bot stays isolated in
+    // workflow nodes instead of silently spawning with all host MCP servers.
+    claudeCodeIsolation: req.botSnapshot.claudeCodeIsolation,
     wrapperCli: req.botSnapshot.wrapperCli,
     model: req.botSnapshot.model,
     reasoningEffort: req.botSnapshot.reasoningEffort,

@@ -243,6 +243,7 @@ import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
+import { scrubWorktreeNoticeText, worktreeNoticeRedacted } from './services/worktree-notice-privacy.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
@@ -832,6 +833,7 @@ import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/to
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
@@ -1418,7 +1420,7 @@ import {
 } from './core/completion-proposal.js';
 import { runCompletionProposalContinuation } from './core/completion-proposal-continuation.js';
 import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
-import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
+import { askResponseBody, handleCliResolvedRequest, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
 import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
 import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type ProtectedToolObjectsRequest } from './services/protected-tool-objects.js';
 import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
@@ -7956,10 +7958,27 @@ function getActiveCount(): number {
 
 const autoCompactCoordinator = new AutoCompactCoordinator();
 
-function autoCompactThreshold(): number | undefined {
+function autoCompactPolicy(ds: DaemonSession) {
   const dashboard = readGlobalConfig().dashboard;
-  if (dashboard?.autoCompactEnabled !== true) return undefined;
-  return dashboard.autoCompactThreshold ?? 75;
+  return resolveAutoCompactPolicy(
+    dashboard
+      ? { enabled: dashboard.autoCompactEnabled, threshold: dashboard.autoCompactThreshold,
+          maxTokens: dashboard.autoCompactMaxTokens }
+      : undefined,
+    getBot(ds.larkAppId).config.autoCompact,
+  );
+}
+
+function autoCompactThreshold(ds: DaemonSession): number | undefined {
+  const policy = autoCompactPolicy(ds);
+  if (!policy.enabled) return undefined;
+  return policy.threshold ?? 75;
+}
+
+function autoCompactMaxTokens(ds: DaemonSession): number | undefined {
+  const policy = autoCompactPolicy(ds);
+  if (!policy.enabled) return undefined;
+  return policy.maxTokens;
 }
 
 function autoCompactPercent(ds: DaemonSession): number | undefined {
@@ -8035,9 +8054,12 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     idle: status === 'idle',
     workerGeneration: ds.workerGeneration,
     readCurrentWorkerGeneration: () => ds.workerGeneration,
-    threshold: autoCompactThreshold(),
-    readThreshold: autoCompactThreshold,
+    threshold: autoCompactThreshold(ds),
+    readThreshold: () => autoCompactThreshold(ds),
     readPercent: () => autoCompactPercent(ds),
+    maxTokens: autoCompactMaxTokens(ds),
+    readMaxTokens: () => autoCompactMaxTokens(ds),
+    readUsedTokens: () => idleAutoCompactContextTokens(ds),
     eligible: () => autoCompactEligible(ds),
     // Structured projection drives the skip reason log and the bounded retry
     // for self-clearing blockers (delivery drain, queued turns, away recap…).
@@ -8062,9 +8084,15 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
         inThread: ds.scope === 'thread',
         turnId,
         requireSafeComposer: true,
-        onDelivered: () => logger.info(
-          `[${tag(ds)}] Auto compact admitted at context >= ${threshold}%`,
-        ),
+        onDelivered: () => {
+          const usedTokens = idleAutoCompactContextTokens(ds);
+          const maxTokens = autoCompactMaxTokens(ds);
+          logger.info(
+            maxTokens !== undefined && usedTokens !== undefined && usedTokens >= maxTokens
+              ? `[${tag(ds)}] Auto compact admitted at ${usedTokens} used tokens >= cap ${maxTokens}`
+              : `[${tag(ds)}] Auto compact admitted at context >= ${threshold}%`,
+          );
+        },
       });
       return true;
     },
@@ -14078,8 +14106,12 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     sessionId: boundAsk.sessionId,
     questions: boundAsk.questions,
     // Async asks outlive their originating reply card; document asks are
-    // delivered privately; a native gateway shows its asks itself.
-    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway'
+    // delivered privately; a native gateway shows its asks itself. A --no-wait
+    // ask also parks across the turn boundary: the CLI exits and the agent turn
+    // ends immediately, which finalizes the unified reply card and marks its
+    // unanswered inline asks runtimeInvalidated/unclickable. It must therefore
+    // use a standalone card that survives the turn and is settled by the sweep.
+    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway' || parsed.noWait === true
       ? undefined
       : replyCardAskTarget(askSession, boundAsk, body),
     deliveryTarget: documentDelivery,
@@ -14140,6 +14172,46 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     });
     return result ? jsonRes(res, 200, result) : jsonRes(res, 409, { error: 'ask_result_not_ready' });
+  }
+  if (parsed.noWait === true) {
+    if (!managedExplicit) {
+      return jsonRes(res, 400, { ok: false, error: 'no_wait_requires_managed_explicit' });
+    }
+    const noWaitBlocked = noWaitUnsupportedReason({
+      nativeGatewayOrigin: askInput.nativeGatewayOrigin,
+      deliveryTarget: askInput.deliveryTarget,
+      chatId: askInput.chatId,
+    });
+    if (noWaitBlocked) {
+      return jsonRes(res, 400, {
+        ok: false,
+        error: noWaitBlocked,
+        detail: 'this Ask delivery mode has no same-session recovery consumer; use the blocking `botmux ask` instead',
+      });
+    }
+    try {
+      const pending = await explicitAskContinuation.registerPending(explicitInput, askOrigin?.turnId
+        ? { turnId: askOrigin.turnId,
+            dispatchAttempt: askOrigin.dispatchAttempt,
+            workerGeneration: askWorkerGeneration }
+        : undefined, presentation);
+      if (res.destroyed) return;
+      return jsonRes(res, 200, {
+        ok: true,
+        requestId: pending.requestId,
+        status: pending.status,
+        ...(pending.askId ? { askId: pending.askId } : {}),
+        ...(pending.status === 'pending' ? { cardMessageId: pending.cardMessageId } : {}),
+        ...(pending.status === 'settled' ? { result: pending.result } : {}),
+      });
+    } catch (error) {
+      if (res.destroyed) return;
+      return jsonRes(res, 502, {
+        ok: false,
+        error: 'ask_registration_failed',
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   const result = managedExplicit
     ? await explicitAskContinuation.wait(explicitInput, askOrigin?.turnId
@@ -29236,9 +29308,15 @@ async function replyInvalidWorkingDirs(
     ds.session.sessionId,
     ds.session.closedAt ? Date.parse(ds.session.closedAt) : undefined,
   );
-  const msg = tr('cmd.repo.working_dir_not_exist', {
-    dirs: invalid.map(d => `\`${d}\``).join(', '),
-  }, localeForBot(larkAppId));
+  const locale = localeForBot(larkAppId);
+  // #4961: the invalid configured dir is host prose posted to the anchor.
+  // Group/topic chats must not reveal it; a private owner/admin keeps the raw
+  // path for troubleshooting (the server log below always retains it).
+  const redactDirs = worktreeNoticeRedacted(larkAppId, ds.chatType, ds.session.ownerOpenId);
+  const dirsText = invalid
+    .map(d => `\`${redactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, locale, [d]) : d}\``)
+    .join(', ');
+  const msg = tr('cmd.repo.working_dir_not_exist', { dirs: dirsText }, locale);
   await sessionReply(anchor, msg, 'text', larkAppId);
   logger.warn(`[${tag(ds)}] configured workingDir missing: ${invalid.join(', ')}`);
   return true;
@@ -31612,10 +31690,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       : getProjectScanDirsForBot(larkAppId);
     const invalidDirs = invalidWorkingDirs({ workingDirs: setupDirs });
     if (invalidDirs.length > 0) {
+      const tRedactDirs = worktreeNoticeRedacted(larkAppId, chatType, senderOpenId);
       await sessionReply(
         anchor,
         tr('cmd.repo.working_dir_not_exist', {
-          dirs: invalidDirs.map(d => `\`${d}\``).join(', '),
+          dirs: invalidDirs.map(d => `\`${tRedactDirs ? scrubWorktreeNoticeText(larkAppId, d, undefined, undefined, [d]) : d}\``).join(', '),
         }, localeForBot(larkAppId)),
         'text',
         larkAppId,
