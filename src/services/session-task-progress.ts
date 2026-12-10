@@ -185,30 +185,36 @@ function codexSpawnOutputPlainText(output: unknown): string {
   return '';
 }
 
-/** Whether a spawn_agent function_call_output is a concrete refusal/failure.
- *  Structured error fields are deterministic; the plain-text branch is a
- *  conservative phrase match. Callers only invoke this when the result carries
- *  no agent/thread/task identity. */
-function codexSpawnOutputLooksRejected(
+/** How decisively a spawn_agent function_call_output signals refusal/failure.
+ *  - `structured`: deterministic error fields (is_error / ok:false / status /
+ *    error object …). Authoritative: the row stays `failed` and is NOT revived
+ *    by a later started/activity.
+ *  - `phrase`: only conservative plain-text rejection wording matched.
+ *    Uncertain: the row may be corrected by a later authoritative start.
+ *  - `none`: no rejection signal.
+ * Callers only invoke this when the result carries no agent/thread/task identity. */
+type CodexSpawnRejectionKind = 'structured' | 'phrase' | 'none';
+
+function codexSpawnOutputRejectionKind(
   payload: Record<string, unknown>,
   outObj: Record<string, unknown> | null,
-): boolean {
-  if (payload.is_error === true) return true;
+): CodexSpawnRejectionKind {
+  if (payload.is_error === true) return 'structured';
   if (outObj) {
     if (outObj.is_error === true || outObj.isError === true
       || outObj.ok === false || outObj.success === false) {
-      return true;
+      return 'structured';
     }
     const status = outObj.status;
     if (typeof status === 'string'
       && /^(?:failed|failure|error|errored|rejected|denied|refused)$/i.test(status.trim())) {
-      return true;
+      return 'structured';
     }
-    if (outObj.type === 'error' || outObj.kind === 'error') return true;
+    if (outObj.type === 'error' || outObj.kind === 'error') return 'structured';
     const error = outObj.error;
     if (error !== undefined && error !== null
       && !(typeof error === 'string' && !error.trim())) {
-      return true;
+      return 'structured';
     }
   }
 
@@ -216,13 +222,13 @@ function codexSpawnOutputLooksRejected(
   // output it extracts its message/error text.
   const text = codexSpawnOutputPlainText(payload.output)
     .slice(0, CODEX_SPAWN_TEXT_SCAN_MAX);
-  if (!text.trim()) return false;
-  if (CODEX_SPAWN_REJECTION_STRONG_RE.test(text)) return true;
-  if (CODEX_SPAWN_ERROR_PREFIX_RE.test(text)) return true;
+  if (!text.trim()) return 'none';
+  if (CODEX_SPAWN_REJECTION_STRONG_RE.test(text)) return 'phrase';
+  if (CODEX_SPAWN_ERROR_PREFIX_RE.test(text)) return 'phrase';
   if (text.length <= CODEX_SPAWN_SHORT_ERROR_MAX && CODEX_SPAWN_REJECTION_WORD_RE.test(text)) {
-    return true;
+    return 'phrase';
   }
-  return false;
+  return 'none';
 }
 
 function codexSubagentLabel(value: unknown): string {
@@ -238,10 +244,10 @@ interface SubagentRecord {
   state: TaskProgressChildItem['state'];
   /** Durable id emitted by the async launch ack and later <task-id>. */
   agentId?: string;
-  /** True only while `failed` came from the uncertain spawn-output phrase
-   *  heuristic (#4987). Such a row may be corrected by a later authoritative
-   *  started/completed event. Authoritative failures (structured `status`
-   *  `failed`/`errored`, CLI is_error) leave this false and stay pinned. */
+  /** True only while `failed` came from the uncertain plain-text phrase
+   *  heuristic (#4987), which a later authoritative started may correct.
+   *  Deterministic structured spawn errors and structured `status` failures
+   *  leave this false and stay pinned. */
   spawnRejection?: boolean;
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
@@ -532,12 +538,14 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         // persist before the tool output: a real start must never be downgraded by
         // a rejection-shaped output that arrives afterwards.
         const hasIdentity = !!resultId || !!taskName;
-        if (!hasIdentity && !spawned.agentId && spawned.state === 'running'
-          && codexSpawnOutputLooksRejected(payload, outObj)) {
-          spawned.state = 'failed';
-          // Mark the failure as heuristic-sourced so a later authoritative start
-          // can correct it; authoritative structured failures never set this.
-          spawned.spawnRejection = true;
+        if (!hasIdentity && !spawned.agentId && spawned.state === 'running') {
+          const rejectionKind = codexSpawnOutputRejectionKind(payload, outObj);
+          if (rejectionKind !== 'none') {
+            spawned.state = 'failed';
+            // Only the uncertain phrase heuristic is revivable by a later start;
+            // deterministic structured errors are authoritative and stay pinned.
+            spawned.spawnRejection = rejectionKind === 'phrase';
+          }
         }
         if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
         if (taskName && !state.byAgentId.has(taskName)) {

@@ -1184,6 +1184,34 @@ describe("Codex spawn_agent refusal settlement (#4987)", () => {
     expect(firstState(entries)).toBe("failed");
   });
 
+  // Deterministic structured spawn-output errors are authoritative too: a late
+  // or duplicate started must not revive them (#5009 R3). Only the plain-text
+  // phrase heuristic is revivable.
+  it.each([
+    ["string status failed", JSON.stringify({ status: "failed" }), {}],
+    ["error string", JSON.stringify({ error: "spawn rejected" }), {}],
+    ["error object", JSON.stringify({ error: { message: "spawn rejected" } }), {}],
+    ["is_error flag", "{}", { is_error: true }],
+    ["ok false", JSON.stringify({ ok: false }), {}],
+    ["type error", JSON.stringify({ type: "error" }), {}],
+  ])("pins structured spawn failure (%s) against a late started", (_label, output, extra) => {
+    const entries = [
+      spawnCall("c1"),
+      outputCall("c1", output, extra),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("failed");
+  });
+
+  it("still revives the phrase-heuristic spawn failure via a late started", () => {
+    const entries = [
+      spawnCall("c1"),
+      outputCall("c1", REAL_REJECTION),
+      activity("started", "c1"),
+    ];
+    expect(firstState(entries)).toBe("running");
+  });
+
   it("models the real rollout: rejected first spawn stays failed, retry spawn tracks the agent", () => {
     const cid1 = "call_yRMOfXrjeWrlkysITv9fOpbU";
     const cid2 = "call_4cdAbQb6gr7JSDyqXyYGAanq";
