@@ -347,7 +347,12 @@ function structuredValueEnd(text: string, start: number): number {
     const c = text[i]!;
     if (mode === 'sq' || mode === 'dq') {
       if (c === '\\') { i++; continue; }
-      if (c === (mode === 'sq' ? "'" : '"')) { mode = 'code'; prevSig = c; }
+      if (c === (mode === 'sq' ? "'" : '"')) {
+        mode = 'code'; prevSig = c;
+        // A completed literal is an operand and consumes any pending keyword
+        // context (`typeof "x" / 2` is division, not regex) (review 6289421583).
+        word = ''; lastWord = ''; lastWordAfterDot = false; dotPending = false;
+      }
       continue;
     }
     if (mode === 'line') {
@@ -373,7 +378,11 @@ function structuredValueEnd(text: string, start: number): number {
     }
     if (mode === 'tpl') {
       if (c === '\\') { i++; continue; }
-      if (c === '`') { mode = 'code'; prevSig = '`'; continue; }
+      if (c === '`') {
+        mode = 'code'; prevSig = '`';
+        word = ''; lastWord = ''; lastWordAfterDot = false; dotPending = false;
+        continue;
+      }
       if (c === '$' && text[i + 1] === '{') {
         stack.push({ ch: '{', tplExpr: true });
         mode = 'code';
@@ -799,6 +808,19 @@ function backslashRunBefore(text: string, nrIdx: number): number {
   return run;
 }
 
+/** Scan backward from `pos` for the nearest quote whose immediately preceding
+ *  backslash run has exactly `targetRun`. This locates the enclosing JSON value
+ *  opener at the correct escaping layer even when other headers precede the
+ *  Cookie (review 6289421583 P2). */
+function findQuoteByRunBefore(text: string, pos: number, targetRun: number): { q: string; idx: number; run: number } | null {
+  for (let k = pos - 1; k >= 0; k--) {
+    if (text[k] !== '"' && text[k] !== "'") continue;
+    const run = backslashRunBefore(text, k);
+    if (run === targetRun) return { q: text[k]!, idx: k, run };
+  }
+  return null;
+}
+
 function scrubCookieHeaders(text: string): string {
   // Linear scan for Cookie/Set-Cookie headers. Unlike a single regex this can
   // pair an escaped/quoted value across literal CR/LF (multi-line serialized
@@ -853,18 +875,19 @@ function scrubCookieHeaders(text: string): string {
       prefixRun = backslashRunBefore(text, nrIdx);
     }
     const escapePrefix = prefixRun > 0;
-    // For an escape prefix the enclosing value opener quote sits immediately
-    // before the newline run and carries run `prefixRun - 1`.
+    // The enclosing value opener carries backslash run `prefixRun - 1` at the
+    // same layer; locate it by scanning back (it may be far before the Cookie
+    // when other headers precede it) (review 6289421583 P2).
     let enclosingQuote: string | null = null;
     let enclosingOpenRun = 0;
     let enclosingOpenIdx = -1;
     if (escapePrefix) {
-      const runStart = nrIdx - prefixRun; // first backslash of the run
-      const qIdx = runStart - 1;
-      if (qIdx >= 0 && (text[qIdx] === '"' || text[qIdx] === "'")) {
-        enclosingQuote = text[qIdx]!;
-        enclosingOpenIdx = qIdx;
-        enclosingOpenRun = backslashRunBefore(text, qIdx);
+      const runStart = nrIdx - prefixRun; // first backslash of the newline run
+      const open = findQuoteByRunBefore(text, runStart, prefixRun - 1);
+      if (open) {
+        enclosingQuote = open.q;
+        enclosingOpenIdx = open.idx;
+        enclosingOpenRun = open.run;
       }
     }
     const stringQuote = directQuote ?? enclosingQuote;
@@ -1896,6 +1919,11 @@ function escapedEndIsCanonical(text: string, mm: RegExpExecArray, beginStart: nu
   }
   const closeRunStart = escapedQuotedValueEnd(text, open.idx + 1, open.q, open.run);
   if (closeRunStart >= text.length) return false; // unclosed -> fail closed
+  // The paired close must lie AFTER this END. A body quote before the END means
+  // the opener was mismatched (e.g. an earlier string in the prefix); accepting
+  // it would make the empty tail look clean and release the post-END secret
+  // (review 6289421583 P1).
+  if (closeRunStart < end) return false;
   return tailOnlyTrailingBreaks(text.slice(end, closeRunStart));
 }
 

@@ -4039,6 +4039,38 @@ it('#4810 R45: long JSON gap, cookie literal break run, double newline cookie, q
     .toContain('PUBLIC-NUM-R45');
 });
 
+it('#4810 R46: close-after-END guard, prefixed-header cookie opener, keyword literal division', () => {
+  // review 6289421583.
+  // 1: a body quote BEFORE the END must not pair as the enclosing close.
+  const beforeEnd = 'prefix="PUBLIC";\\n-----BEGIN PRIVATE KEY-----\\nSECRET-BEFORE-END " still\\n-----END PRIVATE KEY-----\\nLEAK-CLOSE-BEFORE-R46';
+  expect(scrubTraceArtifactText(JSON.stringify({ pem: beforeEnd }))).not.toContain('LEAK-CLOSE-BEFORE-R46');
+
+  // 2: a Cookie preceded by other headers must keep the following header name,
+  // single and double serialization.
+  const headers = 'X-Test: PUBLIC-BEFORE\nCookie: a=SECRET-PREFIXED-R46\nX-After: PUBLIC-AFTER-R46';
+  const outH = scrubTraceArtifactText(JSON.stringify({ headers, after: 'SIB-R46' }));
+  expect(outH).not.toContain('SECRET-PREFIXED-R46');
+  expect(outH).toContain('X-After: PUBLIC-AFTER-R46');
+  const outHd = scrubTraceArtifactText(JSON.stringify(JSON.stringify({ headers, after: 'SIB2' })));
+  expect(outHd).not.toContain('SECRET-PREFIXED-R46');
+  expect(outHd).toContain('X-After');
+  expect(outHd).toContain('PUBLIC-AFTER-R46');
+  expect(() => { const o = JSON.parse(outHd) as string; JSON.parse(o); }).not.toThrow();
+
+  // 3: keyword followed by a closed string/template then division stays division.
+  for (const lit of ['"x"', '`x`']) {
+    const t = `password={v:typeof ${lit} / 2,z:"SEC-KD-R46"}\nPUBLIC-KD-R46`;
+    const o = scrubTraceArtifactText(t);
+    expect(o).not.toContain('SEC-KD-R46');
+    expect(o).toContain('PUBLIC-KD-R46');
+  }
+  // The regex-after-keyword control still works.
+  const re = 'password={f:function(){ return /}/; },z:"SEC-RE-R46"}\nPUBLIC-RE-R46';
+  const outRe = scrubTraceArtifactText(re);
+  expect(outRe).not.toContain('SEC-RE-R46');
+  expect(outRe).toContain('PUBLIC-RE-R46');
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
