@@ -721,6 +721,24 @@ describeBatched('schedule CLI prompt updates', 2, it => {
       expect(result.output).toContain(errors[mode]);
       expect(readFileSync(f.path, 'utf8')).toBe(before);
     }));
+  it('never treats a bots-invite-scoped cross-chat grant as schedule authority', () => withFixture(async f => {
+    await managed(f, proof => {
+      delete proof.callerOpenId;
+      delete proof.scheduleCreator;
+      delete proof.scheduleOperator;
+      proof.botsInviteCrossChat = {
+        callerOpenId: 'ou_crosschat',
+        crossChatOrigin: {
+          sourceChatId: 'oc_chat', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+        },
+        operator: { ok: true },
+      };
+    });
+    const before = readFileSync(f.path, 'utf8');
+    const result = await f.run(['update', f.task.id, '--prompt', 'must not be written']);
+    expect(result.code, result.output).not.toBe(0);
+    expect(readFileSync(f.path, 'utf8')).toBe(before);
+  }));
 });
 
 const STACK_FRAME = /^\s+at /m;
