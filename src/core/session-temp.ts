@@ -558,8 +558,21 @@ function sessionTempRetentionLocations(
 }
 
 /** Best-effort caller decides when the logical session is durably closed. Both
- * the selected root and the historical default are reclaimed after a switch. */
-export async function cleanupSessionTempDir(dataDir: string, sessionId: string, pinnedRoot?: string): Promise<void> {
+ * the selected root and the historical default are reclaimed after a switch.
+ *
+ * `beforeRetire` is re-invoked inside each path's claim lock immediately before
+ * the rename, for EVERY root/layout the fan-out visits. A close cleanup awaits
+ * each root's whole-tree removal before moving to the next one, so a resume can
+ * rotate the pin to a later root (e.g. A → B) and create a fresh tree there in
+ * the middle of the fan-out. The one-shot gate in the caller is not enough: the
+ * ownership predicate must be re-evaluated per path so that later roots refuse
+ * to retire the resumed generation's tree. Returning false aborts that path. */
+export async function cleanupSessionTempDir(
+  dataDir: string,
+  sessionId: string,
+  pinnedRoot?: string,
+  options: { beforeRetire?: (heartbeat: () => void) => boolean } = {},
+): Promise<void> {
   const locations = sessionTempRetentionLocations(readSessionTempConfig(), pinnedRoot);
   const cacheRoots = locations.map(location => location.cacheRoot);
   const caches: string[] = [];
@@ -579,7 +592,7 @@ export async function cleanupSessionTempDir(dataDir: string, sessionId: string, 
       sessionTempDir(dataDir, sessionId, cache),
       join(cache, sessionTempProfile(dataDir, 16), sessionTempSegment(sessionId)),
     ]) {
-      try { await retireSessionTempPath(path); }
+      try { await retireSessionTempPath(path, options.beforeRetire); }
       catch (error) { errors.push(error); }
     }
   }
@@ -691,7 +704,12 @@ export function cleanupSessionTempDirAfterExit(
   const cleanup = () => {
     try {
       if (!mayCleanup()) return;
-      void cleanupSessionTempDir(dataDir, sessionId, pinnedRoot).catch(onError);
+      // Re-check ownership inside every path's claim lock: the multi-root
+      // fan-out awaits each root's removal, and a resume can rotate the pin to
+      // a root the fan-out has not visited yet and recreate its tree there.
+      void cleanupSessionTempDir(dataDir, sessionId, pinnedRoot, {
+        beforeRetire: () => mayCleanup(),
+      }).catch(onError);
       alsoRemove?.();
     } catch (error) { onError(error); }
   };

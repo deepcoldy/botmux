@@ -823,6 +823,47 @@ describe('orphan scratch sweep (#1748)', () => {
     expect(existsSync(pinned)).toBe(false);
   });
 
+  it('re-checks ownership per root so a cross-root resume is not deleted by the fan-out', async () => {
+    // P1 overlap: the close cleanup fans out [pinned A, current B, ...] and
+    // awaits each root's whole removal. A resume after A is claimed rotates the
+    // pin to B and owns a fresh B tree by the time the fan-out reaches B. The
+    // ownership predicate must be re-evaluated inside every path's claim lock.
+    const data = dataDir();
+    const rootA = join(dataDir(), 'root-a');
+    const rootB = join(dataDir(), 'root-b');
+    mkdirSync(rootA, { recursive: true, mode: 0o700 });
+    mkdirSync(rootB, { recursive: true, mode: 0o700 });
+
+    mergeGlobalConfig({ sessionTmpRoot: rootA });
+    const pinnedAAlias = ensureSessionTempDir(data, 'cross-root-resume');
+    roots.push(dirname(dirname(pinnedAAlias)));
+    const aPhys = sessionTempDir(data, 'cross-root-resume', rootA);
+
+    mergeGlobalConfig({ sessionTmpRoot: rootB });
+    const bAlias = ensureSessionTempDir(data, 'cross-root-resume');
+    roots.push(dirname(dirname(bAlias)));
+    const bPhys = sessionTempDir(data, 'cross-root-resume', rootB);
+    writeFileSync(join(bPhys, 'LIVE'), 'resumed generation');
+
+    // Mirror worker-pool's mayCleanup: closed at the gate, then the generation
+    // flips to active once A's current-layout leaf has been claimed/renamed.
+    let resumed = false;
+    const mayCleanup = (): boolean => {
+      if (!resumed && !existsSync(aPhys)) resumed = true;
+      return !resumed;
+    };
+
+    const worker = Object.assign(new EventEmitter(), { exitCode: 0, signalCode: null }) as ChildProcess;
+    cleanupSessionTempDirAfterExit(data, 'cross-root-resume', worker, vi.fn(), mayCleanup, undefined, rootA);
+
+    await vi.waitFor(() => expect(existsSync(join(bPhys, 'LIVE'))).toBe(true));
+    // Let the multi-root fan-out reach and attempt B.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(join(bPhys, 'LIVE'))).toBe(true);
+    expect(existsSync(bPhys)).toBe(true);
+    expect(existsSync(aPhys)).toBe(false);
+  });
+
   it('lets a resumed session recreate the scratch the sweep removed', async () => {
     const root = sweepRoot();
     const data = dataDir();
