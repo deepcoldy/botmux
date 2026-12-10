@@ -25,6 +25,7 @@ import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
+import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeSessionOwnerReminderConfig } from '../core/session-owner-reminder.js';
@@ -323,6 +324,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // global effective value (global key absent ⇒ ON).
     botToBotSerialInput: typeof j?.botToBotSerialInput === 'boolean' ? j.botToBotSerialInput : null,
     botToBotSerialInputDefault: resolveBotToBotSerialInput(undefined, readGlobalConfig()),
+    // Resolved inherited value for the per-bot breaker control (global config +
+    // env + built-in default); the editor shows this when the bot has no override.
+    botLoopBreakerDefault: resolveBotLoopBreaker({ global: readGlobalConfig().botLoopBreaker }),
     cotEnabled: normalizeCotEnabled(j),
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,

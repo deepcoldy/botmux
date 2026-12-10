@@ -22,9 +22,15 @@ export type { BotLoopBreakerConfig, ResolvedBotLoopBreaker } from '../core/bot-l
  * 30 分钟窗口内点名本 Bot 的同一发送方消息超过生效上限（默认 100）后丢弃。
  * 同一条消息重放（按 message_id）不重复计数；只有真人发的新消息按话题清零
  * （历史回放、合并转发不清零）。话题级丢弃提示每个窗口最多一次，与发送方计数分开。
- * 状态按 Bot 落盘，重启不丢。配置解析见 core/bot-loop-breaker-config.ts。
+ *
+ * 状态使用**独立的 v2 文件名**，绝不覆盖旧版扁平 `bot-loop-breaker-<appId>.json`：
+ * 这样升级到 v2 后若回滚旧版本，旧实现仍能正常读写它自己的文件，不会因读到
+ * v2 信封在 `bucket.hits.filter` 处抛错而被 dispatcher fail-open 成全放行。
+ * 配置解析见 core/bot-loop-breaker-config.ts。
  */
 export const BOT_LOOP_WINDOW_MS = 30 * 60_000;
+/** v2（按发送方）状态文件名前缀；旧版扁平文件保持原名、不再被本实现触碰。 */
+export const BOT_LOOP_STATE_FILE_PREFIX = 'bot-loop-breaker-v2-';
 
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -63,7 +69,7 @@ export class BotLoopBreaker {
 
   static open(dataDir: string, appId: string): BotLoopBreaker {
     if (!/^[A-Za-z0-9_-]{1,240}$/.test(appId)) throw new Error('invalid_breaker_app');
-    return new BotLoopBreaker(join(dataDir, `bot-loop-breaker-${appId}.json`));
+    return new BotLoopBreaker(join(dataDir, `${BOT_LOOP_STATE_FILE_PREFIX}${appId}.json`));
   }
 
   private read(): BreakerState {

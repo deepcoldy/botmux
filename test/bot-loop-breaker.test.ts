@@ -158,15 +158,27 @@ it('resolves enabled/limit with per-bot over global over env over default preced
   expect(resolveBotLoopBreaker({ bot: { enabled: false, limit: 0 } })).toEqual({ enabled: false, limit: 100 });
 });
 
-it('tolerates a legacy flat state file instead of crashing', () => {
-  const path = join(directory, 'bot-loop-breaker-cli_me.json');
-  writeFileSync(path, JSON.stringify({
-    'oc_g|om_t': { hits: [{ id: 'old', at: T0 }], noticeAt: T0 },
-  }));
+it('keeps the legacy flat state file untouched and writes v2 to a separate file (rollback safe)', () => {
+  const legacyPath = join(directory, 'bot-loop-breaker-cli_me.json');
+  const legacy = { 'oc_g|om_t': { hits: [{ id: 'old', at: T0 }], noticeAt: T0 } };
+  writeFileSync(legacyPath, JSON.stringify(legacy));
+  const legacyBefore = readFileSync(legacyPath, 'utf8');
+
   const breaker = BotLoopBreaker.open(directory, 'cli_me');
-  // 旧形态不被当作 v2 计数，按空状态放行；写入后升级为 v2。
   expect(breaker.admitBotMessage(botLoopKey(chat, root, senderA), 'new', 3, T0 + 1)).toBe(true);
-  const reparsed = JSON.parse(readFileSync(path, 'utf8'));
+  breaker.humanMessage(chat, root, T0 + 2);
+  breaker.claimDropNotice(botLoopTopicKey(chat, root), T0 + 3);
+
+  // 旧文件逐字节不变：回滚到旧版本时它仍可被旧 reader 正常读取。
+  expect(readFileSync(legacyPath, 'utf8')).toBe(legacyBefore);
+  const legacyParsed = JSON.parse(readFileSync(legacyPath, 'utf8')) as Record<string, { hits: Array<{ id: string; at: number }> }>;
+  // 模拟旧实现 read()+bucket.hits.filter(...) 的关键路径，不得抛错。
+  const filtered = legacyParsed['oc_g|om_t'].hits.filter(hit => T0 + 100 - hit.at < BOT_LOOP_WINDOW_MS);
+  expect(filtered).toHaveLength(1);
+
+  // v2 写到独立文件并带版本信封。
+  const v2Path = join(directory, 'bot-loop-breaker-v2-cli_me.json');
+  const reparsed = JSON.parse(readFileSync(v2Path, 'utf8'));
   expect(reparsed.version).toBe(2);
 });
 

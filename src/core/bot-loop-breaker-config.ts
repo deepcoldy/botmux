@@ -60,10 +60,8 @@ export function normalizeBotLoopBreakerConfig(raw: unknown): BotLoopBreakerConfi
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/**
- * 严格解析写入路径（Dashboard / /botconfig）：类型或范围错误直接抛错，
- * 由调用方转成 400；null / 空对象返回 undefined（表示清除本 bot 覆盖）。
- */
+/** 严格解析写入路径（Dashboard / /botconfig）：类型或范围错误直接抛错，
+ *  由调用方转成 400；null / 空对象返回 undefined（表示清除本 bot 覆盖）。 */
 export function strictNormalizeBotLoopBreakerConfig(raw: unknown): BotLoopBreakerConfig | undefined {
   if (raw === null || raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -72,12 +70,14 @@ export function strictNormalizeBotLoopBreakerConfig(raw: unknown): BotLoopBreake
   const value = raw as Record<string, unknown>;
   const out: BotLoopBreakerConfig = {};
   if ('enabled' in value) {
-    if (typeof value.enabled !== 'boolean') throw new Error('botLoopBreaker.enabled must be a boolean');
-    out.enabled = value.enabled;
+    if (value.enabled !== null && typeof value.enabled !== 'boolean') {
+      throw new Error('botLoopBreaker.enabled must be a boolean');
+    }
+    if (typeof value.enabled === 'boolean') out.enabled = value.enabled;
   }
   if ('limit' in value) {
     if (value.limit === null || value.limit === undefined) {
-      // 允许显式 null 清除该字段；保留 enabled。
+      // 显式 null 清除该字段（继承全局）。
     } else {
       const limit = coerceBotLoopLimit(value.limit);
       if (limit === undefined) {
@@ -87,6 +87,35 @@ export function strictNormalizeBotLoopBreakerConfig(raw: unknown): BotLoopBreake
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** 单 Bot 编辑器的 enabled 三态选择。 */
+export type BotLoopBreakerChoice = 'inherit' | 'on' | 'off';
+
+/**
+ * 由编辑器状态构造要写入的**部分覆盖**块：inherit / 空上限表示该字段跟随全局
+ * （不出现在块里）；两个字段都继承时返回 null（清除整个本 Bot 覆盖）。
+ */
+export function buildBotLoopBreakerPatch(
+  choice: BotLoopBreakerChoice,
+  limitDraft: string,
+): BotLoopBreakerConfig | null {
+  const block: BotLoopBreakerConfig = {};
+  if (choice === 'on') block.enabled = true;
+  else if (choice === 'off') block.enabled = false;
+  const trimmed = limitDraft.trim();
+  if (trimmed !== '') {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n) && n >= BOT_LOOP_BREAKER_LIMIT_MIN && n <= BOT_LOOP_BREAKER_LIMIT_MAX) {
+      block.limit = n;
+    }
+  }
+  return Object.keys(block).length > 0 ? block : null;
+}
+
+/** 从已存覆盖推导三态选择。 */
+export function botLoopBreakerChoiceFromOverride(enabled: boolean | undefined): BotLoopBreakerChoice {
+  return enabled === true ? 'on' : enabled === false ? 'off' : 'inherit';
 }
 
 export function resolveBotLoopBreaker(options: {

@@ -5,9 +5,11 @@ import { dirname, join } from 'node:path';
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { globalConfigPath, invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
 import { applyConfigField, coerceConfigValue, findConfigField } from '../src/services/bot-config-store.js';
-import { sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
+import { sparseOverridesFromRawBotConfig, botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { applySettingsWrite, defaultSettingsWriteApplierDeps } from '../src/dashboard/settings-write-applier.js';
 import {
+  buildBotLoopBreakerPatch,
+  botLoopBreakerChoiceFromOverride,
   normalizeBotLoopBreakerConfig,
   resolveBotLoopBreaker,
   strictNormalizeBotLoopBreakerConfig,
@@ -107,5 +109,34 @@ describe('bot↔bot loop breaker config — resolver, global applier, per-bot fi
 
     expect(await applyConfigField('cli_loop_bot', spec, null)).toMatchObject({ ok: true });
     expect(getBot('cli_loop_bot').config.botLoopBreaker).toBeUndefined();
+  });
+
+  it('builds partial per-bot patches: inherit/empty omit fields; both inherit clears', () => {
+    expect(botLoopBreakerChoiceFromOverride(undefined)).toBe('inherit');
+    expect(botLoopBreakerChoiceFromOverride(true)).toBe('on');
+    expect(botLoopBreakerChoiceFromOverride(false)).toBe('off');
+
+    // 全继承 → null（清除整个覆盖），不会把硬编码的 100/true 写进去。
+    expect(buildBotLoopBreakerPatch('inherit', '')).toBeNull();
+    expect(buildBotLoopBreakerPatch('inherit', '   ')).toBeNull();
+    // 只强制关闭（上限留空=继承）→ 仅 enabled。
+    expect(buildBotLoopBreakerPatch('off', '')).toEqual({ enabled: false });
+    // 只设上限（enabled 继承）→ 仅 limit。
+    expect(buildBotLoopBreakerPatch('inherit', '250')).toEqual({ limit: 250 });
+    // 两者都显式。
+    expect(buildBotLoopBreakerPatch('on', '80')).toEqual({ enabled: true, limit: 80 });
+    // 非法上限被忽略，不污染块。
+    expect(buildBotLoopBreakerPatch('on', '0')).toEqual({ enabled: true });
+    expect(buildBotLoopBreakerPatch('on', '10001')).toEqual({ enabled: true });
+  });
+
+  it('projects the resolved global default onto each bot row for the inherit display', () => {
+    writeFileSync(join(home, '.botmux', 'config.json'), JSON.stringify({ botLoopBreaker: { enabled: false, limit: 250 } }));
+    invalidateGlobalConfigCache();
+    const row = botDefaultsPayload({ larkAppId: 'cli_loop_bot' } as any, {} as any);
+    expect(row.botLoopBreakerDefault).toEqual({ enabled: false, limit: 250 });
+    // 无 override 时稀疏投影为 null（跟随全局）。
+    expect(sparseOverridesFromRawBotConfig({}).botLoopBreaker).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ botLoopBreaker: { limit: 9 } }).botLoopBreaker).toEqual({ limit: 9 });
   });
 });

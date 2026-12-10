@@ -8779,6 +8779,22 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       await flushEventWork();
       expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.any(String), 'om_fake_followup', expect.any(Number));
     });
+
+    it('skips counting and drops nothing when the bot-level breaker is disabled', async () => {
+      setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
+      mockGetChatMode.mockResolvedValue('group');
+      mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+      handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-loop');
+      // 单 Bot 显式关闭：解析器应返回 enabled=false，整个计数/丢弃分支不执行。
+      mockGetBot().config.botLoopBreaker = { enabled: false };
+      const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', chatId: 'chat-loop', rootId: 'om_loop_root',
+        messageId: 'om_disabled', content: atMe(), messageType: 'post', chatType: 'group' });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(breakerAdmit.fn).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).toHaveBeenCalled();
+      delete mockGetBot().config.botLoopBreaker;
+    });
   });
 
   describe('task topic: follows standard botmux mention routing without special-case silencing', () => {
