@@ -317,6 +317,65 @@ describe('Codex bridge replay across file generations', () => {
     expect(q.hasBlockingTurn()).toBe(false);
   });
 
+  it('keeps an RPC-hydration turn out of the rollout handoff until its own window settles it', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('rpc-old', T0) + user('rpc task', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+    const rpcTurn = q.peek()[0]!;
+    q.markRpcActive(rpcTurn.turnId, rpcTurn.dispatchAttempt);
+    // settleRpcTurnTerminal clears rpcActive and opens the ~11.6s hydration
+    // window; the worker tracks those owners separately.
+    q.stopRpcActive(rpcTurn.turnId, rpcTurn.dispatchAttempt);
+    const hydrating = new Set([`${rpcTurn.turnId}\0${rpcTurn.dispatchAttempt ?? ''}`]);
+    const isProtected = (turn: CodexPendingTurn) =>
+      hydrating.has(`${turn.turnId}\0${turn.dispatchAttempt ?? ''}`);
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(next, SID, isProtected);
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, 0).events));
+
+    // The 5s handoff deadline passes while hydration is still open: the RPC
+    // turn must not be abandoned/tombstoned.
+    now += 6_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().some(turn => turn.sourceTurnId === 'rpc-old')).toBe(true);
+
+    // Its real output hydrates inside the longer RPC window and is delivered.
+    appendFileSync(next, final('rpc-old', 'the real rpc answer', T2));
+    const hydrated = drainCodexRollout(next, 0);
+    q.ingest(codexEventsWithStableIds(next, hydrated.events.filter(event => event.sourceTurnId === 'rpc-old')));
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText])).toEqual([
+      ['rpc-old', 'the real rpc answer'],
+      ['second', 'second answer'],
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it('releases a turn that enters RPC hydration after the handoff was armed', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('rpc-late', T0) + user('rpc task', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+    const rpcTurn = q.peek()[0]!;
+    const hydrating = new Set<string>();
+    const isProtected = (turn: CodexPendingTurn) =>
+      hydrating.has(`${turn.turnId}\0${turn.dispatchAttempt ?? ''}`);
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(next, SID, isProtected);
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, 0).events));
+
+    hydrating.add(`${rpcTurn.turnId}\0${rpcTurn.dispatchAttempt ?? ''}`);
+    now += 6_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().some(turn => turn.sourceTurnId === 'rpc-late' && turn.finalText === undefined)).toBe(true);
+  });
+
   it('does not compare bare byte offsets across rollout generations for a live steer reply', () => {
     const assistant = line({ timestamp: T2, type: 'response_item', payload: {
       type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'answer' }],

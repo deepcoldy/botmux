@@ -92,20 +92,24 @@ const sharedForkMock = vi.hoisted(() => ({
   requestImpl: undefined as ((method: string, params: any) => any) | undefined,
   ctorThrow: undefined as Error | undefined,
 }));
-vi.mock('../src/core/shared-thread-opening.js', () => ({
-  SharedThreadClient: class {
-    constructor() {
-      if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
-    }
-    async initialize() {}
-    async request(method: string, params: any) {
-      if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
-      return { data: [{ id: 'settled-turn', status: 'completed' }] };
-    }
-    close() {}
-  },
-  openSharedThread: vi.fn(),
-}));
+vi.mock('../src/core/shared-thread-opening.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/core/shared-thread-opening.js')>();
+  return {
+    ...actual,
+    openSharedThread: vi.fn(),
+    SharedThreadClient: class {
+      constructor() {
+        if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
+      }
+      async initialize() {}
+      async request(method: string, params: any) {
+        if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
+        return { data: [{ id: 'settled-turn', status: 'completed' }] };
+      }
+      close() {}
+    },
+  };
+});
 
 import {
   forkSession,
@@ -418,6 +422,33 @@ describe('forkSession — frozen launch posture inheritance', () => {
     expect((await callFork(src)).ok).toBe(true);
     const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
     expect(child.sharedThreadOpening?.sourceLastTurnId).toBe('legacy-last');
+  });
+
+  it('falls back to the legacy read on Codex -32600 unknown-variant method rejection', async () => {
+    sharedForkMock.requestImpl = vi.fn()
+      .mockRejectedValueOnce(Object.assign(
+        new Error('thread/turns/list: Invalid request: unknown variant `thread/turns/list`'),
+        { code: -32600 },
+      ))
+      .mockResolvedValueOnce({ thread: { id: 'cli-native-src-abc', turns: [{ id: 'legacy-variant-last', status: 'completed' }] } });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.sharedThreadOpening?.sourceLastTurnId).toBe('legacy-variant-last');
+    expect(sharedForkMock.requestImpl).toHaveBeenNthCalledWith(2, 'thread/read', {
+      threadId: 'cli-native-src-abc', includeTurns: true,
+    });
+  });
+
+  it('does not treat an unrelated -32600 invalid-request error as a missing method', async () => {
+    sharedForkMock.requestImpl = vi.fn(async () => {
+      throw Object.assign(new Error('Invalid request: missing field `threadId`'), { code: -32600 });
+    });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+    expect(sharedForkMock.requestImpl).toHaveBeenCalledTimes(1);
   });
 
   it('returns fork_source_unavailable without minting when the shared source read throws', async () => {

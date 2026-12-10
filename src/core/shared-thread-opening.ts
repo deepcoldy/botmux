@@ -3,6 +3,18 @@ import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
 import { JsonRpcStdioCore } from '../utils/jsonrpc-stdio.js';
 import type { Session } from '../types.js';
 
+/** Whether a request error means the App Server version does not know the
+ * method. The JSON-RPC standard code is -32601, but Codex's Rust decoder
+ * rejects an unknown method with -32600 "Invalid request: unknown variant
+ * `<method>`" (verified against the real App Server), so both shapes count.
+ * Arbitrary -32600 errors (bad params etc.) must not trigger the legacy read. */
+export function isUnsupportedAppServerMethodError(error: unknown): boolean {
+  if (!(error instanceof Error) || !('code' in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === -32601) return true;
+  return code === -32600 && /unknown variant/i.test(error.message);
+}
+
 /** A short-lived client of the existing server, never a server subprocess. */
 export class SharedThreadClient {
   private readonly socket: WebSocket;

@@ -25560,7 +25560,16 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
   // Keep collecting/pending turns and ingest the new generation from zero:
   // stable event ids suppress copied history without discarding a live final.
   codexBridgeAttach(next, 'fresh-empty');
-  if (codexBridgeRolloutPath === next) codexBridgeQueue.noteCodexRolloutRotation(next, sid);
+  if (codexBridgeRolloutPath === next) {
+    // An RPC-completed turn still inside its bounded transcript hydration
+    // window has its own ~11.6s resolution path; the 5s rollout handoff must
+    // not abandon and tombstone it before its output is hydrated.
+    codexBridgeQueue.noteCodexRolloutRotation(next, sid, turn =>
+      rpcTerminalHydrationOwners.has(rpcTurnOwnerKey({
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+      })));
+  }
 }
 
 const traexTurnCompletion = new TraexTurnCompletionTracker();

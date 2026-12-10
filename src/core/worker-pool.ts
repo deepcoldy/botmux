@@ -41,7 +41,7 @@ import { cascadeTiming } from './cli-idle-wait.js';
 export { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { configuredCliExecutionMode, isWorkerCliExecution, type WorkerCliExecution } from './cli-execution-mode.js';
-import { SharedThreadClient, openSharedThread } from './shared-thread-opening.js';
+import { SharedThreadClient, openSharedThread, isUnsupportedAppServerMethodError } from './shared-thread-opening.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 export { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 
@@ -22344,7 +22344,7 @@ async function forkFromSource(
           last = page.data[0];
         } catch (error) {
           // Older shared App Servers may not support paginated turn reads.
-          if (!(error instanceof Error) || !('code' in error) || error.code !== -32601) throw error;
+          if (!isUnsupportedAppServerMethodError(error)) throw error;
           const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
           if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
             return { ok: false, error: 'fork_source_unavailable' };

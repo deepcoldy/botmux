@@ -387,6 +387,10 @@ export class CodexBridgeQueue {
   private codexRolloutHandoff?: {
     path: string;
     predecessors: Map<CodexPendingTurn, number | undefined>;
+    /** Live exclusion check (e.g. an RPC turn still inside its transcript
+     *  hydration window). Read at settlement time so a turn that enters the
+     *  protected window after the handoff was armed is removed from it. */
+    isProtected?: (turn: CodexPendingTurn) => boolean;
   };
   /** Recently closed native turns. Providers can replay terminal/CoT records
    *  after the owning local turn has already drained; without this tombstone
@@ -1462,10 +1466,15 @@ export class CodexBridgeQueue {
     this.turnStartObserver = fn;
   }
 
-  noteCodexRolloutRotation(path: string, nativeSessionId: string): void {
+  noteCodexRolloutRotation(
+    path: string,
+    nativeSessionId: string,
+    isProtected?: (turn: CodexPendingTurn) => boolean,
+  ): void {
     const predecessors = this.queue.filter(turn => turn.started && turn.finalText === undefined
       && turn.transcriptStartTimeMs !== undefined && turn.sourceTurnId
-      && turn.sourceSessionId === nativeSessionId && !turn.rpcActive);
+      && turn.sourceSessionId === nativeSessionId && !turn.rpcActive
+      && !isProtected?.(turn));
     if (predecessors.length === 0) {
       this.codexRolloutHandoff = undefined;
       return;
@@ -1476,13 +1485,13 @@ export class CodexBridgeQueue {
     // to "wait for a later terminal" on the new path, which may never arrive
     // there and would re-wedge the queue. Carry the absolute deadlines over
     // for turns already tracked; only newly selected predecessors start with
-    // an unarmed deadline.
-    const previousDeadlines = new Map<CodexPendingTurn, number | undefined>(
-      this.codexRolloutHandoff?.predecessors ?? [],
-    );
+    // an unarmed deadline. The guard is re-evaluated live at settlement.
+    const previous = this.codexRolloutHandoff;
+    const previousDeadlines = new Map<CodexPendingTurn, number | undefined>(previous?.predecessors ?? []);
     this.codexRolloutHandoff = {
       path,
       predecessors: new Map(predecessors.map(turn => [turn, previousDeadlines.get(turn)])),
+      isProtected: isProtected ?? previous?.isProtected,
     };
   }
 
@@ -1494,7 +1503,10 @@ export class CodexBridgeQueue {
     for (const [predecessor, deadline] of handoff.predecessors) {
       const startedAt = predecessor.transcriptStartTimeMs;
       if (startedAt === undefined || predecessor.finalText !== undefined
-        || predecessor.rpcActive || !this.queue.includes(predecessor)) {
+        || predecessor.rpcActive || !this.queue.includes(predecessor)
+        || handoff.isProtected?.(predecessor)) {
+        // A turn that entered RPC transcript hydration after being armed is
+        // owned by that bounded hydration path, not by the rollout handoff.
         handoff.predecessors.delete(predecessor);
         continue;
       }
