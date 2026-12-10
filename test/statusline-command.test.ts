@@ -5,8 +5,8 @@
  *   - 同一会话重复调用、内容不变时不重写快照（去重），内容变化 / 超过去重窗口照写；
  *   - 轻量入口的模块图只含叶子模块，不会被顺手 import 拖回整张 CLI 模块图。
  */
-import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -17,8 +17,12 @@ import {
   STATUSLINE_CHAIN_KILL_GRACE_MS,
   STATUSLINE_DEDUPE_MS,
   chainEnv,
-  groupHasLiveMemberFromProcStats,
+  classifyGroupProbe,
+  decideEarlyExit,
+  decideTerminatingExit,
+  parseProcStat,
   shouldSkipStatuslineWrite,
+  tgidHasLiveThread,
 } from '../src/services/statusline-command.js';
 import {
   parseStatuslinePayload,
@@ -68,7 +72,7 @@ function isDeadOrZombie(pid: number): boolean {
   return false;
 }
 
-/** 进程组内是否还有非 zombie 的存活成员（Linux 扫 /proc；其它平台退回 kill -pgid）。 */
+/** 进程组内是否还有非 zombie 的存活成员（Linux 扫 /proc 全部线程；其它平台退回 kill -pgid）。 */
 function groupHasLiveMember(pgid: number): boolean {
   if (process.platform === 'linux') {
     let entries: string[];
@@ -79,15 +83,33 @@ function groupHasLiveMember(pgid: number): boolean {
     }
     for (const entry of entries) {
       if (!/^\d+$/.test(entry)) continue;
+      let stat: string;
       try {
-        const stat = readFileSync(`/proc/${entry}/stat`, 'utf-8');
-        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-        const state = fields[0];
-        const pgrp = Number(fields[2]);
-        if (pgrp === pgid && state !== 'Z') return true;
+        stat = readFileSync(`/proc/${entry}/stat`, 'utf-8');
       } catch (err) {
         // 仅 ENOENT（读取间消失）可跳过；其它错误无法判定，按存活 fail-closed。
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+        continue;
+      }
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const pgrp = Number(fields[2]);
+      if (pgrp !== pgid) continue;
+      // 必须看该 TGID 的全部线程：leader 可能是 Z 而 worker 线程仍存活持 fd。
+      let tasks: string[];
+      try {
+        tasks = readdirSync(`/proc/${entry}/task`);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        return true;
+      }
+      for (const tid of tasks) {
+        try {
+          const tstat = readFileSync(`/proc/${entry}/task/${tid}/stat`, 'utf-8');
+          const tstate = tstat.slice(tstat.lastIndexOf(')') + 2).split(' ')[0];
+          if (tstate !== 'Z') return true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+        }
       }
     }
     return false;
@@ -193,6 +215,71 @@ function baseEnv(dataDir: string, sessionId: string): NodeJS.ProcessEnv {
   delete env.BOTMUX_STATUSLINE_GEN;
   delete env.BOTMUX_WORKFLOW;
   return env;
+}
+
+/** 找到可用的 C 编译器（多线程 Z-leader 夹具需要真实 pthread_exit 语义）。 */
+function findCCompiler(): string | null {
+  for (const cc of ['cc', 'gcc', 'clang']) {
+    try {
+      const r = spawnSync(cc, ['--version'], { stdio: 'ignore' });
+      if (r.status === 0) return cc;
+    } catch { /* 没有该编译器 */ }
+  }
+  return null;
+}
+
+const C_COMPILER = process.platform === 'win32' ? null : findCCompiler();
+
+/**
+ * 编译一个多线程夹具：主线程创建 worker 后 pthread_exit（leader 变 Z），
+ * worker 确认 leader 为 Z 后写 readiness 并永久存活、持有继承的 stdout。
+ * 返回二进制路径；无编译器时返回 null（用例 skip）。
+ */
+function buildMultithreadFixture(dataDir: string): string | null {
+  if (!C_COMPILER) return null;
+  const src = join(dataDir, 'mt-fixture.c');
+  const bin = join(dataDir, 'mt-fixture');
+  writeFileSync(src, `
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <string.h>
+#include <signal.h>
+static void *worker(void *arg) {
+  const char *ready = (const char *)arg;
+  char path[128];
+  snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", getpid(), getpid());
+  for (int i = 0; i < 500; i++) {
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+      char buf[512]; int n = read(fd, buf, sizeof(buf) - 1); if (n > 0) buf[n] = 0; close(fd);
+      char *rp = strrchr(buf, ')');
+      if (rp && rp[2] == 'Z') {
+        int rf = open(ready, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (rf >= 0) { (void)!write(rf, "ready", 5); close(rf); }
+        break;
+      }
+    }
+    usleep(2000);
+  }
+  for (;;) pause();
+  return NULL;
+}
+int main(int argc, char **argv) {
+  const char *ready = argc > 1 ? argv[1] : "/tmp/mt-ready";
+  if (argc > 2 && strcmp(argv[2], "ignoreterm") == 0) signal(SIGTERM, SIG_IGN);
+  pthread_t th;
+  pthread_create(&th, NULL, worker, (void *)ready);
+  pthread_exit(NULL);
+  return 0;
+}
+`);
+  const r = spawnSync(C_COMPILER, ['-O2', '-o', bin, src, '-lpthread'], { encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`compile mt fixture failed: ${r.stderr}`);
+  return bin;
 }
 
 describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执行', () => {
@@ -621,6 +708,44 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       try { handle.child.kill('SIGKILL'); } catch { /* already gone */ }
     }
   }, 30_000);
+
+  it.skipIf(!C_COMPILER)('多线程 leader 的主线程为 Z、worker 仍存活：线程级探测判活并整组回收（P2-1）', async () => {
+    const dataDir = makeDir();
+    const fixture = buildMultithreadFixture(dataDir);
+    if (!fixture) return; // 无编译器时 skipIf 已处理，兜底
+    const ready = join(dataDir, 'mt-ready');
+    const leaderPidFile = join(dataDir, 'mt-leader.pid');
+    const env = baseEnv(dataDir, 'sess-mt-zleader');
+    env.BOTMUX_CHAIN_LEADER_PID_FILE = leaderPidFile;
+    // 后台启动多线程夹具（worker 忽略 TERM，确保宽限内仍存活）；worker 确认 leader
+    // 变 Z 后写 ready。shell 等 ready 再以 7 退出。
+    env.BOTMUX_STATUSLINE_CHAIN = [
+      `${fixture} "${ready}" ignoreterm &`,
+      `for i in $(seq 1 250); do [ -f "${ready}" ] && break; sleep 0.02; done`,
+      'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_LEADER_PID_FILE"',
+      'exit 7',
+    ].join('\n');
+    const handle = spawnHookChain(env);
+    let leaderPid: number | undefined;
+    try {
+      leaderPid = await waitForPidFile(leaderPidFile);
+      expect(leaderPid).toBeGreaterThan(0);
+      // 正对照：leader 已 Z、worker 忽略 TERM 仍 S；此时距 1s SIGKILL 升级尚有裕量，
+      // 线程级判活必须能看到这个活 worker（旧的只看 leader stat 会误判为空）。
+      await sleep(400);
+      expect(groupHasLiveMember(leaderPid)).toBe(true);
+
+      const exitInfo = await handle.exitPromise;
+      expect(exitInfo.code).toBe(7);
+      expect(exitInfo.signal).toBeNull();
+      // 关键断言：Z leader + 活 worker 被线程级探测发现，TERM→1s→KILL 整组回收，stdout EOF。
+      expect(await waitGroupReaped(leaderPid, 10_000)).toBe(true);
+      expect(await waitForStdoutEof(handle, 5_000)).toBe(true);
+    } finally {
+      if (leaderPid) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* gone */ } }
+      try { handle.child.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }, 30_000);
 });
 
 describe('shouldSkipStatuslineWrite', () => {
@@ -763,40 +888,73 @@ describe('chainEnv', () => {
   });
 });
 
-describe('groupHasLiveMemberFromProcStats（zombie 判定）', () => {
+describe('parseProcStat / 线程级 zombie 判定（P2-1）', () => {
   // 样本字段取自真实 /proc/<pid>/stat 布局：pid (comm) state ppid pgrp session ...
   const stat = (pid: number, comm: string, state: string, ppid: number, pgrp: number) =>
     `${pid} (${comm}) ${state} ${ppid} ${pgrp} ${pgrp} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0`;
 
-  it('目标组内有任意非 Z 态成员即判活（R/S/D/T 都算持有 fd）', () => {
-    const lines = [
-      stat(100, 'sh', 'S', 1, 100),
-      stat(101, 'sleep', 'S', 100, 100),
-    ];
-    expect(groupHasLiveMemberFromProcStats(100, lines)).toBe(true);
-    expect(groupHasLiveMemberFromProcStats(100, [stat(102, 'worker', 'T', 1, 100)])).toBe(true);
-  });
-
-  it('目标组内只剩 zombie（Z）时判空：zombie 的 fd 已关闭，不应触发额外宽限', () => {
-    const lines = [
-      stat(200, 'sh', 'Z', 1, 200),
-      stat(201, 'sleep', 'Z', 200, 200),
-      // 其它组的活进程不影响判定。
-      stat(999, 'other', 'S', 1, 999),
-    ];
-    expect(groupHasLiveMemberFromProcStats(200, lines)).toBe(false);
-  });
-
-  it('comm 含空格与括号时仍能正确定位 state/pgrp', () => {
+  it('正确解析 state/pgrp，comm 含空格与括号时用最后一个 ) 定位', () => {
+    expect(parseProcStat(stat(100, 'sh', 'S', 1, 100))).toEqual({ state: 'S', pgrp: 100 });
     const weird = '300 (a (weird) task name) S 1 300 300 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0';
-    expect(groupHasLiveMemberFromProcStats(300, [weird])).toBe(true);
-    const zombieWeird = weird.replace(') S ', ') Z ');
-    expect(groupHasLiveMemberFromProcStats(300, [zombieWeird])).toBe(false);
+    expect(parseProcStat(weird)).toEqual({ state: 'S', pgrp: 300 });
+    expect(parseProcStat('garbage')).toBeNull();
   });
 
-  it('空样本 / 无目标组成员 ⇒ false', () => {
-    expect(groupHasLiveMemberFromProcStats(1, [])).toBe(false);
-    expect(groupHasLiveMemberFromProcStats(1, [stat(2, 'x', 'S', 1, 2)])).toBe(false);
+  it('同一 TGID 的 leader 为 Z 但 worker 线程为 S 时判活（不能只看 leader stat）', () => {
+    // 真实多线程夹具实测布局：/proc/<tgid>/stat 报 Z，task/<leader>/stat=Z，task/<worker>/stat=S。
+    const leaderZ = stat(400, 'mt', 'Z', 1, 400);
+    const workerS = stat(401, 'mt', 'S', 1, 400);
+    expect(parseProcStat(leaderZ)?.state).toBe('Z');
+    expect(tgidHasLiveThread([leaderZ, workerS])).toBe(true);
+    expect(tgidHasLiveThread([leaderZ])).toBe(false);
+  });
+
+  it('任意非 Z 线程（R/S/D/T）都算持有 fd；全部 Z / 空样本才判空', () => {
+    expect(tgidHasLiveThread([stat(102, 'worker', 'T', 1, 100)])).toBe(true);
+    expect(tgidHasLiveThread([stat(200, 'sh', 'Z', 1, 200), stat(201, 'sleep', 'Z', 200, 200)])).toBe(false);
+    expect(tgidHasLiveThread([])).toBe(false);
+  });
+});
+
+describe('classifyGroupProbe 三态归并（P2-2 fork/exit 换代窗口）', () => {
+  const base = { foundLiveThread: false, unreadable: false, afterKill: 'present' as const };
+  it('开局 ESRCH ⇒ gone（最常见快路径，无竞态）', () => {
+    expect(classifyGroupProbe({ ...base, startKill: 'esrch', afterKill: 'not-run' })).toBe('gone');
+  });
+  it('扫描到活线程 ⇒ live', () => {
+    expect(classifyGroupProbe({ ...base, startKill: 'present', foundLiveThread: true })).toBe('live');
+  });
+  it('kill(0) 成功但单次快照判空、扫描后仍 present ⇒ uncertain（换代漏判，必须 KILL 兜底）', () => {
+    expect(classifyGroupProbe({ ...base, startKill: 'present' })).toBe('uncertain');
+  });
+  it('快照判空但扫描后 kill 转 ESRCH（期间 zombie 被回收）⇒ gone', () => {
+    expect(classifyGroupProbe({ ...base, startKill: 'present', afterKill: 'esrch' })).toBe('gone');
+  });
+  it('/proc 读取不可判定 ⇒ uncertain（fail-closed）', () => {
+    expect(classifyGroupProbe({ ...base, startKill: 'present', unreadable: true })).toBe('uncertain');
+  });
+});
+
+describe('leader 退出动作策略（P2-1/P2-2 处置）', () => {
+  it('非信号路径：gone 立即透传；live 走 TERM+宽限；uncertain 立即 KILL 兜底', () => {
+    expect(decideEarlyExit('gone', true, false)).toBe('finish');
+    expect(decideEarlyExit('live', true, false)).toBe('term-then-arm');
+    expect(decideEarlyExit('uncertain', true, false)).toBe('kill-group-and-finish');
+  });
+  it('非信号路径：看门狗 KILL 定时器已在时保留定时器（任何非 gone 状态）', () => {
+    expect(decideEarlyExit('live', true, true)).toBe('keep-kill-timer');
+    expect(decideEarlyExit('uncertain', true, true)).toBe('keep-kill-timer');
+    // gone 仍优先快路径 finish 并由 cleanup 清掉定时器。
+    expect(decideEarlyExit('gone', true, true)).toBe('finish');
+  });
+  it('Windows（无进程组）维持旧的立即返回', () => {
+    expect(decideEarlyExit('live', false, false)).toBe('finish');
+    expect(decideTerminatingExit('live', false)).toBe('re-raise-signal');
+  });
+  it('宿主信号路径：gone 立即按信号自杀；live 等 KILL 定时器；uncertain 先 KILL 再自杀', () => {
+    expect(decideTerminatingExit('gone', true)).toBe('re-raise-signal');
+    expect(decideTerminatingExit('live', true)).toBe('await-kill-timer');
+    expect(decideTerminatingExit('uncertain', true)).toBe('kill-group-then-signal');
   });
 });
 

@@ -160,75 +160,170 @@ export function chainEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
 }
 
 /**
- * 从若干 `/proc/<pid>/stat` 文本判断目标进程组内是否存在非 zombie 成员。
- * 抽成纯函数以便用含特殊 comm（空格/括号）的真实格式样本钉住解析与 Z 态判定。
+ * 解析一行 `/proc/<pid>/stat`。comm 可能含空格/括号；最后一个 ')' 之后依次是
+ * state、ppid、pgrp …。行畸形时返回 null。
  */
-export function groupHasLiveMemberFromProcStats(pgid: number, statLines: readonly string[]): boolean {
-  for (const stat of statLines) {
-    try {
-      // comm 可能含空格/括号；最后一个 ')' 之后依次是 state、ppid、pgrp。
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      if (Number(fields[2]) === pgid && fields[0] !== 'Z') return true;
-    } catch {
-      // 畸形行忽略：真实读取路径对读取错误另有 fail-closed 处理。
-    }
+export function parseProcStat(stat: string): { state: string; pgrp: number } | null {
+  try {
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const state = fields[0];
+    const pgrp = Number(fields[2]);
+    if (!state || !Number.isFinite(pgrp)) return null;
+    return { state, pgrp };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 一个线程组（TGID）的全部 `/proc/<tgid>/task/<tid>/stat` 中是否存在非 Z 线程。
+ * 必须看全部线程：主线程 `pthread_exit()` 后 leader 可以是 Z，而 worker 线程仍
+ * 存活并持有共享的 stdout fd（只看 `/proc/<tgid>/stat` 会把整组误判为空）。
+ */
+export function tgidHasLiveThread(threadStats: readonly string[]): boolean {
+  for (const stat of threadStats) {
+    const parsed = parseProcStat(stat);
+    if (parsed && parsed.state !== 'Z') return true;
   }
   return false;
 }
 
 /**
- * 进程组内是否还有「活着的、仍持有管道 fd」的成员。
- *
- * `kill(-pgid, 0)` 对 zombie 也返回成功（zombie 仍在任务表中），而 zombie 的 fd
- * 已在 exit 时关闭、不再持有 stdout 写端；若把 zombie 误判为存活，正常短 chain 会
- * 白白多等一个 SIGKILL 宽限。Linux 下扫 /proc 排除 Z 态；非 Linux 退回 kill 探测
- * （zombie 误判只多等宽限，方向上 fail-closed，不会漏杀）。
- * 任何无法判定的错误都按存活处理，宁可多一次 KILL 兜底，不可留下孤儿。
+ * 把一次 `/proc` 扫描结果与扫描后的权威 `kill(-pgid,0)` 复核归一成三态。
+ * 抽成纯函数以便钉住「单次快照判空但组仍存在 ⇒ uncertain」的换代漏判窗口。
  */
-export function processGroupHasLiveMembers(pgid: number | undefined): boolean {
-  if (!pgid) return false;
+export type ProcessGroupProbe = 'gone' | 'live' | 'uncertain';
+
+export function classifyGroupProbe(input: {
+  startKill: 'esrch' | 'present' | 'other-error';
+  foundLiveThread: boolean;
+  unreadable: boolean;
+  afterKill: 'esrch' | 'present' | 'other-error' | 'not-run';
+}): ProcessGroupProbe {
+  // 开局即 ESRCH：组内无任何任务，最常见正常 chain 的快路径，且此后不可能再
+  // fork 出新成员（没有存活 parent），判定无竞态。
+  if (input.startKill === 'esrch') return 'gone';
+  if (input.unreadable) return 'uncertain';
+  if (input.foundLiveThread) return 'live';
+  // 扫描没发现活线程。扫描期间可能有 parent fork 出 child 后立即退出，新 child
+  // 不在 readdir 快照里、旧 parent 的 stat 又 ENOENT——单次快照会漏。用扫描后的
+  // kill(0) 兜底：ESRCH 说明期间组已清空；仍 present 一律按不确定 fail-closed。
+  if (input.afterKill === 'esrch') return 'gone';
+  return 'uncertain';
+}
+
+/** 宿主终止信号路径上，leader 退出后应采取的动作。 */
+export type TerminatingExitAction = 're-raise-signal' | 'kill-group-then-signal' | 'await-kill-timer';
+export function decideTerminatingExit(state: ProcessGroupProbe, posix: boolean): TerminatingExitAction {
+  // Windows 无整组回收，维持旧的直接按原信号退出。
+  if (!posix || state === 'gone') return 're-raise-signal';
+  // 探测不确定时不能自我了断（否则随进程消失的 KILL 定时器会留下孤儿）：先 KILL 整组。
+  if (state === 'uncertain') return 'kill-group-then-signal';
+  return 'await-kill-timer';
+}
+
+/** leader 非信号提前退出时，按组状态与已有定时器决定的回收动作。 */
+export type EarlyExitAction = 'finish' | 'keep-kill-timer' | 'kill-group-and-finish' | 'term-then-arm';
+export function decideEarlyExit(
+  state: ProcessGroupProbe,
+  posix: boolean,
+  hasKillTimer: boolean,
+): EarlyExitAction {
+  if (!posix || state === 'gone') return 'finish';
+  // 看门狗已布防 KILL：保留它收口，只对齐退出码。
+  if (hasKillTimer) return 'keep-kill-timer';
+  // 快照无法排除残留（zombie / fork 换代漏扫）：直接整组 KILL 兜底。
+  if (state === 'uncertain') return 'kill-group-and-finish';
+  return 'term-then-arm';
+}
+
+/**
+ * 探测进程组状态，供 leader 退出分支决定「立即透传退出码」还是「整组回收」。
+ *
+ * - `gone`：权威 `kill(-pgid,0)` 为 ESRCH，组已空（含已回收的 zombie）。
+ * - `live`：扫描 `/proc/<tgid>/task/*` 发现非 zombie 线程。
+ * - `uncertain`：kill(0) 说组还在，但无法证实活成员（只剩 zombie、/proc 读取
+ *   异常，或快照漏掉 fork 换代）。调用方必须整组 KILL，不能直接 finish。
+ *
+ * zombie 的 fd 已关闭、不再持有管道，因此只剩 zombie 时不必等 SIGKILL 宽限；
+ * 但「kill(0) 仍成功 + 扫描判空」不能当作确定空组（fork/exit 换代窗口）。
+ * 非 Linux 退回 kill(0)：zombie 也让组 present，按 live 处理（只多等宽限）。
+ */
+export function probeProcessGroup(pgid: number | undefined): ProcessGroupProbe {
+  if (!pgid) return 'gone';
   if (process.platform !== 'linux') {
     try {
       process.kill(-pgid, 0);
-      return true;
+      return 'live';
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+      return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone' : 'uncertain';
     }
   }
-  // 热路径快判：ESRCH 表示整组已全部回收（最常见的正常 chain），一次系统调用即可。
-  // 注意 kill(0) 对 zombie 仍成功，所以「组还在」时必须再扫 /proc 排除 Z 态。
-  try {
-    process.kill(-pgid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    // EPERM 等：落到 /proc 扫描（stat 全局可读），扫描器自身 fail-closed。
-  }
+  const killZero = (): NodeJS.ErrnoException | null => {
+    try {
+      process.kill(-pgid, 0);
+      return null;
+    } catch (error) {
+      return error as NodeJS.ErrnoException;
+    }
+  };
+  const startError = killZero();
+  const startKill = startError === null ? 'present'
+    : startError.code === 'ESRCH' ? 'esrch'
+    : 'other-error';
+  if (startKill === 'esrch') return 'gone';
+  // EPERM 等：继续扫 /proc（stat 全局可读），任何不确定都 fail-closed。
   let entries: string[];
   try {
     entries = readdirSync('/proc');
   } catch {
-    // /proc 不可读时退回 kill 探测的结论：能 kill 到（或非 ESRCH）就按存活处理。
-    try {
-      process.kill(-pgid, 0);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-    }
+    return 'uncertain';
   }
-  const statLines: string[] = [];
   let unreadable = false;
+  let foundLiveThread = false;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
+    let leaderStat: string;
     try {
-      statLines.push(readFileSync(`/proc/${entry}/stat`, 'utf-8'));
+      leaderStat = readFileSync(`/proc/${entry}/stat`, 'utf-8');
     } catch (error) {
       // 扫描间消失（ENOENT/ESRCH）可跳过；其它错误无法判定 ⇒ fail-closed。
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT' && code !== 'ESRCH') unreadable = true;
+      continue;
     }
+    const leader = parseProcStat(leaderStat);
+    if (!leader || leader.pgrp !== pgid) continue;
+    // 该 TGID 属于目标组：检查它的全部线程，而不只是 leader。
+    let tasks: string[];
+    try {
+      tasks = readdirSync(`/proc/${entry}/task`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') continue;
+      unreadable = true;
+      continue;
+    }
+    const threadStats: string[] = [];
+    for (const tid of tasks) {
+      try {
+        threadStats.push(readFileSync(`/proc/${entry}/task/${tid}/stat`, 'utf-8'));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ESRCH') unreadable = true;
+      }
+    }
+    if (threadStats.length === 0) {
+      unreadable = true; // 一个线程都没读到，无法确认
+      continue;
+    }
+    if (tgidHasLiveThread(threadStats)) foundLiveThread = true;
   }
-  if (unreadable) return true;
-  return groupHasLiveMemberFromProcStats(pgid, statLines);
+  const afterError = killZero();
+  const afterKill = afterError === null ? 'present'
+    : afterError.code === 'ESRCH' ? 'esrch'
+    : 'other-error';
+  return classifyGroupProbe({ startKill, foundLiveThread, unreadable, afterKill });
 }
 
 /** 把原始 payload 转发给用户自己的 statusline 命令；本函数负责最终 process.exit。 */
@@ -334,27 +429,42 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
   child.once('exit', (code, signal) => {
     const leaderExitCode = signal ? 0 : (code ?? 0);
     if (terminating) {
-      // 宿主信号路径：整组已空就立刻按原信号退出（合作型 chain 的快路径，不额外等宽限）；
-      // 组里还有抗 TERM 的残留进程时留给 SIGKILL 升级收口。
-      if (!processGroupHasLiveMembers(child.pid)) finishWithParentSignal();
+      // 宿主信号路径：动作策略见 decideTerminatingExit。
+      const action = decideTerminatingExit(probeProcessGroup(child.pid), posixProcessGroups);
+      if (action === 're-raise-signal') { finishWithParentSignal(); return; }
+      if (action === 'kill-group-then-signal') {
+        killGroup('SIGKILL');
+        if (killTimer) clearTimeout(killTimer);
+        finishWithParentSignal();
+        return;
+      }
+      // live：保留已布防的 SIGKILL 升级，由它整组 KILL 后按原信号自杀。
       return;
     }
-    if (!posixProcessGroups || !processGroupHasLiveMembers(child.pid)) {
-      // 整组已空（或只剩不持 fd 的 zombie）：立即透传 leader 退出码，零额外延迟。
+    // 非信号路径：动作策略见 decideEarlyExit。
+    const action = decideEarlyExit(probeProcessGroup(child.pid), posixProcessGroups, Boolean(killTimer));
+    if (action === 'finish') {
+      // 整组已空（权威 ESRCH）或 Windows：立即透传 leader 退出码，零额外延迟。
       finish(leaderExitCode);
       return;
     }
-    // leader 已退出，但同组仍有存活的残留子孙（典型：后台 trap/忽略 TERM 的进程）。
-    if (killTimer) {
-      // 看门狗已经发出 TERM 并布防了 1s SIGKILL 升级：绝不能像旧逻辑那样 finish()
-      // 清掉定时器——保留它完成整组 KILL；只把最终退出码对齐 leader 结局。
-      // 看门狗 TERM 杀死 leader 时 leaderExitCode 为 0，与既有契约一致。
+    if (action === 'keep-kill-timer') {
+      // 看门狗已经发出 TERM 并布防了 1s SIGKILL 升级：绝不能 finish() 清掉定时器；
+      // 保留它完成整组 KILL，只把最终退出码对齐 leader 结局（看门狗 TERM 杀 leader
+      // 时 leaderExitCode 为 0，与既有契约一致）。
       pendingExitCode = leaderExitCode;
       return;
     }
-    // leader 在 10s 看门狗之前提前退出：接管回收——撤掉看门狗，先向整组发 TERM
-    // 给合作子孙清理机会，宽限后由 armKillEscalation 升级 SIGKILL 并透传退出码。
     clearTimeout(watchdog);
+    if (action === 'kill-group-and-finish') {
+      // kill(0) 仍确认组存在，但快照没找到活线程：可能只剩 zombie，也可能漏掉了换代
+      // child。zombie 对 SIGKILL 无害，直接整组 KILL 兜底后按 leader 码退出，不等宽限。
+      killGroup('SIGKILL');
+      finish(leaderExitCode);
+      return;
+    }
+    // term-then-arm（state === 'live'）：先 TERM 给合作子孙清理机会，宽限后 SIGKILL
+    // 整组并透传 leader 退出码。
     killGroup('SIGTERM');
     armKillEscalation(leaderExitCode);
   });
