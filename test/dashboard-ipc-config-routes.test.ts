@@ -12,6 +12,7 @@ import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from
 import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
+import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
 import type { FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
@@ -744,6 +745,41 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(getBot(APP_ID).config.bareRenamePassthrough).toBeUndefined();
     expect(await shown()).toBe(false);
     expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
+  });
+
+  it('reads saved document delivery choices through daemon defaults and the Dashboard after saving and restarting', async () => {
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      const defaults = await res.json();
+      return {
+        daemon: defaults.larkBotDocumentDelivery,
+        dashboard: botDefaultsPayload({ larkAppId: APP_ID }, defaults).larkBotDocumentDelivery,
+      };
+    };
+
+    const on = await put('/api/bot-lark-bot-document-delivery', '{"enabled":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, larkBotDocumentDelivery: true });
+    expect(persistedBot().larkBotDocumentDelivery).toBe(true);
+    expect(getBot(APP_ID).config.larkBotDocumentDelivery).toBe(true);
+    expect(await shown()).toEqual({ daemon: true, dashboard: true });
+
+    await handle!.close();
+    handle = null;
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    expect(await shown()).toEqual({ daemon: true, dashboard: true });
+
+    // Defaults expose the saved choice even when application binding makes it dormant.
+    expect((await put('/api/bot-lark-tool-binding', '{"enabled":false}')).status).toBe(200);
+    expect(await shown()).toEqual({ daemon: true, dashboard: true });
+
+    const off = await put('/api/bot-lark-bot-document-delivery', '{"enabled":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, larkBotDocumentDelivery: false });
+    expect(await shown()).toEqual({ daemon: false, dashboard: false });
   });
 
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
