@@ -13,10 +13,11 @@ import {
 import { prepareCredentialOnlySandbox } from '../src/adapters/backend/sandbox.js';
 import { tsEvalArgs, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { readPersistedSessionRows, seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { hostBwrap } from './helpers/host-bwrap.js';
 
 const supported = ['x64', 'arm64', 'ia32', 'arm'].includes(process.arch);
 const linux = process.platform === 'linux';
-const canRunBwrap = linux && spawnSync('bwrap', [
+const canRunBwrap = linux && spawnSync(hostBwrap(), [
   '--ro-bind', '/', '/', '--unshare-user', '--unshare-pid', '--proc', '/proc',
   '--', '/bin/true',
 ], { stdio: 'ignore', timeout: 5_000 }).status === 0;
@@ -37,7 +38,7 @@ const bwrapArgs = ['--ro-bind', '/', '/', '--unshare-user', '--unshare-pid',
 // fails the cases instead of skipping them. ci.yml unloads the profile so the
 // cases still run for real on CI.
 const nestedBwrap = canRunBwrap && supported
-  ? spawnSync('bwrap', [...bwrapArgs, 'bwrap', ...bwrapArgs, '/bin/true'], { encoding: 'utf8', timeout: 5_000 })
+  ? spawnSync(hostBwrap(), [...bwrapArgs, hostBwrap(), ...bwrapArgs, '/bin/true'], { encoding: 'utf8', timeout: 5_000 })
   : undefined;
 const canNestBwrap = nestedBwrap?.status === 0;
 if (nestedBwrap && !canNestBwrap) {
@@ -45,6 +46,18 @@ if (nestedBwrap && !canNestBwrap) {
   console.warn(`[linux-isolation] nested-namespace cases will SKIP — this host cannot run bwrap inside bwrap: ${why}`);
 }
 const itNested = it.skipIf(!canNestBwrap);
+// 阳性对照：不启用兼容过滤时，同一套 bwrap 与 --cap-drop ALL 下允许创建嵌套 userns。
+// AppArmor 等宿主策略本身拒绝嵌套 userns 时跳过因果断言，避免假绿。
+// 用 `unshare -U`（只创建 user namespace）而非 `-Ur`：后者还要写 uid_map，在 root +
+// --cap-drop ALL 的宿主上会因缺少父命名空间 CAP_SETUID 而在写映射阶段失败，与 seccomp
+// 无关，会让对照恒失败、用例在 root/自建 runner 上被静默跳过。
+const canNestUserns = canRunBwrap && supported && (() => {
+  const control = linuxIsolationLaunch(hostBwrap(), [
+    '--cap-drop', 'ALL', ...bwrapArgs, '/bin/sh', '-c', 'unshare -U true',
+  ]);
+  return spawnSync(control.bin, control.args, { stdio: 'ignore', timeout: 5_000 }).status === 0;
+})();
+const itNestUserns = it.skipIf(!canNestUserns);
 
 type Launch = ReturnType<typeof linuxIsolationLaunch>;
 
@@ -61,15 +74,15 @@ function replaceFilter(launch: Launch, bytes: Buffer): Launch {
   return { bin: launch.bin, args };
 }
 
-function evaluate(bytes: Buffer, arch: number, nr: number, which = 0, who = 1): number {
+function evaluate(bytes: Buffer, arch: number, nr: number, which = 0, who = 1, highBits = 0xffffffff): number {
   const data = Buffer.alloc(64);
   data.writeUInt32LE(nr >>> 0, 0);
   data.writeUInt32LE(arch, 4);
   data.writeUInt32LE(which >>> 0, 16);
   data.writeUInt32LE(who >>> 0, 24);
   // Linux ignores these upper argument bits even in the 64-bit ABI.
-  data.writeUInt32LE(0xffffffff, 20);
-  data.writeUInt32LE(0xffffffff, 28);
+  data.writeUInt32LE(highBits, 20);
+  data.writeUInt32LE(highBits, 28);
   let accumulator = 0;
   for (let pc = 0; pc < bytes.length / 8; pc++) {
     const offset = pc * 8;
@@ -78,6 +91,7 @@ function evaluate(bytes: Buffer, arch: number, nr: number, which = 0, who = 1): 
     if (code === 0x20) accumulator = data.readUInt32LE(k);
     else if (code === 0x54) accumulator = (accumulator & k) >>> 0;
     else if (code === 0x15) pc += bytes[offset + (accumulator === k ? 2 : 3)]!;
+    else if (code === 0x45) pc += bytes[offset + ((accumulator & k) !== 0 ? 2 : 3)]!;
     else if (code === 0x06) return k;
     else throw new Error(`unexpected BPF instruction ${code}`);
   }
@@ -85,6 +99,23 @@ function evaluate(bytes: Buffer, arch: number, nr: number, which = 0, who = 1): 
 }
 
 describe.skipIf(!supported)('Linux isolation filter', () => {
+  it('继续识别升级前已运行 pane 的固定启动参数', () => {
+    // 升级前（f858e0977）已存活的 pane 持有未带 blockUserns 的原始过滤字节。
+    const legacyOctal = String.raw`\040\000\000\000\004\000\000\000\025\000\000\004\076\000\000\300\040\000\000\000\000\000\000\000\124\000\000\000\377\377\377\277\025\000\016\000\214\000\000\000\006\000\000\000\000\000\377\177\025\000\000\003\267\000\000\300\040\000\000\000\000\000\000\000\025\000\012\000\215\000\000\000\006\000\000\000\000\000\377\177\025\000\000\003\003\000\000\100\040\000\000\000\000\000\000\000\025\000\006\000\140\000\000\000\006\000\000\000\000\000\377\177\025\000\000\003\050\000\000\100\040\000\000\000\000\000\000\000\025\000\002\000\140\000\000\000\006\000\000\000\000\000\377\177\006\000\000\000\000\000\000\200\040\000\000\000\020\000\000\000\025\000\000\003\000\000\000\000\040\000\000\000\030\000\000\000\025\000\000\001\001\000\000\000\006\000\000\000\001\000\005\000\006\000\000\000\000\000\377\177`;
+    const legacyInline = [
+      '/bin/sh', '-c',
+      `exec 4<&0 || exit; printf '${legacyOctal}' | { exec "$@" 3<&0 0<&4 4<&-; }`,
+      'botmux-isolation', '/usr/bin/bwrap', '--seccomp', '3', '--', '/bin/true',
+    ];
+    const legacyArgsFile = [
+      '/bin/sh', '-c',
+      `exec 4<&0 || exit; exec 5<"$1" || exit; rm -f -- "$1" || exit; shift; printf '${legacyOctal}' | { exec "$@" 3<&0 0<&4 4<&-; }`,
+      'botmux-isolation-args-file', '/tmp/bwrap-args-old', '/usr/bin/bwrap', '--seccomp', '3', '--args', '5', '--', '/bin/true',
+    ];
+    expect(isLinuxIsolationLauncher(legacyInline)).toBe(true);
+    expect(isLinuxIsolationLauncher(legacyArgsFile)).toBe(true);
+  });
+
   it('recognizes only the fixed noninteractive launcher, never a bare shell or copied label', () => {
     const launch = linuxIsolationLaunch('/usr/bin/bwrap', ['--', '/bin/true']);
     const commandLine = [launch.bin, ...launch.args];
@@ -144,6 +175,51 @@ describe.skipIf(!supported)('Linux isolation filter', () => {
     for (const [which, who] of [[0, 0], [0, 2], [0, -1], [1, 1], [2, 1]]) {
       expect(evaluate(bytes, arch!, syscall! | bit!, which, who)).toBe(0x7fff0000);
     }
+  });
+
+  it.each([
+    [0xc000003e, 0, 140, 272, 56], [0xc000003e, 0x40000000, 140, 272, 56],
+    [0xc00000b7, 0, 141, 97, 220], [0x40000003, 0, 96, 310, 120], [0x40000028, 0, 96, 337, 120],
+  ] as const)('兼容模式仅按 ABI %s、系统调用位 %s 和 flags 拦截', (arch, bit, priority, unshare, clone) => {
+    const bytes = filterBytes(linuxIsolationLaunch('bwrap', [], { blockUserns: true }));
+    const allow = 0x7fff0000, eperm = 0x00050001, enosys = 0x00050026;
+    const newUser = 0x10000000, newMount = 0x20000;
+    for (const nr of [clone, unshare]) {
+      for (const flags of [newUser, newUser | 17, newUser | newMount]) {
+        for (const highBits of [0, 0xffffffff]) {
+          expect(evaluate(bytes, arch, nr | bit, flags, 0, highBits)).toBe(eperm);
+        }
+      }
+    }
+    expect(evaluate(bytes, arch, unshare | bit, 0x04000000)).toBe(allow); // CLONE_NEWUTS
+    expect(evaluate(bytes, arch, clone | bit, 17)).toBe(allow); // SIGCHLD
+    expect(evaluate(bytes, arch, clone | bit, 0x10000)).toBe(allow); // CLONE_THREAD
+    expect(evaluate(bytes, arch, priority | bit, 0, 2)).toBe(allow);
+    for (let nr = 0; nr < 600; nr++) {
+      expect(evaluate(bytes, arch, nr | bit)).toBe(nr === priority ? eperm : nr === 435 ? enosys : allow);
+    }
+    if (arch !== 0xc000003e) expect(evaluate(bytes, arch, 435 | 0x40000000)).toBe(allow);
+    for (const unknown of [0, 0x800000b7, 0xdeadbeef]) {
+      expect(evaluate(bytes, unknown, clone | bit, newUser)).toBe(0x80000000);
+    }
+  });
+
+  it.each([false, true])('两种传参方式使用相同过滤器并严格校验 argv（blockUserns=%s）', blockUserns => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-filter-'));
+    try {
+      const inline = linuxIsolationLaunch('bwrap', ['--', 'true'], { blockUserns });
+      const file = linuxIsolationLaunchViaArgsFile('bwrap', [], ['true'], root, { blockUserns });
+      expect(filterBytes(inline)).toEqual(filterBytes(file));
+      for (const launch of [inline, file]) {
+        const argv = [launch.bin, ...launch.args];
+        expect(isLinuxIsolationLauncher(argv)).toBe(true);
+        for (let index = 0; index < (launch === file ? 12 : 7); index++) {
+          const altered = [...argv];
+          altered[index] = index === 2 ? argv[index] + ' ' : '';
+          expect(isLinuxIsolationLauncher(altered)).toBe(false);
+        }
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('fails closed for unknown or opposite-endian ABIs', () => {
@@ -233,6 +309,33 @@ describe.skipIf(!canRunBwrap || !supported)('Linux isolation kernel probe', () =
     expect(run(linuxIsolationLaunch('bwrap', [...bwrapArgs, ...cleanCli]))).toEqual({
       isolated: true, offline: true, input: 'interactive stdin', ownPriority: expect.any(Number),
     });
+  }, 20_000);
+
+  it('兼容模式下 CLI 和子进程正常运行，只读挂载无法重新挂成可写', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-compat-mount-')));
+    try {
+      const script = [
+        'set -eu',
+        'command -v mount >/dev/null',
+        'if mount -o remount,rw,bind "$1"; then exit 22; fi',
+        'shift',
+        '"$@"',
+      ].join('\n');
+      const launch = linuxIsolationLaunch(hostBwrap(), [
+        '--cap-drop', 'ALL', ...bwrapArgs.slice(0, -1), '--ro-bind', root, root,
+        '--', '/bin/sh', '-c', script, 'compat', root, ...cleanCli,
+      ], { blockUserns: true });
+      expect(run(launch)).toMatchObject({ isolated: true, input: 'interactive stdin' });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 20_000);
+
+  itNestUserns('兼容模式过滤器实际阻断嵌套 userns（带未启用过滤的阳性对照）', () => {
+    const launch = linuxIsolationLaunch(hostBwrap(), [
+      '--cap-drop', 'ALL', ...bwrapArgs, '/bin/sh', '-c', 'unshare -U true',
+    ], { blockUserns: true });
+    const result = spawnSync(launch.bin, launch.args, { encoding: 'utf8', timeout: 10_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
   }, 20_000);
 
   itNested('survives another user/PID/mount namespace with no environment markers', () => {

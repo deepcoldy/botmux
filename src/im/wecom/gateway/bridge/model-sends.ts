@@ -23,6 +23,7 @@
  */
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
 import { renderWecomFinal } from '../presentation.js';
+import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
 import { confirmedAdmissionNotice } from './answer-delivery.js';
 import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../../../core/native-gateway-contract.js';
@@ -163,9 +164,10 @@ const PART_MARKER_RESERVE_BYTES = 16;
  */
 async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGatewaySendSnapshot): Promise<Entry['state']> {
   const text = send.kind === 'final' ? renderFinal(bridge, task, send.text) : bridge.sanitize(send.text, bridge.policy());
-  // The final answer keeps the head a proactive answer has in a group; progress has none.
+  // The final answer keeps the head a proactive answer has in a group (a
+  // handed-over task's names the peer it answers); progress has none.
   const head = send.kind === 'final' && task.message.chatType === 'group'
-    ? `用户 ${task.message.userId.slice(0, 256)} 的任务结果：\n`
+    ? `${wecomGroupAnswerHead(task)}\n`
     : '';
   const chunkBudget = Math.max(
     200,

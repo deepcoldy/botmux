@@ -49,6 +49,26 @@ export interface CreateRepoWorktreeOptions {
   ignoreRemoteBranch?: boolean;
 }
 
+/**
+ * A worktree failure whose message names one or more concrete host paths (a
+ * root plus a target, etc.). The paths are attached structurally so a
+ * chat-bound scrubber can redact the WHOLE values — including spaces — instead
+ * of truncating the prose tokenizer at whitespace. Callers read them via
+ * `attachedWorktreePaths` in worktree-notice-privacy.ts (a module the narrow
+ * git-worktree test mocks do not replace).
+ */
+export class WorktreePathError extends Error {
+  readonly worktreePaths: string[];
+  constructor(message: string, worktreePath: string | readonly string[]) {
+    super(message);
+    this.name = 'WorktreePathError';
+    this.worktreePaths = [...new Set((Array.isArray(worktreePath) ? worktreePath : [worktreePath]).filter(Boolean))];
+  }
+  get worktreePath(): string | undefined {
+    return this.worktreePaths[0];
+  }
+}
+
 async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
   try {
     const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
@@ -206,7 +226,10 @@ function recordedWorktreeRootError(target: string): Error | undefined {
   for (const candidate of [root, pathWithMissingRoot(root)]) {
     const suffix = relative(candidate, target);
     if (!isAbsolute(suffix) && suffix.split(sep)[0] !== '..') {
-      return new Error(`worktreeRoot is unavailable: ${configured}. Restore the directory before retrying ${target}`);
+      return new WorktreePathError(
+        `worktreeRoot is unavailable: ${configured}. Restore the directory before retrying ${target}`,
+        [configured, target],
+      );
     }
   }
 }
@@ -232,8 +255,9 @@ async function reuseCompatibleWorktree(
     ? await tryGit(['branch', '--show-current'], worktreePath, 5_000)
     : null;
   if (!sameRepo || actualBranch !== branch) {
-    throw new Error(
+    throw new WorktreePathError(
       `worktree target exists but is not ${branch} in the expected repository: ${worktreePath}`,
+      worktreePath,
     );
   }
   logger.info(`[git-worktree] reusing existing worktree ${worktreePath} on branch ${branch}`);
@@ -325,7 +349,7 @@ async function createRepoWorktreeUnlocked(
   const slug = branch ? undefined : slugFromWorktreeText(opts.slug);
   if (branch) {
     wtPath = explicitPath ?? worktreeTargetPath(repo, `${repoBase}-${dirSuffixForBranch(branch)}`);
-    if (existsSync(wtPath) && !opts.reuseExisting) throw new Error(`worktree target already exists: ${wtPath}`);
+    if (existsSync(wtPath) && !opts.reuseExisting) throw new WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath);
   } else if (slug) {
     if (explicitPath) {
       for (let n = 1;; n++) {
@@ -338,7 +362,7 @@ async function createRepoWorktreeUnlocked(
         wtPath = explicitPath;
         break;
       }
-      if (existsSync(wtPath) && !opts.reuseExisting) throw new Error(`worktree target already exists: ${wtPath}`);
+      if (existsSync(wtPath) && !opts.reuseExisting) throw new WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath);
     } else {
       for (let n = 1;; n++) {
         if (n > 1000) throw new Error(`no free wt/${slug} slot under 1000`);
@@ -363,7 +387,7 @@ async function createRepoWorktreeUnlocked(
         wtPath = explicitPath;
         break;
       }
-      if (existsSync(wtPath) && !opts.reuseExisting) throw new Error(`worktree target already exists: ${wtPath}`);
+      if (existsSync(wtPath) && !opts.reuseExisting) throw new WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath);
     } else {
       let n = 1;
       for (;; n++) {
@@ -485,7 +509,7 @@ export async function createRepoWorktreeAndCommit<T>(
     // Reused by branch from an earlier root: cleanup locks that real path,
     // not the requested one, and may have removed it before we got the lock.
     return withWorktreeTargetLock(creation.path, async () => {
-      if (!existsSync(creation.path)) throw new Error(`reused worktree was removed: ${creation.path}`);
+      if (!existsSync(creation.path)) throw new WorktreePathError(`reused worktree was removed: ${creation.path}`, creation.path);
       return finish();
     });
   };
@@ -977,13 +1001,13 @@ export async function restoreDeletedWorktree(
   worktreePath: string,
 ): Promise<WorktreeCreation> {
   const target = resolve(worktreePath);
-  if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
+  if (existsSync(target)) throw new WorktreePathError(`worktree target already exists: ${target}`, target);
   // The registration may still point at a checkout on the disconnected disk.
   const rootError = recordedWorktreeRootError(target);
   if (rootError) throw rootError;
   const listing = await git(['worktree', 'list', '--porcelain'], origin.repo);
   if (parseWorktreeList(listing).some(entry => resolve(entry.path) === target)) {
-    if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
+    if (existsSync(target)) throw new WorktreePathError(`worktree target already exists: ${target}`, target);
     const offline = recordedWorktreeRootError(target);
     if (offline) throw offline;
     // Plain remove (no --force), via the shared helper whose dirty/untracked

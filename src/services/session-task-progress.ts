@@ -92,8 +92,13 @@ export function shouldRenderTaskProgress(
   return stepCount >= threshold || snapshot.children.length > 0;
 }
 
+/** A child has reached a terminal state and can no longer transition on its
+ *  own. `failed` counts as settled because the row is no longer active (a
+ *  rejected spawn must not pin the card to “进行中” forever, #4987); the red
+ *  failure symbol/tag still surfaces the outcome separately. */
 export function isTaskProgressChildSettled(child: TaskProgressChildItem): boolean {
-  return child.state === 'done' || child.state === 'closed' || child.state === 'reported';
+  return child.state === 'done' || child.state === 'closed'
+    || child.state === 'reported' || child.state === 'failed';
 }
 
 export function isTaskProgressSettled(snapshot: SessionTaskProgressSnapshot): boolean {
@@ -138,6 +143,94 @@ function parseArgsObject(raw: unknown): Record<string, unknown> | null {
     : null;
 }
 
+// ── Codex spawn_agent rejection detection (#4987) ─────────────────────────
+//
+// A successful spawn_agent result is a JSON object carrying an agent identity
+// (`agent_id` / `thread_id` / `id`, or the legacy `task_name` path). When the
+// model/config refuses the call (e.g. an unsupported reasoning effort for the
+// model), Codex instead persists a bare tool error string with no identity and
+// never emits a SubAgentActivity. That left the row pinned at `running`.
+//
+// A blanket “non-JSON spawn output ⇒ failed” is wrong: older Codex versions
+// return a benign plain-text acknowledgement for a forked spawn (“You are the
+// newly spawned agent…”). So the unstructured branch only settles on explicit
+// rejection language, and a later authoritative `started`/`completed` event can
+// still revive/advance the row if the heuristic was wrong.
+
+const CODEX_SPAWN_REJECTION_STRONG_RE = /(not[ _-]?supported|unsupported|does\s+not\s+support|doesn'?t\s+support|is\s+not\s+supported|isn'?t\s+supported|not\s+allowed|not\s+permitted|not\s+authorized|unauthori[sz]ed|forbidden|permission\s+denied|access\s+denied|\b(?:rejected|refused|denied)\b|rate[ _-]?limit(?:ed)?|quota\s+exceeded|usage\s+limit|capacity\s+exceeded|too\s+many\s+requests|timed?\s*out|timeout|exceeded)/i;
+const CODEX_SPAWN_REJECTION_WORD_RE = /\b(?:error|failed|failure|fatal|exception|invalid|unrecognized|unrecognised|unknown)\b/i;
+const CODEX_SPAWN_ERROR_PREFIX_RE = /^\s*(?:error|failed|failure|fatal|exception|invalid)\b[:!\s-]/i;
+/** Generic error vocabulary is only decisive for short error-shaped outputs;
+ *  a long narrative that merely mentions the word “error” must not be flagged. */
+const CODEX_SPAWN_SHORT_ERROR_MAX = 300;
+const CODEX_SPAWN_TEXT_SCAN_MAX = 4000;
+
+function codexSpawnOutputPlainText(output: unknown): string {
+  if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    return output
+      .map(block => (block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string'
+        ? (block as { text: string }).text : ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (output && typeof output === 'object') {
+    const value = (output as Record<string, unknown>).message
+      ?? (output as Record<string, unknown>).error;
+    if (typeof value === 'string') return value;
+    if (value && typeof value === 'object') {
+      try { return JSON.stringify(value); } catch { return ''; }
+    }
+  }
+  return '';
+}
+
+/** How decisively a spawn_agent function_call_output signals refusal/failure.
+ *  - `structured`: deterministic error fields (is_error / ok:false / status /
+ *    error object …). Authoritative: the row stays `failed` and is NOT revived
+ *    by a later started/activity.
+ *  - `phrase`: only conservative plain-text rejection wording matched.
+ *    Uncertain: the row may be corrected by a later authoritative start.
+ *  - `none`: no rejection signal.
+ * Callers only invoke this when the result carries no agent/thread/task identity. */
+type CodexSpawnRejectionKind = 'structured' | 'phrase' | 'none';
+
+function codexSpawnOutputRejectionKind(
+  payload: Record<string, unknown>,
+  outObj: Record<string, unknown> | null,
+): CodexSpawnRejectionKind {
+  if (payload.is_error === true) return 'structured';
+  if (outObj) {
+    if (outObj.is_error === true || outObj.isError === true
+      || outObj.ok === false || outObj.success === false) {
+      return 'structured';
+    }
+    const status = outObj.status;
+    if (typeof status === 'string'
+      && /^(?:failed|failure|error|errored|rejected|denied|refused)$/i.test(status.trim())) {
+      return 'structured';
+    }
+    if (outObj.type === 'error' || outObj.kind === 'error') return 'structured';
+    const error = outObj.error;
+    if (error !== undefined && error !== null
+      && !(typeof error === 'string' && !error.trim())) {
+      return 'structured';
+    }
+  }
+
+  // For a JSON-encoded string output this is the raw JSON text; for an object
+  // output it extracts its message/error text.
+  const text = codexSpawnOutputPlainText(payload.output)
+    .slice(0, CODEX_SPAWN_TEXT_SCAN_MAX);
+  if (!text.trim()) return 'none';
+  if (CODEX_SPAWN_REJECTION_STRONG_RE.test(text)) return 'phrase';
+  if (CODEX_SPAWN_ERROR_PREFIX_RE.test(text)) return 'phrase';
+  if (text.length <= CODEX_SPAWN_SHORT_ERROR_MAX && CODEX_SPAWN_REJECTION_WORD_RE.test(text)) {
+    return 'phrase';
+  }
+  return 'none';
+}
+
 function codexSubagentLabel(value: unknown): string {
   // Codex can persist collaboration prompts as encrypted Fernet payloads.
   if (typeof value !== 'string' || /^gAAAA[A-Za-z0-9_-]{40,}/.test(value.trimStart())) return '';
@@ -151,6 +244,11 @@ interface SubagentRecord {
   state: TaskProgressChildItem['state'];
   /** Durable id emitted by the async launch ack and later <task-id>. */
   agentId?: string;
+  /** True only while `failed` came from the uncertain plain-text phrase
+   *  heuristic (#4987), which a later authoritative started may correct.
+   *  Deterministic structured spawn errors and structured `status` failures
+   *  leave this false and stay pinned. */
+  spawnRejection?: boolean;
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
   /** Lets an untimestamped resume still reject the previous generation's notice. */
@@ -336,6 +434,15 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         item.agentId = activity.threadId;
         bindCodexSubagent(state, item, activity.threadId);
         if (activity.agentPath) state.byAgentId.set(activity.agentPath, item);
+        // A rejection-shaped output may have settled the row as failed; a real
+        // start is authoritative and revives it so the agent is tracked (#4987).
+        // Only the heuristic spawn-rejection failure is revivable: an
+        // authoritative structured `status: failed` must stay pinned even when a
+        // duplicate/late started record arrives (the parent fold keeps failed).
+        if (item.state === 'failed' && item.spawnRejection) {
+          item.state = 'running';
+          item.spawnRejection = false;
+        }
       }
       return;
     }
@@ -377,7 +484,13 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       // Completed is authoritative for a successful finish. It settles a running
       // row and also an interrupt-closed row whose resumed turn finished (the
       // interacted reopen is the common path; this covers a missing interacted).
-      if (item.state === 'running' || item.state === 'closed') item.state = 'done';
+      // A `failed` row is never rewritten here: an authoritative structured
+      // failure must stay failed, and a heuristic spawn-rejection failure is
+      // already revived to running by the correlated `started` before completion
+      // can correlate it by thread id.
+      if (item.state === 'running' || item.state === 'closed') {
+        item.state = 'done';
+      }
       return;
     }
     if (entry?.type !== 'response_item') return;
@@ -415,9 +528,35 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       if (spawned) {
         const resultId = [outObj?.agent_id, outObj?.thread_id, outObj?.id]
           .find((id): id is string => typeof id === 'string' && !!id.trim())?.trim();
+        const taskName = typeof outObj?.task_name === 'string' && outObj.task_name.trim()
+          ? outObj.task_name.trim()
+          : undefined;
+        // A result with an agent/thread id (or the legacy task_name path) is a
+        // successful spawn. Only an identity-less output can be a refusal; settle
+        // it as failed instead of pinning the row at running (#4987).
+        // `agentId` is set by an authoritative `started` activity, which Codex may
+        // persist before the tool output: a real start must never be downgraded by
+        // a rejection-shaped output that arrives afterwards.
+        const hasIdentity = !!resultId || !!taskName;
+        if (!hasIdentity && spawned.state === 'running') {
+          const rejectionKind = codexSpawnOutputRejectionKind(payload, outObj);
+          // A deterministic structured error settles in either event order: the
+          // authoritative `started` activity can be persisted before the tool
+          // output, so gating the whole classifier on agentId would drop the
+          // failure and pin the row at running forever. Only the uncertain phrase
+          // heuristic must yield to an already-observed real start.
+          const settleAsFailed = rejectionKind === 'structured'
+            || (rejectionKind === 'phrase' && !spawned.agentId);
+          if (settleAsFailed) {
+            spawned.state = 'failed';
+            // Only phrase-sourced failures are revivable by a later started;
+            // deterministic structured errors stay pinned.
+            spawned.spawnRejection = rejectionKind === 'phrase';
+          }
+        }
         if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
-        if (typeof outObj?.task_name === 'string' && !state.byAgentId.has(outObj.task_name)) {
-          state.byAgentId.set(outObj.task_name, spawned);
+        if (taskName && !state.byAgentId.has(taskName)) {
+          state.byAgentId.set(taskName, spawned);
         }
       } else if (outObj?.status && typeof outObj.status === 'object' && !Array.isArray(outObj.status)) {
         for (const [agentId, rawSt] of Object.entries(outObj.status as Record<string, unknown>)) {
@@ -426,7 +565,10 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           if (rawSt === 'completed' || (rawSt && typeof rawSt === 'object' && ('completed' in rawSt || 'shutdown' in rawSt))) {
             item.state = 'done';
           } else if (rawSt === 'errored' || rawSt === 'failed' || (rawSt && typeof rawSt === 'object' && 'errored' in rawSt)) {
+            // Authoritative failure: pin it and clear any heuristic marker so a
+            // duplicate/late started cannot revive the row (#5009 review P2).
             item.state = 'failed';
+            item.spawnRejection = false;
           }
         }
       }

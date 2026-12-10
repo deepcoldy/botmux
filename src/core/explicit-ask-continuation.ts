@@ -25,6 +25,22 @@ export interface ExplicitAskReceipt {
   card?: { askId: string; nonce?: string; cardMessageId?: string; cardDeliveredAt?: number };
 }
 
+export interface ExplicitAskPendingRegistration {
+  status: 'pending';
+  requestId: string;
+  askId: string;
+  cardMessageId: string;
+}
+
+export interface ExplicitAskSettledRegistration {
+  status: 'settled';
+  requestId: string;
+  askId?: string;
+  result: AskResult;
+}
+
+export type ExplicitAskRegistration = ExplicitAskPendingRegistration | ExplicitAskSettledRegistration;
+
 export interface ExplicitAskControl {
   larkAppId: string;
   sessionId: string;
@@ -176,6 +192,10 @@ export function createExplicitAskContinuation(deps: {
     result?: AskResult;
   } | undefined;
   now?: () => number;
+  /** Card-ack polling for registerPending. Defaults to real timers. */
+  sleep?: (ms: number) => Promise<void>;
+  cardAckPollMs?: number;
+  cardAckDeadlineMs?: number;
 }) {
   const now = deps.now ?? Date.now;
   const running = new Map<string, Promise<AskResult>>();
@@ -318,6 +338,79 @@ export function createExplicitAskContinuation(deps: {
     running.set(key, promise);
     return promise;
   }
+  /** Register without waiting for the answer. Starts the same durable
+   *  registration as wait(), then returns only once the broker snapshot
+   *  confirms the card was delivered. The detached wait keeps running:
+   *  when the human answers, times out, or the card is invalidated, the
+   *  receipt is written and the 5s sweep dispatches the recovery turn.
+   *  A snapshot that already carries a terminal result reports settled
+   *  instead of pending. Throws when registration fails or no delivery
+   *  acknowledgement arrives within the deadline: the caller must not
+   *  treat the ask as live. */
+  async function registerPending(
+    input: CreateAskInput & { requestId: string },
+    origin?: ExplicitAskReceipt['origin'],
+    presentation?: Pick<CreateAskInput, 'cardRootMessageId' | 'mentionedOpenId'>,
+  ): Promise<ExplicitAskRegistration> {
+    if (!deps.snapshot) {
+      throw new Error('explicit Ask card delivery acknowledgement unavailable: no snapshot reader');
+    }
+    const snapshot = deps.snapshot;
+    const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const pollMs = deps.cardAckPollMs ?? 100;
+    const deadline = now() + (deps.cardAckDeadlineMs ?? 30_000);
+    let settledResult: AskResult | undefined;
+    let settledError: unknown;
+    let settled = false;
+    const waiting = wait(input, origin, presentation);
+    void waiting.then(
+      result => { settledResult = result; settled = true; },
+      error => { settledError = error; settled = true; },
+    );
+    for (;;) {
+      const snap = snapshot(input);
+      if (snap?.result) {
+        return { status: 'settled', requestId: input.requestId, askId: snap.askId, result: snap.result };
+      }
+      if (snap?.cardMessageId) {
+        return { status: 'pending', requestId: input.requestId, askId: snap.askId, cardMessageId: snap.cardMessageId };
+      }
+      if (settled) {
+        if (settledError !== undefined) throw settledError;
+        if (settledResult !== undefined) {
+          return { status: 'settled', requestId: input.requestId,
+            ...(snap ? { askId: snap.askId } : {}), result: settledResult };
+        }
+      }
+      if (now() >= deadline) {
+        // The caller has already been told the registration failed (the
+        // daemon returns 502 and the CLI exits 3). The card dispatch may
+        // still be in flight, so tear the registration down. Only mark the
+        // receipt consumed once invalidation is confirmed: if the broker
+        // settlement/persist throws, the ask may still be live and a late
+        // answer must remain recoverable by the sweep (fail open toward
+        // delivery) rather than being silently swallowed by an acknowledged
+        // marker. The detached wait re-reads this receipt when it settles
+        // and preserves the marker.
+        let invalidated = false;
+        try {
+          deps.invalidate?.(input, 'explicit Ask card acknowledgement timed out');
+          invalidated = true;
+        } catch (error) {
+          deps.onError(error);
+        }
+        if (invalidated) {
+          const deadlineKey = keyFor(input);
+          const deadlineReceipt = read(deadlineKey);
+          if (deadlineReceipt && !deadlineReceipt.acknowledged) {
+            write(deadlineKey, { ...deadlineReceipt, acknowledged: true });
+          }
+        }
+        throw new Error('explicit Ask card delivery acknowledgement timed out');
+      }
+      await sleep(pollMs);
+    }
+  }
   function acknowledge(input: CreateAskInput & { requestId: string }, canAcknowledge?: (receipt: ExplicitAskReceipt) => boolean): AskResult | undefined {
     const key = keyFor(input);
     const receipt = read(key);
@@ -425,7 +518,7 @@ export function createExplicitAskContinuation(deps: {
     const { nativeGatewayOrigin: _claimedOrigin, ...claimed } = input;
     return sameExplicitInvocation(recorded, claimed) ? receipt.result : undefined;
   }
-  return { wait, acknowledge, sweep, describe, inspect, retire, recordedResult };
+  return { wait, registerPending, acknowledge, sweep, describe, inspect, retire, recordedResult };
 }
 
 /** Whether the live session still owns an explicit Ask's routing binding. The

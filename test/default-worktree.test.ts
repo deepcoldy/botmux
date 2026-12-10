@@ -28,6 +28,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 import * as registry from '../src/bot-registry.js';
 import * as mod from '../src/services/default-worktree.js';
 import * as worktrees from '../src/services/git-worktree.js';
+import { attachedWorktreePaths, worktreeNoticeRedacted, scrubWorktreeNoticeText, scrubWorktreeCardForAudience } from '../src/services/worktree-notice-privacy.js';
 import { t } from '../src/i18n/index.js';
 
 let tempRoot: string;
@@ -70,6 +71,8 @@ async function loadWithBot(
     env?: Record<string, string>;
     mojo?: Record<string, unknown>;
     defaultWorkingDirAutoWorktreeNotify?: boolean;
+    hideLocalAddresses?: boolean;
+    allowedUsers?: string[];
   } = {},
 ) {
   writeFileSync(configPath, JSON.stringify([{
@@ -77,6 +80,8 @@ async function loadWithBot(
     larkAppSecret: 'secret',
     cliId: agent.cliId ?? 'claude-code',
     ...(agent.backendType ? { backendType: agent.backendType } : {}),
+    ...(agent.allowedUsers ? { allowedUsers: agent.allowedUsers } : {}),
+    ...(agent.hideLocalAddresses ? { hideLocalAddresses: true } : {}),
     defaultWorkingDir: dir,
     ...(autoWorktree ? { defaultWorkingDirAutoWorktree: true } : {}),
     ...(agent.defaultWorkingDirAutoWorktreeNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: agent.defaultWorkingDirAutoWorktreeNotify } : {}),
@@ -904,5 +909,377 @@ describe('maybeCreateDefaultWorktree with force + explicit branch (header /repo 
     expect(notices).toHaveLength(2);
     expect(notices[0]).toContain('正在');
     expect(notices[1]).toMatch(/already exists/);
+  });
+});
+
+/**
+ * #4961 privacy: with hideLocalAddresses on, host-generated auto-worktree
+ * notices posted to shared group/topic chats must never carry host absolute
+ * paths or raw fs/git error text. The redaction decision is audience-aware:
+ * group chats are always redacted; a private chat keeps raw diagnostics only
+ * for a strict allowlist admin; the switch off preserves the old copy exactly.
+ */
+describe('worktree notice privacy decision (#4961)', () => {
+  it('switch off → never redact, even for a group', async () => {
+    await loadWithBot(tempRoot, true, { allowedUsers: ['ou_admin'] });
+    expect(worktreeNoticeRedacted('app_wt', 'group', 'ou_any')).toBe(false);
+    expect(worktreeNoticeRedacted('app_wt', 'p2p', 'ou_admin')).toBe(false);
+  });
+
+  it('switch on + group/topic chat → always redact, even when the operator is an admin', async () => {
+    await loadWithBot(tempRoot, true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    expect(worktreeNoticeRedacted('app_wt', 'group', 'ou_admin')).toBe(true);
+    expect(worktreeNoticeRedacted('app_wt', 'group', undefined)).toBe(true);
+  });
+
+  it('switch on + private chat → raw only for a strict allowlist admin; redact otherwise', async () => {
+    await loadWithBot(tempRoot, true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    expect(worktreeNoticeRedacted('app_wt', 'p2p', 'ou_admin')).toBe(false);
+    expect(worktreeNoticeRedacted('app_wt', 'p2p', 'ou_stranger')).toBe(true);
+    expect(worktreeNoticeRedacted('app_wt', 'p2p', undefined)).toBe(true);
+  });
+
+  it('unknown audience fails closed (redact) when the switch is on', async () => {
+    await loadWithBot(tempRoot, true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    expect(worktreeNoticeRedacted('app_wt', undefined, 'ou_admin')).toBe(true);
+  });
+});
+
+describe('worktree notice text scrubber (#4961)', () => {
+  it('masks standard host roots and the workspace root while keeping non-path error text', async () => {
+    await loadWithBot('/data00/worktrees/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText(
+      'app_wt',
+      'fatal: could not create /data00/worktrees/proj-wt-x and /root/.cache/x: Permission denied',
+      '/data00/worktrees/proj',
+    );
+    expect(out).not.toContain('/data00/worktrees/proj-wt-x');
+    expect(out).not.toContain('/root/.cache/x');
+    expect(out).toContain('Permission denied');
+  });
+
+  it('backstops absolute paths under roots the finite policy list does not enumerate', async () => {
+    await loadWithBot('/weirdroot/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText('app_wt', "cannot lock '/zz-custom-root/secret-wt/.git': denied", '/weirdroot/proj');
+    expect(out).not.toContain('/zz-custom-root/secret-wt');
+    expect(out).toContain('denied');
+  });
+
+  it('leaves remote https URLs and relative paths intact', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText(
+      'app_wt',
+      'push failed for https://github.com/owner/repo.git (see .git/config)',
+      '/data00/proj',
+    );
+    expect(out).toContain('https://github.com/owner/repo.git');
+    expect(out).toContain('.git/config');
+  });
+
+  it('is a no-op when the switch is off', async () => {
+    await loadWithBot('/data00/proj', true);
+    const raw = 'path /data00/proj-wt-x leak';
+    expect(scrubWorktreeNoticeText('app_wt', raw, '/data00/proj')).toBe(raw);
+  });
+
+  it('masks quoted paths containing spaces (the policy tokenizer truncates at whitespace)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText('app_wt',
+      "cannot lock '/data00/My Projects/secret-wt/.git': denied", '/data00/proj');
+    expect(out).not.toContain('secret-wt');
+    expect(out).not.toContain('My Projects');
+    expect(out).toContain('denied');
+  });
+
+  it('masks empty-host scheme URLs (git:///abs/path) but keeps real remote URLs', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const local = scrubWorktreeNoticeText('app_wt', 'fatal: git:///data00/secret-wt/repo.git not found');
+    expect(local).not.toContain('/data00/secret-wt');
+    const remote = scrubWorktreeNoticeText('app_wt', 'push to https://github.com/owner/repo.git ok');
+    expect(remote).toContain('https://github.com/owner/repo.git');
+  });
+
+  it('keeps /dev/null readable while masking a real adjacent path', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText('app_wt', 'git ... 2>/dev/null failed at /zz-root/wt/x');
+    expect(out).toContain('/dev/null');
+    expect(out).not.toContain('/zz-root/wt/x');
+  });
+
+  it('replaces a known unquoted space-containing path whole via literalPaths (Kimi P2-1)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const secret = '/data00/Secret Team/private-project';
+    const out = scrubWorktreeNoticeText(
+      'app_wt',
+      `工作目录已切换到 ${secret}，下次恢复。`,
+      undefined,
+      'zh',
+      [secret],
+    );
+    expect(out).not.toContain('Secret Team');
+    expect(out).not.toContain('private-project');
+    expect(out).not.toMatch(/Team\/private-project/);
+    expect(out).toContain('【内部文件】');
+  });
+
+  it('does not let a short literal path corrupt a longer sibling path (prefix boundary)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const out = scrubWorktreeNoticeText(
+      'app_wt',
+      'base /data00/repo ok; sibling /data00/repo-wt-x bad; dot /data00/repo.old too',
+      undefined,
+      'zh',
+      ['/data00/repo'],
+    );
+    expect(out).not.toContain('/data00/repo-wt-x');
+    expect(out).not.toContain('repo-wt-x');
+    expect(out).not.toContain('repo.old');
+    // The exact base value is still masked.
+    expect(out).not.toContain('base /data00/repo');
+  });
+
+  it('preserves single-segment slash-command examples in instructional prose (Kimi P2-2)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const opening = '在本话题发送 `/repo <路径|项目名>` 选一个目录';
+    const restart = '也可以用 `/cd <路径>` 换目录';
+    expect(scrubWorktreeNoticeText('app_wt', opening)).toBe(opening);
+    expect(scrubWorktreeNoticeText('app_wt', restart)).toBe(restart);
+    // Lifecycle aliases are commands too.
+    expect(scrubWorktreeNoticeText('app_wt', '用 /tw 显式创建')).toBe('用 /tw 显式创建');
+    // A real multi-segment path is still backstopped even without literalPaths.
+    const out = scrubWorktreeNoticeText('app_wt', 'see /zz-custom-root/wt/.git now');
+    expect(out).not.toContain('/zz-custom-root/wt/.git');
+  });
+
+  it('masks a one-segment generated target while protecting the /repo command token (Kimi R2 P2-2)', async () => {
+    await loadWithBot('/repo', true, { hideLocalAddresses: true });
+    // `/repo-wt-1` is a generated one-segment path at the filesystem root and
+    // must be masked even though it starts with the protected command `/repo`.
+    const pathOut = scrubWorktreeNoticeText('app_wt', 'worktree created: `/repo-wt-1` branch wt/1');
+    expect(pathOut).not.toContain('/repo-wt-1');
+    expect(pathOut).toContain('【内部文件】');
+    // The bare command example is preserved (boundary: `-` continues the name).
+    expect(scrubWorktreeNoticeText('app_wt', '发送 `/repo <路径|项目名>`')).toContain('/repo <路径|项目名>');
+  });
+
+  it('does not protect a command prefix followed by @ or Unicode path chars (Kimi R3 P2-2)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    expect(scrubWorktreeNoticeText('app_wt', 'see /repo@x now')).not.toContain('/repo@x');
+    expect(scrubWorktreeNoticeText('app_wt', 'see /repo中文 dir')).not.toContain('/repo中文');
+    expect(scrubWorktreeNoticeText('app_wt', 'see /repo+backup')).not.toContain('/repo+backup');
+    // A real command token followed by whitespace/argument still survives.
+    expect(scrubWorktreeNoticeText('app_wt', 'run /repo now')).toBe('run /repo now');
+    expect(scrubWorktreeNoticeText('app_wt', '`/cd <路径>`')).toContain('/cd <路径>');
+  });
+
+  it('fails closed on every punctuation continuation of a command-like path (Kimi R4)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    for (const tail of ['!backup', '=old', '$bak', '%old', '&old', ';x', ':y', '.old', '-wt', '_x']) {
+      const token = `/repo${tail}`;
+      const out = scrubWorktreeNoticeText('app_wt', `see ${token} now`);
+      expect(out, token).not.toContain(token);
+    }
+    // Genuine command examples (space / end / hard delimiter) are preserved.
+    expect(scrubWorktreeNoticeText('app_wt', '发送 `/repo <路径|项目名>`')).toContain('/repo <路径|项目名>');
+    expect(scrubWorktreeNoticeText('app_wt', '用 /cd 切换')).toContain('/cd');
+  });
+
+  it('redacts every path attached to a multi-path WorktreePathError (Kimi R3 P2-1)', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    const root = '/data00/Secret Root';
+    const target = '/data00/Secret Root/Target Dir';
+    const err = new worktrees.WorktreePathError(
+      `worktreeRoot is unavailable: ${root}. Restore the directory before retrying ${target}`,
+      [root, target],
+    );
+    const paths = attachedWorktreePaths(err);
+    expect(paths).toEqual([root, target]);
+    const out = scrubWorktreeNoticeText('app_wt', err.message, undefined, 'zh', paths);
+    expect(out).not.toContain('Secret Root');
+    expect(out).not.toContain('Target Dir');
+  });
+});
+
+describe('scrubWorktreeCardForAudience (#4961)', () => {
+  it('masks path prose in a closed-session-shaped card but preserves action values/buttons', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    const card = JSON.stringify({
+      config: { wide_screen_mode: true },
+      header: { title: { tag: 'plain_text', content: '会话已关闭' } },
+      elements: [
+        { tag: 'div', text: { tag: 'lark_md', content: '📁 工作目录：`/data00/secret-wt-abc`' } },
+        { tag: 'action', actions: [{
+          tag: 'button', text: { tag: 'plain_text', content: '恢复' },
+          value: { action: 'resume', cwd: '/data00/secret-wt-abc' },
+        }] },
+      ],
+    });
+    const outGroup = scrubWorktreeCardForAudience('app_wt', 'group', 'ou_admin', card);
+    // The RENDERED path row is masked...
+    expect(outGroup).not.toContain('工作目录：`/data00/secret-wt-abc`');
+    expect(outGroup).toContain('工作目录：`【内部文件】`');
+    // ...while the opaque callback value (never rendered) is preserved so the
+    // resume action still works.
+    expect(outGroup).toContain('"cwd":"/data00/secret-wt-abc"');
+    // Admin private chat keeps the raw card.
+    const outP2pAdmin = scrubWorktreeCardForAudience('app_wt', 'p2p', 'ou_admin', card);
+    expect(outP2pAdmin).toBe(card);
+  });
+
+  it('returns non-JSON input as scrubbed text instead of throwing', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true });
+    expect(scrubWorktreeCardForAudience('app_wt', 'group', 'ou_x', '/data00/wt text')).not.toContain('/data00/wt');
+  });
+
+  it('masks a space-containing path whole in card prose while keeping opaque callback values', async () => {
+    await loadWithBot('/data00/proj', true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    const secret = '/data00/Secret Team/card-wt';
+    const card = JSON.stringify({
+      elements: [
+        { tag: 'div', text: { tag: 'lark_md', content: `会话的工作目录已不存在：**${secret}**` } },
+        { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '恢复' }, value: { action: 'resume', cwd: secret } }] },
+      ],
+    });
+    const out = scrubWorktreeCardForAudience('app_wt', 'group', 'ou_admin', card, secret);
+    const parsed = JSON.parse(out);
+    // The rendered markdown prose is masked whole (no space-path tail)...
+    const prose = parsed.elements[0].text.content as string;
+    expect(prose).toContain('【内部文件】');
+    expect(prose).not.toContain('Secret Team');
+    expect(prose).not.toContain('card-wt');
+    // ...while the opaque callback cwd stays byte-identical so the action works.
+    expect(parsed.elements[1].actions[0].value.cwd).toBe(secret);
+  });
+});
+
+describe('maybeCreateDefaultWorktree privacy copy (#4961)', () => {
+  it('group success: branch+base-only copy without the worktree/base absolute paths', async () => {
+    const repo = makeRepo('priv-success');
+    await loadWithBot(repo, true, { hideLocalAddresses: true });
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    expect(notices).toHaveLength(2);
+    const created = notices[1]!;
+    const branch = git(result.dir, 'branch', '--show-current');
+    expect(created).not.toContain(repo);
+    expect(created).not.toContain(result.dir);
+    expect(created).toContain(branch);
+    expect(created).toMatch(/分支 `[^`]+`/);
+    expect(created).toMatch(/基于 `[^`]+`/);
+    // The redacted copy must NOT be the raw template that interpolates the path.
+    expect(created).not.toContain('`' + result.dir + '`');
+  });
+
+  it('admin-private success keeps the raw path when redaction is not requested', async () => {
+    const repo = makeRepo('priv-admin-raw');
+    await loadWithBot(repo, true, { hideLocalAddresses: true, allowedUsers: ['ou_admin'] });
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: false, notify: m => notices.push(m),
+    });
+    expect(notices[1]).toContain(result.dir);
+  });
+
+  it('group fallback after a path-bearing create error hides dir and error paths but keeps the reason', async () => {
+    const repo = makeRepo('priv-fallback');
+    await loadWithBot(repo, true, { hideLocalAddresses: true });
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(
+      new Error('fatal: cannot create /zz-secret-root/priv-fallback-wt: Permission denied'),
+    );
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    expect(result.dir).toBe(repo);
+    const fallback = notices.find(n => n.includes('回退'))!;
+    expect(fallback).toBeTruthy();
+    expect(fallback).not.toContain(repo);
+    expect(fallback).not.toContain('/zz-secret-root/priv-fallback-wt');
+    expect(fallback).toContain('Permission denied');
+  });
+
+  it('group fallback masks a space-containing generated target attached to the error (Kimi R2 P2-1)', async () => {
+    const repo = makeRepo('priv-space-target');
+    await loadWithBot(repo, true, { hideLocalAddresses: true });
+    const wtPath = '/data00/Secret Team/proj-feat-taken';
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(
+      new worktrees.WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath),
+    );
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    expect(result.dir).toBe(repo);
+    const fallback = notices.find(n => n.includes('回退'))!;
+    expect(fallback).toBeTruthy();
+    expect(fallback).not.toContain('Secret Team');
+    expect(fallback).not.toContain('proj-feat-taken');
+    expect(fallback).not.toMatch(/Team\/proj/);
+  });
+
+  it('masks every attached root+target path in the worktreeRoot error fallback (Kimi R3 P2-1)', async () => {
+    const repo = makeRepo('priv-root-error');
+    await loadWithBot(repo, true, { hideLocalAddresses: true });
+    const root = '/data00/Secret Root';
+    const target = '/data00/Secret Root/Target Dir';
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(
+      new worktrees.WorktreePathError(
+        `worktreeRoot is unavailable: ${root}. Restore the directory before retrying ${target}`,
+        [root, target],
+      ),
+    );
+    const notices: string[] = [];
+    await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    const fallback = notices.find(n => n.includes('回退'))!;
+    expect(fallback).toBeTruthy();
+    expect(fallback).not.toContain('Secret Root');
+    expect(fallback).not.toContain('Target Dir');
+  });
+
+  it('group non-git fallback omits the base directory', async () => {
+    const plain = join(tempRoot, 'priv-nongit');
+    mkdirSync(plain);
+    await loadWithBot(plain, true, { hideLocalAddresses: true });
+    const notices: string[] = [];
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', plain, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    expect(result.dir).toBe(plain);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).not.toContain(plain);
+  });
+
+  it('forced creation error: the chat notice is scrubbed but the thrown error stays raw for logs/callers', async () => {
+    const repo = makeRepo('priv-force-error');
+    await loadWithBot(repo, false, { hideLocalAddresses: true });
+    const rawError = new Error('git failed at /zz-secret-root/force-wt: boom');
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(rawError);
+    const notices: string[] = [];
+    const caught = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', force: true, redactPaths: true, notify: m => notices.push(m),
+    }).catch(e => e);
+    expect(caught).toBe(rawError); // raw error retained for server logs / card-handler
+    const errorNotice = notices[notices.length - 1]!;
+    expect(errorNotice).not.toContain('/zz-secret-root/force-wt');
+    expect(errorNotice).toContain('boom');
+  });
+
+  it('riff push-failed error with a local path is scrubbed for the group', async () => {
+    const repo = makeRepo('priv-riff-push');
+    await loadWithBot(repo, true, { cliId: 'riff', hideLocalAddresses: true });
+    vi.spyOn(worktrees, 'pushWorktreeBranch').mockRejectedValueOnce(
+      new Error('ssh: Could not resolve /zz-secret-root/ssh-key path'),
+    );
+    const notices: string[] = [];
+    await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', redactPaths: true, notify: m => notices.push(m),
+    });
+    const pushNotice = notices.find(n => n.includes('推送远端失败'))!;
+    expect(pushNotice).toBeTruthy();
+    expect(pushNotice).not.toContain('/zz-secret-root/ssh-key');
   });
 });

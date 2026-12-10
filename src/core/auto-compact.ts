@@ -56,6 +56,13 @@ export interface AutoCompactObservation {
   threshold: number | undefined;
   readThreshold: () => number | undefined;
   readPercent: () => number | undefined;
+  /** Absolute used-token cap; the fire rule is percent OR tokens. Absent
+   *  keeps the percent-only behavior exactly. */
+  maxTokens?: number;
+  readMaxTokens?: () => number | undefined;
+  /** Fresh used-token read. Unknown (undefined) or non-positive means the
+   *  cap is ignored for that check, never treated as zero usage. */
+  readUsedTokens?: () => number | undefined;
   eligible: () => boolean;
   /** Structured gate projection read at every fire (initial check and bounded
    *  rechecks). Blocker names drive the skip log and the transient retry
@@ -186,7 +193,8 @@ export function isTransientAutoCompactBlocker(blocker: AutoCompactBlocker): bool
 /** Structured reason a fire-time check did not admit the compact. */
 export type AutoCompactSkipReason =
   | { kind: 'threshold_invalid'; threshold: number | undefined }
-  | { kind: 'percent_below_threshold'; percent: number | undefined; threshold: number }
+  | { kind: 'percent_below_threshold'; percent: number | undefined; threshold: number; usedTokens?: number; maxTokens?: number }
+  | { kind: 'below_thresholds'; percent: number | undefined; threshold: number | undefined; usedTokens: number | undefined; maxTokens: number }
   | { kind: 'blocked'; blockers: AutoCompactBlocker[] }
   /** Boolean-only {@link AutoCompactObservation.eligible} contract without a
    *  blocker projection: the coordinator cannot classify it for retry. */
@@ -211,31 +219,59 @@ export interface AutoCompactSkipEvent {
 export interface AutoCompactFireEvaluation {
   admitted: boolean;
   threshold?: number;
+  maxTokens?: number;
+  /** Which trigger admitted the compact. Absent when not admitted. */
+  firedBy?: 'percent' | 'maxTokens' | 'both';
   reason?: AutoCompactSkipReason;
   /** True only when the miss is explained solely by self-clearing blockers. */
   retryable: boolean;
 }
 
-/** Pure fire-time evaluation of the fresh threshold/percent reads and the gate.
- *  Reads are performed by the caller so the decision stays deterministic and
- *  fully testable with plain values. */
+function isValidAutoCompactThreshold(threshold: number | undefined): threshold is number {
+  return threshold !== undefined && Number.isFinite(threshold) && threshold >= 1 && threshold <= 100;
+}
+
+function isValidAutoCompactMaxTokens(maxTokens: number | undefined): maxTokens is number {
+  return maxTokens !== undefined && Number.isSafeInteger(maxTokens) && maxTokens > 0;
+}
+
+/** Pure fire-time evaluation of the fresh threshold/percent/token reads and
+ *  the gate. The compact fires on either trigger: context percent at or
+ *  above the threshold, or used tokens at or above the absolute cap. An
+ *  unknown or non-positive token read ignores the cap for that check. */
 export function evaluateAutoCompactFire(input: {
   threshold: number | undefined;
   percent: number | undefined;
+  maxTokens?: number;
+  usedTokens?: number;
   eligible: boolean;
   /** Structured gate projection; omit for the legacy boolean-only contract. */
   blockers?: readonly AutoCompactBlocker[];
 }): AutoCompactFireEvaluation {
-  const { threshold, percent, eligible, blockers } = input;
-  if (threshold === undefined || !Number.isFinite(threshold)
-    || threshold < 1 || threshold > 100) {
-    return { admitted: false, retryable: false, reason: { kind: 'threshold_invalid', threshold } };
-  }
-  if (percent === undefined || percent < threshold) {
+  const { threshold, percent, maxTokens, usedTokens, eligible, blockers } = input;
+  const thresholdValid = isValidAutoCompactThreshold(threshold);
+  const maxValid = isValidAutoCompactMaxTokens(maxTokens);
+  const percentFires = thresholdValid && percent !== undefined && percent >= threshold;
+  const absoluteFires = maxValid
+    && typeof usedTokens === 'number' && Number.isFinite(usedTokens) && usedTokens > 0
+    && usedTokens >= maxTokens;
+  if (!percentFires && !absoluteFires) {
+    if (!thresholdValid && !maxValid) {
+      return { admitted: false, retryable: false, reason: { kind: 'threshold_invalid', threshold } };
+    }
+    if (thresholdValid) {
+      return {
+        admitted: false,
+        retryable: false,
+        reason: maxValid
+          ? { kind: 'percent_below_threshold', percent, threshold, usedTokens, maxTokens }
+          : { kind: 'percent_below_threshold', percent, threshold },
+      };
+    }
     return {
       admitted: false,
       retryable: false,
-      reason: { kind: 'percent_below_threshold', percent, threshold },
+      reason: { kind: 'below_thresholds', percent, threshold, usedTokens, maxTokens: maxTokens! },
     };
   }
   if (!eligible) {
@@ -249,12 +285,24 @@ export function evaluateAutoCompactFire(input: {
       reason: { kind: 'blocked', blockers: list },
     };
   }
-  return { admitted: true, retryable: false, threshold };
+  return {
+    admitted: true,
+    retryable: false,
+    threshold,
+    ...(maxValid ? { maxTokens } : {}),
+    firedBy: percentFires && absoluteFires ? 'both' : absoluteFires ? 'maxTokens' : 'percent',
+  };
 }
 
 function formatSkipNumber(value: number | undefined, suffix = ''): string {
   if (value === undefined || !Number.isFinite(value)) return `unknown${suffix}`;
   return `${Number.isInteger(value) ? String(value) : value.toFixed(1)}${suffix}`;
+}
+
+function maxTokensDetail(reason: { percent: number | undefined; threshold: number; usedTokens?: number; maxTokens?: number }): string | undefined {
+  if (reason.maxTokens === undefined) return undefined;
+  return `context percent ${formatSkipNumber(reason.percent, '%')} below threshold ${reason.threshold}%`
+    + ` and used tokens ${formatSkipNumber(reason.usedTokens)} below cap ${reason.maxTokens}`;
 }
 
 /** Stable one-line diagnostic for a missed fire. The daemon prefixes its own
@@ -268,7 +316,14 @@ export function formatAutoCompactSkipLog(event: AutoCompactSkipEvent): string {
       detail = `compact threshold unavailable (threshold=${formatSkipNumber(reason.threshold)})`;
       break;
     case 'percent_below_threshold':
-      detail = `context percent ${formatSkipNumber(reason.percent, '%')} below threshold ${reason.threshold}%`;
+      detail = maxTokensDetail(reason)
+        ?? `context percent ${formatSkipNumber(reason.percent, '%')} below threshold ${reason.threshold}%`;
+      break;
+    case 'below_thresholds':
+      detail = `used tokens ${formatSkipNumber(reason.usedTokens)} below cap ${reason.maxTokens}`
+        + (reason.threshold !== undefined
+          ? ` and context percent ${formatSkipNumber(reason.percent, '%')} below threshold ${reason.threshold}%`
+          : '');
       break;
     case 'blocked':
       detail = reason.blockers.length > 0
@@ -467,8 +522,19 @@ export class AutoCompactCoordinator {
     // hold, letting a late idle re-arm inside the restart window.
     if (entryState && this.restartHoldActive(entryState)) return;
     const threshold = input.threshold;
-    if (threshold === undefined || !Number.isFinite(threshold)
-      || threshold < 1 || threshold > 100) {
+    let maxTokens = input.maxTokens;
+    if (input.readMaxTokens) {
+      try {
+        maxTokens = input.readMaxTokens();
+      } catch (error) {
+        input.onError?.(error);
+        this.cancel(input.sessionId);
+        return;
+      }
+    }
+    const thresholdValid = isValidAutoCompactThreshold(threshold);
+    const maxValid = isValidAutoCompactMaxTokens(maxTokens);
+    if (!thresholdValid && !maxValid) {
       this.cancel(input.sessionId);
       return;
     }
@@ -484,7 +550,29 @@ export class AutoCompactCoordinator {
       this.cancel(input.sessionId);
       return;
     }
-    if (initialPercent === undefined || initialPercent < threshold) {
+    let initialUsedTokens: number | undefined;
+    if (maxValid && input.readUsedTokens) {
+      try {
+        initialUsedTokens = input.readUsedTokens();
+      } catch (error) {
+        input.onError?.(error);
+        this.cancel(input.sessionId);
+        return;
+      }
+    }
+    // Cancel only when every usable trigger is known not to fire. A
+    // measurement that is still unknown may appear by fire time, so the
+    // arm stays and the fire-time check decides. Without a cap, the old
+    // rule stands: an unknown or below-threshold percent cancels.
+    const percentDead = thresholdValid && initialPercent !== undefined && initialPercent < threshold;
+    const absoluteDead = isValidAutoCompactMaxTokens(maxTokens) && typeof initialUsedTokens === 'number'
+      && Number.isFinite(initialUsedTokens) && initialUsedTokens > 0 && initialUsedTokens < maxTokens;
+    if (!maxValid) {
+      if (initialPercent === undefined || initialPercent < threshold!) {
+        this.cancel(input.sessionId);
+        return;
+      }
+    } else if (absoluteDead && (!thresholdValid || percentDead)) {
       this.cancel(input.sessionId);
       return;
     }
@@ -705,6 +793,7 @@ export class AutoCompactCoordinator {
         ...cached,
         ...(liveGeneration !== undefined ? { workerGeneration: liveGeneration } : {}),
         threshold: cached.readThreshold ? cached.readThreshold() : cached.threshold,
+        ...(cached.readMaxTokens ? { maxTokens: cached.readMaxTokens() } : {}),
       };
       this.observe(refreshed);
     }
@@ -921,6 +1010,8 @@ export class AutoCompactCoordinator {
       const evaluation = evaluateAutoCompactFire({
         threshold: input.readThreshold(),
         percent: input.readPercent(),
+        maxTokens: input.readMaxTokens ? input.readMaxTokens() : input.maxTokens,
+        usedTokens: input.readUsedTokens?.(),
         eligible: input.eligible(),
         blockers: input.blockers?.(),
       });

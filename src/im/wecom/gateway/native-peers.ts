@@ -23,6 +23,8 @@ export interface NativePeerRequest {
   request?: unknown;
   sessionId?: string;
   triggerId?: string;
+  /** `mention`: the source's group reply, its chain, the budget the target carries on, and whether it mentions the target or replies to it. */
+  mention?: { text: string; chainId: string; budget: number; kind?: 'mention' | 'reply' };
 }
 
 /**

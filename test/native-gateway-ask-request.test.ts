@@ -25,7 +25,7 @@ import {
   setNativeGatewayAskLivenessChecker,
 } from '../src/core/ask-broker.js';
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
-import { askResponseBody, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
+import { askResponseBody, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
 import { codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible } from '../src/services/codex-async-user-input.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
 import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
@@ -120,6 +120,7 @@ function post(body: Record<string, unknown>, options: { replyCardTarget?: unknow
     readJsonBody: async () => body,
     jsonRes: (_res: unknown, status: number, payload: unknown) => { responses.push({ status, payload }); },
     parseAskBody,
+    noWaitUnsupportedReason,
     NATIVE_STANDALONE_ASK_ORIGIN,
     isHookPermissionAsk, getHookAdapter,
     findActiveBySessionId: (id: string) => id === SESSION ? ds : undefined,
@@ -335,5 +336,23 @@ describe('an explicit ask answered before a restart', () => {
     const other = post({ ...explicit, prompt: 'Delete the branch?' });
     await other.done;
     expect(other.responses).toEqual([{ status: 200, payload: expect.objectContaining(ended) }]);
+  });
+});
+
+describe('--no-wait on delivery modes without a sweep consumer', () => {
+  it('rejects no-wait on a native-gateway core instead of losing the answer', async () => {
+    const shared = directories();
+    boot(shared, gatewaySession({ turnId: 'turn-a', dispatchAttempt: 1 }));
+    const body = hookAsk({
+      originKind: 'explicit', requestId: 'no-wait-gw', noWait: true,
+      originTurnId: 'turn-a', originDispatchAttempt: 1,
+    });
+    const { done, responses } = post(body);
+    await done;
+    expect(responses).toEqual([{
+      status: 400,
+      payload: expect.objectContaining({ error: 'no_wait_native_gateway_unsupported' }),
+    }]);
+    expect(listPendingAsks()).toEqual([]);
   });
 });
