@@ -149,18 +149,25 @@ function assignmentEnd(text: string, start: number): number {
   return scan(text, start, /[^\s&,"'`\])}<>;]/);
 }
 
-/** End of an escaped-quoted value in double-serialized JSON: start points just
- *  after the opening `\"`/`\'`. Return the index of the backslash that begins
- *  the closing `\quote` (so the caller redacts only the inner value). Linear. */
-function escapedQuotedValueEnd(text: string, start: number, quote: string): number {
+/** End of an escaped-quoted value in (possibly multi-layer) serialized JSON.
+ *  `start` is just after the opening `\quote`. The closing delimiter is a
+ *  quote preceded by the same number of consecutive backslashes as the opener;
+ *  an inner content quote sits one escaping layer deeper (more backslashes),
+ *  e.g. double-stringified `SECRET"X` renders the inner quote as `\\\"`.
+ *  Returns the start of the closing backslash run (caller keeps the delimiter).
+ *  Linear. */
+function escapedQuotedValueEnd(text: string, start: number, quote: string, openRun: number): number {
   let i = start;
   while (i < text.length) {
-    if (text[i] === '\\') {
-      if (text[i + 1] === quote) return i;
-      i += 2; // skip an escaped pair such as \\
+    if (text[i] === '\n' || text[i] === '\r') return i; // do not cross an unclosed line
+    if (text[i] === quote) {
+      let runStart = i;
+      while (runStart > 0 && text[runStart - 1] === '\\') runStart--;
+      const run = i - runStart;
+      if (run === openRun) return runStart; // matching-layer closing delimiter
+      i++; // deeper escaped inner quote: keep scanning the value
       continue;
     }
-    if (text[i] === '\n' || text[i] === '\r') return i; // do not cross an unclosed line
     i++;
   }
   return text.length; // unclosed -> consume to EOF (fail closed)
@@ -206,17 +213,25 @@ function scrub(text: string, includeUrls: boolean): string {
       start = scan(text, matches.lastIndex, /\s/);
       if (text[start] === '=' || text[start] === ':') start = scan(text, start + 1, /\s/);
       else if (start === matches.lastIndex || !match[1]) continue;
-      // Double-serialized JSON escapes the value quotes as \" or \'.
+      // Serialized JSON escapes the value quotes as one or more backslashes +
+      // quote (\" for one layer, \\\" for two). Record the opener run length so
+      // the matching-layer closer is distinguished from deeper inner quotes.
       let escapedQuote: string | null = null;
-      if (text[start] === '\\' && (text[start + 1] === '"' || text[start + 1] === "'")) {
-        escapedQuote = text[start + 1]!;
-        start += 2; // inner content starts after the opening \quote
+      let openRun = 0;
+      if (text[start] === '\\') {
+        let runEnd = start;
+        while (runEnd < text.length && text[runEnd] === '\\') runEnd++;
+        if (text[runEnd] === '"' || text[runEnd] === "'") {
+          escapedQuote = text[runEnd]!;
+          openRun = runEnd - start;
+          start = runEnd + 1; // inner content starts after the opening quote
+        }
       }
       const quoted = escapedQuote !== null || text[start] === '"' || text[start] === "'";
       // Cookie values carry ';'-pairs and ID lists carry commas; span the whole
       // run so a later item cannot survive. Quoted values end at their quote.
       if (escapedQuote) {
-        end = escapedQuotedValueEnd(text, start, escapedQuote);
+        end = escapedQuotedValueEnd(text, start, escapedQuote, openRun);
       } else if (!quoted && valueSpansList(keyName)) {
         end = listValueEnd(text, start);
       } else {
@@ -383,6 +398,10 @@ function scrubPemBlocks(text: string): string {
   while ((markerMatch = pemKeywordPattern.exec(text))) {
     const marker = parsePemMarker(text, markerMatch);
     if (!marker) continue;
+    // Consume this whole header so overlapping keywords inside its label are
+    // not re-parsed (that overlap made the label scan O(n^2)). A later marker
+    // on the same line starts after marker.end and is still visited.
+    pemKeywordPattern.lastIndex = marker.end;
 
     if (activeLabel === null) {
       if (marker.kind !== 'BEGIN' || !marker.privateKey) continue;

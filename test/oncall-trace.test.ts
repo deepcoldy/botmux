@@ -2156,6 +2156,34 @@ it('#4810 R3: escaped JSON values, underscore/digit PEM adjacency and plural SID
   }
 });
 
+it('#4810 R4: double-serialized values with inner quotes and overlapping dash-keyword stay linear', () => {
+  // Real double JSON serialization: an inner quote is escaped one layer deeper
+  // (three backslashes + quote) than the value delimiter (one backslash + quote),
+  // so the scanner must not stop at the inner quote and leak the tail.
+  for (const key of ['password', 'accessToken', 'api_key']) {
+    const input = JSON.stringify(JSON.stringify({ [key]: 'SECRETBEFORE"SECRETAFTER' }));
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('SECRETBEFORE');
+    expect(out).not.toContain('SECRETAFTER');
+    expect(out).toContain('<redacted>');
+  }
+  // Backslashes inside the value are handled too.
+  const bsInput = JSON.stringify(JSON.stringify({ password: 'BEFORE\\AFTER' }));
+  const bsOut = scrubTraceArtifactText(bsInput);
+  expect(bsOut).not.toContain('BEFORE');
+  expect(bsOut).not.toContain('AFTER');
+  // The ordinary single-layer escaped form keeps its exact shape.
+  expect(scrubTraceArtifactText(String.raw`{\"password\":\"secret-value\"}`))
+    .toBe(String.raw`{\"password\":\"<redacted>\"}`);
+
+  // Overlapping `---BEGIN` runs must be linear (was O(n^2), ~2.4s at 64KB).
+  const overlap = '-----BEGIN' + '---BEGIN'.repeat(8000) + ' CERTIFICATE-----';
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(overlap);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).toBe(overlap); // non-private certificate-shaped input is preserved
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);
