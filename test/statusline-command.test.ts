@@ -6,7 +6,7 @@
  *   - 轻量入口的模块图只含叶子模块，不会被顺手 import 拖回整张 CLI 模块图。
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -36,6 +36,70 @@ function makeDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-statusline-cmd-'));
   tempDirs.push(dir);
   return dir;
+}
+
+/**
+ * pid 是否已被 SIGKILL 命中、不再是存活进程：ESRCH（已回收）或 Linux 下处于
+ * zombie（state Z：fds 已关、仅差父进程/init 回收）。高负载自建 runner 的回收可能
+ * 滞后数秒，而 kill(pid,0) 对 zombie 仍成功——只轮询 ESRCH 会把已杀进程误判为
+ * 存活（bun 批量高负载下实测 flake）。
+ */
+function isDeadOrZombie(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
+      // comm 可能含空格/括号；最后一个 ')' 之后依次是 state、ppid、pgrp。
+      const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+      return state === 'Z';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** 进程组内是否还有非 zombie 的存活成员（Linux 扫 /proc；其它平台退回 kill -pgid）。 */
+function groupHasLiveMember(pgid: number): boolean {
+  if (process.platform === 'linux') {
+    let entries: string[];
+    try {
+      entries = readdirSync('/proc');
+    } catch {
+      return true; // 无法判定时按存活处理，避免假绿
+    }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, 'utf-8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        const state = fields[0];
+        const pgrp = Number(fields[2]);
+        if (pgrp === pgid && state !== 'Z') return true;
+      } catch { /* 进程在读取间消失 */ }
+    }
+    return false;
+  }
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 等到整个 chain 进程组没有存活成员（zombie 不算），超时返回 false。 */
+async function waitGroupReaped(pgid: number, timeoutMs = 15_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!groupHasLiveMember(pgid)) return true;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return !groupHasLiveMember(pgid);
 }
 
 const PAYLOAD = {
@@ -234,22 +298,8 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       });
       expect(exitInfo.signal).toBe('SIGTERM');
 
-      // Wait briefly for kernel to reap the detached chain process group.
-      let alive = true;
-      const reapDeadline = Date.now() + 3_000;
-      while (Date.now() < reapDeadline) {
-        try {
-          process.kill(chainPid!, 0);
-          await new Promise(resolve => setTimeout(resolve, 25));
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
-            alive = false;
-            break;
-          }
-          throw err;
-        }
-      }
-      expect(alive).toBe(false);
+      // 整组应被回收；zombie/回收滞后在高负载 runner 上不算存活（见 waitGroupReaped）。
+      expect(await waitGroupReaped(chainPid!)).toBe(true);
     } finally {
       if (chainPid) {
         try { process.kill(-chainPid, 'SIGKILL'); } catch { /* already gone */ }
@@ -287,18 +337,8 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       // 保留信号退出语义：父进程最终仍死于 SIGTERM（宽限 KILL 兜底之后）。
       expect(exitInfo.signal).toBe('SIGTERM');
 
-      let alive = true;
-      const reapDeadline = Date.now() + 5_000;
-      while (Date.now() < reapDeadline) {
-        try {
-          process.kill(chainPid!, 0);
-          await new Promise(resolve => setTimeout(resolve, 25));
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === 'ESRCH') { alive = false; break; }
-          throw err;
-        }
-      }
-      expect(alive).toBe(false);
+      // 宽限后的 SIGKILL 已发向整组；高负载下 zombie 回收可能滞后，按无存活成员判定。
+      expect(await waitGroupReaped(chainPid!)).toBe(true);
     } finally {
       if (chainPid) {
         try { process.kill(-chainPid, 'SIGKILL'); } catch { /* already gone */ }
@@ -328,9 +368,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     let grandchildPid: number | undefined;
     let stdoutEnded = false;
     child.stdout?.on('end', () => { stdoutEnded = true; });
-    const isAlive = (pid: number) => {
-      try { process.kill(pid, 0); return true; } catch { return false; }
-    };
+    const isAlive = (pid: number) => !isDeadOrZombie(pid);
     try {
       child.stdin.end(JSON.stringify(PAYLOAD));
       const deadline = Date.now() + 10_000;
@@ -382,18 +420,9 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       // 又严格低于慢路径在结构上的最早时刻（setTimeout 不会提前）。
       expect(exitInfo.elapsedMs).toBeLessThan(STATUSLINE_CHAIN_KILL_GRACE_MS - 100);
 
-      // leader、抗 TERM 子孙、以及整个负 PGID 都必须消失（只杀 leader 不杀组会漏子孙）。
-      const reapDeadline = Date.now() + 5_000;
-      let groupGone = false;
-      while (Date.now() < reapDeadline) {
-        if (!isAlive(leaderPid!) && !isAlive(grandchildPid!)) {
-          try { process.kill(-leaderPid!, 0); } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === 'ESRCH') { groupGone = true; break; }
-          }
-        }
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      expect(groupGone).toBe(true);
+      // 整个组不得再有存活成员：只杀 leader 不杀组会漏下抗 TERM 子孙（M2）。
+      // zombie/回收滞后按非存活处理，避免高负载 runner 误红。
+      expect(await waitGroupReaped(leaderPid!)).toBe(true);
 
       // stdout EOF 以有界轮询断言：漏杀的子孙持有继承管道时这里会在短预算内变红。
       const eofDeadline = Date.now() + 2_000;
