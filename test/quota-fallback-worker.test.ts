@@ -91,6 +91,10 @@ import { withBotTurnAdmission, withBotTurnMutation } from '../src/core/bot-turn-
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { replyCardKey } from '../src/core/turn-reply-card.js';
 import { config } from '../src/config.js';
+import { buildInitialCollabGate, writeCollabGate } from '../src/services/collab-gate-store.js';
+import { placeCollabGroupInit } from '../src/services/collab-init-store.js';
+import { collabCreatorAdmissionOperationId, collabSourceKey } from '../src/services/collab-group-config.js';
+import { checkCollabGateAdmission } from '../src/core/collab-gate-admission.js';
 
 const SOURCE = 'cli_qfsource';
 const TARGET = 'cli_qftarget';
@@ -1275,6 +1279,99 @@ describe('same-bot quota fallback chain wiring', () => {
         expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'close' }));
         expect(worker.kill).not.toHaveBeenCalled();
         expect(ds.session.quotaFallback).toBeUndefined();
+      } finally {
+        daemonActiveSessions.delete(rootKey);
+      }
+    });
+
+    it('does not pre-cancel when the collaboration admission gate rejects the /stop', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker } = setupSwitchSession(sessionReply);
+      const rootKey = sessionKey(ds.session.rootMessageId, SOURCE);
+      let releasePrepare!: () => void;
+      const prepareStarted = new Promise<void>(resolve => {
+        initWorkerPool({
+          sessionReply,
+          getSessionWorkingDir: () => '/repo',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+          prepareRawInputTurn: () => {
+            resolve();
+            return new Promise<void>(done => { releasePrepare = done; });
+          },
+          startQuotaFallbackChainSwitch,
+        });
+      });
+      // Active collaboration gate whose frozen policy rejects user tasks: the
+      // real thread entry blocks this /stop with gate_not_open before it runs.
+      const initId = 'c'.repeat(64);
+      await placeCollabGroupInit({
+        dataDir: config.session.dataDir,
+        creatorAppId: SOURCE,
+        dmChatId: ds.chatId,
+        sourceKey: collabSourceKey(SOURCE, ds.chatId, 'om_collab_init'),
+        initId,
+        sourceMessageId: 'om_collab_init',
+        configVersion: 'cv',
+        configSnapshot: { gatePolicy: 'reject' } as any,
+        sourceSenderOpenId: HUMAN,
+        creatorAdmissionOperationId: collabCreatorAdmissionOperationId(initId),
+        createAttempt: 0,
+        now: Date.now(),
+      });
+      writeCollabGate(config.session.dataDir, buildInitialCollabGate({
+        initId,
+        configVersion: 'cv',
+        creatorAppId: SOURCE,
+        chatId: ds.chatId,
+        participantAppIds: [SOURCE],
+      }));
+      // The seeded gate really denies an otherwise-authorized /stop.
+      const gate = checkCollabGateAdmission({
+        dataDir: config.session.dataDir,
+        chatId: ds.chatId,
+        botAppId: SOURCE,
+        talk: { allowed: true } as any,
+        slashDecision: { kind: 'daemon', cmd: '/stop', sessionPolicy: 'existingOnly' } as any,
+        sourceMessageId: 'om_collab_stop',
+      });
+      expect(gate).toMatchObject({ kind: 'reject', reason: 'gate_not_open' });
+      daemonActiveSessions.set(rootKey, ds);
+      try {
+        worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+        await prepareStarted;
+        expect(ds.quotaFallbackChainSwitch?.committed).toBe(false);
+
+        const event = {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+          message: {
+            message_id: 'om_collab_stop',
+            root_id: ds.session.rootMessageId,
+            chat_id: ds.chatId,
+            chat_type: ds.chatType,
+            message_type: 'text',
+            content: JSON.stringify({ text: '/stop' }),
+            create_time: String(Date.now()),
+          },
+        };
+        const ctx = {
+          larkAppId: SOURCE,
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          scope: 'thread',
+          anchor: ds.session.rootMessageId,
+          replyRootId: ds.session.rootMessageId,
+          messageId: 'om_collab_stop',
+        } as any;
+        const stopPromise = daemonHandleThreadReply(event, ctx);
+        await flush();
+        // The collab gate denies this /stop in the real entry; the pre-admission
+        // hook must not mutate the switch even though canRunDaemonCommand passes.
+        expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+        releasePrepare();
+        await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+        await Promise.allSettled([stopPromise]);
       } finally {
         daemonActiveSessions.delete(rootKey);
       }

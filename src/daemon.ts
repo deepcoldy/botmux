@@ -821,7 +821,7 @@ import { cardCommandQueueEdges } from './core/card-command-queue.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
 import { classifySlash, isCliIndependentNoSessionCommand, isExplicitCliSelectionText, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
-import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
+import { collabGateAdmissionDecision, checkCollabGateAdmission, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
 import { groupCommandStartsTaskForRouting, isGroupCommandText, type GroupRoutingBotDefaults } from './services/group-creation-options.js';
 import { groupTaskSenderIsBot } from './core/group-task-start.js';
@@ -30718,6 +30718,25 @@ function noteInboundStopBeforeAdmission(
     )) {
       return false;
     }
+    // Mirror the collaboration-group admission gate the real thread entry runs
+    // after classification. A /stop the gate blocks (reject/queue/awaiting/...)
+    // never reaches the worker, so it must not pre-cancel the switch either.
+    // Enqueue is neutralized here: this pre-check only reads the block decision;
+    // the admitted entry performs the authoritative, fully-evented enqueue.
+    const gateTalk = (isBotSenderType || isForeignBot)
+      ? evaluateBotTalk(ctx.larkAppId, effectiveChatId, senderOpenId, senderUnionId, teamTrustAppId)
+      : evaluateTalk(ctx.larkAppId, effectiveChatId, senderOpenId, teamTrustUnionId, senderUnionId, ctx.chatType);
+    const collabGate = checkCollabGateAdmission({
+      dataDir: config.session.dataDir,
+      chatId: effectiveChatId,
+      botAppId: ctx.larkAppId,
+      talk: gateTalk,
+      slashDecision,
+      sourceMessageId: parsed.messageId ?? ctx.messageId,
+      enqueueImpl: () => false,
+      queuePositionImpl: () => 0,
+    });
+    if (collabGate.kind !== 'open' && collabGate.kind !== 'not-collab') return false;
     return cancelQuotaFallbackChainSwitch(ds, {
       worker: ds.worker!,
       cancelledByMessageId: parsed.messageId ?? ctx.messageId,
