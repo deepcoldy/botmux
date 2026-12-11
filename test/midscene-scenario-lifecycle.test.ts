@@ -53,6 +53,25 @@ describe('Feishu scenario cancellation', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('keeps a passing body green when a registered release is slow but settles inside the cleanup budget', async () => {
+    vi.useFakeTimers();
+    // Longer than the old 30s outer cap, but each serial stage is bounded and
+    // the composite cleanup budget must admit slow-but-progressing teardown.
+    let armed!: () => void;
+    const timerArmed = new Promise<void>(resolve => { armed = resolve; });
+    const release = vi.fn(() => {
+      armed();
+      return new Promise<void>(resolve => { setTimeout(resolve, 60_000); });
+    });
+    const task = runWithScenarioLifecycle(undefined, async () => {
+      registerScenarioResource(release);
+    });
+    await timerArmed;
+    await vi.advanceTimersByTimeAsync(60_001);
+    await expect(task).resolves.toBeUndefined();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it('closes a resource that finishes acquisition after its attempt was aborted', async () => {
     let finishLaunch!: () => void;
     const launch = new Promise<void>(resolve => { finishLaunch = resolve; });

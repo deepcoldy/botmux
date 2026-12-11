@@ -123,7 +123,14 @@ export function holdLeaseForPage(page: Page, key: string, mode: LeaseMode): Prom
       throw new Error('Page closed while acquiring a chat lease');
     }
     page.once('close', release);
-  }).catch(error => { held.delete(key); throw error; });
+  }).catch(error => {
+    // A timeout (page still open) leaves the once-close listener attached; drop
+    // it so a long-lived page does not accumulate dead waiters. A close-driven
+    // abort already auto-removed the once listener; this remove is then a no-op.
+    page.removeListener?.('close', close);
+    held.delete(key);
+    throw error;
+  });
   held.set(key, acquisition);
   return acquisition;
 }

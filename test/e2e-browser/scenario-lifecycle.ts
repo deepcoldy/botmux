@@ -6,17 +6,36 @@ interface ScenarioScope {
   finished: boolean;
 }
 const scopes = new AsyncLocalStorage<ScenarioScope>();
+/** Budget for one cleanup operation (a single close/flush/source/destroy). */
 export const SCENARIO_CLEANUP_TIMEOUT_MS = 30_000;
+/**
+ * agent.destroy wraps report finalization: flush and source are each bounded
+ * serially by SCENARIO_CLEANUP_TIMEOUT_MS, then the native destroy runs under
+ * the same outer race. The outer budget must cover the serial sum, or a
+ * slow-but-progressing report write (each stage inside its own bound) loses to
+ * a shorter outer timer and fails an otherwise passing case.
+ */
+export const AGENT_DESTROY_TIMEOUT_MS = 3 * SCENARIO_CLEANUP_TIMEOUT_MS;
+/**
+ * Resources release in parallel. The slowest release is the agent chain above
+ * (plus scheduling margin); this outer cap only backs releases that ignore
+ * their own per-operation bound.
+ */
+export const SCENARIO_RESOURCE_CLEANUP_TIMEOUT_MS = 4 * SCENARIO_CLEANUP_TIMEOUT_MS;
 
 /** Bound teardown even when called by the runner outside a scenario scope.
  * The original promise keeps a rejection handler after the deadline. */
-export async function boundedCleanup<T>(label: string, run: () => Promise<T>): Promise<T> {
+export async function boundedCleanup<T>(
+  label: string,
+  run: () => Promise<T>,
+  timeoutMs: number = SCENARIO_CLEANUP_TIMEOUT_MS,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       Promise.resolve().then(run),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms`)), SCENARIO_CLEANUP_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
       }),
     ]);
   } finally { clearTimeout(timer); }
@@ -72,10 +91,10 @@ export async function runWithScenarioLifecycle<T>(signal: AbortSignal | undefine
             results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason)),
           new Promise<unknown[]>(resolve => {
             timer = setTimeout(() => {
-              const error = new Error(`Scenario resource cleanup timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms`);
+              const error = new Error(`Scenario resource cleanup timed out after ${SCENARIO_RESOURCE_CLEANUP_TIMEOUT_MS}ms`);
               console.error('[e2e]', error.message);
               resolve([error]);
-            }, SCENARIO_CLEANUP_TIMEOUT_MS);
+            }, SCENARIO_RESOURCE_CLEANUP_TIMEOUT_MS);
           }),
         ]);
       } finally { clearTimeout(timer); }

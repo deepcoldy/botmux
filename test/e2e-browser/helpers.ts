@@ -1,4 +1,4 @@
-import { boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
+import { AGENT_DESTROY_TIMEOUT_MS, boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
 import {
   chromium,
   type Browser,
@@ -184,7 +184,7 @@ export function createAgent(page: Page): PlaywrightAgent {
   attachAgentToReportScope(agent);
   const destroy = agent.destroy.bind(agent);
   let destroying: Promise<void> | undefined;
-  agent.destroy = () => destroying ??= boundedCleanup('Agent destroy', () => destroy());
+  agent.destroy = () => destroying ??= boundedCleanup('Agent destroy', () => destroy(), AGENT_DESTROY_TIMEOUT_MS);
   registerScenarioResource(() => agent.destroy());
   scenarioSignal()?.throwIfAborted();
   return agent;

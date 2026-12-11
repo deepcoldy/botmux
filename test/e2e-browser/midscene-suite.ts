@@ -232,7 +232,11 @@ export function beforeAll(hook: Hook, timeoutMs = 120_000): void {
   requireActiveSuite().beforeAll.push({ run: hook, timeoutMs });
 }
 
-export function afterAll(hook: Hook, timeoutMs = 60_000): void {
+// Teardown runs several serial, individually bounded steps (UI close, agent
+// report flush/source/destroy, context/page/browser close, video). The default
+// must cover their slow-but-successful sum, not just one fast path; a true hang
+// is still bounded by each step's own limit and the lifecycle cleanup cap.
+export function afterAll(hook: Hook, timeoutMs = 180_000): void {
   requireActiveSuite().afterAll.push({ run: hook, timeoutMs });
 }
 
@@ -282,9 +286,20 @@ export async function runFeishuScenario(
       // already have created a page or agent. Always execute cleanup so a setup
       // failure cannot leave chat leases alive; the lane retains its Context.
       if (!scenarioSignal()?.aborted) {
+        // One hook's failure must not skip the rest (e.g. a defensive task
+        // cleanup after the UI teardown failed). Run them all, then fail the
+        // attempt with the first error so cleanup failures stay visible.
+        let teardownError: unknown;
+        let hasTeardownError = false;
         for (const hook of [...suite.afterAll].reverse()) {
-          await runScenarioStage(`${scenario} teardown`, hook.timeoutMs, async () => { await hook.run(); });
+          try {
+            await runScenarioStage(`${scenario} teardown`, hook.timeoutMs, async () => { await hook.run(); });
+          } catch (error) {
+            console.error(`[e2e] ${scenario} afterAll hook failed:`, error);
+            if (!hasTeardownError) { teardownError = error; hasTeardownError = true; }
+          }
         }
+        if (hasTeardownError) throw teardownError;
       }
     }
   }));

@@ -4,7 +4,8 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const fake = vi.hoisted(() => ({
   launch: vi.fn(), agents: [] as any[], destroyNever: false,
-  streaming: undefined as undefined | (() => Promise<void>), setup: undefined as undefined | (() => Promise<void>), body: vi.fn(), teardown: vi.fn(),
+  streaming: undefined as undefined | (() => Promise<void>), setup: undefined as undefined | (() => Promise<void>), body: vi.fn(), teardown: vi.fn(), teardownSecond: vi.fn(),
+  afterAllTimeout: undefined as number | undefined,
 }));
 vi.mock('node:fs', async original => { const fs = await original<typeof import('node:fs')>(); const existsSync = (p: any) => String(p).endsWith('storageState.json') || fs.existsSync(p); return { ...fs, existsSync, default: { ...fs, existsSync } }; });
 vi.mock('./e2e-browser/e2e-video.js', () => ({ E2E_VIDEO_DIR: '/tmp/midscene-test-video', e2eVideoRecordingEnabled: () => false, publishPageVideo: async () => {}, publishLabeledPageVideo: async () => {} }));
@@ -21,7 +22,8 @@ vi.mock('@midscene/web/playwright', () => ({ PlaywrightAgent: class {
 vi.mock('./e2e-browser/feishu-bot-claude.e2e.ts', () => ({ registerMidsceneSuites() {
   suiteDescribe('Claude basic flow', () => {
     suiteBeforeAll(async () => { await fake.setup?.(); }, 20);
-    suiteAfterAll(async () => { await fake.teardown(); }, 20);
+    suiteAfterAll(async () => { await fake.teardown(); }, fake.afterAllTimeout);
+    suiteAfterAll(async () => { await fake.teardownSecond(); }, fake.afterAllTimeout);
     suiteIt('sends hello, receives streaming card and actual reply from Claude', async () => { await fake.body(); }, 20);
   });
 } }));
@@ -52,7 +54,7 @@ function browserRig(failBrowserClose = false) {
   return { browser, context, page, pages, closeSpy: browser.close };
 }
 
-beforeEach(() => { vi.useFakeTimers(); fake.launch.mockReset(); fake.agents.length = 0; fake.destroyNever = false; fake.setup = undefined; fake.streaming = undefined; fake.body.mockReset(); fake.teardown.mockReset(); });
+beforeEach(() => { vi.useFakeTimers(); fake.launch.mockReset(); fake.agents.length = 0; fake.destroyNever = false; fake.setup = undefined; fake.streaming = undefined; fake.afterAllTimeout = undefined; fake.body.mockReset(); fake.teardown.mockReset(); fake.teardownSecond.mockReset(); });
 afterEach(async () => { await closeAllFeishuLanes(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('Midscene abort resource boundaries', () => {
@@ -269,5 +271,42 @@ describe('Midscene abort resource boundaries', () => {
     });
     stale('', { id: 'late-return' }); expect(traces).toHaveBeenCalledTimes(1);
     await teardowns[0]();
+  });
+
+  it('keeps a passing body green when serial report finalization exceeds the old 30s outer bound', async () => {
+    const teardowns: Array<() => unknown> = [];
+    const result = runWithReportScope({ case: { runId: 'nested-budget' }, report: { addTrace: vi.fn() }, onTeardown: hook => teardowns.push(hook) } as any,
+      () => runWithScenarioLifecycle(undefined, async () => {
+        const agent = createAgent({} as any);
+        // Each stage stays inside its own 30s bound, but the serial sum (35s)
+        // used to lose to the 30s outer agent.destroy / lifecycle cap.
+        (agent as any).flushReport = vi.fn(async () => { await new Promise<void>(resolve => setTimeout(resolve, 10_000)); return '/tmp/report.html'; });
+        (agent as any)._createReportSource = vi.fn(async () => { await new Promise<void>(resolve => setTimeout(resolve, 25_000)); return { ok: true }; });
+      })).then(() => 'resolved', error => `rejected:${error?.name ?? ''}`);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(await result).toBe('resolved');
+  });
+
+  it('does not fail a passing case when the default afterAll is slow beyond the old 60s cap', async () => {
+    // afterAllTimeout stays undefined -> the suite default (180s), not the
+    // hardcoded 20ms used by the timeout-focused tests.
+    fake.teardown.mockImplementation(() => new Promise<void>(resolve => { setTimeout(resolve, 90_000); }));
+    const done = runFeishuScenario('bot-claude-basic');
+    await vi.waitFor(() => expect(fake.body).toHaveBeenCalledOnce(), { interval: 1 });
+    await vi.advanceTimersByTimeAsync(90_001);
+    await expect(done).resolves.toBeUndefined();
+  });
+
+  it('runs every afterAll hook even when an earlier hook rejects and still fails the attempt', async () => {
+    const order: string[] = [];
+    // Reverse registration order: teardownSecond runs first and throws; the
+    // registered-first teardown must still run afterwards.
+    fake.teardownSecond.mockImplementation(async () => { order.push('second'); throw new Error('teardown-two-boom'); });
+    fake.teardown.mockImplementation(async () => { order.push('first'); });
+    const result = runFeishuScenario('bot-claude-basic').then(() => 'resolved', error => `rejected:${(error as Error)?.message}`);
+    await vi.waitFor(() => expect(fake.body).toHaveBeenCalledOnce(), { interval: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await result).toBe('rejected:teardown-two-boom');
+    expect(order).toEqual(['second', 'first']);
   });
 });
