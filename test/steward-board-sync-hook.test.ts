@@ -8,7 +8,7 @@ import { stewardBoardHookSignals } from '../src/services/steward-board-sync-sign
 import { DecisionBoardStore } from '../src/services/decision-board-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
-import { withFileLock } from '../src/utils/file-lock.js';
+import { withFileLock, acquireFileLockSync } from '../src/utils/file-lock.js';
 import type { BoardLink, BoardState } from '../src/core/decision-board/model.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
@@ -251,6 +251,22 @@ describe('native runtime board synchronization', () => {
     for (const content of ['not json', 'x'.repeat(65_537)]) {
       writeFileSync(statePath(), content); expect(await stop()).toEqual({}); expect(readFileSync(statePath(), 'utf8')).toBe(content);
     }
+  });
+
+  it('runs the board IPC outside the scratch lock so a contended lock cannot drop activation', async () => {
+    const item = bind();
+    mkdirSync(join(artifacts, 'scratch'), { recursive: true });
+    // Another hook in the same workspace holds the shared ledger lock.
+    const lease = acquireFileLockSync(statePath(), { maxWaitMs: 5000 });
+    try {
+      await post('botmux dispatch --into om_current');
+    } finally {
+      lease.release();
+    }
+    // The native activation is the side effect that must survive lock contention;
+    // it must not wait for or be skipped behind the zero-wait ledger lock.
+    expect(sync).toHaveBeenCalledOnce();
+    expect(store.getItem(APP, item.seq)?.state).toBe('active');
   });
 });
 

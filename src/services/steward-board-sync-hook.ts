@@ -203,18 +203,25 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
     mkdirSync(scratch, { recursive: true, mode: 0o700 });
     if (!lstatSync(scratch).isDirectory() || lstatSync(scratch).isSymbolicLink()) return {};
     const key = `${app}/${session}/${conversation}/${turn}`;
+    // The daemon IPC can take up to the 3s budget. It must run OUTSIDE the
+    // shared scratch lock: the ledger file is workspace-scoped and its key is
+    // per turn, so a slow IPC inside the lock would make a concurrent hook in
+    // the same workspace lose its activation/continuation to the zero-wait
+    // acquisition. The lock only guards the synchronous JSON read-modify-write.
+    if (event === 'PostToolUse') {
+      for (const target of targets) {
+        try {
+          const links = topicRefs(data, app, target.chatId, target.rootMessageId);
+          if (links.length && await deps.syncTarget({ sessionId: session, larkAppId: app, links })) flags.boardUpdated = true;
+        } catch { /* Board/IPC failure leaves Stop's bounded continuation available. */ }
+      }
+    }
     return await withFileLock(path, async () => {
       const saved = existsSync(path) ? hookObject(readScratchState(path)) : {};
       const states = new Map(Object.entries(saved).filter(([stateKey]) => stateKey.length <= 650).slice(-32).map(([stateKey, state]) => [stateKey, stateSignals(state)]));
       const current = states.get(key) ?? {};
       const save = () => atomicWriteFileSync(path, JSON.stringify(Object.fromEntries([...states].slice(-32))), { mode: 0o600, followTargetSymlink: false });
       if (event === 'PostToolUse') {
-        for (const target of targets) {
-          try {
-            const links = topicRefs(data, app, target.chatId, target.rootMessageId);
-            if (links.length && await deps.syncTarget({ sessionId: session, larkAppId: app, links })) flags.boardUpdated = true;
-          } catch { /* Board/IPC failure leaves Stop's bounded continuation available. */ }
-        }
         Object.assign(current, flags);
         states.delete(key); states.set(key, current); save();
         return {};
