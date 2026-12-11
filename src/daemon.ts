@@ -373,6 +373,10 @@ import {
 import { failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
 import { clearRecoveredRemoteTurnMarker } from './services/failed-turn-retry.js';
 import { startQuotaFallbackChainSwitch } from './core/quota-fallback-chain-switch.js';
+import {
+  canStopCancelQuotaFallbackSwitch,
+  cancelQuotaFallbackChainSwitch,
+} from './core/quota-fallback-switch-cancel.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
 import { isSilentScheduledTurn } from './core/silent-schedule-turns.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
@@ -818,7 +822,7 @@ import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
 import { classifySlash, isCliIndependentNoSessionCommand, isExplicitCliSelectionText, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
-import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
+import { collabGateAdmissionDecision, checkCollabGateAdmission, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
 import { groupCommandStartsTaskForRouting, isGroupCommandText, type GroupRoutingBotDefaults } from './services/group-creation-options.js';
 import { groupTaskSenderIsBot } from './core/group-task-start.js';
@@ -1099,7 +1103,7 @@ import {
 } from './core/persistent-backend.js';
 import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
-import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
+import { handleCardAction, noteCardStopBeforeAdmission, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
 import { getCardActionProvenanceStore, stageCardResponseRebind } from './core/plugins/card-action-provenance.js';
 import { createInputCaptureStore } from './core/plugins/input-capture/store.js';
@@ -30631,9 +30635,122 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
   }
 }
 
+/**
+ * Pre-admission cancellation for inbound `/stop` messages. While a quota
+ * fallback chain switch holds the bot-wide mutation gate (e.g. awaiting
+ * identity preparation), `withBotTurnAdmission` blocks inbound topic commands
+ * until the switch finishes. Mirroring the exact slash classification,
+ * permission gate, and `/stop` eligibility checks here lets an authorized
+ * `/stop` cancel the uncommitted switch before its commit point without
+ * bypassing any authorization guard.
+ */
+function noteInboundStopBeforeAdmission(
+  data: any,
+  ctx: RoutingContext,
+  prepared?: PreparedThreadReply,
+  replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
+): boolean {
+  if (ctx.messageListener || ctx.effortTaskReentry || ctx.crossChatThreadFollowUp) return false;
+  const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
+  const ds = activeSessions.get(sessionKey(anchor, ctx.larkAppId));
+  const activeSwitch = ds?.quotaFallbackChainSwitch;
+  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+  try {
+    const parsed = (replay ?? prepared)?.parsed ?? parseEventMessage(data, createImgNumberer()).parsed;
+    const cmdContent = stripLeadingMentions(parsed.content.trim(), parsed.mentions);
+    if (!cmdContent.trimStart().startsWith('/')) return false;
+
+    const botCfg = getBot(ctx.larkAppId).config;
+    const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+    const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+      || effectiveCliId === 'remote-runner';
+    if (!canStopCancelQuotaFallbackSwitch(ds, {
+      effectiveCliId,
+      isRemoteRunner,
+      isRemoteCli: isRemoteCliId(effectiveCliId),
+      isRemoteBackend: isRemoteBackendSession(ds),
+      isSessionTransferring: isSessionTransferring(ds),
+    })) {
+      return false;
+    }
+
+    const senderOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
+    const senderUnionId = data?.sender?.sender_id?.union_id as string | undefined;
+    const isBotSenderType = parsed.senderType === 'app' || parsed.senderType === 'bot';
+    // Mirror the canonical thread gate: the bot's own open_id is never a
+    // foreign peer bot even if a malformed event stamps it as a bot sender.
+    const selfBotOpenId = getBot(ctx.larkAppId).botOpenId;
+    const isForeignBot = !!senderOpenId && senderOpenId !== selfBotOpenId
+      && (isBotSenderType || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, senderOpenId));
+    const teamTrustUnionId = (isBotSenderType || isForeignBot) ? senderUnionId : undefined;
+    const teamTrustAppId = isBotSenderType ? (data?.sender?.sender_id?.app_id as string | undefined) : undefined;
+    const effectiveChatId = ds.chatId ?? ctx.chatId ?? data?.message?.chat_id;
+    const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, undefined, ds);
+    const slashDecision = classifySlash({
+      cliId: effectiveCliId,
+      text: cmdContent,
+      context: 'thread',
+      phase: deriveSessionPhase(ds),
+      sessionIsCommandScratch: isResumeRecoveryPlaceholder(ds),
+      sessionHasBackendState: ds.session.remoteBackendState !== undefined,
+      passthrough: resolvePassthroughCommands(ctx.larkAppId, effectiveCliId, true, passthroughTransport),
+      coldStartPassthrough: coldStartPassthroughCommands(ctx.larkAppId, effectiveCliId),
+      senderIsBot: isBotSenderType || isForeignBot,
+      acceptSlashFromBots: botAcceptsSlashFromBots(ctx.larkAppId),
+      cascadeCapable: false,
+      hasAttachments: false,
+      delegatedCommands: sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType),
+      pluginCommands: pluginCommandsForRouting(ctx.larkAppId, cmdContent),
+      multilineCommands: multilineCommandsForRouting(ctx.larkAppId, cmdContent, parsed.mentions),
+    });
+    if (slashDecision.kind !== 'daemon' || slashDecision.cmd !== '/stop') return false;
+    if (grantRestrictedSlashCommandText(ctx.larkAppId, effectiveChatId, senderOpenId, '/stop')) return false;
+    if (!canRunDaemonCommand(
+      ctx.larkAppId,
+      effectiveChatId,
+      senderOpenId,
+      teamTrustUnionId,
+      '/stop',
+      senderUnionId,
+      ctx.chatType,
+      isBotSenderType || isForeignBot,
+      isBotSenderType,
+      teamTrustAppId,
+    )) {
+      return false;
+    }
+    // Mirror the collaboration-group admission gate the real thread entry runs
+    // after classification. A /stop the gate blocks (reject/queue/awaiting/...)
+    // never reaches the worker, so it must not pre-cancel the switch either.
+    // Enqueue is neutralized here: this pre-check only reads the block decision;
+    // the admitted entry performs the authoritative, fully-evented enqueue.
+    const gateTalk = (isBotSenderType || isForeignBot)
+      ? evaluateBotTalk(ctx.larkAppId, effectiveChatId, senderOpenId, senderUnionId, teamTrustAppId)
+      : evaluateTalk(ctx.larkAppId, effectiveChatId, senderOpenId, teamTrustUnionId, senderUnionId, ctx.chatType);
+    const collabGate = checkCollabGateAdmission({
+      dataDir: config.session.dataDir,
+      chatId: effectiveChatId,
+      botAppId: ctx.larkAppId,
+      talk: gateTalk,
+      slashDecision,
+      sourceMessageId: parsed.messageId ?? ctx.messageId,
+      enqueueImpl: () => false,
+      queuePositionImpl: () => 0,
+    });
+    if (collabGate.kind !== 'open' && collabGate.kind !== 'not-collab') return false;
+    return cancelQuotaFallbackChainSwitch(ds, {
+      worker: ds.worker!,
+      cancelledByMessageId: parsed.messageId ?? ctx.messageId,
+    });
+  } catch {
+    return false;
+  }
+}
+
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
+    noteInboundStopBeforeAdmission(data, ctx);
   }
 
   ctx.ingressAdmission ??= { admitted: false };
@@ -33840,6 +33957,7 @@ async function handleThreadReply(
 
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
+    noteInboundStopBeforeAdmission(data, ctx, prepared, replay);
   }
   // Admission is bot-wide but intentionally concurrent. Add a narrower FIFO
   // before entering it so two same-anchor deliveries can never invert while
@@ -41318,10 +41436,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const p2pMode = getBot(cfg.larkAppId).config.p2pMode;
           return p2pMode !== 'thread' && p2pMode !== 'group' && !isP2pForceTopicRoot(cfg.larkAppId, rootId, chatId);
         }),
-      handleCardAction: (data, appId) => withBotTurnAdmission(
-        appId,
-        () => cardActionPluginGateway.dispatch(data, appId),
-      ),
+      handleCardAction: (data, appId) => {
+        noteCardStopBeforeAdmission(data, activeSessions, appId);
+        return withBotTurnAdmission(
+          appId,
+          () => cardActionPluginGateway.dispatch(data, appId),
+        );
+      },
       handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
       handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
       ...(externalAuthorizationCoordinator ? {
