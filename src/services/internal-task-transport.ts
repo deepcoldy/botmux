@@ -533,8 +533,16 @@ export class InternalTaskWorkerInbox {
     const dir=this.stopDirectory, path=join(dir,hash(payload)+'.json');
     mkdirSync(dir,{recursive:true,mode:0o700});
     atomicWriteFileSync(path,payload,{mode:0o600,durable:true,followTargetSymlink:false});
-    const released=(!policy || policy(sessionId,proof.turnId!,proof.workerGeneration!)) && this.recordSlotStop(sessionId,proof);
-    this.retireStopIntent(path);
+    // A false policy means the terminal is intentionally deferred (e.g. an
+    // active confirmation block). Keep the durable journal so a later pump /
+    // restart can re-evaluate it once the block resolves; deleting it here
+    // would permanently lose the native-terminal intent and leak the slot.
+    let released=false;
+    if(!policy) released=this.recordSlotStop(sessionId,proof);
+    else if(policy(sessionId,proof.turnId!,proof.workerGeneration!)) released=this.recordSlotStop(sessionId,proof);
+    // Retire only on a confirmed release or when the slot is already gone;
+    // a policy deferral with a live slot keeps the journal for replay.
+    if(released||!this.slotExecution(sessionId))this.retireStopIntent(path);
     return released;
   }
   private retireStopIntent(path:string):void {
@@ -598,10 +606,23 @@ export class InternalTaskWorkerInbox {
             ||!validSlotStopProof(proof)||proof.reason!=='native_terminal')throw new Error('corrupt_internal_stop_intent');
         const live=this.slotExecution(sessionId);
         if(live&&live.workerGeneration===proof.workerGeneration&&live.turnId===proof.turnId){
-          if(record.observed&&!policy)continue;
-          if(!record.observed||policy!(sessionId,proof.turnId!,proof.workerGeneration!))this.recordSlotStop(sessionId,proof);
+          if(record.observed&&!policy)continue; // no policy to decide; keep for a later pass
+          const allowed=!record.observed||policy!(sessionId,proof.turnId!,proof.workerGeneration!);
+          if(!allowed){
+            // Policy still defers (e.g. active confirmation block): retain the
+            // journal so a later pump/restart can re-evaluate, instead of
+            // losing the terminal intent and leaking the slot.
+            continue;
+          }
+          const done=this.recordSlotStop(sessionId,proof);
+          if(done||!this.slotExecution(sessionId))this.retireStopIntent(path);
+          // If not done and the slot is still live, recordSlotStop throws
+          // overtaken; otherwise keep the journal for retry.
+        }else{
+          // Slot gone or now bound to a different generation/turn: this old
+          // terminal can never release the current slot; safe to retire.
+          this.retireStopIntent(path);
         }
-        this.retireStopIntent(path);
       }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')onError(error);}
     }
   }
