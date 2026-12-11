@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
@@ -3621,6 +3621,10 @@ async function restoreActiveSessionsBeforeCapacityReady(
   let active = sessions
     .filter(s => {
       if (s.status !== 'active') return false;
+      // Internal executions have an explicit, one-shot host dispatch ledger.
+      // The generic cold-resume path may replay lastCliInput; it must not infer
+      // restart authority for a delegated task with an uncertain launch receipt.
+      if (sessionStore.hasInternalTaskSessionBinding(s)) return false;
       if (s.workspaceRetirement) {
         logger.info(`Skipping workspace-retired session ${s.sessionId} during restore (operationId=${s.workspaceRetirement.operationId})`);
         return false;
@@ -7214,6 +7218,68 @@ export async function deliverWorkflowNodeTurn(
     ds.pendingPrompt = undefined;
     logger.info(`[workflow] node turn ${turnId} spawned session ${session.sessionId} (topic ${anchor})`);
     return { sessionId: session.sessionId };
+  });
+}
+
+export interface InternalTaskSessionLaunchInput {
+  larkAppId: string; chatId: string; rootMessageId: string; sessionId: string;
+  binding: sessionStore.InternalTaskSessionBinding;
+  prompt: string; workingDir: string; title?: string; attachments?: LarkAttachment[];
+  deployment: 'local' | 'remote'; requiresOriginalUser: boolean;
+  /** Trusted host callback validates and publishes the original identity before launch. */
+  prepareAuthority?: (session: DaemonSession, turnId: string) => Promise<{ mode: 'independent' | 'original-user'; bindingId?: string }>;
+  /** Durable worker control CAS: verify current claim and cancellation, then bind session. */
+  commitStart: (session: DaemonSession) => boolean;
+}
+export type InternalTaskSessionLaunchResult = { sessionId: string; state: 'starting' | 'already-started' | 'uncertain' | 'blocked'; reason?: string };
+/** Dedicated execution entry: no ordinary chat folding, banner, ownerbatch,
+ * whiteboard creation or title model. The regular fork freezes the real CLI
+ * launch snapshot. A persisted dispatching/submitted birth is never replayed. */
+export async function launchInternalTaskSession(input: InternalTaskSessionLaunchInput,
+  activeSessions: Map<string, DaemonSession>, refreshCliVersion: RefreshCliVersion): Promise<InternalTaskSessionLaunchResult> {
+  const bot = getAllBots().find(item => item.config.larkAppId === input.larkAppId);
+  if (!bot) throw new Error('internal_worker_bot_not_loaded');
+  const blocked = (reason: string): InternalTaskSessionLaunchResult => ({ sessionId: input.sessionId, state: 'blocked', reason });
+  if ((input.requiresOriginalUser && input.deployment !== 'local') || (input.deployment === 'local' && !input.prepareAuthority)) return blocked('original_user_authority_unavailable');
+  if (!input.workingDir || !isAbsolute(input.workingDir) || !existsSync(input.workingDir) || !statSync(input.workingDir).isDirectory()) return blocked('internal_working_directory_unavailable');
+  const key = sessionKey(input.rootMessageId, input.larkAppId), turnId = input.binding.eventId;
+  return withActiveSessionKeyLock(activeSessions, key, async () => {
+    const existing = activeSessions.get(key);
+    if (existing && existing.session.sessionId !== input.sessionId) return blocked('internal_topic_already_owned');
+    const session = sessionStore.createInternalTaskSession({ sessionId: input.sessionId, larkAppId: input.larkAppId,
+      chatId: input.chatId, rootMessageId: input.rootMessageId, title: input.title ?? `Internal task ${input.binding.taskId}`,
+      workingDir: input.workingDir, binding: input.binding });
+    if (session.status !== 'active') return blocked('internal_session_closed');
+    if (session.internalTask.phase !== 'reserved') return { sessionId: session.sessionId,
+      state: existing?.worker && !existing.worker.killed ? 'already-started' : 'uncertain', reason: 'native_receipt_reconciliation_required' };
+    refreshCliVersion(bot.config);
+    const now = Date.now();
+    const ds: DaemonSession = existing ?? { session, worker: null, workerPort: null, workerToken: null,
+      larkAppId: input.larkAppId, chatId: input.chatId, chatType: 'group', scope: 'thread',
+      spawnedAt: sessionCreatedAtMs(session), cliVersion: getCurrentCliVersion(), lastMessageAt: now,
+      hasHistory: false, workingDir: input.workingDir, initialStartPending: true, suppressRecoveryCard: true };
+    ds.session = session;
+    const authority = input.prepareAuthority ? await input.prepareAuthority(ds, turnId) : { mode: 'independent' as const };
+    if ((input.requiresOriginalUser || input.deployment === 'local') && (authority.mode !== 'original-user' || !authority.bindingId)) return blocked('original_user_authority_unverified');
+    if (input.deployment === 'remote' && authority.mode !== 'independent') return blocked('remote_user_authority_forbidden');
+    if (!input.commitStart(ds)) return blocked('internal_start_cancelled_or_claim_lost');
+    const dispatchToken = randomUUID();
+    if (!sessionStore.claimInternalTaskSessionStart(session.sessionId, dispatchToken, authority)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_dispatch_already_claimed' };
+    if (!setActiveSessionIfActive(activeSessions, key, ds)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_active_registration_lost' };
+    const payload: CliTurnPayload = { content: buildZeroPromptInput(input.prompt, input.attachments), attachments: input.attachments,
+      trustedCaller: { requestLarkAppId: input.larkAppId, senderType: 'bot' } };
+    // Keep the real sender a bot even with same-host authority. The dedicated
+    // authority binding, not an invented human sender, is the credential source.
+    rememberLastCliInput(ds, input.prompt, payload, turnId);
+    ds.suppressRecoveryCard = true;
+    const accepted = forkWorker(ds, payload, turnId, {
+      onAdmission: state => { if (state === 'rejected') ds.initialStartPending = false; },
+      onDeferredLaunchFailed: () => { ds.initialStartPending = false; },
+    });
+    if (!accepted) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_worker_admission_unconfirmed' };
+    sessionStore.markInternalTaskSessionSubmitted(session.sessionId, dispatchToken);
+    // Native receipt clears this flag; asynchronous admission is not execution.
+    return { sessionId: session.sessionId, state: 'starting' };
   });
 }
 

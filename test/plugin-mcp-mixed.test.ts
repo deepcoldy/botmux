@@ -161,7 +161,7 @@ describe('restricted mixed MCP connections', () => {
     await loadWorkerFunction<any>('startAndRecordSessionMcpGatewayHost', {
       lastInitConfig: { larkAppId: 'cli_fixture', bytedcliContainment: { hostReadOnlyMcpTools: tools }, protectedMcpPolicy }, config: { session: { dataDir } },
       workerSessionEventScope: scope, isCurrentReadOnlyMcpExecution, readSessionMcpRuntimeManifest, assertHostRestrictedMcpRuntime,
-      approvedReadOnlyTools, loadBotConfigs, resolveEffectivePluginIds, readGlobalConfig, currentGatewayTrustedTurnIdentity: () => identity,
+      approvedReadOnlyTools, loadBotConfigs, resolveEffectivePluginIds, readGlobalConfig, currentGatewayTrustedTurnIdentity: () => identity, refreshGatewayInternalTaskIdentity: async () => identity,
       deliverPluginResultThroughHost: () => {}, log: () => {}, writeMcpGatewayLaunchRecord: () => {},
       startSessionMcpGatewayHost: async (opts: any) => { captured = opts; return { socketPath: 'fixture' }; },
     })('mixed');
@@ -186,7 +186,7 @@ describe('restricted mixed MCP connections', () => {
     const run = loadWorkerFunction<any>('currentGatewayTrustedTurnIdentity', {
       activeTurnAuthority: { identity: () => identity }, workerSessionEventScope: scope, currentBotmuxTurnId: identity.turnId,
       localProtectedMcpContainmentActiveCapabilityIds: ['fixture.actor-write.v1'], currentBotmuxLinkRefMode: undefined,
-      lastInitConfig: { bytedcliContainment: {} }, isCurrentReadOnlyMcpExecution,
+      lastInitConfig: { bytedcliContainment: {} }, isCurrentReadOnlyMcpExecution, workerHasInternalTaskExecution: () => false, currentInternalTaskAuthority: undefined,
     });
     expect(run().protectedMcpContainmentActiveCapabilityIds).toEqual([]);
   });

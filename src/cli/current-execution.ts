@@ -1,3 +1,4 @@
+import { isInternalTaskAuthorityContext } from '../services/internal-task-authority.js';
 import { isWebhookCredentialTurn } from '../core/workflow-event-turn.js';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
 import { isBytedcliIdentityRegion, type BytedcliIdentityRegion } from '../platform/bytedcli-grant-regions.js';
@@ -300,4 +301,58 @@ export async function resolveCurrentExecutionIdentity(options: {
     throw new CurrentExecutionIdentityError('current_execution_unverified', 'response_mismatch');
   }
   return body;
+}
+
+/** Separate opt-in endpoint: old execution-document parsers reject unknown fields.
+ * The daemon resolves the socket peer's current worker, never an actor in body. */
+export const CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA = 'botmux.current-internal-task-authority.v1' as const;
+export const CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE = '/api/current-internal-task-authority';
+export type CurrentInternalTaskAuthorityDocument = {
+  schema: typeof CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA;
+  larkAppId: string; sessionId: string; turnId: string; workerGeneration: number;
+} & ({ status: 'ordinary' } | { status: 'internal'; authority: import('../services/internal-task-authority.js').InternalTaskAuthorityContext });
+export function isCurrentInternalTaskAuthorityDocument(value: unknown): value is CurrentInternalTaskAuthorityDocument {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const d = value as Record<string, unknown>;
+  if (d.schema !== CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA || !identifier(d.larkAppId) || !identifier(d.sessionId)
+    || !identifier(d.turnId) || !positive(d.workerGeneration)) return false;
+  if (d.status === 'ordinary') return Object.keys(d).every(key => ['schema', 'status', 'larkAppId', 'sessionId', 'turnId', 'workerGeneration'].includes(key));
+  if (d.status !== 'internal' || !isInternalTaskAuthorityContext(d.authority)
+    || !Object.keys(d).every(key => ['schema', 'status', 'larkAppId', 'sessionId', 'turnId', 'workerGeneration', 'authority'].includes(key))) return false;
+  return d.authority.status === 'blocked' || (d.authority.executor.appId === d.larkAppId
+    && d.authority.executor.sessionId === d.sessionId && d.authority.executor.turnId === d.turnId
+    && d.authority.executor.workerGeneration === d.workerGeneration);
+}
+export async function resolveCurrentInternalTaskAuthority(options: {
+  ipcPort: number; sessionId: string; larkAppId: string; fetchImpl?: typeof fetch;
+}): Promise<CurrentInternalTaskAuthorityDocument> {
+  if (!Number.isSafeInteger(options.ipcPort) || options.ipcPort <= 0 || options.ipcPort > 65535
+    || !identifier(options.sessionId) || !identifier(options.larkAppId)) throw new Error('internal_task_execution_unverified');
+  const response = await (options.fetchImpl ?? loopbackFetchImpl)(`http://127.0.0.1:${options.ipcPort}${CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: options.sessionId }),
+    redirect: 'error', signal: AbortSignal.timeout(5000),
+  });
+  const body: unknown = await response.json();
+  if (!response.ok || !isCurrentInternalTaskAuthorityDocument(body) || body.sessionId !== options.sessionId || body.larkAppId !== options.larkAppId) {
+    throw new Error('internal_task_execution_unverified');
+  }
+  // Blocked is intentionally preserved, not collapsed into ordinary or a retry
+  // against another identity provider. Only the trusted host may say ordinary.
+  return body;
+}
+
+/** Separate opt-in CLI contract consumed by identity adapters. Failed proofs are
+ * machine-readable denials, never a request to try a different default actor. */
+export async function cmdCurrentInternalExecution(args: string[], context: () => { ipcPort: number; sessionId: string; larkAppId: string },
+  options: { fetchImpl?: typeof fetch; write?: (text: string) => void } = {}): Promise<number> {
+  const write = options.write ?? (text => { process.stdout.write(text); });
+  try {
+    if (args.length !== 2 || args[0] !== 'internal' || args[1] !== '--json') throw new Error('invalid_internal_execution_args');
+    const document = await resolveCurrentInternalTaskAuthority({ ...context(), fetchImpl: options.fetchImpl });
+    write(`${JSON.stringify(document)}\n`);
+    return document.status === 'internal' && document.authority.status === 'blocked' ? 2 : 0;
+  } catch {
+    write(`${JSON.stringify({ schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', error: 'internal_task_execution_unverified' })}\n`);
+    return 2;
+  }
 }

@@ -1,3 +1,6 @@
+import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
+import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
+import { InternalParentWaitStore } from './internal-parent-wait.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './hosted-turn-provenance.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import {
@@ -1297,6 +1300,7 @@ export function scheduleClaudeAdvisorNoteRefresh(ds: DaemonSession): void {
  *  compaction, and only sessions botmux owns. */
 export function sessionSupportsIdleAutoCompact(ds: DaemonSession): boolean {
   try {
+    if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
     return supportsIdleAutoCompact({
       cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId,
       backendType: ds.initConfig?.backendType ?? ds.session.backendType,
@@ -1312,6 +1316,7 @@ export function sessionSupportsIdleAutoCompact(ds: DaemonSession): boolean {
  *  Kimi Code on a local PTY / tmux / hc backend, in a session botmux owns. */
 export function sessionSupportsKimiCacheExpiryAutoCompact(ds: DaemonSession): boolean {
   try {
+    if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
     return supportsKimiCacheExpiryAutoCompact({
       cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId,
       backendType: ds.initConfig?.backendType ?? ds.session.backendType,
@@ -12588,7 +12593,7 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
  */
 /** 与应用绑定一起随每次 CLI respawn 更新，查不到时保留旧快照。 */
 export function latestTriggerUserAuthForRespawn(ds: DaemonSession): import('../services/trigger-user-auth.js').TriggerUserAuthConfig | null | undefined {
-  try { return getBot(ds.larkAppId).config.triggerUserAuth ?? null; }
+  try { return internalTaskWorkerBotConfig(ds, getBot(ds.larkAppId).config).triggerUserAuth ?? null; }
   catch { return undefined; }
 }
 
@@ -20399,11 +20404,15 @@ export function sendWorkerSessionInput(
  *  transfer buffer: a keep-alive is only worth sending to the CLI that holds
  *  the warm cache right now, never replayed into a replacement worker. */
 export function sendPromptCacheKeepalive(ds: DaemonSession, text: string): boolean {
+  if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
   const worker = ds.worker;
   if (!worker || worker.killed || transferInputGates.has(ds)) return false;
   const message: DaemonToWorker = { type: 'prompt_cache_keepalive', text };
   try {
-    return afterWorkerIpcBootstrap(worker, () => worker.send(message));
+    return afterWorkerIpcBootstrap(worker, () => {
+      if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
+      return worker.send(message);
+    });
   } catch {
     return false;
   }
@@ -26765,6 +26774,25 @@ function pinSessionTempRoot(ds: DaemonSession, preserveMissingPin = false): stri
   return pinned;
 }
 
+/** Shared by initial fork and backend reattach. Neither a missing serialized
+ * marker nor a new worker generation can turn accepted internal work ordinary. */
+export function internalTaskWorkerBotConfig<T extends { triggerUserAuth?: import('../services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean }>(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'>, cfg: T): T {
+  if (!internalTaskWorkerInitFlags(ds).internalTaskExecution) return cfg;
+  const marker = (ds.session as unknown as { internalTask?: { authorityMode?: string } }).internalTask;
+  if (marker?.authorityMode === 'independent') return cfg;
+  // Unknown/missing internal proofs still install the managed wrappers so their
+  // host checks deny; native machine credentials are never a fallback.
+  return { ...cfg, larkToolBinding: true, triggerUserAuth: { ...cfg.triggerUserAuth,
+    enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
+}
+
+export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {
+  return Object.hasOwn(ds.session, 'internalTask')
+    || hasInternalTaskWorkerSession(config.session.dataDir, ds.larkAppId, ds.session.sessionId)
+    ? { internalTaskExecution: true } : {};
+}
+
 function forkWorkerPrepared(
   ds: DaemonSession,
   promptInput: string | CliTurnPayload,
@@ -26773,6 +26801,11 @@ function forkWorkerPrepared(
   protectedHttpEgressPolicy?: ProtectedHttpEgressWorkerPolicy,
   preparedBot?: ReturnType<typeof getBot>,
 ): boolean {
+  // Internal cancellation revokes delayed/DNS-prepared starts, not only a live PID.
+  if (Object.hasOwn(ds.session, 'internalTask')
+    && (ds.session.status !== 'active' || findActiveBySessionId(ds.session.sessionId) !== ds)) {
+    opts.onAdmission?.('rejected'); return false;
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -27060,7 +27093,7 @@ function forkWorkerPrepared(
 
   const cb = requireCallbacks();
   const bot = preparedBot ?? getBot(ds.larkAppId);
-  const botCfg = bot.config;
+  const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
   const launchChoice = resolveSessionLaunchModelChoice(ds, botCfg);
   if (launchChoice.blocked && !opts.reattachLiveBackend && !isSharedAdoptSession(ds)) {
     const blockedTurnId = fallbackTurnId(ds, initTurnId);
@@ -28173,6 +28206,7 @@ function forkWorkerPrepared(
   const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
   initMsg = {
     type: 'init',
+    ...internalTaskWorkerInitFlags(ds),
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
@@ -29149,6 +29183,8 @@ function setupWorkerHandlers(
   const cliAutoTitlePoller = createCliAutoTitlePoller({
     isEligible: () => {
       if (!ownsLifecycleMutation() || isRemoteBackendSession(ds) || hasManualSessionTitle(ds.session)) return false;
+      if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return false;
+      if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
       try {
         const liveBotCfg = getBot(ds.larkAppId).config;
         return liveBotCfg.streamingCardAutoTitle === true
@@ -29325,6 +29361,7 @@ function setupWorkerHandlers(
   /** Auxiliary worker UI is never an authorized output channel for a dedicated
    * VC receiver. Dashboard/audit state is still updated before these guards. */
   const managedAuxUiSuppressed = (turnId?: string, dispatchAttempt?: number): boolean => {
+    if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
     if (isSilentMessageListenerSession(ds.session)) return true;
     // No-transport session (apiOnly bot or HTTP virtual chat): there is no real
@@ -37429,13 +37466,22 @@ function setupWorkerHandlers(
           );
           break;
         }
+        // Host-owned durable park evidence, never a worker-supplied JSON flag.
+        // A stale generation cannot hide another executor's missing delivery.
+        const internalWait = new InternalParentWaitStore(config.session.dataDir).read({
+          larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+        });
+        const internalDelegatedWait = !!internalWait && !['aborted', 'delivered'].includes(internalWait.phase)
+          && internalWait.execution.workerGeneration === workerGeneration;
+        const internalChildExecution = !!internalTaskWorkerInitFlags(ds).internalTaskExecution;
+        const internalSuppressedTerminal = internalDelegatedWait || internalChildExecution;
         // A Claude turn that ended on an API safety refusal (after Claude Code's
         // own retry). If the bot's chain takes it (opt-in `refusal`, same CLI,
         // once per turn), hold the whole terminal untouched — no card, recovery
         // or outcome — until the switch is decided; the switch then replays it
         // through this same handler. Only Lark turns: an HTTP / async / duty
         // caller needs its failure at once.
-        if (refusalReplay === undefined && msg.status === 'failed' && msg.safetyRefusal === true
+        if (!internalSuppressedTerminal && refusalReplay === undefined && msg.status === 'failed' && msg.safetyRefusal === true
           && !msg.continuationFailure
           && sessionCliId(ds, botCfg) === 'claude-code' && !ds.session.vcMeetingReceiver
           && ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
@@ -37474,7 +37520,7 @@ function setupWorkerHandlers(
           && ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== msg.turnId;
         releaseRawInputFenceOnTerminal(ds, msg.turnId);
         if (effectiveCliId === 'codex' || effectiveCliId === 'antigravity') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
-        cliAutoTitlePoller.trigger();
+        if (!internalSuppressedTerminal) cliAutoTitlePoller.trigger();
         const isPrivateReplySession = privateReplyEnabled(ds.session);
         const turnHasCrossChatOrigin = (turnId: string): boolean =>
           !!(ds.session.turnReplyContexts?.[turnId]?.crossChatOrigin
@@ -37561,7 +37607,7 @@ function setupWorkerHandlers(
         }
         // The「本轮回顾」panel goes on the turn's last card once it settles —
         // and only if the CLI recaps the turn (core/turn-recap-state.ts).
-        const recapWanted = msg.status === 'completed' && turnRecapIo.enabled(ds);
+        const recapWanted = !internalSuppressedTerminal && msg.status === 'completed' && turnRecapIo.enabled(ds);
         const frozenSink = journal?.sink(msg.sessionId, msg.turnId);
         const requiresReply = frozenSink?.kind === 'im' && frozenSink.answerRequired === true;
         const ownAnswered = () => requiresReply
@@ -37576,7 +37622,7 @@ function setupWorkerHandlers(
           return isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(absorbedHost.hostTurnId))
             || absorbedSettledInHostLedger();
         };
-        let emptyRequiredReply = requiresReply && msg.status === 'completed'
+        let emptyRequiredReply = !internalSuppressedTerminal && requiresReply && msg.status === 'completed'
           && (msg.outputDisposition === 'nothing_to_send' || msg.outputDisposition === 'empty_answer');
         let recovery: ImRecoveryOutcome | undefined;
         let verifyRecoveryWrite: (() => void) | undefined;
@@ -37787,14 +37833,14 @@ function setupWorkerHandlers(
           recordTombstone: true,
         });
         // Read before the code below settles the auto-compact and HTTP-wait markers.
-        const outcomeExcluded = isTurnOutcomeExcluded(ds, msg.turnId);
+        const outcomeExcluded = internalSuppressedTerminal || isTurnOutcomeExcluded(ds, msg.turnId);
         // Excluded rounds deliberately keep the previous visible turn result.
         // Once such a round ends, close only its own activity window. The helper
         // reads the turn's exact ledger timestamp, never the session-global
         // lastMessageAt, so a newer human round stays pending even when its
         // activity was published before currentTurnId changed.
         if (outcomeExcluded) holdLastTurnThroughExcludedTerminal(ds, msg.turnId);
-        observeTurnResultTerminal(ds, msg, workerGeneration);
+        if (!internalSuppressedTerminal) observeTurnResultTerminal(ds, msg, workerGeneration);
         const clearedAutoCompactPendingCard = ds.streamCardPendingTurnId === msg.turnId;
         if (settleAutoCompactSafeComposerRefusal(ds, msg)) {
           if (clearedAutoCompactPendingCard) {
@@ -37868,6 +37914,20 @@ function setupWorkerHandlers(
                 policyCapability: terminalOrigin.policyCapability,
               }
             : undefined;
+        }
+        if (internalSuppressedTerminal) {
+          // All exact-turn capacity/input/auth cleanup above still runs. The
+          // original IM delivery is pending in InternalParentWaitStore, so do
+          // not manufacture a final, failure card, recovery turn or recap.
+          callbacks?.onCodexCapacitySettle?.(ds, 'internal_parent_wait', msg.turnId);
+          await cb.onTurnTerminal?.(ds, msg, { workerGeneration, deliveryStatus: 'pending' });
+          await retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true },
+            (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }), ownsTerminalLifecycle);
+          ds.cotForced = undefined;
+          ds.lastThinkingUpdate = undefined;
+          ds.pendingFailedTurnRewinds?.delete(msg.turnId);
+          logger.info(`[${t}] Preserved internal parent delivery obligation at exact terminal ${msg.turnId.substring(0, 16)}`);
+          break;
         }
         // Settle this turn's native CoT message, if one is live. Cosmetic and
         // self-catching — must never delay or fail the terminal path
@@ -42321,6 +42381,12 @@ function deliverFinalOutput(
   frozenScheduledTurnId?: string,
   frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
 ): void {
+  if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
+    try { recordInternalWorkerOutputException(config.session.dataDir, ds.larkAppId, ds.session, msg.turnId, 'internal_unstructured_final', msg.content); }
+    catch (error) { logger.warn(`[internal-task] final retained pending recovery: ${String(error)}`); }
+    onComplete?.(false);
+    return;
+  }
   const scheduledTurn = msg.turnId.startsWith('schedule:') || msg.turnId.startsWith('scheduled-')
     ? msg.turnId
     : undefined;
@@ -43969,7 +44035,7 @@ function forkAdoptWorkerUnmetered(
   if (!adopted) throw new Error('forkAdoptWorker called without adoptedFrom');
 
   const bot = getBot(ds.larkAppId);
-  const botCfg = bot.config;
+  const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
   const agentCfg = sessionAgentConfig(ds, botCfg, { allowTraexCatalogEmptyReattach: true });
   const globalConfig = readGlobalConfig();
   const effectivePluginIds = resolveEffectivePluginIds(botCfg, globalConfig);
@@ -44199,6 +44265,7 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg = {
     type: 'init',
+    ...internalTaskWorkerInitFlags(ds),
     sessionTmpRoot: pinSessionTempRoot(ds, true),
     sessionId: ds.session.sessionId,
     chatId: ds.chatId,

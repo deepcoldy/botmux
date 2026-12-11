@@ -1,4 +1,14 @@
+import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
+import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
+import { assertInternalWorkerImAllowed } from '../services/internal-task-output-policy.js';
+import { registerInternalTaskBlock } from '../services/internal-task-blocked-runtime.js';
+import { resolveInternalToolIdentity, internalToolCredentialPolicy } from './internal-task-tool-identity.js';
+import { internalParentControlContinuation } from '../services/internal-parent-execution-authority.js';
+import { INTERNAL_TASK_REPORT_ROUTE, validateInternalWorkerReport } from '../services/internal-task-worker-runtime.js';
+import { readProcessStartIdentity } from '../utils/process-identity.js';
+import { attestInternalTaskWorkerExecution, internalTaskExecutionPrincipal, INTERNAL_TASK_AUTHORITY_SCHEMA, isInternalTaskAuthorityContext, type InternalTaskAuthorityContext, type InternalTaskExecutor } from '../services/internal-task-authority.js';
 import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-template-selector.js';
+import { INTERNAL_TASK_CONTROL_ROUTE, type InternalTaskCaller } from './internal-task-control.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
@@ -260,6 +270,8 @@ import {
 } from '../cli/current-actor.js';
 import {
   CURRENT_EXECUTION_ROUTE,
+  CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE,
+  CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA,
   CURRENT_EXECUTION_GIT_WEBHOOK_FIELD,
   CURRENT_EXECUTION_CLI_FIELD,
   CURRENT_EXECUTION_ORIGIN_FIELD,
@@ -1713,6 +1725,9 @@ function routeIsNativeGatewayExclusive(pathname: string): boolean {
 }
 
 export function routeHasNarrowUntrustedAuth(method: string, pathname: string): boolean {
+  // Independent internal execution path: exact live process/turn attestation in
+  // the handler, not legacy assign/admin authority and never a bare loopback grant.
+  if (method === 'POST' && (pathname === INTERNAL_TASK_CONTROL_ROUTE || pathname === INTERNAL_TASK_REPORT_ROUTE || pathname === INTERNAL_TASK_BLOCK_ROUTE)) return true;
   // Dispatch-launch daemon traffic carries its own full-envelope HMAC bound to
   // the target app, bound port, boot instance, method, path and exact body.
   // Let those handlers authenticate it instead of requiring the unrelated
@@ -1808,6 +1823,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // capability because those are writable by an unconfined same-UID Agent.
   if (method === 'POST' && pathname === CURRENT_ACTOR_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_EXECUTION_ROUTE) return true;
+  if (method === 'POST' && pathname === CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE) return true;
   if (method === 'POST' && pathname === BYTEDCLI_EXEC_ROUTE) return true;
   // Same lineage proof as current-execution; the reply carries identity env
   // CONTENT, so it is admitted only through this exact route.
@@ -2155,6 +2171,97 @@ ipcRoute('POST', MANAGED_ORIGIN_ATTEST_ROUTE, async (req, res) => {
 });
 
 const requestBytedcliBrokers = new WeakMap<IncomingMessage, BytedcliBroker>();
+type InternalTaskControlHandler = (caller: InternalTaskCaller, command: unknown, session: DaemonSession, continuation?: { parentTaskId: string; planRevision: number }) => unknown | Promise<unknown>;
+const internalTaskControlHandlers = new Map<string, InternalTaskControlHandler>();
+export function setInternalTaskControlHandler(appId: string, handler: InternalTaskControlHandler): void { internalTaskControlHandlers.set(appId, handler); }
+type InternalTaskReportHandler = (session: DaemonSession, report: unknown) => unknown | Promise<unknown>;
+const internalTaskReportHandlers = new Map<string, InternalTaskReportHandler>();
+export function setInternalTaskReportHandler(appId: string, handler: InternalTaskReportHandler | undefined): void { if (handler) internalTaskReportHandlers.set(appId, handler); else internalTaskReportHandlers.delete(appId); }
+ipcRoute('POST', INTERNAL_TASK_BLOCK_ROUTE, async(req,res)=>{
+ let body:unknown,raw:Buffer;
+ try{const read=await readBoundedJsonBodyWithRaw(req,16_384,1000);body=read.body;raw=read.raw;}catch{return jsonRes(res,400,{ok:false,error:'invalid_internal_block'});}
+ if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>!['sessionId','command'].includes(k)))return jsonRes(res,400,{ok:false,error:'invalid_internal_block'});
+ const {sessionId,command}=body as {sessionId?:unknown;command?:unknown};
+ if(typeof sessionId!=='string'||!sessionId||sessionId.length>256||!command||typeof command!=='object'||Array.isArray(command))return jsonRes(res,400,{ok:false,error:'invalid_internal_block'});
+ const c=command as Record<string,unknown>;
+ try{if(c.action==='begin'||c.action==='probe'){if(Object.keys(c).some(k=>!['action','request'].includes(k)))throw new Error();validateInternalTaskBlockRequest(c.request);}
+ else if(c.action!=='check'||typeof c.id!=='string'||!/^[a-f0-9]{64}$/.test(c.id)||Object.keys(c).some(k=>!['action','id'].includes(k)))throw new Error();}
+ catch{return jsonRes(res,400,{ok:false,error:'invalid_internal_block'});}
+ const peer=await resolveProtectedExecutionPeer(req,raw,sessionId,'internal-task-block',findActiveBySessionId);
+ if(!peer.ok||peer.current?.()===false)return jsonRes(res,403,{ok:false,error:'internal_worker_unverified'});
+ const proof=attestCurrentExecutionLoopbackPeer({sessionId,peer:peer.peer,findSession:findActiveBySessionId});
+ if(!proof||!proof.ds.workerGeneration)return jsonRes(res,403,{ok:false,error:'internal_worker_unverified'});
+ try{const result=await handleInternalTaskBlock({appId:proof.ds.larkAppId,sessionId,turnId:proof.turnId,workerGeneration:proof.ds.workerGeneration},command as InternalTaskBlockCommand);
+  if(peer.current?.()===false)return jsonRes(res,403,{ok:false,error:'internal_worker_changed'});
+  return jsonRes(res,200,{ok:true,...result});}
+ catch(error){return jsonRes(res,409,{ok:false,error:error instanceof Error?error.message:'internal_block_failed'});}
+});
+ipcRoute('POST', INTERNAL_TASK_REPORT_ROUTE, async (req, res) => {
+  let body: unknown, rawBody: Buffer;
+  try { const parsed = await readBoundedJsonBodyWithRaw(req, 512 * 1024, 3000); body = parsed.body; rawBody = parsed.raw; }
+  catch { return jsonRes(res, 400, {ok:false,error:'invalid_internal_report'}); }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !['sessionId','report'].includes(k))) return jsonRes(res,400,{ok:false,error:'invalid_internal_report'});
+  const {sessionId,report} = body as {sessionId?:unknown;report?:unknown};
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res,400,{ok:false,error:'invalid_internal_report'});
+  const peer = await resolveProtectedExecutionPeer(req,rawBody,sessionId,'internal-task-report',findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res,403,{ok:false,error:'internal_worker_unverified'});
+  const proof = attestCurrentExecutionLoopbackPeer({sessionId,peer:peer.peer,findSession:findActiveBySessionId});
+  if (!proof || !sessionStore.hasInternalTaskSessionBinding(proof.ds.session)) return jsonRes(res,403,{ok:false,error:'internal_worker_unverified'});
+  const handler = internalTaskReportHandlers.get(proof.ds.larkAppId);
+  if (!handler) return jsonRes(res,503,{ok:false,error:'internal_worker_unconfigured'});
+  try { validateInternalWorkerReport(report); const result = await handler(proof.ds,report); return jsonRes(res,200,{ok:true,result}); }
+  catch(error) { return jsonRes(res,409,{ok:false,error:error instanceof Error ? error.message : 'internal_report_failed'}); }
+});
+ipcRoute('POST', INTERNAL_TASK_CONTROL_ROUTE, async (req, res) => {
+  let body: unknown, rawBody: Buffer;
+  try { const parsed = await readBoundedJsonBodyWithRaw(req, 512 * 1024, 3000); body = parsed.body; rawBody = parsed.raw; }
+  catch (error) {
+    if (error instanceof IpcBodyTooLargeError || error instanceof IpcBodyTimeoutError) closeUntrustedRequestAfterResponse(req, res);
+    return jsonRes(res, error instanceof IpcBodyTooLargeError ? 413 : 400, { ok: false, error: 'invalid_internal_request' });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !['sessionId', 'command'].includes(k))) return jsonRes(res, 400, { ok: false, error: 'invalid_internal_request' });
+  const { sessionId, command } = body as { sessionId?: unknown; command?: unknown };
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res, 400, { ok: false, error: 'invalid_internal_request' });
+  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'internal-task-control', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, { ok: false, error: 'internal_caller_unverified' });
+  const proof = attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+  if (proof?.turnId.startsWith('trg_runas_internal_')) {
+    if (!Number.isSafeInteger(proof.ds.workerGeneration) || !proof.ds.workerGeneration || proof.ds.workerGeneration < 1) return jsonRes(res, 403, { ok: false, error: 'internal_parent_authority_unverified' });
+    const executor = { appId: proof.ds.larkAppId, sessionId, turnId: proof.turnId, workerGeneration: proof.ds.workerGeneration };
+    const authority = resolveRegisteredInternalTaskAuthority(executor);
+    const continuation = internalParentControlContinuation(authority, executor, command);
+    if (!continuation) return jsonRes(res, 403, { ok: false, error: 'internal_parent_authority_unverified' });
+    const handler = internalTaskControlHandlers.get(proof.ds.larkAppId);
+    if (!handler) return jsonRes(res, 503, { ok: false, error: 'internal_tasks_not_configured' });
+    try {
+      const result = await handler(continuation.caller, command, proof.ds,
+        { parentTaskId: continuation.parentTaskId, planRevision: continuation.planRevision });
+      return jsonRes(res, 200, { ok: true, result });
+    } catch (error) { return jsonRes(res, 409, { ok: false, error: error instanceof Error ? error.message : 'internal_task_failed' }); }
+  }
+  const caller = proof?.ds.managedTurnOrigin?.trustedCaller;
+  if (!proof || caller?.senderType !== 'user' || caller.source !== undefined || !caller.requestUserOpenId
+    || caller.requestUserOpenId !== proof.callerOpenId || (caller.requestLarkAppId && caller.requestLarkAppId !== proof.ds.larkAppId)
+    || proof.ds.managedTurnOrigin?.provenanceIncomplete) return jsonRes(res, 403, { ok: false, error: 'internal_caller_unverified' });
+  const internalTaskControlHandler = internalTaskControlHandlers.get(proof.ds.larkAppId);
+  if (!internalTaskControlHandler) return jsonRes(res, 503, { ok: false, error: 'internal_tasks_not_configured' });
+  const reply = proof.ds.session.turnReplyContexts?.[proof.turnId];
+  if (!reply?.sourceMessageId || !reply.target) return jsonRes(res, 409, { ok: false, error: 'internal_origin_delivery_unverified' });
+  try {
+    const result = await internalTaskControlHandler({ appId: proof.ds.larkAppId, sessionId, turnId: proof.turnId,
+      userOpenId: caller.requestUserOpenId,
+      ...(caller.requestUserUnionId ? { userUnionId: caller.requestUserUnionId } : {}),
+      ...(caller.verifiedEmail ? { verifiedEmail: caller.verifiedEmail } : {}), chatId: reply.crossChatOrigin?.followedChatId ?? proof.ds.chatId,
+      rootId: reply.target.mode === 'plain' ? reply.target.chatId : reply.target.rootMessageId,
+      replyMode: reply.target.mode, messageId: reply.sourceMessageId,
+      ...(proof.ds.lastCliInputTurnId === proof.turnId && proof.ds.lastCliInput ? { requestContext: proof.ds.lastCliInput }
+        : proof.ds.session.lastCliInputTurnId === proof.turnId && proof.ds.session.lastCliInput ? { requestContext: proof.ds.session.lastCliInput } : {}),
+    }, command, proof.ds);
+    return jsonRes(res, 200, { ok: true, result });
+  } catch (error) {
+    return jsonRes(res, 409, { ok: false, error: error instanceof Error ? error.message : 'internal_task_failed' });
+  }
+});
 ipcRoute('POST', BYTEDCLI_EXEC_ROUTE, (req, res) => requestBytedcliBrokers.get(req)!.handle(req, res));
 
 /** Sticky host session fence: disabling the live policy cannot reopen a
@@ -2177,6 +2284,51 @@ function strictBytecloudExportRefused(sessionId: string, appId?: string): boolea
 
 // Like current-actor, even a host-signed request must prove the live socket peer.
 // This route does not resolve a human identity or grant an action permission.
+const internalTaskAuthorityResolvers = new Map<string, (executor: InternalTaskExecutor) => InternalTaskAuthorityContext | undefined>();
+/** Undefined from a configured HOST resolver means positively ordinary execution.
+ * Missing registration is blocked, never interpreted as an ordinary task. */
+export function setInternalTaskAuthorityResolver(appId: string, resolver: ((executor: InternalTaskExecutor) => InternalTaskAuthorityContext | undefined) | undefined): void {
+  if (resolver) internalTaskAuthorityResolvers.set(appId, resolver); else internalTaskAuthorityResolvers.delete(appId);
+}
+export function resolveRegisteredInternalTaskAuthority(executor: InternalTaskExecutor): InternalTaskAuthorityContext | undefined {
+  const resolver = internalTaskAuthorityResolvers.get(executor.appId);
+  if (!resolver) return { schema: INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', reason: 'not_issued' };
+  try {
+    const context = resolver(executor);
+    if (context === undefined) return undefined;
+    return isInternalTaskAuthorityContext(context) ? context : { schema: INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', reason: 'invalid_binding' };
+  } catch { return { schema: INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', reason: 'binding_unavailable' }; }
+}
+ipcRoute('POST', CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE, async (req, res) => {
+  const blocked = { schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', error: 'internal_task_execution_unverified' };
+  let body: unknown, rawBody: Buffer;
+  try { const parsed = await readBoundedJsonBodyWithRaw(req, 1024, 1000); body = parsed.body; rawBody = parsed.raw; }
+  catch (error) {
+    if (error instanceof IpcBodyTooLargeError || error instanceof IpcBodyTimeoutError) closeUntrustedRequestAfterResponse(req, res);
+    return jsonRes(res, error instanceof IpcBodyTooLargeError ? 413 : 400, blocked);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'sessionId')) return jsonRes(res, 400, blocked);
+  const sessionId = (body as Record<string, unknown>).sessionId;
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res, 400, blocked);
+  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-internal-task-authority', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, blocked);
+  const resolveExecutor = () => {
+    const cli = resolveDaemonCurrentExecution({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+    return cli ? { appId: cli.larkAppId, sessionId, turnId: cli.turnId, workerGeneration: cli.workerGeneration }
+      : attestInternalTaskWorkerExecution({ sessionId, peer: peer.peer, findSession: findActiveBySessionId, readProcessStart: readProcessStartIdentity });
+  };
+  const executor = resolveExecutor();
+  if (!executor) return jsonRes(res, 403, blocked);
+  const authority = resolveRegisteredInternalTaskAuthority(executor);
+  // Resolve synchronously, then attest again: a stale callback cannot switch the
+  // live execution while its previous authority is being projected.
+  const latest = resolveExecutor();
+  if (peer.current?.() === false || !latest || latest.appId !== executor.appId || latest.turnId !== executor.turnId || latest.workerGeneration !== executor.workerGeneration) return jsonRes(res, 403, blocked);
+  return jsonRes(res, 200, { schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, larkAppId: executor.appId, sessionId,
+    turnId: executor.turnId, workerGeneration: executor.workerGeneration,
+    ...(authority ? { status: 'internal', authority } : { status: 'ordinary' }) });
+});
+
 ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
   const blocked = { schema: CURRENT_EXECUTION_SCHEMA, status: 'blocked', error: 'current_execution_unverified' };
   let body: unknown;
@@ -2390,6 +2542,28 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
   if (document) {
     const ds = findActiveBySessionId(sessionId);
     if (!ds) return jsonRes(res, 403, blocked('lineage_unproven'));
+    if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true || document.turnId.startsWith('trg_runas_internal_')) {
+      const executor = { appId: ds.larkAppId, sessionId, turnId: document.turnId, workerGeneration: document.workerGeneration };
+      const authority = resolveRegisteredInternalTaskAuthority(executor);
+      const current = () => {
+        const live = resolveDaemonCurrentExecution({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+        const proof = resolveRegisteredInternalTaskAuthority(executor);
+        return peer.current?.() !== false && live?.turnId === executor.turnId && live?.workerGeneration === executor.workerGeneration
+          && authority?.status === 'verified' && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
+      };
+      const internal = await resolveInternalToolIdentity({ authority, executor, tool, dataDir: config.session.dataDir,
+        sourceBot: appId => getBot(appId).config, isCurrent: current, requestedAs });
+      if (internal.kind === 'blocked') {
+        if (internal.reason.includes('authorization_required')) {
+          if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)
+            await registerInternalTaskBlock(executor, { kind: 'authentication', provider: tool });
+        }
+        return jsonRes(res, 403, blocked(internal.reason));
+      }
+      if (internal.kind === 'ready') return jsonRes(res, 200, { schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
+        sessionId, larkAppId: document.larkAppId, tool, identityTurnId: document.turnId, env: internal.env });
+      // Independent remote workers retain only their own ordinary credentials.
+    }
     // The caller is proven to be the current execution; only the session's
     // identity model keeps it from its identity. Say which half.
     const modelRefusal = identityModelRefusalReason(ds);
@@ -3316,6 +3490,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/durable-send', async (req, res, param
   if (!ds || ds.session.status === 'closed') {
     return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   }
+  try { assertInternalWorkerImAllowed(config.session.dataDir, ds.larkAppId, ds.session); }
+  catch { return jsonRes(res, 403, { ok: false, error: 'internal_worker_im_forbidden_use_internal_task_report' }); }
   if (!durableSessionSendHandler) {
     return jsonRes(res, 409, { ok: false, error: 'durable_primary_unavailable' });
   }
@@ -3596,6 +3772,8 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_REPLY_ROUTE}`, async (
     closeUntrustedRequestAfterResponse(req, res);
     return reply(403, { ok: false, error: 'origin_unproven' });
   }
+  try { assertInternalWorkerImAllowed(config.session.dataDir, ds.larkAppId, ds.session); }
+  catch { drainRequest(req); return reply(403, { ok: false, error: 'internal_worker_im_forbidden_use_internal_task_report' }); }
   const initialTurnId = ds.managedTurnOrigin?.turnId;
   if (!initialTurnId) {
     if (trustedHost) drainRequest(req);
@@ -6143,6 +6321,34 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = getBot(targetLarkAppId!).config; }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
+  if (ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
+    || ds.managedTurnOrigin?.turnId?.startsWith('trg_runas_internal_'))) {
+    const live = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : undefined;
+    if (!live) return jsonRes(res, 403, { ok: false, error: 'internal_identity_unverified' });
+    const executor = { appId: ds.larkAppId, sessionId: params.sessionId, turnId: live.turnId, workerGeneration: live.workerGeneration };
+    const authority = resolveRegisteredInternalTaskAuthority(executor);
+    if (!authority || authority.status === 'blocked') return jsonRes(res, 403, { ok: false, error: 'internal_identity_unverified' });
+    if (authority.status === 'verified' && body.mode === 'user' && body.policyOnly !== true) {
+      if (body.machineCredential || body.documentRequest) return jsonRes(res, 403, { ok: false, error: 'internal_machine_identity_forbidden' });
+      const current = () => {
+        const currentExecution = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : undefined;
+        const proof = resolveRegisteredInternalTaskAuthority(executor);
+        return currentExecution?.turnId === executor.turnId && currentExecution.workerGeneration === executor.workerGeneration
+          && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
+      };
+      const internal = await resolveInternalToolIdentity({ authority, executor, tool: 'lark-cli', dataDir: config.session.dataDir,
+        sourceBot: appId => getBot(appId).config, isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
+      if (internal.kind !== 'ready' || !internal.lark) {
+        if (internal.kind === 'blocked' && (internal.reason.includes('authorization_required'))) {
+          if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)
+            await registerInternalTaskBlock(executor, { kind: 'authentication', provider: 'lark-cli' });
+        }
+        return jsonRes(res, 403, { ok: false, error: internal.kind === 'blocked' ? internal.reason : 'internal_identity_unverified' });
+      }
+      return jsonRes(res, 200, { ok: true, mode: 'user', appId: internal.lark.appId, credentialType: 'user_access_token',
+        credential: internal.lark.credential, ...(internal.lark.issuer ? { issuer: internal.lark.issuer } : {}) });
+    }
+  }
   // Document delivery is a separate, attested host operation. No caller argv,
   // target person or post-create object id is accepted as creation evidence.
   const documentPolicyEnabled = larkBotDocumentDeliveryEnabled(bot);
@@ -6796,13 +7002,14 @@ function trackSessionAuthorization(
  * privately and answers with a message that does not carry it.
  */
 async function handleProviderAuthRequest(
-  res: ServerResponse, ds: DaemonSession, sessionId: string, provider: unknown, tenant: unknown, unattended?: unknown, as?: unknown,
+  res: ServerResponse, ds: DaemonSession, sessionId: string, provider: unknown, tenant: unknown, unattended?: unknown, as?: unknown, internal?:{cfg:BotConfig;openId:string;current:()=>boolean},
 ): Promise<void> {
   if (!(AUTH_PROVIDERS.includes(provider as AuthProvider) || provider === 'lark-cli')
     || tenant !== undefined && (provider !== 'meego' || !MEEGO_TENANTS.includes(tenant as MeegoTenant))) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_auth_request' });
   }
-  const cfg = getBot(ds.larkAppId).config;
+  const cfg = internal?.cfg ?? getBot(ds.larkAppId).config;
+  if(internal&&!internal.current())return jsonRes(res,403,{ok:false,error:'current_actor_unverified'});
   const loc = localeForBot(ds.larkAppId);
   const refuse = (error: string, reason: string) => jsonRes(res, 409, {
     ok: false, status: 'refused', error,
@@ -6810,8 +7017,8 @@ async function handleProviderAuthRequest(
   });
   const origin = ds.managedTurnOrigin;
   const originCallerOpenId = origin?.callerOpenId;
-  const botActorOwner = as === undefined ? liveBotActorOwnerForOrigin(ds, origin) : undefined;
-  const callerOpenId = botActorOwner?.openId ?? originCallerOpenId;
+  const botActorOwner = !internal && as === undefined ? liveBotActorOwnerForOrigin(ds, origin) : undefined;
+  const callerOpenId = internal?.openId ?? botActorOwner?.openId ?? originCallerOpenId;
   if (!origin?.turnId || !callerOpenId || !isUsableOpenId(callerOpenId)) {
     return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
   }
@@ -6835,7 +7042,7 @@ async function handleProviderAuthRequest(
   const governed = governedSpeakers({
     policy: cfg.triggerUserAuth, tool: provider === 'lark-cli' ? 'lark-cli' : 'bytedcli', sessionDataDir: config.session.dataDir, sessionId, origin,
   });
-  const choice = chooseTurnSpeaker({ openId: callerOpenId, turnId }, governed, as);
+  const choice = internal ? (as===undefined||as===callerOpenId?{ok:true as const,speaker:{openId:callerOpenId,turnId}}:{ok:false as const}) : chooseTurnSpeaker({ openId: callerOpenId, turnId }, governed, as);
   if (!choice.ok) return jsonRes(res, 403, { ok: false, error: governed ? 'as_not_speaker' : 'as_unavailable' });
   const openId = choice.speaker?.openId ?? callerOpenId;
   if (!isUsableOpenId(openId)) return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
@@ -6889,8 +7096,9 @@ async function handleProviderAuthRequest(
   const generation = ds.workerGeneration;
   const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
   const dataDir = config.session.dataDir;
-  const currentPolicy = () => getBot(ds.larkAppId).config.triggerUserAuth;
+  const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
   const botActorOwnerExecutionStillCurrent = () => {
+    if(internal&&!internal.current())return false;
     if (!botActorOwner) return true;
     const live = ds.managedTurnOrigin;
     return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
@@ -6903,6 +7111,7 @@ async function handleProviderAuthRequest(
   };
   if (bound) {
     const executionStillCurrent = () => {
+      if(internal&&!internal.current())return false;
       const live = ds.managedTurnOrigin;
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
@@ -6977,7 +7186,7 @@ async function handleProviderAuthRequest(
       // The platform holds everything the person needs: take it up now so the retried command finds it.
       await retryTransientTurnIdentity({
         sessionDataDir: config.session.dataDir, sessionId, turnId: publishedTurnId, tool: provider as TriggerUserAuthTool,
-        force: true, currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
+        force: true, currentPolicy,
       });
       // The card endpoint reports authorization, while readiness also requires
       // a usable JWT in this turn, including if the recovery just published it.
@@ -7302,9 +7511,33 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         return denyCurrentActor(`execution_${diag.reason}`, diag.detail);
       }
     }
-    const cfg = getBot(ds.larkAppId).config;
+    const executor = {appId:ds.larkAppId,sessionId:params.sessionId,turnId:origin.turnId,workerGeneration:ds.workerGeneration!};
+    const internalAuthority = resolveRegisteredInternalTaskAuthority(executor);
+    const internalOrigin = internalAuthority && internalTaskExecutionPrincipal(internalAuthority,executor);
+    const classifiedInternal = sessionStore.hasInternalTaskSessionBinding(ds.session)||ds.initConfig?.internalTaskExecution===true||origin.turnId.startsWith('trg_runas_internal_');
+    if(classifiedInternal && internalAuthority?.status!=='verified'&&internalAuthority?.status!=='independent_remote')return denyCurrentActor('internal_authority_missing');
+    const internalCurrent=()=>{
+      const a=resolveRegisteredInternalTaskAuthority(executor);
+      return a?.status==='verified'&&internalAuthority?.status==='verified'&&a.authorityId===internalAuthority.authorityId
+        &&findActiveBySessionId(params.sessionId)===ds&&ds.managedTurnOrigin===origin&&ds.workerGeneration===executor.workerGeneration;
+    };
+    if(internalOrigin&&(sessionStore.hasInternalTaskSessionBinding(ds.session)||ds.initConfig?.internalTaskExecution===true)){
+      // Child authorization is a non-terminal block owned by the original
+      // parent. Never start a card for the child app/owner or select a speaker.
+      if(body.as!==undefined&&body.as!==internalOrigin.userOpenId)return denyCurrentActor('internal_actor_mismatch');
+      try{
+        const request={kind:'authentication' as const,provider:(body.provider??'lark-cli') as 'lark-cli',
+          ...(body.scopes!==undefined?{scopes:body.scopes as string[]}:{}),...(body.tenant!==undefined?{tenant:body.tenant as string}:{})};
+        validateInternalTaskBlockRequest(request);
+        const result=await handleInternalTaskBlock(executor,{action:action==='auth-request'?'begin':'probe',request});
+        return jsonRes(res,200,{ok:true,...result,requestId:result.id});
+      }catch{return denyCurrentActor('internal_authorization_checkpoint_unavailable');}
+    }
+    if(internalOrigin&&internalOrigin.appId!==ds.larkAppId)return denyCurrentActor('internal_parent_app_mismatch');
+    const sourceCfg=getBot(ds.larkAppId).config;
+    const cfg=internalOrigin?{...sourceCfg,triggerUserAuth:internalToolCredentialPolicy(sourceCfg,body.provider==='lark-cli'||body.provider===undefined?'lark-cli':'bytedcli')}:sourceCfg;
     if (action === 'auth-request' && 'provider' in body) {
-      return await handleProviderAuthRequest(res, ds, params.sessionId, body.provider, body.tenant, body.unattended, body.as);
+      return await handleProviderAuthRequest(res, ds, params.sessionId, body.provider, body.tenant, body.unattended, body.as,internalOrigin?{cfg,openId:internalOrigin.userOpenId,current:internalCurrent}:undefined);
     }
     // Only the daemon's verified, turn-bound dispatch can supply a delegated
     // human. The CLI still cannot choose a user or an application.
@@ -7315,12 +7548,12 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // authorization (core/lark-user-owner-fallback). Decided once per request;
     // requestingUser re-checks it against the live bot and the live turn.
     const fallbackTurnId = origin.identityTurnId ?? origin.turnId;
-    const initialBotActorOwner = body.as === undefined
+    const initialBotActorOwner = !internalOrigin && body.as === undefined
       && !getLarkToolDelegation(config.session.dataDir, params.sessionId, fallbackTurnId)
       ? liveBotActorOwnerForOrigin(ds, origin)
       : undefined;
     let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string; callerOpenId?: string } | undefined;
-    if (boundTool && body.as === undefined && !initialBotActorOwner
+    if (!internalOrigin && boundTool && body.as === undefined && !initialBotActorOwner
       && !getLarkToolDelegation(config.session.dataDir, params.sessionId, fallbackTurnId)) {
       const ownerOpenId = getOwnerOpenId(ds.larkAppId);
       const frozen = { turnId: fallbackTurnId, ...(origin.callerOpenId ? { callerOpenId: origin.callerOpenId } : {}) };
@@ -7343,6 +7576,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       && liveOrigin.callerOpenId === ownerFallback.callerOpenId
       && ownerFallbackStillHolds(ds, ownerFallback);
     const requestingUser = (): string | undefined => {
+      if(internalOrigin)return internalCurrent()&&(body.as===undefined||body.as===internalOrigin.userOpenId)?internalOrigin.userOpenId:undefined;
       const liveOrigin = ds.managedTurnOrigin;
       if (!liveOrigin?.turnId) return undefined;
       const liveIdentityTurnId = liveOrigin.identityTurnId ?? liveOrigin.turnId;
@@ -7367,7 +7601,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     };
     const identityTurnId = origin.identityTurnId ?? origin.turnId;
     const delegated = getLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId);
-    if (body.as !== undefined && !speakersOf(origin)) return jsonRes(res, 403, { ok: false, error: 'as_unavailable' });
+    if (!internalOrigin && body.as !== undefined && !speakersOf(origin)) return jsonRes(res, 403, { ok: false, error: 'as_unavailable' });
     const callerOpenId = requestingUser();
     if (!callerOpenId) return denyCurrentActor('caller_unavailable');
     // The owner's authorization for a turn nobody started: its entry always
@@ -7520,7 +7754,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     }
 
     const cached = delegated ? undefined : getIdentity(ds.larkAppId, callerOpenId);
-    const identity = delegated ? { type: 'user' as const, openId: callerOpenId }
+    const identity = delegated || internalOrigin ? { type: 'user' as const, openId: callerOpenId }
       : cached?.type === 'user' && ['sender', 'message_api', 'contact_api'].includes(cached.source)
       ? cached
       : await resolveVerifiedUserIdentity(ds.larkAppId, callerOpenId);
@@ -7529,7 +7763,8 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     }
 
     if (action === 'auth-check') {
-      const liveCfg = getBot(ds.larkAppId).config;
+      const sourceLiveCfg = getBot(ds.larkAppId).config;
+      const liveCfg=internalOrigin?{...sourceLiveCfg,triggerUserAuth:internalToolCredentialPolicy(sourceLiveCfg,'lark-cli')}:sourceLiveCfg;
       if (larkUserNative(liveCfg.triggerUserAuth) || (!boundTool && !triggerUserAuthApplies(liveCfg.triggerUserAuth, 'lark-cli'))) {
         return jsonRes(res, 409, { ok: false, error: 'lark_user_auth_disabled' });
       }
@@ -7617,8 +7852,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // Lark decision before awaiting OAuth, leaving other capabilities independent.
     const authorizationPolicyStillCurrent = () => {
       try {
-        const live = getBot(appId).config;
-        return live.larkAppSecret === appSecret && normalizeBrand(live.brand) === brand
+        const sourceLive = getBot(appId).config;
+        const live=internalOrigin?{...sourceLive,triggerUserAuth:internalToolCredentialPolicy(sourceLive,'lark-cli')}:sourceLive;
+        return (!internalOrigin||internalCurrent())&&live.larkAppSecret === appSecret && normalizeBrand(live.brand) === brand
           && !larkUserNative(live.triggerUserAuth)
           && (!!boundTool || triggerUserAuthApplies(live.triggerUserAuth, 'lark-cli'))
           && boundLarkPlatformPolicy(live) === larkPolicy;
@@ -18689,6 +18925,12 @@ export function startIpcServer(opts: {
   const bytedcliBroker = opts.bytedcliBroker ?? createProductionBytedcliBroker({
     daemonBootId: getDaemonBootId(), dataDir: config.session.dataDir, findSession: findActiveBySessionId,
     policy: ds => getBot(ds.larkAppId).config.triggerUserAuth,
+    internalAuthority: executor => {
+      const ds = findActiveBySessionId(executor.sessionId);
+      return ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
+        || executor.turnId.startsWith('trg_runas_internal_')) ? resolveRegisteredInternalTaskAuthority(executor) : undefined;
+    },
+    internalSourcePolicy: appId => getBot(appId).config.triggerUserAuth,
     canTalk: (ds, openId, unionId) => canTalk(ds.larkAppId, ds.chatId, openId, undefined, unionId, ds.chatType),
     identity: resolveVerifiedUserIdentity, unionIdentity: resolveVerifiedUserIdentityByUnionId,
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),

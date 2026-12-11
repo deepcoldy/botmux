@@ -1,0 +1,122 @@
+import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { InternalParentWaitCoordinator, InternalParentWaitStore, type InternalParentWaitHost, type InternalWaitRequest } from '../src/core/internal-parent-wait.js';
+const dirs: string[] = [];
+const request: InternalWaitRequest = { parentTaskId: 'parent', planRevision: 1,
+  turn: { larkAppId: 'app', sessionId: 'session', turnId: 'om_original', dispatchAttempt: 1 },
+  origin: { chatId: 'original-group', rootMessageId: 'original-root', sourceMessageId: 'om_original', requesterOpenId: 'requester', authContextRef: 'host-grant-ref' },
+  execution: { workerGeneration: 7, nativeSessionId: 'native-session', nativeTurnId: 'native-turn', runtimeBindingId: 'binding' } };
+function fixture(overrides: Partial<InternalParentWaitHost> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'internal-parent-wait-')); dirs.push(dir);
+  const store = new InternalParentWaitStore(dir);
+  const host: InternalParentWaitHost = {
+    interruptExactTurn: vi.fn(async record => { expect(store.ownsDelivery(record.turn)).toBe(true); return 'confirmed'; }),
+    probeTerminal: vi.fn(async () => 'confirmed'), sessionState: vi.fn(() => 'idle'),
+    dispatchWake: vi.fn(async (_record, controls) => controls.beforeDispatch() ? 'accepted' : 'refused'),
+    probeWake: vi.fn(async () => 'unknown'), ...overrides,
+  };
+  return { dir, store, host, coordinator: new InternalParentWaitCoordinator(store, host) };
+}
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+describe('internal parent native park and durable wake', () => {
+  it('persists original obligation before stopping; releases no obligation when native turn ends', async () => {
+    const { store, host, coordinator } = fixture();
+    expect(await coordinator.park(request)).toBe('waiting');
+    expect(host.interruptExactTurn).toHaveBeenCalledTimes(1);
+    expect(store.read(request.turn)?.phase).toBe('waiting');
+    expect(store.read(request.turn)?.origin).toEqual(request.origin);
+    expect(store.ownsDelivery(request.turn)).toBe(true);
+    expect(host.dispatchWake).not.toHaveBeenCalled();
+  });
+  it('does not equate unknown interrupt receipt or disappeared worker to parked', async () => {
+    const { store, coordinator, host } = fixture({ interruptExactTurn: vi.fn(async () => 'unknown'), probeTerminal: vi.fn(async () => 'unknown') });
+    expect(await coordinator.park(request)).toBe('stopping');
+    store.queueWake(request.turn, 'join');
+    await coordinator.recover();
+    expect(store.read(request.turn)?.phase).toBe('stopping');
+    expect(host.dispatchWake).not.toHaveBeenCalled();
+    expect(() => store.confirmTerminal(request.turn, { ...request.execution, nativeTurnId: 'wrong' })).toThrow();
+  });
+  it('handles join before native terminal; restarts then wakes once with stable turn identity', async () => {
+    const { store, host, dir, coordinator } = fixture({ interruptExactTurn: vi.fn(async () => 'unknown') });
+    await coordinator.park(request); store.queueWake(request.turn, 'join');
+    const restarted = new InternalParentWaitCoordinator(new InternalParentWaitStore(dir), host);
+    await restarted.recover(); await restarted.recover();
+    expect(host.dispatchWake).toHaveBeenCalledTimes(1);
+    expect(store.read(request.turn)?.phase).toBe('resumed');
+    expect(store.ownsDelivery(request.turn)).toBe(true);
+  });
+  it('100 ordinary recovery scans dispatch no model wake without join', async () => {
+    const { store, host, coordinator } = fixture(); await coordinator.park(request);
+    const before = store.read(request.turn);
+    for (let i = 0; i < 100; i++) await coordinator.recover();
+    expect(store.read(request.turn)).toEqual(before);
+    expect(host.dispatchWake).not.toHaveBeenCalled();
+    expect(host.probeTerminal).not.toHaveBeenCalled();
+  });
+  it('busy sessions wait and recheck immediately at dispatch; retry wakes exactly once', async () => {
+    let state: 'idle' | 'busy' = 'busy';
+    const { store, coordinator, host } = fixture({ sessionState: () => state });
+    await coordinator.park(request); store.queueWake(request.turn, 'join');
+    await coordinator.tick(request.turn); expect(host.dispatchWake).not.toHaveBeenCalled();
+    state = 'idle'; await coordinator.tick(request.turn); await coordinator.tick(request.turn);
+    expect(host.dispatchWake).toHaveBeenCalledTimes(1);
+  });
+  it('concurrent wake ticks issue once and preserve unknown acceptance across restart', async () => {
+    const { store, host, dir, coordinator } = fixture({ dispatchWake: vi.fn(async (_r, controls) => controls.beforeDispatch() ? 'unknown' : 'refused') });
+    await coordinator.park(request); store.queueWake(request.turn, 'join');
+    await Promise.all([coordinator.tick(request.turn), coordinator.tick(request.turn)]);
+    expect(store.read(request.turn)?.phase).toBe('issuing');
+    const initialCalls = vi.mocked(host.dispatchWake).mock.calls.length;
+    await new InternalParentWaitCoordinator(new InternalParentWaitStore(dir), host).recover();
+    expect(host.dispatchWake).toHaveBeenCalledTimes(initialCalls);
+    expect(store.ownsDelivery(request.turn)).toBe(true);
+  });
+  it('only a positively refused wake can be retried; delivery requires original target receipt', async () => {
+    let outcome: 'refused' | 'accepted' = 'refused';
+    const { store, coordinator } = fixture({ dispatchWake: vi.fn(async (_r, controls) => controls.beforeDispatch() ? outcome : 'refused') });
+    await coordinator.park(request); store.queueWake(request.turn, 'join');
+    await coordinator.tick(request.turn); expect(store.read(request.turn)?.phase).toBe('wake_pending');
+    outcome = 'accepted'; await coordinator.tick(request.turn);
+    expect(() => store.markDelivered(request.turn, { chatId: 'internal-group', messageId: 'result' })).toThrow();
+    store.markDelivered(request.turn, { chatId: request.origin.chatId, rootMessageId: request.origin.rootMessageId, messageId: 'provider-final' });
+    expect(store.ownsDelivery(request.turn)).toBe(false);
+  });
+  it('native acceptance proof is immutable across restart and rejects incomplete tuples', () => {
+    const { store, dir } = fixture(); store.recordNativeAcceptance(request.turn, request.execution);
+    const restarted = new InternalParentWaitStore(dir);
+    expect(restarted.nativeAcceptance(request.turn)).toEqual(request.execution);
+    expect(() => restarted.recordNativeAcceptance(request.turn, { ...request.execution, nativeTurnId: 'replacement' })).toThrow(/immutable/);
+    expect(() => restarted.recordNativeAcceptance({ ...request.turn, turnId: 'new' }, { ...request.execution, runtimeBindingId: '' })).toThrow(/invalid/);
+    expect(restarted.nativeAcceptance(request.turn)).toEqual(request.execution);
+  });
+  it('one corrupted durable record cannot block recovery of independent tasks', async () => {
+    const { store, host, dir, coordinator } = fixture();
+    await coordinator.park(request); store.queueWake(request.turn, 'join');
+    writeFileSync(join(dir, 'internal-parent-wait-v1', `${'f'.repeat(64)}.json`), '{');
+    const errors = await coordinator.recover();
+    expect(errors).toHaveLength(1); expect(errors[0].recordPath).toContain(`${'f'.repeat(64)}.json`);
+    expect(host.dispatchWake).toHaveBeenCalledTimes(1);
+    expect(store.read(request.turn)?.phase).toBe('resumed');
+  });
+  it('definite stop refusal aborts park without claiming success or hiding ordinary recovery', async () => {
+    const { store, coordinator } = fixture({ interruptExactTurn: vi.fn(async () => 'refused') });
+    expect(await coordinator.park(request)).toBe('refused');
+    expect(store.ownsDelivery(request.turn)).toBe(false);
+  });
+});
+
+
+it('production empty-reply recovery exits before evidence collection, model summary or publication', async () => {
+  const { dir, coordinator } = fixture(); await coordinator.park(request);
+  const claim = vi.fn(() => { throw new Error('must not claim/model-recover a parked turn'); });
+  const publishFinal = vi.fn(async () => {});
+  const options = { dataDir: dir, key: request.turn, journal: { claimEmptyReplyRecovery: claim },
+    sink: { kind: 'im', answerRequired: true, recoverEmptyReply: true }, assertCurrent: vi.fn(), publishFinal };
+  const outcome = await recoverEmptyImReply(options as unknown as Parameters<typeof recoverEmptyImReply>[0]);
+  expect(outcome).toEqual({ kind: 'ineligible' });
+  expect(claim).not.toHaveBeenCalled(); expect(publishFinal).not.toHaveBeenCalled();
+});

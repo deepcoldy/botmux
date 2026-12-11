@@ -1,0 +1,341 @@
+import {listInternalActiveRecords,updateInternalActiveRecord} from '../services/internal-task-active-records.js';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync } from '../utils/file-lock.js';
+
+export interface InternalWaitTurn { larkAppId: string; sessionId: string; turnId: string; dispatchAttempt?: number }
+export interface InternalWaitOrigin {
+  chatId: string; rootMessageId?: string; sourceMessageId: string;
+  requesterOpenId: string;
+  /** Host-owned reference only. Never credentials, OAuth tokens or cookies. */
+  authContextRef: string;
+}
+export interface InternalWaitExecution { workerGeneration: number; nativeSessionId: string; nativeTurnId: string; runtimeBindingId: string }
+export interface InternalWakeDispatch { sessionId: string; workerGeneration: number; dispatchAttempt: number; bootId: string }
+export interface InternalWaitRequest {
+  parentTaskId: string; planRevision: number; turn: InternalWaitTurn;
+  origin: InternalWaitOrigin; execution: InternalWaitExecution;
+}
+export interface InternalParentWaitRecord extends InternalWaitRequest {
+  format: 1; version: number;
+  phase: 'stopping' | 'waiting' | 'wake_pending' | 'issuing' | 'resumed' | 'delivered' | 'aborted' | 'cancelled_waiting_delivery';
+  preparedAt: number; updatedAt: number;
+  stopRequestId: string;
+  stopFailure?: string;
+  stopAttempts?: number;
+  nextStopAttemptAt?: number;
+  terminalAt?: number;
+  reconciliation?: { stage: 'stop' | 'wake'; reason: string; observedAt: number };
+  wake?: { intentId: string; stableTurnId: string; issuedAt?: number; acceptedAt?: number; dispatch?: InternalWakeDispatch;
+    execution?: { sessionId: string; dispatchAttempt?: number; workerGeneration: number } };
+  cancellation?: { turn: InternalWaitTurn; workerGeneration: number; requestedAt: number };
+  delivery?: { messageId: string; deliveredAt: number };
+}
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const tuple = (key: InternalWaitTurn) => [key.larkAppId, key.sessionId, key.turnId, key.dispatchAttempt ?? null];
+function sameExecution(a: InternalWaitExecution, b: InternalWaitExecution): boolean {
+  return a.workerGeneration === b.workerGeneration && a.nativeSessionId === b.nativeSessionId && a.nativeTurnId === b.nativeTurnId && a.runtimeBindingId === b.runtimeBindingId;
+}
+function validateKey(key: InternalWaitTurn): void {
+  if (![key.larkAppId, key.sessionId, key.turnId].every(x => typeof x === 'string' && x.trim())
+    || (key.dispatchAttempt !== undefined && (!Number.isSafeInteger(key.dispatchAttempt) || key.dispatchAttempt < 1))) throw new Error('invalid internal wait turn');
+}
+function validateExecution(execution: InternalWaitExecution): void {
+  if (!execution || ![execution.nativeSessionId, execution.nativeTurnId, execution.runtimeBindingId].every(x => typeof x === 'string' && x.trim())
+    || !Number.isSafeInteger(execution.workerGeneration) || execution.workerGeneration < 0) throw new Error('invalid native acceptance execution');
+}
+function validateRequest(request: InternalWaitRequest): void {
+  validateKey(request.turn);
+  if (![request.parentTaskId, request.origin.chatId, request.origin.sourceMessageId, request.origin.requesterOpenId, request.origin.authContextRef,
+    request.execution.nativeSessionId, request.execution.nativeTurnId, request.execution.runtimeBindingId].every(x => typeof x === 'string' && x.trim())
+    || !Number.isSafeInteger(request.planRevision) || request.planRevision < 1 || !Number.isSafeInteger(request.execution.workerGeneration) || request.execution.workerGeneration < 0) throw new Error('invalid internal wait authority');
+}
+/** One fsynced record owns both deferred delivery and the exact stopped executor.
+ * No `final` receipt is fabricated. The original obligation lasts until an actual
+ * provider delivery receipt is recorded, including after a wake was accepted. */
+export class InternalParentWaitStore {
+  private readonly directory: string;
+  constructor(readonly dataDir: string) { this.directory = join(dataDir, 'internal-parent-wait-v1'); }
+  private path(key: InternalWaitTurn): string { validateKey(key); return join(this.directory, `${hash(tuple(key))}.json`); }
+  read(key: InternalWaitTurn): InternalParentWaitRecord | undefined {
+    const path = this.path(key);
+    if (!existsSync(path)) return undefined;
+    const record = JSON.parse(readFileSync(path, 'utf8')) as InternalParentWaitRecord;
+    validateRequest(record);
+    if (record.format !== 1 || JSON.stringify(tuple(record.turn)) !== JSON.stringify(tuple(key)) || !Number.isSafeInteger(record.version)
+      || !['stopping', 'waiting', 'wake_pending', 'issuing', 'resumed', 'delivered', 'aborted', 'cancelled_waiting_delivery'].includes(record.phase)) throw new Error('corrupt internal parent wait; refusing reset');
+    return record;
+  }
+  private mutate(key: InternalWaitTurn, change: (record: InternalParentWaitRecord | undefined) => InternalParentWaitRecord): InternalParentWaitRecord {
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    return withFileLockSync(this.path(key), () => {
+      const previous = this.read(key), next = change(previous);
+      if (next === previous) return structuredClone(next);
+      next.version = (previous?.version ?? 0) + 1;
+      atomicWriteFileSync(this.path(key), `${JSON.stringify(next)}\n`, { mode: 0o600, durable: true, followTargetSymlink: false });
+      updateInternalActiveRecord(this.directory,JSON.stringify(next.turn),!['delivered','aborted'].includes(next.phase));
+      return structuredClone(next);
+    });
+  }
+  /** Only the daemon native-input callback writes these proofs. */
+  recordNativeAcceptance(turn: InternalWaitTurn, execution: InternalWaitExecution): void {
+    validateKey(turn); validateExecution(execution);
+    const directory = join(this.dataDir, 'internal-parent-native-v1'); mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const path = join(directory, `${hash(tuple(turn))}.json`);
+    withFileLockSync(path, () => {
+      const previous = this.nativeAcceptance(turn);
+      if (previous) {
+        if (!sameExecution(previous, execution)) throw new Error('native acceptance proof is immutable for an exact turn attempt');
+        return;
+      }
+      atomicWriteFileSync(path, JSON.stringify({ turn, execution }), { mode: 0o600, durable: true, followTargetSymlink: false });
+    });
+  }
+  nativeAcceptance(turn: InternalWaitTurn): InternalWaitExecution | undefined {
+    validateKey(turn); const path = join(this.dataDir, 'internal-parent-native-v1', `${hash(tuple(turn))}.json`);
+    if (!existsSync(path)) return undefined;
+    const record = JSON.parse(readFileSync(path, 'utf8')) as { turn: InternalWaitTurn; execution: InternalWaitExecution };
+    if (JSON.stringify(tuple(record.turn)) !== JSON.stringify(tuple(turn)) || !record.execution) throw new Error('native acceptance identity mismatch');
+    validateExecution(record.execution);
+    return record.execution;
+  }
+  recordNativeTerminal(turn:InternalWaitTurn,execution:InternalWaitExecution):void {
+    validateKey(turn);validateExecution(execution);
+    const accepted=this.nativeAcceptance(turn);
+    if(!accepted||!sameExecution(accepted,execution))throw new Error('native terminal lacks exact acceptance');
+    const directory=join(this.dataDir,'internal-parent-native-terminal-v1');mkdirSync(directory,{recursive:true,mode:0o700});
+    const path=join(directory,`${hash(tuple(turn))}.json`);
+    withFileLockSync(path,()=>{
+      if(existsSync(path)){if(!this.nativeTerminal(turn,execution))throw new Error('native terminal proof conflict');return;}
+      atomicWriteFileSync(path,JSON.stringify({turn,execution,observedAt:Date.now()}),{mode:0o600,durable:true,followTargetSymlink:false});
+    });
+  }
+  nativeTerminal(turn:InternalWaitTurn,execution:InternalWaitExecution):boolean {
+    validateKey(turn);validateExecution(execution);
+    const path=join(this.dataDir,'internal-parent-native-terminal-v1',`${hash(tuple(turn))}.json`);
+    if(!existsSync(path))return false;
+    const proof=JSON.parse(readFileSync(path,'utf8')) as {turn:InternalWaitTurn;execution:InternalWaitExecution};
+    if(JSON.stringify(tuple(proof.turn))!==JSON.stringify(tuple(turn))||!sameExecution(proof.execution,execution))throw new Error('native terminal identity mismatch');
+    return true;
+  }
+  prepare(request: InternalWaitRequest, now = Date.now()): InternalParentWaitRecord {
+    validateRequest(request);
+    return this.mutate(request.turn, previous => {
+      if (previous) {
+        if (previous.parentTaskId !== request.parentTaskId || previous.planRevision !== request.planRevision || !sameExecution(previous.execution, request.execution)
+          || JSON.stringify(previous.origin) !== JSON.stringify(request.origin)) throw new Error('internal wait authority conflict');
+        return previous;
+      }
+      return { ...structuredClone(request), format: 1, version: 0, phase: 'stopping', preparedAt: now, updatedAt: now,
+        stopRequestId: `internal-park:${hash([tuple(request.turn), request.execution])}` };
+    });
+  }
+  confirmTerminal(key: InternalWaitTurn, execution: InternalWaitExecution, now = Date.now()): InternalParentWaitRecord {
+    return this.mutate(key, previous => {
+      if (!previous || !sameExecution(previous.execution, execution)) throw new Error('internal park terminal mismatch');
+      if (previous.phase !== 'stopping') return previous;
+      return { ...previous, reconciliation: undefined, terminalAt: now, updatedAt: now, phase: previous.wake ? 'wake_pending' : 'waiting' };
+    });
+  }
+  abortBeforeStop(key: InternalWaitTurn, reason: string, now = Date.now()): void {
+    this.mutate(key, previous => {
+      if (!previous) throw new Error('unknown internal wait');
+      if (previous.phase !== 'stopping') throw new Error('cannot abort confirmed park');
+      return { ...previous, phase: 'aborted', stopFailure: reason, updatedAt: now };
+    });
+  }
+  queueWake(key: InternalWaitTurn, intentId: string, now = Date.now()): InternalParentWaitRecord {
+    if (!intentId) throw new Error('missing wake intent');
+    return this.mutate(key, previous => {
+      if (!previous || previous.phase === 'aborted') throw new Error('parent is not parked');
+      if (previous.phase === 'delivered' || previous.phase === 'cancelled_waiting_delivery') return previous;
+      if (previous.wake) { if (previous.wake.intentId !== intentId) throw new Error('wake intent conflict'); return previous; }
+      return { ...previous, updatedAt: now, phase: previous.phase === 'stopping' ? 'stopping' : 'wake_pending',
+        wake: { intentId, stableTurnId: `trg_runas_internal_${hash([previous.parentTaskId, previous.planRevision, intentId])}` } };
+    });
+  }
+  claimWake(key: InternalWaitTurn, stableTurnId: string, now = Date.now(), dispatch?: InternalWakeDispatch): boolean {
+    if (dispatch && (!dispatch.sessionId || !dispatch.bootId || !Number.isSafeInteger(dispatch.workerGeneration) || dispatch.workerGeneration < 1
+      || !Number.isSafeInteger(dispatch.dispatchAttempt) || dispatch.dispatchAttempt < 1)) throw new Error('invalid wake dispatch proof');
+    let claimed = false;
+    this.mutate(key, previous => {
+      if (!previous || previous.wake?.stableTurnId !== stableTurnId) throw new Error('wake identity mismatch');
+      if (previous.phase !== 'wake_pending') return previous;
+      claimed = true;
+      return { ...previous, phase: 'issuing', reconciliation: undefined, updatedAt: now, wake: { ...previous.wake, issuedAt: now, ...(dispatch ? {dispatch:structuredClone(dispatch)} : {}) } };
+    });
+    return claimed;
+  }
+  settleWake(key: InternalWaitTurn, stableTurnId: string, outcome: 'accepted' | 'refused' | 'unknown', now = Date.now()): void {
+    this.mutate(key, previous => {
+      if (!previous || previous.wake?.stableTurnId !== stableTurnId) throw new Error('wake identity mismatch');
+      if (previous.phase !== 'issuing') return previous;
+      if (outcome === 'unknown') return previous; // Never replay a possibly accepted input.
+      return { ...previous, reconciliation: undefined, phase: outcome === 'accepted' ? 'resumed' : 'wake_pending', updatedAt: now,
+        wake: outcome === 'accepted' ? { ...previous.wake, acceptedAt: now } : { intentId: previous.wake.intentId, stableTurnId } };
+    });
+  }
+  /** Called only for an authenticated native input receipt. Cold attachment may
+   * allocate another session: freeze that actual destination, never guess it. */
+  recordWakeAcceptance(key: InternalWaitTurn, stableTurnId: string,
+    execution: { sessionId: string; dispatchAttempt?: number; workerGeneration: number }, now = Date.now()): void {
+    if (typeof execution.sessionId !== 'string' || !execution.sessionId || !Number.isSafeInteger(execution.workerGeneration) || execution.workerGeneration < 1
+      || execution.dispatchAttempt !== undefined && (!Number.isSafeInteger(execution.dispatchAttempt) || execution.dispatchAttempt < 1)) throw new Error('invalid wake execution');
+    this.mutate(key, previous => {
+      if (!previous || previous.wake?.stableTurnId !== stableTurnId || !['issuing', 'resumed'].includes(previous.phase)) throw new Error('wake acceptance without issuance');
+      if(previous.wake.dispatch && (previous.wake.dispatch.sessionId!==execution.sessionId || previous.wake.dispatch.workerGeneration!==execution.workerGeneration
+        || previous.wake.dispatch.dispatchAttempt!==execution.dispatchAttempt))throw new Error('wake acceptance dispatch mismatch');
+      if (previous.wake.execution && JSON.stringify(previous.wake.execution) !== JSON.stringify(execution)) throw new Error('conflicting wake execution');
+      if (previous.wake.execution && previous.phase === 'resumed') return previous;
+      return { ...previous, reconciliation: undefined, phase: 'resumed', updatedAt: now,
+        wake: { ...previous.wake, acceptedAt: now, execution: structuredClone(execution) } };
+    });
+  }
+  /** Only after this exact resumed executor's authenticated plan command commits.
+   * Runtime-first ordering fails closed after a crash; external edits never call
+   * this method and cannot silently renew the stale continuation's authority. */
+  advanceContinuationRevision(key: InternalWaitTurn, stableTurnId: string,
+    executor: { sessionId: string; workerGeneration: number }, expectedRevision: number, nextRevision: number): void {
+    if (!Number.isSafeInteger(expectedRevision) || nextRevision !== expectedRevision + 1) throw new Error('invalid continuation revision');
+    this.mutate(key, previous => {
+      if (!previous || previous.phase !== 'resumed' || previous.wake?.stableTurnId !== stableTurnId
+        || previous.wake.execution?.sessionId !== executor.sessionId || previous.wake.execution.workerGeneration !== executor.workerGeneration
+        || previous.planRevision !== expectedRevision) throw new Error('stale continuation revision');
+      return { ...previous, planRevision: nextRevision, updatedAt: Date.now() };
+    });
+  }
+  claimStopAttempt(key:InternalWaitTurn,now=Date.now()):boolean {
+    let claimed=false;
+    this.mutate(key,previous=>{
+      if(!previous)throw new Error('missing stop wait');
+      if(previous.phase!=='stopping'||(previous.nextStopAttemptAt??0)>now)return previous;
+      claimed=true;const attempts=(previous.stopAttempts??0)+1;
+      return {...previous,stopAttempts:attempts,nextStopAttemptAt:now+Math.min(300_000,30_000*2**Math.min(attempts-1,4)),updatedAt:now};
+    });return claimed;
+  }
+  markReconciliation(key: InternalWaitTurn, stage: 'stop'|'wake', reason: string, now=Date.now()): void {
+    this.mutate(key, previous=>{
+      if (!previous)throw new Error('missing reconciliation wait');
+      if(previous.phase !== (stage==='stop'?'stopping':'issuing'))return previous;
+      if(previous.reconciliation?.stage===stage && previous.reconciliation.reason===reason)return previous;
+      return {...previous,reconciliation:{stage,reason,observedAt:now},updatedAt:now};
+    });
+  }
+  /** Cancellation ends execution waiting, not the obligation to acknowledge it
+   * in the original conversation. Target comes only from the current host turn. */
+  markCancelled(key: InternalWaitTurn, cancellation?: { turn: InternalWaitTurn; workerGeneration: number }, now = Date.now()): void {
+    if (cancellation) {
+      validateKey(cancellation.turn);
+      if (cancellation.turn.larkAppId !== key.larkAppId || !Number.isSafeInteger(cancellation.workerGeneration) || cancellation.workerGeneration < 1) throw new Error('invalid cancellation executor');
+    }
+    this.mutate(key, previous => {
+      if (!previous) throw new Error('missing cancelled parent');
+      if (previous.phase === 'delivered' || previous.phase === 'aborted') return previous;
+      if (previous.phase === 'cancelled_waiting_delivery' && !cancellation) return previous;
+      return { ...previous, phase: 'cancelled_waiting_delivery', updatedAt: now,
+        ...(cancellation ? { cancellation: { ...structuredClone(cancellation), requestedAt: now } } : {}) };
+    });
+  }
+  markDelivered(key: InternalWaitTurn, receipt: { chatId: string; rootMessageId?: string; messageId: string }, now = Date.now()): void {
+    this.mutate(key, previous => {
+      if (!previous || receipt.chatId !== previous.origin.chatId || receipt.rootMessageId !== previous.origin.rootMessageId || !receipt.messageId) throw new Error('original delivery receipt mismatch');
+      if (previous.delivery && previous.delivery.messageId !== receipt.messageId) throw new Error('conflicting delivery receipt');
+      return { ...previous, phase: 'delivered', updatedAt: now, delivery: { messageId: receipt.messageId, deliveredAt: now } };
+    });
+  }
+  ownsDelivery(key: InternalWaitTurn): boolean {
+    const row = this.read(key); return !!row && row.phase !== 'aborted' && row.phase !== 'delivered';
+  }
+  list(onCorrupt?: (path: string, error: unknown) => void): InternalParentWaitRecord[] {
+    if (!existsSync(this.directory)) return [];
+    const result: InternalParentWaitRecord[] = [];
+    for (const name of readdirSync(this.directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) {
+      const path = join(this.directory, name);
+      try {
+        const raw = JSON.parse(readFileSync(path, 'utf8')) as InternalParentWaitRecord;
+        const record = this.read(raw.turn);
+        if (!record || `${hash(tuple(record.turn))}.json` !== name) throw new Error('internal wait path mismatch');
+        result.push(record);
+      } catch (error) { if (onCorrupt) onCorrupt(path, error); else throw error; }
+    }
+    return result;
+  }
+  listActive(onCorrupt?:(path:string,error:unknown)=>void):InternalParentWaitRecord[]{
+    return listInternalActiveRecords({directory:this.directory,scan:()=>this.list(onCorrupt),read:key=>this.read(JSON.parse(key)),
+      key:r=>JSON.stringify(r.turn),active:r=>!['delivered','aborted'].includes(r.phase),onError:onCorrupt});
+  }
+  sessionWaiting(larkAppId: string, sessionId: string): boolean {
+    return this.list().some(r => r.turn.larkAppId === larkAppId && r.turn.sessionId === sessionId
+      && ['stopping', 'waiting', 'wake_pending', 'issuing'].includes(r.phase));
+  }
+}
+
+export interface InternalParentWaitHost {
+  /** Must target the frozen native tuple. Return confirmed ONLY after that
+   * executor's native terminal, not IPC send success / Ctrl-C write / tool JSON.
+   * The park IPC handler must not release the model's pending tool response
+   * before this call completes; otherwise the next model request can race stop. */
+  interruptExactTurn(record: InternalParentWaitRecord): Promise<'confirmed' | 'refused' | 'unknown'>;
+  /** Restart proof: do not infer stopped merely because the worker disappeared. */
+  probeTerminal(record: InternalParentWaitRecord): Promise<'confirmed' | 'running' | 'unknown'>;
+  sessionState(record: InternalParentWaitRecord): 'idle' | 'busy' | 'starting' | 'gone';
+  /** Reuse triggerSessionTurn with queueAfterActiveTurn. Call beforeDispatch at
+   * the actual write-ahead edge; false means NO submission (busy/CAS loser).
+   * Stable turn identity must be passed into the worker's accepted-input ledger. */
+  dispatchWake(record: InternalParentWaitRecord, controls: { stableTurnId: string; queueAfterActiveTurn: true; beforeDispatch(dispatch?: InternalWakeDispatch): boolean }): Promise<'accepted' | 'refused' | 'unknown'>;
+  probeWake(record: InternalParentWaitRecord): Promise<'accepted' | 'refused' | 'unknown'>;
+}
+/** No timer/model loop. Daemon calls tick from protocol joins, native terminal,
+ * session-idle edges and its low-frequency recovery scan. All normal progress
+ * events remain in the task runtime and never call dispatchWake. */
+export class InternalParentWaitCoordinator {
+  constructor(readonly store: InternalParentWaitStore, private readonly host: InternalParentWaitHost) {}
+  async park(request: InternalWaitRequest): Promise<'waiting' | 'stopping' | 'refused'> {
+    const record = this.store.prepare(request);
+    if (record.phase === 'aborted') return 'refused';
+    if (record.phase !== 'stopping') return 'waiting';
+    if(!this.store.claimStopAttempt(record.turn))return 'stopping';
+    const outcome = await this.host.interruptExactTurn(record);
+    if (outcome === 'confirmed') { this.store.confirmTerminal(record.turn, record.execution); return 'waiting'; }
+    if (outcome === 'refused') { this.store.abortBeforeStop(record.turn, 'native stop definitively refused'); return 'refused'; }
+    return 'stopping';
+  }
+  async tick(key: InternalWaitTurn): Promise<void> {
+    let record = this.store.read(key);
+    if (!record || record.phase === 'delivered' || record.phase === 'aborted' || record.phase === 'resumed' || record.phase === 'cancelled_waiting_delivery') return;
+    if (record.phase === 'stopping') {
+      const status=await this.host.probeTerminal(record);
+      if(status==='running') {
+        if(!this.store.claimStopAttempt(key))return;
+        const stopped=await this.host.interruptExactTurn(record);
+        if(stopped!=='confirmed') {this.store.markReconciliation(key,'stop',stopped==='refused'?'exact_native_stop_refused':'native_terminal_unproven');return;}
+      } else if(status!=='confirmed') {this.store.markReconciliation(key,'stop','native_terminal_unproven');return;}
+      record = this.store.confirmTerminal(key, record.execution);
+    }
+    if (record.phase === 'issuing') {
+      const status = await this.host.probeWake(record);
+      this.store.settleWake(key, record.wake!.stableTurnId, status);
+      if(status==='unknown'&&!this.store.read(key)?.reconciliation)this.store.markReconciliation(key,'wake','native_input_acceptance_unproven');
+      return;
+    }
+    if (record.phase !== 'wake_pending' || this.host.sessionState(record) === 'busy' || this.host.sessionState(record) === 'starting') return;
+    const stableTurnId = record.wake!.stableTurnId;
+    let claimed = false;
+    const outcome = await this.host.dispatchWake(record, { stableTurnId, queueAfterActiveTurn: true, beforeDispatch: dispatch => {
+      if (this.host.sessionState(record!) === 'busy' || this.host.sessionState(record!) === 'starting') return false;
+      claimed = this.store.claimWake(key, stableTurnId, Date.now(), dispatch); return claimed;
+    } });
+    if (claimed) this.store.settleWake(key, stableTurnId, outcome);
+  }
+  async recover(): Promise<Array<{ turn?: InternalWaitTurn; recordPath?: string; error: string }>> {
+    const errors: Array<{ turn?: InternalWaitTurn; recordPath?: string; error: string }> = [];
+    const records = this.store.list((recordPath, error) => errors.push({ recordPath, error: error instanceof Error ? error.message : String(error) }));
+    for (const record of records) {
+      try { await this.tick(record.turn); }
+      catch (error) { errors.push({ turn: record.turn, error: error instanceof Error ? error.message : String(error) }); }
+    }
+    return errors;
+  }
+}

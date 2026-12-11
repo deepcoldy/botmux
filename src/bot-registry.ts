@@ -1,3 +1,4 @@
+import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
@@ -1568,6 +1569,8 @@ export interface SessionGroupConfig {
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
   internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
+  /** Independent internal execution pool; never inferred from legacy taskRouting. */
+  internalTaskExecution?: import('./services/internal-agent-registry.js').InternalTaskHostConfig;
   larkAppId: string;
   larkAppSecret: string;
   /** Additive transport selection. Absent and explicit direct are identical. */
@@ -5765,6 +5768,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           : raw);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
+      // Explicit hydration: unknown keys are otherwise dropped by this loader.
+      internalTaskExecution: validInternalTaskHostConfig(entry.internalTaskExecution) ? entry.internalTaskExecution : undefined,
       // 非法的 taskRouting 配置按关处理（不阻断 bot 启动）；写入路径已校验。
       taskRouting: (() => {
         const parsed = normalizeBotTaskRoutingConfig(entry.taskRouting);

@@ -1,0 +1,186 @@
+import {createHash,randomUUID} from 'node:crypto';
+import {readFileSync,mkdirSync,statSync,realpathSync,lstatSync,openSync,closeSync,fstatSync,readSync,renameSync,rmSync,constants} from 'node:fs';
+import {join,relative,isAbsolute} from 'node:path';
+import {isInternalTaskEnvelope,type InternalTaskEnvelope} from './internal-task-protocol.js';
+import type {InternalTaskTransport,InternalTaskArtifact} from './internal-task-transport.js';
+import type {InternalTaskRuntimeStore} from '../core/internal-task-runtime-store.js';
+import {canonicalJson} from '../utils/canonical-input-hash.js';
+import type {TaskResult} from '../core/internal-task-state.js';
+import type {LarkAttachment} from '../types.js';
+export type InternalVerifiedArtifact=InternalTaskArtifact & {sha256:string;size:number};
+export function validateInternalArtifact(value:unknown):asserts value is InternalVerifiedArtifact {
+ if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid_internal_artifact');
+ const v=value as Record<string,unknown>;
+ if(Object.keys(v).some(k=>!['messageId','key','type','name','sha256','size'].includes(k))
+  ||typeof v.messageId!=='string'||typeof v.key!=='string'||typeof v.name!=='string'||!v.name
+  ||!['image','file'].includes(v.type as string)||typeof v.sha256!=='string'||!/^[a-f0-9]{64}$/.test(v.sha256)
+  ||!Number.isSafeInteger(v.size)||Number(v.size)<0||Number(v.size)>50*1024*1024)throw new Error('invalid_internal_artifact');
+}
+/** Files travel via the fixed Lark topic. A source-machine path is never trusted
+ * or required on the receiver; downloaded bytes are pinned by a content digest. */
+export async function hydrateInternalTaskOffer(offer:InternalTaskEnvelope,transport:InternalTaskTransport,workingDir:string):Promise<{payload:Record<string,unknown>;attachments:LarkAttachment[]}> {
+ const directory=join(workingDir,'input-artifacts');mkdirSync(directory,{recursive:true,mode:0o700});
+ if(!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink())throw new Error('unsafe_internal_artifact_directory');
+ const download=async(value:unknown,max:number)=>{
+  validateInternalArtifact(value);if(value.size>max)throw new Error('internal_artifact_too_large');
+  const path=join(directory,value.sha256),temporary=join(directory,`.download-${randomUUID()}`);
+  try {
+   await transport.downloadArtifact(offer.executionRootId,value,temporary);
+   const fd=openSync(temporary,constants.O_RDONLY|constants.O_NOFOLLOW);
+   let bytes:Buffer;
+   try {
+    const stat=fstatSync(fd);
+    if(!stat.isFile()||stat.size!==value.size||stat.size>max)throw new Error('internal_artifact_size_mismatch');
+    // Never read unbounded provider bytes into memory before validating size.
+    const buffer=Buffer.alloc(value.size+1);let count=0;
+    while(count<buffer.length){const read=readSync(fd,buffer,count,buffer.length-count,null);if(!read)break;count+=read;}
+    if(count!==value.size)throw new Error('internal_artifact_size_mismatch');
+    bytes=buffer.subarray(0,count);
+   } finally {closeSync(fd);}
+   if(createHash('sha256').update(bytes).digest('hex')!==value.sha256)throw new Error('internal_artifact_digest_mismatch');
+   renameSync(temporary,path);return {path,bytes,artifact:value};
+  } finally {rmSync(temporary,{force:true});}
+ };
+ let payload=offer.payload;
+ if(Object.hasOwn(payload,'contextArtifact')){
+  const {bytes}=await download(payload.contextArtifact,512*1024);
+  const candidate:unknown=JSON.parse(bytes.toString('utf8'));
+  if(!isInternalTaskEnvelope({...offer,payload:candidate})||!candidate||typeof candidate!=='object'||Array.isArray(candidate))throw new Error('invalid_internal_context_payload');
+  payload=candidate as Record<string,unknown>;
+  if((offer.kind==='OFFER' && payload.identityMode!==offer.payload.identityMode)||Object.hasOwn(payload,'contextArtifact'))throw new Error('internal_context_identity_mismatch');
+ }
+ const attachments:LarkAttachment[]=[];
+ if(payload.attachments!==undefined){
+  if(!Array.isArray(payload.attachments)||payload.attachments.length>32)throw new Error('invalid_internal_attachments');
+  for(const ref of payload.attachments){const {path,artifact}=await download(ref,50*1024*1024);attachments.push({type:artifact.type,path,name:artifact.name});}
+ }
+ return {payload,attachments};
+}
+
+/** Source references are looked up under the original assistant app and exact
+ * accepted origin. Worker-supplied paths and other chats are not accepted. */
+export async function publishInternalTaskAttachments(input:{
+ appId:string;origin:{chatId:string;rootId:string;replyMode?:string};rootId:string;stagingDir:string;
+ references:Array<{messageId:string;key:string;type:'image'|'file';name:string;sha256?:string;size?:number}>;
+ transport:InternalTaskTransport;isCurrent:()=>boolean;
+}, provider?:{detail:(appId:string,messageId:string)=>Promise<any>;download:(appId:string,messageId:string,key:string,type:'image'|'file',path:string)=>Promise<void>}):Promise<InternalVerifiedArtifact[]> {
+ const native=provider??{
+  detail:async(appId:string,messageId:string)=>{const api=await import('../im/lark/client.js');return api.getMessageDetail(appId,messageId,{userCardContent:false});},
+  download:async(appId:string,messageId:string,key:string,type:'image'|'file',path:string)=>{const api=await import('../im/lark/client.js');await api.downloadMessageResource(appId,messageId,key,type,path,undefined,{allowUserTokenFallback:false,quiet:true});},
+ };
+ mkdirSync(input.stagingDir,{recursive:true,mode:0o700});const output:InternalVerifiedArtifact[]=[];
+ for(const ref of input.references){
+  if(!input.isCurrent())throw new Error('internal_offer_cancelled');
+  const response=await native.detail(input.appId,ref.messageId);
+  const items=(response.items??[]).filter((m:{message_id?:string})=>m.message_id===ref.messageId);
+  const message=items.length===1?items[0]:undefined;
+  if(!message||message.deleted!==false||message.chat_id!==input.origin.chatId
+    ||(input.origin.replyMode==='thread'&&message.message_id!==input.origin.rootId&&message.root_id!==input.origin.rootId))throw new Error('internal_source_artifact_origin_mismatch');
+  const key=createHash('sha256').update(JSON.stringify(ref)).digest('hex'),path=join(input.stagingDir,key);
+  await native.download(input.appId,ref.messageId,ref.key,ref.type,path);
+  const size=statSync(path).size;if(size>50*1024*1024)throw new Error('internal_artifact_too_large');
+  const bytes=readFileSync(path),sha256=createHash('sha256').update(bytes).digest('hex');
+  if(ref.sha256!==undefined&&(ref.sha256!==sha256||ref.size!==size))throw new Error('internal_input_digest_mismatch');
+  if(!input.isCurrent())throw new Error('internal_offer_cancelled');
+  const artifact=await input.transport.publishArtifact(input.rootId,`input_${key}`,{type:ref.type,name:ref.name,bytes},{isCurrent:input.isCurrent});
+  output.push({...artifact,size,sha256});
+ }
+ return output;
+}
+
+export async function hydrateInternalTaskResult(envelope:InternalTaskEnvelope,transport:InternalTaskTransport,workingDir:string):Promise<InternalTaskEnvelope> {
+ if(envelope.kind!=='RESULT')return envelope;
+ const {payload}=await hydrateInternalTaskOffer(envelope,transport,workingDir);
+ const output=payload.output;
+ if(output && typeof output==='object' && !Array.isArray(output) && Object.hasOwn(output,'artifacts')) {
+  const artifacts=(output as Record<string,unknown>).artifacts;
+  // Validate/download before applying the result contract; leave the canonical
+  // refs intact so retry fingerprints/results are independent of receiver paths.
+  await hydrateInternalTaskOffer({...envelope,payload:{attachments:artifacts}},transport,workingDir);
+ }
+ return {...envelope,payload};
+}
+export async function publishInternalWorkerResultArtifacts(report:Record<string,unknown>,workingDir:string,transport:InternalTaskTransport,offer:InternalTaskEnvelope):Promise<Record<string,unknown>> {
+ const output=report.output;if(!output||typeof output!=='object'||Array.isArray(output)||!Object.hasOwn(output,'artifacts'))return report;
+ const artifacts=(output as Record<string,unknown>).artifacts;
+ if(!Array.isArray(artifacts)||artifacts.length>32)throw new Error('invalid_internal_result_artifacts');
+ const refs:InternalVerifiedArtifact[]=[];const root=realpathSync(workingDir);
+ for(const value of artifacts){
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid_internal_result_artifact');
+  if(!Object.hasOwn(value,'path')){validateInternalArtifact(value);refs.push(value);continue;}
+  const item=value as Record<string,unknown>;
+  if(Object.keys(item).some(k=>!['path','type','name'].includes(k))||typeof item.path!=='string'||!isAbsolute(item.path)
+    ||(item.type!=='image'&&item.type!=='file')||typeof item.name!=='string'||!item.name)throw new Error('invalid_internal_result_artifact');
+  const path=realpathSync(item.path),rel=relative(root,path);
+  if(!rel||rel.startsWith('..')||isAbsolute(rel))throw new Error('internal_result_artifact_outside_workspace');
+  const stat=statSync(path);if(!stat.isFile()||stat.size>50*1024*1024)throw new Error('internal_artifact_too_large');
+  const bytes=readFileSync(path),sha256=createHash('sha256').update(bytes).digest('hex');
+  const id=createHash('sha256').update(`${offer.eventId}:${rel}`).digest('hex');
+  const ref=await transport.publishArtifact(offer.executionRootId,`result_${id}`,{type:item.type,name:item.name,bytes});refs.push({...ref,sha256,size:bytes.length});
+ }
+ return {...report,output:{...(output as Record<string,unknown>),artifacts:refs}};
+}
+
+/** Resolve only host-recorded completed dependency executions, never worker paths
+ * or roots supplied in result JSON. Republish into the downstream topic so a
+ * physically separate receiver needs neither the source disk nor source route. */
+export async function republishInternalDependencyArtifacts(input:{
+ runtime: Pick<InternalTaskRuntimeStore,'snapshot'|'executionFacts'>;
+ parentTaskId:string;taskId:string;rootId:string;stagingDir:string;
+ transport:InternalTaskTransport;isCurrent:()=>boolean;attachmentCount?:number;
+}):Promise<{dependencyResults:Record<string,TaskResult>;attachments:InternalVerifiedArtifact[]}> {
+ const initial=input.runtime.snapshot(input.parentTaskId),target=initial?.tasks[input.taskId];
+ if(!target)throw new Error('internal_dependency_target_missing');
+ const resolve=()=>{
+  if(!input.isCurrent())throw new Error('internal_dependency_cancelled');
+  const state=input.runtime.snapshot(input.parentTaskId),current=state?.tasks[input.taskId];
+  if(!state||state.phase==='cancelled'||!current||current.status==='cancelled'
+   ||current.executionRevision!==target.executionRevision||current.attempt!==target.attempt
+   ||canonicalJson(current.dependencyResults)!==canonicalJson(target.dependencyResults))throw new Error('internal_dependency_stale');
+  const facts=input.runtime.executionFacts(input.parentTaskId);
+  return target.dependencies.map(id=>{
+   const dependency=state.tasks[id];
+   if(!dependency||dependency.status!=='completed'||!dependency.result||!dependency.resultIdentity
+    ||dependency.resultIdentity!==target.dependencyResults[id])throw new Error('internal_dependency_result_stale');
+   const execution=facts.find(e=>e.taskId===id&&e.revision===dependency.executionRevision&&e.attempt===dependency.attempt
+    &&e.producerId===dependency.producerId&&e.operationId===dependency.operationId
+    &&e.inputDigest===dependency.inputDigest&&e.contractDigest===dependency.contractDigest);
+   if(!execution?.route||execution.route.chatId!==input.transport.config.fixedChatId
+    ||!execution.facts.some(f=>f.outcome==='completed'&&canonicalJson(f.result)===canonicalJson(dependency.result)))throw new Error('internal_dependency_fact_missing');
+   return {id,identity:dependency.resultIdentity,result:dependency.result,route:execution.route,revision:execution.revision,attempt:execution.attempt};
+  });
+ };
+ const sources=resolve(),pin=canonicalJson(sources);
+ const current=()=>{try{return canonicalJson(resolve())===pin;}catch{return false;}};
+ const check=()=>{if(!current())throw new Error('internal_dependency_stale');};
+ const attachments:InternalVerifiedArtifact[]=[],dependencyResults:Record<string,TaskResult>=Object.create(null);
+ const total=sources.reduce((n,s)=>{const o=s.result.output;return n+(o&&typeof o==='object'&&!Array.isArray(o)&&Array.isArray((o as Record<string,unknown>).artifacts)?((o as Record<string,unknown>).artifacts as unknown[]).length:0);},input.attachmentCount??0);
+ if(total>32)throw new Error('invalid_internal_attachments');
+ for(const source of sources){
+  const result=structuredClone(source.result),output=result.output;
+  if(output&&typeof output==='object'&&!Array.isArray(output)&&Object.hasOwn(output,'artifacts')){
+   const refs=(output as Record<string,unknown>).artifacts;
+   if(!Array.isArray(refs))throw new Error('invalid_internal_result_artifacts');
+   const rebound:InternalVerifiedArtifact[]=[];
+   for(const ref of refs){
+    validateInternalArtifact(ref);check();
+    const envelope:InternalTaskEnvelope={version:1,eventId:'dependency',kind:'OFFER',parentTaskId:input.parentTaskId,
+     taskId:source.id,attempt:source.attempt,planRevision:source.revision,seq:1,sourceAppId:input.transport.config.appId,
+     targetAppId:input.transport.config.appId,executionChatId:source.route.chatId,executionRootId:source.route.rootId,payload:{attachments:[ref]}};
+    const hydrated=await hydrateInternalTaskOffer(envelope,input.transport,input.stagingDir);check();
+    const fd=openSync(hydrated.attachments[0].path,constants.O_RDONLY|constants.O_NOFOLLOW);let bytes:Buffer;
+    try{const stat=fstatSync(fd);if(!stat.isFile()||stat.size!==ref.size)throw new Error('internal_artifact_size_mismatch');
+     const buffer=Buffer.alloc(ref.size+1);let count=0;while(count<buffer.length){const read=readSync(fd,buffer,count,buffer.length-count,null);if(!read)break;count+=read;}
+     if(count!==ref.size)throw new Error('internal_artifact_size_mismatch');bytes=buffer.subarray(0,count);
+    }finally{closeSync(fd);}
+    if(createHash('sha256').update(bytes).digest('hex')!==ref.sha256)throw new Error('internal_artifact_digest_mismatch');
+    check();const id=createHash('sha256').update(canonicalJson([source.id,source.identity,ref])).digest('hex');
+    const published=await input.transport.publishArtifact(input.rootId,`dependency_${id}`,{type:ref.type,name:ref.name,bytes},{isCurrent:current});check();
+    const bound={...published,sha256:ref.sha256,size:ref.size};rebound.push(bound);attachments.push(bound);
+   }
+   (output as Record<string,unknown>).artifacts=rebound;
+  }
+  dependencyResults[source.id]=result;
+ }
+ check();return {dependencyResults,attachments};
+}

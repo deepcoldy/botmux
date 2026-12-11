@@ -19,7 +19,19 @@ import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/t
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
 import { hostedTurnGrantSourceFor, platformUnionIdFor } from './platform-credential-source.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { LINK_RESEND_MS } from './provider-auth-request.js';
+
+export interface PlatformAuthorizationReadyReceipt {
+ appId:string;openId?:string;unionId:string;tools:readonly TriggerUserAuthTool[];scopes:readonly string[];
+ bindingKey:string;epoch:number;unionEpoch:number;issuedAt:number;expiresAt:number;
+}
+const readyObservers=new Set<(receipt:PlatformAuthorizationReadyReceipt)=>void>();
+/** Host observation only: no credentials or new authorization route. */
+export function observePlatformAuthorizationReady(observer:(receipt:PlatformAuthorizationReadyReceipt)=>void):()=>void {
+ readyObservers.add(observer);return()=>{readyObservers.delete(observer);};
+}
 
 export type PlatformAuthorizationRequestResult =
   /** The platform sent the card (`deduped`: an earlier card still covers this). */
@@ -122,6 +134,7 @@ export async function askPlatformToAuthorize(
     const shared = inFlight.get(key);
     if (shared) {
       const result = asRepeat(await shared);
+      if(!callerAllowed(args))return{kind:'unavailable',guardRefused:true};
       if (result.kind === 'unavailable' && result.guardRefused) {
         // The owner became invalid while resolving the person. That says
         // nothing about this caller: let valid joiners start or share a new
@@ -159,6 +172,7 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
+  const bindingKey=activePlatformCredentialBindingKey(),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
@@ -177,7 +191,16 @@ async function ask(
     };
     switch (result.status) {
       case 'sent': return { kind: 'sent', deduped: result.deduped, ...metadata };
-      case 'ready': return { kind: 'ready', ...metadata };
+      case 'ready': {
+        if(!callerAllowed(args))return{kind:'unavailable',guardRefused:true};
+        const now=d.now();
+        if(bindingKey&&bindingKey===activePlatformCredentialBindingKey()&&epoch===readCliAuthEpoch(args.openId??'')&&unionEpoch===readCliAuthEpoch(unionId)){
+          const receipt:PlatformAuthorizationReadyReceipt={appId:args.botConfig.larkAppId,openId:args.openId,unionId,tools,scopes,
+            bindingKey,epoch,unionEpoch,issuedAt:now,expiresAt:Math.min(now+5*60_000,result.expiresAt??Infinity)};
+          for(const observer of readyObservers)try{observer(receipt);}catch{/* optional host checkpoint recording must not change provider response */}
+        }
+        return { kind: 'ready', ...metadata };
+      }
       case 'undeliverable':
         logger.warn(`[platform-auth] platform could not deliver the authorization card: ${result.detail}`);
         return { kind: 'undeliverable', ...metadata };

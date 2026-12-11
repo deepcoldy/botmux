@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { InternalParentWaitStore } from '../src/core/internal-parent-wait.js';
 /**
  * Daemon-side prompt-cache keep-alive: session eligibility, the sweep, the
  * worker ack, and the idle-clock restore across a keep-alive's own busy edge.
@@ -247,4 +251,22 @@ describe('statuslineContextTokens', () => {
       claudeSession: { claudeSessionId: 'native-new' },
     })).toBeUndefined();
   });
+});
+
+it('waiting internal parent suppresses real keepalive sweep for two hours and resumes ordinary behavior afterward',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'keepalive-internal-wait-'));
+ try{
+  globalConfig.promptCache={ttl:'1h',keepalive:{enabled:true}};
+  const ds=session({larkAppId:'app'}),store=new InternalParentWaitStore(dir);
+  const turn={larkAppId:'app',sessionId:ds.session.sessionId,turnId:'original',dispatchAttempt:1};
+  const execution={workerGeneration:1,nativeSessionId:'native',nativeTurnId:'native-turn',runtimeBindingId:'binding'};
+  store.prepare({parentTaskId:'parent',planRevision:1,turn,execution,origin:{chatId:'chat',sourceMessageId:'original',requesterOpenId:'user',authContextRef:'host'}});
+  store.confirmTerminal(turn,execution);
+  const send=vi.fn(()=>true);
+  for(let minute=0;minute<=120;minute++) expect(runPromptCacheKeepaliveSweep([ds],{bot:{},dataDir:dir,send,log:()=>{},now:new Date(NOON.getTime()+minute*MIN)})).toBe(0);
+  expect(send).not.toHaveBeenCalled();
+  // A normal independent user session sharing the app must still use its policy.
+  const ordinary=session({larkAppId:'app',session:{sessionId:'other'}});
+  expect(runPromptCacheKeepaliveSweep([ordinary],{bot:{},dataDir:dir,send,log:()=>{},now:NOON})).toBe(1);
+ }finally{rmSync(dir,{recursive:true,force:true});}
 });

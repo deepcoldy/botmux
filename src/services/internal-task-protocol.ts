@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 /** Reserved wire prefix: malformed/unsupported envelopes never become chat prompts. */
 export const INTERNAL_TASK_PREFIX = 'BOTMUX_INTERNAL_TASK:';
 export const INTERNAL_TASK_KINDS = [
-  'OFFER', 'ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'CANCEL', 'RECEIPT',
+  'OFFER', 'ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'CANCEL', 'RECEIPT', 'PRESENCE', 'BLOCKED', 'RESUMED', 'USAGE', 'CONFIRMATION',
 ] as const;
 export type InternalTaskEventKind = typeof INTERNAL_TASK_KINDS[number];
 export interface InternalTaskEnvelope {
@@ -42,6 +42,10 @@ const fields = new Set(['version', 'eventId', 'kind', 'taskId', 'parentTaskId', 
   'planRevision', 'seq', 'sourceAppId', 'targetAppId', 'executionChatId', 'executionRootId', 'payload']);
 const idFields = ['eventId', 'taskId', 'parentTaskId', 'sourceAppId', 'targetAppId',
   'executionChatId', 'executionRootId'] as const;
+/** The registry/planner and wire boundary must agree before a plan is durable. */
+export function isInternalTaskId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(value);
+}
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -55,7 +59,7 @@ function internalTaskEnvelopeError(parsed: unknown): string | undefined {
   if (!record(parsed) || ![Object.prototype, null].includes(Object.getPrototypeOf(parsed))) return 'invalid_envelope';
   if (parsed.version !== 1) return 'unsupported_version';
   if (Object.keys(parsed).some(key => !fields.has(key))) return 'unknown_field';
-  if (idFields.some(key => typeof parsed[key] !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/.test(parsed[key] as string))) return 'invalid_identity_field';
+  if (idFields.some(key => !isInternalTaskId(parsed[key]))) return 'invalid_identity_field';
   if (!INTERNAL_TASK_KINDS.includes(parsed.kind as InternalTaskEventKind)) return 'unsupported_kind';
   if (['attempt', 'planRevision', 'seq'].some(key => !Number.isSafeInteger(parsed[key]) || (parsed[key] as number) < 1)) return 'invalid_counter';
   if (!record(parsed.payload)) return 'invalid_payload';
@@ -109,8 +113,10 @@ export function admitInternalTaskMessage(text: string, host: InternalTaskIngress
   if (validated.sourceAppId === validated.targetAppId) return reject('self_loop');
   if (validated.executionChatId !== host.chatId || validated.executionRootId !== host.rootId) return reject('execution_location_mismatch');
   const envelope = parsed as unknown as InternalTaskEnvelope;
-  return { kind: 'accepted', envelope, fingerprint: createHash('sha256').update(canonical(envelope)).digest('hex') };
+  return { kind: 'accepted', envelope, fingerprint: internalTaskFingerprint(envelope) };
 }
+
+export function internalTaskFingerprint(envelope:InternalTaskEnvelope):string { return createHash('sha256').update(canonical(envelope)).digest('hex'); }
 
 /** Receiver-scoped event key. Persist fingerprint atomically with state changes.
  * Altered content reusing an event ID is a conflict, not a second execution.

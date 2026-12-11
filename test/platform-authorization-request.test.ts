@@ -285,3 +285,18 @@ describe('askPlatformToAuthorize', () => {
     }
   });
 });
+
+it('publishes exact-scope ready evidence only from a current platform ready response',async()=>{
+ const platform=await import('../src/core/platform-credential-source.js');
+ const {observePlatformAuthorizationReady}=await import('../src/core/platform-authorization-request.js');
+ const binding=vi.spyOn(platform,'activePlatformCredentialBindingKey').mockReturnValue('test-binding');
+ const seen:any[]=[];const stop=observePlatformAuthorizationReady(r=>seen.push(r));
+ try{
+  const f=setup([{ok:true,status:'ready'}]);
+  expect(await askPlatformToAuthorize({botConfig:bot(['lark-user']),openId:'ou_a',scopes:['doc:write'],isCurrent:()=>true},f.deps)).toMatchObject({kind:'ready'});
+  expect(seen).toHaveLength(1);expect(seen[0]).toMatchObject({appId:'cli_bot',openId:'ou_a',unionId:'on_alice',tools:['lark-cli'],scopes:['doc:write'],bindingKey:'test-binding'});
+  let live=true;const g=setup([{ok:true,status:'ready'}]);g.deps.request.mockImplementation(async()=>{live=false;return{ok:true,status:'ready'};});
+  expect(await askPlatformToAuthorize({botConfig:bot(['lark-user']),openId:'ou_b',scopes:['doc:write'],isCurrent:()=>live},g.deps)).toMatchObject({kind:'unavailable'});
+  expect(seen).toHaveLength(1);
+ }finally{stop();binding.mockRestore();}
+});
