@@ -786,6 +786,9 @@ async function tryDispatchSuperAgentInbound(
     preDownloadedAttachments?: LarkAttachment[];
   },
 ): Promise<boolean> {
+  // 断线补收必须回到普通 CLI 的延迟提示路径；Super-Agent 一旦接管就会提前 return，
+  // 原 createdAt 与「先核对情况变化」的上下文都会丢失。实时消息仍照常分流。
+  if (ctx.ingressGapDelivery) return false;
   if (!activeSuperAgentService) return false;
   const formatResolved = (attachments: LarkAttachment[]) => {
     if (attachments.length === 0) return undefined;

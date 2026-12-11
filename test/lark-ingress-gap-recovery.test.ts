@@ -10,6 +10,7 @@ import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import ts from 'typescript';
 
 const net = vi.hoisted(() => ({
   transports: new Map<string, { dispatcher: any; lifecycle: any }>(),
@@ -86,7 +87,7 @@ import {
   __resetEventClaimsForTest,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
-import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS } from '../src/im/lark/ingress-gap-recovery.js';
+import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
 import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
 import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
@@ -215,6 +216,20 @@ function deferred<T = void>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(settle => { resolve = settle; });
   return { promise, resolve };
+}
+
+// 源码结构护栏(K2)：tryDispatchSuperAgentInbound 埋在 daemon 闭包中，当前没有可导入
+// seam；这里只切出并执行真实函数，断言其路由行为，不读取源码文本作断言。
+function daemonFunction(name: string, scope: Record<string, unknown>) {
+  const source = ts.createSourceFile('daemon.ts', readFileSync(join(process.cwd(), 'src/daemon.ts'), 'utf8'),
+    ts.ScriptTarget.Latest, true);
+  const declaration = source.statements.find(statement => ts.isFunctionDeclaration(statement)
+    && statement.name?.text === name);
+  if (!declaration) throw new Error(`Missing daemon function ${name}`);
+  const code = ts.transpileModule(declaration.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return new Function('scope', `with (scope) { ${code}; return ${name}; }`)(scope);
 }
 
 const turnIds = (bot: Bot) => bot.turns.map(turn => turn.data.message.message_id);
@@ -1236,6 +1251,38 @@ describe('人工干预与断点异常', () => {
 });
 
 describe('补收消息的判定口径', () => {
+  it('补收事件绕过 Super-Agent 接管，普通延迟提示路径保留原 createdAt', async () => {
+    const tryHandleInbound = vi.fn(async () => ({ handled: true, outcome: 'router_converged' }));
+    const markAdmitted = vi.fn();
+    const fn = daemonFunction('tryDispatchSuperAgentInbound', {
+      activeSuperAgentService: { tryHandleInbound },
+      formatAttachmentsHint: vi.fn(),
+      downloadResources: vi.fn(),
+      resolveAssistantSpawn: vi.fn(),
+      markIngressAdmitted: markAdmitted,
+      logger: { warn: vi.fn() },
+    });
+    const input = {
+      larkAppId: 'app_gap_superagent', chatId: 'oc_gap_superagent', chatType: 'group', scope: 'chat',
+      messageId: 'om_gap_superagent', text: '七小时前的问题', senderOpenId: USER, resources: [],
+    };
+    const createdAt = T0 + HOUR;
+
+    const recoveredHandled = await fn({ ingressGapDelivery: { createdAt } }, input);
+    expect(recoveredHandled).toBe(false);
+    expect(tryHandleInbound).not.toHaveBeenCalled();
+    expect(markAdmitted).not.toHaveBeenCalled();
+    const delayedPrompt = ingressGapApplicationContext({ createdAt });
+    expect(delayedPrompt).toContain('[延迟送达]');
+    expect(delayedPrompt).toContain(new Date(createdAt).toLocaleString('zh-CN', { hour12: false }));
+
+    // 非补收的实时消息仍按 #5031 正常分流，不能误伤新功能。
+    const liveHandled = await fn({}, input);
+    expect(liveHandled).toBe(true);
+    expect(tryHandleInbound).toHaveBeenCalledTimes(1);
+    expect(markAdmitted).toHaveBeenCalledTimes(1);
+  });
+
   it('断线中途短暂连上时实时处理过的消息，最终补收时去重已过期：不再派发', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_flap_live';
