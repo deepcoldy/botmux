@@ -231,6 +231,27 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
     expect(larkClient.getChatModeStrict).toHaveBeenCalledTimes(2);
   });
 
+  it('group-mention-mode projects, hot-reloads and validates the per-chat @ policy', async () => {
+    expect((await request('/api/groups')).body.chats[0].mentionMode).toBe('always');
+    expect(await request('/api/group-mention-mode/oc_a', { mode: 'never' }))
+      .toEqual({ status: 200, body: { ok: true, mode: 'never', chatId: 'oc_a' } });
+    expect(entry.chatMentionModes).toEqual({ oc_a: 'never' });
+    expect(botConfig.chatMentionModes).toEqual({ oc_a: 'never' });
+    expect((await request('/api/groups')).body.chats[0].mentionMode).toBe('never');
+
+    chatMode = 'topic';
+    expect(await request('/api/group-mention-mode/oc_a', { mode: 'always' }))
+      .toEqual({ status: 409, body: { ok: false, error: 'regular_group_required' } });
+    chatMode = 'unknown';
+    expect((await request('/api/group-mention-mode/oc_a', { mode: 'always' })).status).toBe(503);
+    chatMode = 'group';
+    for (const body of [{}, { mode: 'bogus' }, null]) {
+      expect((await request('/api/group-mention-mode/oc_a', body)).status).toBe(400);
+    }
+    expect((await request('/api/group-mention-mode/not-a-chat', { mode: 'always' })).status).toBe(400);
+    expect(botConfig.chatMentionModes).toEqual({ oc_a: 'never' });
+  });
+
   it('reads entry Agent statistics only from the daemon’s bound Bot and surfaces store failure', async () => {
     const path = '/api/entry-agent-stats';
     const rows = [{ source: 'webhook' as const, connectorId: 'ops', agent: { kind: 'cli' as const, selectionKey: 'traex' },

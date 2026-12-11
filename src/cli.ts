@@ -26352,6 +26352,15 @@ switch (command) {
     process.exitCode = await runApiTokenCommand(process.argv.slice(3));
     break;
   }
+  case 'hosted': {
+    const { runHostedCommand } = await import('./cli/hosted-command.js');
+    process.exitCode = await runHostedCommand(process.argv.slice(3), {
+      isRunning: appId => listOnlineDaemons().some(daemon => daemon.larkAppId === appId),
+      startBot: appId => ensureBotDaemonStarted(appId, { quiet: true }),
+      stopBot: appId => ensureBotDaemonStopped(appId, { quiet: true }),
+    });
+    break;
+  }
   case 'bind': {
     // `botmux bind <platform-url>|<code>` — URL 登录或一次性凭证绑定
     const { cmdBind } = await import('./platform/bind.js');

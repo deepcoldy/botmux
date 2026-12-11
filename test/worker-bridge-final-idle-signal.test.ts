@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 
-function bridge(events: Array<{ kind: string }>) {
+function bridge(events: Array<{ kind: string }>, predecessorSettled = false) {
   const fireIdle = vi.fn();
   const backend = {};
   const scope: Record<string, unknown> = {
@@ -32,7 +32,7 @@ function bridge(events: Array<{ kind: string }>) {
     lastStructuredBridgeActivityAtMs: 0,
     backend,
     OrcaBackend: class {},
-    codexBridgeQueue: { ingest() {}, peek: () => [] },
+    codexBridgeQueue: { ingest: () => predecessorSettled, peek: () => [] },
     observeStructuredBackgroundTasks() {},
     cliAdapter: { postTerminalPromptFence: true },
     armPostTerminalInputFence() {},
@@ -79,6 +79,20 @@ describe('structured bridge final → idle signal', () => {
       await nextTick();
       expect(run.fireIdle).not.toHaveBeenCalled();
     }
+  });
+
+  it('signals idle when an empty drain settles a rollout predecessor', () => {
+    const run = bridge([], true);
+    run.ingest();
+    expect(run.fireIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers the idle owed by a non-signalling rollout settlement', async () => {
+    const run = bridge([], true);
+    run.ingest({ signalIdle: false });
+    expect(run.fireIdle).not.toHaveBeenCalled();
+    await nextTick();
+    expect(run.fireIdle).toHaveBeenCalledTimes(1);
   });
 
   it('owes nothing for a drain without a final', async () => {
