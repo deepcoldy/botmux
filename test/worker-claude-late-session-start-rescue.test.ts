@@ -357,6 +357,27 @@ describe('swallowed first input after timeout fallback and late startup SessionS
     }
   });
 
+  it.each([
+    ['SGR-only escapes', '\x1b[31m\x1b[1m\x1b[0m'],
+    ['alt-buffer clear prefix', '\x1b[?1049h\x1b[H\x1b[2J'],
+  ])('does not rewrite when the screen is %s with no visible glyph', async (_name, ansiOnly) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    h.scope.captureBackendScreen = () => ansiOnly;
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('blocks a queued successor from flushing while the one replay write is in flight', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
@@ -425,6 +446,8 @@ describe('late-startup replay fence covers all PTY writers', () => {
     h.scope.pendingInjections.push({ command: '/compact', barrier: false });
     h.scope.webTerminalInputWireDirty = () => false;
     h.scope.recoverSessionRenameAfterPersistentReattach = () => false;
+    h.scope.canStartInjectionFlush = canStartInjectionFlush;
+    h.scope.idleDetector.reset = vi.fn();
     const rawWriter = vi.fn(async (_target: unknown, _command: string, beforeWrite?: () => void) => {
       beforeWrite?.();
     });

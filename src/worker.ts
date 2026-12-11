@@ -38257,15 +38257,18 @@ function scheduleSubmitFailureNotify(
       //
       // The rewrite is an irreversible second physical paste, so the screen
       // evidence must be POSITIVE and usable: an authoritative backend (tmux/
-      // pty, not the snapshot-only ZMX) and a non-empty captured screen. A
-      // capture failure, an empty/blank read, or a non-authoritative backend is
-      // "cannot see the composer", not "the composer is empty" — failing open
-      // here could paste a second copy over an actually parked draft.
+      // pty, not the snapshot-only ZMX) and a non-empty VISIBLE screen. tmux
+      // capture-pane -e / alt-buffer emits SGR and ESC[?1049h/H/2J sequences
+      // that make the raw string non-empty even when no glyph is visible, so
+      // judge the ANSI-stripped text. A capture failure, an empty/ANSI-only
+      // read, or a non-authoritative backend is "cannot see the composer", not
+      // "the composer is empty" — failing open here could paste a second copy
+      // over an actually parked draft.
       if (
         gated.reason === 'record-missing-after-session-start'
         && lateStartupReplayEligible()
         && backendScreenEvidenceIsAuthoritativeForMutation()
-        && submitDiagnosisScreen.trim().length > 0
+        && stripAnsiScreenText(submitDiagnosisScreen).trim().length > 0
         && submitDiagnosis.reason !== 'logged_out'
         && submitDiagnosis.reason !== 'interactive_menu'
         && submitDiagnosis.reason !== 'session_locked'
