@@ -41714,10 +41714,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               const row = ds?.session ?? sessionStore.getOwnedSession(sessionId);
               const marker = row && (row as import('./services/session-store.js').InternalTaskSession).internalTask;
               if(!ds?.worker&&marker?.phase==='reserved'){
-                controls.releaseSlot(sessionId,{reason:'never_started',workerGeneration:null,turnId:null});
-                if(row)sessionStore.closeSession(sessionId);
-                if(ds){ds.initialStartPending=false;for(const[key,value]of activeSessions)if(value===ds)activeSessions.delete(key);}
-                controls.cancellationHandled(sessionId);continue;
+                let released=false;
+                try { released=controls.releaseSlot(sessionId,{reason:'never_started',workerGeneration:null,turnId:null})===true; }
+                catch { released=false; }
+                const rebound=controls.slotExecution(sessionId);
+                if(released||!rebound){
+                  if(row)sessionStore.closeSession(sessionId);
+                  if(ds){ds.initialStartPending=false;for(const[key,value]of activeSessions)if(value===ds)activeSessions.delete(key);}
+                  controls.cancellationHandled(sessionId);continue;
+                }
+                if(rebound.workerGeneration===null){
+                  // Release not confirmed and still unbound: keep the durable
+                  // cancellation pending instead of dropping it.
+                  controls.deferCancellation(sessionId,'reserved_release_unconfirmed');
+                  continue;
+                }
+                // A binding won in the gap: fall through to precise close.
               }
               if(controls.settleStoppedCancellation(sessionId))continue;
               if(ds?.workerGeneration&&ds.currentTurnId)controls.bindSlotExecution(sessionId,ds.currentTurnId,ds.workerGeneration);

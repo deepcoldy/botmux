@@ -57,18 +57,35 @@ export async function reconcileInternalWorkerCancellation(controls:InternalTaskW
  if(!slot){controls.cancellationHandled(sessionId);return 'stopped';}
  let timer:ReturnType<typeof setTimeout>|undefined;
  try {
-   const { workerGeneration, turnId } = slot;
+   let { workerGeneration, turnId } = slot;
    if (workerGeneration === null && turnId === null) {
      // A claimed admission slot whose native execution never bound a
      // generation/turn means the worker never started (startup hydration or
-     // session creation failed before bindSlotExecution). For a cancelled
-     // control this is a proven no-start: release without a native close
-     // readback. releaseSlot re-reads the live binding and control status in
-     // its write transaction, so a concurrent bind/start makes it throw and
-     // we fall through to the generation-bound reconciliation below.
-     controls.releaseSlot(sessionId, { reason:'never_started', workerGeneration:null, turnId:null });
-     controls.cancellationHandled(sessionId);
-     return 'stopped';
+     // session creation failed before bindSlotExecution). Attempt the proven
+     // no-start release; only a confirmed release may settle cancellation.
+     let released = false;
+     try {
+       released = controls.releaseSlot(sessionId, { reason:'never_started', workerGeneration:null, turnId:null }) === true;
+     } catch {
+       // Overtaken by a bind in the release gap, or the two-phase finalize
+       // could not commit. Re-read the binding below.
+       released = false;
+     }
+     if (released) {
+       controls.cancellationHandled(sessionId);
+       return 'stopped';
+     }
+     const rebound = controls.slotExecution(sessionId);
+     if (rebound && rebound.workerGeneration !== null && rebound.turnId !== null) {
+       // A startup bound the exact generation/turn during the release gap:
+       // fall through to the precise generation-bound native-close path.
+       workerGeneration = rebound.workerGeneration;
+       turnId = rebound.turnId;
+     } else {
+       // Release not confirmed and no binding won: keep the durable
+       // reconciliation pending instead of marking cancellation handled.
+       throw new Error('never_started_release_unconfirmed');
+     }
    }
    if (workerGeneration !== null && turnId !== null) {
      // A joined or delayed callback may belong to a previous execution.
@@ -89,9 +106,13 @@ export async function reconcileInternalWorkerCancellation(controls:InternalTaskW
        confirmed = result.ok && result.outcome === 'closed' && notified && hasReceipt();
      }
      if (confirmed) {
-       controls.releaseSlot(sessionId, { reason:'native_close', workerGeneration, turnId });
-       controls.cancellationHandled(sessionId);
-       return 'stopped';
+       const released = controls.releaseSlot(sessionId, { reason:'native_close', workerGeneration, turnId }) === true;
+       if (released) {
+         controls.cancellationHandled(sessionId);
+         return 'stopped';
+       }
+       // False means the slot was already gone or finalization was overtaken;
+       // fall through to durable reconciliation rather than declaring stopped.
      }
    }
  }catch{/* Exact native outcome may be unknown; never fabricate a stop proof. */}
