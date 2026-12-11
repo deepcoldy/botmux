@@ -470,6 +470,12 @@ export interface CardUsageSnapshot {
    *  on): advisor on with its display name, or the CLI's own words when it
    *  set but will not use it. Absent ⇒ no note line. */
   advisorNote?: { kind: 'on'; name: string } | { kind: 'text'; text: string };
+  /** This session's Advisor picker (bots.json `claudeAdvisorButton` on, a
+   *  Claude Code version that takes the per-launch flag). Values are
+   *  `default` | `on:<model>` | `off`. `pending`: the running process does not
+   *  carry the saved choice yet; `nextStart`: no live process, so the next
+   *  start applies it. Absent ⇒ no picker. */
+  advisorControl?: { choices: string[]; selected: string; pending: boolean; nextStart?: true };
   /** bots.json `cardFooterExtension` 命令给出的自定义段（已收成短单行纯文本），
    *  渲染时转义并接在用量段末尾。缺省 ⇒ 与未配置时逐字节相同。 */
   extensionSegments?: string[];

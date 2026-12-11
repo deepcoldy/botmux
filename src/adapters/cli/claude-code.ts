@@ -47,6 +47,7 @@ import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 import { ensureLeadOnlyPluginDir } from '../../skills/lead-only-guard.js';
 import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
 import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
+import { resolveClaudeAdvisorLaunch } from '../../services/claude-advisor-session.js';
 import { decideStartupSwitchConfirm } from '../../utils/claude-switch-confirm.js';
 import { unwrapClaudePastedContent } from '../../utils/prompt-display-strip.js';
 import { botmuxGatewayServerConfig } from '../../core/plugins/mcp/gateway-installer.js';
@@ -1305,7 +1306,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1342,6 +1343,10 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (variant.supportsEffortFlag && reasoningEffort && CLAUDE_EFFORT_LEVELS.has(reasoningEffort)) {
         args.push('--effort', reasoningEffort);
       }
+      // This session's Advisor (live-card choice): `--advisor <model>` for this
+      // process only. Claude Code's own /advisor would save it as the default
+      // for every later session. Off rides the environment (worker.ts).
+      args.push(...resolveClaudeAdvisorLaunch({ launch: claudeAdvisor, adapterId: variant.id, cliVersion }).args);
       if (!disableCliBypass) {
         args.push('--dangerously-skip-permissions');
       }

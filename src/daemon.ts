@@ -821,6 +821,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
 import { classifySlash, isCliIndependentNoSessionCommand, isExplicitCliSelectionText, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
@@ -33947,6 +33948,16 @@ const cardCommandQueue = cardCommandQueueEdges({
   log: (ds, line) => logger.info(`[${tag(ds)}] ${line}`),
 });
 export const __testOnly_cardCommandQueue = cardCommandQueue;
+/** A Claude Code Advisor pick saved while the session was not free reloads it
+ * at the next settled turn boundary; same lock and admission as the queued
+ * clicks above, so anything already waiting runs first. */
+const claudeAdvisorApply = claudeAdvisorEdges({
+  serialize: (ds, run) => withActiveSessionKeyLock(activeSessions,
+    threadDeliveryKey(ds.larkAppId, ds.scope ?? ds.session.scope ?? 'thread', ds.runtimeRoutingAnchor ?? sessionAnchorId(ds)),
+    () => runDetachedBotTurnAdmission(ds.larkAppId, run)),
+  postCard: (ds, rootId, card) => sessionReply(rootId, card, 'interactive', ds.larkAppId),
+  log: (ds, line) => logger.info(`[${tag(ds)}] ${line}`),
+});
 export const __testOnly_threadDeliveryKey = threadDeliveryKey;
 
 async function handleThreadReply(
@@ -39980,6 +39991,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onScreenStatus(ds, context) {
       if (context.status === 'idle' || context.status === 'limited') resumeQueuedForks(ds);
       void cardCommandQueue.screenStatus(ds, context.status);
+      void claudeAdvisorApply.screenStatus(ds, context.status);
       observeAutoCompact(ds, context.status);
       // A main-bot wake waits for its main session to be idle; the end of a
       // wake turn there also ends a checkpoint's review (bot-executed runs only).
@@ -40180,6 +40192,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
       resumeQueuedForks(ds);
       void cardCommandQueue.turnTerminal(ds);
+      void claudeAdvisorApply.turnTerminal(ds);
       // Principal lanes are parallel across runtime keys but own a durable,
       // full-turn FIFO inside each key. Release/advance only on this exact
       // terminal edge; a stale terminal cannot dequeue a newer head.

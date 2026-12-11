@@ -394,6 +394,7 @@ import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
+import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
@@ -47577,6 +47578,7 @@ async function spawnCliBody(
     reasoningEffort: launchReasoningEffort,
     qoderReasoningEffort: cfg.qoderReasoningEffort,
     reasoningEffortOptional: cfg.reasoningEffortOptional,
+    claudeAdvisor: cfg.claudeAdvisor,
     ...(isCodexAppCliId(cfg.cliId) ? {
       // The runner needs this only for a missing-thread fresh fallback. Match
       // codexLaunchReasoningEffort: a wrapper/profile/remote provider cannot
@@ -48073,6 +48075,13 @@ async function spawnCliBody(
   }
   if (injectClaudeSandbox) childEnv.IS_SANDBOX = '1';
   if (claudeResumeTokenThreshold) childEnv.CLAUDE_CODE_RESUME_TOKEN_THRESHOLD = claudeResumeTokenThreshold;
+  // This session's Advisor choice from the live card. Off is an environment
+  // variable (it wins over the user's saved advisorModel and over the flag);
+  // on is `--advisor <model>` from buildArgs. Same decision for both.
+  const claudeAdvisorLaunch = resolveClaudeAdvisorLaunch({
+    launch: cfg.claudeAdvisor, adapterId: cliAdapter.id, cliVersion: cfg.cliVersion,
+  });
+  Object.assign(childEnv, claudeAdvisorLaunch.env);
   // Adapter-supplied env: points Claude-family forks at their data root (Seed's
   // CLAUDE_CONFIG_DIR → `.claude-runtime`) and enables opt-in OSC 7501 where
   // supported (Kimi / Antigravity >= 1.5.10). Keys here are also in the tmux
@@ -50830,6 +50839,11 @@ async function spawnCliBody(
     }
   }
   lastSpawnPersistentReattach = actuallyReattachedPersistent;
+  // The live card shows a pending Advisor choice until a new process carries
+  // it. A reattach keeps the report of the process that is still running.
+  if (!actuallyReattachedPersistent && !cfg.adoptMode && cliAdapter.id === 'claude-code') {
+    send({ type: 'claude_advisor_launch', key: claudeAdvisorLaunch.key });
+  }
   if (cfg.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput && !cfg.adoptMode
     && !isRemoteBackendType(effectiveBackendType)
     && typeof antigravityPersistentCliVersion === 'function') {
@@ -59213,6 +59227,12 @@ async function sendFatalWorkerErrorAndExit(
     ? `Fatal worker error (full text, local log only): ${rawMessage}`
     : `Fatal worker error: ${rawMessage}`);
   const sandboxNamespace = sandboxNamespaceDiagnosis(rawMessage);
+  // The chat-safe message above strips the dead pane's last screen (which
+  // carries the CLI's exact advisor rejection). Forward that evidence
+  // structurally so the daemon can clear the choice before a supervisor
+  // replacement relaunches the same rejected model. Strict signature only.
+  const advisorRejected = isExplicitClaudeAdvisorRejection(rawMessage);
+  const advisorModel = advisorRejected ? claudeAdvisorRejectedModel(rawMessage) : undefined;
   await sendAndFlush({
     type: 'error',
     message,
@@ -59221,6 +59241,7 @@ async function sendFatalWorkerErrorAndExit(
     // Carry the durable attempt so the daemon can leave a meeting delivery
     // failure to the receipt/lease recovery path instead of replying out-of-band.
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    ...(advisorRejected ? { advisorRejected: true as const, ...(advisorModel ? { advisorModel } : {}) } : {}),
   });
   log('Fatal worker error delivered; exiting process');
   await stopOwnedProcessesForShutdown();
@@ -61523,7 +61544,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           preservePending: true,
           allowUnconfirmedActivationReplay: msg.allowUnconfirmedActivationReplay === true && !!msg.attemptId,
           immediate: msg.reason === 'account_rotation',
-          skipRestartBudget: !!msg.updateWorkingDir || !!msg.topicEffort || msg.reason === 'account_rotation',
+          // launchSettingChange: a reload the user asked for to apply a per-session
+          // launch setting (the card's Advisor pick), not crash recovery.
+          skipRestartBudget: !!msg.updateWorkingDir || !!msg.topicEffort || msg.reason === 'account_rotation'
+            || msg.launchSettingChange === true,
           ...(msg.topicEffort ? { exactResumeSessionId: msg.topicEffort.nativeSessionId } : {}),
           ...(msg.reason === 'account_rotation' ? { restartCause: 'antigravity-account-rotation' as const } : {}),
         },

@@ -222,7 +222,7 @@ describe('live-card command buttons and Claude effort apply-now', () => {
     expect(bad!.claudeEffortApplyNow).toBeUndefined();
   });
 
-  it('the Advisor button is on only for true; a malformed model falls back to none', () => {
+  it('the Advisor picker is on only for true; a malformed model falls back to none', () => {
     const [on] = parseBotConfigsFromText(JSON.stringify([entry({ claudeAdvisorButton: true, claudeAdvisorButtonModel: ' fable ' })]));
     expect(on!.claudeAdvisorButton).toBe(true);
     expect(on!.claudeAdvisorButtonModel).toBe('fable');
