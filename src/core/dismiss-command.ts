@@ -4,22 +4,39 @@
  * a chat is gone (disbanded, or the bot was removed).
  */
 import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { Session } from '../types.js';
 import type { DaemonSession } from './types.js';
+import { config } from '../config.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { isSharedAdoptPersistedSession, isSharedAdoptSession } from './shared-adopt.js';
 import { describeCloseResidual, parseCloseResidual } from './close-residual.js';
 import { closeSession } from './worker-pool.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
-import { findOnlineDaemon } from '../utils/daemon-discovery.js';
+import { findOnlineDaemon, type OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 import { getSessionGroup, removeSessionGroup } from '../services/session-groups-store.js';
 import { listSessionsStrict, findActiveSessionsByChatStrict } from '../services/session-store.js';
-import { botProvablyOwnsChat, disbandChat, probeChatGone } from '../services/groups-store.js';
+import { acquireChatDeletionGuardSync, getChatDeletionGuardSync, type ChatDeletionGuard } from '../services/chat-deletion-guard.js';
+import { disbandChat, probeChatGone, probeChatRetained, proveLocalBotOnlyChat, type LocalBotOnlyChatProof } from '../services/groups-store.js';
+import { clearPendingDismiss, getPendingDismiss, mergePendingDismiss, type PendingDismissRecord } from '../services/pending-dismiss-store.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 
 /** A peer daemon that has not answered by then is treated as an unverified close. */
 const PEER_CLOSE_TIMEOUT_MS = 60_000;
+const DISMISS_LOCK_WAIT_MS = 180_000;
+
+/** Serialize the whole dismissal across every local daemon sharing a data dir.
+ *  Always acquire this BEFORE a per-Bot mutation gate: peer close IPC needs the
+ *  peer's gate, so the opposite order can deadlock two cross-Bot dismissals. */
+function withDismissChatLock<T>(dataDir: string, chatId: string, fn: () => Promise<T>): Promise<T> {
+  const key = createHash('sha256').update(chatId).digest('hex');
+  const target = join(dataDir, 'dismiss-locks', key);
+  mkdirSync(dirname(target), { recursive: true });
+  return withFileLock(target, fn, { maxWaitMs: DISMISS_LOCK_WAIT_MS });
+}
 
 /** One session dismissal closes. Peers belong to other bots on this machine. */
 export interface DismissSession {
@@ -29,15 +46,25 @@ export interface DismissSession {
   resident: boolean;
 }
 
+interface DismissClosure {
+  /** Includes earlier failed-disband attempts once a disband really succeeds. */
+  workingDirs: string[];
+  closedSessionCount: number;
+  /** Host-only clean-only cleanup is restricted to this invocation's targets. */
+  cleanupWorkingDirs?: string[];
+  disbandedByAppId?: string;
+  ordinaryGroup?: true;
+}
+
 /** Outcomes never conflate successful session teardown with group deletion. */
 export type DismissResult =
   /** `ordinaryGroup`: the chat has no session-group registration. */
   | { status: 'confirm'; state: string; sessions: DismissSession[]; ordinaryGroup?: true }
   | { status: 'close_failed' | 'residual'; detail?: string }
   | { status: 'peer_offline'; larkAppIds: string[] }
-  /** `workingDirs`: where the closed sessions ran, for the worktree cleanup offer. */
-  | { status: 'dismissed'; workingDirs: string[]; closedSessionCount: number; ordinaryGroup?: true }
-  | { status: 'unsupported' | 'owner_only' | 'no_permission' | 'shared_adopt' | 'changed' | 'disband_failed' | 'unavailable' };
+  | ({ status: 'dismissed' | 'closed' } & DismissClosure)
+  | ({ status: 'disband_failed'; error?: string } & DismissClosure)
+  | { status: 'unsupported' | 'owner_only' | 'no_permission' | 'shared_adopt' | 'changed' | 'unavailable' };
 
 type CloseFailure = { kind: 'failed' | 'residual'; reason: string };
 
@@ -70,10 +97,10 @@ interface CloseOneOutcome {
 /** Close one session; the outcome carries the verified failure or the
  *  alreadyClosed flag from the close result (own closeSession or peer IPC).
  *  Success is represented by `failure` being absent. */
-async function closeOne(ownAppId: string, target: ChatSession): Promise<CloseOneOutcome> {
+async function closeOne(ownAppId: string, target: ChatSession, cardVisibility?: 'private'): Promise<CloseOneOutcome> {
   const id = target.session.sessionId;
   if (target.larkAppId === ownAppId) {
-    const closed = await closeSession(id);
+    const closed = await closeSession(id, cardVisibility ? { cardVisibility } : undefined);
     if (!closed.ok) return { alreadyClosed: false, failure: { kind: 'failed', reason: [closed.error, closed.taskId].filter(Boolean).join(' · ') } };
     if (!closed.known) return { alreadyClosed: false, failure: { kind: 'failed', reason: 'unknown_session' } };
     if (closed.outcome !== 'closed') return { alreadyClosed: false, failure: { kind: 'residual', reason: describeCloseResidual(closed.residual) } };
@@ -85,6 +112,10 @@ async function closeOne(ownAppId: string, target: ChatSession): Promise<CloseOne
   const res = await fetchDaemonIpc(daemon.ipcPort, `/api/sessions/${encodeURIComponent(id)}/close`, {
     method: 'POST',
     signal: AbortSignal.timeout(PEER_CLOSE_TIMEOUT_MS),
+    ...(cardVisibility ? {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cardVisibility }),
+    } : {}),
   });
   const body = await res.json().catch(() => undefined) as Record<string, unknown> | undefined;
   if (!res.ok || body?.ok !== true) {
@@ -116,9 +147,10 @@ async function closeAll(
   ownAppId: string,
   targets: ChatSession[],
   botName: (larkAppId: string) => string = app => app,
+  cardVisibility?: 'private',
 ): Promise<{ failure?: DismissResult; newlyClosed: number }> {
   const settle = async (s: ChatSession): Promise<[ChatSession, CloseOneOutcome]> => {
-    try { return [s, await closeOne(ownAppId, s)]; }
+    try { return [s, await closeOne(ownAppId, s, cardVisibility)]; }
     catch (err) { return [s, { alreadyClosed: false, failure: { kind: 'failed', reason: err instanceof Error ? err.message : String(err) } }]; }
   };
   const settled: Array<[ChatSession, CloseOneOutcome]> = [];
@@ -150,6 +182,255 @@ interface DismissRequest {
   activeSessions: ReadonlyMap<string, DaemonSession>;
   /** Display name for failure details; defaults to the app id. */
   botName?: (larkAppId: string) => string;
+  /** Trusted host IPC executes directly; it never fabricates a Feishu user. */
+  trustedHost?: boolean;
+  /** Defaults to true. False closes sessions but preserves the chat/registration. */
+  disbandChat?: boolean;
+  cardVisibility?: 'private';
+  /** Test/store isolation; production uses the daemon's configured data dir. */
+  dataDir?: string;
+}
+
+function closeOwnSession(sessionId: string, cardVisibility?: 'private') {
+  return cardVisibility ? closeSession(sessionId, { cardVisibility }) : closeSession(sessionId);
+}
+
+async function disbandWithLocalPeers(
+  larkAppId: string,
+  chatId: string,
+  peers: readonly OnlineDaemonInfo[],
+): Promise<{ ok: true; larkAppId: string } | { ok: false; error: string }> {
+  const own = await disbandChat(larkAppId, chatId);
+  if (own.ok) return { ok: true, larkAppId };
+  const errors = [own.error];
+  for (const peer of peers) {
+    try {
+      const response = await fetchDaemonIpc(peer.ipcPort, `/api/groups/${encodeURIComponent(chatId)}/disband`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(PEER_CLOSE_TIMEOUT_MS),
+      });
+      const body = await response.json().catch(() => undefined) as { ok?: unknown; error?: unknown } | undefined;
+      if (response.ok && body?.ok === true) return { ok: true, larkAppId: peer.larkAppId };
+      errors.push(typeof body?.error === 'string' ? body.error : `http_${response.status}`);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  return { ok: false, error: errors.filter(Boolean).join('; ') };
+}
+
+function completeDismissal(args: {
+  request: DismissRequest;
+  dataDir: string;
+  deletionGuard: ChatDeletionGuard;
+  pending: PendingDismissRecord;
+  ordinaryGroup?: true;
+  cleanupWorkingDirs?: string[];
+  disbandedByAppId?: string;
+  afterDisbanded?: () => void;
+}): DismissResult {
+  const { request, dataDir, deletionGuard, pending, ordinaryGroup } = args;
+  try { deletionGuard.complete(); }
+  catch (error) { logger.warn(`[dismiss] cannot finalize deletion tombstone: ${error}`); }
+  args.afterDisbanded?.();
+  try {
+    clearPendingDismiss(dataDir, request.chatId);
+  } catch (error) {
+    // The chat is already gone. Keep the successful outcome truthful and leave
+    // the stale record to expire rather than hiding the completed dismissal.
+    logger.warn(`[dismiss] cannot clear retry context: ${error}`);
+  }
+  return {
+    status: 'dismissed',
+    workingDirs: pending.workingDirs,
+    closedSessionCount: pending.closedSessionCount,
+    ...(request.trustedHost ? { cleanupWorkingDirs: args.cleanupWorkingDirs ?? [] } : {}),
+    ...(request.trustedHost && args.disbandedByAppId ? { disbandedByAppId: args.disbandedByAppId } : {}),
+    ...(ordinaryGroup ? { ordinaryGroup } : {}),
+  };
+}
+
+/** Recover an already-finished deletion before ordinary ownership is checked:
+ * a dissolved chat can no longer prove Bot ownership, but its operation-owned
+ * marker and authoritative read-back still prove the successful outcome. */
+async function recoverDismissedGroup(args: DismissRequest): Promise<DismissResult | undefined> {
+  if (args.disbandChat === false) return undefined;
+  const dataDir = args.dataDir ?? config.session.dataDir;
+  const previousGuard = getChatDeletionGuardSync(dataDir, args.chatId);
+  if (!previousGuard) return undefined;
+  const pending = getPendingDismiss(dataDir, args.chatId);
+  // A completed tombstone is permanent history, not a reason to send a second
+  // receipt. Recover it only while a failed-disband journal still needs settling.
+  if (previousGuard.phase === 'completed' && !pending) return undefined;
+  const pendingContext = pending ?? {
+    workingDirs: [], closedSessionCount: 0, createdAt: Date.now(), updatedAt: Date.now(),
+  };
+  if (previousGuard.phase === 'pending') {
+    const gone = await probeChatGone(args.larkAppId, args.chatId);
+    if (gone !== 'disbanded') {
+      const retained = gone === 'bot_removed' || await probeChatRetained(args.larkAppId, args.chatId) === true;
+      if (retained) return undefined;
+      return {
+        status: 'disband_failed', error: 'deletion_guard_unconfirmed',
+        workingDirs: pendingContext.workingDirs, closedSessionCount: pendingContext.closedSessionCount,
+        ...(args.trustedHost ? { cleanupWorkingDirs: [] } : {}),
+      };
+    }
+  }
+  const entry = getSessionGroup(args.chatId);
+  return completeDismissal({
+    request: args,
+    dataDir,
+    deletionGuard: previousGuard,
+    pending: pendingContext,
+    ordinaryGroup: entry ? undefined : true,
+    cleanupWorkingDirs: [],
+    afterDisbanded: entry ? () => removeSessionGroup(args.chatId) : undefined,
+  });
+}
+
+/** Persist the fully-closed context before disbanding, then merge every failed
+ *  attempt into the eventual receipt. Cleanup-only calls deliberately neither
+ *  create nor consume pending state. */
+async function finishDismissal(args: {
+  request: DismissRequest;
+  targets: ChatSession[];
+  newlyClosed: number;
+  ordinaryGroup?: true;
+  ownership?: Extract<LocalBotOnlyChatProof, { ok: true }>;
+  registrationUnchanged?: () => boolean;
+  afterDisbanded?: () => void;
+}): Promise<DismissResult> {
+  const { request, targets, newlyClosed, ordinaryGroup } = args;
+  const currentDirs = [...new Set(targets.map(workingDirOf).filter((dir): dir is string => !!dir))];
+  const hostFields = request.trustedHost ? { cleanupWorkingDirs: currentDirs } : {};
+  const inventorySettled = () => chatInventory(request.larkAppId, request.chatId, request.activeSessions).size === 0
+    && (args.registrationUnchanged?.() ?? true);
+  if (request.disbandChat === false) {
+    if (!inventorySettled()) return { status: 'changed' };
+    return {
+      status: 'closed', workingDirs: currentDirs, closedSessionCount: newlyClosed,
+      ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
+    };
+  }
+
+  const dataDir = request.dataDir ?? config.session.dataDir;
+  let pending: PendingDismissRecord = getPendingDismiss(dataDir, request.chatId) ?? {
+    workingDirs: currentDirs,
+    closedSessionCount: newlyClosed,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  const failed = (error: string): DismissResult => ({
+    status: 'disband_failed', error,
+    workingDirs: pending.workingDirs, closedSessionCount: pending.closedSessionCount,
+    ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
+  });
+
+  // An earlier invocation may have failed with an unknown Lark outcome. Only a
+  // new explicit dismissal (already serialized by withDismissChatLock) may
+  // recover that marker, after an authoritative read-back. Ordinary creators
+  // still treat every pending/completed marker as a hard refusal.
+  let deletionGuard: ChatDeletionGuard | undefined;
+  let recoveredDisbanded: { ok: true; larkAppId?: string } | undefined;
+  const previousGuard = getChatDeletionGuardSync(dataDir, request.chatId);
+  if (previousGuard?.phase === 'completed') {
+    deletionGuard = previousGuard;
+    recoveredDisbanded = { ok: true };
+  } else if (previousGuard) {
+    const gone = await probeChatGone(request.larkAppId, request.chatId);
+    if (gone === 'disbanded') {
+      deletionGuard = previousGuard;
+      recoveredDisbanded = { ok: true };
+    } else {
+      const retained = gone === 'bot_removed' || await probeChatRetained(request.larkAppId, request.chatId) === true;
+      if (!retained) return failed('deletion_guard_unconfirmed');
+      try { previousGuard.abort(); }
+      catch (error) {
+        logger.warn(`[dismiss] cannot take over stale deletion guard: ${error}`);
+        return failed('deletion_guard_abort_failed');
+      }
+    }
+  }
+
+  if (deletionGuard && recoveredDisbanded) {
+    return completeDismissal({
+      request, dataDir, deletionGuard, pending, ordinaryGroup,
+      cleanupWorkingDirs: currentDirs,
+      afterDisbanded: args.afterDisbanded,
+    });
+  }
+
+  // The durable marker, not a repeated inventory read, closes the async window
+  // through pending writes, membership revalidation and peer disband fallback.
+  // Any creator that committed before this fence is visible to inventorySettled;
+  // later create/resume/transfer writes fail at the session-store boundary.
+  if (!deletionGuard && !recoveredDisbanded) {
+    deletionGuard = acquireChatDeletionGuardSync(dataDir, request.chatId, inventorySettled);
+    if (!deletionGuard) return { status: 'changed' };
+  }
+  if (!deletionGuard) return { status: 'unavailable' };
+  const abortGuard = (): boolean => {
+    try { deletionGuard.abort(); return true; }
+    catch (error) {
+      logger.warn(`[dismiss] cannot release deletion guard: ${error}`);
+      return false;
+    }
+  };
+
+  try {
+    pending = mergePendingDismiss(dataDir, request.chatId, currentDirs, newlyClosed);
+  } catch (error) {
+    logger.warn(`[dismiss] cannot persist retry context: ${error}`);
+    const released = abortGuard();
+    return {
+      status: 'disband_failed', error: released ? 'pending_store_unavailable' : 'deletion_guard_abort_failed',
+      workingDirs: currentDirs, closedSessionCount: newlyClosed,
+      ...hostFields, ...(ordinaryGroup ? { ordinaryGroup } : {}),
+    };
+  }
+
+  let ownership = args.ownership;
+  if (ownership?.multiBot) {
+    const fresh = await proveLocalBotOnlyChat(request.larkAppId, request.chatId);
+    if (!fresh.ok) {
+      const released = abortGuard();
+      return failed(released ? fresh.reason : 'deletion_guard_abort_failed');
+    }
+    ownership = fresh;
+  }
+  let disbanded: { ok: true; larkAppId?: string } | { ok: false; error: string } = await disbandWithLocalPeers(
+    request.larkAppId,
+    request.chatId,
+    ordinaryGroup ? ownership?.onlinePeers ?? [] : [],
+  );
+  if (!disbanded.ok) {
+    logger.warn(`[dismiss] group deletion failed: ${disbanded.error}`);
+    // A missing/negative ACK is not proof that the group survived. Preserve the
+    // marker on an unknown outcome; reopen admissions only on positive read-back
+    // that the chat was retained (or this Bot was merely removed from it).
+    const gone = await probeChatGone(request.larkAppId, request.chatId);
+    if (gone === 'disbanded') {
+      disbanded = { ok: true };
+    } else {
+      const retained = gone === 'bot_removed' || await probeChatRetained(request.larkAppId, request.chatId) === true;
+      if (retained) {
+        const released = abortGuard();
+        return failed(released ? disbanded.error : 'deletion_guard_abort_failed');
+      }
+      return failed(disbanded.error);
+    }
+  }
+  return completeDismissal({
+    request,
+    dataDir,
+    deletionGuard,
+    pending,
+    ordinaryGroup,
+    cleanupWorkingDirs: currentDirs,
+    disbandedByAppId: disbanded.ok ? disbanded.larkAppId : undefined,
+    afterDisbanded: args.afterDisbanded,
+  });
 }
 
 /**
@@ -159,15 +440,23 @@ interface DismissRequest {
  */
 async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult> {
   if (args.chatType === 'p2p') return { status: 'unsupported' };
-  if (!await botProvablyOwnsChat(args.larkAppId, args.chatId)) return { status: 'no_permission' };
+  const ownership = await proveLocalBotOnlyChat(args.larkAppId, args.chatId);
+  if (!ownership.ok) {
+    if (ownership.reason === 'multi_bot_unverified') {
+      const targets = [...chatInventory(args.larkAppId, args.chatId, args.activeSessions).values()];
+      const blocked = inventoryBlocker(args.larkAppId, targets);
+      if (blocked?.status === 'peer_offline') return blocked;
+    }
+    return { status: 'no_permission' };
+  }
   const targets = [...chatInventory(args.larkAppId, args.chatId, args.activeSessions).values()];
   const blocked = inventoryBlocker(args.larkAppId, targets);
   if (blocked) return blocked;
   const state = createHash('sha256').update(JSON.stringify([
-    args.larkAppId, args.chatId, args.senderId,
+    args.larkAppId, args.chatId, args.trustedHost ? 'trusted_host' : args.senderId,
     targets.map(s => keyOf(s.larkAppId, s.session.sessionId)).sort(),
   ])).digest('hex');
-  if (args.confirmedState !== state) {
+  if (!args.trustedHost && args.confirmedState !== state) {
     return {
       status: 'confirm',
       state,
@@ -175,37 +464,34 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
       ordinaryGroup: true,
     };
   }
-  const closeOutcome = await closeAll(args.larkAppId, targets, args.botName);
+  const closeOutcome = await closeAll(args.larkAppId, targets, args.botName, args.cardVisibility);
   if (closeOutcome.failure) return closeOutcome.failure;
-  if (chatInventory(args.larkAppId, args.chatId, args.activeSessions).size > 0) return { status: 'changed' };
-  const result = await disbandChat(args.larkAppId, args.chatId);
-  if (!result.ok) {
-    logger.warn(`[dismiss] group deletion failed: ${result.error}`);
-    return { status: 'disband_failed' };
-  }
-  const workingDirs = targets.map(workingDirOf).filter((dir): dir is string => !!dir);
-  return {
-    status: 'dismissed',
-    workingDirs: [...new Set(workingDirs)],
-    closedSessionCount: closeOutcome.newlyClosed,
+  return await finishDismissal({
+    request: args,
+    targets,
+    newlyClosed: closeOutcome.newlyClosed,
     ordinaryGroup: true,
-  };
+    ownership,
+  });
 }
 
 /**
  * Validate the current group and explicit confirmation, close every local
  * bot's session in it, and only then disband it. The caller authenticates the
  * human operator first. The bot mutation gate prevents same-bot
- * admission/resume during this sequence; peer admissions are caught by the
- * post-teardown inventory instead.
+ * admission/resume during this sequence; the cross-daemon deletion fence
+ * prevents peer admissions from the final inventory check through disband.
  */
 export async function dismissSessionGroup(args: DismissRequest): Promise<DismissResult> {
   try {
-    return await withBotTurnMutation(args.larkAppId, async (): Promise<DismissResult> => {
+    return await withDismissChatLock(args.dataDir ?? config.session.dataDir, args.chatId, async () => {
+      const recovered = await recoverDismissedGroup(args);
+      if (recovered) return recovered;
+      return withBotTurnMutation(args.larkAppId, async (): Promise<DismissResult> => {
       const entry = getSessionGroup(args.chatId);
       if (!entry) return await dismissOrdinaryGroup(args);
       if (args.rootId !== args.chatId) return { status: 'unsupported' };
-      if (entry.ownerOpenId !== args.senderId) return { status: 'owner_only' };
+      if (!args.trustedHost && entry.ownerOpenId !== args.senderId) return { status: 'owner_only' };
       const live = [...args.activeSessions.values()].find(ds =>
         ds.larkAppId === args.larkAppId && ds.session.sessionId === entry.lastSessionId);
       const session = listSessionsStrict().find(s => s.sessionId === entry.lastSessionId);
@@ -222,12 +508,12 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
       if (blocked) return blocked;
 
       const state = createHash('sha256').update(JSON.stringify([
-        args.larkAppId, args.chatId, args.senderId, session.sessionId,
+        args.larkAppId, args.chatId, args.trustedHost ? 'trusted_host' : args.senderId, session.sessionId,
         session.createdAt, session.status, session.closedAt, live?.spawnedAt,
         // A session that appears after the card was shown must be confirmed again.
         others.map(s => keyOf(s.larkAppId, s.session.sessionId)).sort(),
       ])).digest('hex');
-      if (args.confirmedState !== state) {
+      if (!args.trustedHost && args.confirmedState !== state) {
         const residentRow = inventory.get(residentKey);
         return {
           status: 'confirm',
@@ -240,32 +526,28 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
       }
 
       // Co-resident sessions first: if any refuses, the group's own session stays up.
-      const othersOutcome = await closeAll(args.larkAppId, others, args.botName);
+      const othersOutcome = await closeAll(args.larkAppId, others, args.botName, args.cardVisibility);
       if (othersOutcome.failure) return othersOutcome.failure;
 
-      const closed = await closeSession(session.sessionId);
+      const closed = await closeOwnSession(session.sessionId, args.cardVisibility);
       if (!closed.ok) return { status: 'close_failed', detail: [closed.error, closed.taskId].filter(Boolean).join(' · ') };
       if (!closed.known) return { status: 'close_failed' };
       if (closed.outcome !== 'closed') return { status: 'residual', detail: describeCloseResidual(closed.residual) };
-      // Re-read after teardown so a new or foreign session is not abandoned.
-      if (chatInventory(args.larkAppId, args.chatId, args.activeSessions).size > 0) return { status: 'changed' };
-      const current = getSessionGroup(args.chatId);
-      if (!current || current.lastSessionId !== session.sessionId || current.ownerOpenId !== args.senderId) {
-        return { status: 'changed' };
-      }
-      const result = await disbandChat(args.larkAppId, args.chatId);
-      if (!result.ok) {
-        logger.warn(`[dismiss] group deletion failed: ${result.error}`);
-        return { status: 'disband_failed' };
-      }
-      removeSessionGroup(args.chatId);
-      const workingDirs = [live?.workingDir ?? session.workingDir, ...others.map(workingDirOf)]
-        .filter((dir): dir is string => !!dir);
-      return {
-        status: 'dismissed',
-        workingDirs: [...new Set(workingDirs)],
-        closedSessionCount: othersOutcome.newlyClosed + (closed.alreadyClosed ? 0 : 1),
-      };
+      return await finishDismissal({
+        request: args,
+        targets: [
+          { larkAppId: args.larkAppId, session, live },
+          ...others,
+        ],
+        newlyClosed: othersOutcome.newlyClosed + (closed.alreadyClosed ? 0 : 1),
+        registrationUnchanged: () => {
+          const current = getSessionGroup(args.chatId);
+          return !!current && current.lastSessionId === session.sessionId
+            && current.ownerOpenId === (args.trustedHost ? entry.ownerOpenId : args.senderId);
+        },
+        afterDisbanded: () => removeSessionGroup(args.chatId),
+      });
+    });
     });
   } catch (err) {
     logger.warn(`[dismiss] group preserved or deletion unconfirmed: ${err}`);
@@ -290,7 +572,8 @@ export async function closeSessionsInGoneChat(args: {
     return;
   }
   try {
-    await withBotTurnMutation(args.larkAppId, async () => {
+    await withDismissChatLock(config.session.dataDir, args.chatId, async () =>
+      withBotTurnMutation(args.larkAppId, async () => {
       const own = new Set<string>();
       for (const s of listSessionsStrict()) {
         if (s.chatId === args.chatId && s.status === 'active' && (s.larkAppId ?? args.larkAppId) === args.larkAppId) own.add(s.sessionId);
@@ -310,7 +593,11 @@ export async function closeSessionsInGoneChat(args: {
         }
       }
       if (getSessionGroup(args.chatId)) removeSessionGroup(args.chatId);
-    });
+      if (args.reason === 'disbanded') {
+        try { clearPendingDismiss(config.session.dataDir, args.chatId); }
+        catch (error) { logger.warn(`${tag}: cannot clear dismiss retry context: ${error}`); }
+      }
+    }));
   } catch (err) {
     logger.warn(`${tag}: sessions not closed: ${err}`);
   }

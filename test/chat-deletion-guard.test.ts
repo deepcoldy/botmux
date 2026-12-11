@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   acquireChatDeletionGuardSync,
+  ChatDeletionGuardOwnershipError,
   ChatDeletionInProgressError,
   withChatSessionCreationFenceSync,
 } from '../src/services/chat-deletion-guard.js';
@@ -41,6 +42,7 @@ describe('chat deletion creation fence', () => {
     expect(store.findActiveSessionsByChatStrict('chat-delete')).toEqual([]);
 
     completed!.complete();
+    expect(() => completed!.abort()).toThrow(ChatDeletionGuardOwnershipError);
     expect(() => store.createSession('chat-delete', 'root-after-delete', 'queued late')).toThrow(ChatDeletionInProgressError);
     expect(acquireChatDeletionGuardSync(dataDir, 'chat-delete', () => true)).toBeUndefined();
 
@@ -75,6 +77,9 @@ describe('chat deletion creation fence', () => {
     );
     expect(guard).toBeDefined();
     try {
+      // Close replay remains legal under the marker; only new-active transitions are fenced.
+      expect(() => store.closeSession(session.sessionId)).not.toThrow();
+      expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');
       expect(() => store.createSession('chat-resume', 'root-resume-other', 'ordinary blocked')).toThrow(ChatDeletionInProgressError);
       expect(() => store.reactivateClosedSession(session.sessionId)).toThrow(ChatDeletionInProgressError);
       expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');
