@@ -797,6 +797,18 @@ describe('isCommandTargetOnly — app_id 形态本 bot 识别', () => {
     expect(isCommandTargetOnly(msg, 'ou_me', INVITE, APPID)).toBe(true);
   });
 
+  it('post placeholder: bot at-node key maps to app_id AFTER cmd → true', () => {
+    const msg = { content: JSON.stringify({ title: '', content: [[
+      { tag: 'at', user_id: '@_user_1', user_name: 'Op' },
+      { tag: 'text', text: ' /invite ' },
+      { tag: 'at', user_id: '@_user_2', user_name: 'Me' },
+    ]] }), mentions: [
+      { key: '@_user_1', id: { open_id: 'ou_op' }, name: 'Op' },
+      { key: '@_user_2', id: APPID, id_type: 'app_id', name: 'Me' },
+    ] };
+    expect(isCommandTargetOnly(msg, 'ou_me', INVITE, APPID)).toBe(true);
+  });
+
   it('text: bot @ed as app_id BEFORE cmd (operator role) → false (not target-only)', () => {
     const msg = { content: JSON.stringify({ text: '@_user_1 /invite @_user_2' }), mentions: [
       { key: '@_user_1', id: APPID, id_type: 'app_id', name: 'Me' },

@@ -107,24 +107,27 @@ function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPat
   if (!Array.isArray(inner?.content)) return out;
   // 先定位命令词文本节点的序号，再只收其后的 at 节点。
   let seq = 0, cmdSeq = -1;
-  const ats: Array<{ id: string; name: string; seq: number }> = [];
+  const ats: Array<{ id: string; raw: string; name: string; seq: number }> = [];
   for (const para of inner.content) {
     if (!Array.isArray(para)) continue;
     for (const node of para) {
       if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
       if (node?.tag === 'at' && node.user_id) {
         // post 的 at.user_id 常是 mention 占位 key（@_user_N），真实身份在 message.mentions 里；
-        // 查不到对应 mention 时丢弃，绝不把占位 key 当身份写入授权。
-        const id = resolvePostAtId(node.user_id, message?.mentions);
-        if (id) ats.push({ id, name: node.user_name ?? id, seq });
+        // 查不到对应 mention 时不给身份（openId 为空），绝不把占位 key 当身份写入授权。
+        // 映射不到时保留为「未解析目标」（id 为空），让 /grant 走 fail-closed usage，而不是退化成整群授权。
+        const id = resolvePostAtId(node.user_id, message?.mentions) ?? '';
+        ats.push({ id, raw: node.user_id, name: node.user_name ?? (id || node.user_id), seq });
       }
       seq++;
     }
   }
   for (const a of ats) {
-    if (a.id === botOpenId || seen.has(a.id)) continue;
+    const dedup = a.id || a.raw;
+    if ((a.id && a.id === botOpenId) || seen.has(dedup)) continue;
     if (cmdSeq >= 0 && a.seq <= cmdSeq) continue;   // 命令词之前 = 操作 bot 点名，剔除
-    seen.add(a.id);
+    seen.add(dedup);
+    if (!a.id) { out.push({ openId: '', name: a.name }); continue; }
     // 群外 bot 的 at 节点 user_id 是 `cli_` 前缀 app_id（open_id 恒为 `ou_`，不冲突）→
     // 归到 appId 让 /invite 直接拿去拉人；否则按 open_id（/grant、群内 bot）。
     const isAppId = /^cli_/.test(a.id);
@@ -220,7 +223,10 @@ export function isCommandTargetOnly(
       for (const node of para) {
         if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
         // post at 节点：user_id 可能是本 bot 的 open_id（群内）或 app_id（cli_ 前缀，群外形态）。
-        if (mySeq < 0 && node?.tag === 'at' && node.user_id && (node.user_id === botOpenId || node.user_id === botAppId)) mySeq = seq;
+        if (mySeq < 0 && node?.tag === 'at' && node.user_id) {
+          const id = resolvePostAtId(node.user_id, message?.mentions);
+          if (id && (id === botOpenId || id === botAppId)) mySeq = seq;
+        }
         seq++;
       }
     }
