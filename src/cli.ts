@@ -3882,7 +3882,7 @@ async function startConfiguredFleet(
         // from the unit. Reuse the login-shell PATH already probed before lock.
         loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
-    console.log(`   autostart 主 unit 已同步到当前启动路径`);
+    console.log(`   autostart 启动项已同步到当前启动路径`);
   }
   // NOT UNDER systemd. Nobody reads a dashboard link at boot, and this poll waits
   // up to DASHBOARD_READY_WAIT_MS (90s) — exactly the DefaultTimeoutStartUSec on a
@@ -4315,7 +4315,7 @@ async function cmdRestart(): Promise<void> {
       // Probed above, outside this lock.
       loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
-      console.log(`autostart 主 unit 已同步到当前启动路径`);
+      console.log(`autostart 启动项已同步到当前启动路径`);
     }
     console.log('✅ daemon 已重启');
   }, { maxWaitMs: 5_000 });
