@@ -396,7 +396,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.wecom.core.p2pOpen', 'botDefaults.wecom.core.autoGrantRequestCards',
       'botDefaults.wecom.core.grantRequestToOwnerDm', 'botDefaults.wecom.core.grantDefaultDuration',
       'botDefaults.wecom.core.messageQuotaDefaultLimit', 'botDefaults.wecom.core.trustSameOwnerBots',
-      'botDefaults.wecom.core.botToBotSameDir',
+      'botDefaults.wecom.core.botToBotSameDir', 'botDefaults.wecom.core.botToBotMention',
     ],
   },
   {
@@ -1162,6 +1162,7 @@ export async function fetchDetectedModels(
 ): Promise<{
   models: string[];
   source: 'live' | 'static';
+  defaultModel?: string;
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
   capabilityStatus?: 'confirmed' | 'unconfirmed';
@@ -1207,9 +1208,13 @@ export async function fetchDetectedModels(
         .map(([model, levels]) => [model, (levels as unknown[])
           .filter((level): level is string => typeof level === 'string')]))
       : undefined;
+    const defaultModel = typeof body.defaultModel === 'string' && body.defaultModel.trim()
+      ? body.defaultModel.trim()
+      : undefined;
     return {
       models,
       source,
+      ...(defaultModel ? { defaultModel } : {}),
       ...(body.claudePickerReplace === true ? { claudePickerReplace: true } : {}),
       ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),

@@ -32,7 +32,14 @@ import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
 import { ON_DEMAND_USER_SCOPES, RESOURCE_DOWNLOAD_OAUTH_SCOPES } from './lark-scope-catalog.js';
+import { larkScopeSatisfies } from './lark-scope-match.js';
 import { isUsableOpenId } from './open-id.js';
+import {
+  hostedOAuthAppMarked,
+  hostedOAuthTransportFor,
+  hostedOAuthUnavailableError,
+  type HostedOAuthDevicePayload,
+} from './hosted-oauth-transport.js';
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
@@ -159,7 +166,8 @@ interface PendingLogin {
   redirectUri: string;
   appId: string;
   appSecret: string;
-  /** 租户品牌——决定回调换 token 时打哪个域名。缺省 feishu。 */
+  /** Hosted pending files deliberately persist no client secret. */
+  hosted?: true;
   brand: Brand;
   /** Origin frozen for this authorization's token/user-info calls. */
   openApiBaseUrl?: string;
@@ -447,6 +455,89 @@ export function userTokenAuthState(
   }
 }
 
+export interface UserTokenScopeCheckResult {
+  state: 'ready' | 'missing' | 'needs_login' | 'unknown';
+  grantedScopes: string[];
+  missingScopes: string[];
+  expiresAt?: string;
+  refreshExpiresAt?: string;
+}
+
+/**
+ * Pure read-only check of whether this person's local bot-app OAuth grant is
+ * still usable (active or refreshable) and records every requested scope.
+ *
+ * Strictly per-person and fail-closed:
+ * - An unusable open_id never falls through to an unattributed per-app file.
+ * - A token whose stored `scope` metadata is absent/empty reports `unknown`
+ *   rather than assuming scopes are present.
+ * - Never triggers network refresh, never mutates disk, and never returns
+ *   access/refresh token contents or unrelated granted scopes.
+ */
+export function checkUserTokenScopes(
+  appId: string,
+  brand: Brand = 'feishu',
+  openId: string | undefined,
+  requiredScopes: readonly string[],
+): UserTokenScopeCheckResult {
+  const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
+  if (!isUsableOpenId(openId)) {
+    return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+  try {
+    const loaded = loadTokenForApp(appId, brand, openId);
+    if (!loaded) {
+      return { state: 'needs_login', grantedScopes: [], missingScopes: required };
+    }
+    const { token } = loaded;
+    // Expiry timestamps alone are not enough: a hand-edited or partially
+    // written file can carry a future expires_at with no credential material.
+    // resolveUserToken() then yields an empty access token, so reporting ready
+    // would make the CLI exit 0 for a token that cannot be used.
+    const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
+    const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
+    // Mirror resolveTokenStoreFrom(): it short-circuits on a valid expires_at
+    // regardless of access material, and otherwise enters the refresh branch.
+    const accessExpiryValid = isValid(token.expires_at);
+    const accessValid = hasAccessToken && accessExpiryValid;
+    const refreshMetadataValid = hasRefreshToken
+      && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
+    // Refresh rescues any record whose access expiry is not valid (present but
+    // expired access, or empty access with a past expiry) when refresh material
+    // is usable. It must NOT rescue the inconsistent shape where expires_at is
+    // still valid but access_token is empty: the resolver short-circuits there
+    // and hands back an empty access token instead of refreshing.
+    const refreshOnly = !accessExpiryValid && refreshMetadataValid;
+    if (!accessValid && !refreshOnly) {
+      return { state: 'needs_login', grantedScopes: [], missingScopes: required };
+    }
+    const expiresAt = reportedExpiry(token.expires_at);
+    const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
+    const storedScopes = splitScopes(token.scope);
+    if (storedScopes.length === 0) {
+      return {
+        state: 'unknown',
+        grantedScopes: [],
+        missingScopes: required,
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      };
+    }
+    const isGranted = (scope: string) => storedScopes.some(granted => larkScopeSatisfies(scope, granted));
+    const grantedScopes = required.filter(isGranted);
+    const missingScopes = required.filter(scope => !isGranted(scope));
+    return {
+      state: missingScopes.length === 0 ? 'ready' : 'missing',
+      grantedScopes,
+      missingScopes,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+    };
+  } catch {
+    return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+}
+
 /**
  * 这个 app 下所有已授权的人。用于 Dashboard 的「已授权 N 人」与 /login status。
  * 只读文件名与内容里的归属字段，**不返回任何 token 内容**。
@@ -538,6 +629,16 @@ export function revokeLegacyUserTokenForKnownOwner(
   }, { maxWaitMs: 30_000 });
 }
 
+function hostedOAuthRequired(appId: string, appSecret: string): boolean {
+  return appSecret === '' || hostedOAuthAppMarked(appId);
+}
+
+function requireHostedOAuthTransport(appId: string) {
+  const transport = hostedOAuthTransportFor(appId);
+  if (!transport) throw hostedOAuthUnavailableError();
+  return transport;
+}
+
 // ─── Token refresh ────────────────────────────────────────────────────────────
 
 async function refreshToken(
@@ -549,20 +650,35 @@ async function refreshToken(
   openApiBaseUrl?: string,
 ): Promise<TokenStore | null> {
   const authEpoch = isUsableOpenId(token.openId) ? readUserTokenEpoch(appId, token.openId) : undefined;
+  // Configuration/transport absence is a deterministic hosted boundary error;
+  // keep it outside the legacy network catch so it remains diagnosable.
+  const hostedTransport = hostedOAuthRequired(appId, appSecret) ? requireHostedOAuthTransport(appId) : undefined;
   try {
-    const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
-      method: 'POST',
-      ...(signal ? { signal } : {}),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: token.refresh_token,
-        client_id: appId,
-        client_secret: appSecret,
-      }),
-    });
-    if (!res.ok) return null;
-    const data = await res.json() as TokenResponse;
+    let responseOK: boolean;
+    let data: TokenResponse;
+    if (hostedTransport) {
+      const result = await hostedTransport.refresh({
+        appId, brand, refreshToken: token.refresh_token,
+        ...(openApiBaseUrl ? { openApiBaseUrl } : {}), ...(signal ? { signal } : {}),
+      });
+      responseOK = result.ok;
+      data = result.body;
+    } else {
+      const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
+        method: 'POST',
+        ...(signal ? { signal } : {}),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: token.refresh_token,
+          client_id: appId,
+          client_secret: appSecret,
+        }),
+      });
+      responseOK = res.ok;
+      data = await res.json() as TokenResponse;
+    }
+    if (!responseOK) return null;
     signal?.throwIfAborted();
     if (data.error || !data.access_token) return null;
 
@@ -813,23 +929,30 @@ export async function requestUserAuthorization(
   const authEpoch = readUserTokenEpoch(appId, openId);
   const authorizationStartedAt = Date.now();
   const scopes = authorizationScopes(appId, brand, extraScopes, openId);
-  const response = await fetch(`${larkHosts(brand).accounts}/oauth/v1/device_authorization`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Authorization: `Basic ${Buffer.from(`${appId}:${appSecret}`).toString('base64')}`,
-    },
-    body: new URLSearchParams({ client_id: appId, scope: scopes.join(' ') }),
-    signal: AbortSignal.timeout(8_000),
-  });
-  const device = await response.json() as {
-    device_code?: string;
-    verification_uri_complete?: string;
-    expires_in?: number;
-    interval?: number;
-    error?: string;
-  };
-  if (!response.ok || device.error) throw new Error('device_authorization_failed');
+  const hostedTransport = hostedOAuthRequired(appId, appSecret) ? requireHostedOAuthTransport(appId) : undefined;
+  let responseOK: boolean;
+  let device: HostedOAuthDevicePayload;
+  if (hostedTransport) {
+    const result = await hostedTransport.beginDevice({
+      appId, brand, scopes, ...(openApiBaseUrl ? { openApiBaseUrl } : {}),
+      signal: AbortSignal.timeout(8_000),
+    });
+    responseOK = result.ok;
+    device = result.body;
+  } else {
+    const response = await fetch(`${larkHosts(brand).accounts}/oauth/v1/device_authorization`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${Buffer.from(`${appId}:${appSecret}`).toString('base64')}`,
+      },
+      body: new URLSearchParams({ client_id: appId, scope: scopes.join(' ') }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    responseOK = response.ok;
+    device = await response.json() as HostedOAuthDevicePayload;
+  }
+  if (!responseOK || device.error) throw new Error('device_authorization_failed');
   if (!device.device_code || !device.verification_uri_complete
     || !Number.isFinite(device.expires_in) || device.expires_in! <= 0) {
     throw new Error('invalid_device_authorization_response');
@@ -847,18 +970,29 @@ export async function requestUserAuthorization(
     nextPollAt = Date.now() + intervalMs;
     const signal = AbortSignal.timeout(Math.max(1, Math.min(8_000, expiresAt - Date.now())));
     try {
-      const tokenResponse = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-          device_code: deviceCode,
-          client_id: appId,
-          client_secret: appSecret,
-        }),
-        signal,
-      });
-      const data = await tokenResponse.json() as TokenResponse;
+      let tokenResponseOK: boolean;
+      let data: TokenResponse;
+      if (hostedTransport) {
+        const result = await hostedTransport.pollDevice({
+          appId, brand, deviceCode, ...(openApiBaseUrl ? { openApiBaseUrl } : {}), signal,
+        });
+        tokenResponseOK = result.ok;
+        data = result.body;
+      } else {
+        const tokenResponse = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+            device_code: deviceCode,
+            client_id: appId,
+            client_secret: appSecret,
+          }),
+          signal,
+        });
+        tokenResponseOK = tokenResponse.ok;
+        data = await tokenResponse.json() as TokenResponse;
+      }
       if (!isCurrent()) return { status: 'failed', error: 'authorization_origin_changed' };
       if (Date.now() >= expiresAt) return { status: 'failed', error: 'expired_token' };
       if (data.error === 'authorization_pending') return { status: 'pending' };
@@ -871,7 +1005,7 @@ export async function requestUserAuthorization(
       if (data.error === 'expired_token' || data.error === 'invalid_grant') {
         return { status: 'failed', error: 'expired_token' };
       }
-      if (!tokenResponse.ok || data.error || !data.access_token
+      if (!tokenResponseOK || data.error || !data.access_token
         || !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
         return { status: 'failed', error: 'authorization_token_failed' };
       }
@@ -881,7 +1015,9 @@ export async function requestUserAuthorization(
         // 判定不变：缺任何一项照样拒绝、不落盘。只是把「缺了哪几项」和「是不是因为应用新
         // 版本还在企业审核」带回去，免得用户和 agent 对着一个错误码猜原因。版本查询是
         // 只读的 best-effort：查不到（无权限 / 网络 / 超时）只少一句说明，不改结论。
-        const appVersionReview = await lookupAppVersionReview(appId, appSecret, brand, { signal, openApiBaseUrl });
+        const appVersionReview: AppVersionReviewLookup = hostedTransport
+          ? { state: 'unknown', reason: 'hosted OAuth transport has no app-version review capability' }
+          : await lookupAppVersionReview(appId, appSecret, brand, { signal, openApiBaseUrl });
         logger.info(
           `[user-token] authorization for ${appId} is missing scopes: ${missingScopes.join(' ')}`
           + ` (app version review: ${appVersionReview.state === 'in_review'
@@ -1002,6 +1138,8 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
 ): { authUrl: string; state: string } {
+  const hosted = hostedOAuthRequired(appId, appSecret);
+  if (hosted) requireHostedOAuthTransport(appId);
   const state = randomBytes(32).toString('hex');
   const redirectUri = resolveOAuthRedirectUri();
 
@@ -1027,7 +1165,8 @@ export function generateAuthUrl(
     state,
     redirectUri,
     appId,
-    appSecret,
+    appSecret: hosted ? '' : appSecret,
+    ...(hosted ? { hosted: true as const } : {}),
     brand,
     ...(openApiBaseUrl !== undefined ? { openApiBaseUrl } : {}),
     ...(isUsableOpenId(openId) ? { openId, authEpoch: readUserTokenEpoch(appId, openId) } : {}),
@@ -1199,7 +1338,9 @@ async function describeCallbackMissingScopes(pending: PendingLogin, grantedScope
   const granted = new Set(splitScopes(grantedScope));
   const missing = (pending.scopes ?? []).filter(scope => !granted.has(scope));
   if (missing.length === 0) return undefined;
-  const review = await lookupAppVersionReview(pending.appId, pending.appSecret, pending.brand, { openApiBaseUrl: pending.openApiBaseUrl });
+  const review = pending.hosted
+    ? { state: 'unknown' as const, reason: 'hosted OAuth transport has no app-version review capability' }
+    : await lookupAppVersionReview(pending.appId, pending.appSecret, pending.brand, { openApiBaseUrl: pending.openApiBaseUrl });
   logger.warn(
     `[user-token] OAuth login for ${pending.appId} saved without requested scopes: ${missing.join(' ')}`
     + ` (app version review: ${review.state}${review.state === 'in_review' && review.version ? ` ${review.version}` : ''})`,
@@ -1242,23 +1383,39 @@ export async function handleCallbackUrlDetailed(
 
   // Exchange code for token
   try {
-    const res = await fetch(`${larkHosts(pending.brand, pending.openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'authorization_code',
-        code,
-        client_id: pending.appId,
-        client_secret: pending.appSecret,
-        redirect_uri: pending.redirectUri,
-      }),
-    });
-
-    if (!res.ok) {
-      return { message: `❌ 授权失败：Token 端点返回 HTTP ${res.status}` };
+    const hostedTransport = hostedOAuthRequired(pending.appId, pending.appSecret)
+      ? requireHostedOAuthTransport(pending.appId) : undefined;
+    let responseOK: boolean;
+    let responseStatus: number;
+    let data: TokenResponse;
+    if (hostedTransport) {
+      const result = await hostedTransport.exchangeCode({
+        appId: pending.appId, brand: pending.brand, code, redirectUri: pending.redirectUri,
+        ...(pending.openApiBaseUrl ? { openApiBaseUrl: pending.openApiBaseUrl } : {}),
+      });
+      responseOK = result.ok;
+      responseStatus = result.status;
+      data = result.body;
+    } else {
+      const res = await fetch(`${larkHosts(pending.brand, pending.openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          code,
+          client_id: pending.appId,
+          client_secret: pending.appSecret,
+          redirect_uri: pending.redirectUri,
+        }),
+      });
+      responseOK = res.ok;
+      responseStatus = res.status;
+      data = await res.json() as TokenResponse;
     }
 
-    const data = await res.json() as TokenResponse;
+    if (!responseOK) {
+      return { message: `❌ 授权失败：Token 端点返回 HTTP ${responseStatus}` };
+    }
     if (data.error || !data.access_token) {
       return { message: `❌ 授权失败：${data.error_description || data.error || 'unknown error'}` };
     }

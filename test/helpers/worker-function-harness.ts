@@ -71,6 +71,7 @@ import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
+import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
@@ -599,6 +600,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
+    // sessionTmpRoot is pinned in the init handler; the AST-extracted function
+    // cannot see worker.ts's module import, so wire the real setter (Bun shard
+    // worker-absorbed-reply / queued-activation-reattach exercise init).
+    if (key === 'setWorkerSessionTempRoot') return setWorkerSessionTempRoot;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();
@@ -862,6 +867,10 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       // PR #4811 Codex Home pin in extracted IPC cases (contract/init paths).
       if (key === 'envSandboxMode') return envSandboxMode;
       if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
+    // sessionTmpRoot is pinned in the init handler; the AST-extracted function
+    // cannot see worker.ts's module import, so wire the real setter (Bun shard
+    // worker-absorbed-reply / queued-activation-reattach exercise init).
+    if (key === 'setWorkerSessionTempRoot') return setWorkerSessionTempRoot;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },

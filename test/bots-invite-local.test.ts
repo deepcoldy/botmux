@@ -218,6 +218,25 @@ describe('runLocalInvite', () => {
       already: [],
     });
   });
+
+  it('reauthorizes immediately before a batch and every individual retry', async () => {
+    const events: string[] = [];
+    const beforeWrite = vi.fn(async (_proxy: string, _chat: string, ids: string[]) => {
+      events.push(`auth:${ids.join(',')}`);
+    });
+    const addBots = vi.fn(async (_proxy: string, _chat: string, ids: string[]) => {
+      events.push(`write:${ids.join(',')}`);
+      return ids.map(id => ({ id, ok: ids.length === 1 }));
+    });
+    const r = await runLocalInvite({
+      proxyAppId: 'cli_p', chatId: 'oc_1', targets: [t('cli_a'), t('cli_b')],
+    }, deps({ beforeWrite, addBots }));
+    expect(events).toEqual([
+      'auth:cli_a,cli_b', 'write:cli_a,cli_b',
+      'auth:cli_a', 'write:cli_a', 'auth:cli_b', 'write:cli_b',
+    ]);
+    expect(r).toMatchObject({ ok: true });
+  });
 });
 
 describe('reconcileInviteCount (count-based shortfall)', () => {

@@ -94,6 +94,7 @@ import {
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
+import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -128,8 +129,10 @@ import type { FeedbackPolicy, FeedbackPolicyInput } from './services/feedback-po
 import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
+import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
+import { normalizeAutoCompactConfig, type AutoCompactConfig } from './services/auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -1797,6 +1800,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   promptCache?: PromptCacheConfig;
   /**
+   * Claude Code only: opt-in MCP isolation for this bot. `isolation.strictMcpConfig`
+   * makes the adapter pass `--strict-mcp-config` with an `--mcp-config` allowlist
+   * built from `isolation.allowedMcpServers` plus the botmux gateway server.
+   * Missing on both layers = off. Other CLIs ignore the block.
+   */
+  claudeCode?: ClaudeCodeBotConfig;
+  /**
    * Claude Code only: automatic continuation after a transient model-provider
    * failure for this bot. Each field overrides the machine-wide
    * `providerRecovery` in config.json; unset fields inherit it
@@ -1814,6 +1824,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * daemon's idle sweep.
    */
   idleAutoCompact?: IdleAutoCompactConfig;
+  /**
+   * Idle native `/compact` for this bot's sessions. Each field overrides
+   * the machine-wide `dashboard.autoCompact*` fields in config.json;
+   * unset fields inherit them (services/auto-compact-policy.ts).
+   * `maxTokens: 0` or `null` disables a global absolute cap for this bot
+   * without falling back to it. Missing on both layers = off.
+   */
+  autoCompact?: AutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -3242,6 +3260,7 @@ export function registerBot(cfg: BotConfig): BotState {
     cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
+  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -5250,6 +5269,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           return undefined;
         }
       })(),
+      claudeCode: (() => {
+        if (entry.claudeCode === undefined) return undefined;
+        try {
+          return normalizeClaudeCodeBotConfig(entry.claudeCode);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid claudeCode: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
       codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
@@ -5285,6 +5316,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      autoCompact: (() => {
+        if (entry.autoCompact === undefined) return undefined;
+        try {
+          return normalizeAutoCompactConfig(entry.autoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid autoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;

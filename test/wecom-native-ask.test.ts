@@ -407,6 +407,32 @@ describe('a button card answers with the core\u2019s draft', () => {
   expect(confirm.button_list?.some(button=>button.key==='ask:confirm')).toBe(true);
   expect(text(confirm)).not.toContain('✓');
  });
+ // Mutation: a page key that drops the confirmation, or a confirmation page
+ // drawn with the copy of the draft, turns this red.
+ it('paging the empty-answer confirmation stays on it: every page shows nothing ticked and confirms the empty answer',async()=>{
+  const three=(q:string)=>[0,1,2].map(i=>({key:`${q}${i}`,label:`${q.toUpperCase()} option ${i}`}));
+  const result=register({questions:[{prompt:'Pick A',multiSelect:true,options:three('a'),defaultSelectedKeys:['a0']},{prompt:'Pick B',multiSelect:true,options:three('b')}]});
+  const f=fixture();await f.dispatch();
+  // The gateway's copy keeps the default tick: the read after unticking it failed.
+  f.readsDown(true);
+  await expect(f.click('alice','ask:toggle:0:0','untick')).rejects.toThrow();
+  f.readsDown(false);
+  await f.click('alice','ask:submit','submit-empty');
+  const keys=(card:WecomTemplateCard)=>(card.button_list??[]).map(button=>button.key);
+  const shown=new Set<string>();
+  for(let turn=0;turn<2;turn++){
+   const card=f.updates.at(-1)!.card;
+   expect(keys(card),`page ${turn}`).toContain('ask:confirm');
+   expect(keys(card),`page ${turn}`).not.toContain('ask:submit');
+   expect(text(card),`page ${turn}`).not.toContain('✓');
+   for(const key of keys(card))if(key.startsWith('ask:toggle:'))shown.add(key);
+   await f.click('alice',keys(card).find(key=>key.startsWith('ask:page:'))!,`next-${turn}`);
+  }
+  // Both pages came by: all six options were offered.
+  expect(shown.size).toBe(6);
+  await f.click('alice','ask:confirm','confirm');
+  expect(await result).toMatchObject({kind:'answered',answers:[[],[]]});
+ });
 });
 
 // Review R2: the empty-answer confirmation must commit explicit empties even if

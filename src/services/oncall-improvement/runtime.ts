@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { getBot, getBotOpenId, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
@@ -11,21 +11,38 @@ import { askPlatformToAuthorize } from '../../core/platform-authorization-reques
 import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
+import { getLarkGatePriorAttemptErrors } from '../../im/lark/api-gate.js';
+import { classifyLarkError } from '../../im/lark/error-classify.js';
+import { extractLarkBusinessCode, LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_CHAT_RATE_LIMITED,
+  LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_USER_OUT_OF_AVAILABILITY, LARK_CODE_USER_SCOPE_MISSING } from '../../im/lark/lark-errors.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
-import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
+import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
+import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
+import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
-import { analyzeImprovement, analyzerFor, prepareImprovementTargets, supportsCurrentBotCli, type DroppedEdit } from './analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
-import { ImprovementStore, sha256, type ImprovementProposal, type ImprovementRun } from './store.js';
+import {
+  IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS,
+  ImprovementStore,
+  isResultDeliveryParked,
+  parkResultDelivery,
+  resultNoticeUnconfirmed,
+  sha256,
+  type ImprovementProposal,
+  type ImprovementResultNotice,
+  type ImprovementRun,
+  type ImprovementState,
+} from './store.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from './playbook-skill.js';
 import { repairOncallPermissions } from './permission-repair.js';
 import { oncallAuthorizationDiagnostics } from './authorization-diagnostics.js';
@@ -63,8 +80,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   const policy = boundLarkPlatformPolicy(bot);
   const local = policy === 'platform-only' ? null
     : await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal);
-  const missing = scopes.filter(scope => !local?.scopes?.includes(scope)
-    && !(scope === 'im:chat:read' && local?.scopes?.includes('im:chat')));
+  const missing = scopes.filter(scope => !(local?.scopes ?? []).some(granted => larkScopeSatisfies(scope, granted)));
   const credential = await deps.resolve({ bot, openId: owner, delegated: false,
     sessionId: `oncall-improvement:${bot.larkAppId}`, botAppToken: async () => missing.length ? null : local?.accessToken ?? null });
   signal.throwIfAborted();
@@ -94,7 +110,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   function denial(json: any): CredentialCheck | undefined {
     const missing = json?.error?.permission_violations?.flatMap((entry: any) =>
       scopes.includes(entry?.subject) ? [entry.subject as string] : []);
-    if ([99991672, 99991677, 99991661, 99991663].includes(json?.code)) return checked('user_authorization_required', missing?.length ? missing : scopes);
+    if ([99991672, 99991677].includes(json?.code)) return checked('user_authorization_required', missing?.length ? missing : scopes);
     if ([99991679, 230027].includes(json?.code)) {
       return checked(source === 'platform' ? 'user_authorization_required' : 'app_permissions_required',
         missing?.length ? missing : scopes);
@@ -107,7 +123,9 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   let transient = false;
   const probe: ReadLark = async (resource, params) => {
     const result = await read(resource, params);
-    authFailure ??= denial(result);
+    const accessDenial = denial(result);
+    authFailure ??= accessDenial;
+    if (result?.code && !accessDenial && classifyLarkError(result).classification === 'transient') transient = true;
     return result;
   };
   if (rules && groups.length) {
@@ -120,7 +138,12 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
       return checked('temporarily_unavailable');
     }
   }
+  let historyProbes = 0;
   for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, () => { transient = true; })) {
+    // Directory construction may see more than the historical 24-chat budget;
+    // readiness keeps its own bounded admission work instead.
+    if (historyProbes >= 24) break;
+    historyProbes++;
     try {
       const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
       if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
@@ -133,7 +156,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
 }
 
 type RuntimeDeps = {
-  bot: () => BotConfig; owner: () => string | undefined; groups: () => string[];
+  bot: () => BotConfig; botOpenId?: () => string | undefined; owner: () => string | undefined; groups: () => string[];
   sessions: typeof listSessionsStrict; now: () => number; credential: typeof checkOncallImprovementCredential;
   diagnostics?: typeof oncallAuthorizationDiagnostics;
   exchangeCallback?: typeof handleCallbackUrlDetailed;
@@ -141,9 +164,7 @@ type RuntimeDeps = {
   refreshCard?: (proposal: ImprovementProposal, current: () => boolean) => Promise<void>;
   pair?: (owner: string, nonce: string, code: string) => Promise<string>;
   notify: (proposal: ImprovementProposal, current: () => boolean) => Promise<string>;
-  /** Tell the owner why the isolated analyzer cannot run and direct them to settings. */
-  notifyFailure?: (owner: string, error: string, runId: string, current: () => boolean) => Promise<unknown>;
-  notifyManualFailure?: (owner: string, error: string, runId: string, current: () => boolean) => Promise<unknown>;
+  notifyResult?: (notice: Exclude<ImprovementResultNotice, { proposal: true }>, beforeWrite: () => void) => Promise<unknown>;
   notifyStarted?: (owner: string, runId: string, current: () => boolean, signal: AbortSignal) => Promise<unknown>;
 };
 
@@ -153,7 +174,15 @@ function stableFailure(error: unknown): string {
 }
 
 // Feishu deduplicates message UUIDs for one hour. Replay only within that window.
-const noticeUuidWindowMs = 60 * 60_000;
+const noticeUuidWindowMs = IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS;
+const blockedDeliveryCodes = new Set([LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USER_SCOPE_MISSING, LARK_CODE_USER_OUT_OF_AVAILABILITY]);
+const rejectedDeliveryCodes = new Set([...blockedDeliveryCodes, LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED]);
+const noticeIsUnconfirmed = resultNoticeUnconfirmed;
+const resultDeliveryBlocked = isResultDeliveryParked;
+function definitelyUnsent(error: unknown): boolean {
+  return [...getLarkGatePriorAttemptErrors(error), error].every(attempt =>
+    recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
+}
 
 function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
   const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
@@ -171,8 +200,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   let running = false;
   let closed = false;
   let controller: AbortController | undefined;
-  let notifying = false;
-  const manualFailuresInFlight = new Set<string>();
+  let deliveringResults = false;
   let pairing: { browser: string; owner: string; nonce: string; code: string; until: number; messageId?: string } | undefined;
   let paired: { browser: string; owner: string; until: number } | undefined;
 
@@ -208,43 +236,169 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const run = store.read().run;
     return run?.id === id && run.epoch === epoch && run.state === expected ? run : undefined;
   };
-  async function deliverManualFailure(id: string, epoch: number, owner: string) {
-    if (!deps.notifyManualFailure || manualFailuresInFlight.has(id)) return;
-    const pending = () => {
-      const run = currentRun(id, epoch, owner, 'failed');
-      const receipt = run?.manualFailureNotice;
-      return run?.startedNoticeSent && (!receipt || !receipt.sent && deps.now() - receipt.attemptedAt < noticeUuidWindowMs)
-        ? run : undefined;
-    };
-    const run = pending();
-    if (!run) return;
-    manualFailuresInFlight.add(id);
-    try {
-      await deps.notifyManualFailure(owner, run.error ?? 'run_failed', id, () => {
-        if (!pending()) return false;
-        return store.transaction(state => {
-          const run = state.run;
-          if (run?.id !== id || run.state !== 'failed' || state.configEpoch !== epoch) {
-            return { value: false, changed: false };
-          }
-          if (run.manualFailureNotice) {
-            return { value: !run.manualFailureNotice.sent
-              && deps.now() - run.manualFailureNotice.attemptedAt < noticeUuidWindowMs, changed: false };
-          }
-          run.manualFailureNotice = { attemptedAt: deps.now() };
-          return { value: true };
-        });
-      });
-      store.transaction(state => {
-        const receipt = state.run?.manualFailureNotice;
-        if (state.run?.id !== id || state.run.state !== 'failed' || !receipt || receipt.sent) {
-          return { value: undefined, changed: false };
-        }
-        receipt.sent = true;
-        return { value: undefined };
-      });
-    } finally { manualFailuresInFlight.delete(id); }
+  function migratePendingFailure(ctx: ReturnType<typeof reconcile>) {
+    const { owner, state } = ctx;
+    const run = state.run;
+    if (!owner || !run?.id || run.state !== 'failed' || run.epoch !== state.configEpoch || !valid(run.epoch, owner)) return;
+    if (run.resultQueued || (!run.startedNoticeSent || run.manualFailureNotice?.sent) && !state.failureNotice) return;
+    store.transaction(disk => {
+      if (disk.run?.id !== run.id || disk.run.state !== 'failed' || disk.run.resultQueued || disk.configEpoch !== run.epoch) {
+        return { value: undefined, changed: false };
+      }
+      const manual = disk.run.manualFailureNotice;
+      const scheduled = disk.failureNotice;
+      // Only upgrade an existing notification obligation. Historical runs
+      // without one cannot be distinguished from results already seen.
+      if (disk.run.startedNoticeSent && !manual?.sent) {
+        (disk.resultNotices ??= []).push({ runId: run.id, owner, error: run.error ?? 'run_failed',
+          attemptedAt: manual?.attemptedAt, recordedAt: deps.now(), legacyUuid: `failed-${run.id}` });
+      }
+      if (scheduled?.epoch === run.epoch && !scheduled.sent && (!disk.run.startedNoticeSent || scheduled.runId !== run.id)) {
+        // Old releases could reuse the first failure's ID for subsequent runs.
+        // Without that run's timestamps, preserve the unknown receipt without
+        // retrying outside a provable deduplication window.
+        (disk.resultNotices ??= []).push({ runId: scheduled.runId, owner, error: scheduled.error,
+          recordedAt: deps.now(), legacyUuid: `failure-${scheduled.runId}`,
+          ...(scheduled.runId === run.id ? { attemptedAt: run.startedAt } : { legacyUnconfirmed: true }) });
+      }
+      delete disk.run.manualFailureNotice;
+      disk.run.resultQueued = true;
+      delete disk.failureNotice;
+      return { value: undefined };
+    });
   }
+
+  function migratePendingProposals(state: ImprovementState) {
+    const needsNotice = (proposal: ImprovementState['proposals'][number]) =>
+      (proposal.state === 'pending' || proposal.notification.state === 'sending')
+      && proposal.notification.state !== 'sent' && proposal.notification.state !== 'failed';
+    const queued = new Set(state.resultNotices?.map(notice => notice.runId));
+    if (!state.proposals.some(proposal => needsNotice(proposal) && !queued.has(proposal.id))) return;
+    store.transaction(disk => {
+      const existing = new Set(disk.resultNotices?.map(notice => notice.runId));
+      const pending = disk.proposals.filter(proposal => needsNotice(proposal) && !existing.has(proposal.id));
+      for (const p of pending) {
+        (disk.resultNotices ??= []).push({ proposal: true, runId: p.id, owner: p.owner,
+          attemptedAt: p.notification.attemptedAt, recordedAt: deps.now() });
+      }
+      return { value: undefined, changed: pending.length > 0 };
+    });
+  }
+
+  async function deliverResults() {
+    if (deliveringResults || closed) return;
+    const owner = deps.owner();
+    if (!owner || !eligible(deps.bot())) return;
+    const due = (notice: ImprovementResultNotice) => {
+      const now = deps.now();
+      const delay = recoveryNoticeRetryDelayMs(notice.retryCount ?? 1);
+      return (notice.proposal || !!deps.notifyResult) && notice.owner === owner && !noticeIsUnconfirmed(notice, now)
+        && (notice.lastAttemptAt === undefined || now - notice.lastAttemptAt >= delay);
+    };
+    const snapshot = store.read();
+    if (resultDeliveryBlocked(snapshot, owner) || !snapshot.resultNotices?.some(due)) return;
+    deliveringResults = true;
+    try {
+      // Run completion and future ticks can overlap, including across runtime
+      // replacement. Only one sender may update a receipt at a time.
+      await withFileLock(store.path + '.result-notice', async () => {
+        const state = store.read();
+        if (resultDeliveryBlocked(state, owner)) return;
+        for (const notice of state.resultNotices?.filter(due) ?? []) {
+          const ownsResult = () => !closed && deps.owner() === owner && eligible(deps.bot());
+          if (!ownsResult()) break;
+          const priorAttempt = notice.attemptedAt;
+          const proposal = notice.proposal ? store.readProposal(notice.runId) : undefined;
+          if (notice.proposal && !proposal) continue;
+          let wrote = false;
+          let messageId: string | undefined;
+          const beforeWrite = () => {
+            if (!ownsResult()) throw new Error('owner_changed');
+            const current = store.transaction(state => {
+              if (resultDeliveryBlocked(state, owner)) return { value: false, changed: false };
+              const record = state.resultNotices?.find(item => item.runId === notice.runId);
+              // The transport may call beforeWrite again on an API retry.
+              const index = proposal && state.proposals.find(item => item.id === proposal.id);
+              if (proposal && (!index || index.state !== proposal.state
+                || index.state === 'pending' && !valid(index.epoch, owner))) return { value: false, changed: false };
+              if (!record || (wrote
+                ? deps.now() - record.attemptedAt! >= noticeUuidWindowMs
+                : !due(record))) return { value: false, changed: false };
+              record.attemptedAt ??= deps.now();
+              record.lastAttemptAt = deps.now();
+              if (index) index.notification = { state: 'sending', attemptedAt: record.attemptedAt };
+              return { value: true };
+            });
+            if (!current) throw new Error('stale_result_notice');
+            wrote = true;
+          };
+          try {
+            if (proposal) {
+              messageId = await deps.notify(proposal, () => { beforeWrite(); return true; });
+            } else if (!notice.proposal) {
+              await deps.notifyResult!(notice, beforeWrite);
+            }
+          } catch (error) {
+            const blocked = blockedDeliveryCodes.has(extractLarkBusinessCode(error) ?? 0);
+            store.transaction(state => {
+              const record = state.resultNotices?.find(item => item.runId === notice.runId);
+              if (!record) return { value: undefined, changed: false };
+              // Clear the timestamp only for a first, provably unsent attempt.
+              // A subsequent transport error cannot settle an earlier attempt.
+              if (priorAttempt === undefined && definitelyUnsent(error)) {
+                delete record.attemptedAt;
+                const index = proposal && state.proposals.find(item => item.id === proposal.id);
+                if (index) index.notification = { state: 'pending' };
+              }
+              record.retryCount = (record.retryCount ?? 0) + 1;
+              if (blocked) record.blocked = true;
+              record.lastAttemptAt = deps.now();
+              if (blocked) parkResultDelivery(state, owner, record.lastAttemptAt);
+              return { value: undefined };
+            });
+            // These responses apply to the app or recipient, so writing more
+            // result cards for the same Owner will hit the same rejection.
+            if (blocked) break;
+            continue;
+          }
+          const refresh = store.transaction(state => {
+            const receipt = state.resultNotices?.find(item => item.runId === notice.runId);
+            if (!receipt) return { value: false, changed: false };
+            state.resultNotices = state.resultNotices!.filter(item => item.runId !== notice.runId);
+            const index = proposal && state.proposals.find(item => item.id === proposal.id);
+            if (index && messageId) index.notification = { state: 'sent', messageId, attemptedAt: receipt.attemptedAt };
+            // A replay may return the message sent with an older proposal state.
+            return { value: !!index && !!messageId && index.state !== 'pending' };
+          });
+          if (refresh) void refreshCard(notice.runId);
+        }
+      }, { maxWaitMs: 20, minStaleAgeMs: 1000 });
+    } finally { deliveringResults = false; }
+  }
+  function retryResultDelivery(owner: string): void {
+    if (closed || deps.owner() !== owner || !eligible(deps.bot())) throw new Error('owner_required');
+    store.transaction(state => {
+      const notices = state.resultNotices?.filter(notice => notice.owner === owner) ?? [];
+      if (!resultDeliveryBlocked(state, owner) && !notices.some(notice => notice.retiredAt !== undefined)) {
+        return { value: undefined, changed: false };
+      }
+      state.resultDeliveryParked = state.resultDeliveryParked?.filter(entry => entry.owner !== owner);
+      if (!state.resultDeliveryParked?.length) delete state.resultDeliveryParked;
+      for (const notice of notices) {
+        delete notice.blocked;
+        delete notice.retiredAt;
+        delete notice.lastAttemptAt;
+        if (!notice.proposal || noticeIsUnconfirmed(notice, deps.now())) continue;
+        const proposal = state.proposals.find(item => item.id === notice.runId);
+        if (proposal?.notification.state === 'failed') {
+          proposal.notification = { state: 'pending', attemptedAt: notice.attemptedAt };
+        }
+      }
+      return { value: undefined };
+    });
+    void deliverResults().catch(() => {});
+  }
+
   const draftAuthority = () => {
     const current = scope(), bot = current.bot;
     // 草稿诊断 / 补权 / 授权是在未落盘配置上跑的长链路异步操作。首次配置时没有已保存的
@@ -309,7 +463,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           if (state.readySource && state.readySource !== readiness?.source) {
             state.configEpoch++;
             for (const p of state.proposals) if (p.state === 'pending' || p.state === 'approved') p.state = 'superseded';
-            if (state.run?.state === 'running') state.run.state = 'superseded';
+            store.supersedeRun(state);
           }
           state.readyEpoch = state.configEpoch;
           state.readySource = readiness?.source;
@@ -330,47 +484,6 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
   }
 
-  async function deliver(): Promise<void> {
-    if (notifying) return;
-    notifying = true;
-    try {
-      const ctx = reconcile();
-      if (!ctx.owner || !valid(ctx.state.configEpoch, ctx.owner)) return;
-      const now = deps.now();
-      const candidate = ctx.state.proposals.find(p => p.owner === ctx.owner && p.epoch === ctx.state.configEpoch
-        && p.state === 'pending' && p.notification.state !== 'sent' && p.notification.state !== 'failed'
-        && (p.notification.attemptedAt === undefined || now - p.notification.attemptedAt >= 45_000));
-      if (!candidate) return;
-      const launch = store.transaction(state => {
-        const p = state.proposals.find(item => item.id === candidate.id);
-        if (!p || p.state !== 'pending' || p.epoch !== state.configEpoch || p.notification.state === 'sent'
-          || p.notification.state === 'failed' || (p.notification.attemptedAt !== undefined && now - p.notification.attemptedAt < 45_000)) {
-          return { value: false, changed: false };
-        }
-        if (now - p.createdAt > 20 * 60_000) {
-          p.notification.state = 'failed';
-          return { value: false };
-        }
-        p.notification = { state: 'sending', attemptedAt: now };
-        return { value: true };
-      });
-      if (!launch) return;
-      const stillCurrent = () => valid(candidate.epoch, candidate.owner)
-        && store.read().proposals.some(p => p.id === candidate.id && p.state === 'pending');
-      const proposal = store.readProposal(candidate.id);
-      if (!proposal) return;
-      let messageId: string;
-      try { messageId = await deps.notify(proposal, stillCurrent); } catch { return; }
-      const decidedDuringSend = store.transaction(state => {
-        const p = state.proposals.find(item => item.id === candidate.id);
-        if (!p || p.notification.attemptedAt !== now) return { value: false, changed: false };
-        p.notification = { state: 'sent', messageId, attemptedAt: now };
-        return { value: p.state !== 'pending' };
-      });
-      if (decidedDuringSend) void refreshCard(candidate.id);
-    } finally { notifying = false; }
-  }
-
   type Start = { status: string; id?: string };
   async function launch(key?: string, actor?: string): Promise<Start> {
     if (closed) return { status: 'paused' };
@@ -388,35 +501,43 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const initial = reconcile();
         controller = cancel;
         if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
-        const settings = initial.config;
+        const { config: settings, owner } = initial;
         const window = improvementWindow(settings, deps.now());
         const dueAt = window.dueAt;
+        migratePendingFailure(initial);
+        migratePendingProposals(initial.state);
+        void deliverResults().catch(() => {});
         const oldRun = initial.state.run;
         const resume = oldRun?.state === 'running' && oldRun.date === window.date && oldRun.epoch === initial.state.configEpoch;
         if (oldRun?.state === 'running' && !resume) {
           store.transaction(state => {
-            if (state.run?.id === oldRun.id && state.run?.state === 'running') state.run.state = 'failed';
+            if (state.run?.id === oldRun.id && state.run.state === 'running') {
+              state.run.state = 'failed';
+              state.run.error = 'run_interrupted';
+              delete state.run.progress;
+              store.enqueueResult(state, state.run, state.run.owner ?? owner, { error: state.run.error });
+            }
             return { value: undefined };
           });
-          void deliverManualFailure(oldRun.id, oldRun.epoch, initial.owner).catch(() => {});
+          void deliverResults().catch(() => {});
         }
         if (!key && !resume && (dueAt === undefined || dueAt > deps.now()
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
           respond({ status: 'not_due' }); return;
         }
-        const budget = 150_000 + 90_000 * settings.skillPaths.length;
+        const expansion = expansionFor(settings, initial.bot);
+        const batches = settings.skillPaths.length + Number(settings.teamRole) + Number(!!expansion);
+        const budget = 150_000 + ANALYZER_TIMEOUT_MS * batches;
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const check = await permission(initial, signal);
-        if (!check.read) { respond({ status: check.readiness.state }); return; }
         const current = reconcile();
         const epoch = current.state.configEpoch;
-        const owner = initial.owner;
-        if (!valid(epoch, owner) || initial.fingerprint !== current.fingerprint || signal.aborted) {
+        if (!valid(epoch, owner) || initial.fingerprint !== current.fingerprint) {
           respond({ status: 'stale' }); return;
         }
         const currentResume = resume && oldRun.epoch === epoch;
         const claimed = currentResume ? { status: 'claimed', id: oldRun.id }
-          : store.claim(key ?? window.date, window.date, epoch, deps.now(), key !== undefined);
+          : store.claim(key ?? window.date, window.date, epoch, deps.now(), key !== undefined, owner);
         respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
         if (claimed.status !== 'claimed' || !claimed.id) return;
         const runId = claimed.id;
@@ -433,10 +554,12 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         let startWriteAttempted = false;
         let startDelivery: Promise<unknown> | undefined;
         // An interrupted start can reuse the same UUID while the run is still active.
-        if (manual && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
+        if (manual && !resultDeliveryBlocked(store.read(), owner)
+          && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
           startDelivery = deps.notifyStarted?.(owner, runId, () => {
             const run = currentRun(runId, epoch, owner, 'running');
-            const allowed = !!run && !run.startedNoticeSent && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
+            const allowed = !!run && !run.startedNoticeSent && !resultDeliveryBlocked(store.read(), owner)
+              && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
             if (allowed) startWriteAttempted = true;
             return allowed;
           }, signal).then(() => {
@@ -452,53 +575,85 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         }
         progress({ stage: 'reading' });
         try {
+          if (signal.aborted) throw new Error('run_timeout');
+          if (!check.read) throw new Error(check.readiness.state);
           const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
           const targets = readImprovementTargets(appId, dataDir, settings.teamRole, settings.skillPaths.filter(path => applyOptions.allowedSkills().has(path)));
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
           // The next automatic window owns the scheduled boundary itself.
           const end = !manual && dueAt !== undefined ? dueAt - 1 : deps.now();
-          const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
-            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
-            read: check.read, protection, signal });
-          if (!valid(epoch, owner)) throw new Error('authority_changed');
-          const dropped: DroppedEdit[] = [];
-          const edits = await analyzeImprovement({
-            analyze: (system, payload, analysisSignal) => {
+          const provider: AnalyzerProvider = {
+            analyze: async (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
-              // This mode follows the Bot's live launch configuration. Eligibility
-              // can change while evidence is collected or during a multi-part review.
-              const provider = settings.analyzer.kind === 'bot-cli'
+              // Follow the Bot's live launch for each model call, including directory selection.
+              const active = settings.analyzer.kind === 'bot-cli'
                 ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
                   if (!valid(epoch, owner)) throw new Error('authority_changed');
                   return deps.bot();
                 }) : analyzer;
-              return provider.analyze(system, payload, analysisSignal);
+              const result = await active.analyze(system, payload, analysisSignal);
+              if (!valid(epoch, owner)) throw new Error('authority_changed');
+              return result;
             },
-          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), settings.reviewPrompt);
+          };
+          if (expansion) prepareImprovementTargets(targets, settings.analyzer.kind);
+          const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
+            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
+            read: check.read, protection, signal,
+            selectExpansionChats: expansion
+              ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
+              : undefined });
+          if (!valid(epoch, owner)) throw new Error('authority_changed');
+          const dropped: DroppedEdit[] = [];
+          const budgetGaps = new Set(coverage.chatsSkipped.filter(gap => gap.reason === 'evidence_budget').map(gap => gap.chatId));
+          const edits = await analyzeImprovement(provider, targets, evidence, signal, dropped,
+            (done, total) => progress({ stage: 'analyzing', done, total }), {
+              reviewPrompt: settings.reviewPrompt, analyzerKind: settings.analyzer.kind,
+              onEvidenceOmitted: omitted => {
+                coverage.truncated = true;
+                for (const { chatId } of omitted) {
+                  if (!chatId || budgetGaps.has(chatId)) continue;
+                  budgetGaps.add(chatId);
+                  coverage.chatsSkipped.push({ chatId, reason: 'evidence_budget' });
+                }
+              },
+            });
           signal.throwIfAborted();
+          if (startWriteAttempted) await startDelivery;
           store.transaction(state => {
-            if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
-              return { value: undefined, changed: false };
+            if (state.run?.id !== runId || state.run.state !== 'running' || closed) return { value: undefined, changed: false };
+            if (!valid(epoch, owner)) {
+              store.supersedeRun(state);
+              return { value: undefined };
             }
-            state.run.state = 'done';
             state.run.coverage = coverage;
             delete state.run.progress;
-            delete state.failureNotice;
+            if (!evidence.length && !coverage.chatsRead
+              && coverage.chatsSkipped.some(gap => gap.reason === 'history_permission_denied')) {
+              state.run.state = 'failed';
+              state.run.error = 'history_permission_denied';
+              store.enqueueResult(state, state.run, owner, { error: state.run.error });
+              return { value: undefined };
+            }
+            state.run.state = 'done';
             if (edits.length) {
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
                 evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
                 notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
+              store.enqueueResult(state, state.run, owner, { proposal: true });
+            } else {
+              store.enqueueResult(state, state.run, owner, { coverage });
             }
             return { value: undefined };
           });
-          void deliver().catch(() => {});
+          void deliverResults().catch(() => {});
         } catch (error) {
           // If the start card already reached the send path, settle its receipt
           // first. A restart during that send can then still resume the run.
           if (startWriteAttempted) await startDelivery;
-          const failure = stableFailure(error);
+          const failure = signal.aborted && !cancel.signal.aborted ? 'run_timeout' : stableFailure(error);
           const output = (error as { analyzerOutput?: unknown } | undefined)?.analyzerOutput;
           if (typeof output === 'string') {
             try {
@@ -506,36 +661,19 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
                 JSON.stringify({ runId, at: deps.now(), error: failure, output: output.slice(0, 250_000) }, null, 1), { mode: 0o600 });
             } catch { /* Diagnostics must never change the run outcome. */ }
           }
-          const noticeId = store.transaction(state => {
+          store.transaction(state => {
             if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
-            state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
-            state.run.error = failure;
-            if (state.run.state !== 'failed' || manual) return { value: undefined };
-            // bot-cli runs the same native isolated analyzer and emits the same
-            // isolated_cli_* recovery causes (e.g. an expired native login).
-            const nativeIsolatedAnalyzer = settings.analyzer.kind === 'isolated-cli'
-              || settings.analyzer.kind === 'bot-cli';
-            if (!nativeIsolatedAnalyzer || !failure.startsWith('isolated_cli_')) {
-              delete state.failureNotice;
-              return { value: undefined };
+            if (valid(epoch, owner)) {
+              state.run.state = 'failed';
+              state.run.error = failure;
+              delete state.run.progress;
+              store.enqueueResult(state, state.run, owner, { error: failure });
+            } else {
+              store.supersedeRun(state);
             }
-            if (state.failureNotice?.epoch !== epoch || state.failureNotice.error !== failure) {
-              state.failureNotice = { epoch, error: failure, runId };
-            }
-            return { value: state.failureNotice.sent ? undefined : state.failureNotice.runId };
+            return { value: undefined };
           });
-          if (manual) void deliverManualFailure(runId, epoch, owner).catch(() => {});
-          // Reuse the delivery ID on retry. A failed send must not silence later runs.
-          if (noticeId) {
-            void deps.notifyFailure?.(owner, failure, noticeId, () => !!currentRun(runId, epoch, owner, 'failed')).then(() => {
-              store.transaction(state => {
-                const notice = state.failureNotice;
-                if (notice?.runId !== noticeId || notice.sent) return { value: undefined, changed: false };
-                notice.sent = true;
-                return { value: undefined };
-              });
-            }).catch(() => { /* A later refusal can retry the same delivery. */ });
-          }
+          void deliverResults().catch(() => {});
         }
       }, { maxWaitMs: 20, minStaleAgeMs: 1000 }).catch(error => {
         respond({ status: error instanceof FileLockTimeoutError ? 'busy' : 'temporarily_unavailable' });
@@ -577,17 +715,28 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 
   function status(owner: string, before?: string) {
     const ctx = reconcile();
-    const run = ctx.state.run;
+    const storedRun = ctx.state.run;
+    const run = storedRun?.owner && storedRun.owner !== owner ? undefined : storedRun;
     const owned = ctx.state.proposals.filter(p => p.owner === owner).reverse();
     const offset = before ? owned.findIndex(p => p.id === before) + 1 : 0;
     const page = owned.slice(offset, offset + 6);
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
+    const botCliUnavailableReason = currentBotCliUnavailableReason(ctx.bot, dataDir);
+    const resultDelivery = { blocked: 0, retired: 0, unconfirmed: 0 };
+    const now = deps.now();
+    const parked = resultDeliveryBlocked(ctx.state, owner);
+    for (const notice of ctx.state.resultNotices ?? []) {
+      if (notice.owner !== owner) continue;
+      if (noticeIsUnconfirmed(notice, now)) resultDelivery.unconfirmed++;
+      else if (parked || notice.retiredAt !== undefined) resultDelivery.retired++;
+      else if (notice.blocked) resultDelivery.blocked++;
+    }
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
-      botCliEligible: supportsCurrentBotCli(ctx.bot, dataDir),
+      botCliEligible: !botCliUnavailableReason, botCliUnavailableReason,
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
-      candidates: candidates(), run: run ?? null,
+      candidates: candidates(), run: run ?? null, resultDelivery,
       ...(run?.id ? { runHasProposal: owned.some(entry => entry.id === run.id) } : {}),
       cursorExpired: !!before && offset === 0,
       nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
@@ -650,6 +799,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     decide,
     processApplies,
+    retryResultDelivery,
     refreshCard,
     run: launch,
     configChanged: reconcile,
@@ -745,19 +895,18 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     async tick() {
       if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
       const ctx = reconcile();
-      if (!ctx.config && !ctx.state.proposals.length) return;
+      if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
       for (const proposal of ctx.state.proposals) {
         if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
       }
-      void deliver().catch(() => {});
+      migratePendingFailure(ctx);
+      migratePendingProposals(ctx.state);
+      void deliverResults().catch(() => {});
       if (ctx.available && ctx.owner && ctx.config?.enabled) {
-        if (ctx.state.run?.state === 'failed') {
-          void deliverManualFailure(ctx.state.run.id, ctx.state.run.epoch, ctx.owner).catch(() => {});
-        }
         const due = improvementWindow(ctx.config, deps.now());
         const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
           && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
-        if (canRun && (!readiness || readiness.state === 'ready' || deps.now() - readiness.checkedAt >= 60_000)) void launch();
+        if (canRun) void launch();
         else if (!running && !checking && (!readiness || deps.now() - readiness.checkedAt >= 120_000)) {
           await permission(ctx, AbortSignal.timeout(28_000));
         }
@@ -787,7 +936,7 @@ export function startOncallImprovement(appId: string, dataDir: string) {
   const card = (proposal: ImprovementProposal) =>
     buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', improvementDashboardUrl(appId));
   const runtime = createOncallImprovementRuntime(appId, dataDir, {
-    bot: () => getBot(appId).config, owner: () => getStrictOwnerOpenId(appId),
+    bot: () => getBot(appId).config, botOpenId: () => getBotOpenId(appId), owner: () => getStrictOwnerOpenId(appId),
     groups: () => listOncallChats(appId).map(chat => chat.chatId),
     sessions: listSessionsStrict, now: Date.now, credential: checkOncallImprovementCredential,
     collect: collectImprovementEvidence, analyzer: analyzerFor,
@@ -816,14 +965,15 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     notifyStarted: (owner, runId, current, signal) => sendUserMessage(appId, owner,
       buildOncallImprovementStartedCard(localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
       'interactive', `started-${runId}`, { signal }, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
-    notifyFailure: (owner, error, runId, current) => {
-      return sendUserMessage(appId, owner,
-        buildOncallImprovementFailureCard(error, localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
-        'interactive', `failure-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } });
+    notifyResult: (notice, beforeWrite) => {
+      const english = localeForBot(appId) === 'en';
+      const url = improvementDashboardUrl(appId);
+      const card = notice.coverage
+        ? buildOncallImprovementEmptyCard(notice.coverage, english, url)
+        : buildOncallImprovementFailureCard(notice.error, english, url);
+      return sendUserMessage(appId, notice.owner, card, 'interactive',
+        notice.legacyUuid ?? `result-${notice.runId}`, undefined, { beforeWrite });
     },
-    notifyManualFailure: (owner, error, runId, current) => sendUserMessage(appId, owner,
-      buildOncallImprovementFailureCard(error, localeForBot(appId) === 'en', improvementDashboardUrl(appId), 'manual'),
-      'interactive', `failed-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
   });
   runtimes.set(appId, runtime);
   const tick = () => { void runtime.tick().catch(() => logger.warn('[oncall-improvement] background operation unavailable')); };
@@ -848,7 +998,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
     projectSkillSelected = allowedCandidates.some(candidate => candidate.scope === 'project' && draft.skillPaths.includes(candidate.path));
   }
   if (draft?.enabled) {
-    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths));
+    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths), draft.analyzer.kind);
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
@@ -856,9 +1006,8 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
       // A disk owner change can precede hot reload of the registry.
       if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
         || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
-      if (draft.enabled && !supportsCurrentBotCli({ ...bot.config, ...entry }, config.session.dataDir)) {
-        throw new Error('isolated_cli_unsupported');
-      }
+      const reason = draft.enabled && currentBotCliConfigReason({ ...bot.config, ...entry }, config.session.dataDir);
+      if (reason) throw new Error(reason);
     }
     // The allowlist was scanned against this entry's original workspace. Never mix
     // project paths from that stale draft with a newer working directory published while waiting for the config lock.
@@ -880,7 +1029,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
       if (skillPaths.length > 12) throw new Error('invalid_skill_path');
       value = { ...draft, skillPaths };
     }
-    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths));
+    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths), value.analyzer.kind);
     if (value) entry.oncallSelfImprovement = value;
     else delete entry.oncallSelfImprovement;
     return { write: true, result: value };

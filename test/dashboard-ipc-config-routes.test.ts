@@ -12,6 +12,7 @@ import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from
 import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
+import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
 import type { FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
@@ -744,6 +745,92 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(getBot(APP_ID).config.bareRenamePassthrough).toBeUndefined();
     expect(await shown()).toBe(false);
     expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
+  });
+
+  it('reads saved document delivery choices through daemon defaults and the Dashboard after saving and restarting', async () => {
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      const defaults = await res.json();
+      return {
+        daemon: defaults.larkBotDocumentDelivery,
+        dashboard: botDefaultsPayload({ larkAppId: APP_ID }, defaults).larkBotDocumentDelivery,
+      };
+    };
+
+    const on = await put('/api/bot-lark-bot-document-delivery', '{"enabled":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, larkBotDocumentDelivery: true });
+    expect(persistedBot().larkBotDocumentDelivery).toBe(true);
+    expect(getBot(APP_ID).config.larkBotDocumentDelivery).toBe(true);
+    expect(await shown()).toEqual({ daemon: true, dashboard: true });
+
+    await handle!.close();
+    handle = null;
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    expect(await shown()).toEqual({ daemon: true, dashboard: true });
+
+    // Defaults expose the saved choice even when application binding makes it dormant.
+    expect((await put('/api/bot-lark-tool-binding', '{"enabled":false}')).status).toBe(200);
+    expect(await shown()).toEqual({ daemon: true, dashboard: true });
+
+    const off = await put('/api/bot-lark-bot-document-delivery', '{"enabled":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, larkBotDocumentDelivery: false });
+    expect(await shown()).toEqual({ daemon: false, dashboard: false });
+  });
+
+  it('reads saved herdr placement through daemon defaults and botDefaultsPayload after saving and restarting, and null when unset or cleared (#4994)', async () => {
+    // 与 #4986 同形：PUT /api/bot-herdr 写盘完整，但 GET /api/bot-default-oncall
+    // 聚合响应漏投影 herdr，Dashboard 刷新后区块回默认草稿，再保存会覆盖已存配置。
+    const savedHerdr = {
+      sessionName: 'default',
+      placement: 'split',
+      workspace: 'ws-1',
+      tab: '3',
+      splitDirection: 'right',
+      chatTypes: ['group', 'p2p'],
+    };
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      const defaults = await res.json();
+      return {
+        daemon: defaults.herdr,
+        dashboard: botDefaultsPayload({ larkAppId: APP_ID }, defaults).herdr,
+      };
+    };
+
+    // 未配置 herdr 的老 Bot：聚合响应显式 null（不是缺键），payload 同形。
+    expect(await shown()).toEqual({ daemon: null, dashboard: null });
+
+    const save = await put('/api/bot-herdr', JSON.stringify({ herdr: JSON.stringify(savedHerdr) }));
+    expect(save.status).toBe(200);
+    const saveJson = await save.json();
+    expect(saveJson).toMatchObject({ ok: true });
+    expect(JSON.parse(saveJson.herdr)).toEqual(savedHerdr);
+    expect(persistedBot().herdr).toEqual(savedHerdr);
+    expect(getBot(APP_ID).config.herdr).toEqual(savedHerdr);
+    expect(await shown()).toEqual({ daemon: savedHerdr, dashboard: savedHerdr });
+
+    // 重建 IPC + 重置注册表并从 bots.json 重载（模拟 daemon 重启）：仍准确读回。
+    await handle!.close();
+    handle = null;
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    expect(persistedBot().herdr).toEqual(savedHerdr);
+    expect(await shown()).toEqual({ daemon: savedHerdr, dashboard: savedHerdr });
+
+    // 清除（空串）：落盘删键、内存清空，聚合与 payload 都读回 null。
+    const clear = await put('/api/bot-herdr', JSON.stringify({ herdr: '' }));
+    expect(clear.status).toBe(200);
+    expect(await clear.json()).toMatchObject({ ok: true, herdr: '' });
+    expect(persistedBot()).not.toHaveProperty('herdr');
+    expect(getBot(APP_ID).config.herdr).toBeUndefined();
+    expect(await shown()).toEqual({ daemon: null, dashboard: null });
   });
 
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {

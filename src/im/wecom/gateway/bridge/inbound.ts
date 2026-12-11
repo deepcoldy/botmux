@@ -94,8 +94,8 @@ interface InboundCommand {
 const GRANT_COMMAND = /^\/(grant|revoke|grant-approve)(?:\s+([\s\S]+))?$/;
 const FEEDBACK_COMMENT = /^\/feedback ([a-f0-9]{64}-final) ([\s\S]+)$/;
 
-/** The task key of a message: its msgid under this bot. */
-function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
+/** The task key of a message: its msgid under this bot. A group hand-over's task (bridge/peer.ts) is keyed by its request id the same way. */
+export function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
   return createHash('sha256').update(JSON.stringify([bridge.options.botId, message.messageId])).digest('hex');
 }
 
@@ -152,6 +152,12 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     if (this.halted) {
       this.admission('halted', message);
       return;
+    }
+    if (message.chatType === 'group') {
+      // Someone wrote to this bot here, whoever it is: the platform now lets it
+      // post in this group, which a peer's group hand-over needs (bridge/peer.ts).
+      // Saved with the first save of this message's handling.
+      (this.state.native!.seenGroups ??= {})[message.conversationId] = Date.now();
     }
     const capability = this.capability(message, false);
     if (capability === 'denied') {
@@ -276,6 +282,13 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
     && item.userId === message.userId
     && item.chatType === message.chatType
     && item.conversationId === message.conversationId);
+  const route = this.routeForMessage(message);
+  if (this.capability(message, false) !== 'denied') {
+    // Covers an off-lane peer hand-over parked in repository selection before
+    // its task exists. Keyed by the stable chat+user tuple so a session-mode
+    // switch during the wait cannot separate the stop from the admission.
+    this.noteRouteStop(message.chatType, message.conversationId, message.userId);
+  }
   if (candidates.length && this.capability(message, false) !== 'denied') {
     // Cancel every admission already received for this requester in this
     // conversation, whether still queued or currently downloading. Messages
@@ -289,7 +302,6 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
   if (!this.allowed(message.userId)) {
     return;
   }
-  const route = this.routeForMessage(message);
   const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
   if (task && task.message.userId === message.userId) {
     task.stopRequested = true;
@@ -754,6 +766,14 @@ async function admitTask(
   if (sessionId && this.state.sessionLocks?.[sessionId]) {
     if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
+    return;
+  }
+  // A same-host peer's mention is taken off the lane (peer.ts acceptMention):
+  // it may have become this route's task while this message waited on the
+  // repository lookup. One task per route — judged again here, as it does.
+  if (Object.values(this.state.tasks).some(task => task.route === route && !task.delivered)) {
+    if (attachments?.length) discardWecomAttachments(attachments);
+    await refuseTurn.call(this, ctx, 'busy', '当前任务仍在处理，请等待结果，或使用 /stop。');
     return;
   }
   if ('refusal' in repository) {

@@ -581,6 +581,7 @@ describe('scrubSessionTurnMarkerEnv()', () => {
       'BOTMUX_DAEMON_IPC_PORT',
       'BOTMUX_READ_ISOLATION',
       'BOTMUX_READ_ISOLATED',
+      'BOTMUX_LARK_HOSTED',
       'BOTMUX_API_ONLY',
       'IS_SANDBOX',
       'BOTMUX_ORIGIN_CHANNEL_ID',
@@ -852,6 +853,7 @@ describe('process-boundary env scrub call sites', () => {
 describe('BOTMUX_INJECTED_ENV_KEYS carries the read-isolation markers', () => {
   it('includes sandbox verdicts and the per-session reply-style snapshot', () => {
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_READ_ISOLATION');
+    expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_LARK_HOSTED');
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_API_ONLY');
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_REPLY_STYLE');
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES');

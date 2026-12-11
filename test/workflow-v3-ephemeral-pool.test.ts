@@ -894,6 +894,26 @@ describe('v3 ephemeral pool', () => {
     await promise;
   });
 
+  it('passes the frozen claudeCodeIsolation to worker init', async () => {
+    const worker = new ScriptedWorker();
+    const factory = factoryFor(worker);
+    const req = request();
+    req.botSnapshot.cliId = 'claude-code';
+    req.botSnapshot.claudeCodeIsolation = { strictMcpConfig: true, allowedMcpServers: ['srv'] };
+    const pool = createEphemeralPool({
+      factory,
+      workerPath: '/tmp/worker.js',
+      quiesceMs: 1,
+      resolveLarkAppSecret: () => 'secret',
+    });
+
+    const promise = pool.runNode(req);
+    await worker.waitForInit();
+    expect(worker.init?.claudeCodeIsolation).toEqual({ strictMcpConfig: true, allowedMcpServers: ['srv'] });
+    worker.emitExit(0);
+    await promise;
+  });
+
   it('passes a goal-scoped Codex runtime to worker init and attests the observed runtime', async () => {
     const worker = new ScriptedWorker();
     const factory = factoryFor(worker);
@@ -1233,6 +1253,36 @@ describe('v3 ephemeral pool', () => {
       reason: 'secret_missing',
     });
     expect(factory.lastOpts).toBeUndefined();
+  });
+
+  it('starts a hosted local worker without leaking a residual secret through init or env', async () => {
+    const worker = new ScriptedWorker();
+    const factory = factoryFor(worker);
+    const canary = 'hosted-workflow-secret-canary-7f2c1a';
+    const snapshot = botToSnapshot({
+      larkAppId: 'cli_app', larkAppSecret: canary, cliId: 'claude-code',
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test' },
+    } as BotConfig, dir);
+    const req = {
+      ...request(),
+      botSnapshot: snapshot,
+      env: { ...request().env, BOTMUX_LARK_APP_SECRET: canary, LARK_APP_SECRET: canary },
+    };
+    const pool = createEphemeralPool({
+      factory, workerPath: '/tmp/worker.js', resolveLarkAppSecret: () => canary,
+    });
+    const running = pool.runNode(req);
+    await worker.waitForInit();
+    expect(worker.init).toMatchObject({ larkAppId: 'cli_app', larkAppSecret: '', larkHosted: true });
+    expect(JSON.stringify(worker.init)).not.toContain(canary);
+    expect(factory.lastOpts?.env.BOTMUX_LARK_APP_SECRET).toBeUndefined();
+    expect(factory.lastOpts?.env.LARK_APP_SECRET).toBeUndefined();
+    expect(JSON.stringify(factory.lastOpts?.env)).not.toContain(canary);
+    const persisted = parseFrozenBotSnapshots({ '': snapshot });
+    expect(persisted.get('')?.larkHosted).toBe(true);
+    expect(JSON.stringify(snapshot)).not.toContain(canary);
+    worker.emitExit(0);
+    await running;
   });
 
   it('maps cancelSignal to SIGINT and resolves cancelled after worker exit', async () => {

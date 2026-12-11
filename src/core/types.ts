@@ -749,6 +749,9 @@ export interface DaemonSession {
    * generation change: it grants no authority, it only lets the screenshot
    * fence reject a frame from an older attempt of the same turn. In-memory. */
   turnDispatchAttemptHighWater?: { turnId: string; dispatchAttempt: number };
+  /** Exact authenticated hosted interaction for each live turn. Opaque refs only;
+   * proof/grant material stays in HostedTurnProvenanceStore. In-memory only. */
+  hostedTurnSourceRefs?: Map<string, string>;
   lastScreenContent?: string;    // last screen_update content — used to freeze card at idle
   lastScreenStatus?: StreamStatus;  // last screen_update status
   /** 最近一次忙碌 screen_update 绑定的实际执行回合及其 worker 代际（内存态）。
@@ -1466,6 +1469,11 @@ export interface DaemonSession {
    *  first. Prompt-context claims evaluate them together with the managed
    *  origin and only consume a globally unique match. */
   typeAheadPromptTurnIds?: string[];
+  /** Live type-ahead turns whose prompt-context sidecar has already been
+   *  claimed by the CLI's UserPromptSubmit hook. Kept separate from unclaimed
+   *  claim candidates so hook claim never drops a pending `type_ahead_delivered`
+   *  receipt or reverts the card's Steer/Queued projection back to Pending. */
+  typeAheadClaimedTurnIds?: Set<string>;
   /** Current physical write identity per queued turn. A new pre-write token
    * invalidates the previous token's delivery receipt, even for the same turn. */
   typeAheadWriteIdByTurnId?: Map<string, string>;

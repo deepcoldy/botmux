@@ -12,6 +12,7 @@ import { normalizeEnvPolicy } from '../core/env-policy.js';
 import { normalizeExistingAppServerConfig } from '../core/existing-app-server.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 import { normalizeCredentialsSourceDir } from '../services/cli-credential-source.js';
+import { normalizeClaudeCodeBotConfig } from '../services/claude-mcp-isolation-policy.js';
 import { normalizeCodexInstancePool, validateCodexInstanceRoster } from '../services/codex-instance-pool.js';
 import { assertCodexProfileConfig, normalizeCodexProfile } from '../services/codex-profiles.js';
 import { normalizeFeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
@@ -296,6 +297,12 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.sandboxNetworkPolicy !== undefined) {
         parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy);
+      }
+      // The daemon loader warns and drops an invalid claudeCode block to keep
+      // fleet load resilient; the write path rejects it so a typo cannot
+      // silently leave an opted-in MCP isolation control disabled.
+      if (entry.claudeCode !== undefined) {
+        normalizeClaudeCodeBotConfig(entry.claudeCode);
       }
 
       // Roster validation normalizes the pool again; preserve the complete entry so

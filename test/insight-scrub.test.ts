@@ -13,6 +13,53 @@ describe('insight scrub', () => {
     expect(scrubSecrets('curl https://x.test?sig=abc')).toBe('curl https://x.test?<redacted>');
   });
 
+  it.each([
+    'token=<KEY>',
+    'token=<UID>',
+    '--token <KEY>',
+    '--token <your_token>',
+    'api_key=<FG名称>',
+    '--api-key <FG名称>',
+    'OPENAI_API_KEY=<KEY>',
+  ])('preserves the whole placeholder in %s', text => {
+    expect(scrubSecrets(text)).toBe(text);
+  });
+
+  it.each([
+    ['token=<KEY>suffix', 'token=<redacted>'],
+    ['--token <KEY>suffix', '--token <redacted>'],
+    ['--token abc123secret', '--token <redacted>'],
+    ['--api-key sk-fixture123456', '--api-key <redacted>'],
+    ['--secret-key abc123secret', '--secret-key <redacted>'],
+    ['--access-key abc123secret', '--access-key <redacted>'],
+    ['--ssh-key abc123secret', '--ssh-key <redacted>'],
+    ['--feature-key sk-fixture123456', '--feature-key <redacted>'],
+    ['token=<sk-fixture123456>', 'token=<redacted>'],
+  ])('still redacts credentials in %s', (text, expected) => {
+    expect(scrubSecrets(text)).toBe(expected);
+  });
+
+  it.each([
+    ['AWS_SECRET_ACCESS_KEY=', 'ExampleAccessKeyMaterialForTests01234567'],
+    ['LARK_APP_SECRET=', '0123456789abcdef0123456789abcdef'],
+    ['OPENAI_API_KEY=', 'abcdefghijklmnop123456'],
+    ['BOTMUX_CUSTOM=', 'abcdefghijklmnop123456'],
+    ['--token ', 'abcdefghijklmnop123456'],
+    ['STRIPE_SECRET_KEY=', 'sk_live_abcdefghijklmnop123456'],
+    ['token=', 'abcdefghijklmnop_qrstuvwxyz123456'],
+    ['token=', 'abcdefghijklmnop-qrstuvwxyz123456'],
+    ['token=', 'abcdefghijklmnop.qrstuvwxyz123456'],
+    ['api_key=', 'aB3dE9fG2hI4jK6l'],
+    ['--token ', 'abcdefghijklmnopqrs'],
+  ])('still redacts an opaque credential wrapped in angle brackets after %s', (prefix, value) => {
+    expect(scrubSecrets(`${prefix}<${value}>`)).toBe(`${prefix}<redacted>`);
+  });
+
+  it.each(['feature-key', 'feature_key', 'featureKey'])('preserves public FG names under %s', name => {
+    const text = `larkdev fg diagnose --${name} lark.suite.demo.foo ${name}=lark.suite.demo.foo`;
+    expect(scrubSecrets(text)).toBe(text);
+  });
+
   it('redacts whole-token secret shapes (sk-, gh*_, github_pat_, JWT)', () => {
     expect(scrubSecrets('here sk-abcdefghijklmnop tail')).toBe('here <redacted> tail');
     expect(scrubSecrets('ghp_0123456789abcdefghij0123456789')).toBe('<redacted>');

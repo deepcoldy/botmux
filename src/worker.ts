@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
+import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
@@ -221,12 +222,12 @@ import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, veri
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
 import { assertWorkingDirStaysInRoleLibrary, roleLibraryRoot, roleLibrarySubtree } from './core/role-library.js';
 import { assistantAttachmentsBucket, assistantUserHome, assistantWorkDir, isValidAssistantOpenId, removeTopLevelSymlinks, stripRefreshToken, syncAssistantTemplate } from './core/assistant-mode.js';
-import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.js';
+import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } from './core/session-temp.js';
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
-import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
+import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
@@ -596,7 +597,7 @@ import {
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
 import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
-import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
+import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
@@ -769,7 +770,8 @@ import {
   upgradeRequired, waitForCodexExit,
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
-import { buildWrappedLaunch, isTtadkWrapper, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { buildWrappedLaunch, isTtadkWrapper, parseWrapperCli, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { detectTtadkCodexCapabilities, detectTtadkSupportsDefaultModel } from './services/ttadk-model-catalog.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2144,16 +2146,21 @@ async function codexLaunchReasoningEffort(
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
+  const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
+    && isTtadkWrapper(cfg.wrapperCli);
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
     requireCatalog: Boolean(customWrapper),
-    // Profiles, remote backends and registered gateway integrations keep
-    // their existing policies. A custom launcher supplies its own catalogue.
-    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
-      ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
+    // TTADK advertises reasoning levels through its gateway catalogue, so the
+    // launch gate must consume the same capabilities as Dashboard save/pickers.
+    // Profiles, other registered gateways and remote backends keep their policies.
+    loadCatalog: ttadkCodex
+      ? () => detectTtadkCodexCapabilities(cfg.wrapperCli, env)
+      : (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+        ? null
+        : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
@@ -4457,10 +4464,17 @@ let traexFirstInputAdmissionPending = false;
 let traexStartupRendererWebInputGeneration = -1;
 let traexStartupRendererScreenRevision = -1;
 let traexStartupRendererDrain: object | undefined;
-/** Some write of this generation was positively submitted (sync or deferred
- * recheck): thread initialization is proven, so the first-write lease ends at
- * its next passing admission instead of outliving the first input. */
+/** Some Botmux write of this generation was positively submitted (sync or
+ * deferred recheck): the first-write lease ends at its next passing admission
+ * instead of outliving the first input. A human native turn does NOT confirm
+ * this ownership boundary; it only supplies the separate completion proof below. */
 let traexFirstSubmitConfirmed = false;
+/** A native turn completed while startup/first-input admission was armed. This
+ * proves thread initialization and may stand in for a missing OSC idle/done when
+ * judging an EMPTY custom-footer composer. It never releases either fence by
+ * itself and never confirms a queued Botmux write: the ordinary strict screen,
+ * Web-input generation and post-terminal gates still own the actual delivery. */
+let traexNativeStartupTurnCompleted = false;
 let traexStartupWebRecheck: ReturnType<typeof setTimeout> | undefined;
 let traexControlWriteRevision = 0;
 const traexFirstPromptReadinessPoller = new TraexFirstPromptReadinessPoller();
@@ -4825,6 +4839,25 @@ function notifyNativeTranscriptConsumedLarkTurn(
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid);
   } else {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
+  }
+}
+
+/** Transcript attribution is the durable source of truth; IPC/authority
+ * observers must not strand the remaining assistant suffix when a synchronous
+ * notification fails. Each observer gets its own boundary so a failed native
+ * receipt does not suppress the independent authority observation either. */
+function notifyClaudeLarkTurnStartedSafely(turn: BridgePendingTurn, evidence: BridgeTurnStartEvidence): void {
+  const observers: Array<[string, () => void]> = [
+    ['managed-turn tracking', () => directSubmitBindingTracker.noteManagedTurn()],
+    ['native consumption receipt', () => notifyNativeTranscriptConsumedLarkTurn(turn, evidence)],
+    ['authoritative turn-start observation', () => observeAuthoritativeClaudeTurnStart(turn, evidence)],
+  ];
+  for (const [name, observe] of observers) {
+    try {
+      observe();
+    } catch (err) {
+      log(`Claude turn-start ${name} failed for turnId=${turn.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 
@@ -14587,11 +14620,7 @@ const bridgeQueue = new BridgeTurnQueue(
     persistScheduledTaskAnchor(taskId, anchor);
     syncCronTaskAnchorsToDaemon();
   },
-  (turn, evidence) => {
-    directSubmitBindingTracker.noteManagedTurn();
-    notifyNativeTranscriptConsumedLarkTurn(turn, evidence);
-    observeAuthoritativeClaudeTurnStart(turn, evidence);
-  },
+  notifyClaudeLarkTurnStartedSafely,
   // Every transcript read that feeds the queue (the polling read, rotation
   // switches, fingerprint follow, journal recovery, retired secondary paths)
   // also feeds the StopFailure evidence.
@@ -19151,7 +19180,10 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
   // rescue may have started or removed this candidate before a later forced
   // scan gets to it; never rotate for a stale preview entry.
   if (forcedCandidate && (forcedCandidate.started || !pending.includes(forcedCandidate))) return false;
-  const candidate = forcedCandidate ?? pending.find(t => !t.started && !!t.contentFingerprint);
+  const fifoHead = pending.find(t => !t.started);
+  // A fingerprint-less legacy head cannot be located by content scanning, but
+  // it still owns attribution order. Do not jump past it to a later mark.
+  const candidate = forcedCandidate ?? (fifoHead?.contentFingerprint ? fifoHead : undefined);
   if (!candidate || !candidate.contentFingerprint) return false;
   const now = Date.now();
   // Per-fingerprint rate limit — see BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS.
@@ -20956,6 +20988,58 @@ function updateProvisionalExitWatch(): void {
 }
 
 function bridgeIngest(): void {
+  /** The single primary-path attribution pipeline. Expiry may invoke this
+   *  early, but never more than once per tick; the normal tail invokes it only
+   *  when expiry did not. */
+  const drainPrimaryAuthoritative = (skipFingerprintlessHead?: BridgePendingTurn): void => {
+    if (!bridgeJsonlPath) return;
+    if (!bridgeBaselineDone) {
+      if (!existsSyncSafe(bridgeJsonlPath)) return;
+      seedModelRequestClockFromTranscript();
+      const backgroundTasksCursor = seedBackgroundTasksFromTranscript(backgroundTranscriptPaths);
+      bridgeAbsorbBaseline(backgroundTasksCursor);
+      seedModelFallbackFromTranscript();
+      return;
+    }
+    const batchOffset = bridgeOffset;
+    const managedHttpNativeId = lastInitConfig?.cliId === 'claude-code'
+      && lastInitConfig.apiOnly === true && !lastInitConfig.adoptMode
+      && isHttpVirtualSession(lastInitConfig.chatId)
+      ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
+      : undefined;
+    const result = drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
+    bridgeOffset = result.newOffset;
+    noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
+    if (result.events.length > 0) {
+      lastStructuredBridgeActivityAtMs = Date.now();
+      cliTranscriptEverExisted = true;
+    }
+    const { appendStream } = result;
+    const attributedEvents = bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot,
+      managedHttpNativeId && appendStream ? {
+        ...appendStream, nativeSessionId: managedHttpNativeId, generation: bridgeTranscriptGeneration, end: bridgeOffset,
+      } : undefined,
+      { directSubmitLive: true, skipFingerprintlessHead },
+    );
+    updateProvisionalExitWatch();
+    observeClaudeBackgroundTasks(result.events, { feedAuthorityHold: attributedEvents });
+    for (const ev of result.events) modelRequestClock.observe(ev);
+    maybeEmitStructuredRateLimit(result.events);
+    maybeFailWorkflowOnGoalAbort(result.events);
+    observeModelFallbackEvents(bridgeJsonlPath, result.events);
+    const cliRecap = observeCurrentCliRecap(result.events);
+    if (cliRecap) send({ type: 'cli_recap', ...cliRecap });
+    claudeTranscriptTurnEnd.observe(attributedEvents);
+    if (claudeTranscriptTurnEnd.endedForMs() !== undefined) scheduleStaleProgramStatusCheck();
+    try {
+      emitReadyTurns({ explicitTerminalOnly: true });
+    } finally {
+      if (typeof reconcileClaudeOpenTurnWatchdogAfterIngest === 'function') {
+        reconcileClaudeOpenTurnWatchdogAfterIngest();
+      }
+    }
+  };
+
   // Defensive TTL: sweep any pending+unstarted mark whose Lark message
   // never matched a user line in the transcript (writeInput failure
   // surface that didn't get caught, future paths that forget to call
@@ -20991,14 +21075,50 @@ function bridgeIngest(): void {
   };
   const expiryNow = Date.now();
   const canPreviewExpiry = typeof bridgeQueue.peekExpired === 'function';
+  let primaryDrainedBeforeExpiry = false;
   if (canPreviewExpiry) {
     const rescued = new Set<BridgePendingTurn>();
     for (;;) {
-      const candidate = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow)
-        .find(t => !t.started && !!t.contentFingerprint);
+      const expired = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow);
+      const fifoHead = bridgeQueue.peek().find(t => !t.started);
+      if (!fifoHead) break;
+      if (!fifoHead.contentFingerprint) {
+        // Legacy/journal marks without a content anchor still own FIFO. They
+        // cannot be selected by fingerprint rescue, so settle an expired head
+        // before scanning a later turn. A protected head blocks the rescue.
+        if (!expired.includes(fifoHead)) break;
+        // Before any expiry mutation, run the complete primary-path pipeline
+        // once. This preserves primary-before-secondary ordering, consumes
+        // queue operations before TTL decisions, and commits bridgeOffset so
+        // no replay can mutate the queue twice. The read-only preview only
+        // decides whether the proven successor needs the zombie skipped during
+        // this authoritative drain; the zombie itself is settled afterwards.
+        let ignoreBusyForExpiredHead: BridgePendingTurn | undefined;
+        if (!primaryDrainedBeforeExpiry && bridgeJsonlPath) {
+          let skipFingerprintlessHead: BridgePendingTurn | undefined;
+          try {
+            const unread = drainTranscript(bridgeJsonlPath, bridgeOffset);
+            const preview = bridgeQueue.previewFingerprintlessHeadTurnStart?.(fifoHead, unread.events);
+            skipFingerprintlessHead = preview === 'successor' ? fifoHead : undefined;
+            drainPrimaryAuthoritative(skipFingerprintlessHead);
+            primaryDrainedBeforeExpiry = true;
+            ignoreBusyForExpiredHead = fifoHead;
+          } catch (err) {
+            // No expiry state has been settled yet. Retry the whole sequence on
+            // the next tick rather than losing the drain-before-expiry guard.
+            log(`Bridge pre-expiry authoritative drain failed for turnId=${fifoHead.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+            return;
+          }
+        }
+        const settledLegacy = bridgeQueue.pruneExpired(
+          BRIDGE_PENDING_TURN_TTL_MS, expiryNow, fifoHead, false, ignoreBusyForExpiredHead,
+        );
+        if (settledLegacy.length === 0) break;
+        settleExpiredTurns(settledLegacy);
+        continue;
+      }
+      const candidate = expired.find(t => t === fifoHead);
       if (!candidate) break;
-      const fifoHead = bridgeQueue.peek().find(t => !t.started && !!t.contentFingerprint);
-      if (fifoHead !== candidate) break;
       if (rescued.has(candidate)) {
         // A queue-only switch may leave the same head unstarted. If it is
         // still expired, settle just this head before advancing; never let a
@@ -21083,82 +21203,7 @@ function bridgeIngest(): void {
   if (shouldRunQuietRotation(pidFollow, switched)) {
     maybeFollowQuietRotation();
   }
-  if (!bridgeJsonlPath) return;
-  if (!bridgeBaselineDone) {
-    // Lazy baseline: file didn't exist at attach, baseline the moment it does.
-    if (!existsSyncSafe(bridgeJsonlPath)) return;
-    // Bind/seed before baseline can trigger any immediate status publication.
-    seedModelRequestClockFromTranscript();
-    const backgroundTasksCursor = seedBackgroundTasksFromTranscript(backgroundTranscriptPaths);
-    bridgeAbsorbBaseline(backgroundTasksCursor);
-    // Seed the fallback tracker for the same reason as the request clock: the
-    // non-adopt branch cursors straight to EOF, so a switch already written to
-    // the file is never drained and only the tail scan can recover it. It also
-    // binds the tracker to this file's Claude session. Idempotent with the
-    // adopt branch's own observe: the same record is deduped by uuid.
-    seedModelFallbackFromTranscript();
-    return;
-  }
-  const batchOffset = bridgeOffset;
-  const managedHttpNativeId = lastInitConfig?.cliId === 'claude-code'
-    && lastInitConfig.apiOnly === true && !lastInitConfig.adoptMode
-    && isHttpVirtualSession(lastInitConfig.chatId)
-    ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
-    : undefined;
-  const result = drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
-  bridgeOffset = result.newOffset;
-  noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
-  if (result.events.length > 0) {
-    lastStructuredBridgeActivityAtMs = Date.now();
-    // First drained event = the CLI session now holds user-visible history.
-    // bridgeAbsorbBaseline() (the flag's original setter) never runs in
-    // fresh-empty mode — that mode declares baseline-done up front so the
-    // first turn stays attributable — so without this, a fresh session that
-    // ran real turns would keep `cliTranscriptEverExisted === false` and a
-    // later resume fallback would silently drop its context without the
-    // user-facing notice. For attach/lazy-baseline modes this is a no-op:
-    // the flag was already set at baseline. Chosen over comment-only
-    // narrowing because the flag's name and consumer both mean "history
-    // exists", which this makes true in every mode.
-    cliTranscriptEverExisted = true;
-  }
-  const { appendStream } = result;
-  const attributedEvents = bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot,
-    managedHttpNativeId && appendStream ? {
-      ...appendStream, nativeSessionId: managedHttpNativeId, generation: bridgeTranscriptGeneration, end: bridgeOffset,
-    } : undefined,
-    { directSubmitLive: true },
-  );
-  // Arm (or keep) the no-idle-edge watchdog for a fresh head now waiting on
-  // its closing records. No-op while an idle settle owns the wait.
-  updateProvisionalExitWatch();
-  // Keep authority changes behind the same turn boundary as attribution.
-  // Raw-only observers below still see every appended record once.
-  observeClaudeBackgroundTasks(result.events, { feedAuthorityHold: attributedEvents });
-  // Only the followed transcript: a retired path's tail is an older
-  // conversation, whose requests do not warm this one's cache.
-  for (const ev of result.events) modelRequestClock.observe(ev);
-  // Structured rate-limit: Claude Code writes an `error:"rate_limit"` record
-  // at the turn's terminal boundary. This is the authoritative "limited"
-  // signal — read it here (event-driven, once per record) instead of scraping
-  // the TUI. The queue already skips it as an assistant reply.
-  maybeEmitStructuredRateLimit(result.events);
-  maybeFailWorkflowOnGoalAbort(result.events);
-  observeModelFallbackEvents(bridgeJsonlPath, result.events);
-  const cliRecap = observeCurrentCliRecap(result.events);
-  if (cliRecap) send({ type: 'cli_recap', ...cliRecap });
-  claudeTranscriptTurnEnd.observe(attributedEvents);
-  if (claudeTranscriptTurnEnd.endedForMs() !== undefined) scheduleStaleProgramStatusCheck();
-  // Transcript terminal markers are authoritative and may settle a durable
-  // turn immediately. Do not wait for the screen prompt: permission/AskUser
-  // surfaces can resemble idle, while an explicit JSONL boundary cannot.
-  try {
-    emitReadyTurns({ explicitTerminalOnly: true });
-  } finally {
-    if (typeof reconcileClaudeOpenTurnWatchdogAfterIngest === 'function') {
-      reconcileClaudeOpenTurnWatchdogAfterIngest();
-    }
-  }
+  if (!primaryDrainedBeforeExpiry) drainPrimaryAuthoritative();
 }
 
 const workflowGoalAbortWatch = new ClaudeGoalAbortWatch();
@@ -25764,6 +25809,9 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
   // gates still apply; a shared App-Server may hold the new fd instead of the
   // observed frontend, so do not demand a new frontend fd for this same sid.
   if (codexGenerationSessionIdFromRolloutPath(next)?.toLowerCase() !== sid.toLowerCase()) return;
+  // The resolver may spell the bound file through another path (fd realpath
+  // vs a symlinked HOME/CODEX_HOME). Same file is not a rotation.
+  if (isSameRolloutFile(next, codexBridgeRolloutPath)) return;
   codexBridgeIngest();
   codexBridgeQueue.absorb(codexConsumedRolloutEvents(codexBridgeRolloutPath, codexBridgeOffset));
   log(`Codex rollout rotated for ${sid}: ${codexBridgeRolloutPath} → ${next}`);
@@ -25952,6 +26000,23 @@ function codexBridgeIngest(opts: {
   if (traexLifecycle?.completed
     && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
     idleDetector?.noteTranscriptTerminal();
+  }
+  // A newer native turn supersedes the previous terminal as initialization
+  // evidence. Its own terminal must complete before an unknown custom footer
+  // can borrow that terminal in place of a missing OSC idle/done report.
+  if (traexLifecycle?.started) traexNativeStartupTurnCompleted = false;
+  // A completed native turn (including one typed manually into the Web
+  // terminal) proves this generation's thread is initialized. Keep that proof
+  // separate from BOTH input fences and from Botmux's first-write receipt:
+  // the composer may still contain an unsubmitted human draft. The ordinary
+  // startup predicate must re-verify a strictly empty composer, and the flush
+  // must retain its Web-input-generation lease through the first queued write.
+  // The external-idle path still verifies the post-terminal composer and every
+  // ordinary input owner before it publishes prompt-ready or flushes the queue.
+  if (traexLifecycle?.completed && !traexNativeContinuationOpen
+    && (traexNativeStartupInputPending || traexFirstInputAdmissionPending)) {
+    traexNativeStartupTurnCompleted = true;
+    log('TraeX native turn completed; startup thread initialized, waiting for an empty composer');
   }
   // TRAE's terminal and Pi's completed answer can precede an idle viewport.
   // A Pi run may continue with queued work; deliver its ready FIFO prefix
@@ -26160,7 +26225,10 @@ function observeAntigravityWorkingData(data: string): void {
   noteAntigravityWorkingOwner();
 }
 
-const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview();
+const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
+  () => antigravityBackgroundDeliveryPath(process.env.SESSION_DATA_DIR, sessionId),
+);
+let antigravityQuietHeldCandidateKey: string | undefined;
 const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
 
 /**
@@ -26390,15 +26458,21 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   const programStatusBlocked = !!idleDetector?.programStatusBlock();
   const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
+  const backgroundWorkHolds = transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
+    || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
+  const awaitingPreviewReceipt = !!owner && antigravityBackgroundReplyPreview.hasUnacknowledgedText(
+    owner, candidate.text, lastInitConfig?.adoptMode === true,
+    { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
+  );
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
     && shouldDeferAntigravityQuietFinalForProgramStatus({
       blocked: programStatusBlocked,
-      // While the transcript itself proves background work is still running,
+      // While the transcript or authoritative footer proves background work,
       // Antigravity intentionally keeps OSC 7501 `working` until those tasks
       // settle — and the branch below NEVER flushes `assistant_final` (it only
       // publishes a non-terminal background reply preview). Do not let the
       // expected `working` hold block background-reply preview delivery.
-      heldWorking: transcriptWorkPending ? false : programStatusHeldWorking,
+      heldWorking: backgroundWorkHolds || awaitingPreviewReceipt ? false : programStatusHeldWorking,
       programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
       candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
         ? now - antigravityQuietCandidateFirstSeenAtMs
@@ -26419,24 +26493,22 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
   // 旧轮次留下的 footer task 数量不能阻塞没有新增后台工作的下一轮。
-  if (transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
-    || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
-    // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
-    // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
-    // 真终态 flush。纯屏幕 footer 证据清除时，同一候选会走下面的原有 flush 交付
-    // 一次；若此时也发预览，用户会收到正文相同的两张卡片。
-    if (transcriptWorkPending && owner && quietCandidateStable) {
+  if (backgroundWorkHolds || awaitingPreviewReceipt) {
+    // 长驻任务可以跨 USER_INPUT 存活，而 transcript 的轮内等待会被清空。
+    // footer 仍能阻止真终态，但不能同时吞掉已经生成的用户正文。
+    // 先交付非终态预览；footer 清零后等待其送达回执，终态发送路径再按已确认
+    // 正文去重，避免 preview 与 final_output 在网络延迟期间并发重复投递。
+    if (owner && quietCandidateStable) {
       publishAntigravityBackgroundReply(owner, candidate);
     }
-    if (!transcriptWorkPending) {
-      // footer 阻塞期间的静止不代表回调已经结束；清零后重新等待完整 quiet tick，
-      // 让随后到达的工具记录/真正终稿有机会替换等待文案。
-      antigravityQuietCandidateKey = undefined;
-      antigravityQuietCandidateCompleteOffset = undefined;
-      antigravityQuietCandidateAgeKey = undefined;
-      antigravityQuietCandidateAgeOffset = undefined;
-      antigravityQuietCandidateFirstSeenAtMs = undefined;
-    }
+    // 保留候选的稳定性，下一次 quiet tick 才能交付预览。每次 footer
+    // 阻塞都清空它会使 quietCandidateStable 永远为 false。
+    if (backgroundWorkHolds) antigravityQuietHeldCandidateKey = key;
+    return;
+  }
+  if (antigravityQuietHeldCandidateKey === key) {
+    antigravityQuietHeldCandidateKey = undefined;
+    // 后台证据刚清零；再等一个完整 quiet tick，留给迟到的真正终稿。
     return;
   }
   if (!quietCandidateStable) return;
@@ -27282,32 +27354,47 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       && !queuedTypeAheadTurns.some(queued => queued.turnId === turn.turnId
         && queued.dispatchAttempt !== turn.dispatchAttempt)) markTurnRetired(turn.turnId);
   }
+  const previousTypeAheadTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(turn => !retired(turn.turnId, turn.dispatchAttempt));
-  if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
-    pendingStructuredCaptureRetirement = {
-      turnId: currentBotmuxTurnId!, dispatchAttempt: currentBotmuxDispatchAttempt,
-    };
+  try {
+    if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+      pendingStructuredCaptureRetirement = {
+        turnId: currentBotmuxTurnId!, dispatchAttempt: currentBotmuxDispatchAttempt,
+      };
+    }
+    const captureRetired = pendingStructuredCaptureRetirement
+      && pendingStructuredCaptureRetirement.turnId === currentBotmuxTurnId
+      && pendingStructuredCaptureRetirement.dispatchAttempt === currentBotmuxDispatchAttempt;
+    if (!captureRetired) pendingStructuredCaptureRetirement = undefined;
+    // A transcript drain can close predecessors while an already-started native
+    // successor is still running. Keep its type-ahead/model-admission context
+    // until that successor ends; clearing it now misclassifies a correction as
+    // a fresh model turn and can strand the next input behind a readiness gate.
+    const successorRunning = codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
+    if (captureRetired && !successorRunning) {
+      setCaptureIdentity(undefined, undefined, undefined);
+      currentBotmuxLinkRefMode = undefined;
+      currentVcMeetingImTurnOrigin = undefined;
+      currentTurnSteerPromoted = false;
+      pendingStructuredCaptureRetirement = undefined;
+    }
+    traexNativeContinuation.noteBotmuxTurnRetired();
+    // Tombstones precede the read/merge/write so stale disk entries cannot
+    // resurrect retired inputs during this write.
+    writeCliPidMarker();
+  } finally {
+    const survivorTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
+    const survivorsChanged = survivorTurnIds.length !== previousTypeAheadTurnIds.length
+      || survivorTurnIds.some((turnId, index) => turnId !== previousTypeAheadTurnIds[index]);
+    if (survivorsChanged && typeof send === 'function') {
+      // Success publishes the final survivor list after marker read/merge/write,
+      // including disk-restored turns. Failure still compensates with the latest
+      // in-memory list so the first prune cannot permanently strand the daemon.
+      // Reconcile/drop only retire candidates and never unlink sidecars, making
+      // a later restored marker or retry safe to publish with its envelope intact.
+      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds });
+    }
   }
-  const captureRetired = pendingStructuredCaptureRetirement
-    && pendingStructuredCaptureRetirement.turnId === currentBotmuxTurnId
-    && pendingStructuredCaptureRetirement.dispatchAttempt === currentBotmuxDispatchAttempt;
-  if (!captureRetired) pendingStructuredCaptureRetirement = undefined;
-  // A transcript drain can close predecessors while an already-started native
-  // successor is still running. Keep its type-ahead/model-admission context
-  // until that successor ends; clearing it now misclassifies a correction as
-  // a fresh model turn and can strand the next input behind a readiness gate.
-  const successorRunning = codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
-  if (captureRetired && !successorRunning) {
-    setCaptureIdentity(undefined, undefined, undefined);
-    currentBotmuxLinkRefMode = undefined;
-    currentVcMeetingImTurnOrigin = undefined;
-    currentTurnSteerPromoted = false;
-    pendingStructuredCaptureRetirement = undefined;
-  }
-  traexNativeContinuation.noteBotmuxTurnRetired();
-  // Tombstones precede the read/merge/write so stale disk entries cannot
-  // resurrect retired inputs during this write.
-  writeCliPidMarker();
 }
 
 /**
@@ -27832,12 +27919,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // typeof/optional guards keep AST-extracted harness fixtures without the
     // preview singleton on scope working.
     if (lastInitConfig?.cliId === 'antigravity'
-      && !adoptMode
       && !turn.isLocal
       && typeof antigravityBackgroundReplyPreview !== 'undefined'
       && antigravityBackgroundReplyPreview?.hasAcknowledgedText?.(
         { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
         postContent,
+        Date.now(),
+        { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
       )) {
       log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
       usageLimitTracker.noteTurnCompleted(turnOutcome);
@@ -27872,6 +27960,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
       content: postContent,
+      ...(lastInitConfig?.cliId === 'antigravity' && !turn.isLocal
+        && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        ? { antigravityBackgroundReplyUuid: antigravityBackgroundReplyPreview?.recoveryUuid?.(
+          { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt }, postContent,
+          { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
+        ) } : {}),
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,
@@ -28491,6 +28585,7 @@ function applyTraexStartupLaunchMode(
     persistentReattach: launch.persistentReattach,
   });
   traexFirstInputAdmissionPending = traexNativeStartupInputPending;
+  traexNativeStartupTurnCompleted = false;
   traexFirstPromptDeadlineAt = Date.now() + FIRST_PROMPT_HARD_TIMEOUT_MS;
   if (cfg.cliId === 'traex' && launch.resume && launch.nativeSessionId && !cfg.adoptMode && cliAdapter) {
     cliAdapter = {
@@ -28621,7 +28716,8 @@ function traexNativeStartupScreenAdmitsPure(
   return traexStartupInputReady({
     screen,
     readyPattern: cliAdapter?.readyPattern,
-    nativeState: idleDetector?.lastProgramStatusReport?.(),
+    nativeState: idleDetector?.lastProgramStatusReport?.()
+      ?? (traexNativeStartupTurnCompleted ? 'done' : undefined),
     webInputUnchanged: webInputSettled,
     blockingOwner,
   });
@@ -28638,10 +28734,13 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
   if (!traexFirstPromptDeadlineAt) {
     traexFirstPromptDeadlineAt = Date.now() + FIRST_PROMPT_HARD_TIMEOUT_MS;
   }
-  // The 90s bound belongs to the UNCONFIRMED first submission. Once that write
-  // is confirmed, the same generation still needs its Web-epoch drain to retire
-  // the lease; freezing that settlement forever would block every follow-up.
-  const recheckDeadline = traexFirstSubmitConfirmed ? Number.POSITIVE_INFINITY : traexFirstPromptDeadlineAt;
+  // The 90s bound belongs to the UNCONFIRMED first submission. Once a Botmux
+  // write is confirmed OR a native turn has initialized the thread, the same
+  // generation still needs its Web-epoch/empty-composer drain to retire admission;
+  // freezing that settlement at the old deadline would strand every follow-up.
+  const recheckDeadline = (traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+    ? Number.POSITIVE_INFINITY
+    : traexFirstPromptDeadlineAt;
   if (!backend || (cliRestartInProgress && !replacementSpawnInProgress)) return true;
   if (pendingWebTerminalInput()) return true;
   const webInputUnchanged = webTerminalInputGeneration === webTerminalInputGenerationAtSpawn;
@@ -28667,9 +28766,12 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
             || (typeof closeRequested === 'boolean' && closeRequested)
             || (!traexNativeStartupInputPending && !traexFirstInputAdmissionPending)
             || (typeof isFlushing === 'boolean' && isFlushing)
-            // Re-read the confirmation at fire time: an owned receipt may have
-            // landed after this callback captured the finite 90s deadline.
-            || Date.now() >= (traexFirstSubmitConfirmed ? Number.POSITIVE_INFINITY : traexFirstPromptDeadlineAt)
+            // Re-read submit/completion proof at fire time: an owned receipt
+            // or native terminal may have landed after this callback captured
+            // the finite 90s deadline.
+            || Date.now() >= ((traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+              ? Number.POSITIVE_INFINITY
+              : traexFirstPromptDeadlineAt)
             || (cliRestartInProgress && !replacementSpawnInProgress)) return;
           markPromptReady();
           void flushPending();
@@ -28719,7 +28821,9 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
         const generation = cliSpawnGeneration;
         const revision = backendScreenRevision;
         const inputGeneration = webTerminalInputGeneration;
-        const retryDeadline = () => traexFirstSubmitConfirmed ? Number.POSITIVE_INFINITY : traexFirstPromptDeadlineAt;
+        const retryDeadline = () => (traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+          ? Number.POSITIVE_INFINITY
+          : traexFirstPromptDeadlineAt;
         let accepted = false;
         traexStartupRendererDrain = token;
         void observedRenderer.writeAndFlush('').then(() => {
@@ -28766,7 +28870,8 @@ function traexNativeStartupInputIsPending(screenOverride?: string): boolean {
   if (!traexStartupInputReady({
     screen,
     readyPattern: cliAdapter?.readyPattern,
-    nativeState: idleDetector?.lastProgramStatusReport(),
+    nativeState: idleDetector?.lastProgramStatusReport()
+      ?? (traexNativeStartupTurnCompleted ? 'done' : undefined),
     webInputUnchanged: webInputUnchanged
       || (traexStartupRendererWebInputGeneration === webTerminalInputGeneration
         && traexStartupRendererScreenRevision === backendScreenRevision),
@@ -28908,7 +29013,17 @@ async function probeAndPublishTraexNativeViewport(opts: {
     }
 
     const fenceArmed = Boolean(traexNativeStartupInputPending || traexFirstInputAdmissionPending);
-    if (!adapter?.startupReadyFromHistory?.(rawNative)) {
+    // A custom statusline is deliberately unknown to the adapter's broad
+    // screen-only predicate. While the startup fence is armed, the dedicated
+    // predicate below is the authority: it admits that unknown footer only
+    // alongside current native idle/done OR a completed native turn, plus an
+    // empty ruled composer. Completion alone never bypasses that empty-screen
+    // check, so an unsubmitted draft stays queued behind the 5s native refresh.
+    const nativeSettledEvidenceAllowsUnknownFooter = (): boolean => {
+      const state = idleDetector?.lastProgramStatusReport?.();
+      return fenceArmed && (traexNativeStartupTurnCompleted || state === 'idle' || state === 'done');
+    };
+    if (!nativeSettledEvidenceAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(rawNative)) {
       clearOwnedEvidence();
       return null;
     }
@@ -28940,7 +29055,7 @@ async function probeAndPublishTraexNativeViewport(opts: {
       }
     }
 
-    if (!adapter?.startupReadyFromHistory?.(staged.formattedScreen)) {
+    if (!nativeSettledEvidenceAllowsUnknownFooter() && !adapter?.startupReadyFromHistory?.(staged.formattedScreen)) {
       clearOwnedEvidence();
       return null;
     }
@@ -29114,18 +29229,23 @@ function scheduleTraexFirstPromptReadiness(observedBackend: SessionBackend): voi
 }
 
 /**
- * Phase-2 on-demand native viewport refresh: if first-prompt readiness already
- * cleared (`awaitingFirstPrompt === false`) while `traexFirstInputAdmissionPending`
- * is still armed (e.g. empty-queue recovery followed by a harmless redraw, a
- * human Web-terminal turn, or a confirmed first write whose Web-epoch lease
- * still needs a passing admission to retire), re-capture and re-stage the
- * native viewport instead of stranding pending inputs or prompt readiness.
+ * Phase-2 on-demand native viewport refresh: after the first-prompt deadline,
+ * or after first-prompt readiness has cleared while
+ * `traexFirstInputAdmissionPending` is still armed (e.g. empty-queue recovery
+ * followed by a harmless redraw, a human Web-terminal turn, or a confirmed first
+ * write whose Web-epoch lease still needs a passing admission to retire),
+ * re-capture and re-stage the native viewport instead of stranding pending inputs
+ * or prompt readiness. In particular, after the deadline this path must not wait
+ * for `awaitingFirstPrompt === false`: that transition may itself depend on this
+ * refresh supplying the first valid native evidence.
  */
 function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boolean } = {}): void {
   const needsWork = hasPendingInputForFlush() || (opts.forPromptReady === true && !isPromptReady);
   if (lastInitConfig?.cliId !== 'traex'
     || !backendScreenEvidenceIsAuthoritativeForMutation()
-    || awaitingFirstPrompt !== false
+    // Before the deadline the Phase-1 startup poller already owns sampling.
+    // Afterwards this refresh must be independent of the awaiting flag.
+    || (awaitingFirstPrompt !== false && Date.now() < traexFirstPromptDeadlineAt)
     || !traexFirstInputAdmissionPending
     || closeRequested === true
     || cliRestartInProgress
@@ -29141,7 +29261,7 @@ function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boo
   const detector = idleDetector;
   const generation = cliSpawnGeneration;
   const lifetime = currentTraexCliLifetimeNonce();
-  const stillNeeded = (): boolean => awaitingFirstPrompt === false
+  const stillNeeded = (): boolean => (awaitingFirstPrompt === false || Date.now() >= traexFirstPromptDeadlineAt)
     && traexFirstInputAdmissionPending
     && closeRequested !== true
     && backend === observedBackend
@@ -29200,6 +29320,14 @@ function scheduleTraexNativeViewportRefreshIfNeeded(opts: { forPromptReady?: boo
 function traexFirstPromptViewportRejects(): boolean {
   if (lastInitConfig?.cliId !== 'traex' || !awaitingFirstPrompt
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return false;
+  // Once a positively submitted first input OR a completed native turn has
+  // proved thread initialization, and the strict startup predicate above has
+  // admitted the current empty composer, do not reapply the broad screen-only
+  // custom-footer veto to that same ready edge. The first-input lease remains
+  // armed until the queued Botmux write itself is confirmed; lifecycle,
+  // post-terminal composer and blocking-owner gates still run below the caller.
+  if ((traexFirstSubmitConfirmed || traexNativeStartupTurnCompleted)
+    && !traexNativeStartupInputPending) return false;
   if (!idleDetector?.isReadyEvidenceWeak()) return false;
   // TraeX itself last reported idle over OSC 7501 (0.214.1+, parsed only on
   // a version-gated launch). The predicate below only knows the footer shapes
@@ -30357,6 +30485,7 @@ let screenshotCaptureInFlight = false;
 let screenshotDisplayGeneration = 0;
 let larkAppIdForUpload = '';
 let larkAppSecretForUpload = '';
+let larkHostedForUpload = false;
 let larkBrandForUpload: 'feishu' | 'lark' = 'feishu';
 let larkOpenApiBaseUrlForUpload: string | undefined;
 let apiOnlyForUpload = false;
@@ -30446,7 +30575,7 @@ async function captureAndUpload(): Promise<void> {
   if (displayMode !== 'screenshot') { logScreenshotSkip(`displayMode=${displayMode}`); return; }
   if (awaitingFirstPrompt)          { logScreenshotSkip('awaitingFirstPrompt'); return; }
   if (apiOnlyForUpload)             { logScreenshotSkip('no Feishu transport (apiOnly bot or HTTP virtual session)'); return; }
-  if (!larkAppIdForUpload || !larkAppSecretForUpload) { logScreenshotSkip('lark credentials missing'); return; }
+  if (!larkAppIdForUpload || (!larkHostedForUpload && !larkAppSecretForUpload)) { logScreenshotSkip('lark credentials missing'); return; }
   if (screenshotCaptureInFlight)    { logScreenshotSkip('capture/upload already in flight'); return; }
 
   // Bind the frame's FULL identity before the first await: capture revision,
@@ -30547,7 +30676,7 @@ async function captureAndUpload(): Promise<void> {
 
     let imageKey: string;
     try {
-      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload);
+      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload);
     } catch (err: any) {
       // Restore only our own key so the next regular tick retries this
       // unchanged frame; a newer reset/identity stands.
@@ -39889,17 +40018,33 @@ async function flushPending(): Promise<void> {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
           send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
-          if (!queuedTypeAheadTurns.some(t => t.turnId === item.turnId)) {
-            queuedTypeAheadTurns.push({
-              turnId: item.turnId,
-              dispatchAttempt: item.dispatchAttempt,
-              linkRefMode: item.linkRefMode,
-              trustedCaller: item.trustedCaller,
-              trustedController: item.trustedController,
-              vcMeetingImTurnOrigin: item.vcMeetingImTurnOrigin,
-              turnCallerOpenId: item.turnCallerOpenId ?? item.trustedCaller?.requestUserOpenId,
-              ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
-            });
+          const queuedTurn = {
+            turnId: item.turnId,
+            dispatchAttempt: item.dispatchAttempt,
+            linkRefMode: item.linkRefMode,
+            trustedCaller: item.trustedCaller,
+            trustedController: item.trustedController,
+            vcMeetingImTurnOrigin: item.vcMeetingImTurnOrigin,
+            turnCallerOpenId: item.turnCallerOpenId ?? item.trustedCaller?.requestUserOpenId,
+            ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
+          };
+          const existing = queuedTypeAheadTurns.find(t => t.turnId === item.turnId);
+          if (existing) {
+            if (existing.dispatchAttempt !== item.dispatchAttempt) {
+              // Absorption belongs to one physical attempt, not to the turnId.
+              // A retry must earn its own native-consumption proof instead of
+              // inheriting the old attempt's settled/folded state.
+              delete existing.inputConsumed;
+              delete existing.absorbedIntoTurnId;
+              delete existing.absorbedIntoDispatchAttempt;
+            }
+            // A same-turn retry reuses one queue record, but its new physical
+            // write carries a new attempt. Refresh that authority metadata in
+            // place so an old attempt's retirement cannot emit an empty
+            // survivor snapshot while the retry is live.
+            Object.assign(existing, queuedTurn);
+          } else {
+            queuedTypeAheadTurns.push(queuedTurn);
           }
         } else {
           renderer?.markNewTurn();
@@ -40412,7 +40557,12 @@ async function flushPending(): Promise<void> {
             ...nativeGuard,
             // TraeX's adapter awaits picker setup before beforeWrite. Keep
             // authority/commit preparation at that last pre-paste boundary.
-            beforeWrite: () => { prepareNormalWrite(); nativeGuard.beforeWrite?.(); },
+            // Deferred adapters prepare in beforeSubmit instead, while their
+            // exact item remains queue-owned; preparing here would commit twice.
+            beforeWrite: () => {
+              if (writeAdapter.writeInputDefersPreparation !== true) prepareNormalWrite();
+              nativeGuard.beforeWrite?.();
+            },
             current: () => nativeGuard.current()
               && backend === writeSteerFence.backend && cliAdapter === writeSteerFence.adapter
               && cliSpawnGeneration === writeSteerFence.generation
@@ -40433,6 +40583,9 @@ async function flushPending(): Promise<void> {
             && !durableWrite && !isScheduledWrite && codexBridgeActive
             && writeBackend instanceof TmuxPipeBackend;
           let acknowledgePreStartPaste: (() => void) | undefined;
+          if (lastInitConfig?.cliId === 'traex' && guardTraexFirstAdmission) {
+            log('TraeX first-input adapter precheck started');
+          }
           const transaction = await runAmbiguousSubmissionTransaction(
             writeBackend,
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
@@ -40470,6 +40623,33 @@ async function flushPending(): Promise<void> {
                   if (pendingIndex < 0) {
                     retiredBeforeSubmit = true;
                     return false;
+                  }
+                  // TraeX's picker capture can outlive every flush-level Web
+                  // generation check. Revalidate the first-admission lease while
+                  // this exact item is still queue-owned and before ANY turn,
+                  // bridge, activation or composer state is committed.
+                  if (guardTraexFirstAdmission
+                    && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
+                    return false;
+                  }
+                  // Web generation only covers governed WS callbacks. A human
+                  // with host access can also type through an attached tmux
+                  // client or send-keys without changing that generation. At
+                  // the final queue-owned boundary, read the live native pane
+                  // and apply the same strict empty-composer predicate: direct
+                  // drafts, dialogs and stale/unknown captures all veto paste.
+                  if (lastInitConfig?.cliId === 'traex' && guardTraexFirstAdmission
+                    && isTraexNativeViewportBackend(writeBackend)) {
+                    try {
+                      const freshScreen = writeBackend.captureInputState?.()?.viewport
+                        ?? captureBackendScreen(writeBackend);
+                      if (!freshScreen.trim()
+                        || !traexNativeStartupScreenAdmitsPure(freshScreen, true, true)) {
+                        return false;
+                      }
+                    } catch {
+                      return false;
+                    }
                   }
                   // The precheck continues the scheduled write its edge
                   // admitted. An interrupt (or a dirty Web wire) since that
@@ -40605,7 +40785,9 @@ async function flushPending(): Promise<void> {
           break;
         }
         if (reattachSteerWriteRefused && !normalWritePrepared && writeContinuationIsCurrent()) {
-          pendingMessages.unshift(item);
+          if (writeAdapter.writeInputDefersPreparation !== true && !pendingMessages.includes(item)) {
+            pendingMessages.unshift(item);
+          }
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           log('Retained definitely-unwritten correction after persistent TRAE steering lease changed');
@@ -40634,7 +40816,9 @@ async function flushPending(): Promise<void> {
           // prepareNormalWrite threw before invoking the adapter. This is a
           // proven pre-write refusal, never an ambiguous submission: restore
           // the exact head and rotate after the flush mutex has been released.
-          pendingMessages.unshift(item);
+          if (writeAdapter.writeInputDefersPreparation !== true && !pendingMessages.includes(item)) {
+            pendingMessages.unshift(item);
+          }
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           if (item.turnId) queueMicrotask(() => {
@@ -41056,6 +41240,41 @@ async function flushPending(): Promise<void> {
           item.structuredSourceTurnIds, result?.cliSessionId);
       }
       if (!steerHandedBack && result && result.submitted === false) {
+        const traexDeferredUntouchedRefusal = lastInitConfig?.cliId === 'traex'
+          && deferredQueueOwned
+          && !normalWritePrepared
+          && result.submissionDisposition === 'untouched';
+        if (traexDeferredUntouchedRefusal) {
+          if (!pendingMessages.includes(item)) {
+            // Picker/status can return before beforeSubmit, so the usual
+            // retiredBeforeSubmit marker never gets set. STOP/coalesce already
+            // retired and settled this exact queue-owned item during the await.
+            // Do not revive it or add a second failure event; continue with the
+            // coalesced replacement head, or finish naturally after STOP.
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            log('Discarded untouched TraeX precheck result for an item retired during the adapter await');
+            continue;
+          }
+          // No byte or worker-side turn state was committed, and the exact item
+          // is still queue-owned. A durable attempt must stay pending too: do
+          // not emit failed/ambiguous, ACK an activation, or warn that the user
+          // should manually retry an input the worker will retry itself.
+          if (guardTraexFirstAdmission
+            && webTerminalInputGeneration !== firstAdmissionWebInputGeneration) {
+            // Human input during the adapter await is a transient first-write
+            // lease revocation. The strict startup/empty-composer gate owns the
+            // retry; this path deliberately has no failure notification.
+            holdFirstAdmissionAfterWebInput();
+          } else {
+            openingInputBoxSettled = false;
+            keepPromptReadyAfterHold();
+            // Picker/status refusals are native hard blocks, not failed turns.
+            holdNativeInputForHardBlock(result.failureReason ?? `${cliName()} input is not ready`);
+          }
+          log(`Retained queue-owned untouched ${cliName()} input without failure settlement`);
+          break;
+        }
         codexAppPromptReplay.cancelSubmission(
           codexAppTurnLiveness,
           codexAppReadyAuthority,
@@ -41078,8 +41297,8 @@ async function flushPending(): Promise<void> {
           }
           openingInputBoxSettled = false;
           keepPromptReadyAfterHold();
-          holdNativeInputForHardBlock(result.failureReason ?? 'Codex input is not ready');
-          log(`Retained untouched Codex input and its queued tail: ${result.failureReason ?? 'composer not ready'}`);
+          holdNativeInputForHardBlock(result.failureReason ?? `${cliName()} input is not ready`);
+          log(`Retained untouched ${cliName()} input and its queued tail: ${result.failureReason ?? 'composer not ready'}`);
           break;
         }
         if (tracksCodexAppLiveness && !codexAppSafeNonSubmission) {
@@ -43869,6 +44088,7 @@ async function spawnCliBody(
   traexStartupRendererScreenRevision = -1;
   traexStartupRendererDrain = undefined;
   traexFirstSubmitConfirmed = false;
+  traexNativeStartupTurnCompleted = false;
   if (traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
   if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
@@ -44202,6 +44422,7 @@ async function spawnCliBody(
     remoteViewer: !!remoteWsUrl,
   });
   traexFirstInputAdmissionPending = traexNativeStartupInputPending;
+  traexNativeStartupTurnCompleted = false;
   const cardActionCapabilities = pluginCardActionCapabilitiesEnv(cfg);
   // backendType trust-but-verify + HARD GATE (PTY 退役): an explicit per-bot
   // config (or BACKEND_TYPE env override) bypasses config.ts's default, so the
@@ -44662,7 +44883,8 @@ async function spawnCliBody(
     // Mirrors what the credential-file path does for PTY/tmux backends (see
     // sendCredFilePath below), but via env since riff has no local filesystem
     // to read the cred file from.
-    if (cfg.larkAppSecret) sessionEnv.BOTMUX_LARK_APP_SECRET = cfg.larkAppSecret;
+    if (cfg.larkAppSecret && !cfg.larkHosted) sessionEnv.BOTMUX_LARK_APP_SECRET = cfg.larkAppSecret;
+    if (cfg.larkHosted) sessionEnv.BOTMUX_LARK_HOSTED = '1';
     if (cfg.brand) sessionEnv.BOTMUX_LARK_BRAND = cfg.brand;
     const chatBotDiscovery = resolveChatBotDiscoveryConfig();
     sessionEnv.BOTMUX_LARK_LIST_BOTS_API_ENABLED = chatBotDiscovery.listBotsApiEnabled ? 'true' : 'false';
@@ -44748,6 +44970,13 @@ async function spawnCliBody(
     else delete mergedEnv.BOTMUX_RIFF_HOST_TOOLS;
     delete mergedEnv.BOTMUX_RIFF_HOST_BINDING;
     if (!noTransport && !isWorkflowWorker()) delete mergedEnv.BOTMUX_LARK_APP_SECRET;
+    if (cfg.larkHosted) {
+      delete mergedEnv.BOTMUX_LARK_APP_SECRET;
+      delete mergedEnv.LARK_APP_SECRET;
+      mergedEnv.BOTMUX_LARK_HOSTED = '1';
+    } else {
+      delete mergedEnv.BOTMUX_LARK_HOSTED;
+    }
     for (const key of protectedMcpEnvKeys) delete mergedEnv[key];
     riffBackendConfig = Object.assign({}, riffCfg, {
       env: mergedEnv, resumeParentTaskId: cfg.riffParentTaskId,
@@ -45689,6 +45918,7 @@ async function spawnCliBody(
       && isolatedPaneReattachSafe(marker, {
         requiredCapabilities: appliedIsolationCapabilities,
         exactCapabilities: true,
+        larkHosted: cfg.larkHosted === true,
         ...(originChannelPolicyExpected ? {
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
@@ -46696,7 +46926,8 @@ async function spawnCliBody(
       // In place on purpose (see writeSendCredFile): a rename would defeat the
       // running Linux mask and leave a readable temp sibling in BOT_HOME.
       writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
-        larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
+        larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, larkHosted: cfg.larkHosted,
+        brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
       });
     } catch (e) {
       log(`[sandbox] WARN could not write send-cred file: ${(e as Error).message}`);
@@ -47101,6 +47332,7 @@ async function spawnCliBody(
     replyDelivery: cfg.replyDelivery,
     promptInjection: cfg.promptInjection,
     promptCacheTtl: cfg.promptCacheTtl,
+    claudeCodeIsolation: cfg.claudeCodeIsolation,
     solo: cfg.solo,
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
@@ -47446,6 +47678,11 @@ async function spawnCliBody(
   // it is isolated (same reasoning as chatBotDiscovery below).
   if (sandboxRequested) childEnv.BOTMUX_READ_ISOLATION = '1';
   else delete childEnv.BOTMUX_READ_ISOLATION;
+  // Transport is a CURRENT-SPAWN fact too. A stale direct send-cred file must
+  // never become the fallback for a hosted pane (including when its rewrite
+  // fails), and a hosted descriptor must not leak into a later direct pane.
+  if (cfg.larkHosted) childEnv.BOTMUX_LARK_HOSTED = '1';
+  else delete childEnv.BOTMUX_LARK_HOSTED;
   // Host-owned apiOnly verdict. Needed because a no-transport bot's OWN
   // send-cred.json is denied by fs-policy (the `!larkTransport` branch), so the
   // sandboxed CLI cannot read its apiOnly flag from disk and would otherwise have
@@ -48621,6 +48858,7 @@ async function spawnCliBody(
       // Feishu-cred grant + hard-denies bots.json/lark-cli stores so a workingDir=~
       // grant can't re-expose them, and independently withholds the role-library grant.
       larkTransportEnabled,
+      hostedTransport: cfg.larkHosted === true,
       larkToolIdentityEnabled: boundLark,
       bytedcliBrokerEnabled: !!cfg.bytedcliContainment,
       // ALWAYS freeze BOTH botmux authority roots for a no-transport turn: the
@@ -49324,6 +49562,7 @@ async function spawnCliBody(
                 policyDigest: managedOriginChannelPolicyDigest,
               }
             : undefined,
+          cfg.larkHosted === true,
         ),
         // A committed policy-ON generation must not carry a stale policy-off
         // tombstone (a later flip to policy-off could read it as a no-sandbox gen).
@@ -49422,6 +49661,23 @@ async function spawnCliBody(
   // canonical paths only, so every handoff path the wrapper launch carries
   // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
   // be canonical. Unsandboxed launches keep their exact lexical form.
+  // Probe once per ttadk binary whether `--default-model` is supported when
+  // bot.model is unset, so newer ttadk uses its live catalog default instead of
+  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
+  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
+    ? await (() => {
+        const effectiveEnv = buildEffectiveChildEnv({
+          base: childEnv,
+          botEnv: perBotInjectEnv,
+          mojoEnv: effectiveBackendType === 'mojo'
+            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+            : undefined,
+        });
+        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
+        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
+        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
+      })()
+    : false;
   function applyWrapperCliLaunch(opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } {
     if (!cfg.wrapperCli) return { applied: false };
     // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
@@ -49475,6 +49731,7 @@ async function spawnCliBody(
     }
     const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
       ttadkModel: cfg.model,
+      ttadkUseDefaultModelFlag,
       childPath: effectiveChildEnv.PATH,
       aidenCodexRealBin: wiring.aidenCodexRealBin,
       aidenCodexShimDir,
@@ -49506,7 +49763,12 @@ async function spawnCliBody(
       // (CoCo excluded — it takes no -m). The model is sourced from the bot's
       // `model` config (editable in the dashboard), NOT baked into wrapperCli.
       if (ttadkGateway) {
-        log(`ttadk launcher: model=${(cfg.model ?? '').trim() || 'glm-5.1 (default)'} injected as -m, suppressed on underlying ${cfg.cliId}`);
+        const explicitModel = (cfg.model ?? '').trim();
+        log(explicitModel
+          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
+          : ttadkUseDefaultModelFlag
+            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
+            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
       }
       // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
       // a model/session selector at startup plus terminal quirks that fight
@@ -50068,6 +50330,7 @@ async function spawnCliBody(
         wrapperInsideSandbox: !!sandboxWrapperLaunch,
         binResolver: (b) => locateOnPath(b) ?? b,
         ttadkModel: cfg.model,
+        ttadkUseDefaultModelFlag,
       });
       capturedSpawnCommand = cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
         backendType: effectiveBackendType,
@@ -50393,6 +50656,7 @@ async function spawnCliBody(
   if (actuallyReattachedPersistent) lastSpawnArgvDurableInitialPrompt = false;
   if (actuallyReattachedPersistent) traexNativeStartupInputPending = false;
   if (actuallyReattachedPersistent) traexFirstInputAdmissionPending = false;
+  if (actuallyReattachedPersistent) traexNativeStartupTurnCompleted = false;
   // ── Generational-race commit/teardown for the read-isolation provenance proof ──
   // We wrote a PENDING proof before spawn (pendingProvenanceCommit). Now that spawn
   // has returned we know whether a FRESH generation was actually established.
@@ -53118,6 +53382,7 @@ function killCli(opts: {
   traexStartupRendererScreenRevision = -1;
   traexStartupRendererDrain = undefined;
   traexFirstSubmitConfirmed = false;
+  traexNativeStartupTurnCompleted = false;
   if (traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
   if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
@@ -59038,6 +59303,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           break;
         }
       }
+      setWorkerSessionTempRoot(msg.sessionTmpRoot);
       lastInitConfig = msg;
       resetFollowUpReplyStateForInit();
       resetFoldBackgroundUpdatesStateForInit();
@@ -59130,7 +59396,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       }
       // Capture credentials for direct image upload from worker
       larkAppIdForUpload = msg.larkAppId;
-      larkAppSecretForUpload = msg.larkAppSecret;
+      larkHostedForUpload = msg.larkHosted === true;
+      larkAppSecretForUpload = larkHostedForUpload ? '' : msg.larkAppSecret;
       // Core-only (apiOnly) bots have no Feishu transport — the worker uploads
       // screenshots via its OWN client (utils/lark-upload), bypassing the daemon's
       // bot-level assertLarkTransport gate, so the capability must ride the init
@@ -61561,6 +61828,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'absorbed_reply_skipped': {
+      // Hidden auxiliary UI is not a delivered answer. Release the preview
+      // barrier without suppressing the API/headless turn's eventual result.
+      antigravityBackgroundReplyPreview.skip(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
+      break;
+    }
+
     case 'scheduled_input_admitted': {
       scheduledInputReceipts.get(msg.requestId)?.(msg.decision);
       break;
@@ -62167,9 +62441,14 @@ async function readObserveTerminalTail(msg: Extract<DaemonToWorker, { type: 'obs
   if (lines !== undefined && target?.captureRecentText && !observeTailReadInFlight && isCurrent()) {
     observeTailReadInFlight = true;
     try {
-      const rows = await target.captureRecentText(lines, {
-        ...process.env, ...lastInitConfig?.env, BOTMUX_LARK_APP_SECRET: lastInitConfig?.larkAppSecret ?? process.env.BOTMUX_LARK_APP_SECRET,
-      });
+      const observeEnv = { ...process.env, ...lastInitConfig?.env };
+      if (lastInitConfig?.larkHosted) {
+        delete observeEnv.BOTMUX_LARK_APP_SECRET;
+        delete observeEnv.LARK_APP_SECRET;
+      } else {
+        observeEnv.BOTMUX_LARK_APP_SECRET = lastInitConfig?.larkAppSecret ?? process.env.BOTMUX_LARK_APP_SECRET;
+      }
+      const rows = await target.captureRecentText(lines, observeEnv);
       if (isCurrent()) tail = rows;
     } catch {
       // Errors from terminal tools may include captured output. Never log them.

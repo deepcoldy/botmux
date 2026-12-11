@@ -8,6 +8,41 @@ import { fileURLToPath } from 'node:url';
 const hashes = new Map();
 export class UnsupportedWorkerInput extends Error {}
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+const ownedSnapshots = new Set();
+let exitCleanupRegistered = false;
+
+/** Uniform removal for normal teardown, creation failure and process exit. */
+export function removeWorkerSnapshot(root) {
+  if (!existsSync(root)) return;
+  snapshotPermissions(root, false);
+  rmSync(root, { recursive: true, force: true });
+}
+
+function disposeWorkerSnapshotsAtExit() {
+  for (const root of [...ownedSnapshots]) removeWorkerSnapshot(root);
+  ownedSnapshots.clear();
+}
+
+/** Return the normal teardown function. A failed removal stays registered so
+ * the exit handler retries instead of silently dropping the last fallback. */
+function registerWorkerSnapshot(root) {
+  ownedSnapshots.add(root);
+  if (!exitCleanupRegistered) {
+    process.once('exit', disposeWorkerSnapshotsAtExit);
+    exitCleanupRegistered = true;
+  }
+  let active = true;
+  return () => {
+    if (!active) return;
+    removeWorkerSnapshot(root);
+    active = false;
+    ownedSnapshots.delete(root);
+    if (ownedSnapshots.size === 0 && exitCleanupRegistered) {
+      process.removeListener('exit', disposeWorkerSnapshotsAtExit);
+      exitCleanupRegistered = false;
+    }
+  };
+}
 
 function fingerprint(root, directory, inputs) {
   const paths = [];
@@ -114,10 +149,10 @@ export function createWorkerSnapshot(root, node, afterSourceCopy) {
     }
     copyAssets(join(target, 'src'), join(target, 'dist'));
     snapshotPermissions(target, true);
-    return { root: target, source: identity, artifact: workerArtifactIdentity(target) };
+    const snapshot = { root: target, source: identity, artifact: workerArtifactIdentity(target) };
+    return { ...snapshot, cleanup: registerWorkerSnapshot(target) };
   } catch (error) {
-    snapshotPermissions(target, false);
-    rmSync(target, { recursive: true, force: true });
+    removeWorkerSnapshot(target);
     throw error;
   }
 }

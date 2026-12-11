@@ -27,6 +27,7 @@ import type { WecomMessageConfig } from '../../config/message-config.js';
 import type { FeedbackPolicy } from '../../../../services/feedback-policy.js';
 import type { WecomInboundMessage, WecomTemplateCard, WecomCardEvent } from '../../protocol/types.js';
 import type { WecomSessionOperation } from '../../contract/gateway-control.js';
+import type { WecomMentionKind, WecomMentionRejection } from '../mention-relay.js';
 
 // Session control operations and their result are wire types of the gateway
 // control server; the contract owns them.
@@ -140,12 +141,71 @@ export interface Task {
   terminalMintRejections?: Record<string, true>;
   longReminder?: LongReminderCycle;
   /**
+   * The same-host peers this task's group reply mentioned, saved with its
+   * result (bridge/mention-delivery.ts). Handed over only after the answer is
+   * delivered; each by its own fixed request id, so a resend after a lost
+   * answer or a restart is taken once.
+   */
+  mentions?: WecomMentionIntent[];
+  /**
+   * A task a same-host peer handed over by mentioning this bot in a group
+   * (bridge/peer.ts `mention`): who mentioned it, and what is left of the
+   * chain's budget for this task's own mentions.
+   */
+  relay?: {
+    sourceId: string;
+    sourceName: string;
+    requestId: string;
+    chainId: string;
+    budget: number;
+    /** Absent: `mention` (written before replies went back). */
+    kind?: WecomMentionKind;
+    /**
+     * The answer to this mention does not go back to the peer: when it was
+     * taken, this bot could not hand over to it (trust one way only, or no
+     * unique display name). Absent: it goes back.
+     */
+    noReturn?: true;
+  };
+  /** A handed-over task's 「正在处理…」 line was attempted (once; mention-relay.ts wecomMentionAck). */
+  relayAckSent?: boolean;
+  /** That line was followed by the silent-turn close (once): the turn ended with nothing to post. */
+  relayCloseSent?: boolean;
+  /**
    * What the model sent itself this turn with `botmux send`
    * (bridge/model-sends.ts): every message by its core id and how it was
    * settled, the progress written into the stream card, and whether the
    * turn's final answer is out — the end of the turn reads it (answer-delivery.ts).
    */
   modelSends?: ModelSends;
+}
+
+/** One peer a task's reply mentioned, and where its hand-over stands. */
+export interface WecomMentionIntent {
+  /** Configuration id of the peer connection. */
+  peerId: string;
+  /** The name the reply mentioned it by (its display name). */
+  name: string;
+  requestId: string;
+  chainId: string;
+  /** The budget the peer's task carries on. */
+  budget: number;
+  /** Absent: `mention`. */
+  kind?: WecomMentionKind;
+  /** Times a `reply` found the peer busy and waited (WECOM_MENTION_BUSY_RETRY_DELAYS_MS). */
+  busyWaits?: number;
+  status: 'pending' | 'accepted' | 'rejected' | 'failed';
+  reason?: WecomMentionRejection;
+  /** Requests sent so far. */
+  attempts: number;
+  /** No request before this time (epoch ms) after one that failed. */
+  nextAttemptAt?: number;
+  /** Set at the first request: no request after it (WECOM_MENTION_DEADLINE_MS). */
+  deadline?: number;
+  /** A request may have reached the peer without an answer coming back. */
+  uncertain?: boolean;
+  /** The group was told (or need not be) why the peer did not take it. */
+  noticeSent?: boolean;
 }
 
 /** A task's own record of the messages its model sent (Task.modelSends). */

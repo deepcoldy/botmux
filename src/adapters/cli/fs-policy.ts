@@ -192,6 +192,9 @@ export interface FsPolicyContext {
    *  host relay. Without it the secret is readable in-sandbox, and anyone who
    *  can steer the agent can mint this bot's tenant token directly. */
   withholdSendCredential?: boolean;
+  /** Hosted transport independently denies its signing key even when the
+   * optional direct-AppSecret withholding policy is off. */
+  hostedTransport?: boolean;
   /** Expose the non-sensitive protected-result index read-only. Host relay is
    * the normal reader; this is the fail-closed fallback when a pane bypasses
    * the outbox marker and directly uses its readable bot credential. */
@@ -1241,7 +1244,17 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   const roleLibGrant = larkTransport && ctx.roleLibrarySubtree ? roleLibAccess(ctx.roleLibrarySubtree) : null;
   if (roleLibGrant) push([ctx.roleLibrarySubtree!], roleLibGrant, 'internal');
   push(ctx.outbox ? [ctx.outbox] : [], 'readWrite', 'internal');
-  if (ctx.withholdSendCredential) push([`${ctx.botHome}/send-cred.json`], 'deny', 'mandatory');
+  if (ctx.withholdSendCredential) {
+    push([`${ctx.botHome}/send-cred.json`], 'deny', 'mandatory');
+  }
+  if (ctx.withholdSendCredential || ctx.hostedTransport) {
+    // Derive from the REAL botmux root, not ctx.botHome: assistant mode grants
+    // only a relocated per-owner home while the key stays at the original path.
+    // Keeping the path stable also preserves existing hosted chat signatures.
+    push([
+      `${ctx.botmuxHome}/bots/${ctx.currentAppId}/signed-chat-defaults-key.json`,
+    ], 'deny', 'mandatory');
+  }
   push(dropAuthority(ctx.extraWritePaths), 'readWrite', 'internal');
   push(dropAuthority(ctx.readonlyRoots), 'readOnly', 'internal');
   // Session-owned read-only roots: directories the daemon generated for THIS
@@ -1991,6 +2004,8 @@ export function canonicalizeUserAllowRules(
 }
 
 export interface CompileBwrapOpts {
+  /** 仅在启动器通过 seccomp 封堵嵌套 userns 时关闭原生选项。 */
+  disableUserns?: boolean;
   /** Private directory views for missing strict masks. The worker enumerates
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
@@ -2174,7 +2189,8 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   // Namespace-root must not remount a read-only attachment bind writable.
   // Apply the same capability seal to every direct sandbox, not only network
   // policy sessions: without it CAP_SYS_ADMIN permits mount remounts.
-  a.push('--cap-drop', 'ALL', '--disable-userns');
+  a.push('--cap-drop', 'ALL');
+  if (opts.disableUserns !== false) a.push('--disable-userns');
   a.push('--die-with-parent', '--new-session', '--chdir', opts.chdir);
   return { args: a, emptyFiles, maskMounts };
 }

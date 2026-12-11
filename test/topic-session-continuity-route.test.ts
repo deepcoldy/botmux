@@ -13,7 +13,7 @@
  *
  * Run: bun x vitest run --project unit test/topic-session-continuity-route.test.ts
  */
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => {
   const ownRoot = `${process.env.TMPDIR ?? '/tmp'}/botmux-topic-cont-${process.pid}`;
@@ -116,7 +116,7 @@ vi.mock('../src/core/session-manager.js', async () => {
   };
 });
 
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { ensureCrossChatFollowThreadAtBinding } from '../src/services/cross-chat-follow-thread-store.js';
 import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-thread-binding.js';
@@ -902,5 +902,104 @@ describe('gate order: continuity side effects only happen for messages this bot 
     await handleThreadReply(data, ctx);
     expect(mocks.closeSession).not.toHaveBeenCalled();
     expect(activeSessions.get(sessionKey(ROOT, APP))?.session.sessionId).toBe('sess-live');
+  });
+});
+
+describe.each(['claude-code', 'codex'] as const)('message listener admission to an existing chat session (real route, %s)', cliId => {
+  const gateScript = `${mocks.ownRoot}/listener-gate.mjs`;
+  const gateSeen = `${mocks.ownRoot}/listener-gate-seen.json`;
+
+  afterEach(() => {
+    delete process.env.BOTMUX_HOOKS_JSON;
+    rmSync(gateScript, { force: true });
+    rmSync(gateSeen, { force: true });
+  });
+
+  function installListenerGate(decision: 'allow' | 'deny'): void {
+    writeFileSync(gateScript, `
+      import { writeFileSync } from 'node:fs';
+      let input = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', chunk => { input += chunk; });
+      process.stdin.on('end', () => {
+        writeFileSync(${JSON.stringify(gateSeen)}, input);
+        console.log(JSON.stringify({ decision: ${JSON.stringify(decision)} }));
+      });
+    `);
+    process.env.BOTMUX_HOOKS_JSON = JSON.stringify([{
+      event: 'prompt.submit', mode: 'sync', command: `${process.execPath} ${gateScript}`, timeoutMs: 5000,
+    }]);
+  }
+
+  function listenerReply(live: boolean, matched = true) {
+    getBot(APP).config.cliId = cliId;
+    const source = {
+      session: { ...closedRow(), cliId, status: 'active', closedAt: undefined, scope: 'chat' },
+      worker: live ? { killed: false, send: vi.fn() } : null,
+      workerPort: null, workerToken: null, larkAppId: APP, chatId: CHAT,
+      chatType: 'group', scope: 'chat', spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+      hasHistory: true, workingDir: mocks.dataDir,
+    } as unknown as DaemonSession;
+    activeSessions.set(sessionKey(CHAT, APP), source);
+    mocks.getChatMode.mockResolvedValue('group');
+    const { data, ctx } = event('P1 alert: disk full', 'stranger-bot', { mentionWorker: false });
+    delete data.message.root_id;
+    delete data.message.thread_id;
+    ctx.scope = 'chat';
+    ctx.anchor = CHAT;
+    if (matched) ctx.messageListener = {
+      name: 'P1 alerts', prompt: 'Investigate matching alerts.', replyMode: 'chat',
+      sourceMessageId: ctx.messageId, messageText: 'P1 alert: disk full',
+      msgType: 'text', senderType: 'bot', senderOpenId: data.sender.sender_id.open_id,
+    };
+    return { data, ctx, source };
+  }
+
+  it.each([true, false])('delivers an authorized listener match from a non-allowlisted bot (live=%s)', async live => {
+    installListenerGate('allow');
+    const { data, ctx, source } = listenerReply(live);
+
+    await handleThreadReply(data, ctx);
+
+    const delivery = live ? mocks.sendWorkerInput : mocks.forkWorker;
+    expect(delivery).toHaveBeenCalledTimes(1);
+    expect(delivery.mock.calls[0]?.[0]).toBe(source);
+    expect(delivery.mock.calls[0]?.[1]?.content).toContain('<message_listener>');
+    expect(delivery.mock.calls[0]?.[1]?.content).toContain('P1 alert: disk full');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(gateSeen, 'utf8'))).toMatchObject({
+      event: 'prompt.submit', talkReason: 'messageListener', messageId: ctx.messageId,
+      senderOpenId: 'ou_topic_cont_stranger_bot', botSender: true,
+    });
+  });
+
+  it.each([true, false])('still rejects the same bot without a listener match (live=%s)', async live => {
+    installListenerGate('allow');
+    const { data, ctx } = listenerReply(live, false);
+
+    await handleThreadReply(data, ctx);
+
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(existsSync(gateSeen)).toBe(false);
+  });
+
+  it.each([true, false])('honors prompt safety denial before delivery or cold start (live=%s)', async live => {
+    installListenerGate('deny');
+    const { data, ctx } = listenerReply(live);
+    data.message.message_type = 'image';
+    data.message.content = JSON.stringify({ image_key: 'img_listener_attachment' });
+    ctx.messageListener!.msgType = 'image';
+    ctx.messageListener!.messageText = '[image]';
+
+    await handleThreadReply(data, ctx);
+
+    expect(JSON.parse(readFileSync(gateSeen, 'utf8'))).toMatchObject({
+      event: 'prompt.submit', talkReason: 'messageListener', messageId: ctx.messageId,
+      attachments: [{ type: 'image', name: 'img_listener_attachment.jpg' }],
+    });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.downloadResources).not.toHaveBeenCalled();
   });
 });

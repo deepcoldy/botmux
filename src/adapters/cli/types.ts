@@ -366,6 +366,10 @@ export interface CliAdapter {
     /** Claude Code only: prompt-cache lifetime written into the process-level
      *  `--settings` as `promptCacheTtl` (global ⊕ bot `promptCache`). */
     promptCacheTtl?: import('../../services/prompt-cache-policy.js').PromptCacheTtl;
+    /** Claude Code only: opt-in MCP isolation from the bot's `claudeCode`
+     *  block. When strict, the adapter emits `--strict-mcp-config` and an
+     *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
+    claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */

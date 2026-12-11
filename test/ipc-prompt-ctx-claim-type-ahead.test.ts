@@ -20,7 +20,12 @@ const { setIpcAuthSecret, startIpcServer } = await import('../src/core/dashboard
 const { daemonIpcAuthHeaders } = await import('../src/core/daemon-ipc-auth.js');
 const workerPool = await import('../src/core/worker-pool.js');
 const { writePromptContext, fingerprintPromptText, prefixOf } = await import('../src/services/prompt-context-store.js');
-const { dropTypeAheadPromptTurn } = await import('../src/core/type-ahead-prompt-queue.js');
+const {
+  dropTypeAheadPromptTurn,
+  noteTypeAheadDelivery,
+  noteTypeAheadPromptTurn,
+} = await import('../src/core/type-ahead-prompt-queue.js');
+const { sessionWaiting } = await import('../src/core/session-waiting.js');
 const { claimPromptContextEnvelopeWithRetry, claimPromptContextEnvelopeWithLiveOrigin } = await import('../src/services/prompt-context-claim-client.js');
 
 const HOST_SECRET = 'test-ipc-claim-type-ahead-secret';
@@ -309,4 +314,53 @@ describe('prompt-ctx claim for a type-ahead message', () => {
     expect(attempts).toBe(2);
     expect(ds.typeAheadPromptTurnIds).toEqual([]);
   });
+
+  it.each(['claim-before-delivery', 'delivery-before-claim'] as const)(
+    'keeps Claude Code previous_turn projection on Steer across prompt-ctx claim (%s)',
+    async (ordering) => {
+      const ds = {
+        session: { sessionId: `s-wait-${ordering}`, status: 'active', rootMessageId: 'om_root', cliId: 'claude-code' },
+        worker: { killed: false },
+        workerGeneration: 1,
+        currentTurnId: 'om_queued',
+        lastScreenStatus: 'working',
+        captureIdentity: { workerGeneration: 1, revision: 1, turnId: 'om_running', dispatchAttempt: 1 },
+        streamCardDisplayTarget: {
+          messageId: 'om_card', publication: 1, mode: 'waiting-exact-turn', turnId: 'om_queued',
+        },
+        managedTurnOrigin: { capability: 'c'.repeat(64), turnId: 'om_running' },
+        larkAppId: 'app-1',
+      } as any;
+      vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+      writePromptContext(ds.session.sessionId, 'om_queued', '插一句：顺便查下日志', '<sender name="Alice" />');
+
+      noteTypeAheadPromptTurn(ds, 'om_queued', 'write-1');
+      expect(sessionWaiting(ds, 1_000)?.dispatch).toEqual({ state: 'pending', cliId: 'claude-code' });
+
+      if (ordering === 'claim-before-delivery') {
+        const res = await claim(ds.session.sessionId, '插一句：顺便查下日志');
+        expect(res.status).toBe(200);
+        expect(ds.typeAheadPromptTurnIds).toEqual([]);
+        expect(sessionWaiting(ds, 1_001)?.dispatch).toEqual({ state: 'pending', cliId: 'claude-code' });
+
+        noteTypeAheadDelivery(ds, 'om_queued', 'write-1', { channel: 'adapter-write' });
+        expect(sessionWaiting(ds, 1_002)?.dispatch).toEqual({ state: 'steer', cliId: 'claude-code' });
+      } else {
+        noteTypeAheadDelivery(ds, 'om_queued', 'write-1', { channel: 'adapter-write' });
+        expect(sessionWaiting(ds, 1_001)?.dispatch).toEqual({ state: 'steer', cliId: 'claude-code' });
+
+        const res = await claim(ds.session.sessionId, '插一句：顺便查下日志');
+        expect(res.status).toBe(200);
+        expect(ds.typeAheadPromptTurnIds).toEqual([]);
+        expect(sessionWaiting(ds, 1_002)?.dispatch).toEqual({ state: 'steer', cliId: 'claude-code' });
+      }
+
+      // Duplicate claim still returns 404, and retiring the turn clears claimed/delivery state.
+      expect((await claim(ds.session.sessionId, '插一句：顺便查下日志')).status).toBe(404);
+      dropTypeAheadPromptTurn(ds, 'om_queued');
+      expect(ds.typeAheadClaimedTurnIds).toBeUndefined();
+      expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+      expect(sessionWaiting(ds, 1_003)?.dispatch).toEqual({ state: 'pending', cliId: 'claude-code' });
+    },
+  );
 });

@@ -117,10 +117,14 @@ async function main(): Promise<void> {
   });
 
   let shuttingDown = false;
+  // Started only after this process wins fleet ownership (below); stopped
+  // first on shutdown so no incident is dispatched to a daemon being killed.
+  let bugfixWatcher: { stop(): Promise<void> } | null = null;
   const shutdown = async (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`[supervisor] ${sig} → stopping fleet`);
+    await bugfixWatcher?.stop().catch(() => undefined);
     await supervisor.stopAll();
     process.exit(0);
   };
@@ -138,6 +142,15 @@ async function main(): Promise<void> {
   // is answered by actually stopping it, and the reconcile then removes its row.
   // Without any WeCom configuration the reconcile resolves no members and holds
   // none, so it changes nothing.
+  // Fleet mutations (SIGHUP queue drains and bugfix-bot restarts) run one at
+  // a time so an automatic restart can never interleave with an operator's
+  // start-bot / stop-bot.
+  let fleetOps: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = fleetOps.then(fn, fn);
+    fleetOps = run.catch(() => undefined);
+    return run;
+  };
   let draining = false;
   let drainAgain = false;
   const drain = async () => {
@@ -150,7 +163,7 @@ async function main(): Promise<void> {
         const commands = drainFleetCommands(fleetCommandPath());
         if (commands.length > 0) {
           logger.info(`[supervisor] SIGHUP → draining ${commands.length} command(s)`);
-          await supervisor.drainCommands(commands);
+          await exclusive(() => supervisor.drainCommands(commands));
         }
         await supervisor.reconcileGroup('wecom');
         await supervisor.reconcileGroup('dingtalk');
@@ -176,6 +189,11 @@ async function main(): Promise<void> {
     // supervising; this duplicate has spawned nothing and simply leaves.
     process.exit(0);
   }
+  // Topic search disabled: remove a real (non-symlink) index directory. This must
+  // stay synchronous immediately after start() and BEFORE any await below: the
+  // integration test sends SIGTERM as soon as the dashboard is online, and an
+  // await here previously let the shutdown handler exit before the cleanup ran,
+  // leaving the directory behind (quota-fallback-process).
   if (process.env.BOTMUX_TOPIC_SEARCH === '0') {
     const directory = join(resolveBotmuxDataDir(), 'topic-search');
     try {
@@ -185,6 +203,52 @@ async function main(): Promise<void> {
       }
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) logger.warn(`[supervisor] topic-index cleanup failed: ${String(error)}`);
+    }
+  }
+  // Backend bugfix watcher (dormant unless `bugfixBot` is enabled in global
+  // config). Never allowed to take the supervisor down with it.
+  if (process.env.BOTMUX_BUGFIX_BOT !== '0') {
+    try {
+      const { startSupervisorBugfixWatcher } = await import('./services/bugfix-bot/supervisor.js');
+      const restartBot = async (appId: string, assertAutoAllowed: () => void): Promise<void> => {
+        let timer: NodeJS.Timeout | undefined;
+        let armTimeout!: () => void;
+        const timeout = new Promise<never>((_, reject) => {
+          armTimeout = () => {
+            timer = setTimeout(() => reject(new Error('restart timed out after 120s')), 120_000);
+          };
+        });
+        const run = exclusive(async () => {
+          // This is deliberately inside the exclusive callback: an `auto off`
+          // while waiting behind another fleet operation must veto the restart.
+          assertAutoAllowed();
+          const bot = resolveFleetBots().find(candidate => candidate.appId === appId);
+          if (!bot) throw new Error(`bot ${appId} is not in the fleet`);
+          const at = new Date().toISOString();
+          const base = { name: bot.name, appId: bot.appId, botIndex: bot.botIndex, at };
+          logger.info(`[supervisor] [bugfix-bot] restarting stalled ${bot.name}`);
+          const commands = [
+            { ...base, id: `bugfix-stop-${Date.now()}`, op: 'stop-bot' },
+            { ...base, id: `bugfix-start-${Date.now()}`, op: 'start-bot' },
+          ] as const;
+          const draining = supervisor.drainCommands(commands);
+          armTimeout();
+          await draining;
+        });
+        try {
+          // Bound only the caller's wait after the real drain starts. `run`
+          // remains in fleetOps until drainCommands actually settles, so a
+          // timeout cannot let the next fleet mutation interleave with it.
+          await Promise.race([run, timeout]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      const watcher = await startSupervisorBugfixWatcher({ logDir: fleetLogDir(), dataDir: resolveBotmuxDataDir(), log, restartBot });
+      if (shuttingDown) await watcher.stop();
+      else bugfixWatcher = watcher;
+    } catch (error) {
+      logger.warn(`[supervisor] [bugfix-bot] watcher not started: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   // Keep the process alive supervising; children + timers hold the event loop.

@@ -44,6 +44,7 @@ import { buildReplyConsoleUrl } from './core/dashboard-url.js';
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
  *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
+ *   botmux session-tmp status|root|idle-max-days — session scratch location and opt-in idle retention
  *   botmux bind|unbind — manage platform binding and platform-provided client defaults
  */
 import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
@@ -55,6 +56,7 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
+import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -3713,6 +3715,17 @@ async function cmdStart(): Promise<void> {
   // there (see startConfiguredFleet).
   await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
     assertDeploymentCurrent: deploymentPermit?.assertCurrent });
+  // Explicit, non-blocking request to name the backend bugfix bot. Interactive
+  // starts only: boot/watchdog starts have no reader for stdout.
+  if (!bootHookStart && !watchdogStart && process.stdout.isTTY) {
+    try {
+      const bugfix = readGlobalConfig({ fresh: true }).bugfixBot;
+      if (!bugfix?.targetBotAppId) {
+        console.log('💡 尚未指定后端异常修复 Bot（bugfix-bot）。指定后它会在后端出现异常时私信 Bot 管理员：');
+        console.log('   botmux bugfix-bot enable --bot <appId>');
+      }
+    } catch { /* hint only */ }
+  }
 }
 
 async function cmdWatchdog(): Promise<void> {
@@ -9666,6 +9679,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
+  '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',
   '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
@@ -9734,6 +9748,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               为本轮发起人生成飞书授权链接，返回 JSON；单聊由 Agent 发给用户，群聊由 botmux 私聊发起人
   auth wait --request-id <id> [--json]
               等待当前授权请求就绪，最多 5 分钟；成功后可重试原操作
+  auth check --scope "<scope1 scope2,...>" [--json]
+              只读检查本轮发起人对本应用的飞书权限是否已就绪；不发起授权，退出码 0=就绪、1=缺失或无法核验
   mojo-containment list|revoke
               查看 / 显式撤销无法自证静止的 mojo containment handle（设备隔离
               blocker 的可审计操作员出口；revoke 需 --yes，存活证据需 --force）
@@ -9788,6 +9804,11 @@ ${INTERACTION_CONTEXT_HELP_BODY}
                        --max-memory-full-avg10 / --session-memory-max-mib
        unset           清除 worker 内存策略覆盖
   lang [zh|en]         切换 UI 语言（无参 = 查看当前设置）
+  session-tmp status   查看会话临时目录配置
+       root <dir>|--unset
+                       设置/清除 sessionTmpRoot（已存在可写目录；不改写运行中进程）
+       idle-max-days <days>|--unset
+                       设置/清除休眠 active 会话整树回收天数（默认 0=关闭）
        --bot N         仅改 bots.json 中第 N 个 bot 的 lang
        --unset         清除（global 或 --bot N 配合）
   voice                配置语音总结（高级功能，独立于 setup）— 交互式填 TTS 引擎+凭证
@@ -11673,19 +11694,34 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
  */
 async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
-  if (!relayDir || process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
+  if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
+  const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
+  const sd = process.env.SESSION_DATA_DIR?.trim();
+  // Read the own cred file whenever it is addressed: isolation may be enforced
+  // by the filesystem (bots.json denied) without the BOTMUX_READ_ISOLATION hint
+  // reaching a minimal subprocess env. The live-registry-wins rule lives in
+  // registerSelfFromCredFile; here the cred only decides direct vs host relay.
+  const cred = appId && sd
+    ? readSendCredJsonWithRetry(sendCredFilePath(sd, appId))
+    : undefined;
+  // Live transport wins over a stale hosted descriptor after a switch back to
+  // direct; only an unavailable registry (filesystem isolation) falls back to cred.
+  const hostedCredential = resolveCliHostedTransport(appId, cred);
+  if (!relayDir) {
+    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    return;
+  }
   // Only a watcher that serves session tools advertises it (credential-only
   // relays and bots without the flag never do).
-  if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) return;
+  if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) {
+    if (hostedCredential) throw new Error('托管凭据不可用：当前宿主 relay 不支持 history/quoted');
+    return;
+  }
   let protectedResultsMarker = false;
   try { protectedResultsMarker = readFileSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER), 'utf8').trim() === 'protected-results'; }
   catch { /* An unreadable marker cannot grant anything; retain the direct redacted fallback. */ }
   if (!protectedResultsMarker) {
-    const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
-    const sd = process.env.SESSION_DATA_DIR?.trim();
-    if (appId && sd) {
-      try { if (readSendCredJsonWithRetry(sendCredFilePath(sd, appId))) return; } catch { /* withheld → relay */ }
-    }
+    if (cred && !hostedCredential) return;
   }
   // A protected-results marker selects the host reader even when this pane can read its
   // bot credential. protectedResults keeps a read-only index as a fail-closed
@@ -12832,56 +12868,6 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
     `Feishu read/write is not possible for that session.`,
   );
   process.exit(2);
-}
-
-/** Under read isolation the CLI is denied bots.json, so `loadBotConfigs()` reads
- *  nothing. The worker instead wrote THIS bot's own secret to a per-bot cred file
- *  (its own is readable; siblings' are denied). Register just this bot from that
- *  file so send/history find the Lark client WITHOUT reading bots.json and WITHOUT
- *  the secret ever crossing env/argv (no cross-bot `ps aux` leak). No file /
- *  non-isolated session → no-op, falls through to bots.json unchanged. */
-async function registerSelfFromCredFile(): Promise<void> {
-  const appId = process.env.BOTMUX_LARK_APP_ID;
-  const sd = process.env.SESSION_DATA_DIR;
-  if (!appId || !sd) return;
-  const { sendCredFilePath, readSendCredJsonWithRetry } = await import('./adapters/cli/read-isolation.js');
-  // send-cred lives in the bot's BOT_HOME (<BOTMUX_HOME>/bots/<appId>/send-cred.json);
-  // sendCredFilePath takes SESSION_DATA_DIR and derives BOTMUX_HOME (its parent).
-  // A short parse retry covers an in-place update without treating EPERM as transient.
-  const cred = readSendCredJsonWithRetry(sendCredFilePath(sd, appId)) as {
-    larkAppSecret?: string; brand?: string; apiOnly?: boolean;
-    feedback?: import('./services/feedback-policy.js').FeedbackPolicyInput;
-  } | undefined;
-  if (!cred) return; // no cred file → not isolated (or first layer supplies creds elsewhere)
-  // apiOnly bots legitimately have an empty secret — don't bail on that, but DO
-  // carry the apiOnly flag through so the reconstructed config keeps the
-  // transport boundary (getBotClient throws for apiOnly). A non-apiOnly bot with
-  // no secret is still a no-op (nothing to register).
-  if (!cred.larkAppSecret && cred.apiOnly !== true) return;
-  const { registerBot, resolveHideLocalAddresses } = await import('./bot-registry.js');
-  // Read before registering: a host session can read bots.json (the live
-  // setting); only an isolated sandbox falls back to the worker's snapshot.
-  // The cred file outlives the sandboxed session that wrote it.
-  const hideLocalAddresses = resolveHideLocalAddresses(appId);
-  const showUsageQuota = resolveShowUsageQuota(appId);
-  registerBot({
-    larkAppId: appId,
-    larkAppSecret: cred.larkAppSecret ?? '',
-    apiOnly: cred.apiOnly === true || undefined,
-    cliId: 'claude-code',
-    brand: cred.brand as 'feishu' | 'lark' | undefined,
-    feedback: cred.feedback,
-    replyStyle: resolveReplyStyleConfig(appId),
-    ...resolveReplyFooterPreferences(appId),
-    usageDisplay:
-      process.env.BOTMUX_USAGE_DISPLAY === 'streaming' ||
-      process.env.BOTMUX_USAGE_DISPLAY === 'footer' ||
-      process.env.BOTMUX_USAGE_DISPLAY === 'off'
-        ? (process.env.BOTMUX_USAGE_DISPLAY as import('./bot-registry.js').UsageDisplayMode)
-        : undefined,
-    showUsageQuota: showUsageQuota ? undefined : false,
-    hideLocalAddresses: hideLocalAddresses || undefined,
-  } as import('./bot-registry.js').BotConfig);
 }
 
 /**
@@ -19008,7 +18994,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
       const unattendedRequest = parsed.command === 'request' && parsed.unattended === true;
       const authBody = {
         ...(provider ? { provider, ...(tenant ? { tenant } : {}), ...(unattendedRequest ? { unattended: true } : {}) }
-          : parsed.command === 'request'
+          : parsed.command === 'request' || parsed.command === 'check'
             ? { scopes: parsed.scopes, ...(parsed.allowUnknown ? { allowUnknown: true } : {}) }
             : { requestId: parsed.requestId }),
         // The speaker this call acts for (see BOTMUX_AS); the daemon accepts only a speaker of the current turn.
@@ -19016,14 +19002,15 @@ async function cmdAuth(rest: string[]): Promise<void> {
       };
       // A request may start a device login, or ask the platform to send a card, before it answers.
       const requestTimeout = Math.min(parsed.command === 'request' ? PROVIDER_AUTH_REQUEST_CLIENT_TIMEOUT_MS : 10_000, Math.max(1, remaining));
-      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`;
+      const authSuffix = parsed.command === 'wait' ? 'status' : parsed.command === 'check' ? 'check' : 'request';
+      const authPath = `/api/sessions/${encodeURIComponent(sid)}/auth-${authSuffix}`;
       const response = toolBinding
         ? await loopbackFetch(`http://127.0.0.1:${toolBinding.ipcPort}${authPath}`, {
           method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': toolBinding.accessKey },
           body: JSON.stringify(authBody), signal: AbortSignal.timeout(requestTimeout),
         })
         : await postCurrentSessionDaemonRoute({
-          path: `/api/sessions/${encodeURIComponent(sid)}/auth-${parsed.command === 'wait' ? 'status' : 'request'}`,
+          path: authPath,
           sessionId: sid,
           larkAppId,
           ...(claim ? { originClaim: claim } : {}),
@@ -19053,7 +19040,7 @@ async function cmdAuth(rest: string[]): Promise<void> {
         continue;
       }
       console.log(JSON.stringify(body));
-      if (!response.ok || body.ok !== true || parsed.command === 'wait' && body.status !== 'ready') {
+      if (!response.ok || body.ok !== true || ((parsed.command === 'wait' || parsed.command === 'check') && body.status !== 'ready')) {
         process.exitCode = 1;
       }
       return;
@@ -22426,7 +22413,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const mentionRaw = argValue(rest, '--mention');
   const useJson = rest.includes('--json') || questionsFile !== undefined;
   const multiSelect = rest.includes('--multi');
-  const positionalArgs = positionals(rest, ['--json', '--multi']);
+  const noWait = rest.some(arg => arg === '--no-wait' || arg === '--no-wait=true');
+  const positionalArgs = positionals(rest, ['--json', '--multi', '--no-wait']);
 
   let options;
   let questions;
@@ -22490,6 +22478,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     timeoutMs,
     // Stable invocation identity: reconnect without posting a second card.
     originKind: 'explicit',
+    ...(noWait ? { noWait: true } : {}),
     ...(answererOpenId ? { answererOpenId } : {}),
     requestId: requestId ?? randomUUID(),
     ...(liveAskOrigin?.turnId ? { originTurnId: liveAskOrigin.turnId } : {}),
@@ -22505,7 +22494,90 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const protectAskWait = () => {
     console.error('botmux ask: 正在等待真人回答；Ctrl-C 不取消确认，请等待回答或正常超时。');
   };
-  process.on('SIGINT', protectAskWait);
+  const protectNoWait = () => {
+    console.error('botmux ask: --no-wait 正在确认登记与卡片送达；Ctrl-C 不会取消已登记的卡片。');
+  };
+  if (!noWait) process.on('SIGINT', protectAskWait);
+  else process.on('SIGINT', protectNoWait);
+
+  if (noWait) {
+    // The registration is idempotent by requestId (the daemon joins the live
+    // registration / replays the terminal result). A transport error whose
+    // outcome is unknown (socket reset after the daemon committed, 5xx,
+    // startup window) is therefore retried with the SAME requestId so a
+    // lost response does not make the caller report failure while the card is
+    // in fact live. Deterministic 4xx fails immediately.
+    const maxRegistrationAttempts = 3;
+    let pending: unknown;
+    let registrationError: unknown;
+    for (let attempt = 1; attempt <= maxRegistrationAttempts; attempt++) {
+      try {
+        pending = await postAsk(body);
+        registrationError = undefined;
+        break;
+      } catch (err) {
+        registrationError = err;
+        const retryable = (err as { retryable?: boolean } | null)?.retryable === true;
+        if (!retryable || attempt === maxRegistrationAttempts) break;
+        await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+      }
+    }
+    if (registrationError) {
+      const message = (registrationError as Error).message;
+      try {
+        await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: message }) + '\n');
+      } catch { /* stdout failure still exits non-zero below */ }
+      console.error(`botmux ask: --no-wait 登记失败：${message}`);
+      process.exit(3);
+    }
+    const meta = (pending ?? {}) as Record<string, unknown>;
+    const requestIdOut = typeof meta.requestId === 'string' ? meta.requestId : body.requestId;
+    if (meta.status === 'pending') {
+      const payload: Record<string, unknown> = { requestId: requestIdOut, status: 'pending' };
+      if (typeof meta.askId === 'string') payload.askId = meta.askId;
+      if (typeof meta.cardMessageId === 'string') payload.cardMessageId = meta.cardMessageId;
+      await writeAndFlush(process.stdout, JSON.stringify(payload) + '\n');
+      process.exit(0);
+    }
+    // An older daemon (or a native-gateway `ended` route) answers with a raw
+    // terminal AskResult instead of the {status} registration envelope. Accept
+    // that shape as an already-settled registration rather than reporting a
+    // misleading confirmation failure.
+    const rawResultKind = typeof meta.kind === 'string' ? meta.kind : undefined;
+    const settledResult = meta.status === 'settled'
+      ? (meta.result ?? null)
+      : (rawResultKind === 'answered' || rawResultKind === 'timedOut' || rawResultKind === 'invalidated'
+        ? meta
+        : undefined);
+    if (meta.status === 'settled' || settledResult !== undefined) {
+      const resultKind = (settledResult as Record<string, unknown> | null | undefined)?.kind;
+      try {
+        await writeAndFlush(process.stdout, JSON.stringify({ requestId: requestIdOut, status: 'settled', result: settledResult }) + '\n');
+      } catch (writeError) {
+        // Do not acknowledge: the daemon sweep can still recover the receipt.
+        console.error(`botmux ask: stdout 输出失败：${writeError instanceof Error ? writeError.message : String(writeError)}`);
+        process.exit(1);
+      }
+      // The caller consumed the terminal result over stdout, exactly like the
+      // blocking path. Acknowledge transport delivery so the receipt is marked
+      // consumed and the sweep does not dispatch a duplicate recovery turn.
+      // Best effort: a lost ack leaves the durable sweep as at-least-once.
+      try {
+        const ackBody: Record<string, unknown> = { ...body, acknowledge: true };
+        delete ackBody.noWait;
+        await postAsk(ackBody);
+      } catch { /* durable receipt + sweep handles ambiguous delivery */ }
+      if (resultKind === 'answered') process.exit(0);
+      console.error(`botmux ask: --no-wait 登记的卡片已落到 ${typeof resultKind === 'string' ? resultKind : '未知结局'}，未进入等待`);
+      process.exit(3);
+    }
+    try {
+      await writeAndFlush(process.stdout, JSON.stringify({ requestId: body.requestId, status: 'error', error: 'daemon did not confirm a pending ask' }) + '\n');
+    } catch { /* fall through to the non-zero exit */ }
+    console.error('botmux ask: --no-wait 登记失败：daemon 未确认 pending 状态');
+    process.exit(3);
+  }
+
   let result: import('./core/ask-types.js').AskResult;
   try {
     const { waitForExplicitAskResult } = await import('./core/explicit-ask-continuation.js');
@@ -23707,11 +23779,68 @@ async function tryAutoAddPlatformBot(
 
 interface BotsInviteTurn {
   sessionId: string;
+  turnId: string;
   larkAppId: string;
   chatId: string;
   chatType?: 'group' | 'p2p';
   callerOpenId: string;
   attested?: ManagedOriginAttestation;
+  /** The verified human spoke in a cross-chat followed thread of this session:
+   *  `followedChatId` is the chat they actually spoke in. */
+  crossChatOrigin?: import('./core/reply-target.js').CrossChatTurnOrigin;
+}
+
+type BotsInviteProvenance = Pick<BotsInviteTurn,
+  'sessionId' | 'turnId' | 'larkAppId' | 'callerOpenId' | 'crossChatOrigin'>;
+
+function sameBotsInviteCrossChatOrigin(
+  a: BotsInviteTurn['crossChatOrigin'],
+  b: BotsInviteTurn['crossChatOrigin'],
+): boolean {
+  return !!a && !!b && a.sourceChatId === b.sourceChatId
+    && a.followedChatId === b.followedChatId
+    && a.followedRootMessageId === b.followedRootMessageId;
+}
+
+/** Project only the authority this command may use from a host-written proof.
+ *  A callerless cross-chat proof is usable solely through its bots-invite-scoped
+ *  field; it never becomes the generic current caller for other commands. */
+function botsInviteProvenanceFromManagedOrigin(
+  attested: ManagedOriginAttestation,
+): BotsInviteProvenance | null {
+  if (!attested.larkAppId) return null;
+  if (attested.callerOpenId) {
+    return {
+      sessionId: attested.sessionId, turnId: attested.turnId,
+      callerOpenId: attested.callerOpenId, larkAppId: attested.larkAppId,
+    };
+  }
+  const scoped = attested.botsInviteCrossChat;
+  if (!scoped) return null;
+  return {
+    sessionId: attested.sessionId, turnId: attested.turnId,
+    callerOpenId: scoped.callerOpenId, larkAppId: attested.larkAppId,
+    crossChatOrigin: scoped.crossChatOrigin,
+  };
+}
+
+function managedOriginMatchesBotsInviteProvenance(
+  attested: ManagedOriginAttestation,
+  provenance: BotsInviteProvenance,
+): boolean {
+  if (attested.sessionId !== provenance.sessionId || attested.turnId !== provenance.turnId
+    || attested.larkAppId !== provenance.larkAppId) return false;
+  const scoped = attested.botsInviteCrossChat;
+  if (provenance.crossChatOrigin) {
+    if (scoped) {
+      return scoped.callerOpenId === provenance.callerOpenId
+        && sameBotsInviteCrossChatOrigin(scoped.crossChatOrigin, provenance.crossChatOrigin);
+    }
+    // Legacy callerless proof: the visible marker + registry already proved
+    // this identity, and the operator gate still uses the local allowlist.
+    return attested.callerOpenId === undefined || attested.callerOpenId === provenance.callerOpenId;
+  }
+  return attested.callerOpenId === provenance.callerOpenId;
 }
 
 /**
@@ -23768,9 +23897,14 @@ async function proveLiveScheduledTurn(
 async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   const dataDir = resolveDataDir();
   let attested: ManagedOriginAttestation | undefined;
-  let provenance: { sessionId: string; turnId: string; callerOpenId: string; larkAppId: string } | null;
+  let provenance: BotsInviteProvenance | null;
   try {
-    provenance = resolveCurrentTurnProvenance({ dataDir, envSessionId: process.env.BOTMUX_SESSION_ID });
+    // A human reply in a cross-chat followed thread is routed into this
+    // session; accept it here (the operator gate below still applies and the
+    // target chat is scoped to where that human spoke).
+    provenance = resolveCurrentTurnProvenance({
+      dataDir, envSessionId: process.env.BOTMUX_SESSION_ID, allowCrossChatFollowedTurn: true,
+    });
   } catch (hostError) {
     // Auto-completed one-shot scheduled tasks are disabled while their turn is
     // still running; bridge via the daemon's exact-turn liveness proof before
@@ -23787,33 +23921,24 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
       // Linux bwrap hides host ancestry; exchange this turn's managed-origin
       // capability for the daemon's proof instead.
       attested = await attestCurrentManagedOrigin(dataDir);
-      if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
-      provenance = {
-        sessionId: attested.sessionId,
-        turnId: attested.turnId,
-        callerOpenId: attested.callerOpenId,
-        larkAppId: attested.larkAppId,
-      };
+      const fromProof = attested ? botsInviteProvenanceFromManagedOrigin(attested) : null;
+      if (!fromProof) throw hostError;
+      provenance = fromProof;
     }
   }
   if (!provenance) {
     attested = await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
     if (!attested) return null;
-    if (!attested.callerOpenId || !attested.larkAppId) throw new Error('current turn caller is unknown');
-    provenance = {
-      sessionId: attested.sessionId,
-      turnId: attested.turnId,
-      callerOpenId: attested.callerOpenId,
-      larkAppId: attested.larkAppId,
-    };
+    const fromProof = botsInviteProvenanceFromManagedOrigin(attested);
+    if (!fromProof) throw new Error('current turn caller is unknown');
+    provenance = fromProof;
   }
   let s: { status?: string; larkAppId?: string; chatId?: string; chatType?: 'group' | 'p2p' } | undefined;
   try { s = loadSessions().get(provenance.sessionId); } catch { /* confined store: use the proof */ }
   if (!s) {
     attested ??= await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
     const location = attested?.session;
-    if (location && attested!.sessionId === provenance.sessionId && attested!.turnId === provenance.turnId
-      && attested!.larkAppId === provenance.larkAppId && attested!.callerOpenId === provenance.callerOpenId) {
+    if (location && managedOriginMatchesBotsInviteProvenance(attested!, provenance)) {
       s = { larkAppId: provenance.larkAppId, ...location };
     }
   }
@@ -23822,11 +23947,13 @@ async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
   if (!s.chatId) throw new Error('current session has no chat');
   return {
     sessionId: provenance.sessionId,
+    turnId: provenance.turnId,
     larkAppId: provenance.larkAppId,
     chatId: s.chatId,
     chatType: s.chatType,
     callerOpenId: provenance.callerOpenId,
     attested,
+    ...(provenance.crossChatOrigin ? { crossChatOrigin: provenance.crossChatOrigin } : {}),
   };
 }
 
@@ -23847,7 +23974,19 @@ async function assertBotsInviteCallerIsOperator(
   if (!attested) {
     try { attested = await attestCurrentManagedOrigin(dataDir); } catch { attested = undefined; }
   }
-  if (attested) {
+  if (attested && turn.crossChatOrigin) {
+    // The daemon deliberately publishes no generic CLI principal for a
+    // cross-chat followed turn. Its scoped proof pins the live turn, the
+    // registry-derived human and the SAME bot allowlist verdict. A host-visible
+    // invocation with an older proof still falls through to the local registry.
+    if (!managedOriginMatchesBotsInviteProvenance(attested, turn)) {
+      throw new Error('caller provenance changed during authorization');
+    }
+    if (attested.botsInviteCrossChat) {
+      requireScheduleOperatorAuthorization(attested.botsInviteCrossChat.operator);
+      return;
+    }
+  } else if (attested) {
     if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
       || attested.callerOpenId !== turn.callerOpenId) {
       throw new Error('caller provenance changed during authorization');
@@ -23900,6 +24039,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
   let proxyAppId: string;
   let chatId: string;
   let turn: BotsInviteTurn | null = null;
+  let beforeWrite: ((proxy: string, targetChat: string, appIds: string[]) => Promise<void>) | undefined;
   try {
     turn = await authenticateBotsInviteTurn();
   } catch (err: any) {
@@ -23913,19 +24053,58 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
         + '\n请让 owner 本人在群里提出，或在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
     }
     assertSessionTransportOrExit({ chatId: turn.chatId, larkAppId: turn.larkAppId }, 'bots invite');
-    if (turn.chatType === 'p2p') fail('私聊里不能补人：bots invite 只能往群里补 bot。');
-    if (mode.chatId && mode.chatId !== turn.chatId) {
-      fail(`会话内只能往当前群补人（当前群 ${turn.chatId}，你传的是 ${mode.chatId}）。`
+    // A cross-chat followed turn: the human spoke in the followed chat, so that
+    // chat (where this session's bot also is) is the natural target and the
+    // only other chat allowed besides the session's own.
+    const followedChatId = turn.crossChatOrigin?.followedChatId;
+    const allowedChats = followedChatId ? [followedChatId, turn.chatId] : [turn.chatId];
+    if (mode.chatId && !allowedChats.includes(mode.chatId)) {
+      fail(`会话内只能往当前群补人（当前群 ${allowedChats.join(' 或 ')}，你传的是 ${mode.chatId}）。`
         + '往别的群补人请在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
     }
     proxyAppId = turn.larkAppId;
-    chatId = turn.chatId;
+    chatId = mode.chatId ?? allowedChats[0];
+    // A p2p SOURCE session may follow a GROUP target. Refuse only when the
+    // selected target is that source p2p; runLocalInvite re-checks the actual
+    // followed target's live type before any Lark write.
+    if (turn.chatType === 'p2p' && chatId === turn.chatId) {
+      fail('私聊里不能补人：bots invite 只能往群里补 bot。');
+    }
     // Credentials only after authorization, and only for the session's own bot.
     const cfg = configs.find(c => c.larkAppId === proxyAppId);
     if (cfg) {
       try { registerBot(cfg); } catch { /* fall back to the cred file below */ }
     }
     if (process.env.BOTMUX_LARK_APP_ID === proxyAppId) await registerSelfFromCredFile();
+    const authorizedTurn = turn;
+    const authorizedTargetChat = chatId;
+    beforeWrite = async (writeProxy, writeTarget) => {
+      try {
+        if (writeProxy !== authorizedTurn.larkAppId || writeTarget !== authorizedTargetChat) {
+          throw new Error('invite target changed before write');
+        }
+        const fresh = await authenticateBotsInviteTurn();
+        const sameOrigin = authorizedTurn.crossChatOrigin
+          ? sameBotsInviteCrossChatOrigin(authorizedTurn.crossChatOrigin, fresh?.crossChatOrigin)
+          : fresh?.crossChatOrigin === undefined;
+        if (!fresh || fresh.sessionId !== authorizedTurn.sessionId || fresh.turnId !== authorizedTurn.turnId
+          || fresh.larkAppId !== authorizedTurn.larkAppId || fresh.chatId !== authorizedTurn.chatId
+          || fresh.callerOpenId !== authorizedTurn.callerOpenId || !sameOrigin) {
+          throw new Error('caller provenance changed before write');
+        }
+        // The first roster load may be minutes old by now. Re-read the SAME
+        // BOTS_CONFIG for a local fallback; a confined proof remains the
+        // authority inside assertBotsInviteCallerIsOperator, while a local read
+        // failure becomes an empty registry and therefore fails closed.
+        let writeConfigs: typeof configs = [];
+        try {
+          writeConfigs = loadBotConfigs().filter(c => c.apiOnly !== true);
+        } catch { /* proof may still authorize; the local fallback cannot */ }
+        await assertBotsInviteCallerIsOperator(fresh, writeConfigs);
+      } catch (err: any) {
+        fail(`补人前无法重新核验本会话授权，已取消本次写入（${err?.message ?? err}）。`);
+      }
+    };
   } else {
     const leaked = findBotsInviteSessionContextLeak(process.env);
     if (leaked.length > 0 || detectSandboxContext().inSandbox) {
@@ -24021,6 +24200,7 @@ async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; js
       };
     },
     addBots: addBotToChat,
+    ...(beforeWrite ? { beforeWrite } : {}),
     warn: msg => console.error(`⚠️  ${msg}`),
   });
   if ('refused' in result) {
@@ -24097,6 +24277,8 @@ botmux bots invite — 往「已存在的群」补人。两种模式，按参数
   权限与边界:
   - 会话内：只有本轮发起人是会话 bot 的 owner / 授权用户时才执行（daemon 核验发起人，
     与 schedule 管理同一套），群里其他人诱导不了；代理固定是当前会话的 bot，不借用本机其他 bot。
+    目标群默认是本轮发起人说话的群：跨群追踪转进来的回合是被追踪的那个群，否则是会话所在群；
+    --chat 只能取这两者之一。
   - 会话外（宿主终端）：用本机已在目标群里的 bot 当代理（飞书要求拉人的 bot 自己在群里）。
   - 拒绝私聊和机器人大厅；查不到群类型时也拒绝。
   - 走飞书原生加成员（member_id_type=app_id），已在群内的跳过（幂等），批量失败逐个重试。
@@ -26537,6 +26719,11 @@ switch (command) {
     process.exitCode = await cmdSession(process.argv.slice(3));
     break;
   }
+  case 'bugfix-bot': {
+    const { cmdBugfixBot } = await import('./cli/bugfix-bot-command.js');
+    process.exitCode = await cmdBugfixBot(process.argv.slice(3));
+    break;
+  }
   case 'tag': {
     const { runTagCommand } = await import('./cli/tag-command.js');
     process.exitCode = await runTagCommand(process.argv.slice(3));
@@ -26614,6 +26801,11 @@ switch (command) {
   }
   case 'quoted':   await cmdQuoted(process.argv.slice(3)); break;
   case 'lang':     await cmdLang(process.argv.slice(3)); break;
+  case 'session-tmp': {
+    const { runSessionTempCommand } = await import('./cli/session-temp.js');
+    process.exitCode = runSessionTempCommand(process.argv.slice(3));
+    break;
+  }
   case 'voice':    await cmdVoiceSetup(process.argv.slice(3)); break;
   case 'vc-agent': {
     const { cmdVcAgent } = await import('./cli/vc-agent.js');

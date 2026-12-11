@@ -106,6 +106,7 @@ function restartedWorld(turnId: string, opts: { endedBeforeRestart?: boolean } =
     // R3's prepareTurnCliIdentity calls this host-attestation predicate; the
     // extracted function runs against this injected scope (refresh is mocked).
     hasConfiguredBotOwnerAttestation,
+    bindHostedTurnSource: () => {},
     scheduleAuthorityStore: { getRecord: () => ({ kind: 'direct', state: 'active',
       task: { id: 'daily_report', larkAppId: appId, chatId: 'oc_chat' } }) },
     scheduler: { admitManualRunTurn: () => false },
@@ -133,6 +134,7 @@ function restartedWorld(turnId: string, opts: { endedBeforeRestart?: boolean } =
     sessionCliId: () => 'claude-code', logger: daemon.logger, t: 'restart-identity', sameWorker, sameTrustedPrincipal,
     currentGatewayCallerOpenId: () => undefined, currentTurnProcessIdentities: () => ['222:cliStart'],
     noteTurnDispatchAttempt: vi.fn(), ensureAutomaticTaskContinuationLease: vi.fn(),
+    hostedTurnProvenance: { bind: vi.fn(), bindMessage: vi.fn(), releaseTurn: vi.fn() },
     cb: { onManagedTurnOrigin: (session: any, id: string) => { restores.push(restoreTurnCliIdentity(session, id)); } } };
   hostEnv.handleLegacyWorkerMessage = loadWorkerPoolClosure('handleLegacyWorkerMessage', hostEnv);
   const host = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleWorkerMessage', hostEnv);

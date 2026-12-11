@@ -405,14 +405,21 @@ it.each([false, true])('only offers the current Bot CLI when the backend marks i
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
     const config = init?.method === 'PUT' ? JSON.parse(String(init.body)).config : null;
-    return Response.json({ config, botCliEligible, candidates: [], proposals: [] });
+    return Response.json({ config, botCliEligible,
+      botCliUnavailableReason: botCliEligible ? undefined : 'isolated_cli_model_provider', candidates: [], proposals: [] });
   });
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
   const root = mounted!.root;
   const analyzer = root.findAllByType('select').find(select => select.props.value === 'isolated-cli')!;
   expect(analyzer.findByProps({ value: 'bot-cli' }).props.disabled).toBe(!botCliEligible);
-  if (!botCliEligible) return;
+  if (!botCliEligible) {
+    const hint = t('botDefaults.oncallImproveRunError.isolated_cli_model_provider');
+    expect(hint).toContain('OpenAI-compatible HTTP');
+    const description = analyzer.parent!.findByProps({ id: analyzer.props['aria-describedby'] });
+    expect(description.children).toContain(hint);
+    return;
+  }
   await act(async () => analyzer.props.onChange({ currentTarget: { value: 'bot-cli' } }));
   const save = root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallV2Save')))!;
   await act(async () => save.props.onClick());
@@ -420,11 +427,11 @@ it.each([false, true])('only offers the current Bot CLI when the backend marks i
   expect(JSON.parse(String(request?.[1]?.body)).config.analyzer).toEqual({ kind: 'bot-cli', scope: 'current-bot' });
 });
 
-it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to HTTP analyzer', async () => {
+it('localizes claimed run status, surfaces background isolated_cli_model_provider failure, and switches to HTTP analyzer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const enabledConfig = {
     enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
-    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+    analyzer: { kind: 'bot-cli' as const, scope: 'current-bot' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
   };
   const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
   let runState: { id: string; state: string; error?: string; startedAt?: number } | null = null;
@@ -433,7 +440,7 @@ it('localizes claimed run status, surfaces background isolated_cli_unsupported f
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
     if (path.endsWith('/run') && init?.method === 'POST') {
-      runState = { id: 'run-1', state: 'failed', error: 'isolated_cli_unsupported', startedAt: 1796731900000 };
+      runState = { id: 'run-1', state: 'failed', error: 'isolated_cli_model_provider', startedAt: 1796731900000 };
       return Response.json({ status: 'claimed', id: 'run-1' });
     }
     getCount += 1;
@@ -464,8 +471,8 @@ it('localizes claimed run status, surfaces background isolated_cli_unsupported f
   await act(async () => { releaseSecondPoll(); });
   expect(footerStatuses()).not.toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
   const failureCard = root.findByProps({ 'data-oncall-run-status': 'failed' });
-  expect(failureCard.findAllByType('code').some(node => node.children.includes('isolated_cli_unsupported'))).toBe(true);
-  expect(failureCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunError.isolated_cli_unsupported')))).toBe(true);
+  expect(failureCard.findAllByType('code').some(node => node.children.includes('isolated_cli_model_provider'))).toBe(true);
+  expect(failureCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunError.isolated_cli_model_provider')))).toBe(true);
 
   // Clicking the switch button opens Advanced settings and switches the draft analyzer to openai-compatible.
   const switchBtn = root.findByProps({ 'data-action': 'switch-oncall-http-analyzer' });
@@ -486,16 +493,24 @@ it('shows completed run coverage summary when a run finishes with no proposals a
     id: 'run-done', state: 'done', startedAt: 1796731900000,
     coverage: { chatsRead: 5, chatsSkipped: [], sessionsRead: 3, sessionsSkipped: 0, truncated: false },
   };
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+  const fetch = vi.fn(async () => Response.json({
     config: enabledConfig,
     available: true,
     readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
     candidates: [],
     proposals: [],
     run: currentRun,
-  })));
+    resultDelivery: { blocked: 0, retired: 1, unconfirmed: 2 },
+  }));
+  vi.stubGlobal('fetch', fetch);
 
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const statusText = mounted!.root.findAllByProps({ role: 'status' }).flatMap(node => node.children).join(' ');
+  expect(statusText).toContain(t('botDefaults.oncallImproveResultBlocked', { count: 1 }));
+  expect(statusText).toContain(t('botDefaults.oncallImproveResultUnconfirmed', { count: 2 }));
+  const retry = mounted!.root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallImproveRetryResultDelivery')))!;
+  await act(async () => { retry.props.onClick(); });
+  expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/retry-result-delivery'), expect.objectContaining({ method: 'POST' }));
   const doneCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'done' });
   expect(doneCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunDoneCoverage', { chats: 5, sessions: 3 }))).toBe(true);
 

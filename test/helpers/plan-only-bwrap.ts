@@ -21,16 +21,15 @@
  * really has to run bwrap does not belong behind this fence: gate it on a
  * runtime probe and skip where bwrap cannot run.
  *
- * bwrapExecutable() always prefers the distro bwrap (/usr/bin/bwrap, /bin/bwrap)
- * over PATH, so on a host that has one the plans still name the real bwrap;
- * only a host without one reaches the stand-in. (The fence directory does show
- * up in the plan's child PATH, which nothing here executes.)
+ * 显式让启动计划使用夹具，确保装有旧版系统 bwrap 的宿主也能测试网络策略的原生能力门禁。
  */
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from 'vitest';
+
+import * as systemBwrap from '../../src/core/system-bwrap.js';
 
 /** sudo plus the package managers ensureSandboxDeps() looks for. */
 const INSTALLERS = ['sudo', 'apt-get', 'dnf', 'yum', 'apk', 'pacman'];
@@ -40,10 +39,11 @@ function writeScript(path: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
-export function usePlanOnlyBwrap(): void {
+export function usePlanOnlyBwrap(disableUserns = true): void {
   let dir = '';
   let log = '';
   let previousPath: string | undefined;
+  let bwrapSpy: ReturnType<typeof vi.spyOn> | undefined;
 
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), 'sbx-plan-bwrap-'));
@@ -53,7 +53,7 @@ export function usePlanOnlyBwrap(): void {
     writeScript(join(dir, 'bwrap'), [
       'case "$1" in',
       "  --version) echo 'bubblewrap 0.0.0 (test stand-in: launch plans only)'; exit 0 ;;",
-      "  --help) printf '%s\\n' 'usage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]' '    --add-seccomp-fd FD' '    --disable-userns'; exit 0 ;;",
+      `  --help) printf '%s\\n' 'usage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]' '    --add-seccomp-fd FD' ${disableUserns ? "'    --disable-userns'" : ''}; exit 0 ;;`,
       'esac',
       `printf 'bwrap %s\\n' "$*" >> '${log}'`,
       'exit 1',
@@ -82,7 +82,13 @@ export function usePlanOnlyBwrap(): void {
     process.env.PATH = previousPath ? `${dir}${delimiter}${previousPath}` : dir;
   });
 
+  beforeEach(() => {
+    bwrapSpy = vi.spyOn(systemBwrap, 'bwrapExecutable').mockReturnValue(join(dir, 'bwrap'));
+  });
+
   afterEach(() => {
+    bwrapSpy?.mockRestore();
+    bwrapSpy = undefined;
     const refused = readFileSync(log, 'utf8');
     writeFileSync(log, '');
     expect(refused, 'a launch-plan test ran bwrap or a package manager; gate real-bwrap cases on a runtime probe instead').toBe('');

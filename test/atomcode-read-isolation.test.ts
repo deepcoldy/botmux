@@ -1,3 +1,4 @@
+import { compileHostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -23,7 +24,6 @@ import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.
 import {
   accessForPath,
   buildFsPolicy,
-  compileToBwrap,
   compileToSeatbelt,
   resolveRedirectedAdapterAuthPaths,
 } from '../src/adapters/cli/fs-policy.js';
@@ -1074,7 +1074,7 @@ describe('AtomCode read-isolation layout guard & deny-path planning', () => {
         }
       });
 
-      const compiled = compileToBwrap(policy, {
+      const compiled = compileHostBwrap(policy, {
         symlinks: usrmerge,
         emptyDir,
         emptiesDir,
@@ -1093,7 +1093,7 @@ describe('AtomCode read-isolation layout guard & deny-path planning', () => {
       }
 
       try {
-        const res = spawnSync('bwrap', [
+        const res = spawnSync(...hostBwrapLaunch([
           ...compiled.args,
           '--setenv', 'HOME', fakeHome,
           '--setenv', 'ATOMCODE_HOME', isolatedAtomcodeHome,
@@ -1109,7 +1109,7 @@ describe('AtomCode read-isolation layout guard & deny-path planning', () => {
             `grep -q 'access_token = "host-at"' "$ATOMCODE_HOME/auth.toml" && echo "ISO_AUTH_READ=1"`,
             `echo "ok" > "$ATOMCODE_HOME/rw-probe.txt" && cat "$ATOMCODE_HOME/rw-probe.txt"`,
           ].join('; '),
-        ], { encoding: 'utf8', timeout: 10_000 });
+        ]), { encoding: 'utf8', timeout: 10_000 });
 
         expect(res.status, `bwrap stderr: ${res.stderr}`).toBe(0);
         expect(res.stdout).not.toContain('HOST_FAKE_REFRESH_TOKEN_SECRET');

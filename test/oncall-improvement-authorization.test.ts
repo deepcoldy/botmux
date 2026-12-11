@@ -27,6 +27,21 @@ it('fails closed when a local token lacks a scope even though it is valid for ot
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it('does not throw when a stored scope is an inherited property name like __proto__', async () => {
+  // The shared scope predicate used to index a plain alias object; a corrupt
+  // scope row containing __proto__ read Object.prototype and threw before the
+  // credential resolver ran. The read-only check must fail closed, not crash.
+  const local = vi.fn(async () => ({ accessToken: 'fixture', scopes: ['__proto__', 'constructor', 'toString'] }));
+  const resolve: NonNullable<Parameters<typeof checkOncallImprovementCredential>[6]>['resolve'] = async () => ({ ok: false, reason: 'bot_app_missing' });
+  const fetch = vi.fn();
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 12, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('user_authorization_required');
+  // No required scope is satisfied by the inherited-key garbage, and the call
+  // reached the normal missing-scope result instead of throwing.
+  expect(result.readiness.missingScopes).toEqual(readyScopes);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('distinguishes local app permissions from an OAuth grant and verifies a one-message read', async () => {
   const local = vi.fn(async () => ({ accessToken: 'fixture', scopes: readyScopes }));
   const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
@@ -39,6 +54,15 @@ it('distinguishes local app permissions from an OAuth grant and verifies a one-m
   const probe = new URL(String(fetch.mock.lastCall?.[0]));
   expect(probe.searchParams.get('page_size')).toBe('1');
   expect(probe.searchParams.get('container_id')).toBe('oc_fixture');
+});
+
+it.each([99991661, 99991663])('treats history probe response %s as transient instead of requesting authorization', async code => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => Response.json({ code });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'temporarily_unavailable', source: 'local' });
+  expect(result.readiness.missingScopes).toBeUndefined();
 });
 
 it('uses the platform issuer and marks a read denial as a scope requirement', async () => {
@@ -92,4 +116,20 @@ it('matches and probes owner expansion chats on later listing pages', async () =
     const query = new URL(String(url)).searchParams;
     return query.get('container_id') ?? query.get('page_token');
   })).toEqual([null, 'more', 'oc_first', 'oc_later']);
+});
+
+it('bounds readiness history probes even when expansion lists many candidates', async () => {
+  const settings = normalizeOncallSelfImprovementConfig({ ...cfg, expansion: { kind: 'all' } })!;
+  const local = async () => ({ accessToken: 'fixture', scopes: requiredScopes(settings) });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const candidates = Array.from({ length: 40 }, (_, index) => `oc_candidate_${index}`);
+  const fetch = vi.fn(async (requested: string | URL | Request) => {
+    const url = new URL(String(requested));
+    if (url.searchParams.get('container_id')) return Response.json({ code: 230002 });
+    return Response.json({ code: 0, data: { items: candidates.map(chat_id => ({ chat_id })), has_more: false } });
+  });
+  const result = await checkOncallImprovementCredential(bot, owner, [], settings, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('group_history_unavailable');
+  const probes = fetch.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('container_id')).filter(Boolean);
+  expect(probes).toEqual(candidates.slice(0, 24));
 });

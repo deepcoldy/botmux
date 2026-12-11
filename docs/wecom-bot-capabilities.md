@@ -199,7 +199,7 @@ A33+B43 的 76 项已分别计入上面两类，不另行相加。2026-11-25 移
 | 安全 / 授权 | 开放私聊 | `p2pOpen` | native.p2pOpen → 未预授权私聊主体的 talk 准入 | 已实现 | 只授予普通对话能力；禁止自扩权、选仓、写终端和越权管理，封禁优先；验证：wecom-native-core |
 | 安全 / 授权 | 自动授权请求卡片 | `autoGrantRequestCards` | native 授权策略 → /grant、/revoke、申请卡 → 持久 talk/operate 授权与任务额度 | 已实现 | 允许用户就是审批人（旧 `approverUsers` 名单解析时并入允许用户）；授权限时限额；验证：wecom-native-core |
 | 安全 / 授权 | 请求转发owner私聊 | `grantRequestToOwnerDm` | 申请卡私聊发给私聊过机器人的允许用户 | 已实现 | 没有可私聊的允许用户时仍在原会话提示 /grant-approve；验证：wecom-native-core |
-| 安全 / 授权 | 信任同owner机器人 | `trustSameOwnerBots` | 同机互信（默认开），替代手写双端信任 | 已实现 | 接收方未关开关、来源是本机另一条企微连接、来源允许用户非空且全部是接收方允许用户才接受；只用于同目录拉起与额度耗尽交接，不传递权限；无企业标识可比对，不同企业的同名 userid 是已知局限；验证：wecom-peer-trust |
+| 安全 / 授权 | 信任同owner机器人 | `trustSameOwnerBots` | 同机互信（默认开），替代手写双端信任 | 已实现 | 接收方未关开关、来源是本机另一条企微连接、来源允许用户非空且全部是接收方允许用户才接受；只用于同目录拉起、额度耗尽交接与群内机器人互 @（另受企微专属开关 `botToBotMention` 控制，见 [wecom.md](wecom.md)「群内机器人互 @」），不传递权限；无企业标识可比对，不同企业的同名 userid 是已知局限；验证：wecom-peer-trust、wecom-mention-relay |
 | 安全 / 授权 | 默认授权时长 | `grantDefaultDurationMs` | 「授权与额度」里与飞书同款的下拉（1 小时 / 8 小时 / 1 天 / 7 天）→ /grant、申请卡生成的授权有效期 | 已实现 | 存储键与单位不变；配置里不在四档的旧值如实显示、打开页面不改写；允许用户就是审批人，被授权的人不能再授权；验证：wecom-native-core / dashboard-wecom-native-tiles |
 | 安全 / 授权 | 默认消息配额 | `messageQuotaDefaultLimit` | 「授权与额度」里的消息额度覆盖（1–1000）→ 每次授权的任务额度 | 已实现 | 早先版本允许到 1000000：配置里已有的更大值照常解析、连接照常启动，新授权按 1000 执行，Dashboard 不接受新写入超过 1000 的值；验证：wecom-native-core / wecom-config-retired-keys / dashboard-wecom-native-tiles |
 | 安全 / 授权 | 固定授权用户 | `allowedUsers` | WecomConfig.allowedUsers → 每次准入、await后及投递前实时校验 | 已实现 | wecom-config-live-policy.test.ts：Dashboard撤权与10秒轮询交叠立即interrupt，重启不重投 |

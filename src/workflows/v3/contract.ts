@@ -220,6 +220,8 @@ export interface BotSnapshot {
   cliInstanceBinding?: import('../../services/codex-instance-pool.js').SessionCliInstanceBindingV1;
   cliRuntime?: import('../../adapters/cli/runtime.js').CliRuntimeSnapshot;
   larkAppId: string;
+  /** Secret-free marker used to select authenticated host capabilities. */
+  larkHosted?: true;
   cliId: CliId;
   cliPathOverride?: string;
   /** Frozen per-bot Claude credential source. This is a directory path, not a
@@ -229,6 +231,11 @@ export interface BotSnapshot {
    *  worker launches on the default `~/.claude` and loses the bot's own
    *  account/settings/model while ordinary sessions of the same bot keep them. */
   cliConfigDir?: string;
+  /** Frozen opt-in Claude Code MCP isolation, mirroring the ordinary worker
+   *  init (`claudeCodeIsolation`). Without it a bot that enabled strict MCP
+   *  allowlisting on ordinary topics would silently run workflow nodes with
+   *  every host MCP server loaded. Secret-free (server names + flags only). */
+  claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
   /** Frozen configured launch prefix.  Workflow workers must use
    *  the same gateway/runtime selection as ordinary bot sessions. */
   wrapperCli?: string;

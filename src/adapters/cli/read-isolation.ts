@@ -145,12 +145,21 @@ export function writeSendCredFile(path: string, json: string, lockTarget?: strin
  *  transport session of the same bot still sends with. Such a worker's sandbox
  *  is denied this file anyway. */
 export function writeWorkerSendCred(sessionDataDir: string, cred: {
-  larkAppId: string; larkAppSecret?: string; brand?: string; apiOnly?: boolean; feedback?: unknown;
+  larkAppId: string; larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean; feedback?: unknown;
 }): void {
-  if (!cred.larkAppSecret?.trim()) return;
+  if (!cred.larkHosted && !cred.larkAppSecret?.trim()) return;
   const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
   mkdirSync(dirname(credPath), { recursive: true });
-  writeSendCredFile(credPath, JSON.stringify(cred), sendCredUpdateLockTarget(sessionDataDir, credPath));
+  // Hosted BOT_HOME carries only a host-relay descriptor. In particular, never
+  // serialize the hbt credentialRef or a leftover direct secret into this file.
+  const body = cred.larkHosted ? {
+    larkAppId: cred.larkAppId,
+    larkHosted: true as const,
+    ...(cred.brand ? { brand: cred.brand } : {}),
+    ...(cred.apiOnly !== undefined ? { apiOnly: cred.apiOnly } : {}),
+    ...(cred.feedback !== undefined ? { feedback: cred.feedback } : {}),
+  } : cred;
+  writeSendCredFile(credPath, JSON.stringify(body), sendCredUpdateLockTarget(sessionDataDir, credPath));
 }
 
 /** Serialize the feedback read-modify-write with worker writes to the same
@@ -1080,7 +1089,10 @@ export function buildSeatbeltProfile(
 // 25 seals the host document-delivery provenance journal. Warm panes retain
 // their original mounts; they must cold-spawn before using the new delivery
 // path so a broad data-dir grant cannot expose or forge creation evidence.
-export const ISOLATION_PANE_MARKER_VERSION = 25;
+// 26 stamps the current hosted/direct transport on every spawn. A persistent
+// pane launched without that marker cannot safely survive a transport switch:
+// its old environment could otherwise resurrect a stale direct send-cred file.
+export const ISOLATION_PANE_MARKER_VERSION = 26;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 
@@ -1162,6 +1174,7 @@ export function isolationPaneMarkerContent(
     writeSandbox: boolean;
     policyDigest: string;
   },
+  larkHosted?: boolean,
 ): string {
   if (policy
     && (!/^[a-f0-9]{64}$/.test(policy.originChannelId)
@@ -1177,6 +1190,9 @@ export function isolationPaneMarkerContent(
     // spawn confirms a fresh, non-reattached generation). isolatedPaneReattachSafe
     // refuses anything whose state is present-but-not-'committed'.
     state: 'committed',
+    // Production stamps BOTH true and false explicitly. Older markers with no
+    // transport field fail the current-transport comparison and cold-spawn.
+    ...(larkHosted !== undefined ? { larkHosted } : {}),
     ...(policy ?? {}),
   });
 }
@@ -1314,6 +1330,7 @@ export function isolatedPaneReattachSafe(
     readIsolation?: boolean;
     writeSandbox?: boolean;
     requireOriginChannel?: boolean;
+    larkHosted?: boolean;
     policyDigest?: string;
   } = [],
 ): boolean {
@@ -1326,6 +1343,7 @@ export function isolatedPaneReattachSafe(
       writeSandbox?: unknown;
       originChannelId?: unknown;
       policyDigest?: unknown;
+      larkHosted?: unknown;
       state?: unknown;
     };
     if (parsed.version !== ISOLATION_PANE_MARKER_VERSION
@@ -1352,6 +1370,7 @@ export function isolatedPaneReattachSafe(
           readIsolation?: boolean;
           writeSandbox?: boolean;
           requireOriginChannel?: boolean;
+          larkHosted?: boolean;
           policyDigest?: string;
         };
     const requiredCapabilities: readonly IsolationCapability[] = expectedPolicy
@@ -1368,6 +1387,8 @@ export function isolatedPaneReattachSafe(
       && parsed.writeSandbox !== expectedPolicy.writeSandbox) return false;
     if (expectedPolicy.policyDigest !== undefined
       && parsed.policyDigest !== expectedPolicy.policyDigest) return false;
+    if (expectedPolicy.larkHosted !== undefined
+      && parsed.larkHosted !== expectedPolicy.larkHosted) return false;
     return !expectedPolicy.requireOriginChannel
       || (typeof parsed.originChannelId === 'string'
         && /^[a-f0-9]{64}$/.test(parsed.originChannelId));

@@ -15,13 +15,26 @@
  * client is testable without a platform.
  */
 import { postJson } from './platform-http.js';
-import { readPlatformBinding } from './binding.js';
+import { readPlatformBinding, readPlatformBindingByUrl } from './binding.js';
 import { BYTEDCLI_FIRST_ATTEMPT_TIMEOUT_MS, FIRST_ATTEMPT_TIMEOUT_MS, TOTAL_BUDGET_MS } from './credential-grant-budget.js';
 import { BYTEDCLI_REGION_STATES, type BytedcliGrantRegion, type BytedcliRegionState,
   type BytedcliRegionStates } from './bytedcli-grant-regions.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 
 export type { BytedcliGrantRegion } from './bytedcli-grant-regions.js';
+
+export interface HostedTurnGrantSource {
+  /** Omit an expired short proof on later grant-only retries. */
+  turnProof?: string;
+  turnGrantId: string;
+  requestDigest: string;
+}
+
+export interface HostedTurnConsent {
+  turnGrantId: string;
+  authorizeUrl: string;
+  expiresAt: number;
+}
 
 export interface CredentialGrantRequest {
   tool: TriggerUserAuthTool;
@@ -31,6 +44,9 @@ export interface CredentialGrantRequest {
   appId: string;
   sessionId: string;
   turnId?: string;
+  /** Exact hosted platform origin; never inferred from the primary binding. */
+  platformUrl?: string;
+  hostedTurn?: HostedTurnGrantSource;
   /** bytedcli only. Defaults to all supported partitions. */
   cloudJwtRegions?: readonly BytedcliGrantRegion[];
 }
@@ -59,7 +75,7 @@ export type CredentialGrantFailure =
   /** The person has not authorized this tool on the platform (or must redo it). */
   | { ok: false; reason: 'not_authorized'; authorizeUrl?: string; error: string }
   /** Authorized, but not for the team this machine's owner shares with them. */
-  | { ok: false; reason: 'consent_missing'; authorizeUrl?: string; error: string }
+  | { ok: false; reason: 'consent_missing'; authorizeUrl?: string; error: string; hostedTurn?: HostedTurnConsent }
   /** The sender and this machine's owner share no team. */
   | { ok: false; reason: 'not_teammate'; error: string }
   | { ok: false; reason: 'forbidden'; status: number; error: string }
@@ -136,10 +152,17 @@ export const CREDENTIAL_GRANT_PATH = '/v1/machine/credential-grant';
 /** Settings page on the platform where a person authorizes / consents. */
 export const PLATFORM_CREDENTIALS_PAGE = '/credentials';
 
-function resolveBinding(opts: CredentialGrantClientOptions) {
+function resolveBinding(opts: CredentialGrantClientOptions, platformUrl?: string) {
   if (opts.binding !== undefined) return opts.binding;
-  const b = readPlatformBinding();
+  const b = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
   return b ? { platformUrl: b.platformUrl, machineToken: b.machineToken, machineId: b.machineId } : null;
+}
+
+export function validHostedTurnGrantSource(source: HostedTurnGrantSource | undefined): boolean {
+  if (source === undefined) return true;
+  return /^[A-Za-z0-9_-]{1,200}$/.test(source.turnGrantId)
+    && /^[A-Za-z0-9._:-]{16,200}$/.test(source.requestDigest)
+    && (source.turnProof === undefined || (source.turnProof.length > 0 && source.turnProof.length <= 16 * 1024));
 }
 
 /** Where to send a person to authorize on the platform (null when unbound). */
@@ -191,7 +214,23 @@ function sameOriginUrl(platformUrl: string, candidate: unknown): string | undefi
   }
 }
 
-function classify(status: number, json: unknown, platformUrl: string): CredentialGrantFailure {
+export function parseHostedTurnConsent(
+  platformUrl: string,
+  raw: unknown,
+  expectedTurnGrantId?: string,
+): HostedTurnConsent | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const authorizeUrl = sameOriginUrl(platformUrl, rec.authorizeUrl);
+  if (typeof rec.turnGrantId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(rec.turnGrantId)
+    || !authorizeUrl || typeof rec.expiresAt !== 'number'
+    || !Number.isSafeInteger(rec.expiresAt) || rec.expiresAt <= 0
+    || (expectedTurnGrantId !== undefined && rec.turnGrantId !== expectedTurnGrantId)) return null;
+  return { turnGrantId: rec.turnGrantId, authorizeUrl, expiresAt: rec.expiresAt };
+}
+
+function classify(status: number, json: unknown, platformUrl: string, expectedTurnGrantId?: string): CredentialGrantFailure {
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   const error = typeof rec.error === 'string' ? rec.error : '';
   const authorizeUrl = sameOriginUrl(platformUrl, rec.authorizeUrl);
@@ -209,7 +248,16 @@ function classify(status: number, json: unknown, platformUrl: string): Credentia
     return { ok: false, reason: 'not_authorized', error, ...(authorizeUrl ? { authorizeUrl } : {}) };
   }
   if (status === 403 && error === 'consent_missing') {
-    return { ok: false, reason: 'consent_missing', error, ...(authorizeUrl ? { authorizeUrl } : {}) };
+    const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn, expectedTurnGrantId);
+    if (hostedTurn === null) return { ok: false, reason: 'invalid_response', error: 'invalid hostedTurn' };
+    return {
+      ok: false,
+      reason: 'consent_missing',
+      error,
+      ...(hostedTurn
+        ? { hostedTurn, authorizeUrl: hostedTurn.authorizeUrl }
+        : authorizeUrl ? { authorizeUrl } : {}),
+    };
   }
   if (status === 403 && error === 'not_teammate') return { ok: false, reason: 'not_teammate', error };
   if (status === 401 || status === 403) return { ok: false, reason: 'forbidden', status, error: error || `http_${status}` };
@@ -285,8 +333,11 @@ async function requestCredentialGrantInner(
   opts: CredentialGrantClientOptions,
 ): Promise<CredentialGrantResult> {
   if (opts.signal?.aborted) return { ok: false, reason: 'network', error: '请求已中止' };
-  const binding = resolveBinding(opts);
+  const binding = resolveBinding(opts, req.platformUrl);
   if (!binding) return { ok: false, reason: 'unbound' };
+  if (!validHostedTurnGrantSource(req.hostedTurn)) {
+    return { ok: false, reason: 'client', status: 0, error: 'invalid_hosted_turn' };
+  }
   if (!UNION_ID_RE.test(req.unionId)) {
     return { ok: false, reason: 'client', status: 0, error: 'invalid_union_id' };
   }
@@ -301,6 +352,11 @@ async function requestCredentialGrantInner(
     appId: req.appId,
     sessionId: req.sessionId,
     ...(req.turnId ? { turnId: req.turnId } : {}),
+    ...(req.hostedTurn ? {
+      ...(req.hostedTurn.turnProof !== undefined ? { turnProof: req.hostedTurn.turnProof } : {}),
+      turnGrantId: req.hostedTurn.turnGrantId,
+      requestDigest: req.hostedTurn.requestDigest,
+    } : {}),
     machineId: binding.machineId,
     // A platform that predates machine consent ignores the field and keeps
     // answering `not_teammate` for a sender outside the owner's teams.
@@ -343,7 +399,7 @@ async function requestCredentialGrantInner(
       return { ok: false, reason: 'network', error: attempt > 0 ? `${error} (after retry)` : error };
     }
   }
-  if (status < 200 || status >= 300) return classify(status, json, binding.platformUrl);
+  if (status < 200 || status >= 300) return classify(status, json, binding.platformUrl, req.hostedTurn?.turnGrantId);
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   if (rec.ok !== true) return { ok: false, reason: 'invalid_response', error: 'ok flag missing' };
   if (rec.tool !== req.tool) return { ok: false, reason: 'invalid_response', error: 'tool mismatch' };

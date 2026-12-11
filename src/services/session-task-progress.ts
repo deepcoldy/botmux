@@ -14,6 +14,7 @@ import { isNativeTopicId } from '../core/native-topic-id.js';
 import type { DispatchRegistry } from '../core/dispatch-registry.js';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import { parseAntigravitySystemMessage } from './antigravity-transcript.js';
+import { parseCodexSubagentActivity } from './codex-transcript.js';
 import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { readSessionsByRoots } from './session-store.js';
@@ -91,8 +92,13 @@ export function shouldRenderTaskProgress(
   return stepCount >= threshold || snapshot.children.length > 0;
 }
 
+/** A child has reached a terminal state and can no longer transition on its
+ *  own. `failed` counts as settled because the row is no longer active (a
+ *  rejected spawn must not pin the card to “进行中” forever, #4987); the red
+ *  failure symbol/tag still surfaces the outcome separately. */
 export function isTaskProgressChildSettled(child: TaskProgressChildItem): boolean {
-  return child.state === 'done' || child.state === 'closed' || child.state === 'reported';
+  return child.state === 'done' || child.state === 'closed'
+    || child.state === 'reported' || child.state === 'failed';
 }
 
 export function isTaskProgressSettled(snapshot: SessionTaskProgressSnapshot): boolean {
@@ -137,6 +143,100 @@ function parseArgsObject(raw: unknown): Record<string, unknown> | null {
     : null;
 }
 
+// ── Codex spawn_agent rejection detection (#4987) ─────────────────────────
+//
+// A successful spawn_agent result is a JSON object carrying an agent identity
+// (`agent_id` / `thread_id` / `id`, or the legacy `task_name` path). When the
+// model/config refuses the call (e.g. an unsupported reasoning effort for the
+// model), Codex instead persists a bare tool error string with no identity and
+// never emits a SubAgentActivity. That left the row pinned at `running`.
+//
+// A blanket “non-JSON spawn output ⇒ failed” is wrong: older Codex versions
+// return a benign plain-text acknowledgement for a forked spawn (“You are the
+// newly spawned agent…”). So the unstructured branch only settles on explicit
+// rejection language, and a later authoritative `started`/`completed` event can
+// still revive/advance the row if the heuristic was wrong.
+
+const CODEX_SPAWN_REJECTION_STRONG_RE = /(not[ _-]?supported|unsupported|does\s+not\s+support|doesn'?t\s+support|is\s+not\s+supported|isn'?t\s+supported|not\s+allowed|not\s+permitted|not\s+authorized|unauthori[sz]ed|forbidden|permission\s+denied|access\s+denied|\b(?:rejected|refused|denied)\b|rate[ _-]?limit(?:ed)?|quota\s+exceeded|usage\s+limit|capacity\s+exceeded|too\s+many\s+requests|timed?\s*out|timeout|exceeded)/i;
+const CODEX_SPAWN_REJECTION_WORD_RE = /\b(?:error|failed|failure|fatal|exception|invalid|unrecognized|unrecognised|unknown)\b/i;
+const CODEX_SPAWN_ERROR_PREFIX_RE = /^\s*(?:error|failed|failure|fatal|exception|invalid)\b[:!\s-]/i;
+/** Generic error vocabulary is only decisive for short error-shaped outputs;
+ *  a long narrative that merely mentions the word “error” must not be flagged. */
+const CODEX_SPAWN_SHORT_ERROR_MAX = 300;
+const CODEX_SPAWN_TEXT_SCAN_MAX = 4000;
+
+function codexSpawnOutputPlainText(output: unknown): string {
+  if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    return output
+      .map(block => (block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string'
+        ? (block as { text: string }).text : ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (output && typeof output === 'object') {
+    const value = (output as Record<string, unknown>).message
+      ?? (output as Record<string, unknown>).error;
+    if (typeof value === 'string') return value;
+    if (value && typeof value === 'object') {
+      try { return JSON.stringify(value); } catch { return ''; }
+    }
+  }
+  return '';
+}
+
+/** How decisively a spawn_agent function_call_output signals refusal/failure.
+ *  - `structured`: deterministic error fields (is_error / ok:false / status /
+ *    error object …). Authoritative: the row stays `failed` and is NOT revived
+ *    by a later started/activity.
+ *  - `phrase`: only conservative plain-text rejection wording matched.
+ *    Uncertain: the row may be corrected by a later authoritative start.
+ *  - `none`: no rejection signal.
+ * Callers only invoke this when the result carries no agent/thread/task identity. */
+type CodexSpawnRejectionKind = 'structured' | 'phrase' | 'none';
+
+function codexSpawnOutputRejectionKind(
+  payload: Record<string, unknown>,
+  outObj: Record<string, unknown> | null,
+): CodexSpawnRejectionKind {
+  if (payload.is_error === true) return 'structured';
+  if (outObj) {
+    if (outObj.is_error === true || outObj.isError === true
+      || outObj.ok === false || outObj.success === false) {
+      return 'structured';
+    }
+    const status = outObj.status;
+    if (typeof status === 'string'
+      && /^(?:failed|failure|error|errored|rejected|denied|refused)$/i.test(status.trim())) {
+      return 'structured';
+    }
+    if (outObj.type === 'error' || outObj.kind === 'error') return 'structured';
+    const error = outObj.error;
+    if (error !== undefined && error !== null
+      && !(typeof error === 'string' && !error.trim())) {
+      return 'structured';
+    }
+  }
+
+  // For a JSON-encoded string output this is the raw JSON text; for an object
+  // output it extracts its message/error text.
+  const text = codexSpawnOutputPlainText(payload.output)
+    .slice(0, CODEX_SPAWN_TEXT_SCAN_MAX);
+  if (!text.trim()) return 'none';
+  if (CODEX_SPAWN_REJECTION_STRONG_RE.test(text)) return 'phrase';
+  if (CODEX_SPAWN_ERROR_PREFIX_RE.test(text)) return 'phrase';
+  if (text.length <= CODEX_SPAWN_SHORT_ERROR_MAX && CODEX_SPAWN_REJECTION_WORD_RE.test(text)) {
+    return 'phrase';
+  }
+  return 'none';
+}
+
+function codexSubagentLabel(value: unknown): string {
+  // Codex can persist collaboration prompts as encrypted Fernet payloads.
+  if (typeof value !== 'string' || /^gAAAA[A-Za-z0-9_-]{40,}/.test(value.trimStart())) return '';
+  return cleanLabel(value);
+}
+
 interface SubagentRecord {
   id: string;
   title: string;
@@ -144,6 +244,11 @@ interface SubagentRecord {
   state: TaskProgressChildItem['state'];
   /** Durable id emitted by the async launch ack and later <task-id>. */
   agentId?: string;
+  /** True only while `failed` came from the uncertain plain-text phrase
+   *  heuristic (#4987), which a later authoritative started may correct.
+   *  Deterministic structured spawn errors and structured `status` failures
+   *  leave this false and stay pinned. */
+  spawnRejection?: boolean;
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
   /** Lets an untimestamped resume still reject the previous generation's notice. */
@@ -159,7 +264,13 @@ interface NativeSubagentFoldState {
   kind: TodoDialect;
   items: Map<string, SubagentRecord>;
   byAgentId: Map<string, SubagentRecord>;
-  codexPendingCalls: Map<string, { title: string; assignee?: string }>;
+  codexSpawnCalls: Map<string, SubagentRecord>;
+  /** call_ids of send_message/followup_task calls; an Interacted activity whose
+   *  itemId matches one is a genuine parent-triggered new turn (multi-round). */
+  codexMessageCalls: Set<string>;
+  /** Interacted activity ids already folded, so a replayed/duplicate record is a
+   *  no-op instead of re-opening a row that has since settled or been re-interrupted. */
+  codexSeenInteracted: Set<string>;
   agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
 }
 
@@ -168,9 +279,20 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
     kind,
     items: new Map(),
     byAgentId: new Map(),
-    codexPendingCalls: new Map(),
+    codexSpawnCalls: new Map(),
+    codexMessageCalls: new Set(),
+    codexSeenInteracted: new Set(),
     agyPendingLaunches: [],
   };
+}
+
+function bindCodexSubagent(state: NativeSubagentFoldState, item: SubagentRecord, id: string): void {
+  if (item.id !== id) {
+    state.items.delete(item.id);
+    item.id = id;
+    state.items.set(id, item);
+  }
+  state.byAgentId.set(id, item);
 }
 
 function rememberClaudeAgentId(
@@ -304,6 +426,73 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   }
 
   if (state.kind === 'codex') {
+    const activity = parseCodexSubagentActivity(entry);
+    if (activity?.kind === 'started') {
+      // The native start can be persisted before or after the tool output.
+      const item = activity.itemId ? state.codexSpawnCalls.get(activity.itemId) : undefined;
+      if (item) {
+        item.agentId = activity.threadId;
+        bindCodexSubagent(state, item, activity.threadId);
+        if (activity.agentPath) state.byAgentId.set(activity.agentPath, item);
+        // A rejection-shaped output may have settled the row as failed; a real
+        // start is authoritative and revives it so the agent is tracked (#4987).
+        // Only the heuristic spawn-rejection failure is revivable: an
+        // authoritative structured `status: failed` must stay pinned even when a
+        // duplicate/late started record arrives (the parent fold keeps failed).
+        if (item.state === 'failed' && item.spawnRejection) {
+          item.state = 'running';
+          item.spawnRejection = false;
+        }
+      }
+      return;
+    }
+    if (activity?.kind === 'interacted') {
+      // send_message/followup_task resumes or extends a subagent. Upstream treats
+      // Interrupted as non-final and a follow-up on an idle/completed agent
+      // triggers a brand-new turn. Each Interacted id is a unique tool call, so a
+      // replayed/duplicate record is a no-op (covers replay after the later turn
+      // settled or after a second interrupt).
+      const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
+      if (!item) return;
+      if (activity.itemId !== undefined) {
+        if (state.codexSeenInteracted.has(activity.itemId)) return;
+        state.codexSeenInteracted.add(activity.itemId);
+      }
+      // The call id is a one-shot reopen permission: consume it on the first
+      // Interacted so the same id cannot reopen a settled row on replay.
+      const correlated = activity.itemId !== undefined && state.codexMessageCalls.has(activity.itemId);
+      if (correlated && activity.itemId !== undefined) state.codexMessageCalls.delete(activity.itemId);
+      if (item.state === 'closed') {
+        // Any first-time resume interaction reopens an interrupt-paused row (the
+        // call may be outside the folded window); the first move leaves closed.
+        item.state = 'running';
+      } else if (item.state === 'done' && correlated) {
+        // Only a genuine, not-yet-consumed follow-up call starts a new turn.
+        item.state = 'running';
+      }
+      return;
+    }
+    if (activity?.kind === 'completed' || activity?.kind === 'interrupted') {
+      const item = state.items.get(activity.threadId) ?? state.byAgentId.get(activity.threadId);
+      if (!item) return;
+      if (activity.kind === 'interrupted') {
+        // Interrupted is a pausable state, not a final one: only stop a running
+        // row. A late interrupt after completed must not downgrade the result.
+        if (item.state === 'running') item.state = 'closed';
+        return;
+      }
+      // Completed is authoritative for a successful finish. It settles a running
+      // row and also an interrupt-closed row whose resumed turn finished (the
+      // interacted reopen is the common path; this covers a missing interacted).
+      // A `failed` row is never rewritten here: an authoritative structured
+      // failure must stay failed, and a heuristic spawn-rejection failure is
+      // already revived to running by the correlated `started` before completion
+      // can correlate it by thread id.
+      if (item.state === 'running' || item.state === 'closed') {
+        item.state = 'done';
+      }
+      return;
+    }
     if (entry?.type !== 'response_item') return;
     const payload = entry.payload ?? {};
     if (payload.type === 'function_call') {
@@ -311,42 +500,75 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
       const args = parseArgsObject(payload.arguments ?? payload.input);
       if (name === 'spawn_agent' && callId) {
-        const title = cleanLabel(args?.task ?? args?.title ?? args?.message ?? args?.prompt ?? '子代理任务');
+        if (state.codexSpawnCalls.has(callId)) return;
+        const title = [args?.title, args?.task_name, args?.task, args?.message, args?.prompt]
+          .map(codexSubagentLabel).find(Boolean) || '子代理任务';
         const assignee = cleanLabel(args?.agent_type ?? args?.role ?? '', 32) || undefined;
-        const tempId = `call:${callId}`;
-        state.codexPendingCalls.set(callId, { title: title || '子代理任务', ...(assignee ? { assignee } : {}) });
-        state.items.set(tempId, { id: tempId, title: title || '子代理任务', ...(assignee ? { assignee } : {}), state: 'running' });
+        const item: SubagentRecord = { id: `call:${callId}`, title, assignee, state: 'running' };
+        state.codexSpawnCalls.set(callId, item);
+        state.items.set(item.id, item);
       } else if (name === 'close_agent') {
-        const targetId = typeof args?.id === 'string' ? args.id.trim()
-          : typeof args?.agent_id === 'string' ? args.agent_id.trim() : '';
-        const target = targetId ? state.items.get(targetId) : undefined;
+        // Current Codex serializes the target as `target`; older records used
+        // `id`/`agent_id`, and named collaboration agents may carry task_name.
+        const targetId = typeof args?.target === 'string' ? args.target.trim()
+          : typeof args?.id === 'string' ? args.id.trim()
+            : typeof args?.agent_id === 'string' ? args.agent_id.trim()
+              : typeof args?.task_name === 'string' ? args.task_name.trim() : '';
+        const target = state.byAgentId.get(targetId);
         if (target && target.state === 'running') target.state = 'done';
+      } else if ((name === 'send_message' || name === 'followup_task') && callId) {
+        // The matching Interacted activity carries this same call id; record it so
+        // a completed row can reopen only for a real parent-triggered new turn.
+        state.codexMessageCalls.add(callId);
       }
     } else if (payload.type === 'function_call_output') {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
-      const pending = callId ? state.codexPendingCalls.get(callId) : undefined;
+      const spawned = state.codexSpawnCalls.get(callId);
       const outObj = parseArgsObject(payload.output);
-      if (pending) {
-        state.codexPendingCalls.delete(callId);
-        state.items.delete(`call:${callId}`);
-        const agentId = typeof outObj?.agent_id === 'string' ? outObj.agent_id.trim()
-          : typeof outObj?.thread_id === 'string' ? outObj.thread_id.trim()
-            : typeof outObj?.id === 'string' ? outObj.id.trim()
-              : callId;
-        state.items.set(agentId, {
-          id: agentId,
-          title: pending.title,
-          ...(pending.assignee ? { assignee: pending.assignee } : {}),
-          state: 'running',
-        });
+      if (spawned) {
+        const resultId = [outObj?.agent_id, outObj?.thread_id, outObj?.id]
+          .find((id): id is string => typeof id === 'string' && !!id.trim())?.trim();
+        const taskName = typeof outObj?.task_name === 'string' && outObj.task_name.trim()
+          ? outObj.task_name.trim()
+          : undefined;
+        // A result with an agent/thread id (or the legacy task_name path) is a
+        // successful spawn. Only an identity-less output can be a refusal; settle
+        // it as failed instead of pinning the row at running (#4987).
+        // `agentId` is set by an authoritative `started` activity, which Codex may
+        // persist before the tool output: a real start must never be downgraded by
+        // a rejection-shaped output that arrives afterwards.
+        const hasIdentity = !!resultId || !!taskName;
+        if (!hasIdentity && spawned.state === 'running') {
+          const rejectionKind = codexSpawnOutputRejectionKind(payload, outObj);
+          // A deterministic structured error settles in either event order: the
+          // authoritative `started` activity can be persisted before the tool
+          // output, so gating the whole classifier on agentId would drop the
+          // failure and pin the row at running forever. Only the uncertain phrase
+          // heuristic must yield to an already-observed real start.
+          const settleAsFailed = rejectionKind === 'structured'
+            || (rejectionKind === 'phrase' && !spawned.agentId);
+          if (settleAsFailed) {
+            spawned.state = 'failed';
+            // Only phrase-sourced failures are revivable by a later started;
+            // deterministic structured errors stay pinned.
+            spawned.spawnRejection = rejectionKind === 'phrase';
+          }
+        }
+        if (!spawned.agentId) bindCodexSubagent(state, spawned, resultId ?? callId);
+        if (taskName && !state.byAgentId.has(taskName)) {
+          state.byAgentId.set(taskName, spawned);
+        }
       } else if (outObj?.status && typeof outObj.status === 'object' && !Array.isArray(outObj.status)) {
         for (const [agentId, rawSt] of Object.entries(outObj.status as Record<string, unknown>)) {
-          const item = state.items.get(agentId);
+          const item = state.byAgentId.get(agentId);
           if (!item) continue;
           if (rawSt === 'completed' || (rawSt && typeof rawSt === 'object' && ('completed' in rawSt || 'shutdown' in rawSt))) {
             item.state = 'done';
           } else if (rawSt === 'errored' || rawSt === 'failed' || (rawSt && typeof rawSt === 'object' && 'errored' in rawSt)) {
+            // Authoritative failure: pin it and clear any heuristic marker so a
+            // duplicate/late started cannot revive the row (#5009 review P2).
             item.state = 'failed';
+            item.spawnRejection = false;
           }
         }
       }
