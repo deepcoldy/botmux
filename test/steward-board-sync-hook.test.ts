@@ -263,10 +263,37 @@ describe('native runtime board synchronization', () => {
     } finally {
       lease.release();
     }
-    // The native activation is the side effect that must survive lock contention;
-    // it must not wait for or be skipped behind the zero-wait ledger lock.
+    // The native activation runs before/independent of the ledger lock and must
+    // survive contention even if the bounded ledger write later fails open.
     expect(sync).toHaveBeenCalledOnce();
     expect(store.getItem(APP, item.seq)?.state).toBe('active');
+  });
+
+  it('waits briefly for a transient ledger lock so Post signals still land and drive Stop', async () => {
+    bind();
+    mkdirSync(join(artifacts, 'scratch'), { recursive: true });
+    const lease = acquireFileLockSync(statePath(), { maxWaitMs: 5000 });
+    setTimeout(() => lease.release(), 200);
+    await post('lark-cli docs +update --doc x');
+    const key = `${APP}/target-session/conversation/turn_a`;
+    const states = JSON.parse(readFileSync(statePath(), 'utf8'));
+    expect(states[key]?.substantiveAction).toBe(true);
+    expect((await stop()).decision).toBe('continue');
+  });
+
+  it('fails open within the bounded wait when the lock is held past it and recovers after release', async () => {
+    bind();
+    await post('lark-cli docs +update --doc x');
+    const lease = acquireFileLockSync(statePath(), { maxWaitMs: 5000 });
+    const started = Date.now();
+    const contended = await stop();
+    const elapsed = Date.now() - started;
+    lease.release();
+    expect(contended).toEqual({});
+    expect(elapsed).toBeLessThan(3000);
+    const recovered = await stop();
+    expect(recovered.decision).toBe('continue');
+    expect(await stop()).toEqual({});
   });
 });
 

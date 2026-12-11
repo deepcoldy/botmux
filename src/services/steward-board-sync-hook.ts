@@ -14,6 +14,14 @@ const ID = /^[A-Za-z0-9_-]{1,160}$/;
 const THREAD = /^omt_[A-Za-z0-9_-]+$/;
 const STATE_FILE = '.botmux-steward-board-sync.json';
 const MAX_STATE_BYTES = 65_536;
+/**
+ * The ledger lock only guards a synchronous JSON read-modify-write now (the 3s
+ * IPC runs outside it), so contention is normally released within milliseconds.
+ * A short bounded wait lets a concurrent hook in the same workspace merge instead
+ * of dropping its turn signal; the hook has a 9s agy timeout, so 1s is safe.
+ * On expiry acquisition throws and the outer catch fails the hook open to {}.
+ */
+const LOCK_WAIT_MS = 1_000;
 const OPEN_STATES = new Set(['decide', 'accept', 'active', 'waiting']);
 const TERMINAL_STATES = new Set(['done', 'closed']);
 type HookResult = { decision?: 'continue'; reason?: string };
@@ -37,6 +45,18 @@ function readScratchState(path: string): unknown {
     if (size > MAX_STATE_BYTES) throw new Error('oversized_hook_file');
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)));
   } finally { closeSync(fd); }
+}
+
+function readLedger(path: string): Map<string, BoardHookSignals> {
+  const saved = existsSync(path) ? hookObject(readScratchState(path)) : {};
+  return new Map(Object.entries(saved)
+    .filter(([stateKey]) => stateKey.length <= 650)
+    .slice(-32)
+    .map(([stateKey, state]) => [stateKey, stateSignals(state)]));
+}
+
+function writeLedger(path: string, states: Map<string, BoardHookSignals>): void {
+  atomicWriteFileSync(path, JSON.stringify(Object.fromEntries([...states].slice(-32))), { mode: 0o600, followTargetSymlink: false });
 }
 
 function rows<T>(path: string, sql: string, args: unknown[]): T[] {
@@ -206,8 +226,8 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
     // The daemon IPC can take up to the 3s budget. It must run OUTSIDE the
     // shared scratch lock: the ledger file is workspace-scoped and its key is
     // per turn, so a slow IPC inside the lock would make a concurrent hook in
-    // the same workspace lose its activation/continuation to the zero-wait
-    // acquisition. The lock only guards the synchronous JSON read-modify-write.
+    // the same workspace lose its activation/continuation. The lock only guards
+    // the synchronous JSON read-modify-write and is acquired with a short wait.
     if (event === 'PostToolUse') {
       for (const target of targets) {
         try {
@@ -216,20 +236,31 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
         } catch { /* Board/IPC failure leaves Stop's bounded continuation available. */ }
       }
     }
-    return await withFileLock(path, async () => {
-      const saved = existsSync(path) ? hookObject(readScratchState(path)) : {};
-      const states = new Map(Object.entries(saved).filter(([stateKey]) => stateKey.length <= 650).slice(-32).map(([stateKey, state]) => [stateKey, stateSignals(state)]));
-      const current = states.get(key) ?? {};
-      const save = () => atomicWriteFileSync(path, JSON.stringify(Object.fromEntries([...states].slice(-32))), { mode: 0o600, followTargetSymlink: false });
-      if (event === 'PostToolUse') {
+    if (event === 'PostToolUse') {
+      await withFileLock(path, async () => {
+        const states = readLedger(path);
+        const current = states.get(key) ?? {};
         Object.assign(current, flags);
-        states.delete(key); states.set(key, current); save();
-        return {};
-      }
-      const reason = stopReason(data, app, chat, stewardChat, session, turn, record, current, env);
-      if (!reason) return {};
-      current.continued = true; states.set(key, current); save();
+        states.delete(key); states.set(key, current);
+        writeLedger(path, states);
+      }, { maxWaitMs: LOCK_WAIT_MS });
+      return {};
+    }
+    // Stop's SQLite evaluation is read-only and can scan several app stores; run
+    // it from an atomic snapshot OUTSIDE the lock so it never extends the critical
+    // section. The one-shot `continued` claim is then taken under the lock and
+    // re-checked against the latest ledger to prevent a double continuation.
+    const snapshot = readLedger(path);
+    const reason = stopReason(data, app, chat, stewardChat, session, turn, record, snapshot.get(key) ?? {}, env);
+    if (!reason) return {};
+    return await withFileLock(path, async () => {
+      const states = readLedger(path);
+      const latest = states.get(key) ?? {};
+      if (latest.continued === true) return {};
+      latest.continued = true;
+      states.delete(key); states.set(key, latest);
+      writeLedger(path, states);
       return { decision: 'continue', reason };
-    }, { maxWaitMs: 0 });
+    }, { maxWaitMs: LOCK_WAIT_MS });
   } catch { return {}; }
 }
