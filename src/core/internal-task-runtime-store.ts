@@ -257,7 +257,14 @@ export class InternalTaskRuntimeStore {
         const outcome = envelope.payload.outcome as 'completed' | 'failed';
         const factDigest = digest(canonicalJson({ outcome, result }));
         const sameSemanticFact = execution.facts.some(f => f.digest === factDigest);
-        const conflict = execution.facts.some(f => f.digest !== factDigest) || !!seen;
+        // The inbox already persisted a fingerprint conflict for this event key
+        // (a conflict-row claim carries originalEventKey). That adjudication is
+        // authoritative even when the original report has not committed yet and
+        // neither inbound nor facts exist: otherwise a conflict RESULT processed
+        // first would be applied as a normal completion and the original report
+        // later rejected, losing the reconciliation.
+        const inboxAdjudicatedConflict = !!options.originalEventKey;
+        const conflict = inboxAdjudicatedConflict || execution.facts.some(f => f.digest !== factDigest) || !!seen;
         if (!execution.facts.some(f => f.eventKey === eventKey && f.fingerprint === fingerprint)) execution.facts.push({ eventKey, fingerprint, digest: factDigest, outcome, result: structuredClone(result) });
         const operation = document.operations[execution.operationId];
         // A later attempt cannot downgrade an older confirmed/unknown/conflicting

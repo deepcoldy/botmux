@@ -65,4 +65,39 @@ describe('conflict attribution always prefers immutable intake identity', () => 
     const { restored } = await runVariant(e => ({ ...e, executionRootId: 'other-root', payload: { outcome: 'completed', evidence: ['e2'], output: 'v2', sideEffect: 'confirmed' } }));
     expect(restored.snapshot('p')?.reconciledOperations).toContain('op-a');
   });
+
+  it('out-of-order: conflict RESULT before an uncommitted original PROGRESS still forces reconciliation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'internal-conflict-order-')); dirs.push(dir);
+    const runtime = new InternalTaskRuntimeStore(dir, 'main');
+    const inbox = new InternalTaskInboxStore(dir, 'main');
+    runtime.transition({ kind: 'plan', parentTaskId: 'p', eventId: 'plan', planRevision: 1, tasks: [a] });
+    runtime.bindExecutionRoute('p', 'a', 1, 1, { producerId: 'w', chatId: 'g', rootId: 'root-a' });
+
+    // Original PROGRESS never committed (pre-commit failure) and backs off.
+    const progress: InternalTaskEnvelope = { version: 1, eventId: 'E', kind: 'PROGRESS', taskId: 'a', parentTaskId: 'p', attempt: 1, planRevision: 1, seq: 1, sourceAppId: 'w', targetAppId: 'main', executionChatId: 'g', executionRootId: 'root-a', payload: {} };
+    inbox.accept(progress, 'a'.repeat(64));
+    const progressClaim = inbox.claimDue(Date.now(), 10, 8)[0]!;
+    inbox.settle(progressClaim, 'retryable', Date.now() + 3_600_000, 'retryable');
+
+    // Conflict RESULT for the same event id arrives and is processed first.
+    const conflict: InternalTaskEnvelope = { ...progress, kind: 'RESULT', payload: { outcome: 'completed', evidence: ['e2'], output: 'v2', sideEffect: 'confirmed' } };
+    expect(inbox.accept(conflict, 'b'.repeat(64))).toBe('conflict');
+
+    const consumer = new InternalTaskConsumer({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: new InternalTaskRuntimeStore(dir, 'main') }), baseDelayMs: 10 });
+    consumer.start(); await vi.advanceTimersByTimeAsync(200); consumer.stop();
+
+    const restored = new InternalTaskRuntimeStore(dir, 'main');
+    expect(restored.snapshot('p')?.reconciledOperations).toContain('op-a');
+    // The conflict fact is recorded exactly once on the original execution.
+    expect(restored.executionFacts('p').find(e => e.taskId === 'a')?.facts.filter(f => f.fingerprint === 'b'.repeat(64))).toHaveLength(1);
+
+    // Read-only recovery after a lost settlement finds the committed fact and
+    // does not require another mutating acceptReport.
+    const claim = inbox.claimDue(Date.now(), 10, 1)[0];
+    // The conflict row is already quarantined/settled; directly verify recovery
+    // evidence against the store.
+    const freshRuntime = new InternalTaskRuntimeStore(dir, 'main');
+    expect(freshRuntime.hasProcessedReport(conflict, 'b'.repeat(64), { originalEventKey: JSON.stringify(['main', 'w', 'E']), originalIdentity: { parentTaskId: 'p', taskId: 'a', planRevision: 1, attempt: 1, sourceAppId: 'w', chatId: 'g', rootId: 'root-a' } })).toBe(true);
+    expect(claim).toBeUndefined();
+  });
 });
