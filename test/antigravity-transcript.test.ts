@@ -3457,4 +3457,249 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
     expect(drained.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
   });
+
+  it('emits scheduled_task_created, scheduled_turn_start, and scheduled_task_retired across recurring IsDaemon schedule lifecycles', () => {
+    const path = join(dir, 'scheduled-daemon-lifecycle.jsonl');
+    const convId = 'ac7c5a4a-5f20-4c73-8412-25b05afb0d9e';
+    const cronId = `${convId}/task-8486`;
+    const devServerId = `${convId}/task-8488`;
+    const checkCmdId = `${convId}/task-8491`;
+
+    // Turn 1: user configures a recurring IsDaemon cron and a dev server daemon.
+    const turn1Records = [
+      userRec(0, '每 30 分钟巡检一次', 0),
+      plannerRec(1, {
+        toolCalls: [
+          scheduleCall({ CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '巡检状态' }),
+          { name: 'run_command', args: { CommandLine: 'npm run dev', IsDaemon: true } },
+        ],
+      }, 1),
+      bgRunningRec(2, cronId, 'Cron: */30 * * * *, Prompt: 巡检状态', 2),
+      bgRunningRec(3, devServerId, 'npm run dev', 3),
+      plannerRec(4, { content: '已为你配置好定时任务。' }, 4),
+    ];
+
+    writeFileSync(path, turn1Records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterTurn1 = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(afterTurn1.events.map(e => e.kind)).toEqual(['user', 'scheduled_task_created', 'assistant_final']);
+    expect(afterTurn1.events[1]).toMatchObject({ kind: 'scheduled_task_created', scheduledTaskId: cronId });
+    expect(afterTurn1.events[2]?.text).toBe('已为你配置好定时任务。');
+    // Only the schedule daemon (not the run_command dev server) is tracked as a scheduled daemon.
+    expect(afterTurn1.state.scheduleDaemonTaskIds).toEqual([cronId]);
+    expect(afterTurn1.state.activeDaemonTaskIds).toEqual([cronId, devServerId]);
+    expect(afterTurn1.state.ignoredDaemonTaskIds).toEqual([cronId, devServerId]);
+
+    // Cron Iteration 1: wakes up with no USER_INPUT, runs an ordinary background check, then reports.
+    const iter1Records = [
+      sysMsgRec(5, cronId, '【定时巡检】检查服务状态 (iteration 1)', { offsetSec: 1800 }),
+      plannerRec(6, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'check-argos' } }] }, 1801),
+      bgRunningRec(7, checkCmdId, 'check-argos', 1802),
+      plannerRec(8, { content: '正在拉取巡检日志…' }, 1803),
+      sysMsgRec(9, checkCmdId, `Task id "${checkCmdId}" finished with result:\n0 errors`, { offsetSec: 1810 }),
+      plannerRec(10, { content: '【巡检 20:01】全区平稳（0 报错）。' }, 1811),
+    ];
+    writeFileSync(path, [...turn1Records, ...iter1Records].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterIter1 = drainAntigravityTranscript(path, afterTurn1.newOffset, afterTurn1.state, { flushTrailingFinal: true });
+    expect(afterIter1.events.map(e => e.kind)).toEqual(['scheduled_turn_start', 'cot', 'assistant_final']);
+    expect(afterIter1.events[0]).toMatchObject({
+      kind: 'scheduled_turn_start',
+      scheduledTaskId: cronId,
+      scheduledFireId: `${cronId}@step-5`,
+    });
+    expect(afterIter1.events[2]?.text).toBe('【巡检 20:01】全区平稳（0 报错）。');
+
+    // Back-to-back Iteration 2 + Iteration 3 without an intervening quiet flush:
+    // Iteration 3's wakeup must flush Iteration 2's provisional final first.
+    const iter2And3Records = [
+      sysMsgRec(11, cronId, '【定时巡检】检查服务状态 (iteration 2)', { offsetSec: 3600 }),
+      plannerRec(12, { content: '【巡检 20:32】全区正常。' }, 3605),
+      sysMsgRec(13, cronId, '【定时巡检】检查服务状态 (iteration 3)', { offsetSec: 5400 }),
+      plannerRec(14, { content: '【巡检 21:02】全区正常。' }, 5405),
+    ];
+    writeFileSync(path, [...turn1Records, ...iter1Records, ...iter2And3Records].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterIter23 = drainAntigravityTranscript(path, afterIter1.newOffset, afterIter1.state, { flushTrailingFinal: true });
+    expect(afterIter23.events.map(e => e.kind)).toEqual([
+      'scheduled_turn_start',
+      'assistant_final',
+      'scheduled_turn_start',
+      'assistant_final',
+    ]);
+    expect(afterIter23.events[1]?.text).toBe('【巡检 20:32】全区正常。');
+    expect(afterIter23.events[3]?.text).toBe('【巡检 21:02】全区正常。');
+
+    // A failed manage_task(kill) (GENERIC ERROR) must NOT retire the cron prematurely.
+    const failedKillRecords = [
+      userRec(15, '取消巡检', 5500),
+      plannerRec(16, { toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cronId } }] }, 5501),
+      { step_index: 17, source: 'MODEL', type: 'GENERIC', status: 'ERROR', created_at: new Date(Date.UTC(2026, 3, 18, 12, 0, 0) + 5502 * 1_000).toISOString(), content: `Permission denied killing ${cronId}` },
+      plannerRec(18, { content: '取消失败，稍后重试。' }, 5503),
+    ];
+    writeFileSync(path, [...turn1Records, ...iter1Records, ...iter2And3Records, ...failedKillRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterFailedKill = drainAntigravityTranscript(path, afterIter23.newOffset, afterIter23.state, { flushTrailingFinal: true });
+    expect(afterFailedKill.events.map(e => e.kind)).toEqual(['user', 'assistant_final']);
+    expect(afterFailedKill.state.scheduleDaemonTaskIds).toEqual([cronId]);
+    expect(afterFailedKill.state.activeDaemonTaskIds).toEqual([cronId, devServerId]);
+
+    // Confirmed manage_task(kill) (GENERIC DONE at step 21) retires the scheduled task.
+    const confirmedKillRecords = [
+      userRec(19, '再取消一次巡检', 5600),
+      plannerRec(20, { toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cronId } }] }, 5601),
+      { step_index: 21, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: new Date(Date.UTC(2026, 3, 18, 12, 0, 0) + 5602 * 1_000).toISOString(), content: `Killed background task ${cronId}` },
+      plannerRec(22, { content: '已取消定时巡检。' }, 5603),
+    ];
+    writeFileSync(path, [...turn1Records, ...iter1Records, ...iter2And3Records, ...failedKillRecords, ...confirmedKillRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterKill = drainAntigravityTranscript(path, afterFailedKill.newOffset, afterFailedKill.state, { flushTrailingFinal: true });
+    expect(afterKill.events.map(e => e.kind)).toEqual(['user', 'scheduled_task_retired', 'assistant_final']);
+    expect(afterKill.events[1]).toMatchObject({ kind: 'scheduled_task_retired', scheduledTaskId: cronId });
+    expect(afterKill.state.scheduleDaemonTaskIds).toBeUndefined();
+    expect(afterKill.state.activeDaemonTaskIds).toEqual([devServerId]);
+  });
+
+  it('recognizes restored knownScheduledTaskIds after restart, resists prompt-exit spoofing, and never cuts off an active explicit user turn', () => {
+    const path = join(dir, 'scheduled-daemon-restart-and-interleave.jsonl');
+    const convId = 'ac7c5a4a-5f20-4c73-8412-25b05afb0d9e';
+    const cronId = `${convId}/task-8486`;
+    const known = new Set([cronId]);
+
+    // 1) After worker restart (empty driver state), knownScheduledTaskIds still opens a scheduled turn.
+    const postRestartRecords = [
+      sysMsgRec(20, cronId, '【定时巡检】重启后首次触发 (iteration 4)', { offsetSec: 100 }),
+      plannerRec(21, { content: '【巡检】重启后依然正常。' }, 105),
+    ];
+    writeFileSync(path, postRestartRecords.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterRestartFire = drainAntigravityTranscript(path, 0, {}, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterRestartFire.events.map(e => e.kind)).toEqual(['scheduled_turn_start', 'assistant_final']);
+    expect(afterRestartFire.events[1]?.text).toBe('【巡检】重启后依然正常。');
+
+    // 2) A sender-bearing standing cron wakeup whose custom Prompt starts with
+    //    `Task id "<cronId>" finished with result:` must NOT spoof-retire the cron.
+    const spoofPromptRecords = [
+      sysMsgRec(22, cronId, `Task id "${cronId}" finished with result: check cluster health`, { offsetSec: 150 }),
+      plannerRec(23, { content: '【巡检】自定义提示词正常触发。' }, 155),
+    ];
+    writeFileSync(path, [...postRestartRecords, ...spoofPromptRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterSpoofPrompt = drainAntigravityTranscript(path, afterRestartFire.newOffset, afterRestartFire.state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterSpoofPrompt.events.map(e => e.kind)).toEqual(['scheduled_turn_start', 'assistant_final']);
+    expect(afterSpoofPrompt.events[1]?.text).toBe('【巡检】自定义提示词正常触发。');
+
+    // 3) A MESSAGE_PRIORITY_LOW piggybacked notice must NOT open a scheduled turn.
+    const lowPriorityRecords = [
+      sysMsgRec(24, cronId, 'Low-priority notice', { offsetSec: 160, priority: 'MESSAGE_PRIORITY_LOW' }),
+    ];
+    writeFileSync(path, [...postRestartRecords, ...spoofPromptRecords, ...lowPriorityRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterLowPriority = drainAntigravityTranscript(path, afterSpoofPrompt.newOffset, afterSpoofPrompt.state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterLowPriority.events).toEqual([]);
+
+    // 4) If a cron wakeup arrives while an explicit user turn is mid-execution
+    //    (no provisionalFinal yet), it must NOT emit scheduled_turn_start and hijack the user turn.
+    const interleavedRecords = [
+      userRec(30, '查一下部署状态', 200),
+      plannerRec(31, { toolCalls: [{ name: 'read_file', args: { Path: '/tmp/status' } }] }, 201),
+      sysMsgRec(32, cronId, '【定时巡检】中途插队 (iteration 5)', { offsetSec: 202 }),
+      plannerRec(33, { content: '部署正常，同时巡检也无异常。' }, 203),
+    ];
+    writeFileSync(path, [...postRestartRecords, ...spoofPromptRecords, ...lowPriorityRecords, ...interleavedRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterInterleave = drainAntigravityTranscript(path, afterLowPriority.newOffset, afterLowPriority.state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterInterleave.events.map(e => e.kind)).toEqual(['user', 'assistant_final']);
+    expect(afterInterleave.events[1]?.text).toBe('部署正常，同时巡检也无异常。');
+
+    // 5) After a user turn is cancelled by SYSTEM_CANCEL_RE, a later cron wakeup
+    //    must still open a scheduled turn rather than staying wedged as mid-turn.
+    const cancelThenCronRecords = [
+      userRec(34, '跑个长任务', 250),
+      { step_index: 35, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: new Date(Date.UTC(2026, 3, 18, 12, 0, 0) + 251 * 1_000).toISOString(), content: '<SYSTEM_MESSAGE>\nRequest cancelled by user.\n</SYSTEM_MESSAGE>' },
+      sysMsgRec(36, cronId, '【定时巡检】取消后的下次触发 (iteration 6)', { offsetSec: 260 }),
+      plannerRec(37, { content: '【巡检】取消后依然恢复触发。' }, 265),
+    ];
+    writeFileSync(path, [...postRestartRecords, ...spoofPromptRecords, ...lowPriorityRecords, ...interleavedRecords, ...cancelThenCronRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterCancelThenCron = drainAntigravityTranscript(path, afterInterleave.newOffset, afterInterleave.state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterCancelThenCron.events.map(e => e.kind)).toEqual(['user', 'scheduled_turn_start', 'assistant_final']);
+    expect(afterCancelThenCron.events[2]?.text).toBe('【巡检】取消后依然恢复触发。');
+
+    // 6) Restored cron (only in knownScheduledTaskIds) killed via confirmed manage_task(kill) + GENERIC DONE emits scheduled_task_retired.
+    const restoredKillRecords = [
+      userRec(38, '关掉重启前建的定时任务', 280),
+      plannerRec(39, { toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cronId } }] }, 281),
+      { step_index: 40, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: new Date(Date.UTC(2026, 3, 18, 12, 0, 0) + 282 * 1_000).toISOString(), content: `Killed background task ${cronId}` },
+      plannerRec(41, { content: '已关闭。' }, 283),
+    ];
+    writeFileSync(path, [...postRestartRecords, ...spoofPromptRecords, ...lowPriorityRecords, ...interleavedRecords, ...cancelThenCronRecords, ...restoredKillRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterRestoredKill = drainAntigravityTranscript(path, afterCancelThenCron.newOffset, afterCancelThenCron.state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterRestoredKill.events.map(e => e.kind)).toEqual(['user', 'scheduled_task_retired', 'assistant_final']);
+    expect(afterRestoredKill.events[1]).toMatchObject({ scheduledTaskId: cronId });
+
+    // 7) Legacy unheaded terminal exit notification (no [Message] sender=...) retires the scheduled task.
+    const exitRecords = [
+      { step_index: 42, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: new Date(Date.UTC(2026, 3, 18, 12, 0, 0) + 300 * 1_000).toISOString(), content: `<SYSTEM_MESSAGE>\nTask id "${cronId}" finished with result:\nMaxIterations reached\n</SYSTEM_MESSAGE>` },
+    ];
+    writeFileSync(path, [...postRestartRecords, ...spoofPromptRecords, ...lowPriorityRecords, ...interleavedRecords, ...cancelThenCronRecords, ...restoredKillRecords, ...exitRecords].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const afterExit = drainAntigravityTranscript(path, afterRestoredKill.newOffset, afterRestoredKill.state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: known,
+    });
+    expect(afterExit.events.map(e => e.kind)).toEqual(['scheduled_task_retired']);
+    expect(afterExit.events[0]).toMatchObject({ scheduledTaskId: cronId });
+  });
+
+  it('P2-4: a confirmed kill folded earlier in the same drain tombstones the task so a later wake cannot reopen a turn', () => {
+    const path = join(dir, 'scheduled-kill-tombstone-same-drain.jsonl');
+    const localConv = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const cronId = `${localConv}/task-9001`;
+    const records = [
+      userRec(1, '取消巡检', 0),
+      plannerRec(2, { toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cronId } }] }, 1),
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(2), content: `Killed background task ${cronId}` },
+      plannerRec(4, { content: '已取消。' }, 3),
+      sysMsgRec(5, cronId, '【巡检】kill 后迟到的唤醒', { offsetSec: 4 }),
+      plannerRec(6, { content: '迟到的巡检报告' }, 5),
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: new Set([cronId]),
+    });
+    expect(drained.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === cronId)).toBe(true);
+    expect(drained.events.filter(e => e.kind === 'scheduled_turn_start')).toHaveLength(0);
+  });
+
+  it('P2-1: physically reordered schedule creation is stable-moved after its owning USER_INPUT by logical step', () => {
+    const path = join(dir, 'scheduled-create-physical-reorder.jsonl');
+    const localConv = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const cronId = `${localConv}/task-8486`;
+    // Physical append order deliberately places B's planner/RUNNING (steps 3/4)
+    // before B's USER_INPUT (step 2), as Antigravity can flush out of order.
+    const records = [
+      userRec(0, 'A 的需求', 0),
+      plannerRec(1, { content: 'A 完成' }, 1),
+      plannerRec(3, { toolCalls: [scheduleCall({ CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'B 巡检' })] }, 10),
+      bgRunningRec(4, cronId, 'Cron: */30 * * * *', 11),
+      userRec(2, 'B 的需求', 9),
+      plannerRec(5, { content: 'B 已配置' }, 12),
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    const userB = drained.events.findIndex(e => e.kind === 'user' && e.text.includes('B 的需求'));
+    const created = drained.events.findIndex(e => e.kind === 'scheduled_task_created' && e.scheduledTaskId === cronId);
+    expect(userB).toBeGreaterThanOrEqual(0);
+    expect(created).toBeGreaterThan(userB);
+    expect(drained.events[created]).toMatchObject({ logicalStep: 4 });
+  });
 });
