@@ -4258,14 +4258,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
 
     it.each([
       { name: 'the exact reply target', expected: ['ou_requester'] },
+      { name: 'a managed ordinary group turn', turnId: 'om_question', managedOrigin: true, expected: ['ou_requester'] },
       { name: 'a retained requester after the short index is pruned', pruned: true, expected: ['ou_requester'] },
       { name: 'a hidden footer', hiddenFooter: true, expected: ['ou_requester'] },
       { name: 'a missing requester', missing: true, expected: [] },
       { name: 'a bot requester', bot: true, expected: [] },
       { name: 'a cross-chat requester with a local delivery target', crossChat: true, expected: [] },
-      { name: 'a scheduled result anchored to an old IM turn', turnId: 'schedule:job:run', expected: [] },
-      { name: 'a CLI scheduled result anchored to an old IM turn', turnId: 'scheduled-fire', expected: [] },
-    ])('uses turn-bound addressing for $name', async ({ expected, pruned, hiddenFooter, missing, bot, crossChat, turnId }) => {
+      { name: 'a scheduled result anchored to an old IM turn', turnId: 'schedule:job:run', managedOrigin: true, expected: [] },
+      { name: 'a CLI scheduled result anchored to an old IM turn', turnId: 'scheduled-fire', managedOrigin: true, expected: [] },
+    ])('uses turn-bound addressing for $name', async ({ expected, pruned, hiddenFooter, missing, bot, crossChat, turnId, managedOrigin }) => {
       const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       vi.mocked(getBot).mockReturnValue({ ...getBot('app_test'), config: {
@@ -4287,10 +4288,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         participants: [{ openId: 'ou_requester', isBot: bot === true }, { openId: 'ou_later', isBot: false }],
       } };
       const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
-      deliver(ds, { ...finalOutputMsg(), turnId: turnId ?? 'om_later', replyTurnId: 'om_question' }, 'tag', 0);
+      const outputTurnId = turnId ?? 'om_later';
+      if (managedOrigin) {
+        ds.managedTurnOrigin = { turnId: outputTurnId, capability: 'test-turn-capability', preexistingProcessIdentities: [] };
+      }
+      deliver(ds, { ...finalOutputMsg(), turnId: outputTurnId, replyTurnId: 'om_question' }, 'tag', 0);
       await vi.advanceTimersByTimeAsync(0);
       ds.session.replyTargets = {};
       ds.session.turnReplyContexts = {};
+      ds.managedTurnOrigin = undefined;
       await vi.advanceTimersByTimeAsync(5000);
 
       expect(sessionReply).toHaveBeenCalledTimes(2);

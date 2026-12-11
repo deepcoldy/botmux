@@ -90,7 +90,8 @@ async function drain(): Promise<void> {
           onUserInput(method, params, signal) {
             const context = { sessionId: nativeEnv.BOTMUX_SESSION_ID ?? '',
               larkAppId: nativeEnv.BOTMUX_LARK_APP_ID ?? '', chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
-              rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID, originTurnId: turn.turnId, env: nativeEnv };
+              rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID, originTurnId: turn.turnId,
+              originDispatchAttempt: turn.dispatchAttempt, env: nativeEnv };
             return method === 'elicitation/create' ? bridgeMinimaxForm(context, params, signal)
               : bridgeMinimaxPermission(context, params, signal);
           },

@@ -1,17 +1,19 @@
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { WorkerToDaemon } from '../types.js';
 import { bridgeGateInputForTurn, bridgePostText, shouldSuppressBridgeEmit, type BridgeSendMarker } from './bridge-fallback-gate.js';
+import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from './antigravity-background-delivery.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 
 /** 展示普通进度或后台等待正文；是否完成仍由原有终态证据决定。 */
 export class AntigravityBackgroundReplyPreview {
+  constructor(private readonly deliveryJournal?: () => string | undefined) {}
   private ownerKey: string | undefined;
   private seen = new Set<string>();
   /** In-flight (unacknowledged) deliveries by uuid, with last send timestamp
    *  and post-render visible text so cross-uuid replays stay throttled only
    *  inside the 5s retry window while preserving recovery if delivery fails. */
-  private pending = new Map<string, { at: number; text: string }>();
+  private pending = new Map<string, { at: number; firstAt: number; text: string }>();
   /**
    * Per-owner fingerprints of visible texts whose delivery has been
    * ACKNOWLEDGED (`absorbed_reply_delivered`), keyed by the post-render text.
@@ -35,6 +37,14 @@ export class AntigravityBackgroundReplyPreview {
       replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number } = {},
   ): BackgroundReply | undefined {
     if (owner.isLocal) return;
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
+      ...owner, ...delivery, text: bridgePostText(candidate.text, delivery.adoptMode === true),
+    });
+    if (receipt && receipt.status !== 'pending') return;
+    if (receipt && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    // A rebind may change the transcript UUID. An unconfirmed POST must retry
+    // the original provider key instead of creating a second visible card.
+    if (receipt) candidate = { ...candidate, uuid: receipt.replyUuid };
     const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
     if (key !== this.ownerKey) {
       this.ownerKey = key;
@@ -69,7 +79,9 @@ export class AntigravityBackgroundReplyPreview {
     // duplicate card on immediate rebind, but allow recovery under the new
     // uuid once the 5s unacked retry window elapses without an ack.
     if (previous === undefined && this.hasFreshPendingText(text, now)) return;
-    this.pending.set(candidate.uuid, { at: now, text });
+    const firstAt = previous?.firstAt ?? [...this.pending.values()].find(entry => entry.text === text)?.firstAt ?? now;
+    if (now - firstAt >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    this.pending.set(candidate.uuid, { at: now, firstAt, text });
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
       ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
@@ -119,6 +131,43 @@ export class AntigravityBackgroundReplyPreview {
     }
   }
 
+  skip(turnId: string, dispatchAttempt: number | undefined, uuid: string): void {
+    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
+    this.pending.delete(uuid);
+    this.seen.add(uuid);
+  }
+
+  /** A quiet-final must not race an unacknowledged preview of the same body.
+   * Hold only within the original preview budget. Afterward the authoritative
+   * output pipeline resumes the same carriers via recoveryUuid, without
+   * treating the unknown preview POST as successful. */
+  hasUnacknowledgedText(
+    owner: { turnId: string; dispatchAttempt?: number },
+    text: string,
+    adoptMode = false,
+    scope: { chatId?: string; rootMessageId?: string } = {},
+  ): boolean {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
+      ...owner, ...scope, text: bridgePostText(text, adoptMode),
+    });
+    if (receipt) return receipt.status === 'pending' && Date.now() - receipt.at < ANTIGRAVITY_PREVIEW_WAIT_MS;
+    if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
+    const visible = bridgePostText(text, adoptMode);
+    return [...this.pending.values()].some(entry => entry.text === visible && Date.now() - entry.firstAt < ANTIGRAVITY_PREVIEW_WAIT_MS);
+  }
+
+  /** Continue the original carriers through the authoritative output pipeline;
+   * expiration must never mint a new provider key for an unknown POST. */
+  recoveryUuid(owner: { turnId: string; dispatchAttempt?: number }, text: string,
+    scope: { chatId?: string; rootMessageId?: string } = {}): string | undefined {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), { ...owner, ...scope, text });
+    // A daemon may commit delivered between the final's dedup read and this
+    // lookup. Retain its key so that race reuses the receipt instead of bf_.
+    if (receipt) return receipt.status !== 'skipped' ? receipt.replyUuid : undefined;
+    if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return;
+    return [...this.pending].find(([, entry]) => entry.text === text)?.[0];
+  }
+
   /**
    * Whether the exact visible text was already delivered as an acknowledged
    * background preview for this same turn attempt (within the ack TTL). The
@@ -132,7 +181,10 @@ export class AntigravityBackgroundReplyPreview {
     owner: { turnId: string; dispatchAttempt?: number },
     text: string,
     now: number = Date.now(),
+    scope: { chatId?: string; rootMessageId?: string } = {},
   ): boolean {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), { ...owner, ...scope, text });
+    if (receipt) return receipt.status === 'delivered';
     if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
     return this.acknowledgedTextHas(text, now);
   }

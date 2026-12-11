@@ -46,6 +46,104 @@ describe('recovering from an unreadable version response', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
+  async function routeVersionFixture(page: Page, onStatus: (route: import('playwright').Route) => Promise<void>) {
+    await page.route('**/*', route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+      if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+      if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+      if (path === '/api/update/status') return onStatus(route);
+      if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+      if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+      return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+    });
+  }
+
+  it('keeps the settings version and topbar in sync when either control refreshes', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    let current = '3.59.20';
+    try {
+      await routeVersionFixture(page, route => route.fulfill({ json: { ...status, current } }));
+      await page.goto('http://dashboard.test/#/settings');
+      const chip = page.locator('.dashboard-version-chip');
+      const cardVersion = page.locator('#settings-update .update-version strong');
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.59.20');
+      await chip.click();
+      current = '3.60.0';
+      await page.locator('.dashboard-version-refresh').click();
+      await expect.poll(() => chip.locator('span').first().textContent()).toBe('v3.60.0');
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.60.0');
+      await page.locator('.dashboard-version-close').click();
+      current = '3.61.0';
+      await page.locator('#settings-update [data-up=check]').click();
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.61.0');
+      await expect.poll(() => chip.locator('span').first().textContent()).toBe('v3.61.0');
+    } finally { await page.close(); }
+  });
+
+  it('bypasses a cached settings version when the server already has a newer install', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    try {
+      await page.addInitScript(cachedStatus => {
+        const original = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const response = await original(input, init);
+          if (String(input).includes('/api/update/status') && init?.cache !== 'no-store') {
+            return Response.json(cachedStatus);
+          }
+          return response;
+        };
+      }, status);
+      await routeVersionFixture(page, route => route.fulfill({ json: { ...status, current: '3.60.0' } }));
+      await page.goto('http://dashboard.test/#/settings');
+      await expect.poll(() => page.locator('.dashboard-version-chip span').first().textContent()).toBe('v3.60.0');
+      await expect.poll(() => page.locator('#settings-update .update-version strong').textContent()).toBe('v3.60.0');
+    } finally { await page.close(); }
+  });
+
+  it.each(['settings', 'topbar'] as const)('ignores an older %s response after the other control reads a newer version', async olderControl => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    const settled = await installStatusSettledCounter(page);
+    let holdNext = false;
+    let releaseOlder = () => {};
+    const olderHeld = new Promise<void>(resolve => { releaseOlder = resolve; });
+    let markOlderSeen = () => {};
+    const olderSeen = new Promise<void>(resolve => { markOlderSeen = resolve; });
+    let current = '3.59.20';
+    try {
+      await routeVersionFixture(page, async route => {
+        const snapshot = { ...status, current };
+        if (holdNext) {
+          holdNext = false;
+          markOlderSeen();
+          await olderHeld;
+        }
+        await route.fulfill({ json: snapshot });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const chip = page.locator('.dashboard-version-chip');
+      const cardVersion = page.locator('#settings-update .update-version strong');
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.59.20');
+      await expect.poll(settled).toBe(2);
+      if (olderControl === 'topbar') await chip.click();
+      holdNext = true;
+      await page.locator(olderControl === 'settings' ? '#settings-update [data-up=check]' : '.dashboard-version-refresh').click();
+      await olderSeen;
+      current = '3.60.0';
+      if (olderControl === 'settings') await chip.click();
+      else await page.locator('.dashboard-version-close').click();
+      await page.locator(olderControl === 'settings' ? '.dashboard-version-refresh' : '#settings-update [data-up=check]').click();
+      await expect.poll(settled).toBe(3);
+      releaseOlder();
+      await expect.poll(settled).toBe(4);
+      await expect.poll(() => cardVersion.textContent()).toBe('v3.60.0');
+      await expect.poll(() => chip.locator('span').first().textContent()).toBe('v3.60.0');
+    } finally { releaseOlder(); await page.close(); }
+  });
+
   it('keeps Botmux version settings usable when a legacy Codex row omits runtimeId', async () => {
     const page = await browser.newPage();
     page.setDefaultTimeout(3000);
@@ -366,14 +464,15 @@ describe('recovering from an unreadable version response', () => {
     } finally { releaseImplicit(); await page.close(); }
   });
 
-  // R3 阻断回归（R3 review 6209498549）：三代交叠时接力不能只在各代自身
-  // 结算后串联——A（手动）先结算并挂到中间代 B 的承诺上，B 一直挂起，最新代
-  // C 已结算（成功/失败）也无法把结果传回 A。等待者必须在最新代结算时被直接
-  // 扇出转接，中间代挂起不能阻塞旧等待者；两条用例全程不放行 B。
+  // 三代交叠（P2-1 修订）：A（手动）先发出、B（周期中间代）挂起不放行、
+  // C（最新代）随后结算。每个 refresh() 只等自己的读取结束，因此 A 以 502
+  // 结算后手动按钮立即恢复，不会被一直挂起的 B 接管；但状态仍只由最新代提交，
+  // A 的旧失败不得盖掉快照。最终 C 的成败决定提示（旧的「最新代统一扇出」会让
+  // 已成功/已失败的旧调用被挂起的新请求无限卡住，见 P2-1）。
   it.each([
     ['C fails with HTTP 502', 'c-fail'],
     ['C succeeds with unchanged versions', 'c-success'],
-  ] as const)('relays the newest generation outcome past a hung middle generation (%s)', async (_label, cKind) => {
+  ] as const)('lets the newest generation decide the outcome past a hung middle generation (%s)', async (_label, cKind) => {
     const page = await browser.newPage();
     page.setDefaultTimeout(4000);
     const errors: string[] = [], writes: string[] = [];
@@ -431,11 +530,13 @@ describe('recovering from an unreadable version response', () => {
       await expect.poll(() => statusReads).toBe(2); // A 已发出并挂在 gateA
       await page.clock.fastForward(30 * 60_000 + 1000);
       await bSeen; // B 已发出并挂在 gateB
-      releaseA(); // A 以 502 结算：旧 R3 接力在此挂到 B 的 pending 承诺
+      releaseA(); // A 以 502 结算：它已是旧代，不提交快照，也不再接管等待者
       await expect.poll(settled).toBe(2); // 初始读取 + A 的非 2xx 响应已消费
-      // 前置断言：C 发出前手动刷新仍在进行（A 的消费方未结束）。
-      await expect.poll(async () => refreshBtn.isDisabled()).toBe(true);
-      expect(await refreshBtn.evaluate(el => el.classList.contains('is-refreshing'))).toBe(true);
+      // P2-1：A 自己的读取结束后手动刷新即结束（按钮恢复），不被仍挂起的 B
+      // 无限接管；旧代 A 的失败也不得提前弹出告警（状态仍停留在初始好快照）。
+      await expect.poll(async () => refreshBtn.isEnabled()).toBe(true);
+      expect(await refreshBtn.evaluate(el => el.classList.contains('is-refreshing'))).toBe(false);
+      expect(await page.locator('.dashboard-version-message[role=alert]').count()).toBe(0);
       await page.clock.fastForward(30 * 60_000 + 1000);
       await cSeen; // C 已到达路由并结算
       await expect.poll(settled).toBe(3); // C 的响应已消费
@@ -548,4 +649,197 @@ describe('recovering from an unreadable version response', () => {
       } finally { await page.close(); }
     },
   );
+
+  // P2-2 回归：顶部更新 POST 进行中时，设置页的状态读取经共享 store 把 latest
+  // 从 3.60.0 改成 3.61.0，不得触发顶部弹层的版本变化重置（清空 in-flight、
+  // 停轮询、回到 idle），否则进度环消失、主按钮提前恢复而更新 POST 仍未结算。
+  // 本 e2e 构建把 CSS 置空，长设置页里坐标点击会错位，因此设置页检查按钮用
+  // DOM click 触发（只发 click、不发 pointerdown，弹层不会被外部点击关闭）。
+  it('keeps an in-flight topbar update alive when settings refreshes a newer latest', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [];
+    let releaseRun = () => {};
+    const runHeld = new Promise<void>(resolve => { releaseRun = resolve; });
+    let runStarted = false;
+    let latest = '3.60.0';
+    const behind = {
+      ...status, current: '3.59.20', latest: '3.60.0', behind: true,
+      updateSupported: true, rollbackSupported: true, localDevInstall: false,
+      node: { ok: true, version: '22', required: '22' },
+    };
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const path = url.pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/__selfcheck') return route.fulfill({ contentType: 'text/plain; charset=utf-8', body: 'instance-p22' });
+        if (path === '/api/update/run' && request.method() === 'POST') {
+          runStarted = true;
+          await runHeld;
+          return route.fulfill({ json: { ok: true, oldVersion: '3.59.20', newVersion: '3.61.0', changed: true, restarted: true } });
+        }
+        if (path === '/api/update/status') {
+          return route.fulfill({ json: { ...behind, latest } });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      await card.locator('.update-version strong').waitFor();
+      await page.locator('.dashboard-version-chip').click();
+      const popover = page.locator('.dashboard-version-popover');
+      const primary = popover.locator('.dashboard-version-primary');
+      await primary.waitFor();
+      await primary.click();
+      await popover.locator('.dashboard-version-ring').waitFor();
+      await expect.poll(() => runStarted).toBe(true);
+      await expect.poll(() => primary.isDisabled()).toBe(true);
+
+      // 设置页检查更新：服务端 latest 变为 3.61.0，共享快照提交到两个消费者。
+      latest = '3.61.0';
+      await page.$eval('#settings-update [data-up=check]', (el) => (el as HTMLButtonElement).click());
+      await expect.poll(() => card.locator('.update-badge-new').first().textContent(), { timeout: 3000 }).toContain('3.61.0');
+      // 排空顶部版本变化 effect，确保重置逻辑有机会执行。
+      await page.evaluate(() => new Promise<void>(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve();
+        channel.port2.postMessage(0);
+      }));
+
+      // 守卫生效：进行中的更新 UI 未被版本变化重置（进度环仍在、主按钮仍禁用）。
+      await expect.poll(() => popover.locator('.dashboard-version-ring').count(), { timeout: 3000 }).toBe(1);
+      await expect.poll(() => popover.locator('.dashboard-version-primary').isDisabled()).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      releaseRun();
+      await page.close();
+    }
+  });
+
+  // P2-3 回归：设置页已持有 sourceReleasePending（待重启）快照时，顶部刷新收到
+  // 502 会经共享 store 写入 error；UpdateCard 不得因此退化成纯错误分支而移除
+  // Restart。有缓存快照时应保留 Restart 等必要动作，只对更新/回滚 fail-closed，
+  // 并在卡片内展示失败原因与重试入口。
+  it('keeps the restart action for a pending source release after a shared refresh failure', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [];
+    let failManualRefresh = false;
+    const pending = {
+      ...status, current: '3.66.0', latest: '3.66.0', behind: false,
+      sourceReleasePending: true, sourceReleaseAvailable: true,
+      updateSupported: true, rollbackSupported: true,
+    };
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const path = url.pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') {
+          if (failManualRefresh && url.searchParams.has('refresh')) {
+            return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          }
+          return route.fulfill({ json: pending });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      const restart = card.locator('[data-up=restart]');
+      await restart.waitFor();
+      await expect.poll(() => restart.isEnabled()).toBe(true);
+
+      // 顶部手动刷新失败（共享 store 记录 error，但保留 pending 快照）。
+      await page.locator('.dashboard-version-chip').click();
+      failManualRefresh = true;
+      await page.locator('.dashboard-version-refresh').click();
+      await page.locator('.dashboard-version-message[role=alert]').first().waitFor();
+
+      // 设置页仍必须能执行重启，且失败原因可见、检查入口仍在。
+      await expect.poll(() => restart.count()).toBe(1);
+      await expect.poll(() => restart.isEnabled()).toBe(true);
+      await expect.poll(() => card.textContent()).toContain('检查失败');
+      expect(await card.locator('[data-up=check]').count()).toBeGreaterThan(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  // 第四轮 P2（fail-open）：缓存错误态下所有「会改版本」的按钮都必须禁用，
+  // 包括不走 updateSupported 的本地更新/强制更新与 Install Release；Check 与
+  // Restart 保持可用。正对照：失败前这些按钮是可用的。
+  it.each([
+    ['local-dev', {
+      patch: { current: '3.60.0', latest: '3.60.0', localDevInstall: true, localDevUpdatable: true, updateSupported: true },
+      buttons: ['[data-up=update]', '[data-up=force-update]'],
+    }],
+    ['source-release', {
+      patch: { current: '3.66.0', latest: '3.61.0', behind: true, sourceReleaseAvailable: true },
+      buttons: ['[data-up=install-release]'],
+    }],
+  ] as const)('disables version-changing actions in the cached error state (%s)', async (_kind, variant) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    const errors: string[] = [];
+    let failManualRefresh = false;
+    const healthy = { ...status, ...variant.patch };
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const path = url.pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') {
+          if (failManualRefresh && url.searchParams.has('refresh')) {
+            return route.fulfill({ status: 502, json: { error: 'bad gateway' } });
+          }
+          return route.fulfill({ json: healthy });
+        }
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      await card.locator('.update-version strong').waitFor();
+      for (const selector of variant.buttons) {
+        const btn = card.locator(selector);
+        await btn.waitFor();
+        // 正对照：健康缓存下这些版本变更动作可用。
+        await expect.poll(() => btn.isDisabled()).toBe(false);
+      }
+
+      await page.locator('.dashboard-version-chip').click();
+      failManualRefresh = true;
+      await page.locator('.dashboard-version-refresh').click();
+      await page.locator('.dashboard-version-message[role=alert]').first().waitFor();
+
+      for (const selector of variant.buttons) {
+        await expect.poll(() => card.locator(selector).isDisabled(), { timeout: 3000 }).toBe(true);
+      }
+      // 重试（Check）与应用已安装版本（Restart）不受读取失败阻断。
+      await expect.poll(() => card.locator('[data-up=check]').isDisabled()).toBe(false);
+      await expect.poll(() => card.locator('[data-up=restart]').isDisabled()).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
 });
