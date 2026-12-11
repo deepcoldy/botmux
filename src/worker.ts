@@ -45073,6 +45073,7 @@ async function spawnCliBody(
     backendConfig: riffBackendConfig,
     hcHerdrTabTitle: cfg.hcHerdrTabTitle,
     herdrConfig: effectiveHerdrConfig,
+    herdrIdlePollMaxMs: cfg.herdrIdlePollMaxMs,
     remoteBackendState: cfg.remoteBackendState,
     herdrOwnershipScope: isolationRuntimeDataDir,
     persistentBackendTarget: cfg.persistentBackendTarget,
