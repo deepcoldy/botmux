@@ -2,6 +2,7 @@ import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } from '../../src/adapters/cli/pi-submit-ready.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
+import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection } from '../../src/services/claude-advisor-session.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
 import { traeSessionsRoot } from '../../src/services/traex-paths.js';
@@ -482,6 +483,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'backgroundTaskSettledIds') return backgroundTaskSettledIds;
   if (key === 'eventTimeMs') return eventTimeMs;
   if (key === 'isClaudeTurnDurationEvent') return isClaudeTurnDurationEvent;
+  if (key === 'isExplicitClaudeAdvisorRejection') return isExplicitClaudeAdvisorRejection;
+  if (key === 'claudeAdvisorRejectedModel') return claudeAdvisorRejectedModel;
   if (key === 'applyBackgroundAuthorityTransition') return () => {};
   if (key === 'supersedeBackgroundAuthorityHold') return () => {};
   if (key === 'scheduleBackgroundHoldTimer') return () => {};

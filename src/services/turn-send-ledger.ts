@@ -17,6 +17,7 @@ import type {
   BridgeReplyMarkerSnapshot,
   RecordBridgeReplyMarkerInput,
 } from './bridge-reply-marker.js';
+import { ProtectedResultStore } from './protected-result-store.js';
 
 export type TurnSendLedgerMarker = BridgeReplyMarkerSnapshot;
 export type TurnSendLedgerMarkerInput = Omit<RecordBridgeReplyMarkerInput,
@@ -467,6 +468,16 @@ export class TurnSendLedger {
           if (!existsSync(path)) return;
           const record = this.readPath(path);
           if (record.final && record.final.deliveredAtMs <= cutoffMs) {
+            // Protected uncertainty is retained beyond ordinary receipt
+            // retention. Keep the ordinary final whose precedence prevented
+            // unknown accounting; deleting it would rewrite a successful run
+            // into schedule_send_unknown on a later restart.
+            const protectedFinal = new ProtectedResultStore(this.dataDir)
+              .finalDeliveryStatus(record.larkAppId, record.sessionId, record.turnId);
+            if (protectedFinal.uncertain) {
+              retained++;
+              return;
+            }
             unlinkSync(path);
             rmSync(this.handoffFencePath(record), { force: true });
             rmSync(this.scheduleFailurePath(record), { force: true });

@@ -1405,6 +1405,14 @@ export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
  *  BOTMUX_INJECTED_ENV_KEYS so user-owned server-global / rcfile values survive. */
 export const QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS = ['QODER_CONFIG_DIR'] as const;
 
+/** Claude Code Advisor off for one session (the live-card choice, see
+ *  services/claude-advisor-session.ts). Same transport boundary as
+ *  QODER_CONFIG_DIR: kept out of a shared tmux server's global env (it would
+ *  switch Advisor off in every later pane) and forwarded per pane when the
+ *  worker set it. Excluded from BOTMUX_INJECTED_ENV_KEYS so a user's own
+ *  server-global or rcfile export is never deleted. */
+export const CLAUDE_ADVISOR_TRANSPORT_ENV_KEYS = ['CLAUDE_CODE_DISABLE_ADVISOR_TOOL'] as const;
+
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
   ...REDACTED_CHILD_ENV_KEYS,
@@ -1430,6 +1438,8 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
   // Qoder has the same operator-ambient contract as AtomCode.
   ...QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS,
+  // Per-session Advisor off: same contract as the data-root pointers above.
+  ...CLAUDE_ADVISOR_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([

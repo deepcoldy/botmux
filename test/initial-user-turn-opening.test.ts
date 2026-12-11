@@ -131,6 +131,9 @@ vi.mock('../src/core/worker-pool.js', async () => {
 const preflightMock = vi.fn(() => false);
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: (...args: any[]) => preflightMock(...args),
+  // createAntigravityAdapter reads the shared install descriptor; the mock must
+  // provide it because the adapter no longer carries an inline literal.
+  ANTIGRAVITY_HOOK_INSTALL: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
 }));
 
 import { getBot, registerBot } from '../src/bot-registry.js';

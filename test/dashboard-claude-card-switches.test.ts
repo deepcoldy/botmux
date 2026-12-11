@@ -1,6 +1,6 @@
 /**
  * The two Claude Code switches in the Dashboard's card section: effort changes
- * applying at once (claudeEffortApplyNow) and the Advisor button
+ * applying at once (claudeEffortApplyNow) and the Advisor picker
  * (claudeAdvisorButton). Both are off unless saved as true and only shown for
  * Claude Code bots.
  */

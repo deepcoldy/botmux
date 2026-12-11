@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { parseScheduledTurnId } from '../core/scheduled-turn-id.js';
 import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -34,6 +35,7 @@ interface ChatIndex {
   deliveries: Record<string, ProtectedResultRecord>;
 }
 const MESSAGE_ID = /^om_[A-Za-z0-9_-]{1,200}$/;
+const isSourceTurnId = (turnId: string) => MESSAGE_ID.test(turnId) || parseScheduledTurnId(turnId) !== null;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,200}$/;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERIES = 2_000;
@@ -41,7 +43,7 @@ export const PROTECTED_RESULT_PLACEHOLDER = '[受保护的查询结果：仅可�
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function validateContext(context: ProtectedResultContext): void {
-  if (!CHAT_ID.test(context.chatId) || !MESSAGE_ID.test(context.turnId)
+  if (!CHAT_ID.test(context.chatId) || !isSourceTurnId(context.turnId)
     || !/^cli_[A-Za-z0-9_-]{1,100}$/.test(context.appId)
     || !/^[a-z0-9][a-z0-9._-]{0,100}$/.test(context.pluginId)
     || !/^[A-Za-z0-9._-]{1,200}$/.test(context.sessionId)
@@ -112,7 +114,7 @@ export class ProtectedResultStore {
             || !record.objects?.some(object => object.kind === 'document' && object.id === id))
           || record.status === 'aborted')
         || !Array.isArray(record.acknowledgedTurns) || record.acknowledgedTurns.length > 256
-        || record.acknowledgedTurns.some(turn => !MESSAGE_ID.test(turn))
+        || record.acknowledgedTurns.some(turn => !isSourceTurnId(turn))
         || record.resources.some(resource => typeof resource !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(resource))) {
         throw new Error('protected_result_invalid_index');
       }
@@ -363,18 +365,30 @@ export class ProtectedResultStore {
       && record.acknowledgedTurns.includes(turnId) && record.context.responseKind !== 'auxiliary'
       && record.status !== 'aborted'));
   }
+  /** One consistent snapshot for callers whose settlement depends on both
+   * completed and uncertain state (a writer may commit between separate reads). */
+  finalDeliveryStatus(appId: string, sessionId: string, turnId: string): {
+    completed: string[] | undefined;
+    uncertain: boolean;
+  } {
+    let completed: string[] | undefined;
+    let uncertain = false;
+    for (const record of this.indices().flatMap(index => Object.values(index.deliveries))) {
+      if (record.context.appId !== appId || record.context.sessionId !== sessionId
+        || !record.acknowledgedTurns.includes(turnId) || record.context.responseKind === 'auxiliary') continue;
+      if (!completed && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary')) {
+        completed = [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
+          .map(message => message.messageId);
+      }
+      if (['pending', 'unknown'].includes(record.status)) uncertain = true;
+    }
+    return { completed, uncertain };
+  }
   completedFinal(appId: string, sessionId: string, turnId: string): string[] | undefined {
-    const record = this.indices().flatMap(index => Object.values(index.deliveries)).find(record =>
-      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
-      && record.context.responseKind !== 'auxiliary'
-      && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary'));
-    return record ? [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
-      .map(message => message.messageId) : undefined;
+    return this.finalDeliveryStatus(appId, sessionId, turnId).completed;
   }
   hasUncertainFinal(appId: string, sessionId: string, turnId: string): boolean {
-    return this.indices().some(index => Object.values(index.deliveries).some(record =>
-      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
-      && record.context.responseKind !== 'auxiliary' && ['pending', 'unknown'].includes(record.status)));
+    return this.finalDeliveryStatus(appId, sessionId, turnId).uncertain;
   }
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });

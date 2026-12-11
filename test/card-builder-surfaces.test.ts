@@ -246,6 +246,15 @@ describe('streaming execution activity', () => {
     expect(cardLabel({ ...turn, nowMs: 65_000 })).toEqual({ activity: 'working', elapsedSeconds: 64, progressAgeSeconds: 63 });
   });
 
+  it.each(['antigravity', 'claude-code', 'codex', 'opencode'])('shows verified local work and progress age for %s', cliId => {
+    const local = { ...turn, cliId };
+    expect(cardLabel({ ...local, execution: undefined })).toBeUndefined();
+    expect(cardLabel({ ...local, execution: { ...execution, lastProgressAtMs: undefined } }))
+      .toEqual({ activity: 'working', elapsedSeconds: 4, workerAlive: true });
+    expect(cardLabel({ ...local, execution: { ...execution, stage: 'tool_started' } }))
+      .toEqual({ activity: 'tool', elapsedSeconds: 4, progressAgeSeconds: 3, workerAlive: true });
+  });
+
   it('distinguishes a running tool, its completion, and native model capacity queue', () => {
     expect(cardLabel({ ...turn, execution: { ...execution, stage: 'tool_started' } })?.activity).toBe('tool');
     expect(cardLabel({ ...turn, execution: { ...execution, stage: 'tool_returned' } })?.activity).toBe('working');
@@ -260,12 +269,12 @@ describe('streaming execution activity', () => {
     expect(cardLabel({ ...turn, content: queue, execution: { ...execution, stage: 'tool_started' } })?.activity).toBe('tool');
   });
 
-  it('omits stale generations, unknown start times, settled turns, and other CLIs', () => {
+  it('omits stale generations, unknown start times, settled turns, and remote CLIs', () => {
     for (const input of [
       { ...turn, workerGeneration: 3 }, { ...turn, execution: undefined },
       { ...turn, nowMs: 500 }, { ...turn, status: 'idle' },
-      { ...turn, status: 'limited' }, { ...turn, cliId: 'claude-code' },
-      { ...turn, cliId: 'codex', execution: { ...execution, stage: 'tool_started' as const } },
+      { ...turn, status: 'limited' }, { ...turn, cliId: 'remote-runner' },
+      { ...turn, cliId: 'riff', execution: { ...execution, stage: 'tool_started' as const } },
     ]) expect(cardLabel(input)).toBeUndefined();
   });
 
