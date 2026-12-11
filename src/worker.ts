@@ -25797,6 +25797,34 @@ function maybeFollowEbsdTranscriptRotation(): void {
   codexBridgeAttach(next, 'fresh-empty');
 }
 
+/** Rollout abandonment must never pre-empt an exact RPC lifecycle. Pending
+ * terminals and fail-closed/awaiting owners are just as live as rpcActive or
+ * transcript hydration. A steer also keeps its SAME-native predecessor
+ * protected until the successor's transcript or RPC lifecycle owns the rows;
+ * otherwise the predecessor's synthetic tombstone would reject that answer. */
+function codexRolloutTurnHasRpcOwnership(turn: CodexPendingTurn): boolean {
+  const ownerKey = rpcTurnOwnerKey({
+    turnId: turn.turnId,
+    ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+  });
+  if (rpcTurnsAwaitingActivation.has(ownerKey)
+    || pendingRpcTurnTerminals.has(ownerKey)
+    || rpcLifecycleFailClosedOwners.has(ownerKey)
+    || rpcActiveOwners.has(ownerKey)
+    || settlingRpcTerminalOwners.has(ownerKey)
+    || rpcTerminalHydrationOwners.has(ownerKey)) return true;
+  if (!turn.sourceTurnId) return false;
+  const generations = [
+    ...rpcTurnsAwaitingActivation.values(),
+    ...rpcLifecycleFailClosedOwners.values(),
+    ...rpcActiveOwners.values(),
+    ...settlingRpcTerminalOwners.values(),
+    ...rpcTerminalHydrationOwners.values(),
+    ...[...pendingRpcTurnTerminals.values()].map(pending => pending.generation),
+  ];
+  return generations.some(generation => generation.steerNativeTurnId === turn.sourceTurnId);
+}
+
 /** Follow a new file for the already-bound native session, including local
  * resume/App-Server rotations that produce no writeInput notification. */
 let codexRolloutLastCheckedAtMs = 0;
@@ -25824,6 +25852,9 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
   // Keep collecting/pending turns and ingest the new generation from zero:
   // stable event ids suppress copied history without discarding a live final.
   codexBridgeAttach(next, 'fresh-empty');
+  if (codexBridgeRolloutPath === next) {
+    codexBridgeQueue.noteCodexRolloutRotation(next, sid, codexRolloutTurnHasRpcOwnership);
+  }
 }
 
 const traexTurnCompletion = new TraexTurnCompletionTracker();
@@ -25912,7 +25943,7 @@ function codexBridgeIngest(opts: {
   if (backend instanceof OrcaBackend) {
     backend.appendWebHistory(renderOrcaTranscriptHistory(result.events));
   }
-  codexBridgeQueue.ingest(result.events);
+  const rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
   if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
     syncAntigravityBaselineTurnDaemons();
   }
@@ -26059,12 +26090,12 @@ function codexBridgeIngest(opts: {
   // about to wake the planner for another round.
   if (opts.signalIdle !== false
     && !structuredBridgeIs('antigravity')
-    && hasAssistantFinal
+    && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
     idleDetector?.fireIdle();
   } else if (opts.signalIdle === false
     && !structuredBridgeIs('antigravity')
-    && hasAssistantFinal
+    && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
     // A caller that must not raise the idle edge inside its own critical
     // section (a flush's post-terminal fence check, an interrupt drain) can

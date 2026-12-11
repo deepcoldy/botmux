@@ -166,6 +166,15 @@ import {
 import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleHostedLarkRoute } from './dashboard/hosted-lark-route.js';
+import {
+  handleLocalHostedEnrollmentRoute,
+  handlePlatformHostedEnrollmentRoute,
+} from './dashboard/hosted-enrollment-route.js';
+import {
+  HostedEnrollmentError,
+  HostedEnrollmentService,
+  requestHostedMachineClaim,
+} from './im/lark/hosted/hosted-enrollment.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
@@ -444,13 +453,14 @@ import type { SafeInsightOverview } from './services/insight/types.js';
 import {
   readPlatformBinding,
   readPlatformBindings,
+  readPlatformBindingByUrl,
   addPendingPlatformRemoval,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
   type PlatformBinding,
 } from './platform/binding.js';
-import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { startPlatformTunnelClient, platformBotTransportInfo, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
@@ -2587,6 +2597,13 @@ const dashboardConfigCoordinator = dashboardCoordinationRuntime?.mode === 'prima
     })
   : undefined;
 setDurableConfigCoordinator(dashboardConfigCoordinator);
+const hostedEnrollment = new HostedEnrollmentService({
+  botsJsonPath: BOTS_JSON_PATH,
+  readBinding: readPlatformBindingByUrl,
+  isRunning: appId => Boolean(registry.getByAppId(appId)),
+  stopBot: spawnStopBotLive,
+  startBot: spawnStartBotLive,
+});
 // BotOnboardingManager 的 constructor 会立刻恢复中断的 activation marker，
 // 其中可能写 bots.json。必须先注册 durable coordinator，再创建 manager；否则
 // primary 启动时恢复流程会绕过或缺失跨副本 CAS。
@@ -2594,6 +2611,18 @@ const botOnboarding = new BotOnboardingManager({
   botsJsonPath: BOTS_JSON_PATH,
   stopBotLive: spawnStopBotLive,
   startBotLive: spawnStartBotLive,
+  applyHostedEnrollment: (request, local) => hostedEnrollment.apply(request, local),
+  createHostedHandoff: appId => {
+    const binding = readPlatformBinding();
+    if (!binding) {
+      throw new HostedEnrollmentError(
+        'platform_not_bound',
+        '该飞书应用已启用无密钥（TSP）认证。请先执行 botmux bind <平台地址> 绑定中心化平台，再点击重试。',
+        403,
+      );
+    }
+    return requestHostedMachineClaim(binding, appId);
+  },
   runBotsMutation: mutation => runDurableConfigMutation({
     scope: 'bots',
     path: BOTS_JSON_PATH,
@@ -5002,6 +5031,12 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handlePlatformHostedEnrollmentRoute(req, res, url, {
+      apply: request => botOnboarding.applyHostedEnrollment(request),
+    })) {
+      return;
+    }
+
     if (await handleHostedLarkRoute(req, res, url, {
       getDaemon: appId => registry.getByAppId(appId),
       getBotConfig: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
@@ -7291,6 +7326,12 @@ const server = createServer(async (req, res) => {
       );
     }
 
+    if (await handleLocalHostedEnrollmentRoute(req, res, url, {
+      hostAdmin: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      apply: request => hostedEnrollment.apply(request),
+    })) return;
+
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,
     // 含 aiden×claude / aiden×codex 网关项——前端打开"添加机器人"表单时拉取填充下拉.
     // id 既可能是普通 cliId, 也可能是 'aiden-x-claude' 这类选择键, 由 resolveCliSelection 解析.
@@ -7316,6 +7357,17 @@ const server = createServer(async (req, res) => {
       // `?probe=none` 走快路径。旧配置页最坏只是慢一次, 没有功能退化。
       const probe = url.searchParams.get('probe');
       const webSession = probe === 'none' ? undefined : await botOnboarding.sessionStatus();
+      const platformBindings = readPlatformBindings();
+      const primaryPlatform = readPlatformBinding() ?? platformBindings[0];
+      const platformBinding = {
+        bound: platformBindings.length > 0,
+        ...(primaryPlatform ? {
+          platformUrl: primaryPlatform.platformUrl,
+          machineId: primaryPlatform.machineId,
+          ...(primaryPlatform.name ? { machineName: primaryPlatform.name } : {}),
+        } : {}),
+        bindingsCount: platformBindings.length,
+      };
       return jsonRes(res, 200, {
         options: CLI_SELECT_OPTIONS.map((o) => {
           // Keep the all-options scan shell-free so opening the form remains
@@ -7357,11 +7409,18 @@ const server = createServer(async (req, res) => {
         ttadkModelSuggestions: TTADK_MODEL_SUGGESTIONS,
         canCreateWecomBot: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
         suggestedAppName: botOnboarding.suggestedAppName(),
+        platformBinding,
         // 未探测时整个字段缺席 (而不是 webSession: undefined)——JSON 里两者都不
         // 出现, 但显式写清意图: 调用方拿不到就该自己带 ?probe=session 再要一次,
         // 不会把「没探测」误读成「探测结果是未登录」而把用户推去扫码。
         ...(webSession ? { webSession } : {}),
       });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/open-platform/apps') {
+      if (!authed) return jsonRes(res, 403, { ok: false, error: 'host_management_required' });
+      // Cached Web session only: this endpoint never triggers a hidden QR flow.
+      return jsonRes(res, 200, await botOnboarding.listExistingApps());
     }
 
     if (req.method === 'GET' && url.pathname === '/api/cli-options/availability') {
@@ -7433,6 +7492,9 @@ const server = createServer(async (req, res) => {
         appName?: unknown;
         cloneSourceAppId?: unknown;
         registrationMode?: unknown;
+        appSource?: unknown;
+        existingAppId?: unknown;
+        accessMode?: unknown;
         sessionMode?: unknown;
         expectedIdentity?: unknown;
         cliId?: unknown;
@@ -7549,6 +7611,26 @@ const server = createServer(async (req, res) => {
         || registrationModeRaw === 'local'
         || registrationModeRaw === 'manual'
         ? registrationModeRaw : 'web';
+      const appSourceRaw = typeof parsed.appSource === 'string' ? parsed.appSource.trim() : '';
+      if (appSourceRaw && appSourceRaw !== 'create' && appSourceRaw !== 'existing') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_app_source' });
+      }
+      const appSource = appSourceRaw === 'existing' ? 'existing' as const : 'create' as const;
+      if (appSource === 'existing' && registrationMode !== 'web') {
+        return jsonRes(res, 400, { ok: false, error: 'existing_app_requires_web' });
+      }
+      const existingAppId = typeof parsed.existingAppId === 'string' ? parsed.existingAppId.trim() : '';
+      if (appSource === 'existing' && !MANUAL_FEISHU_APP_ID_RE.test(existingAppId)) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_existing_app_id' });
+      }
+      const accessModeRaw = typeof parsed.accessMode === 'string' ? parsed.accessMode.trim() : '';
+      if (accessModeRaw && accessModeRaw !== 'auto' && accessModeRaw !== 'hosted' && accessModeRaw !== 'direct') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_access_mode' });
+      }
+      const accessMode = accessModeRaw === 'hosted' || accessModeRaw === 'direct' ? accessModeRaw : 'auto';
+      if (registrationMode !== 'web' && accessMode !== 'auto') {
+        return jsonRes(res, 400, { ok: false, error: 'access_mode_requires_web' });
+      }
       if (registrationMode === 'local' && typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim()) {
         return jsonRes(res, 400, { ok: false, error: 'local_clone_unsupported', message: '本地模式不克隆飞书机器人。' });
       }
@@ -7639,7 +7721,10 @@ const server = createServer(async (req, res) => {
           ? { cloneSourceAppId: parsed.cloneSourceAppId.trim() }
           : {}),
         registrationMode,
-        ...(registrationMode === 'web' ? { sessionMode, expectedIdentity } : {}),
+        ...(registrationMode === 'web' ? {
+          sessionMode, expectedIdentity, appSource, accessMode,
+          ...(appSource === 'existing' ? { existingAppId } : {}),
+        } : {}),
         ...(manualParams ? manualParams : {}),
         cliId,
         wrapperCli,
@@ -7657,6 +7742,18 @@ const server = createServer(async (req, res) => {
             }),
       });
       return jsonRes(res, 202, { job: botOnboarding.get(job.id) });
+    }
+    const hostedRetry = url.pathname.match(/^\/api\/bot-onboarding\/([^/]+)\/hosted-enrollment\/retry$/);
+    if (req.method === 'POST' && hostedRetry) {
+      if (!legacyAuthed || requestIdentity?.kind !== 'legacy-dashboard') {
+        return jsonRes(res, 403, { ok: false, error: 'hosted_enrollment_admin_required' });
+      }
+      if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      const result = await botOnboarding.retryHostedEnrollment(decodeURIComponent(hostedRetry[1]!));
+      return jsonRes(res, result.error === 'unknown_onboarding_job' ? 404 : 200, {
+        ...result,
+        job: botOnboarding.get(decodeURIComponent(hostedRetry[1]!)),
+      });
     }
     if (req.method === 'POST' && url.pathname === '/api/bot-onboarding/recover-permissions') {
       let parsed: {
@@ -10210,10 +10307,16 @@ function readPlatformBotsInfo(): PlatformBotInfo[] {
     // true (shown). bots.json may be unreadable from the dashboard process →
     // fall back to the default. apiOnly is read from the same config to derive
     // `mentionable` (a core-only bot has no Feishu transport → can't be @-ed).
-    const cfgByAppId = new Map<string, { showInTeam?: boolean; apiOnly?: boolean }>();
+    const cfgByAppId = new Map<string, {
+      showInTeam?: boolean;
+      apiOnly?: boolean;
+      larkTransport?: import('./bot-registry.js').BotConfig['larkTransport'];
+    }>();
     try {
       for (const cfg of loadBotConfigs()) {
-        cfgByAppId.set(cfg.larkAppId, { showInTeam: cfg.showInTeam, apiOnly: cfg.apiOnly });
+        cfgByAppId.set(cfg.larkAppId, {
+          showInTeam: cfg.showInTeam, apiOnly: cfg.apiOnly, larkTransport: cfg.larkTransport,
+        });
       }
     } catch {
       /* defaults below */
@@ -10238,6 +10341,7 @@ function readPlatformBotsInfo(): PlatformBotInfo[] {
           //    （fail-open 仅在本机自报、无跨部署放大风险；真正的 no-transport 由 apiOnly 明示）。
           specialties: e.larkAppId ? getBotSpecialties(config.session.dataDir, e.larkAppId) : [],
           mentionable: cfg?.apiOnly !== true,
+          ...platformBotTransportInfo(cfg?.larkTransport),
         };
       })
       .filter((b) => b.appId);

@@ -62,25 +62,38 @@ export interface WecomInflightMediaAdmission {
   stopKey?: string;
 }
 
+/** A peer's group hand-over being taken off the lane before its task exists (see WecomBridge.mentionAdmissions). */
+export interface WecomInflightMentionAdmission {
+  userId: string;
+  chatType: string;
+  conversationId: string;
+  /** What the request id's durable receipt is checked against (bridge/peer.ts acceptMention). */
+  receipt: { hash: string; sourceId: string; sourceUser: string };
+  /** Key of the `/stop` message that cancelled this admission, once one did. */
+  stopKey?: string;
+}
+
 export class WecomBridge {
   state: State;
   readonly reminders: WecomReminderController;
   /** Per route, the repositories its latest bare `/repo` listed: what `/repo <n>` picks from. Memory only. */
   readonly repoListings = new Map<string, WecomRepository[]>();
-  /** Request ids of group hand-overs a peer asked for that are being taken now (bridge/peer.ts acceptMention). */
-  readonly mentionAdmissions = new Set<string>();
   /**
-   * Monotonic `/stop` generations per stable chat+user identity, bumped by the
-   * off-lane stop fast path. A peer hand-over is accepted off the lane and may
+   * Group hand-overs a peer asked for that are being taken now, by request id
+   * (bridge/peer.ts acceptMention). Such an admission runs off the lane and may
    * be parked in repository selection before its task exists; a `/stop` in that
-   * window has no task to set `stopRequested` on, so acceptMention compares the
-   * generation captured before its wait and cancels itself when it changed. The
-   * key is the stable chat tuple, not the mode/epoch-derived route, so a
-   * session-mode switch during the wait cannot separate the two sides. Memory
-   * only: the wait is short, like the media-admission stop latch; the durable
-   * cancelled receipt covers replays.
+   * window has no task to set `stopRequested` on, so the off-lane stop fast path
+   * marks the matching admissions instead, and acceptMention cancels itself
+   * when it wakes marked. Matched on the stable chat+user tuple, not the
+   * mode/epoch-derived route, so a session-mode switch during the wait cannot
+   * separate the two sides. An entry lives only while its admission does.
+   * Memory only: the durable cancelled receipt covers replays.
    */
-  readonly routeStopGens = new Map<string, number>();
+  readonly mentionAdmissions = new Map<string, WecomInflightMentionAdmission>();
+  /** Keys of the `/stop` messages that cancelled a peer's hand-over before its
+   *  task existed: the same `/stop` in the lane says so. Removed when that
+   *  `/stop` settles in the lane, whichever command answered it. Memory only. */
+  readonly stopCancelledMentions = new Set<string>();
   poisoned = false;
   halted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
@@ -343,21 +356,6 @@ export class WecomBridge {
 
   mentionTargets(): Array<{ id: string; name: string }> {
     return peer.mentionTargets.call(this);
-  }
-
-  private routeStopKey(chatType: string, conversationId: string, userId: string): string {
-    return `${chatType}\u0000${conversationId}\u0000${userId}`;
-  }
-
-  /** Record that an authorized `/stop` for this chat+user was received. */
-  noteRouteStop(chatType: string, conversationId: string, userId: string): void {
-    const key = this.routeStopKey(chatType, conversationId, userId);
-    this.routeStopGens.set(key, (this.routeStopGens.get(key) ?? 0) + 1);
-  }
-
-  /** The `/stop` generation an off-lane admission compares against. */
-  routeStopGen(chatType: string, conversationId: string, userId: string): number {
-    return this.routeStopGens.get(this.routeStopKey(chatType, conversationId, userId)) ?? 0;
   }
 
   sendPeer(peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {

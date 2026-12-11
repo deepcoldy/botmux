@@ -36,6 +36,8 @@ import {
   BOT_BASELINE_CALLBACKS,
   buildApprovalConsoleUrl,
   createFeishuOpenPlatformApp,
+  readFeishuOpenPlatformAppCredential,
+  listFeishuOpenPlatformApps,
   deferredScopesToBuckets,
   inspectCachedFeishuOpenPlatformSession,
   withOpenPlatformAppLock,
@@ -44,6 +46,8 @@ import {
   type ApprovalDeferredScopeBuckets,
   type CreateFeishuOpenPlatformAppOptions,
   type CreateFeishuOpenPlatformAppResult,
+  type ReadFeishuOpenPlatformAppCredentialOptions,
+  type FeishuOpenPlatformAppListResult,
   type DeferredApprovalScope,
   type FeishuOpenPlatformSessionInspectionResult,
   type FeishuWebSessionIdentity,
@@ -59,6 +63,14 @@ import { errorMessage } from '../utils/error-message.js';
 import { buildLocalBotRecord, reallocateLocalBotId } from '../setup/local-bot.js';
 import { checkCliAvailability } from '../setup/cli-availability.js';
 import { invalidWorkingDirs } from '../utils/working-dir.js';
+import {
+  HostedEnrollmentError,
+  type HostedBotEnrollmentRequest,
+  type HostedBotEnrollmentResult,
+  type HostedEnrollmentLocalOptions,
+  type HostedMachineClaim,
+} from '../im/lark/hosted/hosted-enrollment.js';
+import type { LarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 
 // Static default-imports of qrcode-terminal's vendored QRCode class (its public
 // API only prints to a terminal; we need the low-level class to render a QR into
@@ -165,6 +177,8 @@ export type BotOnboardingStatus =
   // 扫码人身份无法被新 app 验证 → 不落盘空 allowedUsers 的开放 bot, 等用户在
   // Dashboard 手动填写并通过校验的 owner 后才进入 completed (fail-closed).
   | 'needs_owner'
+  // 应用/owner/权限进度均保留，只缺平台绑定或一次性托管接入；重试绝不重建应用。
+  | 'needs_hosted_enrollment'
   | 'completed'
   | 'failed';
 
@@ -234,6 +248,14 @@ export interface BotOnboardingSnapshot {
   appId?: string;
   appName?: string;
   registrationMode?: 'sdk' | 'web' | 'compat' | 'local' | 'manual';
+  appSource?: 'create' | 'existing';
+  accessMode?: 'auto' | 'hosted' | 'direct';
+  keylessTspRequired?: boolean;
+  hostedBotId?: string;
+  transportMode?: 'direct' | 'hosted';
+  /** Short-lived same-origin platform SSO handoff; cleared after apply. */
+  hostedHandoffUrl?: string;
+  hostedClaimExpiresAt?: string;
   /** Existing onboarding job whose exact App permission setup is being resumed. */
   recoveryOfJobId?: string;
   /** Monotonic permission-recovery attempt within the same immutable target lineage. */
@@ -288,6 +310,10 @@ export interface BotOnboardingInput {
   cloneSourceAppId?: string;
   /** 默认 Feishu 单码主路径；compat 是 SDK 兼容模式；sdk 是官方注册清单（仅显式传入）；local 不创建飞书应用；manual 手动填入已有飞书/Lark App ID 与 Secret。 */
   registrationMode?: 'sdk' | 'web' | 'compat' | 'local' | 'manual';
+  /** Web existing-app flow; absent preserves create-new behavior for legacy clients. */
+  appSource?: 'create' | 'existing';
+  existingAppId?: string;
+  accessMode?: 'auto' | 'hosted' | 'direct';
   /** manual 模式：租户品牌（feishu | lark），默认 feishu。 */
   brand?: Brand;
   /** manual 模式：已有飞书/Lark 应用的 App ID（cli_...）。 */
@@ -329,6 +355,8 @@ export interface BotOnboardingInput {
 
 type RegisterAppFn = (opts?: RegisterAppOptions) => Promise<RegisterAppResult>;
 type CreateAppFn = (opts: CreateFeishuOpenPlatformAppOptions) => Promise<CreateFeishuOpenPlatformAppResult>;
+type ReadExistingAppFn = (opts: ReadFeishuOpenPlatformAppCredentialOptions) => Promise<CreateFeishuOpenPlatformAppResult>;
+type ListExistingAppsFn = () => Promise<FeishuOpenPlatformAppListResult>;
 type InspectSessionFn = () => Promise<FeishuOpenPlatformSessionInspectionResult>;
 type ValidateCredentialsFn = (
   appId: string,
@@ -336,7 +364,16 @@ type ValidateCredentialsFn = (
   brand?: 'feishu' | 'lark',
 ) => Promise<CredentialValidation | { ok: true }>;
 type AutomateOpenPlatformFn = (opts: OpenPlatformAutomationOptions) => Promise<OpenPlatformAutomationResult>;
-type VerifyCriticalScopesFn = (appId: string, appSecret: string, brand: 'feishu' | 'lark') => Promise<CriticalScopeReadbackResult>;
+type VerifyCriticalScopesFn = (
+  appId: string,
+  appSecret: string,
+  brand: 'feishu' | 'lark',
+  opts?: { larkTransport?: LarkTransportConfig },
+) => Promise<CriticalScopeReadbackResult>;
+type ApplyHostedEnrollmentFn = (
+  request: HostedBotEnrollmentRequest,
+  local?: HostedEnrollmentLocalOptions,
+) => Promise<HostedBotEnrollmentResult>;
 type RunBotsMutation = <T>(mutation: () => T | Promise<T>) => Promise<T>;
 
 const MANAGED_VERIFIED_EVENT_COUNT = BOT_BASELINE_APP_EVENTS.length + BOT_BASELINE_CALLBACKS.length;
@@ -454,6 +491,8 @@ export interface BotOnboardingManagerOptions {
   permissionRecoveryStorePath?: string;
   /** 显式网页创建和受管 onboarding 使用。 */
   createApp?: CreateAppFn;
+  readExistingApp?: ReadExistingAppFn;
+  listExistingApps?: ListExistingAppsFn;
   inspectSession?: InspectSessionFn;
   /** 官方注册接口。 */
   registerApp?: RegisterAppFn;
@@ -492,6 +531,10 @@ export interface BotOnboardingManagerOptions {
    * durable config coordinator. Tests and non-primary callers may omit it.
    */
   runBotsMutation?: RunBotsMutation;
+  /** Platform onboard + local apply, with an owner-bearing createBot kept off the public request. */
+  applyHostedEnrollment?: ApplyHostedEnrollmentFn;
+  /** Create a short-lived platform SSO claim. No Secret is sent to the platform. */
+  createHostedHandoff?: (appId: string) => Promise<HostedMachineClaim>;
   /** Test seam ONLY: where the manual scope import file is written. Production uses `~/.botmux`. */
   scopeImportDir?: string;
 }
@@ -573,12 +616,19 @@ export class BotOnboardingManager {
   private readonly jobs = new Map<string, BotOnboardingSnapshot>();
   private readonly cancelledJobs = new Set<string>();
   private readonly committedJobs = new Set<string>();
+  // Refcount of platform apply calls still unresolved per onboarding job.
+  // A status poll must not finalize the job (and delete the owner draft) while
+  // an apply is between commit and lifecycle settlement; a later start failure
+  // rolls the row back and the draft must survive for retry.
+  private readonly hostedApplyInFlight = new Map<string, number>();
   private readonly jobAbortControllers = new Map<string, AbortController>();
   // needs_owner 状态下「待落盘」的 bot 配置（含 secret）——故意不写进 bots.json,
   // 避免在 owner 确认前就有一个空 allowlist 的可启动 bot 留在磁盘上（重启即 fail-open）。
   // 也不放进 jobs 快照（那个会序列化给前端、会泄漏 secret）。owner 校验通过后才 append。
   private readonly pendingBots = new Map<string, Record<string, any>>();
   private readonly createApp: CreateAppFn;
+  private readonly readExistingApp: ReadExistingAppFn;
+  private readonly listApps: ListExistingAppsFn;
   private readonly inspectSession: InspectSessionFn;
   private readonly registerApp: RegisterAppFn;
   private readonly validateCredentials: ValidateCredentialsFn;
@@ -596,12 +646,16 @@ export class BotOnboardingManager {
   private readonly stopBotLive?: (appId: string) => Promise<{ ok: boolean; message?: string }>;
   private readonly permissionRecoveryStorePath: string;
   private readonly runBotsMutation: RunBotsMutation;
+  private readonly applyHostedEnrollmentFn?: ApplyHostedEnrollmentFn;
+  private readonly createHostedHandoff?: (appId: string) => Promise<HostedMachineClaim>;
   private readonly scopePropagationFlights = new Map<string, Promise<CompleteScopePropagationResult>>();
   private activationStartupReconciliation: Promise<void> = Promise.resolve();
   private permissionRecoveryStateError?: string;
 
   constructor(private readonly opts: BotOnboardingManagerOptions) {
     this.createApp = opts.createApp ?? createFeishuOpenPlatformApp;
+    this.readExistingApp = opts.readExistingApp ?? readFeishuOpenPlatformAppCredential;
+    this.listApps = opts.listExistingApps ?? (() => listFeishuOpenPlatformApps());
     this.inspectSession = opts.inspectSession ?? (() => inspectCachedFeishuOpenPlatformSession());
     this.registerApp = opts.registerApp ?? tryRegisterApp;
     this.validateCredentials = opts.validateCredentials ?? validateCredentials;
@@ -632,6 +686,8 @@ export class BotOnboardingManager {
     this.stopBotLive = opts.stopBotLive;
     this.permissionRecoveryStorePath = opts.permissionRecoveryStorePath ?? `${opts.botsJsonPath}.permission-recoveries.json`;
     this.runBotsMutation = opts.runBotsMutation ?? (async mutation => mutation());
+    this.applyHostedEnrollmentFn = opts.applyHostedEnrollment;
+    this.createHostedHandoff = opts.createHostedHandoff;
     this.restorePendingJobs();
     this.restorePermissionRecoveryJobs();
     this.requireDurableManagedInitialJobs();
@@ -661,13 +717,24 @@ export class BotOnboardingManager {
     for (const record of parsed.jobs) {
       const snapshot = record?.snapshot;
       const bot = record?.bot;
-      if (!snapshot || snapshot.status !== 'needs_owner' || typeof snapshot.id !== 'string') continue;
+      if (!snapshot || !['needs_owner', 'needs_hosted_enrollment'].includes(snapshot.status) || typeof snapshot.id !== 'string') continue;
       if (!bot || typeof bot.larkAppId !== 'string' || typeof bot.larkAppSecret !== 'string') continue;
       if (snapshot.appId && snapshot.appId !== bot.larkAppId) continue;
 
       const existingIndex = persistedBots.findIndex((entry: any) => entry?.larkAppId === bot.larkAppId);
       if (existingIndex >= 0) {
-        this.jobs.set(snapshot.id, { ...snapshot, status: 'completed', addedBotIndex: existingIndex, updatedAt: this.now() });
+        const existing = persistedBots[existingIndex];
+        this.jobs.set(snapshot.id, {
+          ...snapshot,
+          status: 'completed',
+          ...(existing.activationPending === true ? { activationPending: true } : {}),
+          ...(existing.larkTransport?.mode === 'hosted' ? {
+            transportMode: 'hosted' as const,
+            hostedBotId: existing.larkTransport.hostedBotId,
+          } : {}),
+          addedBotIndex: existingIndex,
+          updatedAt: this.now(),
+        });
         continue;
       }
       this.jobs.set(snapshot.id, { ...snapshot });
@@ -682,7 +749,9 @@ export class BotOnboardingManager {
     const jobs: PersistedPendingOnboardingJob[] = [];
     for (const [id, bot] of this.pendingBots) {
       const snapshot = this.jobs.get(id);
-      if (snapshot?.status === 'needs_owner') jobs.push({ snapshot: { ...snapshot }, bot: { ...bot } });
+      if (snapshot && ['needs_owner', 'needs_hosted_enrollment'].includes(snapshot.status)) {
+        jobs.push({ snapshot: { ...snapshot }, bot: { ...bot } });
+      }
     }
     if (jobs.length === 0) {
       try {
@@ -1075,6 +1144,7 @@ export class BotOnboardingManager {
     appId: string,
     appSecret: string,
     brand: 'feishu' | 'lark',
+    larkTransport?: LarkTransportConfig,
   ): Promise<{ ready: boolean; readback: CriticalScopeReadbackResult }> {
     let consecutiveComplete = 0;
     let readback: CriticalScopeReadbackResult = {
@@ -1084,7 +1154,7 @@ export class BotOnboardingManager {
     };
     for (let attempt = 1; attempt <= this.criticalScopeMaxAttempts; attempt += 1) {
       try {
-        readback = await this.verifyCriticalScopes(appId, appSecret, brand);
+        readback = await this.verifyCriticalScopes(appId, appSecret, brand, { larkTransport });
       } catch (err) {
         readback = {
           ok: false,
@@ -1606,8 +1676,9 @@ export class BotOnboardingManager {
       }
       const appId = typeof bot.larkAppId === 'string' ? bot.larkAppId.trim() : '';
       const appSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
-      if (!appId || !appSecret || !Array.isArray(bot.allowedUsers) || !hasOwnerEntry(bot.allowedUsers)) return [];
-      return [{ appId, appSecret, brand: bot.brand === 'lark' ? 'lark' as const : 'feishu' as const, index }];
+      const larkTransport = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport as LarkTransportConfig : undefined;
+      if (!appId || (!appSecret && !larkTransport) || !Array.isArray(bot.allowedUsers) || !hasOwnerEntry(bot.allowedUsers)) return [];
+      return [{ appId, appSecret, brand: bot.brand === 'lark' ? 'lark' as const : 'feishu' as const, index, larkTransport }];
     });
     if (candidates.length === 0) return { ok: false, error: 'permission_recovery_target_missing' };
     if (candidates.length !== 1) return { ok: false, error: 'permission_recovery_target_ambiguous' };
@@ -1666,6 +1737,7 @@ export class BotOnboardingManager {
       target.brand,
       target.index,
       input.requireCriticalScopesBeforeActivation === true,
+      target.larkTransport,
     ).catch(err => {
       this.patch(id, {
         status: 'failed',
@@ -1772,17 +1844,17 @@ export class BotOnboardingManager {
         || bot.cliId !== 'traex'
         || bot.defaultWorkingDir !== input.workingDir
         || bot.larkAppId !== input.expectedAppId
-        || typeof bot.larkAppSecret !== 'string'
-        || !bot.larkAppSecret
         || !Array.isArray(bot.allowedUsers)
         || !hasOwnerEntry(bot.allowedUsers)
-      ) {
-        return [];
-      }
+      ) return [];
+      const hosted = bot.larkTransport?.mode === 'hosted';
+      const appSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
+      if (!hosted && !appSecret) return [];
       return [{
         index,
-        appSecret: bot.larkAppSecret,
+        appSecret,
         brand: bot.brand === 'lark' ? 'lark' as const : 'feishu' as const,
+        larkTransport: hosted ? bot.larkTransport as LarkTransportConfig : undefined,
       }];
     });
     if (candidates.length === 0) {
@@ -1797,6 +1869,7 @@ export class BotOnboardingManager {
       input.expectedAppId,
       target.appSecret,
       target.brand,
+      target.larkTransport,
     );
     if (!stable.ready) {
       return { ok: false, error: 'permission_recovery_scopes_pending' };
@@ -1844,7 +1917,21 @@ export class BotOnboardingManager {
   }
 
   get(id: string): BotOnboardingSnapshot | undefined {
-    const job = this.jobs.get(id);
+    let job = this.jobs.get(id);
+    // While an apply is unresolved (commit → stop/start), a hosted row is not
+    // yet the final state: lifecycle failure rolls the row back. Finalizing
+    // here would delete the owner draft before the rollback, bricking retry.
+    const applyInFlight = (this.hostedApplyInFlight.get(id) ?? 0) > 0;
+    if (!applyInFlight
+      && job?.status === 'needs_hosted_enrollment' && job.error !== 'rollback_failed' && job.appId) {
+      const appId = job.appId;
+      const hosted = readBotsJsonOrEmpty(this.opts.botsJsonPath)
+        .find(entry => entry?.larkAppId === appId && entry.larkTransport?.mode === 'hosted');
+      if (hosted) {
+        this.completeHostedJob(id, hosted.larkTransport.hostedBotId);
+        job = this.jobs.get(id);
+      }
+    }
     return job ? { ...job } : undefined;
   }
 
@@ -1857,6 +1944,10 @@ export class BotOnboardingManager {
     return inspected.ok
       ? { status: 'ready', source: inspected.source, identity: inspected.identity }
       : { status: 'scan_required', reason: inspected.reason };
+  }
+
+  listExistingApps(): Promise<FeishuOpenPlatformAppListResult> {
+    return this.listApps();
   }
 
   private patch(id: string, patch: Partial<BotOnboardingSnapshot>): void {
@@ -2167,8 +2258,12 @@ export class BotOnboardingManager {
         )
       : resolveSetupAppName(input.appName, configuredBots.length);
     const registrationMode = input.registrationMode ?? 'web';
+    const appSource = registrationMode === 'web' && input.appSource === 'existing' ? 'existing' : 'create';
+    const accessMode = input.accessMode ?? 'auto';
     this.patch(id, {
       registrationMode,
+      appSource,
+      accessMode,
       ...(input.requireCriticalScopesBeforeActivation
         ? { criticalScopeActivationRequired: true }
         : {}),
@@ -2185,36 +2280,40 @@ export class BotOnboardingManager {
     let initialApprovalDeferredScopes: DeferredApprovalScope[] | undefined;
     let initialApprovalDisabledRefreshToken = false;
     let initialApprovalApprovers: string[] | undefined;
+    let keylessTspRequired = false;
     const autoAvoidApproval = input.autoAvoidApproval !== false;
     const registration = registrationMode === 'sdk' ? createRegistrationOptions(appName) : undefined;
     if (registrationMode !== 'web') {
       result = await this.registerWithSdk(id, registration, signal);
     } else {
-      const created = await this.createApp({
-        name: appName,
+      const sessionCallbacks = {
         ...(input.sessionMode === 'reuse'
           ? { disableQrLogin: true, expectedIdentity: input.expectedIdentity }
           : { forceQrLogin: true }),
         disableBytedcliFallback: true,
         autoAvoidApproval,
         ...(signal ? { signal } : {}),
-        onQrCode: info => {
+        onQrCode: (info: { qrText: string; qrPayload: string }) => {
           if (this.isCancelled(id)) return;
           this.patch(id, {
-            status: 'waiting_for_scan',
+            status: 'waiting_for_scan' as const,
             qrUrl: undefined,
             qrDataUrl: this.renderQrDataUrl(info.qrPayload),
             expireAt: this.now() + 120_000,
           });
         },
-        onStatus: message => {
+        onStatus: (message: string) => {
           if (this.isCancelled(id)) return;
           this.patch(id, { message });
         },
-      });
+      };
+      const created = appSource === 'existing'
+        ? await this.readExistingApp({ appId: input.existingAppId!, ...sessionCallbacks })
+        : await this.createApp({ name: appName, ...sessionCallbacks });
       if (this.isCancelled(id)) return;
       if (created.ok) {
         result = created;
+        keylessTspRequired = created.keylessTspRequired === true;
         sessionEmail = created.sessionIdentity?.email?.trim() || undefined;
         if (created.approvalDeferredScopes?.length) {
           initialApprovalDeferredScopes = created.approvalDeferredScopes;
@@ -2245,7 +2344,9 @@ export class BotOnboardingManager {
               ? { approvalInitialApprovers: created.approvalCompatibility.initialHumanApprovers }
               : {}),
           },
-          message: `${created.message}；应用已经创建。为避免重复创建，本任务不会重试创建。可在开放平台读取 App Secret 后运行 botmux setup add --app-id ${created.appId} --app-secret <APP_SECRET> --allowed-users <OWNER_EMAIL> --open-platform-auto 继续。`,
+          message: appSource === 'existing'
+            ? `${created.message}；已有应用 ${created.appId} 的进度已保留，可重试同一应用，不会创建第二个应用。`
+            : `${created.message}；应用已经创建。为避免重复创建，本任务不会重试创建。可在开放平台读取 App Secret 后运行 botmux setup add --app-id ${created.appId} --app-secret <APP_SECRET> --allowed-users <OWNER_EMAIL> --open-platform-auto 继续。`,
         });
         return;
       } else {
@@ -2264,8 +2365,17 @@ export class BotOnboardingManager {
     }
     // brand (feishu / lark) 由扫码 tenant_brand 自动识别后落盘；daemon 链路
     // 全程从 BotConfig.brand 派生域名，feishu / lark 都能直接跑。
-    this.patch(id, { status: 'verifying', appId: result.appId, brand: result.brand, message: undefined, qrUrl: undefined, qrDataUrl: undefined });
-    const validation = await this.validateCredentials(result.appId, result.appSecret, result.brand);
+    this.patch(id, {
+      status: 'verifying', appId: result.appId, brand: result.brand,
+      keylessTspRequired: keylessTspRequired || undefined,
+      message: undefined, qrUrl: undefined, qrDataUrl: undefined,
+    });
+    const requiresHosted = keylessTspRequired || accessMode === 'hosted';
+    // Enforced keyless apps have no Secret to validate. Explicit hosted mode is
+    // validated through the proxy immediately after enrollment instead.
+    const validation = requiresHosted
+      ? { ok: true as const }
+      : await this.validateCredentials(result.appId, result.appSecret, result.brand);
     if (this.isCancelled(id)) return;
     if (!validation.ok) {
       this.patch(id, {
@@ -2342,6 +2452,7 @@ export class BotOnboardingManager {
       cliId,
       workingDir,
       registrationMode,
+      appJustCreated: appSource === 'create',
       registration: registration?.addons && { credentials: result, addons: registration.addons },
       requireVerifiedEvents: input.requireCriticalScopesBeforeActivation === true,
       excludeScopes: deferredScopesToBuckets(initialApprovalDeferredScopes),
@@ -2404,7 +2515,13 @@ export class BotOnboardingManager {
     // Native ou_ to persist as the resolve-independent fail-safe recipient —
     // only when the scanner path verifies it belongs to THIS app (below).
     let ownerOpenId: string | undefined;
-    if (result.userOpenId) {
+    if (requiresHosted && sessionEmail) {
+      // The Open Platform session was already authenticated and identity-checked.
+      // Keep the full email as owner; never copy an app-scoped ou_ from another app
+      // and do not call contact APIs with an empty Secret.
+      ownerEntry = sessionEmail;
+    }
+    if (!requiresHosted && result.userOpenId) {
       if (this.isCancelled(id)) return;
       // registerApp 返回的 open_id 来自扫码链路; 用新 app 自身凭证验证, 失败不
       // fallback 写入该 (常为跨 app 的) ou_——避免把其他 app 视角的 open_id 固化
@@ -2429,7 +2546,28 @@ export class BotOnboardingManager {
 
     if (this.isCancelled(id)) return;
     if (ownerEntry) {
-      const addedBotIndex = await this.persistBot(id, { ...bot, allowedUsers: [ownerEntry], ...(ownerOpenId ? { ownerOpenId } : {}) });
+      const ownedBot = { ...bot, allowedUsers: [ownerEntry], ...(ownerOpenId ? { ownerOpenId } : {}) };
+      if (requiresHosted) {
+        this.pendingBots.set(id, ownedBot);
+        this.finalizePermissions(id, result.appId, result.brand, undefined, auto, 'needs_hosted_enrollment');
+        if (keylessTspRequired && accessMode === 'direct') {
+          this.patch(id, {
+            error: 'keyless_tsp_requires_hosted',
+            message: '该应用已强制无密钥认证，不能选择本地直连；点击“重新检测并完成托管”将保留此 App ID 并改走中心化托管。',
+          });
+          this.savePendingJobs();
+          return;
+        }
+        this.patch(id, {
+          message: keylessTspRequired
+            ? '已识别为强制无密钥应用；owner、权限与 App ID 均已保留，请在中心化平台一步确认完成托管。'
+            : '已保留应用与权限进度，请在中心化平台确认托管接入。',
+        });
+        this.savePendingJobs();
+        await this.prepareHostedHandoff(id);
+        return;
+      }
+      const addedBotIndex = await this.persistBot(id, ownedBot);
       if (this.isCancelled(id)) return;
       if (!activationPending) {
         await this.runLiveStart(id, result.appId);
@@ -2442,6 +2580,183 @@ export class BotOnboardingManager {
       this.finalizePermissions(id, result.appId, result.brand, undefined, auto, 'needs_owner');
       this.savePendingJobs();
     }
+  }
+
+  private async prepareHostedHandoff(id: string): Promise<boolean> {
+    const job = this.jobs.get(id);
+    if (!job?.appId || job.status !== 'needs_hosted_enrollment'
+      || this.isCancelled(id) || !this.pendingBots.has(id)) return false;
+    try {
+      if (!this.createHostedHandoff) {
+        throw new HostedEnrollmentError(
+          'platform_not_bound',
+          '该飞书应用已启用无密钥（TSP）认证。请先执行 botmux bind <平台地址> 绑定中心化平台，再点击重试。',
+          403,
+        );
+      }
+      const claim = await this.createHostedHandoff(job.appId);
+      if (this.isCancelled(id) || this.jobs.get(id)?.status !== 'needs_hosted_enrollment'
+        || !this.pendingBots.has(id)) return false;
+      this.patch(id, {
+        status: 'needs_hosted_enrollment',
+        accessMode: 'hosted',
+        hostedHandoffUrl: claim.handoffUrl,
+        hostedClaimExpiresAt: claim.expiresAt,
+        error: undefined,
+        message: '托管确认链接已就绪；请在打开的开放平台页面用当前账号确认，完成后本机将自动接入。',
+      });
+      this.savePendingJobs();
+      return true;
+    } catch (error) {
+      if (this.isCancelled(id)) return false;
+      this.patch(id, {
+        status: 'needs_hosted_enrollment',
+        hostedHandoffUrl: undefined,
+        hostedClaimExpiresAt: undefined,
+        error: error instanceof HostedEnrollmentError ? error.code : 'hosted_enrollment_failed',
+        message: error instanceof HostedEnrollmentError
+          ? error.message
+          : '托管确认链接创建失败；App ID 与 owner 进度已保留，可安全重试',
+      });
+      this.savePendingJobs();
+      return false;
+    }
+  }
+
+  /** Re-probe the exact existing app, then hand off to platform SSO; never creates another app. */
+  async retryHostedEnrollment(id: string): Promise<{ ok: boolean; error?: string; message?: string }> {
+    const job = this.jobs.get(id);
+    const pending = this.pendingBots.get(id);
+    if (!job || !pending) return { ok: false, error: 'unknown_onboarding_job' };
+    if (job.status !== 'needs_hosted_enrollment') return { ok: false, error: 'not_awaiting_hosted_enrollment' };
+    if (this.isCancelled(id) || !job.appId) return { ok: false, error: 'onboarding_cancelled' };
+    const detected = await this.readExistingApp({
+      appId: job.appId,
+      disableQrLogin: true,
+      disableBytedcliFallback: true,
+    });
+    if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled' };
+    if (this.pendingBots.get(id) !== pending) return { ok: false, error: 'hosted_retry_superseded' };
+    if (this.jobs.get(id)?.status !== 'needs_hosted_enrollment') {
+      return { ok: false, error: 'hosted_retry_superseded' };
+    }
+    if (!detected.ok) {
+      const message = `${detected.message}；已保留 App ID ${job.appId}，不会重复创建应用。`;
+      this.patch(id, { error: detected.reason, message });
+      this.savePendingJobs();
+      return { ok: false, error: detected.reason, message };
+    }
+    this.pendingBots.set(id, { ...pending, larkAppSecret: detected.appSecret });
+    const message = detected.keylessTspRequired
+      ? '重新检测确认该应用仍强制无密钥；请在中心化平台一步确认完成托管。'
+      : '凭证检测完成；按当前选择继续通过中心化平台完成托管。';
+    this.patch(id, {
+      accessMode: 'hosted',
+      keylessTspRequired: detected.keylessTspRequired === true,
+      error: undefined,
+      message,
+    });
+    this.savePendingJobs();
+    const ready = await this.prepareHostedHandoff(id);
+    const current = this.jobs.get(id);
+    return ready
+      ? { ok: true, message: current?.message }
+      : { ok: false, error: current?.error, message: current?.message };
+  }
+
+  /** Platform-tunnel apply entry. The request never carries owner; only the private pending store supplies it. */
+  async applyHostedEnrollment(request: HostedBotEnrollmentRequest): Promise<HostedBotEnrollmentResult> {
+    const pendingMatches = [...this.pendingBots.entries()].filter(([id, bot]) => (
+      bot.larkAppId === request.appId && this.jobs.get(id)?.status === 'needs_hosted_enrollment'
+    ));
+    if (pendingMatches.length > 1) {
+      throw new HostedEnrollmentError('enrollment_conflict', '同一应用存在多个待托管任务', 409);
+    }
+    const pending = pendingMatches[0];
+    const existingHosted = readBotsJsonOrEmpty(this.opts.botsJsonPath)
+      .some(entry => entry?.larkAppId === request.appId && entry.larkTransport?.mode === 'hosted');
+    const jobId = pending?.[0];
+    if (jobId) this.beginHostedApply(jobId);
+    try {
+      if (!this.applyHostedEnrollmentFn) {
+        throw new HostedEnrollmentError('platform_not_bound', '本机托管接入尚未就绪', 503);
+      }
+      const result = await this.applyHostedEnrollmentFn(request, {
+        ...(existingHosted ? {} : pending ? { createBot: pending[1] } : {}),
+        beforeCommit: () => {
+          if (pending && this.isCancelled(pending[0])) throw new OnboardingCancelledError();
+        },
+        onCommitted: () => {
+          if (pending) this.committedJobs.add(pending[0]);
+        },
+      });
+      if (pending) this.completeHostedJob(pending[0], result.hostedBotId);
+      return result;
+    } catch (error) {
+      if (pending && !(error instanceof OnboardingCancelledError)) {
+        // A serialized concurrent apply (or a platform redelivery) may already
+        // have committed this app while this call lost or rolled back. Reconcile
+        // with the durable row before touching the shared job: a loser must not
+        // delete the winner's commit marker or reopen a completed job.
+        const rowStillHosted = readBotsJsonOrEmpty(this.opts.botsJsonPath)
+          .some(entry => entry?.larkAppId === request.appId && entry.larkTransport?.mode === 'hosted');
+        if (rowStillHosted) {
+          this.committedJobs.add(pending[0]);
+        } else {
+          // This apply's commit was rolled back or never landed. Re-arm the
+          // private owner draft so the job stays retryable instead of becoming
+          // an orphan that returns unknown_onboarding_job after a restart.
+          this.committedJobs.delete(pending[0]);
+          this.pendingBots.set(pending[0], pending[1]);
+          this.patch(pending[0], {
+            status: 'needs_hosted_enrollment',
+            error: error instanceof HostedEnrollmentError ? error.code : 'hosted_enrollment_failed',
+            message: error instanceof HostedEnrollmentError
+              ? error.message
+              : '托管接入失败；已保留 App ID，可重试且不会重复创建应用',
+          });
+          this.savePendingJobs();
+        }
+      }
+      throw error;
+    } finally {
+      if (jobId) this.endHostedApply(jobId);
+    }
+  }
+
+  private beginHostedApply(id: string): void {
+    this.hostedApplyInFlight.set(id, (this.hostedApplyInFlight.get(id) ?? 0) + 1);
+  }
+
+  private endHostedApply(id: string): void {
+    const next = (this.hostedApplyInFlight.get(id) ?? 1) - 1;
+    if (next <= 0) this.hostedApplyInFlight.delete(id);
+    else this.hostedApplyInFlight.set(id, next);
+  }
+
+  private completeHostedJob(id: string, hostedBotId: string): void {
+    const configured = readBotsJsonOrEmpty(this.opts.botsJsonPath);
+    const addedBotIndex = configured.findIndex(entry => entry?.larkAppId === this.jobs.get(id)?.appId);
+    if (addedBotIndex < 0) throw new Error('hosted enrollment committed row is missing');
+    const persisted = configured[addedBotIndex];
+    this.pendingBots.delete(id);
+    this.committedJobs.add(id);
+    this.patch(id, {
+      status: 'completed',
+      accessMode: 'hosted',
+      transportMode: 'hosted',
+      hostedBotId,
+      hostedHandoffUrl: undefined,
+      hostedClaimExpiresAt: undefined,
+      addedBotIndex,
+      activationPending: persisted.activationPending === true,
+      liveStarted: persisted.activationPending === true ? false : true,
+      liveStartMessage: '已通过中心化平台托管并启动',
+      error: undefined,
+      message: persisted.activationPending === true ? '托管接入完成，等待关键权限稳定回读' : undefined,
+    });
+    this.savePendingJobs();
+    this.requireDurableManagedInitialJobs();
   }
 
   private async registerWithSdk(id: string, options?: RegisterAppOptions, signal?: AbortSignal): Promise<RegisterAppResult> {
@@ -2636,6 +2951,14 @@ export class BotOnboardingManager {
       return { ok: false, error: 'no_owner', message: '至少需要一个完整邮箱、手机号（大陆 11 位 / 海外带 + 国家码）、union_id(on_) 或 open_id(ou_) 作为 owner。' };
     }
 
+    if (job.keylessTspRequired && entries.some(entry => /^ou_/.test(entry))) {
+      return {
+        ok: false,
+        error: 'cross_app_open_id_unverifiable',
+        message: '无密钥应用尚未取得托管凭证，不能验证其它应用视角的 open_id(ou_)；请改用当前已验证账号的完整邮箱、手机号或 union_id(on_)。',
+      };
+    }
+
     const appId = typeof pending.larkAppId === 'string' ? pending.larkAppId : '';
     const appSecret = typeof pending.larkAppSecret === 'string' ? pending.larkAppSecret : '';
     const brand: Brand = job.brand ?? 'feishu';
@@ -2658,6 +2981,20 @@ export class BotOnboardingManager {
         error: 'unusable_owner',
         message: `以下身份在当前应用里无法解析（可能是其他应用的 open_id，或邮箱/手机号不在本企业）：${unusable.join(', ')}。请改用本企业邮箱、手机号或 union_id(on_)。`,
       };
+    }
+
+    if (job.keylessTspRequired || job.accessMode === 'hosted') {
+      // Owner is now confirmed, but the bot still stays out of bots.json until
+      // the platform's signed apply supplies hosted credentials.
+      this.pendingBots.set(id, { ...pending, allowedUsers: entries });
+      this.patch(id, {
+        status: 'needs_hosted_enrollment',
+        error: undefined,
+        message: 'owner 已确认；请在中心化平台一步确认完成托管，App ID 与权限进度均已保留。',
+      });
+      this.savePendingJobs();
+      await this.prepareHostedHandoff(id);
+      return { ok: true };
     }
 
     // 校验通过才落盘：此刻 bot 第一次进入 bots.json, 且带着非空 allowedUsers。
@@ -2698,6 +3035,7 @@ export class BotOnboardingManager {
       cliId: string;
       workingDir: string;
       registrationMode: 'sdk' | 'web' | 'compat';
+      appJustCreated: boolean;
       registration?: { credentials: Extract<RegisterAppResult, { ok: true }>; addons: NonNullable<RegisterAppOptions['addons']> };
       requireVerifiedEvents: boolean;
       excludeScopes?: ApprovalDeferredScopeBuckets;
@@ -2779,7 +3117,7 @@ export class BotOnboardingManager {
         // 这条链路只在 run() 的建应用流程里被调到（应用几分钟前刚由本任务创建），
         // 所以允许 redirect 白名单在读失败时覆盖写；存量 bot 的权限恢复走
         // runPermissionRecovery，那边不传。
-        appJustCreated: true,
+        appJustCreated: meta.appJustCreated,
         ...(meta.excludeScopes ? { excludeScopes: meta.excludeScopes } : {}),
         ...(meta.autoAvoidApproval !== undefined ? { autoAvoidApproval: meta.autoAvoidApproval } : {}),
         ...(meta.signal ? { signal: meta.signal } : {}),
@@ -2803,6 +3141,7 @@ export class BotOnboardingManager {
     brand: 'feishu' | 'lark',
     addedBotIndex: number,
     requireCriticalScopesBeforeActivation: boolean,
+    larkTransport?: LarkTransportConfig,
   ): Promise<void> {
     if (requireCriticalScopesBeforeActivation) {
       await this.holdRecoveryActivation(id, appId, addedBotIndex);
@@ -2862,6 +3201,7 @@ export class BotOnboardingManager {
       appId,
       appSecret,
       brand,
+      larkTransport,
     );
     const scopeReadback = stableScopeReadback.readback;
     if (!stableScopeReadback.ready) {
@@ -2965,7 +3305,7 @@ export class BotOnboardingManager {
     brand: 'feishu' | 'lark',
     addedBotIndex: number | undefined,
     auto: OpenPlatformAutomationResult,
-    status: 'completed' | 'needs_owner' | 'failed',
+    status: 'completed' | 'needs_owner' | 'needs_hosted_enrollment' | 'failed',
     error?: string,
   ): void {
     if (this.cancelledJobs.has(id)) return;

@@ -2883,7 +2883,12 @@ export type CreateFeishuOpenPlatformAppResult =
   | {
       ok: true;
       appId: string;
+      /** Empty only when the Open Platform explicitly reports enforced keyless TSP. */
       appSecret: string;
+      /** Optional on legacy secret results to keep their wire shape unchanged. */
+      authMode?: 'keyless_tsp';
+      keylessTspRequired?: true;
+      keylessTspReason?: string;
       brand: 'feishu';
       sessionFile: string;
       sessionSource: FeishuWebSessionSource;
@@ -3117,6 +3122,9 @@ export async function createOpenPlatformAppWithClient(
 ): Promise<{
   appId: string;
   appSecret: string;
+  authMode?: 'keyless_tsp';
+  keylessTspRequired?: true;
+  keylessTspReason?: string;
   approvalDeferredScopes?: DeferredApprovalScope[];
   approvalDisabledRefreshToken?: boolean;
   approvalCompatibility?: ApprovalCompatibilityOutcome;
@@ -3302,13 +3310,18 @@ export async function createOpenPlatformAppWithClient(
 
     await client.postJson(`/developers/v1/publish/commit/${appId}/${enableVersionId}`, { clientId: appId });
 
-    // 读 Secret 是纯只读 POST(getAppSecret 同款,不触碰 reset),幂等可重试:
-    // 应用已建成、已发布,唯独最后一步读 Secret 撞网络抖动而失败最可惜——
-    // 重试让它自愈,而不是把整条链路判死。
-    const appSecret = await fetchOpenPlatformAppSecret(client, appId!, { idempotentRetry: true });
+    // 读 Secret 是纯只读 POST(getAppSecret 同款,不触碰 reset),幂等可重试。
+    // code=0 但没有 secret 是强制无密钥（TSP-only）应用的正常凭证形态，不再把
+    // 已创建、已发布的应用误判为失败；网络/鉴权错误仍原样抛出。
+    const credential = await probeOpenPlatformAppCredential(client, appId!, { idempotentRetry: true });
     return {
       appId,
-      appSecret,
+      appSecret: credential.kind === 'secret' ? credential.appSecret : '',
+      ...(credential.kind === 'keyless_tsp_enforced' ? {
+        authMode: 'keyless_tsp' as const,
+        keylessTspRequired: true as const,
+        keylessTspReason: credential.reason,
+      } : {}),
       ...(approvalDeferredScopes?.length ? { approvalDeferredScopes } : {}),
       ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
       ...(approvalCompatibility ? { approvalCompatibility } : {}),
@@ -3537,6 +3550,104 @@ export async function createFeishuOpenPlatformApp(
   }
 }
 
+export interface ReadFeishuOpenPlatformAppCredentialOptions extends FeishuWebSessionOptions {
+  appId: string;
+  expectedIdentity?: Pick<FeishuWebSessionIdentity, 'userId' | 'tenantId'>;
+}
+
+/** Resolve an EXISTING app through the current Web session; never creates or resets anything. */
+export async function readFeishuOpenPlatformAppCredential(
+  options: ReadFeishuOpenPlatformAppCredentialOptions,
+): Promise<CreateFeishuOpenPlatformAppResult> {
+  const prepared = await prepareFeishuWebSession(options);
+  if (!prepared.ok) {
+    return { ok: false, reason: prepared.reason, message: prepared.message,
+      appId: options.appId, sessionFile: prepared.sessionFile };
+  }
+  const clientResult = await createOpenPlatformApiClient(prepared.cookies, {
+    fetchImpl: options.fetchImpl, signal: options.signal,
+  });
+  if (!clientResult.ok) {
+    return { ok: false, reason: clientResult.reason, message: clientResult.message,
+      appId: options.appId, sessionFile: prepared.sessionFile };
+  }
+  if (!clientResult.identity) {
+    return { ok: false, reason: 'identity_unavailable', message: '开放平台没有返回当前账号与企业信息',
+      appId: options.appId, sessionFile: prepared.sessionFile };
+  }
+  if (options.expectedIdentity
+    && (clientResult.identity.userId !== options.expectedIdentity.userId
+      || clientResult.identity.tenantId !== options.expectedIdentity.tenantId)) {
+    return { ok: false, reason: 'session_changed', message: '当前开放平台登录账号或企业已变化，请重新确认',
+      appId: options.appId, sessionFile: prepared.sessionFile };
+  }
+  try {
+    const credential = await probeOpenPlatformAppCredential(clientResult.client, options.appId, { idempotentRetry: true });
+    return {
+      ok: true,
+      appId: options.appId,
+      appSecret: credential.kind === 'secret' ? credential.appSecret : '',
+      ...(credential.kind === 'keyless_tsp_enforced' ? {
+        authMode: 'keyless_tsp' as const,
+        keylessTspRequired: true as const,
+        keylessTspReason: credential.reason,
+      } : {}),
+      brand: 'feishu',
+      sessionFile: prepared.sessionFile,
+      sessionSource: prepared.source,
+      sessionIdentity: clientResult.identity,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: openPlatformWebSessionExpired(error) ? 'invalid_session' : 'api_error',
+      message: safeErrorMessage(error),
+      appId: options.appId,
+      sessionFile: prepared.sessionFile,
+    };
+  }
+}
+
+export type FeishuOpenPlatformAppListResult =
+  | { ok: true; apps: OpenPlatformAppSummary[]; identity: FeishuWebSessionIdentity; sessionFile: string }
+  | { ok: false; reason: string; message: string; sessionFile?: string };
+
+/** Cached-session-only list for Dashboard's existing-app picker. */
+export async function listFeishuOpenPlatformApps(
+  options: Pick<FeishuWebSessionOptions, 'sessionFilePath' | 'fetchImpl' | 'signal'> = {},
+): Promise<FeishuOpenPlatformAppListResult> {
+  const prepared = await prepareFeishuWebSession({
+    ...options, disableQrLogin: true, disableBytedcliFallback: true,
+  });
+  if (!prepared.ok) return { ok: false, reason: prepared.reason, message: prepared.message, sessionFile: prepared.sessionFile };
+  const clientResult = await createOpenPlatformApiClient(prepared.cookies, {
+    fetchImpl: options.fetchImpl, signal: options.signal,
+  });
+  if (!clientResult.ok || !clientResult.identity) {
+    return {
+      ok: false,
+      reason: clientResult.ok ? 'identity_unavailable' : clientResult.reason,
+      message: clientResult.ok ? '开放平台没有返回当前账号与企业信息' : clientResult.message,
+      sessionFile: prepared.sessionFile,
+    };
+  }
+  try {
+    return {
+      ok: true,
+      apps: await listOpenPlatformApps(clientResult.client),
+      identity: clientResult.identity,
+      sessionFile: prepared.sessionFile,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: openPlatformWebSessionExpired(error) ? 'invalid_session' : 'api_error',
+      message: safeErrorMessage(error),
+      sessionFile: prepared.sessionFile,
+    };
+  }
+}
+
 /**
  * 列出当前登录人可见的自建应用（console `getAppList` 同款：
  * POST /developers/v1/app/list，body {Count, Cursor, QueryFilter}，响应
@@ -3575,25 +3686,97 @@ export async function listOpenPlatformApps(
   return out;
 }
 
+export type OpenPlatformCredentialProbeResult =
+  | { kind: 'secret'; appSecret: string }
+  | { kind: 'keyless_tsp_enforced'; reason: string };
+
+/** A successful credential response whose app is explicitly TSP-only. */
+export class OpenPlatformKeylessCredentialError extends Error {
+  constructor(readonly reason: string) {
+    super(`该飞书应用已启用无密钥（TSP）认证，无法读取 App Secret：${reason}`);
+    this.name = 'OpenPlatformKeylessCredentialError';
+  }
+}
+
+function explicitKeylessReason(payload: unknown): string | undefined {
+  const root = asRecord(payload);
+  const data = asRecord(root.data);
+  const flagKeys = [
+    'keylessAuthEnabled', 'keylessAuthEnforced', 'keylessTspEnforced',
+    'tspOnly', 'appSecretDisabled', 'secretDisabled',
+  ];
+  for (const record of [root, data]) {
+    for (const key of flagKeys) {
+      if (record[key] === true || record[key] === 1 || record[key] === 'true') {
+        return `开放平台字段 ${key} 明确表示已强制无密钥认证`;
+      }
+    }
+    for (const key of ['credentialStatus', 'secretStatus', 'authMode', 'authenticationMode']) {
+      const value = record[key];
+      if (typeof value === 'string'
+        && /(?:keyless|tsp[ _-]?only|app[ _-]?secret[ _-]?disabled|无密钥|secret.{0,8}禁用)/i.test(value)) {
+        return `开放平台凭证状态字段 ${key} 明确表示无密钥认证`;
+      }
+    }
+  }
+  // A non-zero business error is keyless only when the platform says so in its
+  // own structured fields or an unmistakable status message. Network errors and
+  // every HTTP 401 are always rethrown, even if an error message mentions TSP.
+  const message = [root.msg, root.message, data.msg, data.message]
+    .find((value): value is string => typeof value === 'string');
+  if (message && /(?:已启用无密钥认证|无需携带\s*App\s*Secret|App\s*Secret\s*已禁用|keyless\s+authentication\s+(?:is\s+)?enabled|app\s+secret\s+is\s+disabled|tsp[ _-]?only)/i.test(message)) {
+    return '开放平台明确表示已启用无密钥认证或禁用 App Secret';
+  }
+  return undefined;
+}
+
 /**
- * 读取指定应用的 App Secret（console `getAppSecret` 同款：
- * POST /developers/v1/secret/:clientId，响应含 secret 字段）。
+ * Probe the console's read-only credential endpoint without conflating a
+ * missing secret with a transport/authentication failure. `code=0` plus no
+ * secret is the observed TSP-only success contract; explicit keyless fields or
+ * business errors are also accepted. Every other failure remains an exception.
+ */
+export async function probeOpenPlatformAppCredential(
+  client: OpenPlatformApiClient,
+  clientId: string,
+  opts: { idempotentRetry?: boolean } = {},
+): Promise<OpenPlatformCredentialProbeResult> {
+  let payload: unknown;
+  try {
+    payload = opts.idempotentRetry
+      ? await client.postJsonIdempotent(`/developers/v1/secret/${clientId}`, {})
+      : await client.postJson(`/developers/v1/secret/${clientId}`, {});
+  } catch (error) {
+    if (error instanceof OpenPlatformApiError && error.status !== 401) {
+      const reason = explicitKeylessReason(error.payload);
+      if (reason) return { kind: 'keyless_tsp_enforced', reason };
+    }
+    throw error;
+  }
+  const record = asRecord(payload);
+  const secret = pickString(asRecord(record.data), ['secret']) ?? pickString(record, ['secret']);
+  if (secret) return { kind: 'secret', appSecret: secret };
+  const explicitReason = explicitKeylessReason(payload);
+  if (explicitReason) return { kind: 'keyless_tsp_enforced', reason: explicitReason };
+  if (record.code === 0) {
+    return { kind: 'keyless_tsp_enforced', reason: '开放平台凭证接口业务成功但未返回 App Secret' };
+  }
+  throw new Error('开放平台没有返回 secret 字段，且未明确确认无密钥认证状态');
+}
+
+/**
+ * 读取指定应用的 App Secret（console `getAppSecret` 同款）：
  * 只读接口——绝不触碰 /v1/secret/reset/*（会轮换 secret、打断在跑的 bot）。
+ * 强制无密钥应用抛出结构化错误，供 Dashboard 切换托管而不是报通用建 Bot 失败。
  */
 export async function fetchOpenPlatformAppSecret(
   client: OpenPlatformApiClient,
   clientId: string,
   opts: { idempotentRetry?: boolean } = {},
 ): Promise<string> {
-  // 纯只读 POST（不触碰 reset）⟹ 语义幂等。建应用链路显式开启重试：应用已建成
-  // 已发布，唯独最后一步读 Secret 撞网络抖动最可惜。预算只在 fetchRaw 一层。
-  const payload = opts.idempotentRetry
-    ? await client.postJsonIdempotent(`/developers/v1/secret/${clientId}`, {})
-    : await client.postJson(`/developers/v1/secret/${clientId}`, {});
-  const record = asRecord(payload);
-  const secret = pickString(asRecord(record.data), ['secret']) ?? pickString(record, ['secret']);
-  if (!secret) throw new Error('开放平台没有返回 secret 字段');
-  return secret;
+  const result = await probeOpenPlatformAppCredential(client, clientId, opts);
+  if (result.kind === 'keyless_tsp_enforced') throw new OpenPlatformKeylessCredentialError(result.reason);
+  return result.appSecret;
 }
 
 async function validateFeishuWebSession(cookies: StoredCookie[], fetcher: typeof fetch): Promise<boolean> {

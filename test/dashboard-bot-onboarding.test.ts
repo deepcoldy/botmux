@@ -7,6 +7,11 @@ import { logger } from '../src/utils/logger.js';
 import type { RegisterAppOptions, RegisterAppResult } from '../src/setup/register-app.js';
 import type { OpenPlatformAutomationResult } from '../src/setup/open-platform-automation.js';
 import {
+  HostedEnrollmentService,
+  HostedEnrollmentError,
+  type HostedBotEnrollmentRequest,
+} from '../src/im/lark/hosted/hosted-enrollment.js';
+import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
 } from '../src/services/durable-config-mutation.js';
@@ -61,6 +66,28 @@ const autoOk = (): OpenPlatformAutomationResult => ({
   redirectConfigured: true,
   versionId: 'v1',
 });
+
+const keylessWebResult = (appId: string) => ({
+  ok: true as const,
+  appId,
+  appSecret: '',
+  authMode: 'keyless_tsp' as const,
+  keylessTspRequired: true as const,
+  brand: 'feishu' as const,
+  sessionFile: '/tmp/feishu-session.json',
+  sessionSource: 'botmux_cache' as const,
+  sessionIdentity: {
+    userId: 'u_1', userName: 'Creator', email: 'creator@corp.com', tenantId: 't_1', tenantName: 'Example',
+  },
+});
+
+function hostedRequest(appId: string): HostedBotEnrollmentRequest {
+  return {
+    platformUrl: 'https://platform.example.com', hostedBotId: 'hb_dashboard', appId,
+    brand: 'feishu', enrollmentCode: 'hbe_dashboard', generation: 1, incarnation: 1,
+    mode: 'ws', authMode: 'client_assertion',
+  };
+}
 
 const immediateCriticalScopePolling = {
   criticalScopePollIntervalMs: 0,
@@ -293,6 +320,414 @@ describe('BotOnboardingManager', () => {
     const bots = JSON.parse(readFileSync(join(dir, 'bots.json'), 'utf-8'));
     expect(bots[0]).toMatchObject({ larkAppId: 'cli_web_owner', allowedUsers: ['on_creator'] });
     expect(bots[0]).not.toHaveProperty('disableStreamingCard');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('moves an enforced-keyless new app through platform handoff and signed apply without Secret validation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-tsp-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const createApp = vi.fn(async () => keylessWebResult('cli_tspcreated'));
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    const createHostedHandoff = vi.fn(async () => ({
+      handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_test&source=dashboard',
+      expiresAt: '2026-12-11T13:00:00Z',
+    }));
+    const startBot = vi.fn(async () => ({ ok: true }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'machine_dashboard', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-dashboard' }),
+      isRunning: () => false,
+      stopBot: vi.fn(), startBot,
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp,
+      validateCredentials: validate,
+      automateOpenPlatform: async opts => {
+        expect(opts.appJustCreated).toBe(true);
+        return autoOk();
+      },
+      createHostedHandoff,
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+
+    const job = manager.start({ sessionMode: 'reuse', accessMode: 'auto' });
+    await job.done;
+    expect(manager.get(job.id)).toMatchObject({
+      status: 'needs_hosted_enrollment', appId: 'cli_tspcreated', keylessTspRequired: true,
+      hostedHandoffUrl: expect.stringContaining('claimId=hocl_test'),
+    });
+    expect(validate).not.toHaveBeenCalled();
+    expect(batchGetIdMock).not.toHaveBeenCalled();
+    expect(existsSync(botsJsonPath)).toBe(false);
+
+    await manager.applyHostedEnrollment(hostedRequest('cli_tspcreated'));
+    expect(manager.get(job.id)).toMatchObject({
+      status: 'completed', transportMode: 'hosted', hostedBotId: 'hb_dashboard', liveStarted: true,
+    });
+    const rows = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    expect(rows[0]).toMatchObject({ allowedUsers: ['creator@corp.com'], larkTransport: { mode: 'hosted' } });
+    expect(rows[0]).not.toHaveProperty('larkAppSecret');
+    expect(JSON.stringify(manager.get(job.id))).not.toContain('hbt-dashboard');
+    expect(createApp).toHaveBeenCalledTimes(1);
+    expect(startBot).toHaveBeenCalledWith('cli_tspcreated');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reuses one existing appId on hosted retry and keeps appJustCreated=false', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-existing-tsp-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const createApp = vi.fn();
+    const readExistingApp = vi.fn(async () => keylessWebResult('cli_tspexisting'));
+    const createHostedHandoff = vi.fn(async () => ({
+      handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_test&source=dashboard',
+      expiresAt: '2026-12-11T13:00:00Z',
+    }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'machine_dashboard', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-dashboard' }),
+      isRunning: () => false,
+      stopBot: vi.fn(), startBot: vi.fn(async () => ({ ok: true })),
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp,
+      readExistingApp,
+      validateCredentials: vi.fn(),
+      automateOpenPlatform: async opts => {
+        expect(opts.appJustCreated).toBe(false);
+        return autoOk();
+      },
+      createHostedHandoff,
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+
+    const job = manager.start({
+      registrationMode: 'web', appSource: 'existing', existingAppId: 'cli_tspexisting',
+      sessionMode: 'reuse', expectedIdentity: { userId: 'u_1', tenantId: 't_1' },
+    });
+    await job.done;
+    expect(manager.get(job.id)).toMatchObject({ status: 'needs_hosted_enrollment', appSource: 'existing' });
+    await expect(manager.retryHostedEnrollment(job.id)).resolves.toMatchObject({ ok: true });
+    expect(manager.get(job.id)?.appId).toBe('cli_tspexisting');
+    expect(createApp).not.toHaveBeenCalled();
+    expect(readExistingApp).toHaveBeenCalledTimes(2);
+    expect(readExistingApp).toHaveBeenLastCalledWith(expect.objectContaining({
+      appId: 'cli_tspexisting', disableQrLogin: true,
+    }));
+
+    await manager.applyHostedEnrollment(hostedRequest('cli_tspexisting'));
+    expect(manager.get(job.id)).toMatchObject({ status: 'completed', transportMode: 'hosted' });
+    expect(createApp).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkAppId).toBe('cli_tspexisting');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('keeps the created appId and owner draft when the machine is not platform-bound', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-tsp-unbound-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tspunbound'),
+      validateCredentials: vi.fn(),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => {
+        throw new HostedEnrollmentError('platform_not_bound', '请先 botmux bind <平台地址>', 403);
+      },
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+    expect(manager.get(job.id)).toMatchObject({
+      status: 'needs_hosted_enrollment', appId: 'cli_tspunbound', error: 'platform_not_bound',
+    });
+    expect(existsSync(botsJsonPath)).toBe(false);
+    const privateDraft = readFileSync(`${botsJsonPath}.onboarding-pending.json`, 'utf8');
+    expect(privateDraft).toContain('creator@corp.com');
+    expect(privateDraft).not.toContain('hbt');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('refuses cancellation once the hosted row is renamed, even before the coordinator ACK', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-post-rename-cancel-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    let releaseAck!: () => void;
+    const ack = new Promise<void>(resolve => { releaseAck = resolve; });
+    const startBot = vi.fn(async () => ({ ok: true }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'machine_dashboard', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-dashboard' }),
+      runConfigMutation: async mutation => {
+        await mutation();
+        await ack;
+      },
+      isRunning: () => false,
+      stopBot: vi.fn(), startBot,
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tspack'),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_test&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+    const applying = manager.applyHostedEnrollment(hostedRequest('cli_tspack'));
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (existsSync(botsJsonPath) && JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0]?.larkTransport?.mode === 'hosted') break;
+      await new Promise(resolve => setTimeout(resolve, 1));
+      if (attempt === 99) throw new Error('hosted row did not commit');
+    }
+
+    expect(manager.cancel(job.id)).toMatchObject({ ok: false, error: 'already_completed' });
+    // A reopen in the ACK window recovers the exact committed row instead of
+    // losing the job or reporting a successful cancellation.
+    const reopened = new BotOnboardingManager({ botsJsonPath });
+    expect(reopened.get(job.id)).toMatchObject({ status: 'completed', transportMode: 'hosted' });
+    releaseAck();
+    await applying;
+    expect(startBot).toHaveBeenCalledWith('cli_tspack');
+    expect(manager.get(job.id)).toMatchObject({ status: 'completed', transportMode: 'hosted' });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('does not resurrect a cancelled retry or request another platform handoff', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-retry-cancel-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const pendingDetection = deferred<any>();
+    const readExistingApp = vi.fn()
+      .mockResolvedValueOnce(keylessWebResult('cli_tspcancel'))
+      .mockReturnValueOnce(pendingDetection.promise);
+    const createHostedHandoff = vi.fn(async () => ({
+      handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_test&source=dashboard',
+      expiresAt: '2026-12-11T13:00:00Z',
+    }));
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      readExistingApp,
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff,
+    });
+    const job = manager.start({
+      registrationMode: 'web', appSource: 'existing', existingAppId: 'cli_tspcancel', sessionMode: 'qr',
+    });
+    await job.done;
+    expect(createHostedHandoff).toHaveBeenCalledTimes(1);
+
+    const retrying = manager.retryHostedEnrollment(job.id);
+    for (let attempt = 0; attempt < 100 && readExistingApp.mock.calls.length < 2; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    expect(readExistingApp).toHaveBeenCalledTimes(2);
+    expect(manager.cancel(job.id)).toMatchObject({ ok: true });
+    pendingDetection.resolve(keylessWebResult('cli_tspcancel'));
+    await expect(retrying).resolves.toMatchObject({ ok: false, error: 'onboarding_cancelled' });
+    expect(createHostedHandoff).toHaveBeenCalledTimes(1);
+    expect(existsSync(`${botsJsonPath}.onboarding-pending.json`)).toBe(false);
+    expect(existsSync(botsJsonPath)).toBe(false);
+    const reopened = new BotOnboardingManager({ botsJsonPath });
+    expect(reopened.get(job.id)).toBeUndefined();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('keeps the owner draft recoverable when a poll finalizes mid-apply and start later fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-poll-startfail-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const pendingPath = `${botsJsonPath}.onboarding-pending.json`;
+    let releaseStart!: (value: { ok: boolean }) => void;
+    const startGate = new Promise<{ ok: boolean }>(resolve => { releaseStart = resolve; });
+    const startBot = vi.fn(() => startGate);
+    const stopBot = vi.fn(async () => ({ ok: true }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'machine_dashboard', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-dashboard' }),
+      isRunning: () => false,
+      stopBot,
+      startBot,
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tspstartfail'),
+      readExistingApp: async () => keylessWebResult('cli_tspstartfail'),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_retry&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+
+    const applying = manager.applyHostedEnrollment(hostedRequest('cli_tspstartfail'));
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (existsSync(botsJsonPath)
+        && JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0]?.larkTransport?.mode === 'hosted') break;
+      await new Promise(resolve => setTimeout(resolve, 1));
+      if (attempt === 199) throw new Error('hosted row did not commit');
+    }
+
+    // The dashboard polls GET /:id while the apply is between commit and start.
+    // It must not finalize the job / delete the owner draft in that window.
+    expect(manager.get(job.id)?.status).toBe('needs_hosted_enrollment');
+    expect(existsSync(pendingPath)).toBe(true);
+
+    releaseStart({ ok: false });
+    await expect(applying).rejects.toMatchObject({ code: 'lifecycle_failed' });
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))).toEqual([]);
+
+    // The draft must be re-armed and survive a dashboard restart.
+    expect(manager.get(job.id)?.status).toBe('needs_hosted_enrollment');
+    const reopened = new BotOnboardingManager({
+      botsJsonPath,
+      readExistingApp: async () => keylessWebResult('cli_tspstartfail'),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_retry2&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+    });
+    expect(reopened.get(job.id)?.status).toBe('needs_hosted_enrollment');
+    await expect(reopened.retryHostedEnrollment(job.id)).resolves.toMatchObject({ ok: true });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('does not let a serialized losing apply undo the winner commit marker', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-loser-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    let releaseWinnerStart!: (value: { ok: boolean }) => void;
+    const winnerGate = new Promise<{ ok: boolean }>(resolve => { releaseWinnerStart = resolve; });
+    const startBot = vi.fn()
+      .mockReturnValueOnce(winnerGate)
+      .mockResolvedValue({ ok: true });
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'm', machineToken: 't',
+      }),
+      exchange: vi.fn(async () => ({ hbt: 'hbt' })),
+      isRunning: () => false,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot,
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tsploser'),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=c&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+
+    // Two concurrent identical applies; the service serializes them. The first
+    // is parked in lifecycle start; the second queues behind it.
+    const first = manager.applyHostedEnrollment(hostedRequest('cli_tsploser'));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = manager.applyHostedEnrollment(hostedRequest('cli_tsploser'));
+    releaseWinnerStart({ ok: true });
+    await Promise.allSettled([first, second]);
+
+    // The winner committed and started; the shared job must stay completed and
+    // a cancel must be rejected, not report success on a live hosted bot.
+    expect(manager.get(job.id)?.status).toBe('completed');
+    expect(manager.cancel(job.id)).toMatchObject({ ok: false, error: 'already_completed' });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('fails closed for an unverifiable cross-app open_id before keyless enrollment', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-tsp-owner-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => ({
+        ...keylessWebResult('cli_tspowner'),
+        sessionIdentity: { userId: 'u_1', userName: 'Creator', tenantId: 't_1', tenantName: 'Example' },
+      }),
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_test&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+    });
+    const job = manager.start({ sessionMode: 'reuse' });
+    await job.done;
+    expect(manager.get(job.id)?.status).toBe('needs_owner');
+    await expect(manager.submitOwner(job.id, ['ou_foreign_app'])).resolves.toMatchObject({
+      ok: false, error: 'cross_app_open_id_unverifiable',
+    });
+    expect(existsSync(botsJsonPath)).toBe(false);
+    await expect(manager.submitOwner(job.id, ['creator@corp.com'])).resolves.toEqual({ ok: true });
+    expect(manager.get(job.id)).toMatchObject({ status: 'needs_hosted_enrollment', appId: 'cli_tspowner' });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('uses the hosted proxy for critical-scope readback before managed activation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-tsp-scopes-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const verifyCriticalScopes = vi.fn(async () => ({ ok: true as const, granted: [], missingCritical: [] }));
+    const startBotLive = vi.fn(async () => ({ ok: true, message: 'started' }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://platform.example.com', machineId: 'machine_dashboard', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-dashboard' }),
+      isRunning: () => false,
+      stopBot: vi.fn(), startBot: vi.fn(async () => ({ ok: true })),
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => keylessWebResult('cli_tspscope'),
+      automateOpenPlatform: async opts => {
+        opts.onQrScanConfirmed?.({ confirmedAt: 1 });
+        return autoOk();
+      },
+      verifyCriticalScopes,
+      criticalScopeStableReads: 1,
+      criticalScopeMaxAttempts: 1,
+      criticalScopePollIntervalMs: 0,
+      startBotLive,
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://platform.example.com/hosted-bots?claimId=hocl_test&source=dashboard',
+        expiresAt: '2026-12-11T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => hosted.apply(request, local),
+    });
+    const job = manager.start({
+      sessionMode: 'reuse', cliId: 'traex', dirMode: 'fixed', workingDir: '~',
+      requireCriticalScopesBeforeActivation: true,
+    });
+    await job.done;
+    await manager.applyHostedEnrollment(hostedRequest('cli_tspscope'));
+    expect(manager.get(job.id)).toMatchObject({ status: 'completed', activationPending: true });
+    expect(startBotLive).not.toHaveBeenCalled();
+
+    await expect(manager.completeScopePropagation({
+      jobId: job.id, workingDir: '~', expectedAppId: 'cli_tspscope',
+    })).resolves.toEqual({ ok: true });
+    expect(verifyCriticalScopes).toHaveBeenCalledWith('cli_tspscope', '', 'feishu', {
+      larkTransport: expect.objectContaining({ mode: 'hosted', hostedBotId: 'hb_dashboard' }),
+    });
+    expect(startBotLive).toHaveBeenCalledWith('cli_tspscope');
+    expect(manager.get(job.id)).toMatchObject({ status: 'completed', activationPending: false });
     rmSync(dir, { recursive: true, force: true });
   });
 
