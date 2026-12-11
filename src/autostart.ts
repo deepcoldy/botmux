@@ -1597,15 +1597,13 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     }
   }
 
-  // Existing users opted into autostart before the macOS watchdog existed:
-  // their home has only com.botmux.daemon.plist. Install the companion
-  // during their next manual start/restart instead of requiring another
-  // explicit `autostart enable` after upgrade (mirrors the Linux refresh).
-  //
-  // The companion is best-effort, exactly like enableMacWatchdog: a corrupt or
-  // unreadable watchdog plist (e.g. a directory occupying the path) must not
-  // make `start`/`restart` fail after the primary unit has been synced.
-  if (daemonExists || watchdogExists) {
+  // The watchdog is a companion of the daemon boot item. It is installed and
+  // reconciled only while the daemon plist exists: a legacy daemon-only machine
+  // is upgraded here (watchdog absent -> created + armed). A watchdog-only
+  // plist left behind by a failed `disable` (daemon removed, companion kept)
+  // must NOT be re-armed by a normal start refresh, or the user's manual
+  // bootout would be undone; that state is resolved by explicit `enable`.
+  if (daemonExists) {
     try {
       const prevWatchdog = watchdogExists ? readFileSync(watchdogPath, 'utf-8') : '';
       // Inherit the daemon plist's persisted tool PATH on a legacy daemon-only
@@ -1648,6 +1646,8 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     } catch (err) {
       console.warn(`⚠️  崩溃守护刷新失败（不影响开机自启主项）: ${err instanceof Error ? err.message : String(err)}`);
     }
+  } else if (watchdogExists) {
+    console.warn(`⚠️  检测到孤立的崩溃守护启动项（缺少主 daemon plist），本次不自动加载；如需恢复请运行 botmux autostart enable`);
   }
   return changed;
 }

@@ -727,6 +727,25 @@ describe('macOS autostart refresh / upgrade', () => {
     expect(readFileSync(watchdogPlist(), 'utf-8')).toContain('/opt/agent-tools/bin');
   });
 
+  it('does not re-arm a watchdog-only orphan left by a failed disable', () => {
+    // The daemon plist is gone (disable removed it) but the watchdog plist
+    // survived because its bootout failed; the user then manually bootouts the
+    // label. A normal start refresh must not bootstrap it again.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    // launchd reports the label absent after the manual bootout.
+    state.loaded.delete(WATCHDOG_LABEL);
+
+    const changed = refreshAutostart(opts());
+    expect(changed).toBe(false);
+    const wdLaunch = state.calls.filter((c) =>
+      c.cmd === 'launchctl'
+      && (c.args[0] === 'bootstrap' || c.args[0] === 'bootout' || c.args[0] === 'load')
+      && c.args.join(' ').includes(WATCHDOG_LABEL));
+    expect(wdLaunch).toHaveLength(0);
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('孤立的崩溃守护'))).toBe(true);
+  });
+
   it('refresh never actively reloads the RunAtLoad daemon (no start side effect / stop TOCTOU)', () => {
     // Even with the daemon loaded and an intentional stop marker present, a
     // maintenance refresh must only rewrite the plist: it must not
