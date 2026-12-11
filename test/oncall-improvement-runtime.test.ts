@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { parseBotConfigsFromText, type BotConfig } from '../src/bot-registry.js';
+import { systemBwrapPath } from '../src/core/system-bwrap.js';
 import { readTeamRoleStrict } from '../src/core/role-resolver.js';
 import { analyzerFor } from '../src/services/oncall-improvement/analyzer.js';
 import { collectImprovementEvidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
@@ -38,8 +39,10 @@ async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprove
   });
 }
 
-function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
-  const dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
+function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string) {
+  const root = runtimeRoot ?? realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
+  const dataDir = runtimeRoot ? join(root, 'state', 'data') : root;
+  if (runtimeRoot) mkdirSync(dataDir, { recursive: true });
   let now = day + 40 * 60_000;
   let currentOwner = owner;
   let ready = true;
@@ -172,7 +175,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark) {
       beforeFailureNotice?.complete();
       beforeStartNotice?.complete();
       deferredPair?.complete();
-      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     },
   };
 }
@@ -863,6 +866,37 @@ it('loads a legacy analyzer from bots.json and records its run as unsupported wi
     expect(f.collectionWindows).toEqual([]);
   } finally { f.dispose(); }
 });
+
+it.skipIf(process.platform !== 'linux' || !systemBwrapPath())(
+  'reports eligibility for registered CLI wrappers in the Dashboard view', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-cli-eligibility-')));
+    const f = fixture(undefined, undefined, root);
+    try {
+      const wrapper = join(root, 'wrapper');
+      writeFileSync(wrapper, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+      const profile = join(root, 'profile');
+      mkdirSync(profile);
+      writeFileSync(join(profile, 'settings.json'), JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317', ANTHROPIC_AUTH_TOKEN: 'fixture' },
+        hooks: { SessionStart: [{ command: 'fixture' }] },
+      }));
+      vi.stubEnv('BOTMUX_SANDBOX', undefined);
+      vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'global.json'));
+      Object.assign(f.bot, { cliPathOverride: wrapper, envPolicy: { mode: 'strict' } });
+      for (const id of ['codex', 'claude-code', 'traex', 'qodercli', 'atomcode', 'pi'] as const) {
+        f.bot.cliId = id;
+        f.bot.cliConfigDir = id === 'claude-code' ? profile : undefined;
+        expect(f.runtime.status(owner)).toMatchObject({ botCliEligible: true, botCliUnavailableReason: undefined });
+      }
+      f.bot.cliId = 'cursor';
+      expect(f.runtime.status(owner)).toMatchObject({
+        botCliEligible: false, botCliUnavailableReason: 'isolated_cli_adapter',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      f.dispose();
+    }
+  });
 
 it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before handing collected evidence to it', async () => {
   vi.stubEnv('BOTMUX_SANDBOX', undefined);
