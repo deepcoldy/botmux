@@ -782,6 +782,8 @@ import {
 } from './dashboard-rows.js';
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
+import { resolveCleanupHours } from '../dashboard/auto-cleanup.js';
+import { isDormantCleanupCandidate, isIdleCleanupCandidate } from '../dashboard/session-cleanup.js';
 import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import {
   HOSTED_LARK_CARD_EVENT_TYPE,
@@ -3894,6 +3896,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  const scheduledIdleCleanup = isTrustedHostIpcRequest(req)
+    && body.idleCleanup === true && body.idleCleanupSource === 'scheduled';
   if (body.executionCapacityRecovery !== undefined) {
     if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false, error:'host_control_required'});
     const recovery = body.executionCapacityRecovery as {token?: unknown} | null;
@@ -3914,6 +3918,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     if (!isTrustedHostIpcRequest(req)) {
       return jsonRes(res, 409, { ok: false, error: 'durable_primary_requires_host_control' });
     }
+    // The durable control can outlive this request and run on another replica.
+    // It cannot carry or recheck the idle condition at its close boundary.
+    if (scheduledIdleCleanup) {
+      return jsonRes(res, 409, { ok: false, error: 'durable_primary_idle_cleanup_unsupported' });
+    }
     if (!durableSessionLifecycleHandler) {
       return jsonRes(res, 503, { ok: false, error: 'durable_primary_unavailable' });
     }
@@ -3933,8 +3942,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   }
   const initial = findSessionRecord(params.sessionId);
   const initiallyClosed = initial?.status === 'closed';
-  const scheduledIdleCleanup = isTrustedHostIpcRequest(req)
-    && body.idleCleanup === true && body.idleCleanupSource === 'scheduled';
   let codexArchiveReleaseTicket: CodexCleanupReleaseTicket | undefined;
   let archiveCodex = false;
   const closeCurrentGeneration = () => {
@@ -3971,6 +3978,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   // closeSession is idempotent and reports alreadyClosed.
   const larkAppId = ds?.larkAppId || initial?.larkAppId || cachedLarkAppId;
   if (!larkAppId) {
+    if (scheduledIdleCleanup) return jsonRes(res, 409, { ok: false, error: 'idle_cleanup_candidate_changed' });
     const r = await closeCurrentGeneration();
     const archiveError = r.ok && (!initiallyClosed || initial?.codexCleanupArchive) ? await cleanupArchive() : undefined;
     return jsonRes(res, r.ok ? 200 : 502, { ...r, ...(archiveError ? { archiveError } : {}) });
@@ -4008,6 +4016,29 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
       return jsonRes(res, 200, residual
         ? { ok: true, outcome: 'closed_with_residual', residual, alreadyClosed: true }
         : { ok: true, outcome: 'closed', alreadyClosed: true });
+    }
+    if (scheduledIdleCleanup) {
+      // Dashboard selected the candidate asynchronously. Check the owning
+      // daemon's current state after earlier messages have been admitted.
+      const live = findActiveBySessionId(params.sessionId);
+      const owned = live?.session ?? sessionStore.getOwnedSession(params.sessionId);
+      const cleanup = readGlobalConfig({ fresh: true }).sessionCleanup;
+      if (cleanup?.enabled !== true || owned?.status !== 'active'
+        || (live?.larkAppId ?? owned.larkAppId ?? cachedLarkAppId) !== larkAppId
+        || hasProtectedSessionMutationOwnership(live ?? owned)
+        || (live && (live.activeInteractiveTurn || hasUnacceptedCliInput(live)
+          || isSessionTransferring(live) || isSessionLifecycleInFlight(live)))) {
+        return jsonRes(res, 409, { ok: false, error: 'idle_cleanup_candidate_changed' });
+      }
+      const row = live
+        ? composeRowFromActive(live, bulkDashboardRowOptions)
+        : composeRowFromPersistedActive(owned, bulkDashboardRowOptions);
+      if (live) row.lastMessageAt = Math.max(row.lastMessageAt, live.lastMessageAt || 0);
+      const hours = resolveCleanupHours(cleanup);
+      const now = Date.now();
+      if (!isIdleCleanupCandidate(row, hours, now) && !isDormantCleanupCandidate(row, hours, now)) {
+        return jsonRes(res, 409, { ok: false, error: 'idle_cleanup_candidate_changed' });
+      }
     }
     const r = await closeCurrentGeneration();
     const archiveError = r.ok ? await cleanupArchive() : undefined;
