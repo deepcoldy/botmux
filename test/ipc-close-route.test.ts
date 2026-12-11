@@ -84,6 +84,11 @@ describe('POST /api/sessions/:sessionId/close', () => {
     } as any);
     const closeSpy = vi.spyOn(workerPool, 'closeSession')
       .mockResolvedValue({ ok: true, outcome: 'closed', alreadyClosed: false });
+    // Warm the one-time server/broker construction before arming the request
+    // deadline: the first start can take seconds on a loaded worker, and the
+    // 3s abort budget must cover only the ~1s bounded gate wait.
+    setIpcAuthSecret(HOST_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
     const hold = Promise.withResolvers<void>();
     const admitted = Promise.withResolvers<void>();
     const earlier = withBotTurnAdmission(larkAppId, async () => {
