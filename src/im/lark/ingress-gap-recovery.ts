@@ -41,6 +41,8 @@ export interface IngressGapWindow {
   until: number;
   outageFrom: number;
   liveSince?: number;
+  /** 模糊旧证据覆盖范围内的未知消息必须全部扣住，不看 8h 去重下界。 */
+  legacyEvidenceIncomplete?: boolean;
   /** 断点早于 24 小时上限，`since` 之前的消息没有扫。 */
   capped: boolean;
 }
@@ -145,13 +147,13 @@ export function restartOutageFrom(
   },
 ): { outageFrom?: number; liveSince?: number; legacyEvidenceIncomplete?: boolean } {
   const foreign = evidence.firstForeignAt !== undefined;
+  const legacyEvidenceIncomplete = checkpoint.legacyEvidenceIncomplete === true
+    || evidence.legacyEvidenceIncomplete === true;
   if (checkpoint.outageFrom !== undefined) {
-    const legacyEvidenceIncomplete = checkpoint.legacyEvidenceIncomplete === true
-      || (foreign && evidence.legacyEvidenceIncomplete === true);
     if (legacyEvidenceIncomplete) {
       const uncertainFrom = Math.min(
         checkpoint.liveSince ?? Infinity,
-        checkpoint.aliveAt ?? evidence.firstForeignAt ?? Infinity,
+        checkpoint.aliveAt ?? evidence.firstForeignAt ?? 0,
       );
       return {
         outageFrom: checkpoint.outageFrom,
@@ -163,7 +165,15 @@ export function restartOutageFrom(
     return { outageFrom: checkpoint.outageFrom, ...(liveSince !== undefined ? { liveSince } : {}) };
   }
   const recorded = checkpoint.healthyAt;
-  if (recorded === undefined) return {};
+  if (recorded === undefined) return legacyEvidenceIncomplete ? { legacyEvidenceIncomplete: true } : {};
+  if (legacyEvidenceIncomplete) {
+    const uncertainFrom = Math.min(checkpoint.liveSince ?? Infinity, checkpoint.aliveAt ?? evidence.firstForeignAt ?? 0);
+    return {
+      outageFrom: recorded,
+      ...(Number.isFinite(uncertainFrom) ? { liveSince: uncertainFrom } : {}),
+      legacyEvidenceIncomplete: true,
+    };
+  }
   return { outageFrom: foreign ? Math.max(recorded, evidence.latestAt!) : recorded };
 }
 
@@ -171,11 +181,19 @@ export function planIngressGapWindow(
   outageFrom: number | undefined,
   now: number,
   liveSince?: number,
+  legacyEvidenceIncomplete?: boolean,
 ): IngressGapWindow | undefined {
   if (outageFrom === undefined || now - outageFrom <= INGRESS_GAP_THRESHOLD_MS) return undefined;
   const wanted = outageFrom - INGRESS_GAP_MARGIN_MS;
   const since = Math.max(wanted, now - INGRESS_GAP_MAX_WINDOW_MS);
-  return { since, until: now, outageFrom, ...(liveSince !== undefined ? { liveSince } : {}), capped: since > wanted };
+  return {
+    since,
+    until: now,
+    outageFrom,
+    ...(liveSince !== undefined ? { liveSince } : {}),
+    ...(legacyEvidenceIncomplete ? { legacyEvidenceIncomplete: true } : {}),
+    capped: since > wanted,
+  };
 }
 
 /** 重试沿用同一个窗口，左端仍按当前时间封顶 24 小时。 */
@@ -259,7 +277,9 @@ export function classifyIngressGapMessages(input: {
     const { outageFrom, liveSince } = input.window;
     const mayHaveArrived = createTime <= outageFrom + INGRESS_GAP_MARGIN_MS
       || (liveSince !== undefined && createTime >= liveSince - INGRESS_GAP_MARGIN_MS);
-    if (mayHaveArrived && createTime < input.dedupRetainedSince) return verdict('dedup-expired');
+    if (mayHaveArrived && (input.window.legacyEvidenceIncomplete === true || createTime < input.dedupRetainedSince)) {
+      return verdict('dedup-expired');
+    }
     return verdict('dispatch');
   });
 }

@@ -5176,9 +5176,12 @@ function startIngressGapTracker(input: {
     }
     pendingWindow = pendingWindow
       ? capIngressGapWindow(pendingWindow, now)
-      : planIngressGapWindow(outageFrom, now, liveSince);
+      : planIngressGapWindow(outageFrom, now, liveSince, legacyEvidenceIncomplete);
     if (pendingWindow && liveSince !== undefined && pendingWindow.liveSince === undefined) {
       pendingWindow = { ...pendingWindow, liveSince };
+    }
+    if (pendingWindow && legacyEvidenceIncomplete && !pendingWindow.legacyEvidenceIncomplete) {
+      pendingWindow = { ...pendingWindow, legacyEvidenceIncomplete: true };
     }
     if (!pendingWindow) {
       if (outageFrom !== undefined) {

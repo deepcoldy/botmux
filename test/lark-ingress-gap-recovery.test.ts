@@ -8,7 +8,7 @@
 // 第一行：不在数据目录围栏内就拒绝运行（afterEach 会删 dedup 目录）。
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const net = vi.hoisted(() => ({
@@ -88,7 +88,7 @@ import {
 } from '../src/im/lark/event-dispatcher.js';
 import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS } from '../src/im/lark/ingress-gap-recovery.js';
 import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
-import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage } from '../src/services/seen-message-store.js';
+import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 
@@ -977,6 +977,102 @@ describe('人工干预与断点异常', () => {
     lifecycle(bot).onReady();
     await drain();
     expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('旧版 preflight 裁掉全部投递认领后，仍识别模糊活动且不重放未知消息', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_preflight_pruned';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_preflight_handled');
+    vi.setSystemTime(T0 + 19 * HOUR);
+    markListenerPreflightPending(bot.appId, 'om_gap_preflight_probe');
+    // 模拟旧版：19:00 的 preflight 写入已裁掉 10:00 的过期投递认领，且没有 sidecar。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_preflight_safe', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_preflight_handled', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_preflight_recent_unknown', chatId, at: T0 + 19 * HOUR + 30 * MIN, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_preflight_safe']);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('无既有断点的回滚证据模糊时，也不重放或清掉新规划的断点', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_no_outage_legacy';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_no_outage_handled');
+    vi.setSystemTime(T0 + 19 * HOUR);
+    markListenerPreflightPending(bot.appId, 'om_gap_no_outage_probe');
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_no_outage_safe', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_no_outage_handled', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_no_outage_safe']);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('旧版平铺 JSON 已空时用文件 mtime 识别模糊活动，不静默清断点', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_empty_legacy_mtime';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_empty_legacy_handled');
+    const seenFile = join(config.session.dataDir, 'dedup', `seen-messages-${bot.appId}.json`);
+    vi.setSystemTime(T0 + 19 * HOUR);
+    writeFileSync(seenFile, '{}');
+    utimesSync(seenFile, new Date(T0 + 19 * HOUR), new Date(T0 + 19 * HOUR));
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_empty_legacy_safe', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_empty_legacy_handled', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_empty_legacy_safe']);
     expect(checkpoint(bot).outageFrom).toBe(T0);
     expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
   });

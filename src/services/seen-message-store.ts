@@ -23,7 +23,7 @@
  * 见到**新** message_id 时写一次快照；重复命中直接返回、不写盘。聊天桥接是人类节奏，
  * 每条新消息一次小快照写（个位数 ms）远在 3s ACK 预算之内。
  */
-import { existsSync, readFileSync, mkdirSync, appendFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, appendFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { config } from '../config.js';
@@ -46,7 +46,7 @@ interface ClaimEvidenceState {
   releases: Map<string, number>;
   pendingWrites: number;
   /** 本次从盘读到的、未被 sidecar 覆盖的旧格式证据，用于判断旧版是否可能已裁剪。 */
-  legacy: { rawCount: number; latestAt?: number };
+  legacy: { rawCount: number; latestAt?: number; activityAt?: number };
 }
 
 interface AppCache {
@@ -160,7 +160,9 @@ function load(larkAppId: string): AppCache {
   const now = Date.now();
   const evidence = readEvidence(larkAppId, now);
   let rawDeliveryCount = 0;
+  let rawEntryCount = 0;
   let legacyLatestAt: number | undefined;
+  let legacyActivityAt: number | undefined;
   try {
     if (existsSync(file)) {
       const parsed = JSON.parse(readFileSync(file, 'utf-8'));
@@ -168,16 +170,32 @@ function load(larkAppId: string): AppCache {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [k, exp] of Object.entries(parsed)) {
           if (typeof exp !== 'number') continue;
+          rawEntryCount += 1;
           if (exp > now) map.set(k, exp);
           const claimedAt = exp - TTL_MS;
-          if (k.startsWith(LISTENER_PREFLIGHT_PREFIX) || claimedAt < now - CLAIM_EVIDENCE_TTL_MS) continue;
+          if (claimedAt < now - CLAIM_EVIDENCE_TTL_MS) continue;
+          // preflight 不证明某条 delivery 已处理，但能证明旧版本当时确实活动过；
+          // 它参与模糊性判断，绝不进入 24h delivery 去重证据。
+          if (k.startsWith(LISTENER_PREFLIGHT_PREFIX)) {
+            legacyActivityAt = Math.max(legacyActivityAt ?? -Infinity, claimedAt);
+            continue;
+          }
           rawDeliveryCount += 1;
           const releasedAt = evidence.releases.get(k);
           const covered = (releasedAt !== undefined && releasedAt >= claimedAt)
             || (evidence.claims.get(k) ?? -Infinity) >= claimedAt;
           if (!covered) {
             legacyLatestAt = Math.max(legacyLatestAt ?? -Infinity, claimedAt);
+            legacyActivityAt = Math.max(legacyActivityAt ?? -Infinity, claimedAt);
             applyEvidenceClaim(evidence, k, claimedAt, false);
+          }
+        }
+        // 空平铺文件没有条目时间可回收；mtime 只能证明旧格式文件曾被写入，不能
+        // 伪造 delivery 覆盖起点，但足以在超过 TTL 时让模糊区间 fail-closed。
+        if (rawEntryCount === 0) {
+          const modifiedAt = statSync(file).mtimeMs;
+          if (Number.isFinite(modifiedAt) && modifiedAt >= now - CLAIM_EVIDENCE_TTL_MS) {
+            legacyActivityAt = Math.max(legacyActivityAt ?? -Infinity, modifiedAt);
           }
         }
       }
@@ -186,7 +204,9 @@ function load(larkAppId: string): AppCache {
     logger.warn(`[seen-message-store] load failed (${file}): ${err}`);
   }
 
-  if (legacyLatestAt !== undefined) evidence.legacy = { rawCount: rawDeliveryCount, latestAt: legacyLatestAt };
+  if (legacyLatestAt !== undefined || legacyActivityAt !== undefined) {
+    evidence.legacy = { rawCount: rawDeliveryCount, latestAt: legacyLatestAt, activityAt: legacyActivityAt };
+  }
   const cache: AppCache = { map, evidence, loaded: true };
   caches.set(larkAppId, cache);
   // 必须在第一次 claimMessageOnce 触发平铺 prune + rewrite 之前，把回收结果独立落盘。
@@ -276,9 +296,9 @@ export function legacyEvidenceMayBeIncomplete(
   foreignAfter: number,
 ): boolean {
   const legacy = load(larkAppId).evidence.legacy;
-  if (legacy.latestAt === undefined || legacy.latestAt <= foreignAfter) return false;
+  if (legacy.activityAt === undefined || legacy.activityAt <= foreignAfter) return false;
   if (legacy.rawCount >= MAX_ENTRIES || aliveAt === undefined) return true;
-  return legacy.latestAt - aliveAt >= TTL_MS;
+  return legacy.activityAt - aliveAt >= TTL_MS;
 }
 
 /** 24h 证据中严格晚于 after 的最早认领；用于寻找真实的外来覆盖起点。 */
