@@ -489,6 +489,21 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'supersedeBackgroundAuthorityHold') return () => {};
   if (key === 'scheduleBackgroundHoldTimer') return () => {};
   if (key === 'clearBackgroundHoldTimer') return () => {};
+  // Internal-task parent-park chain added worker-module state read by
+  // emitTurnTerminal / acknowledgeNativeInputConsumed / handleRpcTurnTerminal.
+  // AST-extracted functions cannot see worker.ts's module-level bindings, so a
+  // scope without explicit fixtures gets a stable empty receipt Map plus the
+  // exact key tuple helper; the park block then no-ops like master behaviour.
+  if (key === 'internalParkNativeReceipts') return (scope.internalParkNativeReceipts ??= new Map());
+  if (key === 'internalParkReceiptKey') {
+    return (turnId: string, attempt?: number) => JSON.stringify([turnId, attempt ?? null]);
+  }
+  if (key === 'internalParentParkControl') {
+    return scope.internalParentParkControl ??= {
+      terminal() {},
+      request: async () => ({ outcome: 'refused' as const, reason: 'harness_inert' }),
+    };
+  }
   return undefined;
 }
 
