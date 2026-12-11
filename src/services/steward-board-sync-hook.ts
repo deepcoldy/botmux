@@ -15,8 +15,8 @@ const THREAD = /^omt_[A-Za-z0-9_-]+$/;
 const STATE_FILE = '.botmux-steward-board-sync.json';
 const MAX_STATE_BYTES = 65_536;
 /**
- * The ledger lock only guards a synchronous JSON read-modify-write now (the 3s
- * IPC runs outside it), so contention is normally released within milliseconds.
+ * The ledger lock guards synchronous ledger updates and Stop's read-only SQLite
+ * decision (150ms busy timeout per query); the 3s IPC runs outside it.
  * A short bounded wait lets a concurrent hook in the same workspace merge instead
  * of dropping its turn signal; the hook has a 9s agy timeout, so 1s is safe.
  * On expiry acquisition throws and the outer catch fails the hook open to {}.
@@ -198,7 +198,8 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
     const conversation = input.conversationId, directory = input.artifactDirectoryPath;
     if (!ID.test(session) || typeof conversation !== 'string' || !ID.test(conversation) || typeof directory !== 'string' || !isAbsolute(directory)) return {};
     const scratch = join(directory, 'scratch'), path = join(scratch, STATE_FILE);
-    if (event === 'Stop' && !existsSync(path)) return {};
+    // The first Post can hold the lock before it creates the ledger file.
+    if (event === 'Stop' && !existsSync(scratch)) return {};
     const privateChatPending = !steward.chatId && steward.taskBoardCard === true;
     let signals = event === 'PostToolUse' ? stewardBoardHookSignals(input, chat, steward.chatId, privateChatPending) : { flags: {}, targets: [] };
     if (event === 'PostToolUse' && !Object.keys(signals.flags).length && !signals.targets.length) return {};
@@ -226,8 +227,8 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
     // The daemon IPC can take up to the 3s budget. It must run OUTSIDE the
     // shared scratch lock: the ledger file is workspace-scoped and its key is
     // per turn, so a slow IPC inside the lock would make a concurrent hook in
-    // the same workspace lose its activation/continuation. The lock only guards
-    // the synchronous JSON read-modify-write and is acquired with a short wait.
+    // the same workspace lose its activation/continuation. The ledger lock is
+    // acquired with a short wait.
     if (event === 'PostToolUse') {
       for (const target of targets) {
         try {

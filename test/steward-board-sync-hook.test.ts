@@ -9,6 +9,7 @@ import { DecisionBoardStore } from '../src/services/decision-board-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { withFileLock, acquireFileLockSync } from '../src/utils/file-lock.js';
+import * as fileLock from '../src/utils/file-lock.js';
 import type { BoardLink, BoardState } from '../src/core/decision-board/model.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
@@ -63,6 +64,35 @@ function stop(extra: Record<string, unknown> = {}) {
 }
 
 const statePath = () => join(artifacts, 'scratch', '.botmux-steward-board-sync.json');
+
+async function stopAfterQueuedPost(command: string) {
+  let entered!: () => void, release!: () => void;
+  const acquired = new Promise<void>(resolve => { entered = resolve; });
+  const proceed = new Promise<void>(resolve => { release = resolve; });
+  const original = fileLock.withFileLock;
+  let paused = false;
+  const spy = vi.spyOn(fileLock, 'withFileLock').mockImplementation((path, fn, options) => original(path, async () => {
+    if (path === statePath() && !paused) {
+      paused = true;
+      entered();
+      await proceed;
+    }
+    return fn();
+  }, options));
+  const posting = post(command);
+  try {
+    // Post owns the real ledger lock; Stop cannot overtake its pending write.
+    await Promise.race([acquired, posting.then(() => { throw new Error('Post completed before acquiring the ledger lock'); })]);
+    const stopping = stop();
+    release();
+    await posting;
+    return await stopping;
+  } finally {
+    release();
+    await posting;
+    spy.mockRestore();
+  }
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'steward-board-hook-'));
@@ -279,6 +309,38 @@ describe('native runtime board synchronization', () => {
     const states = JSON.parse(readFileSync(statePath(), 'utf8'));
     expect(states[key]?.substantiveAction).toBe(true);
     expect((await stop()).decision).toBe('continue');
+  });
+
+  it('waits for a same-turn substantive Post before deciding Stop, including its first ledger write', async () => {
+    bind();
+    expect(await stopAfterQueuedPost('lark-cli docs +update --doc x')).toMatchObject({ decision: 'continue' });
+    const states = JSON.parse(readFileSync(statePath(), 'utf8'));
+    expect(states[`${APP}/target-session/conversation/turn_a`]).toEqual({ substantiveAction: true, continued: true });
+    expect(await stop()).toEqual({});
+  });
+
+  it('waits for a same-turn boardUpdated Post before deciding Stop without claiming a continuation', async () => {
+    bind(); await post('lark-cli docs +update --doc x');
+    expect(await stopAfterQueuedPost('botmux board set 1 --state accept')).toEqual({});
+    const states = JSON.parse(readFileSync(statePath(), 'utf8'));
+    expect(states[`${APP}/target-session/conversation/turn_a`]).toEqual({ substantiveAction: true, boardUpdated: true });
+  });
+
+  it('does not create scratch or a ledger when Stop has no Post to wait for', async () => {
+    bind();
+    expect(await stop()).toEqual({});
+    expect(existsSync(artifacts)).toBe(false);
+    mkdirSync(join(artifacts, 'scratch'), { recursive: true });
+    expect(await stop()).toEqual({});
+    expect(existsSync(statePath())).toBe(false);
+    expect(existsSync(statePath() + '.lock')).toBe(false);
+  });
+
+  it('claims only one continuation for concurrent Stops in the same turn', async () => {
+    bind(); await post('lark-cli docs +update --doc x');
+    const results = await Promise.all([stop(), stop()]);
+    expect(results.filter(result => result.decision === 'continue')).toHaveLength(1);
+    expect(results.filter(result => !result.decision)).toHaveLength(1);
   });
 
   it('fails open within the bounded wait when the lock is held past it and recovers after release', async () => {
