@@ -76,6 +76,39 @@ describe('daemon-owned CLI launch notice delivery', () => {
     expect(f.acknowledged).toEqual([report.key]);
   });
 
+  it('routes ACK/delivery failures to warn while normal traces stay on log', async () => {
+    // Delivery failure must use the warn hook when provided (the daemon wiring
+    // maps warn -> logger.warn), not the info-level log hook.
+    const warn = vi.fn();
+    const log = vi.fn();
+    const failed = fixture(async () => {
+      throw new Error('send boom');
+    });
+    failed.hooks.warn = warn;
+    failed.hooks.log = log;
+    await handleCliLaunchNoticeReport({
+      ds: failed.ds, report: { ...report, turnId: 'om_visible' }, auxUiSuppressed: false, hooks: failed.hooks,
+    });
+    expect(warn.mock.calls.some(call => String(call[0]).includes('delivery failed'))).toBe(true);
+    expect(log.mock.calls.some(call => String(call[0]).includes('delivery failed'))).toBe(false);
+
+    // ACK failure is a genuine failure too.
+    const ackWarn = vi.fn();
+    const ackLog = vi.fn();
+    const ack = fixture();
+    ack.hooks.warn = ackWarn;
+    ack.hooks.log = ackLog;
+    ack.hooks.acknowledge = () => {
+      throw new Error('ack boom');
+    };
+    await handleCliLaunchNoticeReport({
+      ds: ack.ds, report: { ...report, turnId: 'om_visible' }, auxUiSuppressed: false, hooks: ack.hooks,
+    });
+    await flushCliLaunchNoticesForVisibleTurn({ ds: ack.ds, turnId: 'om_visible', hooks: ack.hooks });
+    expect(ackWarn.mock.calls.some(call => String(call[0]).includes('ACK failed'))).toBe(true);
+    expect(ackLog.mock.calls.some(call => String(call[0]).includes('ACK failed'))).toBe(false);
+  });
+
   it('coalesces concurrent reports while the visible send is unsettled', async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

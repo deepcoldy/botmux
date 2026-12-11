@@ -5289,13 +5289,12 @@ describe('handleCommand', () => {
         action: 'dismiss_confirm', chat_id: CHAT_ID, invoker_open_id: 'ou_sender', confirmation_state: 'd'.repeat(64), ordinary_group: true,
       });
     });
-    it('states the ownership condition when the bot cannot prove it may disband', async () => {
+    it('reports the ownership refusal without sending a private receipt', async () => {
       vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'no_permission' });
       const deps = makeDeps();
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss', { chatId: CHAT_ID }), deps, LARK_APP_ID);
       const reply = vi.mocked(deps.sessionReply).mock.calls[0]![1];
-      expect(reply).toContain('没有解散本群的权限');
-      expect(reply).toContain('群主'); expect(reply).toContain('只有它一个机器人');
+      expect(reply).toBe(t('cmd.dismiss.no_permission', undefined, 'zh'));
       expect(sendUserMessage).not.toHaveBeenCalled();
     });
     it('reports successful deletion privately rather than to the deleted group', async () => {
@@ -5327,6 +5326,27 @@ describe('handleCommand', () => {
       expect(button.behaviors[0].value).toEqual({ action: 'dismiss_cleanup_wt', job_ids: 'cleanup-123', invoker_open_id: 'ou_sender' });
       expect(JSON.stringify(card)).toContain('/home/testuser/project-wt-task');
       expect(removeRepoWorktree).not.toHaveBeenCalled();
+    });
+    it('creates cleanup offers from the merged working dirs after a disband retry', async () => {
+      vi.mocked(dismissSessionGroup)
+        .mockResolvedValueOnce({
+          status: 'disband_failed', workingDirs: ['/home/testuser/project-wt-retry'], closedSessionCount: 1,
+        })
+        .mockResolvedValueOnce({
+          status: 'dismissed', workingDirs: ['/home/testuser/project-wt-retry'], closedSessionCount: 1,
+        });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      const command = '/dismiss --confirm=' + 'a'.repeat(64);
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(command, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(putWorktreeCleanupJob).not.toHaveBeenCalled();
+
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(command, { chatId: CHAT_ID, messageId: 'msg_dismiss_retry_2' }), deps, LARK_APP_ID);
+      expect(putWorktreeCleanupJob).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        worktreeDir: '/home/testuser/project-wt-retry',
+      }));
+      expect(sendUserMessage).toHaveBeenCalledOnce();
     });
     it('rejects unsupported arguments without executing', async () => {
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss --yes', { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);

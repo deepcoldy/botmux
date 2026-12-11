@@ -110,12 +110,13 @@ export const DAEMON_ENV_KEYS = [
   // default.
   'BOTMUX_WORKTREE_CREATE_TIMEOUT_MS',
   // Bot↔Bot mention-loop breaker cap consumed by src/services/bot-loop-breaker.ts
-  // (resolveBotLoopLimit; default 6, valid integer 1..1000). Same file-authority
-  // requirement as the budgets above: the breaker runs inside the daemon and a
-  // restart issued from a session inherits the old daemon's value while the
-  // daemon's dotenv load never overrides an inherited key. Without this entry an
-  // edited ~/.botmux/.env value is ignored on that restart path and deleting the
-  // key can never restore the default cap.
+  // (parseBotLoopLimitEnv/resolveBotLoopBreaker; default 100, valid integer 1..10000).
+  // Same file-authority requirement as the budgets above: the breaker runs inside
+  // the daemon and a restart issued from a session inherits the old daemon's
+  // value while the daemon's dotenv load never overrides an inherited key.
+  // Without this entry an edited ~/.botmux/.env value is ignored on that restart
+  // path and deleting the key can never restore the default cap. The explicit
+  // enabled switch lives in config.json / Dashboard, not in this env var.
   'BOTMUX_BOT_LOOP_LIMIT',
   // Extra source addresses accepted by the local-peer ring of the internal
   // HMAC endpoints (utils/loopback-peers.ts): hosts whose kernel reports a

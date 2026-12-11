@@ -504,6 +504,8 @@ export const messages: Record<string, string> = {
   'card.grant.toast_no_repo_perm': 'No permission',
   'card.grant.toast_failed': 'Grant failed: {reason}',
   'card.grant.result_chat': '✅ Granted for this chat',
+  // In-topic notice when the per-sender bot-loop breaker drops a message (once per topic/window)
+  'bot_loop.dropped_notice': '⚠️ One bot has mentioned me more than {limit} times in this topic within {minutes} minutes. To stop a bot-to-bot loop, its further messages are ignored for now. A message from a human in this topic resumes handling.',
   'card.grant.result_global': '✅ Granted globally',
   'card.grant.result_deny': '🚫 Request denied',
   'card.grant.partial_failed': '⚠️ The following targets failed to authorize (re-run /grant to retry): {names}',
@@ -528,9 +530,6 @@ export const messages: Record<string, string> = {
 
   // Granted-user command restriction (when restrictGrantCommands is on)
   'cmd.grant_restricted': '⚠️ This grant only allows plain conversation — commands like {cmd} are not permitted. Ask the owner to lift the restriction.',
-
-  // In-topic notice when the bot-loop breaker drops a message (once per window)
-  'bot_loop.dropped_notice': '⚠️ More than {limit} bot messages mentioned me in this topic within {minutes} minutes. To stop bots from looping, further bot messages are ignored for now. A message from a human in this topic resumes handling.',
 
   // /grant, /revoke command replies
   'cmd.grant.owner_only': 'Only a bot admin can use /grant.',
@@ -736,7 +735,7 @@ export const messages: Record<string, string> = {
   'cmd.close.tag_failed': '⚠️ The session is closed, but its tag update did not complete. The chat and history are kept; check tag authorization or adjust the groups manually.',
   'cmd.dismiss.owner_only': '⚠️ Only the human who created this session group, with Bot operator permission, may dismiss it.',
   'cmd.dismiss.operator_only': '⚠️ Only users with Bot operator permission may disband this group.',
-  'cmd.dismiss.no_permission': '⚠️ This Bot has no permission to disband the group (the Bot must be the group owner and the only Bot in the group). No session was closed.',
+  'cmd.dismiss.no_permission': '⚠️ Cannot prove that every Bot in this group is controlled by this machine (there must be no human owner or Agent, and every Bot must be verified through a local online daemon). No session was closed.',
   'cmd.dismiss.unsupported': '⚠️ /dismiss does not work in DMs; in a dedicated session group created by this Bot it only works at the top level, and not for adopted sessions.',
   'cmd.dismiss.usage': 'Send `/dismiss`, read the impact notice on the confirmation card, then click "Disband".',
   'cmd.dismiss.card_title': 'Disband session group',
@@ -756,7 +755,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.changed': '⚠️ The group\'s sessions changed (e.g. a new session appeared during closing); it was not disbanded. Send /dismiss again to confirm.',
   'cmd.dismiss.close_failed': '⚠️ Safe session closure could not be verified; the group was not disbanded. Sessions already closed stay closed. Check them before retrying /dismiss.',
   'cmd.dismiss.residual': '⚠️ Runtime resources remain unverified after closure; the group was not disbanded. Inspect the residuals first.',
-  'cmd.dismiss.disband_failed': '⚠️ The group\'s sessions are closed, but Feishu did not confirm group deletion. Check the Bot owner/creator operate-as-owner permission, then retry /dismiss.',
+  'cmd.dismiss.disband_failed': '⚠️ The group\'s sessions are closed, but Feishu did not confirm group deletion. Check a local Bot\'s owner/creator operate-as-owner permission, then retry /dismiss. Retained worktree cleanup offers will be merged into the successful receipt.',
   'cmd.dismiss.receipt_title': 'Session group disbanded',
   'cmd.dismiss.group_receipt_title': 'Group disbanded',
   'cmd.dismiss.receipt_body': 'The Feishu group is disbanded.',
@@ -1638,7 +1637,7 @@ export const messages: Record<string, string> = {
 
   // ─── /help ───────────────────────────────────────────────────────────────
   'help.heading_session': '📌 Session management:',
-  'help.dismiss': '/dismiss    - Confirm on a card, close every local Bot session in the group and disband it (a dedicated session group, or an ordinary group the Bot owns as its only Bot)',
+  'help.dismiss': '/dismiss    - Confirm on a card, close every local Bot session in the group and disband it (a dedicated session group, or an ordinary group whose Bots are all verified through local online daemons)',
   'help.close': '/close      - Close current session, kill {cliName}',
   'help.cleanup_wt': '/cleanup-wt <ID> - Retry a failed worktree cleanup job',
   'help.lane': '/lane status|close - Inspect or safely close your isolated lane (protects uncommitted and unpushed work)',
