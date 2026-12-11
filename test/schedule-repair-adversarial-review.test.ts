@@ -34,6 +34,8 @@ import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drai
 import { assertScheduledAuthorityCurrent, isManualScheduledTurn, parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { authorizeDelegatedScheduleRun } from '../src/core/schedule-delegated-runtime.js';
 import { TURN_SEND_LEDGER_COMPLETED_RETENTION_MS, TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { ProtectedResultStore, type ProtectedResultContext } from '../src/services/protected-result-store.js';
+import { SCHEDULE_FAILING_THRESHOLD } from '../src/services/schedule-until-done.js';
 import {
   __testOnly_reconcileScheduledDeliveriesAfterRestart as reconcileAfterRestart,
   __testOnly_scheduleDeferredScheduleSettlement as settleLater,
@@ -78,6 +80,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   scheduler.stopScheduler();
+  scheduler.setScheduleNotifier(null);
   for (const release of pending.splice(0)) release();
   await vi.advanceTimersByTimeAsync(0);
   vi.clearAllTimers();
@@ -100,7 +103,7 @@ function daemonSession(s: Session): DaemonSession {
   return { session: s, larkAppId: APP, chatId: s.chatId, scope: 'thread', worker: null,
     workerPort: null, workerToken: null, lastScreenStatus: 'idle' } as DaemonSession;
 }
-async function dispatched(s: Session, task: { id: string } = add(), n = 1) {
+async function dispatched(s: Session, task: { id: string; larkAppId?: string } = add(), n = 1) {
   let runId = '';
   scheduler.setExecuteCallback(async (_task, context) => { runId = context.runId; });
   expect(scheduler.runNow(task.id)).toEqual({ ok: true });
@@ -109,11 +112,19 @@ async function dispatched(s: Session, task: { id: string } = add(), n = 1) {
   recordScheduledSessionRun(s, run);
   runLogs.appendScheduleRunLog({ id: runId, taskId: task.id, trigger: 'dashboard',
     outcome: 'model_dispatched', precondition: 'passed', startedAt: new Date().toISOString(),
-    finishedAt: new Date().toISOString(), durationMs: 0, additionalPrompt: false }, APP);
+    finishedAt: new Date().toISOString(), durationMs: 0, additionalPrompt: false }, task.larkAppId ?? APP);
   return run;
 }
-const logFor = (run: { taskId: string; runId: string }) =>
-  runLogs.queryScheduleRunLogs(run.taskId, { limit: 100 }, APP).logs.find(row => row.id === run.runId);
+function enrollProtectedApp(): string {
+  const appId = 'cli_adversarial_schedule_app';
+  store.initializeApp(appId, []);
+  scheduleStore.setScheduleScope(appId);
+  scheduler.setOwnerFilter(appId, true);
+  registerBot({ larkAppId: appId, larkAppSecret: 'probe-secret', cliId: 'codex', allowedUsers: [] });
+  return appId;
+}
+const logFor = (run: { taskId: string; runId: string }, appId = APP) =>
+  runLogs.queryScheduleRunLogs(run.taskId, { limit: 100 }, appId).logs.find(row => row.id === run.runId);
 
 function scheduledScreenWorker(s: Session) {
   const ds = daemonSession(s);
@@ -470,8 +481,8 @@ describe('schedule repair adversarial overlap probes', () => {
 });
 
 describe('scheduled send settlement for in-flight sends, restarts and superseded runs', () => {
-  const taskRow = (id: string) => store.getRecord(APP, id)!.task;
-  const sendKey = (s: Session, run: { turnId: string }) => ({ larkAppId: APP, sessionId: s.sessionId, turnId: run.turnId });
+  const taskRow = (id: string, appId = APP) => store.getRecord(appId, id)!.task;
+  const sendKey = (s: Session, run: { turnId: string }, appId = APP) => ({ larkAppId: appId, sessionId: s.sessionId, turnId: run.turnId });
   function slowFinal(s: Session, run: { turnId: string }) {
     // Build the deferred synchronously: ledger.execute invokes dispatch only
     // after its lock await, so assigning resolve inside the dispatch left
@@ -582,6 +593,82 @@ describe('scheduled send settlement for in-flight sends, restarts and superseded
     expect(taskRow(run.taskId)).toMatchObject({ lastStatus: 'error',
       lastDeliveryErrorCode: 'schedule_send_rejected', runStats: { failed: 1 } });
     expect(logFor(run)).toMatchObject({ outcome: 'error', errorCode: 'schedule_send_rejected' });
+  });
+
+  it('notifies once for protected unknown across repeated and restart settlement without replaying it', async () => {
+    const appId = enrollProtectedApp();
+    const s = { ...session(), larkAppId: appId };
+    const task = add({ schedule: 'every 6h', notify: ['failing'], larkAppId: appId });
+    const run = await dispatched(s, task);
+    const context: ProtectedResultContext = { appId, pluginId: 'synthetic-plugin',
+      sessionId: s.sessionId, turnId: run.turnId, ownerUnionId: 'on_owner', chatId: CHAT };
+    const deliveryId = 'protected_unknown';
+    new ProtectedResultStore(isolated.dataDir).begin(context, deliveryId, 'a'.repeat(64));
+    new ProtectedResultStore(isolated.dataDir).update(context, deliveryId, { status: 'unknown' });
+    const currentTask = () => taskRow(task.id, appId);
+    const currentLog = () => logFor(run, appId);
+    scheduler.updateRuntimeTaskState(task.id, { runStats: {
+      ...currentTask().runStats!, consecutiveFailures: SCHEDULE_FAILING_THRESHOLD - 1,
+    } }, appId);
+    const notices: string[] = [];
+    scheduler.setScheduleNotifier((_task, event) => { notices.push(event); });
+    const ds = { ...daemonSession(s), larkAppId: appId };
+    settleLater(ds, { turnId: run.turnId, source: 'terminal' });
+    await pumpUntil(() => {
+      expect(currentTask()).toMatchObject({ lastStatus: 'error',
+        lastDeliveryErrorCode: 'schedule_send_unknown',
+        runStats: { failed: 1, consecutiveFailures: SCHEDULE_FAILING_THRESHOLD, failingNotifiedAt: expect.any(String) } });
+      expect(notices).toEqual(['failing']);
+    }, 30_000, 500);
+    const firstLog = currentLog();
+    expect(firstLog).toMatchObject({ outcome: 'error', errorCode: 'schedule_send_unknown' });
+
+    settleLater(ds, { turnId: run.turnId, source: 'terminal' });
+    scheduler.stopScheduler();
+    scheduler.startScheduler();
+    reconcileAfterRestart([s], appId);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(notices).toEqual(['failing']);
+    expect(currentTask()).toMatchObject({ lastStatus: 'error',
+      lastDeliveryErrorCode: 'schedule_send_unknown',
+      runStats: { failed: 1, consecutiveFailures: SCHEDULE_FAILING_THRESHOLD } });
+    expect(currentLog()).toEqual(firstLog);
+    expect(new ProtectedResultStore(isolated.dataDir).status(context, deliveryId).status).toBe('unknown');
+  });
+
+  it('does not rewrite an ordinary final as protected unknown after receipt retention and restart', async () => {
+    const appId = enrollProtectedApp();
+    const s = { ...session(), larkAppId: appId };
+    const task = add({ schedule: 'every 6h', notify: ['failing'], larkAppId: appId });
+    const run = await dispatched(s, task);
+    const ledger = new TurnSendLedger(isolated.dataDir);
+    await ledger.execute(sendKey(s, run, appId), 'final', 'ordinary final', async () => 'om_ordinary_final');
+    const context: ProtectedResultContext = { appId, pluginId: 'synthetic-plugin',
+      sessionId: s.sessionId, turnId: run.turnId, ownerUnionId: 'on_owner', chatId: CHAT };
+    const deliveryId = 'protected_unknown_retention';
+    new ProtectedResultStore(isolated.dataDir).begin(context, deliveryId, 'a'.repeat(64));
+    new ProtectedResultStore(isolated.dataDir).update(context, deliveryId, { status: 'unknown' });
+    const ds = { ...daemonSession(s), larkAppId: appId };
+    settleLater(ds, { turnId: run.turnId, source: 'terminal' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(taskRow(task.id, appId)).toMatchObject({ lastStatus: 'ok', runStats: { failed: 0 } });
+    scheduler.updateRuntimeTaskState(task.id, { runStats: {
+      ...taskRow(task.id, appId).runStats!, consecutiveFailures: SCHEDULE_FAILING_THRESHOLD - 1,
+    } }, appId);
+    const notices: string[] = [];
+    scheduler.setScheduleNotifier((_task, event) => { notices.push(event); });
+    await ledger.pruneCompleted(Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 1);
+    expect(ledger.read(sendKey(s, run, appId))?.final?.messageId).toBe('om_ordinary_final');
+    const markFailed = vi.spyOn(runLogs, 'markScheduleRunLogFailed');
+    scheduler.stopScheduler();
+    scheduler.startScheduler();
+    reconcileAfterRestart([s], appId);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(taskRow(task.id, appId)).toMatchObject({ lastStatus: 'ok', runStats: { failed: 0 } });
+    expect(logFor(run, appId)?.outcome).toBe('model_dispatched');
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(notices).toEqual([]);
+    expect(new ProtectedResultStore(isolated.dataDir).status(context, deliveryId).status).toBe('unknown');
   });
 
   it('records the unknown send of a run the restart interrupted without counting the run twice', async () => {

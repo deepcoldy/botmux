@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import {
   settleScheduledSend,
 } from '../src/core/scheduled-send.js';
 import { TURN_SEND_LEDGER_COMPLETED_RETENTION_MS, TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { ProtectedResultStore, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import type { Session } from '../src/types.js';
 
 const turnId = 'schedule:abcdef12:12345678-1234-1234-1234-123456789abc';
@@ -21,6 +22,14 @@ const session = { sessionId: 'scheduled-session', larkAppId: 'cli_app', chatId: 
 const key = { sessionId: session.sessionId, larkAppId: session.larkAppId!, turnId };
 const roots: string[] = [];
 const dir = () => { const root = mkdtempSync(join(tmpdir(), 'schedule-send-')); roots.push(root); return root; };
+function protectedDelivery(dataDir: string, sourceTurnId = turnId) {
+  const context: ProtectedResultContext = { appId: session.larkAppId!, pluginId: 'synthetic-plugin',
+    sessionId: session.sessionId, turnId: sourceTurnId, ownerUnionId: 'on_owner', chatId: session.chatId! };
+  const deliveryId = 'delivery_schedule';
+  const store = new ProtectedResultStore(dataDir);
+  store.begin(context, deliveryId, 'a'.repeat(64));
+  return { store, context, deliveryId };
+}
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe('scheduled feedback policy', () => {
@@ -149,6 +158,98 @@ describe('scheduled send settlement', () => {
     await ledger.execute(key, 'final', 'late answer', async () => 'om_late');
     expect(settleScheduledSend(dataDir, session, turnId)).toEqual({ state: 'delivered', messageId: 'om_late' });
   });
+
+  it('accounts a protected unknown final as unknown instead of silent', () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'unknown' });
+    expect(settleScheduledSend(dataDir, session, turnId)).toMatchObject({
+      state: 'failed', taskId: 'abcdef12', runId: 'run-1', errorCode: 'schedule_send_unknown',
+    });
+  });
+
+  it('prefers an ordinary final receipt over protected settlement records', async () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'unknown' });
+    await new TurnSendLedger(dataDir).execute(key, 'final', 'ordinary final', async () => 'om_ordinary_final');
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({
+      state: 'delivered', messageId: 'om_ordinary_final',
+    });
+  });
+
+  it('observes a pending-to-delivered protected transition from one snapshot', () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    const indices = (ProtectedResultStore.prototype as any).indices;
+    let reads = 0;
+    const spy = vi.spyOn(ProtectedResultStore.prototype as any, 'indices').mockImplementation(function (this: ProtectedResultStore) {
+      const snapshot = indices.call(this);
+      reads++;
+      if (reads === 1) {
+        // Simulate another process completing the record between two legacy
+        // reads: the pending snapshot must still produce unknown, never silent.
+        const writer = new ProtectedResultStore(dataDir);
+        writer.update(protectedResult.context, protectedResult.deliveryId,
+          { message: { messageId: 'om_late_primary', kind: 'primary' } });
+        writer.update(protectedResult.context, protectedResult.deliveryId, { status: 'delivered' });
+      }
+      return snapshot;
+    });
+    try {
+      expect(settleScheduledSend(dataDir, session, turnId)).toMatchObject({
+        state: 'failed', errorCode: 'schedule_send_unknown',
+      });
+      expect(reads).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('uses the primary protected receipt when no ordinary final exists', () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId,
+      { message: { messageId: 'om_protected_attachment', kind: 'attachment' } });
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId,
+      { message: { messageId: 'om_protected_primary', kind: 'primary' } });
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'delivered' });
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({
+      state: 'delivered', messageId: 'om_protected_primary',
+    });
+  });
+
+  it('does not let another turn protected unknown change ordinary silence', () => {
+    const dataDir = dir();
+    const otherTurn = 'schedule:abcdef12:aaaaaaaa-1234-1234-1234-123456789abc';
+    const protectedResult = protectedDelivery(dataDir, otherTurn);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'unknown' });
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({ state: 'silent' });
+  });
+
+  it('keeps an object-only protected delivery silent because it has no primary message receipt', () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.registerObject(protectedResult.context, protectedResult.deliveryId,
+      { kind: 'document', id: 'doc_schedule' });
+    protectedResult.store.completeObjects(protectedResult.context, protectedResult.deliveryId);
+    expect(protectedResult.store.status(protectedResult.context, protectedResult.deliveryId).status).toBe('delivered');
+    expect(protectedResult.store.completedFinal(session.larkAppId!, session.sessionId, turnId)).toBeUndefined();
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({ state: 'silent' });
+  });
+
+  it('retains an ordinary final while matching protected unknown still needs its precedence', async () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'unknown' });
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute(key, 'final', 'ordinary final', async () => 'om_ordinary_final');
+    expect(await ledger.pruneCompleted(Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 1))
+      .toEqual({ removed: 0, retained: 1 });
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({
+      state: 'delivered', messageId: 'om_ordinary_final',
+    });
+  });
 });
 
 describe('scheduled send still being delivered', () => {
@@ -190,6 +291,26 @@ describe('scheduled delivery accounting', () => {
       markRunLogDelivered: () => { writes.push('log:delivered'); return logged; },
     } };
   }
+
+  it('routes protected unknown and delivered receipts into task accounting and execution logs', () => {
+    const unknownDir = dir();
+    const unknownResult = protectedDelivery(unknownDir);
+    unknownResult.store.update(unknownResult.context, unknownResult.deliveryId, { status: 'unknown' });
+    const failed = accounting(true);
+    expect(reconcileScheduledDelivery(unknownDir, session, turnId, {}, failed.deps))
+      .toMatchObject({ next: 'settled', delivery: { state: 'failed', errorCode: 'schedule_send_unknown' } });
+    expect(failed.writes).toEqual(['task:schedule_send_unknown', 'log:failed']);
+
+    const deliveredDir = dir();
+    const deliveredResult = protectedDelivery(deliveredDir);
+    deliveredResult.store.update(deliveredResult.context, deliveredResult.deliveryId,
+      { message: { messageId: 'om_protected_primary', kind: 'primary' } });
+    deliveredResult.store.update(deliveredResult.context, deliveredResult.deliveryId, { status: 'delivered' });
+    const delivered = accounting(true);
+    expect(reconcileScheduledDelivery(deliveredDir, session, turnId, {}, delivered.deps))
+      .toEqual({ next: 'settled', delivery: { state: 'delivered', messageId: 'om_protected_primary' } });
+    expect(delivered.writes).toEqual(['task:delivered', 'log:delivered']);
+  });
 
   it('writes the execution log only for the run the task row still owns', async () => {
     const dataDir = dir();
