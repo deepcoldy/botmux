@@ -146,19 +146,6 @@ function countOccurrences(value: string, expected: string): number {
   return value.split(expected).length - 1;
 }
 
-/**
- * The card rendering layer percent-encodes Markdown-special characters in URLs
- * (e.g. `_` in `preview_platform` -> `%5F`) so Feishu's Markdown parser does
- * not truncate links or render URL segments as emphasis. The encoding is
- * reversible; the LinkRef integrity boundary is that the registered URL survives
- * the real send boundary, so normalize that transport encoding before raw
- * substring matching. Pre-existing percent-encoding in fixture URLs (e.g.
- * `e2e%2Fcase`) is left untouched because the protector never re-encodes `%`.
- */
-function restoreCardUrlEncoding(capturedRequest: string): string {
-  return capturedRequest.replace(/%5F/gi, '_');
-}
-
 function storedBytes(root: string): Buffer {
   const chunks: Buffer[] = [];
   const visit = (directory: string): void => {
@@ -217,12 +204,11 @@ describe('LinkRef end-to-end URL integrity', () => {
 
     expect(sent.code, sent.stderr).toBe(0);
     expect(sent.providerRequests).toHaveLength(1);
-    const deliveredRequest = restoreCardUrlEncoding(sent.providerRequests[0]!);
+    // #4989: underscores in registered URLs must reach the provider raw; the
+    // card layer no longer percent-encodes RFC 3986 unreserved `_` as `%5F`.
+    expect(sent.providerRequests[0]).not.toContain('%5F');
     for (const record of detail) {
-      // The registered URL survives the boundary; the card layer may carry the
-      // reversible percent-encoded wire form (`_` -> `%5F`).
-      expect(deliveredRequest).toContain(record.problemDetailUrl);
-      expect(sent.providerRequests[0]).toContain(record.problemDetailUrl.replace(/_/g, '%5F'));
+      expect(sent.providerRequests[0]).toContain(record.problemDetailUrl);
     }
     expect(diagnostics).toContainEqual(expect.objectContaining({ registered: 154, limited: 0 }));
   });
@@ -296,7 +282,7 @@ describe('LinkRef end-to-end URL integrity', () => {
     ], ipc.port);
     expect(final.code, final.stderr).toBe(0);
     expect(final.providerRequests).toHaveLength(1);
-    expect(countOccurrences(restoreCardUrlEncoding(final.providerRequests[0]!), dacuUrl)).toBe(1);
+    expect(countOccurrences(final.providerRequests[0]!, dacuUrl)).toBe(1);
     expect(final.providerRequests[0]).not.toContain(dacuPlaceholder);
 
     // A retry that uses the already-expanded bytes must hit the same final
@@ -314,7 +300,7 @@ describe('LinkRef end-to-end URL integrity', () => {
     ], ipc.port);
     expect(base.code, base.stderr).toBe(0);
     expect(base.providerRequests).toHaveLength(1);
-    expect(countOccurrences(restoreCardUrlEncoding(base.providerRequests[0]!), dacuBaseUrl)).toBe(1);
+    expect(countOccurrences(base.providerRequests[0]!, dacuBaseUrl)).toBe(1);
     expect(base.providerRequests[0]).not.toContain('#timeline');
 
     const authorizationSend = await runCli(state, [
@@ -323,7 +309,7 @@ describe('LinkRef end-to-end URL integrity', () => {
     ], ipc.port);
     expect(authorizationSend.code, authorizationSend.stderr).toBe(0);
     expect(authorizationSend.providerRequests).toHaveLength(1);
-    expect(countOccurrences(restoreCardUrlEncoding(authorizationSend.providerRequests[0]!), authorizationUrl)).toBe(1);
+    expect(countOccurrences(authorizationSend.providerRequests[0]!, authorizationUrl)).toBe(1);
     expect(authorizationSend.providerRequests[0]).not.toContain(authorizationPlaceholder);
 
     const unknown = await runCli(state, [

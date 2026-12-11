@@ -412,6 +412,8 @@ import {
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
 import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
+import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
+import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
   awaitReadonlyTaskContinuationUser,
@@ -3945,6 +3947,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
       // Dashboard "close" and `botmux delete` are human closes (empty body); only
       // idle/auto cleanup (idleCleanup: true) stays resumable.
       ...(body.idleCleanup === true ? {} : { userClosed: true }),
+      ...(isTrustedHostIpcRequest(req) && body.cardVisibility === 'private' ? { cardVisibility: 'private' as const } : {}),
       onCodexCleanupRelease: ticket => { codexArchiveReleaseTicket = ticket; },
     });
   };
@@ -13071,6 +13074,85 @@ ipcRoute('POST', '/api/groups/:chatId/disband', requireBoundBot(async (_req, res
   jsonRes(res, 200, r);
 }));
 
+/** Trusted-host completion of the same close-before-disband flow as /dismiss.
+ *  This is deliberately outside the in-session capability route set: loopback
+ *  connectivity or a session capability never authorizes group teardown. */
+ipcRoute('POST', '/api/groups/:chatId/dismiss', requireBoundBot(async (req, res, p) => {
+  const emptyCleanup = { worktreesRemoved: [], worktreesSkipped: [] };
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, {
+      ok: false, status: 'no_permission', closedSessionCount: 0, disbanded: false,
+      disbandedByAppId: null, workingDirs: [], ...emptyCleanup, error: 'trusted_host_required',
+    });
+  }
+  if (coordinationModeIsPrimary()) {
+    return jsonRes(res, 409, {
+      ok: false, status: 'unavailable', closedSessionCount: 0, disbanded: false,
+      disbandedByAppId: null, workingDirs: [], ...emptyCleanup, error: 'durable_primary_unsupported',
+    });
+  }
+  if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) {
+    return jsonRes(res, 400, {
+      ok: false, status: 'unsupported', closedSessionCount: 0, disbanded: false,
+      disbandedByAppId: null, workingDirs: [], ...emptyCleanup, error: 'invalid_chat_id',
+    });
+  }
+  const body = await readJsonBodyOrBadJson<unknown>(req, res);
+  if (body === BAD_JSON) return;
+  const input = body && typeof body === 'object' && !Array.isArray(body)
+    ? body as Record<string, unknown>
+    : undefined;
+  const allowed = new Set(['disbandChat', 'cleanupWorktrees', 'cardVisibility']);
+  if (!input || Object.keys(input).some(key => !allowed.has(key))
+    || (input.disbandChat !== undefined && typeof input.disbandChat !== 'boolean')
+    || (input.cleanupWorktrees !== undefined && input.cleanupWorktrees !== 'none' && input.cleanupWorktrees !== 'clean-only')
+    || (input.cardVisibility !== undefined && input.cardVisibility !== 'private')) {
+    return jsonRes(res, 400, {
+      ok: false, status: 'unsupported', closedSessionCount: 0, disbanded: false,
+      disbandedByAppId: null, workingDirs: [], ...emptyCleanup, error: 'invalid_request',
+    });
+  }
+
+  let result: DismissResult;
+  try {
+    result = await dismissSessionGroup({
+      larkAppId: cachedLarkAppId,
+      chatId: p.chatId,
+      rootId: p.chatId,
+      senderId: '',
+      trustedHost: true,
+      disbandChat: input.disbandChat ?? true,
+      cardVisibility: input.cardVisibility,
+      activeSessions: getActiveSessionsRegistry() ?? new Map(),
+    });
+  } catch (error) {
+    logger.warn(`[group-dismiss] unexpected failure: ${error}`);
+    return jsonRes(res, 503, {
+      ok: false, status: 'unavailable', closedSessionCount: 0, disbanded: false,
+      disbandedByAppId: null, workingDirs: [], ...emptyCleanup, error: 'dismiss_unavailable',
+    });
+  }
+  const closure = 'workingDirs' in result ? result : undefined;
+  const cleanup = input.cleanupWorktrees === 'clean-only' && closure
+    ? await cleanupDismissWorktrees(closure.cleanupWorkingDirs ?? [])
+    : emptyCleanup;
+  const ok = result.status === 'dismissed' || result.status === 'closed';
+  const httpStatus = ok ? 200
+    : result.status === 'disband_failed' ? 502
+      : result.status === 'no_permission' || result.status === 'owner_only' ? 403
+        : result.status === 'unavailable' ? 503 : 409;
+  return jsonRes(res, httpStatus, {
+    ok,
+    status: result.status,
+    closedSessionCount: closure?.closedSessionCount ?? 0,
+    disbanded: result.status === 'dismissed',
+    disbandedByAppId: result.status === 'dismissed' ? result.disbandedByAppId ?? null : null,
+    workingDirs: closure?.workingDirs ?? [],
+    ...cleanup,
+    error: ok ? null : result.status === 'disband_failed' ? result.error ?? result.status : result.status,
+  });
+}, NOT_BOUND_BODY.okFalse));
+
 // Make this bot leave the chat. Always works on a member bot per Lark docs.
 ipcRoute('POST', '/api/groups/:chatId/leave', requireBoundBot(async (_req, res, p) => {
   const r = await groupsStore.leaveChat(cachedLarkAppId, p.chatId);
@@ -18574,6 +18656,7 @@ export function startIpcServer(opts: {
         return jsonRes(res, 503, { ok: false, status: 'starting', error: 'core-only service is still restoring; retry after /healthz returns 200' });
       }
       const capabilityRoute = routeHasNarrowUntrustedAuth(method, url.pathname);
+      const trustedHostDismissRoute = method === 'POST' && /^\/api\/groups\/[^/]+\/dismiss$/.test(url.pathname);
       if (opts.authRequired && !publicRoute) {
         // A native gateway core that received its gateway's credential also
         // trusts a request signed with it (core/native-gateway-credential.ts).
@@ -18595,7 +18678,7 @@ export function startIpcServer(opts: {
           trustedHostRequests.add(req);
           trustedHostRequestSecrets.set(req, secret!);
         } else if (!capabilityRoute) {
-          return jsonRes(res, 401, { ok: false, error: 'unauthorized', reason: auth.reason });
+          return jsonRes(res, trustedHostDismissRoute ? 403 : 401, { ok: false, error: 'unauthorized', reason: auth.reason });
         }
         if (gatewaySecret && !gatewayAuth?.ok && routeIsNativeGatewayExclusive(url.pathname)) {
           return jsonRes(res, 403, { ok: false, error: 'native_gateway_credential_required' });
