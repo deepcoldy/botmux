@@ -13,7 +13,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ANTIGRAVITY_HOOK_NAME, antigravityHookCommand, installHook } from '../src/adapters/hook-installer.js';
+import { ANTIGRAVITY_HOOK_NAME, antigravityHookCommand, installHook, syncAntigravityBoardSyncHooks } from '../src/adapters/hook-installer.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 
 let dir: string;
@@ -112,6 +112,54 @@ describe('installing the agy ask_question hook', () => {
     writeFileSync(configPath, content);
     install();
     expect(readFileSync(configPath, 'utf-8')).toBe(content);
+  });
+
+  it('registers board events only while a steward opts in and preserves other hooks', () => {
+    vi.stubEnv('HOME', dir);
+    mkdirSync(join(dir, '.gemini', 'config'), { recursive: true });
+    const user = { Stop: [{ type: 'command', command: 'true' }] };
+    writeFileSync(configPath, JSON.stringify({ user }));
+    const bots = [
+      { cliId: 'antigravity', steward: { enabled: true } },
+      { cliId: 'antigravity', steward: { enabled: false, boardSyncHook: true } },
+    ];
+    const readBots = () => bots;
+    const sync = () => syncAntigravityBoardSyncHooks(readBots);
+    const original = readFileSync(configPath, 'utf8');
+    sync();
+    expect(readFileSync(configPath, 'utf8')).toBe(original);
+
+    bots[1]!.steward.enabled = true;
+    sync();
+    const registered = read()[ANTIGRAVITY_HOOK_NAME];
+    ourHandler(read());
+    expect(registered.PostToolUse).toEqual([{ matcher: 'run_command', hooks: registered.Stop }]);
+    expect(registered.Stop[0].type).toBe('command');
+    expect(registered.Stop[0].command).toContain('hook antigravity board-sync');
+    const standalone = spawnSync('sh', ['-c', registered.Stop[0].command], {
+      input: '{}', encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', BOTMUX_LARK_APP_ID: '' },
+    });
+    expect(standalone.status, standalone.stderr).toBe(0);
+    expect(JSON.parse(standalone.stdout)).toEqual({});
+
+    bots[1]!.steward.enabled = false;
+    sync();
+    expect(read()).toEqual({ user, [ANTIGRAVITY_HOOK_NAME]: { PreToolUse: registered.PreToolUse } });
+  });
+
+  it('installs board events on Antigravity startup even when Antigravity is a per-session override', () => {
+    const bots = [{ cliId: 'codex', steward: { enabled: true, boardSyncHook: true } }];
+    installHook('antigravity', { configPath, format: 'antigravity-hooks' }, 'unused', () => bots);
+    expect(read()[ANTIGRAVITY_HOOK_NAME]).toHaveProperty('PostToolUse');
+    expect(read()[ANTIGRAVITY_HOOK_NAME]).toHaveProperty('Stop');
+  });
+
+  it('still installs the ask hook if bot config cannot be read at Antigravity startup', () => {
+    installHook('antigravity', { configPath, format: 'antigravity-hooks' }, 'unused', () => {
+      throw new Error('config unavailable');
+    });
+    ourHandler(read());
+    expect(Object.keys(read()[ANTIGRAVITY_HOOK_NAME])).toEqual(['PreToolUse']);
   });
 
   it('creates the file and its directory when agy has none yet', () => {

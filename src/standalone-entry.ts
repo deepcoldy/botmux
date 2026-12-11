@@ -16,6 +16,8 @@ if (process.argv[2] === '__worker' && typeof process.send === 'function') {
   // statusline 每条 assistant 消息都会被 Claude 调一次：跳过 cli.js 整张模块图的求值，
   // 只跑叶子模块（与 Node/Bun 源码态的 statusline-entry.js 同一实现）。
   await (await import('./services/statusline-command.js')).runStatusline();
+} else if (process.argv[2] === 'hook' && process.argv[3] === 'antigravity' && process.argv[4] === 'board-sync') {
+  await (await import('./services/steward-board-sync-command.js')).runStewardBoardSyncCommand();
 } else if (process.argv[2] === 'session-ready' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
   // SessionStart hooks block the composer. Riff host-tool routing stays in
   // the full dispatcher; local and daemon-bound hooks only need this command.

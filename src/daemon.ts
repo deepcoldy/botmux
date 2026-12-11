@@ -649,6 +649,7 @@ import { isLocalCliOpenReady } from './services/local-cli-opener.js';
 import { RECEIVED_REACTION_EMOJI_TYPE, SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
 import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
+import { syncAntigravityBoardSyncHooks } from './adapters/hook-installer.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import {
   initWorkerPool,
@@ -38983,6 +38984,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             case 'bots': {
               const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, loadBotConfigAtIndex);
               const changed = hotReloadBotConfigSnapshot(cfg.larkAppId, latest);
+              if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId')) {
+                syncAntigravityBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
+              }
               if (changed.changedKeys.includes('allowedUsers') || changed.changedKeys.includes('blockedUsers')) {
                 const live = getBot(cfg.larkAppId);
                 const allowed = await resolveIdentityEntriesForReload(latest.allowedUsers ?? []);

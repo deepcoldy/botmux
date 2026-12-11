@@ -23128,6 +23128,17 @@ async function cmdHook(cliId: string): Promise<void> {
     process.exit(0);
   }
 
+  if (cliId === 'antigravity' && payload && typeof payload === 'object'
+    && ['PostToolUse', 'Stop'].includes(String((payload as Record<string, unknown>).hookEventName))) {
+    let result: Record<string, unknown> = {};
+    try {
+      const { runStewardBoardSyncPayload } = await import('./services/steward-board-sync-command.js');
+      result = await runStewardBoardSyncPayload(payload);
+    } catch { /* Optional board synchronization never blocks the native CLI. */ }
+    try { await writeAndFlush(process.stdout, JSON.stringify(result) + '\n'); } catch { /* passthrough */ }
+    process.exit(0);
+  }
+
   const { getHookAdapter } = await import('./core/ask-hook/registry.js');
   const adapter = getHookAdapter(cliId);
   // 未知 cliId → 静默放行
@@ -26526,7 +26537,12 @@ switch (command) {
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');
       runLeadOnlyGuardHook();
     }
-    await cmdHook(cliId);
+    if (cliId === 'antigravity' && process.argv[4] === 'board-sync') {
+      const { runStewardBoardSyncCommand } = await import('./services/steward-board-sync-command.js');
+      await runStewardBoardSyncCommand();
+    } else {
+      await cmdHook(cliId);
+    }
     break;
   }
   case 'codex-watch-hook': {
