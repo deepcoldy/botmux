@@ -595,6 +595,7 @@ export interface DaemonSession {
   remoteFollowUpQueued?: { turnId: string };
   /** Last elapsed/stage card patch timestamp for throttling. */
   remoteElapsedPatchedAt?: number;
+  localActivityPatchedAt?: number;
   /** Set on sessions restored after a daemon restart: suppresses the automatic
    *  card post/patch from the recovery re-fork so a restart stays silent in the
    *  group (the owner gets a private DM summary instead). Cleared on the first
