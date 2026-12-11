@@ -386,6 +386,25 @@ describe('worker input fences', () => {
     );
   });
 
+  // 源码结构护栏(K3)：迟到 SessionStart 的首条重投在 flush 循环外直写 adapter，
+  // 不持 isFlushing/cliSubmissionInFlight；raw_input 准入若不含同一个 replay
+  // inFlight fence，斜杠命令/按键会与 replay 的 paste+submit 交错。逻辑无行为
+  // seam（IPC handler 闭包），沿用本文件的源码护栏。
+  it('holds raw passthrough while the late-startup replay write is in flight', () => {
+    const rawCase = workerSrc.slice(
+      workerSrc.indexOf("case 'raw_input':"),
+      workerSrc.indexOf("case 'rename_session':"),
+    );
+    const rawGate = rawCase.slice(0, rawCase.indexOf('deliverRawInput('));
+    expect(rawGate).toMatch(/lateStartupFirstInputReplay[\s\S]*?inFlight/);
+    // The fence must be part of the admission `if (...)` condition itself, not
+    // merely a declared local, so removing it from the guard breaks this pin.
+    const gateIf = rawGate.slice(rawGate.indexOf('if (isFlushing'));
+    const condition = gateIf.slice(0, gateIf.indexOf(') {'));
+    expect(condition).toContain('lateStartupReplayActive');
+    expect(rawGate).toMatch(/lateStartupReplayActive[\s\S]*\.enqueueRaw\(/);
+  });
+
   // 源码结构护栏(K3)：CLI 没起来、pane 停在裸 shell 时，用户消息打进去会被 shell 当命令解析
   // （#314：rcfile `exec zsh` 顶替启动，首条 prompt 报 parse error 丢失）。#662 把永久锁改成可恢复 hold，
   // 唯一解锁器必须同 backend 代 + 重读 leaf comm 已非 shell 才放行（fail-closed），非 PTY 的 ready 来源

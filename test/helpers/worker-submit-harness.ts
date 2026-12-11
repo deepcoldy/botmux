@@ -45,7 +45,20 @@ export function workerSubmitHarness() {
     pendingInputMayFlush: () => true,
     rpcLifecycleFailClosedOwners: new Map(),
     probeStartupBlocker: () => false,
+    // The replay gate requires authoritative screen evidence; submit-chain
+    // fixtures model a tmux/pty backend where capture is authoritative.
+    backendScreenEvidenceIsAuthoritativeForMutation: () => true,
     readyGate: { shouldHold: () => false, isArmed: false },
+    lateStartupSessionStartAfterFallbackWrite: false,
+    lateStartupFirstInputReplay: null,
+    webTerminalInputGeneration: 0,
+    cliInterruptGeneration: 0,
+    currentBotmuxTurnId: undefined,
+    currentBotmuxDispatchAttempt: undefined,
+    closeRequested: false,
+    commandLineWritesPending: 0,
+    injectionFlushing: false,
+    cliSubmissionInFlight: null,
     codexBridgeFallbackActive: () => true,
     runtimePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true }),
     pendingInputAllowsTypeAhead: () => true,
@@ -54,6 +67,9 @@ export function workerSubmitHarness() {
     activeTurnBlocks: () => false,
     promotePendingHumanInterruption: () => false,
     pendingSessionRename: null, pendingMessages, pendingRawInputs: [], pendingAdoptMessages: [], pendingInjections: [],
+    // The replay settle kicks the injection queue; submit-chain fixtures do not
+    // model injection draining, so a no-op keeps the extracted chain callable.
+    flushPendingInjections: vi.fn(),
     CodexAppFlushPromptReplay, codexAppTurnLiveness: {},
     beginCliWriteCycle: vi.fn(), bareShellChecked: true,
     firstWriteMayProceed: () => true, hasRunStartupCommands: true,

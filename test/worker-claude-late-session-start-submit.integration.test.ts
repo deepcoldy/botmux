@@ -28,7 +28,7 @@ const tmuxAvailable = probeTmuxFunctional().ok;
 
 const FIRST_PROMPT = 'late-session-start-probe: reply with one line';
 
-interface FakeEvent { t: number; kind: 'ready' | 'enter-dropped' | 'submit'; text?: string }
+interface FakeEvent { t: number; kind: 'ready' | 'enter-dropped' | 'submit' | 'swallowed'; text?: string }
 
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -52,8 +52,12 @@ const onData = buf => {
     composer = '';
     ev({ kind: 'submit', text });
     fs.mkdirSync(path.dirname(cfg.transcript), { recursive: true });
-    fs.appendFileSync(cfg.transcript, JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\\n');
+    fs.appendFileSync(cfg.transcript, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: text } }) + '\\n');
     renderComposer();
+    return;
+  }
+  if (!ready && cfg.swallowBeforeReady) {
+    ev({ kind: 'swallowed', text: s });
     return;
   }
   composer += s;
@@ -153,3 +157,91 @@ it.skipIf(!tmuxAvailable)('submits the first prompt left in the composer once th
     rmSync(root, { recursive: true, force: true });
   }
 }, 240_000);
+
+it.skipIf(!tmuxAvailable)('rewrites a first prompt swallowed before the late startup SessionStart exactly once', async () => {
+  const sessionId = randomUUID();
+  const root = mkdtempSync(join('/tmp', 'bmx-late-session-replay-'));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const workingDir = join(root, 'work');
+  const claudeDir = join(root, 'claude-config');
+  for (const dir of [home, dataDir, workingDir, claudeDir]) mkdirSync(dir);
+  mkdirSync(join(home, '.botmux'), { mode: 0o700 });
+  const eventsFile = join(root, 'events.jsonl');
+  const pidFile = join(root, 'cli-pid');
+  const hooksDone = join(root, 'hooks-done');
+  const transcript = claudeJsonlPathForSession(sessionId, workingDir, claudeDir);
+  const configFile = join(root, 'fake-claude.json');
+  writeFileSync(configFile, JSON.stringify({
+    events: eventsFile, pidFile, transcript, hooksDone, swallowBeforeReady: true,
+  }));
+  writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: sessionReadyHookCommand() }] }] },
+  }));
+  const fakeCli = join(root, 'claude');
+  writeFileSync(join(root, 'package.json'), '{"type":"commonjs"}');
+  writeFileSync(fakeCli, FAKE_CLAUDE.replace('__CONFIG__', JSON.stringify(configFile)));
+  chmodSync(fakeCli, 0o755);
+
+  const messages: WorkerToDaemon[] = [];
+  const logs: string[] = [];
+  let child: ChildProcess | undefined;
+  const events = () => readJsonLines<FakeEvent>(eventsFile);
+  const context = () => `${logs.join('')}\n${JSON.stringify(messages.filter(m => m.type !== 'screen_update'))}\n${JSON.stringify(existsSync(eventsFile) ? events() : [])}`;
+  const waitFor = async (condition: () => boolean, timeoutMs: number, what: string): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+      if (Date.now() >= deadline || child?.exitCode != null) throw new Error(`timed out waiting for ${what}\n${context()}`);
+      await new Promise(r => setTimeout(r, 100));
+    }
+  };
+  try {
+    child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: privateTmuxEnv(root, {
+        HOME: home, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId,
+        LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+        BOTMUX_TIME_SCALE: '0.02',
+        BOTMUX_TEST_READY_SIGNAL_TIMEOUT_MS: '1000',
+        BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '300',
+        BOTMUX_TEST_SUBMIT_POST_SESSION_START_GRACE_MS: '200',
+        BOTMUX_TEST_SUBMIT_GATED_MIN_WAIT_MS: '500',
+      }),
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    child.on('message', m => messages.push(m as WorkerToDaemon));
+    child.stdout?.on('data', b => logs.push(b.toString()));
+    child.stderr?.on('data', b => logs.push(b.toString()));
+    child.send({
+      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+      workingDir, cliId: 'claude-code', cliPathOverride: fakeCli, cliConfigDir: claudeDir,
+      backendType: 'tmux', prompt: FIRST_PROMPT, turnId: 'om_test', larkAppId: 'app_test', larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+
+    await waitFor(() => logs.join('').includes('Ready gate armed'), 20_000, 'the ready gate');
+    await waitFor(() => events().filter(e => e.kind === 'enter-dropped').length >= 3, 30_000, 'the dropped submit attempts');
+    expect(events().some(e => e.kind === 'swallowed' && e.text?.includes(FIRST_PROMPT)), context()).toBe(true);
+
+    // The selector consumed both text and Enter; unlike the parked-draft case,
+    // the post-hook composer contains nothing that an Enter rescue could submit.
+    writeFileSync(hooksDone, '');
+    await waitFor(() => events().some(e => e.kind === 'ready'), 10_000, 'the empty post-hook composer');
+    expect(events().find(e => e.kind === 'ready')!.text ?? '').toBe('');
+    child.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
+
+    await waitFor(() => events().some(e => e.kind === 'submit'), 20_000, 'the replayed first prompt');
+    await new Promise(r => setTimeout(r, 1_500));
+    expect(events().filter(e => e.kind === 'submit').map(e => e.text), context()).toEqual([FIRST_PROMPT]);
+    expect(messages.filter(m => m.type === 'user_notify' && m.kind === 'input_not_submitted'), context()).toEqual([]);
+  } finally {
+    if (child) await killProcessTree(child);
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
+    }
+    for (const name of new Set(['default', preferredManagedTmuxSocket() ?? 'default'])) {
+      const privateSocket = join(root, `tmux-${process.getuid?.() ?? 0}`, name);
+      try { execFileSync('tmux', ['-S', privateSocket, 'kill-server'], { env: privateTmuxEnv(root), stdio: 'ignore' }); } catch { /* exited */ }
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 90_000);
