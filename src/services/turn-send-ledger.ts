@@ -17,6 +17,8 @@ import type {
   BridgeReplyMarkerSnapshot,
   RecordBridgeReplyMarkerInput,
 } from './bridge-reply-marker.js';
+import { ProtectedResultStore } from './protected-result-store.js';
+import { parseScheduledTurnId } from '../core/scheduled-turn-id.js';
 
 export type TurnSendLedgerMarker = BridgeReplyMarkerSnapshot;
 export type TurnSendLedgerMarkerInput = Omit<RecordBridgeReplyMarkerInput,
@@ -467,6 +469,18 @@ export class TurnSendLedger {
           if (!existsSync(path)) return;
           const record = this.readPath(path);
           if (record.final && record.final.deliveredAtMs <= cutoffMs) {
+            // Only a scheduled turn's still-uncertain protected arm needs the
+            // ordinary final to preserve delivered precedence. Human turns never
+            // consult scheduled settlement, and a completed protected primary is
+            // itself sufficient evidence after this ordinary record expires.
+            const protectedFinal = parseScheduledTurnId(record.turnId)
+              ? new ProtectedResultStore(this.dataDir)
+                .finalDeliveryStatus(record.larkAppId, record.sessionId, record.turnId)
+              : undefined;
+            if (protectedFinal?.uncertain && !protectedFinal.completed?.length) {
+              retained++;
+              return;
+            }
             unlinkSync(path);
             rmSync(this.handoffFencePath(record), { force: true });
             rmSync(this.scheduleFailurePath(record), { force: true });

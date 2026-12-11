@@ -222,7 +222,7 @@ describe('live-card command buttons and Claude effort apply-now', () => {
     expect(bad!.claudeEffortApplyNow).toBeUndefined();
   });
 
-  it('the Advisor button is on only for true; a malformed model falls back to none', () => {
+  it('the Advisor picker is on only for true; a malformed model falls back to none', () => {
     const [on] = parseBotConfigsFromText(JSON.stringify([entry({ claudeAdvisorButton: true, claudeAdvisorButtonModel: ' fable ' })]));
     expect(on!.claudeAdvisorButton).toBe(true);
     expect(on!.claudeAdvisorButtonModel).toBe('fable');
@@ -232,5 +232,29 @@ describe('live-card command buttons and Claude effort apply-now', () => {
     const [bad] = parseBotConfigsFromText(JSON.stringify([entry({ claudeAdvisorButton: 'yes', claudeAdvisorButtonModel: 'fable; /clear' })]));
     expect(bad!.claudeAdvisorButton).toBeUndefined();
     expect(bad!.claudeAdvisorButtonModel).toBeUndefined();
+  });
+});
+
+describe('internalTaskIngress bot config parsing', () => {
+  const parse = (internalTaskIngress: unknown) => parseBotConfigsFromText(JSON.stringify([
+    { larkAppId: 'cli_internal_parse', larkAppSecret: 'secret', cliId: 'codex', internalTaskIngress },
+  ]))[0];
+
+  it('preserves a valid enabled ingress block so the daemon validation seam can activate it', () => {
+    const block = {
+      enabled: true,
+      fixedChatId: 'oc_internal_collab',
+      peers: [{ appId: 'cli_peer_a', receiverOpenId: 'ou_peer_a' }, { appId: 'cli_peer_b', unionId: 'un_peer_b' }],
+    };
+    expect(parse(block)?.internalTaskIngress).toEqual(block);
+  });
+
+  it('leaves the field undefined when absent', () => {
+    expect(parse(undefined)?.internalTaskIngress).toBeUndefined();
+  });
+
+  it('passes a malformed enabled block through for the daemon fail-closed warning instead of silently dropping it', () => {
+    const bad = { enabled: true, fixedChatId: 'not-a-chat', peers: [] };
+    expect(parse(bad)?.internalTaskIngress).toEqual(bad);
   });
 });

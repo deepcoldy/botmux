@@ -45,6 +45,7 @@ import { CodexAppFlushPromptReplay } from '../src/utils/codex-app-turn-liveness.
 import * as tokens from '../src/utils/user-token.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
+import { recordScheduledProtectedHandoffUnknown, settleScheduledSend } from '../src/core/scheduled-send.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -622,9 +623,13 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(lease.isCurrent(original)).toBe(false);
   });
 
-  it.each(['closeRequested', 'cliRestartInProgress', 'cliSpawnGeneration', 'runtimeId', 'runtimeEpoch', 'binding'] as const)('the production call fence refuses a changed %s', async field => {
+  it.each(['closeRequested', 'cliRestartInProgress', 'cliSpawnGeneration', 'runtimeId', 'runtimeEpoch', 'binding', 'callerScope'] as const)('the production call fence refuses a changed %s', async field => {
     const h = await createEndToEndHarness();
-    await h.startManagedTurn('om_turn_a', { ...USER_A, requestUserUnionId: 'on_fixture_a' });
+    const scheduledTurnId = 'schedule:synthetic_task:00000000-0000-4000-8000-000000000001';
+    await h.startManagedTurn(field === 'callerScope' ? scheduledTurnId : 'om_turn_a',
+      field === 'callerScope'
+        ? { ...USER_A, requestUserUnionId: 'on_fixture_a', source: 'schedule_creator', taskId: 'synthetic_task' }
+        : { ...USER_A, requestUserUnionId: 'on_fixture_a' });
     const identity = () => ({ ...h.authority.identity(),
       sessionOrigin: h.scope.origin(h.authority.identity().turnId, h.authority.identity().dispatchAttempt) });
     const work = new ProtectedMcpTurnLifetime({ currentIdentity: identity });
@@ -634,7 +639,10 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     const begin = loadWorkerFunction<any>('beginProtectedMcpCallLifetime', h.env);
     if (field === 'binding') delete h.runtimeBinding.runtime;
     const original = identity(), finish = begin({ identity: original, deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
-    if (field === 'runtimeId' || field === 'runtimeEpoch') {
+    if (field === 'callerScope') {
+      h.env.currentGatewayTrustedTurnIdentity = () => ({ ...identity(),
+        caller: { ...identity().caller!, taskId: 'changed_task' } });
+    } else if (field === 'runtimeId' || field === 'runtimeEpoch') {
       const runtime = h.runtimeBinding.runtime!;
       const replacement = h.scope.beginRuntime();
       h.scope.assign(replacement.bindingId, { ...runtime,
@@ -2734,6 +2742,37 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
 
 
 describe('protected result handoff across foreground turns', () => {
+  it('settles a scheduled IPC enqueue failure as unknown through the real worker delivery function', async () => {
+    const h = await createEndToEndHarness();
+    const turnId = 'schedule:synthetic_task:00000000-0000-4000-8000-000000000001';
+    const caller = { ...USER_A, requestUserUnionId: 'on_fixture_a',
+      source: 'schedule_creator' as const, taskId: 'synthetic_task' };
+    await h.startManagedTurn(turnId, caller);
+    h.ds.session.scheduledRun = { taskId: 'synthetic_task', runId: 'run_ipc_failure', turnId };
+    h.ds.session.larkAppId = h.ds.larkAppId; h.ds.session.chatId = h.ds.chatId;
+    const identity = { ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(turnId, h.authority.identity().dispatchAttempt) };
+    const pending = new Map();
+    class BoundArtifactStore extends PluginResultArtifactStore { constructor() { super({ dataDir: h.root }); } }
+    Object.assign(h.env, {
+      PluginResultArtifactStore: BoundArtifactStore, resolveTrustedResultDeliveryLinkRefs,
+      pendingPluginResultDeliveries: pending, awaitTrustedResultDeliveryAck, sendTrustedDeliveryIpcWithBackpressure,
+      consumeTrustedResultDeliverySources, trustedResultTerminalObservation,
+      notifyExplicitRepliesObserved: () => {}, recordScheduledProtectedHandoffUnknown,
+    });
+    h.env.sessionEventMetadata = loadWorkerFunction('sessionEventMetadata', h.env);
+    h.env.process.connected = true;
+    h.env.process.send = () => { throw new Error('synthetic IPC unavailable'); };
+    h.env.observeScheduledProtectedHandoffUnknown = loadWorkerFunction('observeScheduledProtectedHandoffUnknown', h.env);
+    const deliver = loadWorkerFunction<any>('deliverPluginResultThroughHost', h.env);
+    await expect(deliver({ pluginId: 'data-mcp', identity, assertCurrent: () => {},
+      delivery: { schemaVersion: 1, deliveryId: 'delivery_ipc_failure', readPolicy: 'receipt-only',
+        markdown: 'SYNTHETIC_PRIVATE_RESULT' } })).rejects.toThrow('synthetic IPC unavailable');
+    expect(settleScheduledSend(h.root, h.ds.session, turnId)).toMatchObject({
+      state: 'failed', taskId: 'synthetic_task', runId: 'run_ipc_failure', errorCode: 'schedule_send_unknown',
+    });
+  });
+
   it.each(['none', 'cancel', 'close', 'generation', 'deadline', 'missingContext'] as const)('checks the original call after upload intervention: %s', async mode => {
     const h = await createEndToEndHarness();
     const caller = { ...USER_A, requestUserUnionId: 'on_fixture_a' };

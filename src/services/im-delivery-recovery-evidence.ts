@@ -115,7 +115,7 @@ const queryFacts = {
   trackedExists: '独立的 Git 索引检查成功，确认本地工作区的 Git 索引跟踪了指定 Skill 的说明文件。',
 } as const;
 type QueryFact = keyof typeof queryFacts;
-type NativeTurnEvidence = { succeeded: number; failed: number; facts: Set<QueryFact>; model?: string; finalText?: string };
+type NativeTurnEvidence = { facts: Set<QueryFact>; model?: string; finalText?: string };
 
 const repoArgument = /^\/[\w./-]+$/;
 const skillPath = /^skills\/[a-zA-Z0-9_-]+$/;
@@ -265,13 +265,11 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
         if (p.type === 'turn_aborted') { current = undefined; return; }
         if (p.type === 'task_complete') {
           if (current.matched) {
-            const statuses = [...current.commands.values()];
             const model = current.models.size === 1 ? [...current.models][0] : undefined;
             const last = p.last_agent_message;
             const finalText = !current.invalidFinal && !current.invalidPhaseLess && (last == null || (typeof last === 'string' && !last.trim()))
               ? (current.final ?? current.phaseLessFinal)?.text : undefined;
-            result = { succeeded: statuses.filter(Boolean).length, failed: statuses.filter(ok => !ok).length,
-              facts: current.facts, ...(model ? { model } : {}), ...(finalText ? { finalText } : {}) };
+            result = { facts: current.facts, ...(model ? { model } : {}), ...(finalText ? { finalText } : {}) };
           }
           current = undefined;
         } else if (current.matched && p.type === 'item_completed' && p.thread_id === sessionId && p.item?.type === 'CommandExecution') {
@@ -336,9 +334,9 @@ export async function readImDeliveryRecoveryEvidence(query: ImDeliveryRecoveryEv
     for (const fact of native?.facts ?? []) {
       observations.push({ kind: 'verified_result', sourceTurnId: query.turnId, receipt: { scope: 'partial_result', finding: queryFacts[fact] } });
     }
-    if (native && native.succeeded + native.failed > 0) observations.push({ kind: 'verified_result', sourceTurnId: query.turnId, receipt: {
-      scope: 'partial_result', finding: '原轮有 ' + native.succeeded + ' 次命令成功返回，' + native.failed + ' 次命令返回错误。',
-    } });
+    // Command exit counts describe transport activity, not progress on the
+    // user's request. Keep them out of user-facing recovery evidence: otherwise
+    // an empty turn can manufacture a misleading partial answer from counts alone.
     // A complete original answer stands alone; merging it with statistics or
     // a model summary would change what the original author intended to send.
     const approvedFacts: ImDeliveryRecoveryFact[] = native?.finalText

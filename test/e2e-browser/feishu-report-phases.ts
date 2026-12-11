@@ -1,3 +1,4 @@
+import { boundedCleanup, registerScenarioResource } from './scenario-lifecycle.js';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { Browser, BrowserContext, Page } from 'playwright';
@@ -112,9 +113,14 @@ async function withReportTraces(
   agent: PlaywrightAgent,
   run: () => Promise<void>,
 ): Promise<void> {
+  const session = sessionFor(ctx);
+  registerScenarioResource(() => session.browser.close(), true);
+  registerScenarioResource(() => session.context.close(), true);
+  registerScenarioResource(() => session.page.close());
+  registerScenarioResource(() => session.agent.destroy());
   const remove = reportHooks(agent).addDumpUpdateListener?.((_dump, execution) => {
     const executionId = execution?.id;
-    if (!executionId) return;
+    if (!executionId || ctx.signal.aborted) return;
     ctx.report.addTrace({ type: 'midscene-execution', executionId });
   });
   try {
@@ -127,12 +133,13 @@ async function withReportTraces(
 
 function registerCleanup(ctx: FeishuPhaseContext, session: LiveSession): void {
   const runId = requireCase(ctx).runId;
-  ctx.onTeardown(() => releaseSession(session, runId));
+  ctx.onTeardown(() => releaseSession(session, runId, ctx.signal));
 }
 
 async function releaseSession(
   session: LiveSession,
   runId: string,
+  signal?: AbortSignal,
 ): Promise<{ reportPaths?: string[]; reportSources?: unknown[] } | void> {
   if (session.released) return;
   session.released = true;
@@ -141,24 +148,24 @@ async function releaseSession(
   const reportPaths: string[] = [];
   const reportSources: unknown[] = [];
   try {
-    const flushed = await reportHooks(session.agent).flushReport?.();
+    const flushed = await boundedCleanup('Feishu report flush', async () => reportHooks(session.agent).flushReport?.());
     if (flushed) reportPaths.push(path.resolve(flushed));
   } catch (error) {
     console.error('Feishu agent report flush failed:', error);
   }
   try {
-    const source = await reportHooks(session.agent)._createReportSource?.(runId);
+    const source = await boundedCleanup('Feishu report source', async () => reportHooks(session.agent)._createReportSource?.(runId));
     if (source) reportSources.push(source);
   } catch (error) {
     console.error('Feishu agent report source failed:', error);
   }
   try {
-    await releaseFeishuSession(session, { closeBotSession: true, publishVideo: false });
+    await releaseFeishuSession(session, { closeBotSession: !signal?.aborted, publishVideo: false });
   } catch {
     // The page or agent may already be gone.
   }
   try {
-    await publishPageVideo(session.page, session.caseName, session.fileStem);
+    await boundedCleanup('Feishu video publish', () => publishPageVideo(session.page, session.caseName, session.fileStem));
   } catch (error) {
     console.error('Feishu video publish failed:', error);
   }

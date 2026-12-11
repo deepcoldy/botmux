@@ -151,7 +151,7 @@ function lineAt(starts: readonly number[], offset: number): number {
 // inline lexer 跳过转义、代码、HTML 等原子 token；只有匹配闭合后紧跟 '(' 的
 // 真实内联链接候选受到保护。其余 opener 按扫描距离计入整文档累计预算，超预算
 // 时做等长中性化，随后仍走原精确解析与原文 offset 映射。
-const INLINE_LABEL_SCAN_WORK_BUDGET = 8_002_000; // 4000 个连续未闭合 opener 的总扫描距离
+export const INLINE_LABEL_SCAN_WORK_BUDGET = 8_002_000; // 4000 个连续未闭合 opener 的总扫描距离
 const NEUTRAL_OPEN_BRACKET = '［'; // U+FF3B，单个 UTF-16 码元，非 ASCII 链接括号
 
 const BLOCK_ONLY = new MarkdownIt();

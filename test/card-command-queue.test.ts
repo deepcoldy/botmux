@@ -20,7 +20,7 @@ import {
   type CardCommandDrainDeps,
   type QueuedCardCommand,
 } from '../src/core/card-command-queue.js';
-import { claudeAdvisorCommandButton, streamingCardCommandDigest } from '../src/im/lark/streaming-card-buttons.js';
+import { streamingCardCommandDigest } from '../src/im/lark/streaming-card-buttons.js';
 import { claudeAdvisorNoteFor, streamingCardCommandButtonsFor } from '../src/core/worker-pool.js';
 import { resetClaudeAdvisorReceiptCache } from '../src/services/claude-advisor-note.js';
 
@@ -341,24 +341,12 @@ describe('the Advisor switch on a session', () => {
 
   beforeEach(() => resetClaudeAdvisorReceiptCache());
 
-  it('adds the Advisor button after the configured ones', () => {
+  it('adds no command button: the picker lives on the card, not in the button row', () => {
     Object.assign(bot, ON);
-    const advisor = claudeAdvisorCommandButton(ON)!;
-    expect(streamingCardCommandButtonsFor(fixture())).toEqual([ADVISOR, COMPACT, advisor]
+    expect(streamingCardCommandButtonsFor(fixture())).toEqual([ADVISOR, COMPACT]
       .map(button => ({ label: button.label, digest: streamingCardCommandDigest(button) })));
     delete bot.streamingCardCommandButtons;
-    expect(streamingCardCommandButtonsFor(fixture())).toEqual([{ label: advisor.label, digest: streamingCardCommandDigest(advisor) }]);
-  });
-
-  it('a queued Advisor click types /advisor with the bot\'s model', () => {
-    Object.assign(bot, ON);
-    delete bot.streamingCardCommandButtons;
-    const ds = fixture();
-    ds.lastScreenStatus = 'idle';
-    queueCardCommand(ds, click(ds, claudeAdvisorCommandButton(ON)!, 0));
-    const d = deps();
-    expect(drainQueuedCardCommand(ds, d.value)).toBe('delivered');
-    expect(d.deliver.mock.calls[0]![1]).toBe('/advisor fable');
+    expect(streamingCardCommandButtonsFor(fixture())).toBeUndefined();
   });
 
   it('the note shows the latest /advisor result in this conversation', () => {

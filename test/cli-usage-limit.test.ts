@@ -65,6 +65,21 @@ describe('detectCliUsageLimit', () => {
     expect(result.retryReady).toBe(false);
   });
 
+  it('matches quota/limit reached/exceeded when whitespace is a tab or repeated spaces', () => {
+    // Antigravity's native/composer gates accept `[ \\t]+` between the noun and
+    // the verb; the shared detector must classify the same shape end to end.
+    const now = new Date('2026-12-11T10:00:00Z');
+    for (const text of [
+      'Third-party quota\treached. Please switch. Resets in 1h00m00s.',
+      'Third-party quota  reached. Please switch. Resets in 1h00m00s.',
+      'individual limit\texceeded. Resets in 2h00m00s.',
+    ]) {
+      const result = detectCliUsageLimit(text, now);
+      expect(result.limited, text).toBe(true);
+      if (result.limited) expect(result.kind).toBe('usage');
+    }
+  });
+
   it('detects blocking rate-limit output with a concrete retry time', () => {
     const result = detectCliUsageLimit(
       'Rate limit exceeded. Try again at 10:36 PM.',

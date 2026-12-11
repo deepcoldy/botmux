@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_HOOK_INSTALL } from '../hook-installer.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { parseAntigravityModels } from './antigravity-models.js';
 import { existsSync, statSync, openSync, readSync, closeSync, fstatSync, readFileSync } from 'node:fs';
@@ -535,6 +536,8 @@ export function parseAntigravityFooterSubagents(screen: string): number | undefi
   return parseAntigravityFooterCounts(screen)?.subagents;
 }
 
+const ANTIGRAVITY_QUOTA_BANNER_RE = /^⚠(?:️)?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?quota[ \t]+(?:reached|exceeded)\./i;
+
 /** Extract `composer:<Error ID>` iff the live viewport ends in Antigravity's
  *  own footerless quota/error/composer layout (never model/tool output). */
 export function extractAntigravityErrorComposerKey(screen: string): `composer:${string}` | undefined {
@@ -544,7 +547,7 @@ export function extractAntigravityErrorComposerKey(screen: string): `composer:${
   const rows = plain.slice(0, match.index).trimEnd().split('\n');
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
-    if (/^⚠(?:️)?[ \t]*Individual quota reached\./.test(row)) {
+    if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
       return `composer:${match[1]!}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;
@@ -1805,7 +1808,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
     systemHints: BOTMUX_SHELL_HINTS,
     skillsDir: '~/.gemini/config/skills',
-    hookInstall: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
+    hookInstall: ANTIGRAVITY_HOOK_INSTALL,
     // The hook takes ask_question over, but falls back to agy's own picker
     // when it cannot (agy without hooks, an unparseable hooks.json, botmux
     // moved): keep the botmux-ask skill as the fallback, like TRAE does next

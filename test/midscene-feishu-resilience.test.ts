@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BoundedSerialQueue } from './e2e-browser/load-queue.js';
+import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import {
   closePageContextBounded,
   ensureMessengerVisionReady,
@@ -53,6 +54,52 @@ function installDocument(opts: { search?: any[]; rows?: any[]; title?: string; b
 }
 
 describe('Feishu Messenger shell readiness', () => {
+  it('runs the Node+tsx predicate in an isolated browser global', async () => {
+    // CI imports via tsx, then Playwright serializes the function into a page.
+    // Calling it directly would retain transpiler helpers from the Node module.
+    const source = `
+      import { runInNewContext } from 'node:vm';
+      import { messengerShellReady } from './test/e2e-browser/helpers.ts';
+      const results = [];
+      for (const scenario of ['feed', 'skeleton', 'search', 'covered', 'blank']) {
+        const el = {
+          textContent: scenario === 'search' ? 'Search' : 'Project chat',
+          innerText: scenario === 'search' ? 'Search' : 'Project chat',
+          getBoundingClientRect: () => ({left: 180, right: 480, top: 100, width: 300, height: 64}),
+          getAttribute: () => null,
+          hasAttribute: () => false,
+          closest: () => scenario === 'skeleton' ? {} : null,
+          querySelector: () => null,
+          contains: other => other === el,
+        };
+        const document = {
+          title: 'Messenger - Feishu', body: {innerText: 'Messages'},
+          documentElement: {clientWidth: 1920, clientHeight: 1080},
+          querySelectorAll: selector => scenario === 'blank' ? [] :
+            selector === 'body *' || scenario === 'search' ? [el] : [],
+          elementFromPoint: () => scenario === 'covered' ? null : el,
+        };
+        for (const requireChatList of [false, true]) {
+          results.push(runInNewContext('(' + messengerShellReady.toString() + ')(args)', {
+            document, args: {requireChatList},
+          }));
+        }
+      }
+      console.log(JSON.stringify(results));
+    `;
+    const child = spawnNodeTsScript('--input-type=module', ['-e', source], { stdio: 'pipe', timeout: 15_000 });
+    let stdout = '';
+    let stderr = '';
+    child.stdout!.on('data', (data) => { stdout += data; });
+    child.stderr!.on('data', (data) => { stderr += data; });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' });
+    expect(JSON.parse(stdout)).toEqual([true, true, false, false, true, false, false, false, false, false]);
+  }, 20_000);
+
   it('accepts a real feed row without requiring a Bot name in the virtual list', () => {
     installDocument({ rows: [element({ text: 'Unrelated project chat' })] });
     expect(messengerShellReady({ requireChatList: true })).toBe(true);
@@ -74,6 +121,41 @@ describe('Feishu Messenger shell readiness', () => {
 });
 
 describe('bounded Messenger loading', () => {
+  it('retries a rendering timeout and accepts the recovered shell', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const timeout = new Error('page.waitForFunction: Timeout 30000ms exceeded');
+    timeout.name = 'TimeoutError';
+    const close = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      waitForFunction: vi.fn().mockRejectedValueOnce(timeout).mockResolvedValueOnce(undefined),
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).resolves.toBeUndefined();
+    expect(page.goto).toHaveBeenCalledTimes(2);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    new ReferenceError('__name is not defined'),
+    new Error('page.waitForFunction: ReferenceError: __name is not defined'),
+    new Error('page.waitForFunction: TypeError: el.contains is not a function'),
+    new Error('page.waitForFunction: SyntaxError: Unexpected token'),
+  ])('surfaces predicate exceptions and closes the context without retrying: %s', async (error) => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const close = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      waitForFunction: vi.fn(async () => { throw error; }),
+      title: vi.fn(async () => 'Messenger'),
+      url: () => 'https://tenant.feishu.cn/next/messenger',
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).rejects.toMatchObject({ cause: error });
+    expect(page.goto).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it('times out a waiter behind a stuck head and never runs its expired task', async () => {
     const queue = new BoundedSerialQueue(30);
     let now = 100_000;

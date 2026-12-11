@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { parseScheduledTurnId } from '../core/scheduled-turn-id.js';
 import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -34,6 +35,7 @@ interface ChatIndex {
   deliveries: Record<string, ProtectedResultRecord>;
 }
 const MESSAGE_ID = /^om_[A-Za-z0-9_-]{1,200}$/;
+const isSourceTurnId = (turnId: string) => MESSAGE_ID.test(turnId) || parseScheduledTurnId(turnId) !== null;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,200}$/;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERIES = 2_000;
@@ -41,7 +43,7 @@ export const PROTECTED_RESULT_PLACEHOLDER = '[受保护的查询结果：仅可�
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function validateContext(context: ProtectedResultContext): void {
-  if (!CHAT_ID.test(context.chatId) || !MESSAGE_ID.test(context.turnId)
+  if (!CHAT_ID.test(context.chatId) || !isSourceTurnId(context.turnId)
     || !/^cli_[A-Za-z0-9_-]{1,100}$/.test(context.appId)
     || !/^[a-z0-9][a-z0-9._-]{0,100}$/.test(context.pluginId)
     || !/^[A-Za-z0-9._-]{1,200}$/.test(context.sessionId)
@@ -112,7 +114,7 @@ export class ProtectedResultStore {
             || !record.objects?.some(object => object.kind === 'document' && object.id === id))
           || record.status === 'aborted')
         || !Array.isArray(record.acknowledgedTurns) || record.acknowledgedTurns.length > 256
-        || record.acknowledgedTurns.some(turn => !MESSAGE_ID.test(turn))
+        || record.acknowledgedTurns.some(turn => !isSourceTurnId(turn))
         || record.resources.some(resource => typeof resource !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(resource))) {
         throw new Error('protected_result_invalid_index');
       }
@@ -217,7 +219,7 @@ export class ProtectedResultStore {
       record.updatedAt = this.options.now?.() ?? Date.now();
     });
   }
-  private indices(): ChatIndex[] {
+  private indices(onUnreadable?: (path: string) => void): ChatIndex[] {
     let names: string[];
     try {
       const root = lstatSync(this.root);
@@ -227,10 +229,17 @@ export class ProtectedResultStore {
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
     return names.filter(name => /^[a-f0-9]{64}\.json$/.test(name))
-      .map(name => {
-        const value = this.readPath(join(this.root, name));
-        if (!value) throw new Error('protected_result_missing_index');
-        return value;
+      .flatMap(name => {
+        const path = join(this.root, name);
+        try {
+          const value = this.readPath(path);
+          if (!value) throw new Error('protected_result_missing_index');
+          return [value];
+        } catch (error) {
+          if (!onUnreadable) throw error;
+          onUnreadable(path);
+          return [];
+        }
       });
   }
   registerObject(context: ProtectedResultContext, deliveryId: string, object: ProtectedResultObject): void {
@@ -363,18 +372,56 @@ export class ProtectedResultStore {
       && record.acknowledgedTurns.includes(turnId) && record.context.responseKind !== 'auxiliary'
       && record.status !== 'aborted'));
   }
+  /** One consistent snapshot for callers whose settlement depends on both
+   * completed and uncertain state (a writer may commit between separate reads). */
+  finalDeliveryStatus(appId: string, sessionId: string, turnId: string, chatId?: string, mayHaveTransferred = false): {
+    completed: string[] | undefined;
+    completedChatId?: string;
+    uncertain: boolean;
+  } {
+    const matchingRecords = (indices: ChatIndex[]): ProtectedResultRecord[] => indices
+      .flatMap(index => Object.values(index.deliveries))
+      .filter(record => record.context.appId === appId && record.context.sessionId === sessionId
+        && record.acknowledgedTurns.includes(turnId) && record.context.responseKind !== 'auxiliary'
+        && record.status !== 'aborted');
+    const summarize = (records: ProtectedResultRecord[]): {
+      completed: string[] | undefined; completedChatId?: string; uncertain: boolean;
+    } => {
+      let completed: string[] | undefined;
+      let completedChatId: string | undefined;
+      let uncertain = false;
+      for (const record of records) {
+        if (!completed && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary')) {
+          completed = [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
+            .map(message => message.messageId);
+          completedChatId = record.context.chatId;
+        }
+        if (['pending', 'unknown'].includes(record.status)) uncertain = true;
+      }
+      return { completed, ...(completedChatId ? { completedChatId } : {}), uncertain };
+    };
+    // A valid historical primary completion is durable evidence and outranks
+    // current uncertainty, object-only records, or damage. Without a completion,
+    // current damage is always unknown; historical damage is unknown only for a
+    // session whose route revision proves it may have crossed chats. This keeps
+    // unrelated corruption isolated for ordinary, never-transferred sessions.
+    let currentUnreadable = false;
+    let historicalUnreadable = false;
+    const currentPath = chatId ? this.path(chatId) : undefined;
+    const snapshot = chatId === undefined ? this.indices() : this.indices(path => {
+      if (path === currentPath) currentUnreadable = true;
+      else historicalUnreadable = true;
+    });
+    const result = summarize(matchingRecords(snapshot));
+    if (result.completed?.length) return result;
+    return { ...result,
+      uncertain: result.uncertain || currentUnreadable || (mayHaveTransferred && historicalUnreadable) };
+  }
   completedFinal(appId: string, sessionId: string, turnId: string): string[] | undefined {
-    const record = this.indices().flatMap(index => Object.values(index.deliveries)).find(record =>
-      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
-      && record.context.responseKind !== 'auxiliary'
-      && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary'));
-    return record ? [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
-      .map(message => message.messageId) : undefined;
+    return this.finalDeliveryStatus(appId, sessionId, turnId).completed;
   }
   hasUncertainFinal(appId: string, sessionId: string, turnId: string): boolean {
-    return this.indices().some(index => Object.values(index.deliveries).some(record =>
-      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
-      && record.context.responseKind !== 'auxiliary' && ['pending', 'unknown'].includes(record.status)));
+    return this.finalDeliveryStatus(appId, sessionId, turnId).uncertain;
   }
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });

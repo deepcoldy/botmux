@@ -20,6 +20,17 @@ function fixture(overrides: Partial<ProtectedResultOriginalReadRequest> = {}) {
 afterEach(() => vi.useRealTimers());
 
 describe('host-owned protected-result read grants', () => {
+  it('does not turn a scheduled execution into an original-message read grant', async () => {
+    const turnId = 'schedule:synthetic_task:00000000-0000-4000-8000-000000000001';
+    const f = fixture({ messageId: turnId });
+    const scheduled = { ...binding, taskId: turnId };
+    const proof = await f.host.authorize(scheduled);
+    expect(proof).toBeUndefined();
+    expect(f.resolveRequest).not.toHaveBeenCalled();
+    await runWithProtectedResultReadAuthorization(scheduled, proof, async () => {
+      expect(isProtectedResultReadAuthorized(object)).toBe(false);
+    });
+  });
   it.each(['帮我看看', '解释一下', '帮我解释一下', '这个数说明什么', '这个数据说明什么'])('recognizes familiar original read intent through the real context helper: %s', async phrase => {
     const content = `${phrase} https://example.feishu.cn/docx/doc_original`;
     expect(hasExplicitProtectedResultReadIntent(content)).toBe(true);

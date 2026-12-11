@@ -3,10 +3,11 @@ import type { Session } from '../types.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
-type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
+type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'projectRouteRevision' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
 
 export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | 'message' | undefined;
 
@@ -122,10 +123,12 @@ export function feedbackPolicyForScheduledSend<T extends { audience: string }>(i
 
 interface SendFailure {
   taskId: string;
-  runId: string;
+  runId?: string;
   turnId: string;
   unknown: boolean;
   error: string;
+  /** Worker-side protected handoff evidence has an exact turn but no runId. */
+  protectedHandoff?: true;
 }
 
 function failurePath(dataDir: string, session: ScheduleSession, turnId: string): string {
@@ -141,9 +144,41 @@ function readFailure(dataDir: string, session: ScheduleSession, turnId: string):
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe scheduled send observation');
   const raw = JSON.parse(readFileSync(path, 'utf8')) as SendFailure;
   const run = scheduledSessionRun(session, turnId);
-  if (raw.taskId !== run?.taskId || raw.runId !== run.runId || raw.turnId !== turnId
+  if (raw.taskId !== run?.taskId || raw.turnId !== turnId
+    || (raw.protectedHandoff === true ? raw.runId !== undefined || raw.unknown !== true : raw.runId !== run.runId)
+    || (raw.protectedHandoff !== undefined && raw.protectedHandoff !== true)
     || typeof raw.unknown !== 'boolean' || typeof raw.error !== 'string') return;
   return raw;
+}
+
+/** Record a worker-side protected handoff with no acknowledged daemon receipt.
+ * The worker knows the exact host-authenticated schedule turn but a live
+ * continuation need not have that run's id in its init snapshot. The sidecar is
+ * observability-only and deliberately carries neither business content nor a
+ * retry grant; settlement resolves the current run from its own session row. */
+export function recordScheduledProtectedHandoffUnknown(
+  dataDir: string,
+  session: Pick<Session, 'sessionId' | 'larkAppId'>,
+  turnId: string,
+): void {
+  const taskId = parseScheduledTurnId(turnId);
+  if (!taskId || !session.larkAppId) return;
+  const ledger = new TurnSendLedger(dataDir);
+  const path = ledger.scheduleFailurePath({ larkAppId: session.larkAppId, sessionId: session.sessionId, turnId });
+  const directory = ledger.sessionDirectory(session.sessionId);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const dir of [ledger.directory, directory]) {
+    if (!lstatSync(dir).isDirectory() || lstatSync(dir).isSymbolicLink()) {
+      throw new Error('Unsafe scheduled send directory');
+    }
+  }
+  withFileLockSync(path, () => {
+    const failure: SendFailure = {
+      taskId, turnId, unknown: true, protectedHandoff: true,
+      error: 'protected result host handoff did not produce an acknowledged receipt',
+    };
+    atomicWriteFileSync(path, JSON.stringify(failure), { mode: 0o600, durable: true, followTargetSymlink: false });
+  });
 }
 
 /** Observability only. This sidecar never grants identity or authorizes retry. */
@@ -179,7 +214,7 @@ export class ScheduleSendAttempt {
 
 export type ScheduledSendSettlement =
   | { state: 'ignored' | 'silent' | 'in_flight' }
-  | { state: 'delivered'; messageId: string }
+  | { state: 'delivered'; messageId: string; targetChatId?: string }
   | { state: 'failed'; taskId: string; runId: string; errorCode: 'schedule_send_rejected' | 'schedule_send_unknown'; error: string };
 
 /** How long a send that is still being delivered may hold back its settlement
@@ -211,11 +246,34 @@ export function settleScheduledSend(
   const key = { sessionId: session.sessionId, larkAppId: session.larkAppId, turnId };
   const unknown = (error: string): ScheduledSendSettlement => ({ state: 'failed', taskId: run.taskId,
     runId: run.runId, errorCode: 'schedule_send_unknown', error });
+  const readProtectedFinal = (): { completed: string[] | undefined; completedChatId?: string; uncertain: boolean } => {
+    try {
+      return new ProtectedResultStore(dataDir)
+        .finalDeliveryStatus(key.larkAppId, key.sessionId, turnId, session.chatId,
+          (session.projectRouteRevision ?? 1) > 1);
+    } catch {
+      // An unreadable current-chat index is not evidence of silence. Convert it
+      // to explicit unknown accounting; a later reconciliation can observe a
+      // repaired/completed record instead of abandoning this run after retries.
+      return { completed: undefined, uncertain: true };
+    }
+  };
+  const protectedDelivered = (
+    final: { completed: string[]; completedChatId?: string },
+  ): ScheduledSendSettlement => ({
+    state: 'delivered', messageId: final.completed[0],
+    ...(final.completedChatId && final.completedChatId !== session.chatId
+      ? { targetChatId: final.completedChatId } : {}),
+  });
   // A sender that is still delivering writes the receipt itself; its publication
-  // is pending, not unknown, until it finishes or the wait expires.
+  // is pending, not unknown, until it finishes or the wait expires. A confirmed
+  // protected primary receipt is already a real external effect and wins even
+  // when an older ordinary send is still settling or expired.
   const whileDelivering = (): ScheduledSendSettlement => {
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const protectedFinal = readProtectedFinal();
+    if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
     return inFlight.expired
       ? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
       : { state: 'in_flight' };
@@ -223,6 +281,16 @@ export function settleScheduledSend(
   const settle = (): ScheduledSendSettlement => {
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    // Protected host delivery has its own receipt store and deliberately writes
+    // neither the ordinary final ledger nor a ScheduleSendAttempt sidecar. A
+    // confirmed primary receipt outranks older ordinary failures/publication;
+    // uncertainty must likewise outrank a definite rejection from another arm.
+    // Object-only deliveries have no primary message receipt and remain silent.
+    const protectedFinal = readProtectedFinal();
+    if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
+    if (protectedFinal.uncertain) {
+      return unknown('scheduled protected result delivery remains uncertain');
+    }
     const failure = readFailure(dataDir, session, turnId);
     if (failure) {
       return { state: 'failed', taskId: run.taskId, runId: run.runId,
@@ -252,10 +320,10 @@ export function settleScheduledSend(
 export interface ScheduledDeliveryAccounting {
   /** Both return false once a newer run owns the task. */
   recordFailure(taskId: string, runId: string, error: string, errorCode: string): boolean;
-  recordDelivered(taskId: string, runId: string): boolean;
+  recordDelivered(taskId: string, runId: string, targetChatId?: string): boolean;
   /** Both return false while the run's execution-log row is not available. */
   markRunLogFailed(taskId: string, runId: string, failure: { error: string; errorCode: string }): boolean;
-  markRunLogDelivered(taskId: string, runId: string): boolean;
+  markRunLogDelivered(taskId: string, runId: string, targetChatId?: string): boolean;
 }
 
 export type ScheduledDeliveryStep =
@@ -279,11 +347,11 @@ export function reconcileScheduledDelivery(
   if (!run || (delivery.state !== 'failed' && delivery.state !== 'delivered')) return { next: 'settled', delivery };
   const current = delivery.state === 'failed'
     ? accounting.recordFailure(run.taskId, run.runId, delivery.error, delivery.errorCode)
-    : accounting.recordDelivered(run.taskId, run.runId);
+    : accounting.recordDelivered(run.taskId, run.runId, delivery.targetChatId);
   if (!current) return { next: 'settled', delivery, superseded: true };
   const logged = delivery.state === 'failed'
     ? accounting.markRunLogFailed(run.taskId, run.runId, { error: delivery.error, errorCode: delivery.errorCode })
-    : accounting.markRunLogDelivered(run.taskId, run.runId);
+    : accounting.markRunLogDelivered(run.taskId, run.runId, delivery.targetChatId);
   return logged ? { next: 'settled', delivery } : { next: 'retry_log', delivery };
 }
 

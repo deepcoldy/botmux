@@ -1566,6 +1566,8 @@ export interface SessionGroupConfig {
 
 
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+  /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
+  internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
   larkAppId: string;
   larkAppSecret: string;
   /** Additive transport selection. Absent and explicit direct are identical. */
@@ -2554,10 +2556,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Claude Code: a card effort pick reloads the idle session in place (conversation kept)
    *  instead of waiting for the next restart. Default off. */
   claudeEffortApplyNow?: boolean;
-  /** Claude Code: live-card Advisor button typing `/advisor <claudeAdvisorButtonModel>`,
-   *  plus a note once the CLI reports the result. Default off. */
+  /** Claude Code: live-card Advisor picker (follow default / on / off) for that
+   *  session only, never Claude Code's global setting. Default off. */
   claudeAdvisorButton?: boolean;
-  /** Model the Advisor button passes to `/advisor` (one alias or id). Default `opus`. */
+  /** Model the Advisor picker's "on" uses (one alias or id). Default `opus`. */
   claudeAdvisorButtonModel?: string;
   /**
    * Opt-in (default off): prefer the manual session title or the CLI's native
@@ -5828,6 +5830,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       usageProvider,
       cardFooterExtension,
       budget: budget ?? undefined,
+      // 内部任务协议接入块不在解析层改写：daemon 的 validInternalTaskIngressConfig
+      // 是唯一校验缝，非法 enabled 块要保留到那里触发 warn 并 fail-closed，而不是在此静默丢弃。
+      internalTaskIngress: entry.internalTaskIngress as BotConfig['internalTaskIngress'],
     };
     const nativeSubagentRuntimeStatus: NativeSubagentRuntimeConfigState['status'] =
       entryCliId !== 'traex' || (normalizedNativeSubagentRuntime.ok && !normalizedNativeSubagentRuntime.value)

@@ -214,16 +214,26 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 - 命令会原样输入给 CLI：botmux 自己的命令（如 `/close`、`/restart`）不会被执行；会弹出选择框的命令（比如不带参数的 `/model`）会停在选择框里，请写上参数。
 - 只对 botmux 自己启动的本地 Claude Code 会话显示，接管的终端、远程后端和无头会话不显示。按钮和关闭会话一样需要操作权限。
 - 不配置就没有按钮，卡片和以前一样。
-- Advisor 有单独的开关，不用在这里配置，见下面的「Advisor 按钮」。
+- Advisor 有单独的开关，不用在这里配置，见下面的「Advisor 选项」。
 
-### Advisor 按钮
+### Advisor 选项
 
-`claudeAdvisorButton` 打开后（Dashboard「实时卡片按钮」里的「Advisor 按钮」，或 `/botconfig set claudeAdvisorButton on`），Claude Code 会话的实时卡上多一个「🧠 Advisor」按钮，点一下等于在会话里输入 `/advisor <模型>`。模型用 `claudeAdvisorButtonModel` 设置，比如 `/botconfig set claudeAdvisorButtonModel fable`，默认 `opus`。默认关闭，不打开就没有这个按钮。
+`claudeAdvisorButton` 打开后（Dashboard「实时卡片按钮」里的「Advisor 选项」，或 `/botconfig set claudeAdvisorButton on`），Claude Code 会话的实时卡上多一个 Advisor 下拉框，只对当前会话生效。默认关闭，不打开就没有这个下拉框。
 
-- 按钮的发送、排队和权限规则和上面的命令按钮一样，不占 4 个名额。
-- Claude Code 回报 `Advisor set to <模型>` 后，按钮下面显示一行「🧠 Advisor 已开启：<模型>」。Claude Code 保存了选择但暂时不会用（比如当前主模型不支持 Advisor，或选的模型比主模型弱）时，这一行显示 Claude Code 自己的说明；命令被拒绝时（比如模型名写错）也显示 Claude Code 的原话，直到下一次 `/advisor`，Advisor 本身的设置不变；`/advisor off` 之后这一行消失。在飞书里手动发送的 `/advisor` 也会更新这一行；直接在终端里执行的（包括选择框）等卡片下次刷新时显示。
-- 这一行只反映本会话记录里执行过的 `/advisor`。Claude Code 会把 `/advisor` 的选择存成默认值，之后的新会话一开始就开着 Advisor，但卡片上没有这一行，在新会话里点一次按钮就会显示；会话里执行 `/clear` 之后这一行也会消失，Advisor 本身仍然开着。daemon 重启后等情况下，卡片从会话记录末尾往前找最近一次 `/advisor`，最多找 64 MB；对话很长、那之后又写了更多内容时，这一行会消失，再点一次按钮即可恢复。
-- 因为 `/advisor` 会改 Claude Code 的默认值，卡片上不提供「关闭 Advisor」按钮，需要时在会话里输入 `/advisor off`。
+| 选项 | 作用 |
+|------|------|
+| 跟随默认 | 不改动，按 Claude Code 自己的设置来（包括 `/advisor` 存下的默认值） |
+| 开 · <模型> | 本会话用这个模型当 Advisor。模型用 `claudeAdvisorButtonModel` 设置，比如 `/botconfig set claudeAdvisorButtonModel fable`，默认 `opus` |
+| 关 | 本会话不用 Advisor，即使 Claude Code 的默认设置是开着的 |
+
+- 选择保存在会话记录里，这个会话以后每次启动都带上（「开」通过启动参数 `--advisor <模型>`，「关」通过环境变量 `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`），不会写进 Claude Code 的全局设置，其它会话不受影响。从没选过的会话保持「跟随默认」，和以前一样。
+- 会话空闲时，选完立即原地重载（`--resume`，对话保留）。正在跑一轮、有后台任务、或还有没发出的输入时先保存，等这一轮结束自动重载；会话当前没有在运行的进程时，下次启动生效。下拉框下面的说明会显示还在等重载还是等下次启动。
+- 每次选择只自动重载一次。重载没能发起或没有生效时，说明会变成「会话下次启动时生效」；想马上再试，在话题里发 `/restart`，或在下拉框里再选一次同一项。
+- 「开」用的模型 Claude Code 不接受时（比如模型名写错），进程会启动失败；botmux 会把本会话改回「跟随默认」，接着原来的对话再启动一次（对话保留），并在话题里说明。
+- 关掉 `claudeAdvisorButton` 后，卡片上不再有下拉框，正在运行的进程不受影响。之后 `/restart`、CLI 崩溃后的自动重启、新开或恢复会话都按「跟随默认」启动；改思考强度这类原地重载和 botmux 自己做的修复性重启，沿用进程当前的设置。已经选过的值保留在会话记录里，重新打开开关后恢复：进程没在用这个选择的，在下一次空闲时重载。
+- 只对 botmux 自己启动的本地 Claude Code 会话显示，需要 Claude Code 2.1.300 或更高版本；接管的终端、远程后端、无头会话和更早的版本不显示。机器人环境变量或启动环境里已经设置了 `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` 时也不显示，因为它优先于卡片上的选择。下拉框和关闭会话一样需要操作权限。
+- 在会话里输入 `/advisor` 仍是 Claude Code 自己的命令，会改它的全局默认值。下拉框还在「跟随默认」时，卡片上会显示本会话记录里最近一次 `/advisor` 的结果（「🧠 Advisor 已开启：<模型>」，或 Claude Code 自己的说明）；在下拉框里选过之后以下拉框为准，不再显示这一行。daemon 重启后等情况下，卡片从会话记录末尾往前找最近一次 `/advisor`，最多找 64 MB。
+- 以前版本卡片上的「🧠 Advisor」按钮已经去掉；旧卡片上的这个按钮点了只会提示按钮已过期，不会再执行 `/advisor`。
 
 ### 改思考强度立即生效
 

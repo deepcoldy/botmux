@@ -24,10 +24,14 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
   usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
-  refreshStreamingCardUsage, buildStreamingCardJson,
+  refreshStreamingCardUsage, buildStreamingCardJson, refreshElapsedCards,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
+import {
+  armStartingCardHealth,
+  startingCardHealthStalledStatus,
+} from '../src/core/starting-card-health.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
@@ -333,7 +337,7 @@ async function withActivityClock(run: () => Promise<void>): Promise<void> {
   }
 }
 
-async function beginActivity(cliId: 'traex' | 'codex', usageDisplay: 'streaming' | 'footer' | 'off'): Promise<void> {
+async function beginActivity(cliId: 'traex' | 'codex' | 'antigravity' | 'claude-code', usageDisplay: 'streaming' | 'footer' | 'off'): Promise<void> {
   registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId, replyCardMode: 'legacy', usageDisplay });
   ds.session.cliId = cliId;
   ds.currentTurnId = 'om_turn';
@@ -350,6 +354,67 @@ async function activityScreen(content: string): Promise<void> {
 }
 
 describe('activity-triggered refresh boundaries', () => {
+  it.each([
+    ['antigravity', 'group'], ['antigravity', 'p2p'], ['claude-code', 'group'], ['codex', 'p2p'],
+  ] as const)('refreshes an existing %s %s card only for live verified work', async (cliId, chatType) => {
+    await withActivityClock(async () => {
+      ds.chatType = chatType;
+      expect(refreshElapsedCards(activeSessions)).toBe(0);
+      await beginActivity(cliId, 'off');
+      const sweep = () => refreshElapsedCards(activeSessions);
+      vi.setSystemTime(Date.now() + 28_000);
+      expect(sweep()).toBe(0);
+      vi.setSystemTime(Date.now() + 1_000);
+      const firstPatchAt = Date.now();
+      expect(sweep()).toBe(1);
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      const line = card.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
+      expect(line).toContain(t('card.status.worker_alive', undefined, 'zh'));
+      expect(line).toContain(t('card.status.activity_elapsed', { seconds: 30 }, 'zh'));
+      expect(streamCardLabel(ds)).not.toHaveProperty('progressAgeSeconds');
+      vi.setSystemTime(firstPatchAt + 29_999);
+      expect(sweep()).toBe(0);
+      vi.setSystemTime(firstPatchAt + 30_000);
+      expect(sweep()).toBe(1);
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      vi.setSystemTime(Date.now() + 30_000);
+      worker.killed = true;
+      expect(sweep()).toBe(0);
+      worker.killed = false;
+      for (const status of ['idle', 'stalled'] as const) {
+        ds.lastScreenStatus = status;
+        expect(sweep()).toBe(0);
+      }
+      ds.lastScreenStatus = 'working';
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId, noCardChats: [ds.chatId] });
+      expect(sweep()).toBe(0);
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId });
+      await worker.listeners('message')[0]({ type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn', dispatchAttempt: 1, status: 'completed' });
+      expect(sweep()).toBe(0);
+    });
+  });
+
+  it('uses the scheduled usage paint for active cards and skips a suppressed turn', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'streaming');
+      await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'model_output' });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      mocks.patch.mockClear();
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS * 3);
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      const line = content.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
+      expect(line).toContain(t('card.status.activity_progress_age', { seconds: 36 }, 'zh'));
+      expect(refreshElapsedCards(activeSessions)).toBe(0);
+
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'codex', usageDisplay: 'off' });
+      ds.lastScreenStatusFromSuppressedFrame = true;
+      expect(refreshElapsedCards(activeSessions)).toBe(0);
+      expect(streamCardLabel(ds)).toBeUndefined();
+    });
+  });
+
   it('reads queue notification live while keeping the shared queue observation', async () => {
     await beginActivity('traex', 'streaming');
     ds.lastScreenContent = '◆ Queued for capacity (3s • esc to interrupt)';
@@ -629,6 +694,131 @@ describe('activity-triggered refresh boundaries', () => {
       expect(patchedWaitingContent()).toContain(
         t('card.wait.hint.dispatch.queued', { cliName: getCliDisplayName('doubao') }, 'zh'));
       expect(sessionWaiting(ds)?.dispatch).toMatchObject({ state: 'queued', cliId: 'doubao' });
+    });
+  });
+
+  it('repaints an Antigravity waiting card out of Queued immediately on native_input_consumed even when usage display is off', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity', replyCardMode: 'legacy', usageDisplay: 'off' });
+      ds.session.cliId = 'antigravity';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      let row: Record<string, any> = JSON.parse(JSON.stringify(composeRowFromActive(ds, { includeTokenUsage: false })));
+      const stopView = dashboardEventBus.subscribe((event: any) => {
+        if (event.type !== 'session.update' || event.body.sessionId !== ds.session.sessionId) return;
+        row = { ...row, ...JSON.parse(JSON.stringify(event.body.patch)) };
+      });
+      try {
+        await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+        await worker.listeners('message')[0]({
+          type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+        });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.queued', undefined, 'zh'));
+        expect(ds.usageRefreshTimer).toBeDefined();
+
+        // Advance one waiting tick so the card visibly shows elapsed wait seconds.
+        await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+        const patchesBeforeConsumed = mocks.patch.mock.calls.length;
+
+        // Antigravity absorbs the follow-up mid-turn and emits native_input_consumed
+        // without any idle edge or screen_update. The card must repaint immediately
+        // out of Queued to working and disarm the waiting-only refresh timer.
+        await worker.listeners('message')[0]({
+          type: 'native_input_consumed',
+          turnId: 'om_next',
+          proofKind: 'antigravity_transcript_user_input',
+        });
+        await vi.waitFor(() => expect(mocks.patch.mock.calls.length).toBe(patchesBeforeConsumed + 1));
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(sessionWaiting(ds)).toBeUndefined();
+        expect(row.waiting).toBeNull();
+        expect(patchedHeaders().at(-1)).toContain(t('card.status.working', undefined, 'zh'));
+        expect(patchedHeaders().at(-1)).not.toContain(t('card.wait.dispatch.queued', undefined, 'zh'));
+        expect(patchedWaitingContent()).toBeUndefined();
+        expect(usageRefreshShouldRun(ds)).toBe(false);
+
+        // No further periodic card PATCHes once both usage display and waiting are inactive.
+        await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS * 2);
+        expect(mocks.patch.mock.calls.length).toBe(patchesBeforeConsumed + 1);
+      } finally {
+        stopView();
+      }
+    });
+  });
+
+  it('ignores an obsolete Antigravity dispatchAttempt and repaints only when the current attempt is consumed', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity', replyCardMode: 'legacy', usageDisplay: 'off' });
+      ds.session.cliId = 'antigravity';
+      ds.currentTurnId = 'om_next';
+      ds.turnDispatchAttemptHighWater = { turnId: 'om_next', dispatchAttempt: 2 };
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+      await worker.listeners('message')[0]({
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+      });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const patchesBeforeConsumed = mocks.patch.mock.calls.length;
+
+      await worker.listeners('message')[0]({
+        type: 'native_input_consumed',
+        turnId: 'om_next',
+        dispatchAttempt: 1,
+        proofKind: 'antigravity_transcript_user_input',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionWaiting(ds)?.dispatch).toMatchObject({ state: 'queued', cliId: 'antigravity' });
+      expect(mocks.patch.mock.calls.length).toBe(patchesBeforeConsumed);
+
+      await worker.listeners('message')[0]({
+        type: 'native_input_consumed',
+        turnId: 'om_next',
+        dispatchAttempt: 2,
+        proofKind: 'antigravity_transcript_user_input',
+      });
+      await vi.waitFor(() => expect(mocks.patch.mock.calls.length).toBe(patchesBeforeConsumed + 1));
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(sessionWaiting(ds)).toBeUndefined();
+      expect(patchedHeaders().at(-1)).toContain(t('card.status.working', undefined, 'zh'));
+    });
+  });
+
+  it('does not overwrite a stalled Antigravity waiting card on native_input_consumed', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity', replyCardMode: 'legacy', usageDisplay: 'off' });
+      ds.session.cliId = 'antigravity';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+      await worker.listeners('message')[0]({
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+      });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+
+      armStartingCardHealth(ds, 'om_next', 'om_card', (_entry, onSettled) => onSettled(true), {
+        delayMs: 1,
+        visiblyStarting: false,
+      });
+      await vi.waitFor(() => expect(startingCardHealthStalledStatus(ds, 'om_next')).toBe('stalled'));
+      const patchesBeforeConsumed = mocks.patch.mock.calls.length;
+
+      await worker.listeners('message')[0]({
+        type: 'native_input_consumed',
+        turnId: 'om_next',
+        proofKind: 'antigravity_transcript_user_input',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(startingCardHealthStalledStatus(ds, 'om_next')).toBe('stalled');
+      expect(mocks.patch.mock.calls.length).toBe(patchesBeforeConsumed);
     });
   });
 
@@ -1018,12 +1208,12 @@ describe('Dashboard execution activity patches', () => {
     expect(activity).not.toHaveProperty('lastProgressAtMs');
   });
 
-  it.each(['streaming', 'footer', 'off'] as const)('leaves a non-Trae card on the plain working header (usage %s)', async usageDisplay => {
+  it.each(['streaming', 'footer', 'off'] as const)('adds verified elapsed time under the working header (usage %s)', async usageDisplay => {
     registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'legacy', usageDisplay });
     ds.lastScreenStatus = 'idle';
     await startTurn('om_turn');
     expect(composeRowFromActive(ds, { includeTokenUsage: false }).executionActivity).toMatchObject({ source: 'turn-start' });
-    expect(streamCardLabel(ds)).toBeUndefined();
+    expect(streamCardLabel(ds)).toMatchObject({ activity: 'working', workerAlive: true });
     expect(patchedHeaders().at(-1)).toContain(t('card.status.working', undefined, 'zh'));
     if (usageDisplay !== 'streaming') expect(usageRefreshShouldRun(ds)).toBe(false);
   });

@@ -14,7 +14,8 @@ import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
-import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
+import { canSaveClaudeSessionSettings, claudeAdvisorControl, sessionUsesClaudeCode, setSessionClaudeAdvisor, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
+import { applyPendingClaudeAdvisor, forgetClaudeAdvisorApplyAttempt } from '../../core/claude-advisor-apply.js';
 /**
  * Lark card action handler — processes button clicks and dropdown selections
  * from Feishu interactive cards.
@@ -51,6 +52,7 @@ import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
 import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
+import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
 import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
@@ -2100,6 +2102,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     st.restartedBrowsers = [...new Set([...(st.restartedBrowsers ?? []), bundleId])];
     logger.info(`[overload] browser ${label} restarted by owner ${operatorOpenId} (relaunched=${result.relaunched})`);
     return JSON.parse(buildOverloadAlertCard(st));
+  }
+  if (value?.action === CLI_RUNTIME_UPGRADE_ACTION && larkAppId) {
+    return handleCliRuntimeUpgradeClick({
+      larkAppId, operatorOpenId, messageId: cardMessageId, nonce: value.nonce,
+    }, localeForBot(larkAppId));
   }
   // ─── tmux 升级提醒卡（tmux_upgrade_*）────────────────────────────────────
   // 不绑 session。管理员闸门 + 卡片 nonce + 同时只跑一个任务都在 advisor 里；
@@ -4521,7 +4528,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               }),
               post: card => sessionReply(rootId, card, 'interactive'),
             }),
-          });
+          }, { preserveClaudeAdvisor: true });
           if (!restart || restart.startFailure || restart.joined) return 'claude_saved' as const;
           logger.info(`[${tag(ds)}] Claude session effort ${effort} saved; in-place reload requested`);
           return 'claude_restarting' as const;
@@ -4564,6 +4571,61 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return {
         toast: { type: 'success', content: t(`card.effort.${mutation.value}`, undefined, loc) },
         card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)) },
+      };
+    }
+
+    // Claude Code Advisor picker: saved on this session only (never the CLI's
+    // user-wide default), applied by an in-place reload now or at the next
+    // settled turn boundary (core/claude-advisor-apply.ts).
+    if (actionType === 'set_claude_advisor') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const freshCard = () => (ds && ds.streamCardId === cardMessageId && !isStreamingCardParkedOrPending(ds) ? {
+        card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)) },
+      } : {});
+      // A rejected pick must not keep displaying the unsaved value.
+      const warning = (key: string) => ({ toast: { type: 'warning', content: t(key, undefined, loc) }, ...freshCard() });
+      if (!ds || !operatorOpenId || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) {
+        return warning('card.advisor.unavailable');
+      }
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
+        const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
+        if (current !== ds || value.session_id !== ds.session.sessionId
+          || !cardMessageId || cardMessageId !== ds.streamCardId
+          || value.card_nonce !== ds.streamCardNonce
+          || isStreamingCardParkedOrPending(ds)) return 'stale' as const;
+        const control = claudeAdvisorControl(ds);
+        if (!control) return 'unsupported' as const;
+        if (!validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) return 'unavailable' as const;
+        if (value.expected_advisor !== control.selected) return 'stale' as const;
+        // Picking the pending choice again asks for a new reload; any other
+        // pick is saved first.
+        if (data.action?.option !== control.selected || !control.pending) {
+          let saved: ReturnType<typeof setSessionClaudeAdvisor>;
+          try {
+            saved = setSessionClaudeAdvisor(ds, data.action?.option, { setBy: operatorOpenId });
+          } catch (error) {
+            logger.warn(`[${tag(ds)}] Advisor choice save failed: ${String(error)}`);
+            return 'save_failed' as const;
+          }
+          if (saved !== 'saved') return saved;
+        }
+        forgetClaudeAdvisorApplyAttempt(ds);
+        // Back to what the process runs. A reload already on its way may still
+        // carry the earlier pick; the turn boundary after it brings it back.
+        if (!claudeAdvisorControl(ds)?.pending) return isSessionRestartInFlight(ds) ? 'saved_waiting' as const : 'unchanged' as const;
+        const applied = applyPendingClaudeAdvisor(ds, {
+          postCard: (_ds, root, card) => sessionReply(root, card, 'interactive'),
+          log: (_ds, line) => logger.info(`[${tag(ds)}] ${line}`),
+        }, rootId);
+        return applied === 'restarting' ? 'restarting' as const
+          : applied === 'waiting' ? 'saved_waiting' as const : 'saved_next_start' as const;
+      });
+      if (!mutation.acquired) return warning('card.advisor.busy');
+      if (mutation.value !== 'restarting' && mutation.value !== 'saved_waiting'
+        && mutation.value !== 'saved_next_start' && mutation.value !== 'unchanged') return warning(`card.advisor.${mutation.value}`);
+      return {
+        toast: { type: 'success', content: t(`card.advisor.${mutation.value}`, undefined, loc) },
+        ...freshCard(),
       };
     }
 

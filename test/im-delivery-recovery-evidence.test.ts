@@ -82,7 +82,7 @@ describe('recovery evidence from original IM and native receipts', () => {
       expect(await readImDeliveryRecoveryEvidence(query, { ...origin })).toBeUndefined();
       expect(findRollout).not.toHaveBeenCalled();
       const result = await readImDeliveryRecoveryEvidence({ ...query }, origin);
-      expect(result?.summaryInput.approvedFacts).toHaveLength(1);
+      expect(result?.summaryInput.approvedFacts).toHaveLength(0);
       expect(findRollout).toHaveBeenCalledTimes(1);
       expect(openDb).toHaveBeenCalledTimes(1);
     } finally { openDb.mockRestore(); findRollout.mockRestore(); }
@@ -99,9 +99,7 @@ describe('recovery evidence from original IM and native receipts', () => {
     const actual = await readImDeliveryRecoveryEvidence(query);
     expect(actual).toEqual({ sourceMessageId: query.turnId, senderOpenId: 'ou_author',
       placement: { kind: 'thread', rootMessageId: 'om_root' }, summaryInput: { sourceTurnId: query.turnId, userTask: '请查原因',
-        approvedFacts: [{ kind: 'public_progress', sourceTurnId: query.turnId, text: '已看过配置' },
-          { kind: 'verified_result', sourceTurnId: query.turnId,
-            receipt: { scope: 'partial_result', finding: '原轮有 1 次命令成功返回，1 次命令返回错误。' } }] } });
+        approvedFacts: [{ kind: 'public_progress', sourceTurnId: query.turnId, text: '已看过配置' }] } });
     appendFileSync(rollout, asJsonl(transcriptTurn('ambiguous', original)));
     expect((await readImDeliveryRecoveryEvidence(query))?.summaryInput.approvedFacts).toHaveLength(1);
     recordSessionTurnReplies(query.dataDir, query.sessionId, query.turnId,
@@ -151,7 +149,7 @@ describe('recovery evidence from original IM and native receipts', () => {
     appendFileSync(rollout, asJsonl(rows));
     const facts = (await readImDeliveryRecoveryEvidence(query))!.summaryInput.approvedFacts;
     const findings = facts.map(f => f.kind === 'verified_result' && f.receipt.finding);
-    expect(findings).toHaveLength(5);
+    expect(findings).toHaveLength(4);
     expect(findings.some(x => x && x.includes('尝试核对本地 Git 缓存'))).toBe(true);
     expect(findings.some(x => x && x.includes('工作区的改动状态'))).toBe(true);
     expect(findings.some(x => x && x.includes('对象存在性检查成功'))).toBe(true);
@@ -171,7 +169,7 @@ describe('recovery evidence from original IM and native receipts', () => {
       id: 'case-' + i, command: ['/bin/bash', '-lc', script], exit_code: 0, status: 'completed' } }));
     rows.push(event('task_complete', nativeId)); appendFileSync(rollout, asJsonl(rows));
     const facts = (await readImDeliveryRecoveryEvidence(query))!.summaryInput.approvedFacts;
-    expect(facts).toHaveLength(1);
+    expect(facts).toHaveLength(0);
     expect(JSON.stringify(facts)).not.toContain('Skill');
   });
   it('pins only the matched native root turn model and omits ambiguous, invalid, or unrelated model metadata', async () => {
