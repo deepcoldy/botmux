@@ -638,6 +638,19 @@ export function getScheduleAuthorityRecord(
   return authorityStore.getRecord(effectiveAppId, id);
 }
 
+export function getSchedulePersonalRunAuthorization(id: string, appId: string):
+  import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationSnapshot | undefined {
+  if (authorityUnavailable || !authorityStore?.isInitialized(appId)) return undefined;
+  return authorityStore.personalRunAuthorization(appId, id);
+}
+
+export function setSchedulePersonalRunAuthorization(id: string, appId: string,
+  input: import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationUpdate):
+  import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationSnapshot {
+  if (authorityUnavailable || !authorityStore?.isInitialized(appId)) throw new Error('schedule_authority_unavailable');
+  return authorityStore.setPersonalRunAuthorization(appId, id, input);
+}
+
 export function registerBackgroundExecution(job: import('./background-execution-policy.js').BackgroundExecutionRegistration): void {
   if (authorityUnavailable || !authorityStore) throw new Error('schedule_authority_unavailable');
   authorityStore.registerBackgroundExecution(job);

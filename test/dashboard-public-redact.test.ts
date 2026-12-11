@@ -199,6 +199,12 @@ describe('redactGroupsForPublic', () => {
 });
 
 describe('redactSchedulesForPublic', () => {
+  it('does not publish personal consent keys or state', () => {
+    const [row] = redactSchedulesForPublic([{ id: 'task', name: 'query',
+      personalRunAuthorizationTaskKey: 'sha256:' + 'a'.repeat(64), personalRunAuthorizationRevision: 'private-revision',
+      personalRunAuthorization: { enabled: true } }]) as any[];
+    expect(row).toEqual({ id: 'task', name: 'query' });
+  });
   it('strips prompt, workingDir, and executable precondition material for anonymous visitors', () => {
     const out = redactSchedulesForPublic(sampleSchedules()) as any[];
     expect(out[0]).not.toHaveProperty('prompt');

@@ -27648,6 +27648,28 @@ button.ui-refresh-button.is-loading .ui-action-icon {
   color: var(--text);
 }
 
+.schedule-personal-auth-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 0;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--sh-lg);
+}
+.schedule-personal-auth-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+}
+.schedule-personal-auth-content { padding: 24px; overflow-wrap: anywhere; }
+.schedule-personal-auth-content h2 { margin: 0 0 16px; font-size: var(--fs-17); }
+.schedule-personal-auth-content p { line-height: 1.6; }
+.schedule-personal-auth-prompt { white-space: pre-wrap; max-height: 160px; overflow: auto; }
+.schedule-personal-auth-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.schedule-personal-auth-actions button { padding: 8px 12px; }
+
 .schedule-form-dialog-content {
   display: flex;
   flex-direction: column;

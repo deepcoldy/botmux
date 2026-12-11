@@ -10,6 +10,7 @@ import { Cron } from 'croner';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
+import { SchedulePersonalRunAuthorizationDialog } from './schedule-personal-run-authorization.js';
 import { useStoreSelector, useT, useDashboardLocale } from './react-hooks.js';
 import {
   CreateActionButton,
@@ -1251,6 +1252,7 @@ function ScheduleRowCard(props: {
   onOpenLogs(schedule: ScheduleRow, trigger: HTMLButtonElement): void;
   onClone(schedule: ScheduleRow): void;
   onEdit(schedule: ScheduleRow): void;
+  onAuthorize?(schedule: ScheduleRow): void;
   onDelete(schedule: ScheduleRow): void;
 }) {
   const { schedule: s, scheduleTimeZone, tr } = props;
@@ -1453,6 +1455,9 @@ function ScheduleRowCard(props: {
             />
           </div>
           <div className="schedule-actions-group schedule-actions-secondary">
+            {props.onAuthorize && <button type="button" className="schedule-action-button"
+              data-action="personal-run-authorization" disabled={props.batchBusy}
+              onClick={() => props.onAuthorize?.(s)}>{tr('schedules.personalAuth.title')}</button>}
             <button
               type="button"
               className="schedule-action-button schedule-clone-button"
@@ -1491,6 +1496,8 @@ function ScheduleRowCard(props: {
 
 export function SchedulesPage() {
   const tr = useT();
+  const [authorizationSchedule, setAuthorizationSchedule] = useState<ScheduleRow | null>(null);
+  const [authorizationOpen, setAuthorizationOpen] = useState(false);
   const { scheduleRows, scheduleTimeZone, schedulesReady } = useStoreSelector(snapshot => ({
     scheduleRows: [...snapshot.schedules.values()] as ScheduleRow[],
     scheduleTimeZone: snapshot.scheduleTimeZone,
@@ -2093,6 +2100,7 @@ export function SchedulesPage() {
                   onOpenLogs={openLogs}
                   onClone={openClone}
                   onEdit={openEdit}
+                  onAuthorize={s => { setAuthorizationSchedule(s); setAuthorizationOpen(true); }}
                   onDelete={s => void handleDelete(s)}
                 />
               ))}
@@ -2108,6 +2116,8 @@ export function SchedulesPage() {
         returnFocusRef={logTriggerRef}
         onClose={() => setLogSchedule(null)}
       />
+      {authorizationSchedule && <SchedulePersonalRunAuthorizationDialog open={authorizationOpen}
+        schedule={authorizationSchedule} tr={tr} onClose={() => setAuthorizationOpen(false)} />}
       <ScheduleFormModal
         key={`${formMode}-${editing?.id ?? cloning?.id ?? 'new'}-${formNonce}`}
         open={formOpen}

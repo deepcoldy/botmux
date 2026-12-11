@@ -441,6 +441,39 @@ describe('daemon records the Dashboard Feishu-login person as creator', () => {
     expect(record(id).task).toMatchObject({ ownerOpenId: OWNER, runAsClaim: claim });
   });
 
+  it('grants and revokes a saved task through its own signed Dashboard person', async () => {
+    bot.config.triggerUserAuth = { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'],
+      bytecloudExecution: 'read-machine-write-actor' };
+    const id = await create(ALICE.union);
+    const path = `/api/schedules/${id}/personal-run-authorization`;
+    const response = await signed('GET', path, undefined, ALICE.union);
+    expect(response.status).toBe(200);
+    const data = await response.json() as any;
+    expect(data.authorization).toMatchObject({ enabled: false, canEnable: true });
+    expect(JSON.stringify(data)).not.toMatch(/ou_alice|on_alice|token|jwt/);
+    const enabled = await signed('PUT', path, { enabled: true, taskKey: data.authorization.taskKey,
+      revision: data.authorization.revision }, ALICE.union);
+    expect(enabled.status).toBe(200);
+    expect(record(id)).toMatchObject({ runScopes: ['bytedcli'], credentialOpenId: ALICE.open });
+    const saved = (await enabled.json() as any).authorization;
+    const disabled = await signed('PUT', path, { enabled: false, taskKey: saved.taskKey, revision: saved.revision });
+    expect(disabled.status).toBe(200);
+    expect(record(id).runScopes).toEqual([]);
+  });
+
+  it('does not turn a management token into personal scheduled consent', async () => {
+    bot.config.triggerUserAuth = { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'],
+      bytecloudExecution: 'read-machine-write-actor' };
+    const id = await create(ALICE.union);
+    const path = `/api/schedules/${id}/personal-run-authorization`;
+    const data = await (await signed('GET', path)).json() as any;
+    expect(data.authorization).toMatchObject({ enabled: false, canEnable: false, reason: 'dashboard_person_required' });
+    const result = await signed('PUT', path, { enabled: true, taskKey: data.authorization.taskKey,
+      revision: data.authorization.revision });
+    expect(result.status).toBe(403);
+    expect(record(id).runScopes).toEqual([]);
+  });
+
   it('checks the editor against the chat in the authority record, not a rewritten schedules.json', async () => {
     const id = await create();
     // The sandboxed agent can rewrite its BOT_HOME projection; the authority
