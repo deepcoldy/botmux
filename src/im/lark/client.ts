@@ -1423,11 +1423,35 @@ export async function getChatNameAndMode(
  *                perspective (chat-scope by default) */
 export type ChatMode = 'group' | 'topic' | 'p2p';
 
+type ChatModeResolveResult =
+  | { mode: ChatMode }
+  | { mode: 'unknown'; failure: 'api' | 'unrecognized' | 'transport' | 'unexpected' };
+
+function isTransientChatModeTransportError(error: unknown): boolean {
+  const err = error as { code?: unknown; message?: unknown } | null | undefined;
+  if ((err as { name?: unknown } | null | undefined)?.name === 'LarkCallTimeoutError') return true;
+  const code = typeof err?.code === 'string' ? err.code.toUpperCase() : '';
+  if (
+    code === 'ECONNABORTED'
+    || code === 'ECONNRESET'
+    || code === 'ECONNREFUSED'
+    || code === 'ETIMEDOUT'
+    || code === 'EAI_AGAIN'
+    || code === 'ENETUNREACH'
+    || code === 'EHOSTUNREACH'
+    || code === 'EPIPE'
+  ) {
+    return true;
+  }
+  const message = String(err?.message ?? '').toLowerCase();
+  return /timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|fetch failed/.test(message);
+}
+
 /** `strict` records provenance: true only when the mode came from a successful
- *  chat.get classification (getChatModeStrict / getChatContext). getChatMode's
- *  lenient `unknown → group` fallback stores strict:false so callers that need
- *  proof (e.g. the substitute-card topicGroups gate) never treat a failed
- *  lookup as a confirmed flat group. */
+ *  chat.get classification (getChatModeStrict / getChatContext). Lenient
+ *  getChatMode fallbacks are not cached, so callers that need proof (e.g. the
+ *  substitute-card topicGroups gate) never treat a failed lookup as a confirmed
+ *  flat group. */
 const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number; strict: boolean }>(1000);
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode
 
@@ -1436,7 +1460,8 @@ const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a
  *  Cached per (appId, chatId) for 5 minutes. Errors fall back to 'group' so a
  *  flaky Lark API doesn't break message routing — chat-scope is the safer
  *  default than incorrectly forcing a thread, since users can always reply
- *  in-thread to escape it.
+ *  in-thread to escape it. A transport failure may reuse a previously confirmed
+ *  strict topology even after its TTL.
  *
  *  Calling this with a chat that's already known to be p2p (from
  *  message.chat_type === 'p2p') is fine but wasteful — prefer skipping the
@@ -1448,13 +1473,13 @@ const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a
  * `/card`). Always queries the API (no cache read), but populates the shared
  * cache on success so a following {@link getChatMode} hits it.
  */
-export async function getChatModeStrict(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'> {
+async function resolveChatModeStrict(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
     if (res.code !== 0) {
       logger.warn(`getChatModeStrict(${chatId}) failed: ${res.msg} (code: ${res.code})`);
-      return 'unknown';
+      return { mode: 'unknown', failure: 'api' };
     }
     // 'p2p' (single chat) lives in chat_mode, NOT chat_type. chat_type is the
     // group's visibility (public/private) and is undefined for p2p — checking it
@@ -1479,19 +1504,35 @@ export async function getChatModeStrict(larkAppId: string, chatId: string): Prom
       // privacy-critical callers. (getChatMode still maps 'unknown'→'group' for
       // lenient routing, so non-strict consumers are unaffected.)
       logger.warn(`getChatModeStrict(${chatId}) unrecognized chat_mode='${rawMode}' — returning 'unknown'`);
-      return 'unknown';
+      return { mode: 'unknown', failure: 'unrecognized' };
     }
     chatModeCache.set(`${larkAppId}::${chatId}`, { mode, cachedAt: Date.now(), strict: true });
-    return mode;
+    return { mode };
   } catch (err: any) {
     logger.warn(`getChatModeStrict(${chatId}) errored: ${err?.message ?? err}`);
-    return 'unknown';
+    return {
+      mode: 'unknown',
+      failure: isTransientChatModeTransportError(err) ? 'transport' : 'unexpected',
+    };
   }
+}
+
+export async function getChatModeStrict(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'> {
+  return (await resolveChatModeStrict(larkAppId, chatId)).mode;
 }
 
 export function getCachedChatMode(larkAppId: string, chatId: string): ChatMode | undefined {
   const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
   if (cached && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) return cached.mode;
+  return undefined;
+}
+
+/** Like {@link getCachedChatMode}, but only returns modes proven by a successful
+ *  strict chat.get. A lenient `unknown → group` fallback is never evidence that
+ *  the chat is flat, so feature gates that must fail closed use this. */
+export function getCachedChatModeStrict(larkAppId: string, chatId: string): ChatMode | undefined {
+  const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
+  if (cached && cached.strict && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) return cached.mode;
   return undefined;
 }
 
@@ -1503,15 +1544,6 @@ export function getLastKnownChatMode(
   const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
   if (!cached) return undefined;
   return { mode: cached.mode, fresh: Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS };
-}
-
-/** Like {@link getCachedChatMode}, but only returns modes proven by a successful
- *  strict chat.get. A lenient `unknown → group` fallback is never evidence that
- *  the chat is flat, so feature gates that must fail closed use this. */
-export function getCachedChatModeStrict(larkAppId: string, chatId: string): ChatMode | undefined {
-  const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
-  if (cached && cached.strict && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) return cached.mode;
-  return undefined;
 }
 
 export async function getChatMode(
@@ -1526,12 +1558,21 @@ export async function getChatMode(
   }
   // Lenient default: an unconfirmed chat is treated as 'group' (a flat group is
   // the safer routing default than wrongly forcing threads). getChatModeStrict
-  // already cached the result on success; cache the fallback on 'unknown' too.
-  const strict = await getChatModeStrict(larkAppId, chatId);
-  if (strict !== 'unknown') return strict;
+  // already cached the result on success. A transport failure can reuse the last
+  // successful strict topology even after its TTL; other unknowns keep the cold
+  // default. Never cache the lenient fallback, so one failed lookup cannot poison
+  // routing for the next five minutes.
+  const resolved = await resolveChatModeStrict(larkAppId, chatId);
+  if (resolved.mode !== 'unknown') return resolved.mode;
+  if (resolved.failure === 'transport') {
+    const lastKnown = chatModeCache.get(cacheKey);
+    if (lastKnown?.strict) {
+      logger.warn(`getChatMode(${chatId}) transport failed; using last confirmed mode '${lastKnown.mode}'`);
+      return lastKnown.mode;
+    }
+  }
   const mode: ChatMode = 'group';
   logger.warn(`getChatMode(${chatId}) unconfirmed; falling back to 'group'`);
-  chatModeCache.set(cacheKey, { mode, cachedAt: Date.now(), strict: false });
   return mode;
 }
 
