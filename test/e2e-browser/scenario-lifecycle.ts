@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 interface ScenarioScope {
   controller: AbortController;
-  resources: Set<() => Promise<void>>;
+  resources: Set<{ release: () => Promise<void>; retainOnSuccess: boolean }>;
   finished: boolean;
 }
 const scopes = new AsyncLocalStorage<ScenarioScope>();
@@ -28,7 +28,7 @@ export function scenarioSignal(): AbortSignal | undefined {
 
 /** Register immediately after acquisition, including a late launch that
  * resolves after cancellation. Resource closure must be idempotent. */
-export function registerScenarioResource(close: () => Promise<void>): () => void {
+export function registerScenarioResource(close: () => Promise<void>, retainOnSuccess = false): () => void {
   const scope = scopes.getStore();
   if (!scope) return () => {};
   let closing: Promise<void> | undefined;
@@ -36,9 +36,10 @@ export function registerScenarioResource(close: () => Promise<void>): () => void
     console.error('[e2e] Scenario resource cleanup failed:', error);
     throw error;
   });
-  scope.resources.add(release);
+  const resource = { release, retainOnSuccess };
+  scope.resources.add(resource);
   if (scope.controller.signal.aborted || scope.finished) void release().catch(() => {});
-  return () => scope.resources.delete(release);
+  return () => scope.resources.delete(resource);
 }
 
 function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
@@ -59,24 +60,30 @@ export async function runWithScenarioLifecycle<T>(signal: AbortSignal | undefine
   const controller = new AbortController();
   const scope: ScenarioScope = { controller, resources: new Set(), finished: false };
   const abort = () => controller.abort(signal?.reason);
-  let closing: Promise<unknown[]> | undefined;
-  const close = () => closing ??= (async () => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        Promise.allSettled([...scope.resources].map(release => release())).then(results =>
-          results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason)),
-        new Promise<unknown[]>(resolve => {
-          timer = setTimeout(() => {
-            const error = new Error(`Scenario resource cleanup timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms`);
-            console.error('[e2e]', error.message);
-            resolve([error]);
-          }, SCENARIO_CLEANUP_TIMEOUT_MS);
-        }),
-      ]);
-    } finally { clearTimeout(timer); }
-  })();
-  const onAbort = () => { void close(); };
+  const closing = new Map<boolean, Promise<unknown[]>>();
+  const close = (includeRetained: boolean): Promise<unknown[]> => {
+    const existing = closing.get(includeRetained);
+    if (existing) return existing;
+    const task = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          Promise.allSettled([...scope.resources].filter(resource => includeRetained || !resource.retainOnSuccess).map(resource => resource.release())).then(results =>
+            results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason)),
+          new Promise<unknown[]>(resolve => {
+            timer = setTimeout(() => {
+              const error = new Error(`Scenario resource cleanup timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms`);
+              console.error('[e2e]', error.message);
+              resolve([error]);
+            }, SCENARIO_CLEANUP_TIMEOUT_MS);
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    })();
+    closing.set(includeRetained, task);
+    return task;
+  };
+  const onAbort = () => { void close(true); };
   if (signal?.aborted) abort();
   else signal?.addEventListener('abort', abort, { once: true });
   controller.signal.addEventListener('abort', onAbort, { once: true });
@@ -87,12 +94,10 @@ export async function runWithScenarioLifecycle<T>(signal: AbortSignal | undefine
       succeeded = true;
       return result;
     });
-  } catch (error) {
-    controller.abort(error);
-    throw error;
   } finally {
     scope.finished = true;
-    const failures = !succeeded || !retainOnSuccess ? await close() : [];
+    const failures = !succeeded || !retainOnSuccess ? await close(controller.signal.aborted) : [];
+    if (controller.signal.aborted) await close(true);
     scope.resources.clear();
     signal?.removeEventListener('abort', abort);
     controller.signal.removeEventListener('abort', onAbort);

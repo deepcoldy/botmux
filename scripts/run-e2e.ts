@@ -285,6 +285,25 @@ if (startDaemon) {
     }
 
     const bots = loadBotConfigs();
+    const cleanupAppIds = bots
+      .filter((bot) => bot.apiOnly !== true && !!bot.larkAppId && (!!bot.larkAppSecret || !!bot.clientAssertion))
+      .map((bot) => bot.larkAppId);
+    if (cleanupAppIds.length > 0) {
+      try {
+        const { cleanupE2ESessionGroups } = await import('../test/e2e-browser/e2e-group-cleanup.js');
+        const report = await cleanupE2ESessionGroups(cleanupAppIds);
+        console.log(
+          `[run-e2e] historical e2e-sg cleanup: scanned=${report.scanned} matched=${report.matched} ` +
+          `disbanded=${report.disbanded} left=${report.left} failed=${report.failed} ` +
+          `listFailures=${report.listFailures} remaining=${report.remaining}`,
+        );
+        if (report.errors.length > 0) {
+          console.warn(`[run-e2e] group cleanup continued after errors: ${report.errors.slice(0, 3).join(' | ')}`);
+        }
+      } catch (error) {
+        console.warn(`[run-e2e] historical group cleanup skipped: ${(error as Error).message}`);
+      }
+    }
     const dataDir =
       process.env.BOTMUX_DATA_DIR ?? join(homedir(), '.botmux', 'data');
     if (!existsSync(dataDir)) {

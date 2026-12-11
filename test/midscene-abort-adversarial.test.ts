@@ -29,25 +29,85 @@ import { createBrowser, createPage, createAgent } from './e2e-browser/helpers.js
 import { runWithScenarioLifecycle, registerScenarioResource, scenarioSignal } from './e2e-browser/scenario-lifecycle.js';
 import { acquireLease, holdLeaseForPage } from './e2e-browser/chat-lease.js';
 import { runWithReportScope } from './e2e-browser/report-scope.js';
+import { openFeishuSession, closeAllFeishuLanes, closeFeishuLane } from './e2e-browser/feishu-session.js';
 import { runFeishuScenario, describe as suiteDescribe, beforeAll as suiteBeforeAll, afterAll as suiteAfterAll, it as suiteIt } from './e2e-browser/midscene-suite.js';
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 function browserRig(failBrowserClose = false) {
-  const page = new EventEmitter() as any;
-  page.closed = false;
-  page.isClosed = () => page.closed;
-  page.close = vi.fn(async () => { if (!page.closed) { page.closed = true; page.emit('close'); } });
-  const context = { close: vi.fn(async () => { await page.close(); }), newPage: vi.fn(async () => page) };
-  const browser = { newContext: vi.fn(async () => context), close: vi.fn(async () => {
-    if (failBrowserClose) throw new Error('browser close failed');
-    await context.close();
-  }) };
-  return { browser, context, page, closeSpy: browser.close };
+  const pages: any[] = [];
+  const context = new EventEmitter() as any;
+  context.closed = false;
+  const makePage = () => {
+    const page = new EventEmitter() as any;
+    page.closed = false; page.isClosed = () => page.closed; page.context = () => context; page.video = () => null;
+    page.close = vi.fn(async () => { if (!page.closed) { page.closed = true; page.emit('close'); } });
+    pages.push(page); return page;
+  };
+  const page = makePage(); let opened = 0;
+  context.newPage = vi.fn(async () => opened++ === 0 ? page : makePage());
+  context.close = vi.fn(async () => { if (context.closed) return; context.closed = true; for (const p of pages) await p.close(); context.emit('close'); });
+  const browser = new EventEmitter() as any;
+  browser.newContext = vi.fn(async () => context);
+  browser.close = vi.fn(async () => { if (failBrowserClose) throw new Error('browser close failed'); await context.close(); browser.emit('disconnected'); });
+  return { browser, context, page, pages, closeSpy: browser.close };
 }
+
 beforeEach(() => { vi.useFakeTimers(); fake.launch.mockReset(); fake.agents.length = 0; fake.destroyNever = false; fake.setup = undefined; fake.streaming = undefined; fake.body.mockReset(); fake.teardown.mockReset(); });
-afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(async () => { await closeAllFeishuLanes(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('Midscene abort resource boundaries', () => {
+  it('keeps a shared lane context after normal cases while closing each case page', async () => {
+    const rig = browserRig(); fake.launch.mockResolvedValue(rig.browser);
+    const first = await runWithScenarioLifecycle(undefined, () => openFeishuSession(undefined, { laneKey: 'shared-normal' }));
+    expect(first.page.isClosed()).toBe(true); expect(rig.context.closed).toBe(false); expect(rig.closeSpy).not.toHaveBeenCalled();
+    const second = await runWithScenarioLifecycle(undefined, () => openFeishuSession(undefined, { laneKey: 'shared-normal' }));
+    expect(second.context).toBe(first.context); expect(second.page).not.toBe(first.page); expect(second.page.isClosed()).toBe(true);
+    expect(fake.launch).toHaveBeenCalledOnce(); expect(rig.context.closed).toBe(false);
+    await closeFeishuLane('shared-normal'); expect(rig.context.closed).toBe(true); expect(rig.closeSpy).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a shared context on an ordinary assertion failure and releases the case lease', async () => {
+    const rig = browserRig(); fake.launch.mockResolvedValue(rig.browser);
+    const failure = new Error('case assertion failed');
+    await expect(runWithScenarioLifecycle(undefined, async () => {
+      const session = await openFeishuSession(undefined, { laneKey: 'shared-assertion' });
+      await holdLeaseForPage(session.page, 'shared:assertion-lease', 'exclusive'); throw failure;
+    })).rejects.toBe(failure);
+    expect(rig.context.closed).toBe(false); expect(rig.page.isClosed()).toBe(true);
+    (await acquireLease('shared:assertion-lease', 'exclusive', 100))();
+    const next = await runWithScenarioLifecycle(undefined, () => openFeishuSession(undefined, { laneKey: 'shared-assertion' }));
+    expect(next.context).toBe(rig.context); expect(fake.launch).toHaveBeenCalledOnce();
+  });
+
+  it('cancels and rebuilds only one shared lane while a parallel lane remains usable', async () => {
+    const a = browserRig(), b = browserRig(), retry = browserRig();
+    fake.launch.mockResolvedValueOnce(a.browser).mockResolvedValueOnce(b.browser).mockResolvedValueOnce(retry.browser);
+    const controller = new AbortController(); let endB!: () => void, sessionB: any;
+    const runA = runWithScenarioLifecycle(controller.signal, async () => { await openFeishuSession(undefined, { laneKey: 'shared-abort-a' }); await new Promise<void>(() => {}); }).catch(error => error);
+    const runB = runWithScenarioLifecycle(undefined, async () => { sessionB = await openFeishuSession(undefined, { laneKey: 'shared-abort-b' }); await new Promise<void>(resolve => { endB = resolve; }); });
+    await vi.waitFor(() => expect(sessionB).toBeDefined(), { interval: 1 });
+    controller.abort(new Error('cancel lane A')); await runA;
+    expect(a.context.closed).toBe(true); expect(b.context.closed).toBe(false); expect(sessionB.page.isClosed()).toBe(false);
+    const rebuilt = await runWithScenarioLifecycle(undefined, () => openFeishuSession(undefined, { laneKey: 'shared-abort-a' }));
+    expect(rebuilt.context).toBe(retry.context); expect(fake.launch).toHaveBeenCalledTimes(3); expect(b.context.closed).toBe(false);
+    endB(); await runB; expect(b.context.closed).toBe(false);
+  });
+
+  it('starts a fresh lane after aborting a pending launch and ignores the old launch completion', async () => {
+    const old = browserRig(), fresh = browserRig(); let finishOld!: (browser: any) => void, endRetry: undefined | (() => void), retrySession: any;
+    fake.launch.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; })).mockResolvedValueOnce(fresh.browser);
+    const controller = new AbortController();
+    const first = runWithScenarioLifecycle(controller.signal, () => openFeishuSession(undefined, { laneKey: 'shared-pending-retry' })).catch(error => error);
+    await flush(); controller.abort(new Error('old launch cancelled')); await vi.advanceTimersByTimeAsync(60_000); await first;
+    const second = runWithScenarioLifecycle(undefined, async () => { retrySession = await openFeishuSession(undefined, { laneKey: 'shared-pending-retry' }); await new Promise<void>(resolve => { endRetry = resolve; }); }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(0); const launchesBeforeOldCompletion = fake.launch.mock.calls.length;
+    finishOld(old.browser); await vi.advanceTimersByTimeAsync(0);
+    try {
+      expect(launchesBeforeOldCompletion).toBe(2); expect(retrySession).toBeDefined();
+      expect(old.context.closed).toBe(true); expect(fresh.context.closed).toBe(false); expect(retrySession.page.isClosed()).toBe(false);
+    } finally { endRetry?.(); await second; }
+  });
+
   it('bounds the report-scope onTeardown finalizer even without an active scenario scope', async () => {
     const teardowns: Array<() => unknown> = [];
     await runWithReportScope({ case: { runId: 'report-finalizer-hang' }, report: { addTrace: vi.fn() }, onTeardown: hook => teardowns.push(hook) }, async () => {
@@ -64,6 +124,7 @@ describe('Midscene abort resource boundaries', () => {
     const { openAndSend } = await import('./e2e-browser/feishu-report-phases.js');
     const controller = new AbortController(), teardowns: Array<() => unknown> = [];
     const ctx: any = { input: { scenario: 'bot-claude-basic' }, signal: controller.signal, case: { runId: 'phase-report-hang-' + blocked, name: 'phase report bound' }, scope: 'case', report: { addTrace: vi.fn() }, onTeardown: (cb: () => unknown) => teardowns.push(cb) };
+    ctx.case.projectName = ctx.case.runId;
     await runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
     fake.agents[0][blocked] = async () => new Promise<void>(() => {});
     controller.abort(new Error('case cancelled'));
@@ -89,6 +150,7 @@ describe('Midscene abort resource boundaries', () => {
     const { openAndSend } = await import('./e2e-browser/feishu-report-phases.js');
     const controller = new AbortController(), teardowns: Array<() => unknown> = [];
     const ctx: any = { input: { scenario: 'bot-claude-basic' }, signal: controller.signal, case: { runId: 'phase-teardown-hang', name: 'phase cleanup bound' }, scope: 'case', report: { addTrace: vi.fn() }, onTeardown: (cb: () => unknown) => teardowns.push(cb) };
+    ctx.case.projectName = ctx.case.runId;
     await runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
     fake.destroyNever = true; controller.abort(new Error('case cancelled'));
     let finished = false;
@@ -110,6 +172,7 @@ describe('Midscene abort resource boundaries', () => {
     const { openAndSend, waitForStreamingCardPhase } = await import('./e2e-browser/feishu-report-phases.js');
     const controller = new AbortController(), teardowns: Array<() => unknown> = [];
     const ctx: any = { input: { scenario: 'bot-claude-basic' }, signal: controller.signal, case: { runId: 'phase-abort-fallback', name: 'phase fallback' }, scope: 'case', report: { addTrace: vi.fn() }, onTeardown: (cb: () => unknown) => teardowns.push(cb) };
+    ctx.case.projectName = ctx.case.runId;
     await runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
     fake.streaming = async () => { await new Promise<void>(() => {}); };
     const second = runWithScenarioLifecycle(ctx.signal, () => waitForStreamingCardPhase(ctx), true).catch(error => error);

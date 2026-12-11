@@ -8,11 +8,7 @@ import {
   checkPrerequisites,
   clickDirectStartIfPresent,
   closeSession,
-  createAgent,
-  createBrowser,
-  createPage,
   expectedReplyMarker,
-  navigateToMessenger,
   openChat,
   openThreadForMessage,
   scrollThreadToBottom,
@@ -28,6 +24,7 @@ import {
   waitForStreamingCard,
 } from './helpers.js';
 import { publishPageVideo } from './e2e-video.js';
+import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 import { MOCK_CODEX_REPLY_PREFIX } from '../helpers/mock-llm-server/marker-extractor.js';
 
 export const FEISHU_PHASE_SCENARIOS = [
@@ -64,7 +61,7 @@ export interface FeishuPhaseContext {
     teardown: () => Promise<{ reportPaths?: string[] } | void> | { reportPaths?: string[] } | void,
   ): void;
   scope: 'case' | 'document';
-  case?: { runId: string; name: string };
+  case?: { runId: string; name: string; projectName: string };
 }
 
 const PHASE_META: Record<
@@ -95,7 +92,7 @@ interface LiveSession {
 // phase of one attempt shares its runId.
 const sessions = new Map<string, LiveSession>();
 
-function requireCase(ctx: FeishuPhaseContext): { runId: string; name: string } {
+function requireCase(ctx: FeishuPhaseContext): { runId: string; name: string; projectName: string } {
   if (ctx.scope !== 'case' || !ctx.case) {
     throw new Error('Feishu phase nodes must run as case steps');
   }
@@ -117,8 +114,8 @@ async function withReportTraces(
   run: () => Promise<void>,
 ): Promise<void> {
   const session = sessionFor(ctx);
-  registerScenarioResource(() => session.browser.close());
-  registerScenarioResource(() => session.context.close());
+  registerScenarioResource(() => session.browser.close(), true);
+  registerScenarioResource(() => session.context.close(), true);
   registerScenarioResource(() => session.page.close());
   registerScenarioResource(() => session.agent.destroy());
   const remove = reportHooks(agent).addDumpUpdateListener?.((_dump, execution) => {
@@ -163,31 +160,14 @@ async function releaseSession(
     console.error('Feishu agent report source failed:', error);
   }
   try {
-    if (!signal?.aborted && !session.page.isClosed?.()) {
-      await boundedCleanup('Feishu session close', () => closeSession(session.agent, session.page));
-    }
+    await releaseFeishuSession(session, { closeBotSession: !signal?.aborted, publishVideo: false });
   } catch {
-    // The button is a best-effort teardown.
-  }
-  try {
-    await boundedCleanup('Feishu agent destroy', () => session.agent.destroy());
-  } catch {
-    // The page may already be gone.
-  }
-  try {
-    await boundedCleanup('Feishu context close', () => session.context.close());
-  } catch {
-    // Closing a failed context still needs to reach the video save below.
+    // The page or agent may already be gone.
   }
   try {
     await boundedCleanup('Feishu video publish', () => publishPageVideo(session.page, session.caseName, session.fileStem));
   } catch (error) {
     console.error('Feishu video publish failed:', error);
-  }
-  try {
-    await boundedCleanup('Feishu browser close', () => session.browser.close());
-  } catch {
-    // Browser already closed.
   }
   return {
     ...(reportPaths.length ? { reportPaths } : {}),
@@ -208,9 +188,9 @@ export async function openAndSend(ctx: FeishuPhaseContext): Promise<{ summary: s
     await releaseSession(previous, caseInfo.runId);
   }
 
-  const browser = await createBrowser();
-  const { context, page } = await createPage(browser);
-  const agent = createAgent(page);
+  const { browser, context, page, agent } = await openFeishuSession(undefined, {
+    laneKey: caseInfo.projectName,
+  });
   reportHooks(agent)._prepareForTestRunner?.();
   const marker = meta.kind === 'codex'
     ? `CODEX_E2E_MARKER_${Date.now()}`
@@ -237,7 +217,6 @@ export async function openAndSend(ctx: FeishuPhaseContext): Promise<{ summary: s
   registerCleanup(ctx, session);
 
   await withReportTraces(ctx, agent, async () => {
-    await navigateToMessenger(page);
     await openChat(page, agent, meta.botName);
     await sendMessage(agent, msg, page);
     if (meta.kind === 'codex') {

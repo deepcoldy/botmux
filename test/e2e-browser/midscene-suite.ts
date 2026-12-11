@@ -1,5 +1,6 @@
 import { runWithScenarioLifecycle, runScenarioStage, scenarioSignal } from './scenario-lifecycle.js';
 import { CHAT_MODE_SCENARIOS, type ChatModeScenario } from './chat-mode-scenarios.js';
+import { runWithFeishuLane } from './feishu-session.js';
 
 type Hook = () => void | Promise<void>;
 interface RegisteredHook { run: Hook; timeoutMs: number }
@@ -263,24 +264,30 @@ async function loadSuites(moduleName: string): Promise<RegisteredSuite[]> {
   return suites;
 }
 
-export async function runFeishuScenario(scenario: FeishuScenario, signal?: AbortSignal): Promise<void> {
+export async function runFeishuScenario(
+  scenario: FeishuScenario,
+  laneKey = 'feishu-standalone',
+  signal?: AbortSignal,
+): Promise<void> {
   const { suite, test } = await resolveScenario(scenario);
-  await runWithScenarioLifecycle(signal, async () => {
+
+  await runWithFeishuLane(laneKey, () => runWithScenarioLifecycle(signal, async () => {
     try {
       for (const hook of suite.beforeAll) {
         await runScenarioStage(`${scenario} setup`, hook.timeoutMs, async () => { await hook.run(); });
       }
       await runScenarioStage(scenario, test.timeoutMs, async () => { await test.run(); });
     } finally {
-      // Cancellation already closes attempt-owned resources. Never run UI
-      // teardown on a page whose ownership has ended or after a retry starts.
+      // Match test-runner teardown semantics: a partially completed beforeAll may
+      // already have created a page or agent. Always execute cleanup so a setup
+      // failure cannot leave chat leases alive; the lane retains its Context.
       if (!scenarioSignal()?.aborted) {
         for (const hook of [...suite.afterAll].reverse()) {
           await runScenarioStage(`${scenario} teardown`, hook.timeoutMs, async () => { await hook.run(); });
         }
       }
     }
-  });
+  }));
 }
 
 async function resolveScenario(scenario: FeishuScenario): Promise<{

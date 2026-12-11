@@ -4,6 +4,7 @@ import { defineTestProject } from '@midscene/test/config';
 import { runWithE2EVideoLabel } from './e2e-video.js';
 import { runWithReportScope, type ReportScopeContext } from './report-scope.js';
 import { laneProject, laneStartOrder, selectedCaseFiles } from './lanes.js';
+import { closeFeishuLane } from './feishu-session.js';
 import {
   FEISHU_PHASE_SCENARIOS,
   closeFeishuPhase,
@@ -28,15 +29,16 @@ const runScenario = defineNode({
     scenario: z.enum(FEISHU_SCENARIOS),
   }),
   async execute(ctx) {
+    const laneKey = ctx.scope === 'case' ? ctx.case.projectName : ctx.document.projectName;
     if (ctx.scope !== 'case') {
-      await runFeishuScenario(ctx.input.scenario, ctx.signal);
+      await runFeishuScenario(ctx.input.scenario, laneKey, ctx.signal);
       return;
     }
     // The report scope gives the Pages index and Summary this step's
-    // screenshots and deep link; the video label names its recording.
+    // screenshots and deep link; the video label names its page recording.
     await runWithReportScope(ctx as ReportScopeContext, () =>
       runWithE2EVideoLabel(ctx.case.name, ctx.input.scenario, () =>
-        runFeishuScenario(ctx.input.scenario, ctx.signal),
+        runFeishuScenario(ctx.input.scenario, laneKey, ctx.signal),
       ),
     );
   },
@@ -80,7 +82,7 @@ const showStreamingOutputNode = defineNode({
 
 const closeNode = defineNode({
   name: 'feishu.close',
-  description: 'Click 关闭会话. The screen recording is published when the browser context closes.',
+  description: 'Click 关闭会话. The page recording is published when its case page closes.',
   inputSchema: phaseInput,
   async execute(ctx) {
     return runWithScenarioLifecycle(ctx.signal, () => closeFeishuPhase(ctx), true);
@@ -100,8 +102,9 @@ const closeNode = defineNode({
 // Lane selection (FEISHU_E2E_CASES) lives in lanes.ts; `--project
 // feishu-<stem>` also works through `bun run test:e2e-browser`.
 //
-// Each lane owns Chromium and CLI processes. Four concurrent lanes exhausted
-// the hosted runner (0.8 GiB available) and stalled Messenger; default to two.
+// Each lane retains one Chromium context and at most two lanes run on the
+// 4-vCPU runner. Two concurrent WebM recorders leave CPU for daemon/CLI/tmux;
+// recording stays on because failed-case video is the primary live evidence.
 const concurrency = Number.parseInt(process.env.FEISHU_E2E_CONCURRENCY ?? '', 10);
 
 export default defineTestProject({
@@ -122,6 +125,17 @@ export default defineTestProject({
   // longest lane, so it sets the job's length.
   projects: laneStartOrder(selectedCaseFiles(process.env.FEISHU_E2E_CASES)).map((file) => ({
     name: laneProject(file),
+    // Retain this lane's BrowserContext (cookies + IndexedDB) across cases;
+    // each case still closes its own Page. This final hook runs on success,
+    // failure and setup failure, so no shared Chromium survives the project.
+    setup: {
+      name: 'feishu-lane-browser-lifecycle',
+      setup(ctx: { project: { name: string }; onTeardown(teardown: () => Promise<void>): void }) {
+        const laneKey = ctx.project.name;
+        ctx.onTeardown(() => closeFeishuLane(laneKey));
+        return undefined;
+      },
+    },
     // A retry reruns only the failed case (Midscene retries per case), so one
     // retry costs that case's few minutes, not the lane's.
     retry: process.env.CI ? 1 : 0,

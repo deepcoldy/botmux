@@ -14,6 +14,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fake = vi.hoisted(() => ({
   browsers: [] as Array<{ closed: boolean }>,
+  contexts: [] as Array<{ closed: boolean }>,
+  pages: [] as Array<{ isClosed(): boolean }>,
   closeSessionCalls: 0,
   failOpenChat: false,
   failMessenger: false,
@@ -35,33 +37,62 @@ vi.mock('./e2e-browser/e2e-video.js', async (importOriginal) => ({
 vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
   const helpers = await importOriginal<typeof import('./e2e-browser/helpers.js')>();
   const { holdLeaseForPage, dmLeaseKey } = await import('./e2e-browser/chat-lease.js');
+  const makeContext = () => {
+    const onClose: Array<() => void> = [];
+    const pages = new Set<{ close(): Promise<void> }>();
+    const context = {
+      closed: false,
+      pages,
+      once: (event: string, cb: () => void) => { if (event === 'close') onClose.push(cb); },
+      close: async () => {
+        if (context.closed) return;
+        context.closed = true;
+        for (const page of pages) await page.close();
+        for (const cb of onClose) cb();
+      },
+    };
+    fake.contexts.push(context);
+    return context;
+  };
   return {
     ...helpers,
     checkPrerequisites: () => {},
     createBrowser: async () => {
-      const browser = { closed: false, close: async () => { browser.closed = true; } };
+      const browser = {
+        closed: false,
+        once: () => {},
+        close: async () => { browser.closed = true; },
+      };
       fake.browsers.push(browser);
       return browser;
     },
-    createPage: async () => {
-      const onClose: Array<() => void> = [];
+    createContext: async () => makeContext(),
+    createPage: async (_browser: never, existingContext?: any) => {
+      const onEvents = new Map<string, Array<() => void>>();
+      const context = existingContext ?? makeContext();
       let closed = false;
       const page = {
         isClosed: () => closed,
-        once: (event: string, cb: () => void) => { if (event === 'close') onClose.push(cb); },
-      };
-      const context = {
+        context: () => context,
+        once: (event: string, cb: () => void) => {
+          onEvents.set(event, [...(onEvents.get(event) ?? []), cb]);
+        },
         close: async () => {
           if (closed) return;
           closed = true;
-          for (const cb of onClose) cb();
+          for (const cb of onEvents.get('close') ?? []) cb();
         },
       };
+      context.pages.add(page);
+      fake.pages.push(page);
       return { context, page };
     },
     createAgent: () => ({ destroy: async () => {} }),
-    navigateToMessenger: async () => {
-      if (fake.failMessenger) throw new Error('Feishu Messenger chat list not loaded');
+    navigateToMessenger: async (page: any) => {
+      if (fake.failMessenger) {
+        await page.context().close();
+        throw new Error('Feishu Messenger chat list not loaded');
+      }
     },
     // The real openChat takes the shared DM lease before it checks the title bar.
     openChat: async (page: never, _agent: unknown, bot: string) => {
@@ -76,10 +107,14 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
 });
 
 const { runFeishuScenario } = await import('./e2e-browser/midscene-suite.js');
+const { closeAllFeishuLanes } = await import('./e2e-browser/feishu-session.js');
 const { acquireLease } = await import('./e2e-browser/chat-lease.js');
 
-afterEach(() => {
+afterEach(async () => {
+  await closeAllFeishuLanes();
   fake.browsers.length = 0;
+  fake.contexts.length = 0;
+  fake.pages.length = 0;
   fake.closeSessionCalls = 0;
   fake.failOpenChat = false;
   fake.failMessenger = false;
@@ -98,6 +133,9 @@ describe('Feishu E2E half-built sessions', () => {
     async (scenario) => {
       fake.failOpenChat = true;
       await expect(runFeishuScenario(scenario)).rejects.toThrow(/title bar/);
+      expect(fake.pages.every((page) => page.isClosed())).toBe(true);
+      expect(fake.browsers.map(b => b.closed)).toEqual([false]);
+      await closeAllFeishuLanes();
       expect(fake.browsers.map(b => b.closed)).toEqual([true]);
       await dmLeaseIsFree('Claude');
       // Its screen is not this case's chat: 关闭会话 there could end another lane's session.
@@ -116,6 +154,8 @@ describe('Feishu E2E half-built sessions', () => {
     fake.failOpenChat = true;
     await expect(runFeishuScenario('dm-chat-claude')).rejects.toThrow(/title bar/);
     expect(fake.closeSessionCalls).toBe(0);
+    expect(fake.browsers.map(b => b.closed)).toEqual([false]);
+    await closeAllFeishuLanes();
     expect(fake.browsers.map(b => b.closed)).toEqual([true]);
     await dmLeaseIsFree('Claude');
   });
@@ -124,7 +164,33 @@ describe('Feishu E2E half-built sessions', () => {
     fake.failSend = true;
     await expect(runFeishuScenario('consecutive-messages')).rejects.toThrow(/send failed/);
     expect(fake.closeSessionCalls).toBe(1);
+    expect(fake.pages.every((page) => page.isClosed())).toBe(true);
+    expect(fake.browsers.map(b => b.closed)).toEqual([false]);
+    await closeAllFeishuLanes();
     expect(fake.browsers.map(b => b.closed)).toEqual([true]);
     await dmLeaseIsFree('Claude');
+  });
+
+  it('reuses one context per lane while closing every case page', async () => {
+    fake.failSend = true;
+    await expect(runFeishuScenario('consecutive-messages', 'lane-shared')).rejects.toThrow(/send failed/);
+    await expect(runFeishuScenario('consecutive-messages', 'lane-shared')).rejects.toThrow(/send failed/);
+    expect(fake.browsers).toHaveLength(1);
+    expect(fake.contexts).toHaveLength(1);
+    expect(fake.pages).toHaveLength(2);
+    expect(fake.pages.every((page) => page.isClosed())).toBe(true);
+    expect(fake.contexts[0].closed).toBe(false);
+    await closeAllFeishuLanes();
+    expect(fake.contexts[0].closed).toBe(true);
+    expect(fake.browsers[0].closed).toBe(true);
+  });
+
+  it('does not share a browser context between lanes', async () => {
+    fake.failSend = true;
+    await expect(runFeishuScenario('consecutive-messages', 'lane-a')).rejects.toThrow(/send failed/);
+    await expect(runFeishuScenario('consecutive-messages', 'lane-b')).rejects.toThrow(/send failed/);
+    expect(fake.browsers).toHaveLength(2);
+    expect(fake.contexts).toHaveLength(2);
+    expect(fake.pages).toHaveLength(2);
   });
 });
