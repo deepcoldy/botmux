@@ -1281,17 +1281,28 @@ function enableLinux(opts: AutostartOpts): void {
 }
 
 function disableLinux(): void {
+  const path = unitPath();
+  // Capture whether any unit/timer files were installed BEFORE removal: the
+  // no-bus idempotent success is only valid when there was nothing to disable.
+  const hadAnyUnit = existsSync(path)
+    || existsSync(watchdogTimerPath())
+    || existsSync(watchdogServicePath());
+
   // Remove the crash watchdog first so it does not resurrect the fleet while
   // (or right after) we disable the boot hook.
   removeWatchdogUnits();
 
-  const path = unitPath();
   if (!userSystemdAvailable()) {
-    // No reachable user manager (container / ssh-without-DBus). There is no
-    // loaded user unit to unload; remove the durable unit files. When nothing
-    // was present this is already the target state, so treat it as an
-    // idempotent success (the Dashboard may invoke Disable while file-based
-    // inspect already reports off). Only fail if a unit file survives.
+    // No reachable user manager (container / ssh-without-DBus). When nothing
+    // was installed this is already the target state: a safe idempotent no-op
+    // (the Dashboard may invoke Disable while file-based inspect reports off).
+    if (!hadAnyUnit) {
+      console.log(`   当前会话无 user systemd，且本就没有开机自启 unit。`);
+      return;
+    }
+    // Unit/timer files existed but we could not ask the manager to disable the
+    // in-memory units. Deleting files is NOT proof a resident timer is gone;
+    // fail closed rather than reporting success.
     if (existsSync(path)) {
       try {
         unlinkSync(path);
@@ -1300,13 +1311,12 @@ function disableLinux(): void {
         console.warn(`⚠️  删除 ${path} 失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (existsSync(path) || existsSync(watchdogTimerPath()) || existsSync(watchdogServicePath())) {
-      console.error(`❌ 当前会话连不上 user systemd，且仍有 unit 文件残留。`);
-      console.error(`   如曾手工创建过 unit，请手动 rm: ${path}`);
-      process.exit(1);
-    }
-    console.log(`   当前会话无 user systemd；已确保不存在开机自启 unit 文件。`);
-    return;
+    console.error(`❌ 当前会话连不上 user systemd，无法确认已加载的 timer 已停止。`);
+    console.error(`   请在可连接 user systemd 的会话中重新运行 botmux autostart disable，或手动执行:`);
+    console.error(`     systemctl --user disable --now botmux-watchdog.timer botmux.service`);
+    console.error(`   并删除 ${path} 等 unit 文件。`);
+    process.exit(1);
+    return; // unreachable in production; keeps the mock-based test from falling through
   }
 
   // No `--now`: only undo the boot hook. Without --now systemd skips ExecStop,

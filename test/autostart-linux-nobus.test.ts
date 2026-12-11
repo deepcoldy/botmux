@@ -5,7 +5,7 @@
  * instead of exiting 1.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -17,7 +17,7 @@ vi.mock('node:child_process', () => ({
 import { disableAutostart } from '../src/autostart.js';
 
 let home: string;
-const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+let exitSpy: ReturnType<typeof vi.spyOn>;
 
 function opts() {
   return {
@@ -35,7 +35,7 @@ describe('Linux disable without user systemd bus', () => {
     home = mkdtempSync(join(tmpdir(), 'botmux-nobus-'));
     vi.stubEnv('HOME', home);
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
-    exitSpy.mockClear();
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
   });
 
   afterEach(() => {
@@ -49,18 +49,17 @@ describe('Linux disable without user systemd bus', () => {
     expect(exitSpy).not.toHaveBeenCalled();
   });
 
-  it('removes leftover unit files and still succeeds', () => {
+  it('fails closed when unit files existed but the manager cannot be reached', () => {
+    // File deletion is not proof an in-memory timer was unloaded; with files
+    // present and every systemctl call failing, disable must report failure
+    // (process.exit(1)) rather than a false success.
     const unitDir = join(home, '.config', 'systemd', 'user');
     mkdirSync(unitDir, { recursive: true });
-    const unit = join(unitDir, 'botmux.service');
-    const timer = join(unitDir, 'botmux-watchdog.timer');
-    writeFileSync(unit, '[Unit]\n');
-    writeFileSync(timer, '[Unit]\n');
+    writeFileSync(join(unitDir, 'botmux.service'), '[Unit]\n');
+    writeFileSync(join(unitDir, 'botmux-watchdog.timer'), '[Unit]\n');
 
     disableAutostart(opts());
 
-    expect(existsSync(unit)).toBe(false);
-    expect(existsSync(timer)).toBe(false);
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(1);
   });
 });
