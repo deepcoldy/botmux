@@ -536,6 +536,8 @@ export function parseAntigravityFooterSubagents(screen: string): number | undefi
   return parseAntigravityFooterCounts(screen)?.subagents;
 }
 
+const ANTIGRAVITY_QUOTA_BANNER_RE = /^⚠(?:️)?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?quota[ \t]+(?:reached|exceeded)\./i;
+
 /** Extract `composer:<Error ID>` iff the live viewport ends in Antigravity's
  *  own footerless quota/error/composer layout (never model/tool output). */
 export function extractAntigravityErrorComposerKey(screen: string): `composer:${string}` | undefined {
@@ -545,7 +547,7 @@ export function extractAntigravityErrorComposerKey(screen: string): `composer:${
   const rows = plain.slice(0, match.index).trimEnd().split('\n');
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
-    if (/^⚠(?:️)?[ \t]*Individual quota reached\./.test(row)) {
+    if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
       return `composer:${match[1]!}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;

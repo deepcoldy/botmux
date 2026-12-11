@@ -385,12 +385,15 @@ export type UpgradeCommandRunner = (
   argv: string[],
   opts: {
     timeoutMs: number;
+    cwd?: string;
     /** SIGTERM → SIGKILL grace for the detached process group. */
     killGraceMs?: number;
     env: NodeJS.ProcessEnv;
     onLine: (line: string) => void;
     /** The installer process started (its pid leads its own process group). */
     onSpawn?: (pid: number) => void;
+    /** Publish the installer's lease while its stdin gate is still closed. */
+    claimBeforeExec?: (pid: number) => void;
   },
 ) => Promise<UpgradeStepResult>;
 
@@ -637,6 +640,7 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   let settled = false;
   let timedOut = false;
   let killTimer: NodeJS.Timeout | undefined;
+  let timer: NodeJS.Timeout | undefined;
   let groupWatch: NodeJS.Timeout | undefined;
   let childPid: number | undefined;
   const groupAlive = (): boolean => {
@@ -682,9 +686,13 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   };
   let child: ReturnType<typeof spawn>;
   try {
-    child = spawn(argv[0]!, argv.slice(1), {
-      stdio: ['ignore', fd, fd],
+    const command = opts.claimBeforeExec
+      ? ['/bin/sh', '-c', 'IFS= read -r ready && [ "$ready" = start ] && exec "$@"', 'install-gate', ...argv]
+      : argv;
+    child = spawn(command[0]!, command.slice(1), {
+      stdio: [opts.claimBeforeExec ? 'pipe' : 'ignore', fd, fd],
       env: opts.env,
+      cwd: opts.cwd,
       detached: process.platform !== 'win32',
     });
   } catch (err) {
@@ -693,7 +701,7 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   }
   childPid = child.pid;
   if (child.pid !== undefined) opts.onSpawn?.(child.pid);
-  const timer = setTimeout(() => {
+  timer = setTimeout(() => {
     timedOut = true;
     signalGroup('SIGTERM');
     killTimer = setTimeout(() => {
@@ -706,4 +714,14 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   timer.unref?.();
   child.on('error', err => finish({ code: null, signal: null, timedOut, error: err.message }));
   child.on('exit', (code, signal) => finish({ code, signal, timedOut }));
+  if (opts.claimBeforeExec && child.pid !== undefined && child.stdin) {
+    child.stdin.on('error', () => { /* exit/error reports installer failure */ });
+    try {
+      opts.claimBeforeExec(child.pid);
+      child.stdin.end('start\n');
+    } catch {
+      // EOF without the start token exits the gate before the installer runs.
+      child.stdin.destroy();
+    }
+  }
 });

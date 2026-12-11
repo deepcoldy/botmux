@@ -175,11 +175,11 @@ type InstallKind = 'npm-global' | 'pnpm-global' | 'yarn-global' | 'bun-global' |
 interface InstallEntry { binPath: string; root: string; kind: InstallKind }
 interface NodeCheck { version: string; major: number; required: number; ok: boolean }
 interface CliRuntimeUpdateStatus {
-  cliId: 'codex';
+  cliId: 'codex' | 'claude-code' | 'antigravity' | 'cursor';
   runtimeId?: string;
   displayName?: string;
   binPath: string;
-  provider: 'internal' | 'auto' | 'self' | 'npm';
+  provider: 'internal' | 'auto' | 'self' | 'npm' | 'vendor';
   managed: boolean;
   current: string | null;
   latest: string | null;
