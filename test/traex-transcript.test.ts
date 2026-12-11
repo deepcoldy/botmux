@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -3503,5 +3503,111 @@ describe('createTraexHistoryDeltaCursor (polled history.jsonl receipt, #3583)', 
     expect(finalSize).toBeGreaterThan(baseByte);
     expect(cursor.bytesRead()).toBeGreaterThan(0);
     expect(cursor.bytesRead()).toBeLessThanOrEqual(finalSize - baseByte);
+  });
+
+  it('P2-1: a same-inode truncate must not confirm a same-text line at or before baseByte', () => {
+    const target = 'duplicate text from an earlier turn';
+    const oldLine = histLine('sid-before-base', target);
+    const noise = histLine('sid-noise', `unrelated ${'x'.repeat(120)}`);
+    writeFileSync(histPath, oldLine + noise);
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    expect(cursor.match(target).found).toBe(false);
+
+    // The submit's own Enter never writes a receipt; truncation leaves only the
+    // pre-baseByte same-text prefix. Rescanning from 0 would falsely confirm
+    // the earlier turn's line as this submit's receipt.
+    writeFileSync(histPath, oldLine);
+    expect(statSync(histPath).size).toBeLessThan(baseByte);
+    expect(cursor.match(target)).toEqual({ found: false });
+    expect(cursor.match(target, (sid) => sid === 'sid-before-base').found).toBe(false);
+    // The stateless reference shares the fixed-baseByte boundary.
+    expect(traexHistoryMatchDelta(histPath, baseByte, target).found).toBe(false);
+  });
+
+  it('P2-2: an atomic same-size rename replacement is rescanned from baseByte', () => {
+    const target = 'rename replacement receipt';
+    const basePrefix = 'p'.repeat(62);
+    writeFileSync(histPath, basePrefix);
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    // Advance the cursor past baseByte to POS with unrelated appended bytes.
+    appendFileSync(histPath, 'n'.repeat(109));
+    const pos = statSync(histPath).size;
+    cursor.match(target);
+    expect(pos).toBeGreaterThan(baseByte);
+
+    // Atomic replace via temp file + rename: new inode, same size as `pos`,
+    // receipt starts exactly at baseByte (inside the window the oracle scans).
+    const receipt = histLine('owned-sid', target);
+    let replacement = 'q'.repeat(baseByte) + receipt;
+    replacement += 'd'.repeat(Math.max(0, pos - Buffer.byteLength(replacement)));
+    const tmp = `${histPath}.new`;
+    writeFileSync(tmp, replacement);
+    renameSync(tmp, histPath);
+    expect(statSync(histPath).size).toBe(pos);
+
+    expect(cursor.match(target, (sid) => sid === 'owned-sid')).toEqual({
+      found: true,
+      cliSessionId: 'owned-sid',
+    });
+    expect(
+      traexHistoryMatchDelta(histPath, baseByte, target, (sid) => sid === 'owned-sid'),
+    ).toEqual({ found: true, cliSessionId: 'owned-sid' });
+  });
+
+  it('P2-2: a larger rename replacement still surfaces a receipt in [baseByte,pos)', () => {
+    const target = 'larger rename replacement receipt';
+    writeFileSync(histPath, 'p'.repeat(62));
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    appendFileSync(histPath, 'n'.repeat(97));
+    cursor.match(target);
+
+    const receipt = histLine('owned-sid', target);
+    const newSize = 216;
+    let replacement = 'q'.repeat(baseByte) + receipt;
+    replacement += 'd'.repeat(Math.max(0, newSize - Buffer.byteLength(replacement)));
+    const tmp = `${histPath}.new`;
+    writeFileSync(tmp, replacement);
+    renameSync(tmp, histPath);
+
+    expect(cursor.match(target, (sid) => sid === 'owned-sid')).toEqual({
+      found: true,
+      cliSessionId: 'owned-sid',
+    });
+  });
+
+  it('P2-1 boundary: a renamed replacement whose only same-text line is below baseByte does not match', () => {
+    const target = 'below base in replacement';
+    writeFileSync(histPath, 'p'.repeat(80));
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    appendFileSync(histPath, 'n'.repeat(40));
+    cursor.match(target);
+
+    // New inode replacement: same-text line lives in the excluded prefix, plus
+    // an unrelated tail that pushes the file past baseByte.
+    const tmp = `${histPath}.new`;
+    writeFileSync(tmp, histLine('old-sid', target) + 't'.repeat(baseByte + 20));
+    renameSync(tmp, histPath);
+    expect(cursor.match(target).found).toBe(false);
+  });
+
+  it('cap overflow: a dropped 65th sid is still found by the owned query after late ownership', () => {
+    const target = 'cap overflow identical text';
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    // 65 distinct sibling sessions submit the identical text; cache keeps 64.
+    for (let i = 0; i < 65; i++) appendFileSync(histPath, histLine(`sid-${i}`, target));
+    // First owned query: nobody owned yet.
+    expect(cursor.match(target, () => false).found).toBe(false);
+    // Any-text still confirms from the earliest retained candidate.
+    expect(cursor.match(target).found).toBe(true);
+    // The dropped last sid (sid-64) gains its rollout fd late; the owned query
+    // falls back to the authoritative full scan and must find it.
+    expect(cursor.match(target, (sid) => sid === 'sid-64')).toEqual({
+      found: true,
+      cliSessionId: 'sid-64',
+    });
   });
 });

@@ -45,6 +45,7 @@ import {
   readdirSync,
   statSync,
   type Dirent,
+  type Stats,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.js';
@@ -1613,9 +1614,16 @@ export function traexHistoryMatchDelta(
  *    re-runs the ownership filter over them on every call, so a lazily-opened
  *    owned rollout fd that appears AFTER its history line (#3444 lazy
  *    ownership) is still accepted later without rescanning old bytes;
- *  - on shrink (rotation/truncation) restarts the byte scan at 0 of the new
- *    file while retaining the observed candidates, since a line already seen
- *    remains valid submit evidence and ownership must keep being re-probed.
+ *  - on shrink (same-inode truncation) or an atomic replacement (dev/ino
+ *    change, e.g. rename-based rotation — which a size check alone misses when
+ *    the new file is already as large as `pos`), restarts the read at the
+ *    paste-time `baseByte` floor rather than 0. Bytes at or below that floor
+ *    predate this submit and must never be confirmed as its receipt; the
+ *    observed candidates are retained since a line already seen stays valid
+ *    submit evidence and ownership must keep being re-probed;
+ *  - bounds the candidate cache to 64 distinct session ids; if a distinct id
+ *    has to be dropped, ownership queries fall back to the authoritative
+ *    stateless baseline scan so a late-owned dropped line is still found.
  *
  *  One cursor must serve exactly one `expectedText` (one writeInput); the
  *  stateless helper remains available for one-off scans. */
@@ -1630,27 +1638,44 @@ export interface TraexHistoryDeltaCursor {
 
 // Same-text lines are exact duplicates of one submitted message; only a handful
 // of sibling panes can produce them under one shared TRAE_HOME. The bound only
-// guards pathological repetition — the newest line is always matched inline on
-// the poll where it arrives, so a full cache can never cause a missed submit.
+// guards pathological repetition. A dropped candidate is made safe for the
+// ownership query by falling back to the authoritative full baseline scan
+// (see `overflowed`), so the bound can never lose a late-owned receipt.
 const TRAEX_HISTORY_CURSOR_MAX_CANDIDATES = 64;
 
 export function createTraexHistoryDeltaCursor(
   path: string,
   fromByte: number,
 ): TraexHistoryDeltaCursor {
-  let pos = Number.isFinite(fromByte) && fromByte > 0 ? fromByte : 0;
+  // The paste-time boundary: bytes at or below it predate this submit and must
+  // never be treated as its receipt, even after the file is truncated or
+  // replaced. The incremental position starts there and only moves forward on
+  // the same file lineage.
+  const baseFloor = Number.isFinite(fromByte) && fromByte > 0 ? fromByte : 0;
+  let pos = baseFloor;
   let pending = Buffer.alloc(0);
+  // Identity of the file `pos` refers to. Atomic rename/replace (logrotate)
+  // changes dev/ino even when the new size equals or exceeds `pos`; a bare
+  // size comparison cannot see that case.
+  let identity: { dev: number; ino: number } | undefined;
   // Session ids of complete same-text lines seen so far, in arrival order,
   // deduped (undefined at most once). Earliest-first preserves the stateless
   // scan's "earliest passing line wins" ordering.
   const candidateSids: (string | undefined)[] = [];
   const seenSids = new Set<string>();
+  let overflowed = false;
   let totalBytesRead = 0;
 
   const rememberCandidate = (cliSessionId: string | undefined): void => {
     const key = cliSessionId ?? '';
     if (seenSids.has(key)) return;
-    if (candidateSids.length >= TRAEX_HISTORY_CURSOR_MAX_CANDIDATES) return;
+    if (candidateSids.length >= TRAEX_HISTORY_CURSOR_MAX_CANDIDATES) {
+      // A distinct sid had to be dropped. Ownership re-probing from the cache
+      // alone could then miss it after a late fd appears; the owned query
+      // falls back to a full baseline scan while this stays true.
+      overflowed = true;
+      return;
+    }
     seenSids.add(key);
     candidateSids.push(cliSessionId);
   };
@@ -1677,18 +1702,34 @@ export function createTraexHistoryDeltaCursor(
     const prior = resolveCandidates(acceptSid);
     if (prior) return prior;
 
-    if (!existsSync(path)) return { found: false };
-    let size: number;
-    try { size = statSync(path).size; } catch { return { found: false }; }
-    if (size < pos) {
-      // File rotated or truncated underneath us: scan the replacement from
-      // byte 0; the retained candidates keep earlier observed evidence alive.
-      pos = 0;
+    // The candidate cache overflowed and no retained candidate passes: an
+    // ownership query must consult every sid, so run the authoritative
+    // stateless scan over the baseline window. This only happens in the
+    // pathological >64-distinct-sibling case; the common path stays incremental.
+    if (overflowed && acceptSid) {
+      return traexHistoryMatchDelta(path, baseFloor, expectedText, acceptSid);
+    }
+
+    let st: Stats;
+    try { st = statSync(path); } catch { return { found: false }; }
+
+    const nextIdentity = { dev: st.dev, ino: st.ino };
+    const identityChanged = identity !== undefined
+      && (identity.dev !== nextIdentity.dev || identity.ino !== nextIdentity.ino);
+    if (identity === undefined) {
+      identity = nextIdentity;
+    } else if (identityChanged || st.size < pos) {
+      // The path now points at a different inode (atomic rename/replace), or
+      // the same inode was truncated. Restart the read at the paste-time
+      // boundary rather than 0: rescanning below `baseFloor` would confirm a
+      // same-text line from an EARLIER turn as this submit's receipt.
+      identity = nextIdentity;
+      pos = baseFloor;
       pending = Buffer.alloc(0);
     }
-    if (size <= pos) return { found: false };
+    if (st.size <= pos) return { found: false };
 
-    const len = size - pos;
+    const len = st.size - pos;
     const buf = Buffer.alloc(len);
     let bytes = 0;
     let fd: number | undefined;
