@@ -707,7 +707,10 @@ describe('macOS autostart refresh / upgrade', () => {
     state.loaded.add(WATCHDOG_LABEL);
     state.failBootout = true;
 
+    // The plist is rewritten; bootout was denied so the old watchdog stays
+    // loaded (stale but no protection gap), hence the file-change result.
     expect(refreshAutostart(opts())).toBe(true);
+    expect(readFileSync(watchdogPlist(), 'utf-8')).not.toBe('<plist/>');
 
     // launchd recovers; the second render is byte-identical but must reconcile.
     state.failBootout = false;
@@ -715,6 +718,18 @@ describe('macOS autostart refresh / upgrade', () => {
     expect(refreshAutostart(opts())).toBe(false);
     expect(launchCalls((c) => c.args[0] === 'bootout'
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
+  });
+
+  it('reports failure rather than success when a changed watchdog cannot be reloaded live', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    // bootout removes the label but bootstrap/legacy load both fail -> unloaded.
+    state.failLoad = true;
+
+    expect(refreshAutostart(opts())).toBe(false);
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('保护空窗'))).toBe(true);
   });
 
   it('skips the destructive reload on a stable refresh after a confirmed apply', () => {

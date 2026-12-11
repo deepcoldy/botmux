@@ -1281,17 +1281,34 @@ function enableLinux(opts: AutostartOpts): void {
 }
 
 function disableLinux(): void {
-  if (!userSystemdAvailable()) {
-    console.error(`❌ 当前会话连不上 user systemd。`);
-    console.error(`   如曾手工创建过 unit，请手动 rm: ${unitPath()}`);
-    process.exit(1);
-  }
-
   // Remove the crash watchdog first so it does not resurrect the fleet while
   // (or right after) we disable the boot hook.
   removeWatchdogUnits();
 
   const path = unitPath();
+  if (!userSystemdAvailable()) {
+    // No reachable user manager (container / ssh-without-DBus). There is no
+    // loaded user unit to unload; remove the durable unit files. When nothing
+    // was present this is already the target state, so treat it as an
+    // idempotent success (the Dashboard may invoke Disable while file-based
+    // inspect already reports off). Only fail if a unit file survives.
+    if (existsSync(path)) {
+      try {
+        unlinkSync(path);
+        console.log(`✅ 已删除 ${path}`);
+      } catch (err) {
+        console.warn(`⚠️  删除 ${path} 失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (existsSync(path) || existsSync(watchdogTimerPath()) || existsSync(watchdogServicePath())) {
+      console.error(`❌ 当前会话连不上 user systemd，且仍有 unit 文件残留。`);
+      console.error(`   如曾手工创建过 unit，请手动 rm: ${path}`);
+      process.exit(1);
+    }
+    console.log(`   当前会话无 user systemd；已确保不存在开机自启 unit 文件。`);
+    return;
+  }
+
   // No `--now`: only undo the boot hook. Without --now systemd skips ExecStop,
   // so the running pm2 daemon is left untouched. To stop it, the user runs
   // `botmux stop` (or `systemctl --user stop botmux.service` for a clean
@@ -1633,6 +1650,11 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
   const watchdogExists = existsSync(watchdogPath);
   if (!daemonExists && !watchdogExists) return false;
   let changed = false;
+  // Set only when a reconcile was ATTEMPTED and the watchdog is afterwards
+  // positively absent (a real protection gap). Unknown pre-state takes no
+  // action and must not flip the file-change result (e.g. launchctl absent on a
+  // non-macOS CI host that only renders plists).
+  let watchdogGap = false;
 
   if (daemonExists) {
     // Only rewrite if content changed, to avoid unnecessary launchctl reload.
@@ -1700,6 +1722,10 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
           // Healthy and the applied content hash matches: leave it untouched.
         } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) === 'reloaded') {
           writeWatchdogAppliedHash(opts.configDir, contentHash);
+        } else if (launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`])) === 'absent') {
+          // bootout removed the agent but bootstrap did not restore it: gap.
+          watchdogGap = true;
+          console.warn(`⚠️  崩溃守护已卸载但重载失败，存在保护空窗；请运行 botmux autostart enable 或重新登录: ${watchdogPath}`);
         } else {
           console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
         }
@@ -1709,9 +1735,11 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
         if (bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
           writeWatchdogAppliedHash(opts.configDir, contentHash);
         } else {
-          console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${watchdogPath}`);
+          watchdogGap = true;
+          console.warn(`⚠️  崩溃守护加载未确认，存在保护空窗；请运行 botmux autostart enable: ${watchdogPath}`);
         }
       } else if (wdState === 'unknown') {
+        // No destructive action taken; the file is still updated for next login.
         console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不重载，下次 start/restart 重试: ${watchdogPath}`);
       }
     } catch (err) {
@@ -1720,7 +1748,7 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
   } else if (watchdogExists) {
     console.warn(`⚠️  检测到孤立的崩溃守护启动项（缺少主 daemon plist），本次不自动加载；如需恢复请运行 botmux autostart enable`);
   }
-  return changed;
+  return changed && !watchdogGap;
 }
 
 /** Re-render the unit/plist file from the current paths without touching enable/disable state. */
