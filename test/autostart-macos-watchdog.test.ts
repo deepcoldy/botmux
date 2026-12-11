@@ -336,7 +336,7 @@ describe('macOS autostart enable/disable/status', () => {
     mkdirSync(watchdogPlist(), { recursive: true });
 
     expect(() => enableAutostart(opts())).not.toThrow();
-    expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护 plist 写入失败'))).toBe(true);
+    expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护'))).toBe(true);
     // The primary daemon autostart plist is still installed.
     expect(existsSync(daemonPlist())).toBe(true);
   });
@@ -543,6 +543,25 @@ describe('macOS autostart enable/disable/status', () => {
       && (c.args[0] === 'bootout' || c.args[0] === 'bootstrap' || c.args[0] === 'load')
       && c.args.join(' ').includes(DAEMON_LABEL));
     expect(daemonMutation).toHaveLength(0);
+  });
+
+  it('skips the destructive watchdog reload on a repeated Enable when the applied hash matches', () => {
+    state.loaded.add(WATCHDOG_LABEL);
+    enableAutostart(opts());
+    state.calls.length = 0;
+
+    enableAutostart(opts());
+    expect(launchCalls((c) => c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(0);
+  });
+
+  it('errors explicitly when a destructive watchdog reload leaves it unloaded', () => {
+    // bootout succeeds (label removed) but bootstrap/legacy load both fail, so
+    // the watchdog is gone despite the plist existing. Enable must throw rather
+    // than report success from file presence alone.
+    state.loaded.add(WATCHDOG_LABEL);
+    state.failLoad = true;
+    expect(() => enableAutostart(opts())).toThrow(/重载后未在 launchd/);
   });
 
   it('status reports both plists and their loaded state', () => {

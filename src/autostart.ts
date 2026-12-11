@@ -204,12 +204,18 @@ export function clearWatchdogStopped(configDir: string): void {
 function macWatchdogExistingPath(watchdogPlistFile: string, daemonPlistFile: string): string | undefined {
   const parts: string[] = [];
   for (const file of [watchdogPlistFile, daemonPlistFile]) {
+    let raw: string;
     try {
-      const p = plistPathFromContent(readFileSync(file, 'utf-8'));
-      if (p) parts.push(p);
-    } catch {
-      /* missing/unreadable plist: ignore */
+      raw = readFileSync(file, 'utf-8');
+    } catch (err) {
+      // A missing plist is the normal upgrade case. Any other read failure
+      // (EACCES/EISDIR/...) must not be swallowed: dropping the persisted PATH
+      // would overwrite the plist and lose unique tool directories.
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
     }
+    const p = plistPathFromContent(raw);
+    if (p) parts.push(p);
   }
   return parts.length > 0 ? parts.join(':') : undefined;
 }
@@ -956,7 +962,8 @@ function enableMacWatchdog(opts: AutostartOpts): void {
   try {
     mkdirSync(dirname(path), { recursive: true });
     // Inherit the daemon plist's persisted tool PATH on a legacy daemon-only
-    // install so the new watchdog can still find the CLIs.
+    // install so the new watchdog can still find the CLIs. A non-ENOENT read
+    // error must abort the rewrite rather than silently drop the PATH.
     const existing = macWatchdogExistingPath(path, plistPath());
     content = watchdogPlistContent({
       ...opts,
@@ -969,19 +976,38 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     });
     writeFileSync(path, content);
   } catch (err) {
-    console.warn(`⚠️  崩溃守护 plist 写入失败（不影响开机自启）: ${err instanceof Error ? err.message : String(err)}`);
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code && code !== 'ENOENT') {
+      console.warn(`⚠️  读取已有启动项 PATH 失败（${err instanceof Error ? err.message : String(err)}），为避免丢失工具目录，跳过崩溃守护重写: ${path}`);
+    } else {
+      console.warn(`⚠️  崩溃守护 plist 写入失败（不影响开机自启）: ${err instanceof Error ? err.message : String(err)}`);
+    }
     return;
   }
   console.log(`✅ 已写入崩溃守护 LaunchAgent: ${path}`);
+  const contentHash = watchdogContentHash(content);
   try {
     const state = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
     if (state === 'loaded') {
-      if (reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded') {
-        writeWatchdogAppliedHash(opts.configDir, watchdogContentHash(content));
-        console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
-      } else {
-        console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${path}`);
+      // Repeated Enable on an already-current healthy watchdog must not do a
+      // destructive bootout (a transient bootstrap failure could unload it).
+      if (readWatchdogAppliedHash(opts.configDir) === contentHash) {
+        return;
       }
+      const reloaded = reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded';
+      if (reloaded) {
+        writeWatchdogAppliedHash(opts.configDir, contentHash);
+        console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
+        return;
+      }
+      // A destructive reload was attempted. If the label is no longer loaded we
+      // created a protection gap and must report it explicitly rather than
+      // claim success from the plist's existence alone.
+      const finalState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+      if (finalState !== 'loaded') {
+        throw new Error(`崩溃守护重载后未在 launchd 中确认运行；plist 已写入 ${path}，请运行 botmux autostart enable 重试或重新登录`);
+      }
+      console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${path}`);
       return;
     }
     if (state === 'unknown') {
@@ -994,12 +1020,13 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     // `systemctl enable --now` for the Linux timer). RunAtLoad=false means the
     // first tick is one interval out and does not start the fleet immediately.
     if (bootstrapMacAgentVerified(WATCHDOG_LABEL, path)) {
-      writeWatchdogAppliedHash(opts.configDir, watchdogContentHash(content));
+      writeWatchdogAppliedHash(opts.configDir, contentHash);
       console.log(`✅ 崩溃守护已启用：每 ${WATCHDOG_INTERVAL_SEC}s 检查一次，fleet 意外退出自动拉起`);
     } else {
       console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${path}`);
     }
   } catch (err) {
+    if (err instanceof Error && err.message.includes('重载后未在 launchd')) throw err;
     console.warn(`⚠️  崩溃守护加载 launchd 失败，plist 已写入、下次 start/restart 重试: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
