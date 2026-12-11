@@ -58,6 +58,18 @@ export async function reconcileInternalWorkerCancellation(controls:InternalTaskW
  let timer:ReturnType<typeof setTimeout>|undefined;
  try {
    const { workerGeneration, turnId } = slot;
+   if (workerGeneration === null && turnId === null) {
+     // A claimed admission slot whose native execution never bound a
+     // generation/turn means the worker never started (startup hydration or
+     // session creation failed before bindSlotExecution). For a cancelled
+     // control this is a proven no-start: release without a native close
+     // readback. releaseSlot re-reads the live binding and control status in
+     // its write transaction, so a concurrent bind/start makes it throw and
+     // we fall through to the generation-bound reconciliation below.
+     controls.releaseSlot(sessionId, { reason:'never_started', workerGeneration:null, turnId:null });
+     controls.cancellationHandled(sessionId);
+     return 'stopped';
+   }
    if (workerGeneration !== null && turnId !== null) {
      // A joined or delayed callback may belong to a previous execution.
      // Require a host-persisted receipt matching this exact slot both when
