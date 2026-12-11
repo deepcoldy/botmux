@@ -213,18 +213,25 @@ describe('findLiveProcessReferences', () => {
     const child = spawn('sleep', ['30'], { cwd: scratch, env: { ...process.env, TMPDIR: scratch }, stdio: 'ignore' });
     children.push(child);
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    const pid = child.pid;
+    expect(pid).toBeDefined();
 
-    // The `spawn` event can fire before the child's /proc evidence is readable,
-    // and under heavy bun-shard parallelism the probe may fail closed to null on
-    // a transient same-user read denial (#5044). Wait for a definitive hit
-    // instead of asserting on the first scan; the two behavioral assertions
-    // below are unchanged.
-    const deadline = Date.now() + 15_000;
+    // Scope the probe to this test's own child. A global /proc scan fail-closes
+    // to null whenever ANY same-uid process denies a read (see the EACCES case
+    // below); under bun-shard parallelism unrelated tests can momentarily leave
+    // such a process on the shared runner, which made this assertion flake
+    // (#5044). The symlink still resolves to the child's REAL /proc evidence, so
+    // this remains an end-to-end check of cwd/environ detection.
+    const procRoot = tempDir();
+    symlinkSync(`/proc/${pid}`, join(procRoot, String(pid)));
+
+    // The `spawn` event can still precede the first readable /proc entry.
+    const deadline = Date.now() + 5_000;
     let found: Set<string> | null = null;
     while (Date.now() < deadline) {
-      found = await findLiveProcessReferences([scratch, other]);
+      found = await findLiveProcessReferences([scratch, other], { procRoot });
       if (found?.has(scratch)) break;
-      await new Promise(resolve => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 20));
     }
 
     expect(found?.has(scratch)).toBe(true);
