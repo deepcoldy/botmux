@@ -356,6 +356,7 @@ import {
   automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
+import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs, type ArgvSubmissionProbeState } from './core/argv-first-turn-gate.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
@@ -4416,6 +4417,10 @@ let spawnArgvNeedsWorkingSeed = false;
  * markPromptReady holds ready + re-arms instead of seeding working→idle.
  */
 let spawnArgvTurnStartEvidenceSeen = false;
+/** cliSessionId carried by the store row that latched the argv start evidence,
+ *  so a later consumer (the submit-warning chain) can finalize the submission
+ *  even when its own earlier receipt read missed the row commit. Reset per spawn. */
+let spawnArgvTurnStartRecordedCliSessionId: string | undefined;
 /** Real native input evidence, not a quiescence/timeout-derived ready edge. */
 let startupNativeInputSeen = false;
 /** Rolling ANSI-stripped PTY tail scanned for busyPattern while the argv
@@ -35693,29 +35698,136 @@ function scheduleStructuredStartGraceRecheck(remainingMs: number): void {
  *  keeping a never-consumed argv prompt from parking the card at 工作中
  *  forever. */
 const SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS = parseTestMsEnv('BOTMUX_TEST_SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS') ?? 90_000;
+/**
+ * Durable store-backed argv prompts (OpenCode/MiMoCode) can cold-start for
+ * several minutes on a saturated host (plugin dependency install + model
+ * relay). The fixed grace is therefore extended by live PTY progress: the
+ * gate keeps holding while output arrives within this window, and fails open
+ * only once the CLI has been silent for this long with no store row. This is
+ * a stall bound, not a startup sleep — the store row is the real release.
+ */
+const SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS = parseTestMsEnv('BOTMUX_TEST_ARGV_DURABLE_QUIET_FAILOPEN_MS') ?? 90_000;
+
+/** Probe the durable argv store for this spawn's --prompt row. Returns null
+ *  when this spawn has no durable store confirmation (non-durable / adapter
+ *  without the seam), so the gate falls through to the Pi/hidden policies. */
+function probeDurableArgvSubmission(): { state: ArgvSubmissionProbeState; cliSessionId?: string } | null {
+  const submission = lastSpawnArgvDurableInitialPromptSubmission;
+  // The boolean is the authoritative "this spawn still uses the durable argv
+  // path" flag: a late reattach correction clears it while leaving the object
+  // behind. Without this guard the gate would probe a reattached, already
+  // running CLI against a baseline that excludes its original row.
+  if (!lastSpawnArgvDurableInitialPrompt || !submission || submission.baseline === null || !cliAdapter?.findInitialPromptArgSubmission) return null;
+  try {
+    const result = cliAdapter.findInitialPromptArgSubmission(submission.baseline, submission.content);
+    if (!result || (result as { unreadable?: boolean }).unreadable) return { state: 'unreadable' };
+    if (!result.submitted) return { state: 'absent' };
+    return {
+      state: 'recorded',
+      ...(typeof result.cliSessionId === 'string' ? { cliSessionId: result.cliSessionId } : {}),
+    };
+  } catch {
+    return { state: 'unreadable' };
+  }
+}
+
+function spawnArgvTurnStartEffectiveDeadlineMs(nowMs: number = Date.now()): number {
+  return effectiveArgvStartDeadlineMs({
+    fixedDeadlineMs: spawnArgvTurnStartEvidenceDeadlineMs,
+    lastPtyOutputAtMs: lastPtyOutputAtMs,
+    nowMs,
+    quietFailOpenMs: SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS,
+    durableStoreBacked: !!lastSpawnArgvDurableInitialPromptSubmission,
+  });
+}
 
 /** True while markPromptReady must hold the argv-baked first prompt's ready:
  *  no "turn started" evidence yet and the bounded grace has not expired.
- *  Scoped to Pi — the only quiescence-argv adapter with BOTH evidence channels
- *  (busyPattern + always-on structured transcript) — and to hidden schedule
- *  runs whose CLI store can confirm the submit (spawnArgvSubmissionEvidence);
- *  OpenCode/MTR otherwise keep their historical first-idle behavior.
+ *
+ *  Three evidence tiers (see decideArgvFirstTurnGate):
+ *   - Durable store-backed argv (OpenCode/MiMoCode): the CLI store's user row
+ *     is deterministic proof that `--prompt` was consumed. Applies to ordinary
+ *     Feishu turns too — not only hidden schedule runs. A progress-aware
+ *     fail-open bound survives multi-minute cold starts.
+ *   - Hidden schedule runs with a store probe: fixed grace (plus the
+ *     undelivered-run report in the fail-open timer).
+ *   - Pi: the only quiescence-argv adapter with BOTH a busy marker and an
+ *     always-on structured transcript.
  *  Never applies to the Grok-class busy arm, whose first ready is handled by
  *  spawnArgvInitialPromptBusy. */
-function spawnArgvTurnStartGateHolds(): boolean {
-  if (!spawnArgvNeedsWorkingSeed || spawnArgvInitialPromptBusy) return false;
-  if (spawnArgvTurnStartEvidenceSeen) return false;
-  if (spawnArgvSubmissionEvidence) {
-    // Read lazily: every hold re-arms the idle detector, and a submit redraws
-    // the TUI, so the next idle edge after the store records it asks again.
-    if (argvSubmissionRecorded(spawnArgvSubmissionEvidence)) {
-      spawnArgvTurnStartEvidenceSeen = true;
-      return false;
-    }
-    return Date.now() < spawnArgvTurnStartEvidenceDeadlineMs;
+export interface ArgvStartGateVerdict {
+  /** True while the first idle / submit warning must stay held (no start evidence yet). */
+  holds: boolean;
+  /**
+   * Present when the deterministic store probe positively proved `--prompt`
+   * consumption (the user row was recorded, now or on an earlier evaluation).
+   * The submit-warning chain must finalize the submission instead of warning,
+   * even if its own slightly earlier receipt read missed the row commit.
+   */
+  confirmed?: { cliSessionId?: string };
+}
+
+function evaluateSpawnArgvTurnStartGate(): ArgvStartGateVerdict {
+  // A latched start is authoritative and must be answered BEFORE the
+  // needsWorkingSeed/busy early returns: accepted-ready clears
+  // needsWorkingSeed (the working→idle seed) while the submit chain can still
+  // poll afterwards. If the latch check sat behind that guard, a chain armed
+  // without a recheck (confirm threw) would get `{holds:false}` with no
+  // confirmed and still emit submit_unconfirmed after the row was proven.
+  if (spawnArgvTurnStartEvidenceSeen) {
+    return {
+      holds: false,
+      // Report confirmed only on the durable argv path that owns this chain.
+      ...(lastSpawnArgvDurableInitialPrompt
+        ? {
+            confirmed: {
+              ...(spawnArgvTurnStartRecordedCliSessionId
+                ? { cliSessionId: spawnArgvTurnStartRecordedCliSessionId }
+                : {}),
+            },
+          }
+        : {}),
+    };
   }
-  if (!structuredBridgeIs('pi')) return false;
-  return Date.now() < spawnArgvTurnStartEvidenceDeadlineMs;
+  if (!spawnArgvNeedsWorkingSeed || spawnArgvInitialPromptBusy) return { holds: false };
+  const durable = probeDurableArgvSubmission();
+  const hiddenEvidence = spawnArgvSubmissionEvidence;
+  // Read lazily via the same helper the fail-open timer / harness tests use:
+  // every hold re-arms the idle detector, so the next idle edge re-probes.
+  // The gate only distinguishes recorded from not (absent/unreadable both
+  // hold to the grace); the timer keeps the absent-vs-unreadable report split.
+  const hiddenState: ArgvSubmissionProbeState | undefined = hiddenEvidence
+    ? (argvSubmissionRecorded(hiddenEvidence) ? 'recorded' : 'absent')
+    : undefined;
+  const decision = decideArgvFirstTurnGate({
+    needsWorkingSeed: spawnArgvNeedsWorkingSeed,
+    busyArm: spawnArgvInitialPromptBusy,
+    evidenceSeen: spawnArgvTurnStartEvidenceSeen,
+    nowMs: Date.now(),
+    graceDeadlineMs: spawnArgvTurnStartEffectiveDeadlineMs(),
+    piStructuredBridge: structuredBridgeIs('pi'),
+    durableSubmission: durable ? { state: durable.state } : null,
+    hiddenSubmission: hiddenState ? { state: hiddenState } : null,
+    quietMs: Date.now() - lastPtyOutputAtMs,
+    durableQuietFailOpenMs: SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS,
+  });
+  if (!decision.hold && decision.latchEvidence) {
+    spawnArgvTurnStartEvidenceSeen = true;
+    // Publish the native session id the store row already carries so the
+    // DB-busy guard and completion watcher resolve the exact session without
+    // waiting for the deferred submit chain's next poll.
+    const cliSessionId = durable?.state === 'recorded' ? durable.cliSessionId : undefined;
+    if (cliSessionId) {
+      spawnArgvTurnStartRecordedCliSessionId = cliSessionId;
+      persistCliSessionId(cliSessionId);
+    }
+    return { holds: false, ...(durable?.state === 'recorded' ? { confirmed: { ...(cliSessionId ? { cliSessionId } : {}) } } : {}) };
+  }
+  return { holds: decision.hold };
+}
+
+function spawnArgvTurnStartGateHolds(): boolean {
+  return evaluateSpawnArgvTurnStartGate().holds;
 }
 
 /** What a spawn's first idle waits on (spawnArgvSubmissionEvidence): only a
@@ -35852,10 +35964,11 @@ const SPAWN_ARGV_FAIL_OPEN_QUIET_MS = 2_000;
  *  only as good as busyPattern, and a Pi release that renamed its busy line
  *  once already turned this branch into "idle while running". */
 function scheduleSpawnArgvTurnStartFailOpen(
-  delayMs = spawnArgvTurnStartEvidenceDeadlineMs - Date.now(),
+  delayMs?: number,
   heldForOutput = false,
 ): void {
   if (spawnArgvTurnStartFailOpenTimer) return;
+  const effectiveDelay = delayMs ?? Math.max(1, spawnArgvTurnStartEffectiveDeadlineMs() - Date.now());
   const backendAtSchedule = backend;
   const cliGenerationAtSchedule = cliSpawnGeneration;
   spawnArgvTurnStartFailOpenTimer = setTimeout(() => {
@@ -35885,7 +35998,7 @@ function scheduleSpawnArgvTurnStartFailOpen(
     }
     log('Argv-baked first prompt showed no start evidence within grace — failing open to quiescence idle');
     idleDetector?.fireIdle();
-  }, Math.max(1, delayMs));
+  }, Math.max(1, effectiveDelay));
   spawnArgvTurnStartFailOpenTimer.unref?.();
 }
 
@@ -37182,6 +37295,21 @@ function scheduleSubmitFailureNotify(
   durableTerminalStatus: 'failed' | 'ambiguous' = 'failed',
   structuredTarget = false,
   onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void,
+  options?: {
+    /**
+     * Durable argv-baked prompt policy. The verdict is authoritative about
+     * whether `--prompt` has been consumed:
+     *  - `holds`: the store has not recorded the row yet (e.g. a multi-minute
+     *    cold start), so a missing receipt is not evidence of a lost submit —
+     *    keep polling silently instead of emitting submit_unconfirmed.
+     *  - `confirmed`: the deterministic store probe positively recorded the
+     *    user row (possibly after this callback's own receipt read missed the
+     *    commit in the read gap) — finalize the submission, never warn.
+     *  - neither: the progress-aware fail-open expired, so run the historical
+     *    diagnosis/warning path for a genuinely stalled CLI.
+     */
+    argvStartGate?: () => ArgvStartGateVerdict;
+  },
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
   const emitDurableTerminal = (errorCode: string): void => {
@@ -37762,6 +37890,36 @@ function scheduleSubmitFailureNotify(
       log(`Deferred recheck still sees fresh CLI activity (${submitDiagnosis.evidence}) — silencing submit card once more. preview="${preview}"`);
       armDeferredRecheck();
       return;
+    }
+    // Durable argv-baked first prompt (OpenCode/MiMoCode): the argv start gate
+    // is the authority for "has --prompt been consumed yet". While it still
+    // holds (store row absent during a slow cold start), do not drop bridge
+    // marks, emit submit_unconfirmed or surface the user warning — re-arm the
+    // read-only receipt poll. If the gate itself positively recorded the row
+    // (its read landed after this callback's own receipt read missed the
+    // commit, or the chain was armed without a recheck), finalize as confirmed
+    // instead of warning. The gate's progress-aware fail-open otherwise releases
+    // to the historical diagnosis/warning path for a genuinely stalled CLI.
+    if (options?.argvStartGate) {
+      // A gate/probe failure must never silence the chain or leave it un-armed:
+      // fail open to the normal diagnosis/warning path (the pre-fix behavior).
+      let verdict: ArgvStartGateVerdict = { holds: false };
+      try {
+        verdict = options.argvStartGate();
+      } catch {
+        verdict = { holds: false };
+      }
+      if (verdict.holds) {
+        log(`Deferred recheck missing but the argv first-turn start gate still holds (cold start) — deferring submit warning. preview="${preview}"`);
+        armDeferredRecheck();
+        return;
+      }
+      if (verdict.confirmed) {
+        log(`Deferred recheck missed the receipt but the argv first-turn gate recorded the user row — confirming submission. preview="${preview}"`);
+        onConfirmed?.(verdict.confirmed.cliSessionId);
+        redriveRejectedStructuredReady();
+        return;
+      }
     }
     log(`Submit failure diagnosis: ${submitDiagnosis.reason} (${submitDiagnosis.evidence})${submitDiagnosis.matched ? ` match=${submitDiagnosis.matched}` : ''} preview="${preview}"`);
 
@@ -46605,6 +46763,7 @@ async function spawnCliBody(
   // generation must not inherit a previous spawn's latch or fail-open timer.
   stopSpawnArgvTurnStartFailOpen();
   spawnArgvTurnStartEvidenceSeen = false;
+  spawnArgvTurnStartRecordedCliSessionId = undefined;
   spawnArgvTurnStartBusyScanTail = '';
   spawnArgvTurnStartEvidenceDeadlineMs = spawnArgvNeedsWorkingSeed
     ? Date.now() + SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS
@@ -59736,6 +59895,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                   'failed',
                   false,
                   cliSessionId => finalizeArgvSubmission(cliSessionId),
+                  { argvStartGate: () => evaluateSpawnArgvTurnStartGate() },
                 );
               }
             };
