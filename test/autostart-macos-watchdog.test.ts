@@ -539,6 +539,26 @@ describe('macOS autostart enable/disable/status', () => {
     expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('重新加载未确认'))).toBe(true);
   });
 
+  it('does not reload the RunAtLoad daemon on Enable while a stop marker is present', () => {
+    // A repeated Dashboard Enable after `botmux stop` must not bootout/
+    // bootstrap the RunAtLoad=true daemon (which would run `botmux start`,
+    // clear the stop marker and revive the fleet).
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    state.loaded.add(DAEMON_LABEL);
+    mkdirSync(opts().configDir, { recursive: true });
+    writeFileSync(join(opts().configDir, 'watchdog-stopped'), new Date().toISOString());
+    state.calls.length = 0;
+
+    enableAutostart(opts());
+
+    const daemonMutation = state.calls.filter((c) =>
+      c.cmd === 'launchctl'
+      && (c.args[0] === 'bootout' || c.args[0] === 'bootstrap' || c.args[0] === 'load')
+      && c.args.join(' ').includes(DAEMON_LABEL));
+    expect(daemonMutation).toHaveLength(0);
+  });
+
   it('status reports both plists and their loaded state', () => {
     autostartStatus(opts());
     let out = logSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
@@ -692,14 +712,31 @@ describe('macOS autostart refresh / upgrade', () => {
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
   });
 
-  it('reconciles an unchanged loaded watchdog on every refresh (no stale registration)', () => {
-    // Even when nothing on disk changed, a loaded watchdog is re-verified and
-    // re-registered so a previous failed reload cannot leave stale arguments.
+  it('skips the destructive reload on a stable refresh after a confirmed apply', () => {
+    // A successful refresh records the applied content hash; the next identical
+    // refresh must leave the healthy loaded watchdog untouched (no bootout gap).
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
     writeFileSync(watchdogPlist(), '<plist/>');
     state.loaded.add(WATCHDOG_LABEL);
     refreshAutostart(opts());
+    state.calls.length = 0;
+
+    expect(refreshAutostart(opts())).toBe(false);
+    expect(launchCalls((c) => c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(0);
+  });
+
+  it('reloads an unchanged watchdog when the applied-hash cache is missing or stale', () => {
+    // The hash is only an optimisation cache: a missing/corrupt/unwritable hash
+    // must conservatively reconcile rather than assume the live agent is current.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    refreshAutostart(opts());
+    // Corrupt the cache so it no longer matches.
+    writeFileSync(join(opts().configDir, 'watchdog-applied.sha256'), 'not-a-hash');
     state.calls.length = 0;
 
     expect(refreshAutostart(opts())).toBe(false);
@@ -707,31 +744,14 @@ describe('macOS autostart refresh / upgrade', () => {
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
   });
 
-  it('skips the destructive reload when the live watchdog arguments already match', () => {
-    // An unchanged, healthy registration must not be bootout'd, otherwise a
-    // transient bootstrap failure can open a protection gap. First render the
-    // plist to disk, then make launchd report matching arguments.
-    mkdirSync(agentsDir(), { recursive: true });
-    writeFileSync(daemonPlist(), '<plist/>');
-    state.loaded.add(WATCHDOG_LABEL);
-    refreshAutostart(opts());
-    state.calls.length = 0;
-    state.printArgs = '\t0 = /opt/botmux\n\t1 = __watchdog\n';
-
-    expect(refreshAutostart(opts())).toBe(false);
-    expect(launchCalls((c) => c.args[0] === 'bootout'
-      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(0);
-  });
-
-  it('reloads when the live watchdog arguments are stale', () => {
+  it('reloads when the on-disk watchdog content changed', () => {
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
     writeFileSync(watchdogPlist(), '<plist/>');
     state.loaded.add(WATCHDOG_LABEL);
-    state.printArgs = '\t0 = /opt/old-botmux\n\t1 = __watchdog\n';
     state.calls.length = 0;
 
-    refreshAutostart(opts());
+    refreshAutostart(opts({ environmentPath: '/new/path:/usr/bin' }));
     expect(launchCalls((c) => c.args[0] === 'bootout'
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
   });

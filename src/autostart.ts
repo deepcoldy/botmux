@@ -20,6 +20,7 @@
  * starts us with a minimal environment.
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, join, dirname } from 'node:path';
@@ -828,39 +829,45 @@ function launchctlPrintState(r: LaunchctlCall): LabelState {
   return 'unknown';
 }
 
-// Best-effort extraction of the ordered `arguments = { 0 = ..., 1 = ... }`
-// vector from `launchctl print`. Returns undefined when the output does not
-// expose a complete numbered vector (callers then treat the registration as
-// unconfirmed and reconcile conservatively).
-function launchctlRegisteredArgs(r: LaunchctlCall): string[] | undefined {
-  if (r.status !== 0) return undefined;
-  const numbered = new Map<number, string>();
-  const re = /^\s*(\d+)\s*=\s*(.*?)\s*$/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(r.output)) !== null) {
-    numbered.set(Number(m[1]), m[2]);
-  }
-  if (numbered.size === 0) return undefined;
-  const max = Math.max(...numbered.keys());
-  const args: string[] = [];
-  for (let i = 0; i <= max; i += 1) {
-    const v = numbered.get(i);
-    if (v === undefined) return undefined;
-    args.push(v);
-  }
-  return args;
+// Cache of the plist content hash whose reload/bootstrap was last CONFIRMED.
+// It is only an optimisation skip-cache: a missing/corrupt/unwritable hash is
+// treated as "not confirmed" and triggers a safe reconcile, so a write failure
+// can never suppress a needed retry (unlike an intent marker).
+const WATCHDOG_APPLIED_HASH_FILE = 'watchdog-applied.sha256';
+
+function watchdogAppliedHashPath(configDir: string): string {
+  return join(configDir, WATCHDOG_APPLIED_HASH_FILE);
 }
 
-// Compare the live registration's program arguments with what the plist should
-// contain. `true` = healthy and identical (no destructive reload needed);
-// `false` = loaded but stale; `undefined` = cannot determine (reconcile).
-function macWatchdogRegistrationMatches(opts: AutostartOpts): boolean | undefined {
-  const r = launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]);
-  if (r.status !== 0) return undefined;
-  const live = launchctlRegisteredArgs(r);
-  if (!live) return undefined;
-  const desired = [...launchProgram(opts), '__watchdog'];
-  return live.length === desired.length && live.every((v, i) => v === desired[i]);
+function watchdogContentHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+function readWatchdogAppliedHash(configDir: string): string | undefined {
+  try {
+    const v = readFileSync(watchdogAppliedHashPath(configDir), 'utf-8').trim();
+    return v || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeWatchdogAppliedHash(configDir: string, hash: string): void {
+  try {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(watchdogAppliedHashPath(configDir), hash, { mode: 0o600 });
+  } catch {
+    /* best effort: the next refresh conservatively reconciles */
+  }
+}
+
+function clearWatchdogAppliedHash(configDir: string): void {
+  try {
+    const p = watchdogAppliedHashPath(configDir);
+    if (existsSync(p)) unlinkSync(p);
+  } catch {
+    /* best effort */
+  }
 }
 
 type MacReloadResult = 'reloaded' | 'failed' | 'not-loaded';
@@ -931,14 +938,19 @@ function enableMac(opts: AutostartOpts): void {
   // surprises users who just wanted to register autostart. launchd reads
   // ~/Library/LaunchAgents/*.plist at the next login and starts the agent then.
   const daemonState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${LABEL}`]));
-  if (daemonState === 'loaded') {
+  if (daemonState === 'loaded' && !watchdogStopRequested(opts.configDir)) {
     // If a previous version was already loaded, reload it so the freshly
     // written plist (with possibly updated paths) takes effect immediately.
+    // Skip while an intentional `botmux stop` marker is present: reloading the
+    // RunAtLoad=true daemon would run `botmux start`, clear the marker and
+    // revive the fleet (e.g. a repeated Dashboard Enable after stop).
     if (reloadMacAgent(LABEL, path) === 'reloaded') {
       console.log(`✅ 已重新加载到 launchd (路径已更新)`);
     } else {
       console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
     }
+  } else if (daemonState === 'loaded') {
+    console.warn(`ℹ️  存在主动停止标记，跳过 daemon 启动项即时重载，下次 start/login 生效: ${path}`);
   } else if (daemonState === 'absent') {
     console.log(`   下次登录时自动启动。立即启动: botmux start`);
   } else {
@@ -981,6 +993,7 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     const state = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
     if (state === 'loaded') {
       if (reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded') {
+        writeWatchdogAppliedHash(opts.configDir, watchdogContentHash(content));
         console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
       } else {
         console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${path}`);
@@ -997,6 +1010,7 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     // `systemctl enable --now` for the Linux timer). RunAtLoad=false means the
     // first tick is one interval out and does not start the fleet immediately.
     if (bootstrapMacAgentVerified(WATCHDOG_LABEL, path)) {
+      writeWatchdogAppliedHash(opts.configDir, watchdogContentHash(content));
       console.log(`✅ 崩溃守护已启用：每 ${WATCHDOG_INTERVAL_SEC}s 检查一次，fleet 意外退出自动拉起`);
     } else {
       console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${path}`);
@@ -1549,7 +1563,10 @@ export function enableAutostart(opts: AutostartOpts): void {
 
 export function disableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return withMacAutostartLock(opts.configDir, () => disableMac());
+    case 'macos': return withMacAutostartLock(opts.configDir, () => {
+      disableMac();
+      clearWatchdogAppliedHash(opts.configDir);
+    });
     case 'linux': return disableLinux();
     case 'windows': return disableWindows();
     default:
@@ -1658,23 +1675,29 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
         writeFileSync(watchdogPath, nextWatchdog);
         changed = true;
       }
-      // Reconcile a loaded watchdog. A destructive bootout/bootstrap must not
-      // run when the registration already matches the desired plist (a transient
-      // bootstrap failure could otherwise create a protection gap). Reload when
-      // the file changed, or the live arguments are stale / unconfirmable — the
-      // latter also retries a previous failed reload once content is identical.
+      // Reconcile a loaded watchdog only when the on-disk content is not known
+      // to be the last confirmed registration. The hash cache avoids a needless
+      // destructive bootout of a healthy agent (a transient bootstrap failure
+      // could open a protection gap); a missing/stale/unwritable hash conservatively
+      // reloads, which also retries a previous failed reload once content matches.
+      const contentHash = watchdogContentHash(nextWatchdog);
+      const appliedHash = readWatchdogAppliedHash(opts.configDir);
+      const confirmed = !contentChanged && appliedHash === contentHash;
       const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
       if (wdState === 'loaded') {
-        const matches = contentChanged ? false : macWatchdogRegistrationMatches(opts);
-        if (matches === true) {
-          // Healthy and identical: leave the live agent untouched.
-        } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
+        if (confirmed) {
+          // Healthy and the applied content hash matches: leave it untouched.
+        } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) === 'reloaded') {
+          writeWatchdogAppliedHash(opts.configDir, contentHash);
+        } else {
           console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
         }
       } else if (wdState === 'absent' && existsSync(watchdogPath)) {
         // Arm the watchdog for upgraded installs / after an unconfirmed load,
         // equivalent to `systemctl enable --now` for the Linux timer.
-        if (!bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
+        if (bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
+          writeWatchdogAppliedHash(opts.configDir, contentHash);
+        } else {
           console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${watchdogPath}`);
         }
       } else if (wdState === 'unknown') {
