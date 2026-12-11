@@ -466,7 +466,10 @@ export function withWorktreeTargetLock<T>(
 }
 
 function lockExistingParent<T>(target: string, fn: () => Promise<T>): Promise<T> {
-  return withFileLock(target, fn, { maxWaitMs: 180_000 });
+  // Invoke fn with no arguments: withFileLock may inject a lock lease as its
+  // first callback argument, and forwarding it positionally would be read by
+  // createRepoWorktreeAndCommit's `run(lockedWorktree?)` as a reused creation.
+  return withFileLock(target, () => fn(), { maxWaitMs: 180_000 });
 }
 
 async function withWorktreeCreationLock<T>(

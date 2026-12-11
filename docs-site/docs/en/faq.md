@@ -374,6 +374,19 @@ Yes. Both Feishu (feishu.cn) and Lark (larksuite.com) work:
 - When you scan to create an app, China vs. international is **detected automatically**; when you paste the AppID / Secret by hand, you choose once.
 - Each bot connects to the domain of its own edition. One machine can run Feishu and Lark bots side by side, with separate login credentials.
 
+### Can I update an agent CLI from its Lark notice?
+
+Yes. The primary bot checks the host CLIs configured for the fleet and sends new-version notices to its owner. Supported installations show an update button. Progress, success and failure appear on the same card. Botmux verifies the version at the original launcher after installation. This action does not ask Botmux to restart itself or any sessions.
+
+| CLI | Host installation eligible for the update button |
+| --- | --- |
+| Codex / Codex App | Official `@openai/codex` in a writable npm global prefix |
+| Claude Code | Official `@anthropic-ai/claude-code` in a writable npm global prefix |
+| Antigravity CLI | Official `agy` in the installer's default location, via `agy update` |
+| Cursor CLI | Official `agent` or `cursor-agent` in the installer's default location, via `update --channel cursor` |
+
+Use the original installer for custom wrappers, remote runners, native Claude Code installs and system package managers. Botmux does not order Cursor builds with the same release date and different commit hashes.
+
 ### Can I launch the CLI through ccr, a custom gateway, or a wrapper?
 
 Yes. Write a wrapper script that passes its arguments (`"$@"`) straight through, then set `cliPathOverride` to that script's path when editing the bot in `botmux setup`.

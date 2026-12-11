@@ -62,12 +62,8 @@ export function hasDashboardVersionData(value: unknown): boolean {
       && typeof entry.binPath === 'string' && optionalText(entry.root))
     && (value.cliUpdates == null || (Array.isArray(value.cliUpdates)
       && value.cliUpdates.every(entry => isObject(entry)
-        // The dashboard only renders Codex runtime rows and every producer
-        // pins cliId to the literal 'codex' (CliRuntimeUpdateEntry). Checking
-        // it for ALL entries guarantees the `displayName ?? cliId` and
-        // `runtimeId ?? cliId` render fallbacks can never receive a coerced
-        // object. Legacy Codex rows may omit runtimeId/displayName.
-        && entry.cliId === 'codex'
+        && (entry.cliId === 'codex' || entry.cliId === 'claude-code'
+          || entry.cliId === 'antigravity' || entry.cliId === 'cursor')
         && (typeof entry.runtimeId === 'string' || entry.runtimeId === undefined)
         && optionalText(entry.displayName)
         && optionalText(entry.binPath) && optionalText(entry.updateCommand)
