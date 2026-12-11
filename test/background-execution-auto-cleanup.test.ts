@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { config } from '../src/config.js';
+import * as globalConfig from '../src/global-config.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { backgroundJobHome } from '../src/services/bytedcli-home.js';
@@ -13,7 +14,7 @@ import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { runAutoCleanupTick } from '../src/dashboard/auto-cleanup.js';
 import { cleanupSessionTempDirAfterExit, ensureSessionTempDir } from '../src/core/session-temp.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
-import { setIpcAuthSecret, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { setIpcAuthSecret, setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { registerScheduledBackgroundExecution, resolveAuthorizedScheduledSession,
   resolveDetachedScheduledExecutionIdentity, resolveRegisteredBackgroundContext } from '../src/core/detached-scheduled-identity.js';
 import * as identity from '../src/core/cli-identity.js';
@@ -43,12 +44,14 @@ beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'background-auto-cleanup-'));
   config.session.dataDir = root;
   vi.stubEnv('BOTMUX_COORDINATION_MODE', 'disabled');
+  vi.spyOn(globalConfig, 'readGlobalConfig').mockReturnValue({ sessionCleanup: { enabled: true, olderThanHours: 24 } });
   vi.spyOn(registry, 'getBot').mockReturnValue({config:{larkAppId:app,backendType:'pty'}} as any);
   vi.spyOn(access, 'canOperate').mockReturnValue(true);
   vi.spyOn(platformCredentials, 'noteSenderUnionId').mockImplementation(() => {});
   sessionStore.init(app);
   const session = sessionStore.createSession('oc_background', 'om_background', 'background', 'group', 'thread');
-  Object.assign(session, {larkAppId:app,sandbox:'off',backendType:'pty'});
+  Object.assign(session, {larkAppId:app,sandbox:'off',backendType:'pty',
+    lastMessageAt:new Date(Date.now()-25*3600_000).toISOString()});
   sessionStore.updateSession(session); sessionId = session.sessionId;
   store = ScheduleAuthorityStore.open(root); store.initializeApp(app, []);
   store.createDirect({id:'abcd1234',larkAppId:app,chatId:'oc_background',enabled:true,
@@ -58,6 +61,7 @@ beforeEach(async () => {
   child = spawnTsEval('setInterval(()=>{},1000)', {stdio:'ignore'}); await once(child,'spawn');
   ds = {session,larkAppId:app,chatId:session.chatId,workerGeneration:1,
     worker:{pid:process.pid,connected:true,killed:false},reportedIdentityModel:{model:'proven'},
+    lastScreenStatus:'idle',
     localProcessAttestation:{workerGeneration:1,cliPid:process.pid,cliProcStart:readProcessStartIdentity(process.pid)},
     managedTurnOrigin:{turnId,callerOpenId:'ou_background',dispatchAttempt:1,capability,
       preexistingProcessIdentities:[`${process.pid}:${readProcessStartIdentity(process.pid)}`]}};
@@ -73,6 +77,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.useRealTimers();
   if (ipc) await ipc.close(); ipc = undefined; setIpcAuthSecret(null);
+  setLarkAppId('');
   if (child?.exitCode === null && child.signalCode === null) {
     const exited = once(child,'exit'); child.kill('SIGKILL'); await exited;
   }
@@ -245,6 +250,36 @@ describe.skipIf(process.platform !== 'linux')('registered background identity th
     expect(close).toHaveBeenCalledTimes(2);
     expect(record().backgroundExecutionCleanupClosedAt).toBeUndefined();
     expect(context()).toBeNull();
+  });
+
+  it('retains a dormant candidate that became active again before the cleanup request', async () => {
+    const job = register();
+    ds = undefined;
+    const session = record();
+    session.lastMessageAt = new Date().toISOString();
+    sessionStore.updateSession(session);
+
+    const scheduled = await postClose('host', 'scheduled');
+    expect(scheduled.status).toBe(409);
+    expect(await scheduled.json()).toMatchObject({ error: 'idle_cleanup_candidate_changed' });
+    expect(sessionStore.getSessionFresh(sessionId)?.status).toBe('active');
+    expect(context()?.job.id).toBe(job.id);
+
+    expect((await postClose('host', 'manual')).status).toBe(200);
+    expect(sessionStore.getSessionFresh(sessionId)?.status).toBe('closed');
+    expect(context()).toBeNull();
+  });
+
+  it('cleans up a legacy dormant row owned by this daemon without an app ID in its payload', async () => {
+    setLarkAppId(app);
+    ds = undefined;
+    const session = record();
+    delete session.larkAppId;
+    sessionStore.updateSession(session);
+    expect(record().larkAppId).toBeUndefined();
+
+    expect((await postClose('host', 'scheduled')).status).toBe(200);
+    expect(sessionStore.getSessionFresh(sessionId)?.status).toBe('closed');
   });
 
   it('refuses local background authority when coordination moves to primary', () => {

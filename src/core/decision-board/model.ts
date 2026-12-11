@@ -490,6 +490,8 @@ export interface StewardConfig {
    * 并给管家会话发一条合并的短通知。只提示，不改状态。默认关，只在打开时写 `true`。
    */
   taskHints?: boolean;
+  /** Antigravity 回合内同步看板，默认关，只在打开时写 `true`。 */
+  boardSyncHook?: boolean;
 }
 
 export const STEWARD_GUIDE_TEXT_MAX = 20_000;
@@ -507,7 +509,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'vars']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'boardSyncHook', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -528,6 +530,9 @@ export function normalizeStewardConfig(raw: unknown):
   }
   if (r.taskBoardCard !== undefined && r.taskBoardCard !== null && typeof r.taskBoardCard !== 'boolean') {
     return { ok: false, reason: 'steward.taskBoardCard 必须是布尔值' };
+  }
+  if (r.boardSyncHook !== undefined && r.boardSyncHook !== null && typeof r.boardSyncHook !== 'boolean') {
+    return { ok: false, reason: 'steward.boardSyncHook 必须是布尔值' };
   }
   const boardCard = normalizeBoardCardConfig(r.boardCard);
   if (!boardCard.ok) return boardCard;
@@ -592,13 +597,15 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.decisionCards === false ? { decisionCards: false } : {}),
     ...(r.closeHints === true ? { closeHints: true } : {}),
     ...(r.taskHints === true ? { taskHints: true } : {}),
+    ...(r.boardSyncHook === true ? { boardSyncHook: true } : {}),
     ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
     ...(boardCard.value ? { boardCard: boardCard.value } : {}),
     ...(vars ? { vars } : {}),
   };
   if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.boardCard && !value.vars) {
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true
+    && value.boardSyncHook !== true && !value.boardCard && !value.vars) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -626,6 +633,11 @@ export function stewardDecisionCardsOn(cfg: StewardConfig | undefined): cfg is S
 /** 私聊任务看板卡片只在管家可用并明确开启时发送。 */
 export function stewardTaskBoardCardOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
   return stewardReady(cfg) && cfg.taskBoardCard === true;
+}
+
+/** 回合同步也支持私聊看板，因此无需配置管家群。 */
+export function stewardBoardSyncHookOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { enabled: true; boardSyncHook: true } {
+  return cfg?.enabled === true && cfg.boardSyncHook === true;
 }
 
 /** 后台巡检开着：管家开着、选了管家群（通知要有地方投）、且打开了 closeHints。 */
@@ -660,10 +672,12 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
 - 每次开工先看 \`botmux board pending\`（owner 已提交、你还没标记执行的决定），再看 \`botmux board list\`。
 
 ## 接任务（owner 在管家群里交代事情时）
-- 每件要跟的事建一项，**必须带上这件事所在的飞书群**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
+- 每件要跟的事建一项，**关联这件事所在的飞书群或话题**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
   群名会自动查出来当标签；挂多个群（任务群 + 几个 PR 评审群）时第一个是主群，owner 在看板上点「进群」打开的就是它，要换用 \`--primary-chat oc_…\`。
-  确实没有群（只有 issue、还没开工、你自己处理）：写明原因 \`--no-chat "<原因>"\`，看板上显示「无群：<原因>」。
-  群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
+  有可靠话题 ID（omt_…）时，把 \`--link thread=oc_…/omt_…\` 放在首条关联；派活时再挂执行群和执行话题。
+  只有既没有群也没有话题时才写 \`--no-chat "<原因>"\`。
+- 建项按本轮结果选状态：已派活用 active，已交付待核对用 accept，等人确认或拍板用 waiting 并写 \`--waiting-on\`，本轮已结案且无需跟进用 done 沉入历史。
+- 群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
 - 已经有的用 \`botmux board set\` 更新，不重复建。\`botmux board list\` 里标「缺群」的项，补上群（\`set <编号> --link chat=oc_…\`）或无群原因。交代得不清楚的，先在群里问清楚。
 - 大任务拆成几步时，每一步建一项挂到大任务下面：\`--parent <大任务编号>\`（可以多层，\`--parent none\` 取消）。父子是「它是我的一部分」，依赖（\`--depends-on\`）是「等它先做完」：一项不能依赖自己的上级。子任务都结束后，看板会标出大任务「可以收尾」，核对后把大任务改成 done。
 - 多步骤任务同时维护显式步骤进度，让 owner 在看板一眼看清全局：\`--step "需求确认=done" --step "开发实现=active:正在补齐测试" --step "联调验收"\`（最多 20 步，状态 pending / active / done / blocked / skipped）；局部推进用 \`botmux board set <编号> --step-status "开发实现=done" --step-status "3=active"\`，也可按 id 或 1-based 序号定位，\`--clear-steps\` 清空。没写显式步骤时看板会把直接子任务自动映射成进度条；写了显式步骤就以它为准。
@@ -734,10 +748,12 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
 - Every time you start, check \`botmux board pending\` (decisions the owner submitted that you have not marked handled), then \`botmux board list\`.
 
 ## Taking a task (when the owner asks for something in the steward chat)
-- Create one item per thing to track, and **always link the Feishu chat where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
+- Create one item per thing to track, and **link the Feishu chat or topic where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
   The chat name is looked up and used as the label. With several chats (task chat plus PR review chats) the first one is the main chat, which the owner's "Open chat" button opens; change it with \`--primary-chat oc_…\`.
-  If there really is no chat (only an issue, not started yet, or you handle it yourself), say why: \`--no-chat "<reason>"\`; the board shows "No chat: <reason>".
-  A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
+  When you have a confirmed topic ID (omt_…), put \`--link thread=oc_…/omt_…\` first; when dispatching, also link the execution chat and topic.
+  Use \`--no-chat "<reason>"\` only when there is neither a chat nor a topic to link.
+- Pick the initial state from the turn's outcome: active for dispatched work, accept for work delivered for review, waiting with \`--waiting-on\` for an outstanding confirmation or decision, and done for work fully resolved this turn. Done items go to history.
+- A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
 - Update existing items with \`botmux board set\` instead of creating duplicates. For items marked "missing chat" in \`botmux board list\`, add the chat (\`set <n> --link chat=oc_…\`) or a no-chat reason. Ask in the chat first if the request is unclear.
 - When a big task splits into steps, create one item per step under it: \`--parent <big task n>\` (several levels are fine; \`--parent none\` detaches). Parent/child means "it is part of me"; a dependency (\`--depends-on\`) means "wait for it to finish first", so an item cannot depend on its own parent. Once all children have ended, the board marks the parent "ready to wrap up"; verify, then set the parent to done.
 - Maintain explicit steps for multi-step work so the owner can see overall progress at a glance: \`--step "Confirm scope=done" --step "Implement=active:adding tests" --step "Verify"\` (at most 20; statuses pending / active / done / blocked / skipped). Advance one step with \`botmux board set <n> --step-status "Implement=done" --step-status "3=active"\`; targets can be ids, exact labels or 1-based ordinals, and \`--clear-steps\` clears them. Without explicit steps the board derives a progress bar from direct children; explicit steps take precedence.

@@ -12609,6 +12609,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedBoardCardKey = JSON.stringify(savedForm.boardCard ?? {});
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
+  const [boardSyncHook, setBoardSyncHook] = useState(savedForm.boardSyncHook);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
   const [guideText, setGuideText] = useState(savedForm.guideText);
   const [varRows, setVarRows] = useState(() => Object.entries(savedForm.vars ?? {}));
@@ -12640,6 +12641,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   useEffect(() => { setBoardCard(JSON.parse(savedBoardCardKey)); }, [appId, savedBoardCardKey]);
   useEffect(() => { setCloseHints(savedForm.closeHints); }, [appId, savedForm.closeHints]);
   useEffect(() => { setTaskHints(savedForm.taskHints); }, [appId, savedForm.taskHints]);
+  useEffect(() => { setBoardSyncHook(savedForm.boardSyncHook); }, [appId, savedForm.boardSyncHook]);
   useEffect(() => {
     setGuideMode(savedForm.guideMode);
     setGuideText(savedForm.guideText);
@@ -12741,6 +12743,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     const previous = taskHints;
     setTaskHints(on);
     void save({ ...savedForm, taskHints: on }, setStatus, () => setTaskHints(previous));
+  }
+  function toggleBoardSyncHook(on: boolean) {
+    const previous = boardSyncHook;
+    setBoardSyncHook(on);
+    void save({ ...savedForm, boardSyncHook: on }, setStatus, () => setBoardSyncHook(previous));
   }
 
   function changeChat(next: string): void {
@@ -13002,6 +13009,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             title={tr('botDefaults.stewardTaskHints')}
             help={tr('botDefaults.stewardTaskHintsHelp')}
             onChange={toggleTaskHints}
+          />
+          <ToggleRow
+            checked={boardSyncHook}
+            disabled={busy}
+            dataAction="toggle-steward-board-sync-hook"
+            title={tr('botDefaults.stewardBoardSyncHook')}
+            help={tr('botDefaults.stewardBoardSyncHookHelp')}
+            onChange={toggleBoardSyncHook}
           />
           <div className="bd-row bd-steward-guide">
             <div className="bd-field">

@@ -651,6 +651,7 @@ import { isLocalCliOpenReady } from './services/local-cli-opener.js';
 import { RECEIVED_REACTION_EMOJI_TYPE, SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
 import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
+import { syncAntigravityBoardSyncHooks } from './adapters/hook-installer.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import {
   initWorkerPool,
@@ -720,8 +721,8 @@ import {
   setDurableBridgeFinalOutputHandler,
   setPermanentStartupFailureHandler,
   detachWorkerForTransfer,
-  refreshRemoteElapsedCards,
-  REMOTE_ELAPSED_SWEEP_MS,
+  refreshElapsedCards,
+  ELAPSED_CARD_SWEEP_MS,
   buildStreamingCardJson,
   substituteCardControlFor,
   isResumeRecoveryPlaceholder,
@@ -900,6 +901,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
 import { classifySlash, isCliIndependentNoSessionCommand, isExplicitCliSelectionText, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
@@ -34046,6 +34048,16 @@ const cardCommandQueue = cardCommandQueueEdges({
   log: (ds, line) => logger.info(`[${tag(ds)}] ${line}`),
 });
 export const __testOnly_cardCommandQueue = cardCommandQueue;
+/** A Claude Code Advisor pick saved while the session was not free reloads it
+ * at the next settled turn boundary; same lock and admission as the queued
+ * clicks above, so anything already waiting runs first. */
+const claudeAdvisorApply = claudeAdvisorEdges({
+  serialize: (ds, run) => withActiveSessionKeyLock(activeSessions,
+    threadDeliveryKey(ds.larkAppId, ds.scope ?? ds.session.scope ?? 'thread', ds.runtimeRoutingAnchor ?? sessionAnchorId(ds)),
+    () => runDetachedBotTurnAdmission(ds.larkAppId, run)),
+  postCard: (ds, rootId, card) => sessionReply(rootId, card, 'interactive', ds.larkAppId),
+  log: (ds, line) => logger.info(`[${tag(ds)}] ${line}`),
+});
 export const __testOnly_threadDeliveryKey = threadDeliveryKey;
 
 async function handleThreadReply(
@@ -39118,6 +39130,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             case 'bots': {
               const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, loadBotConfigAtIndex);
               const changed = hotReloadBotConfigSnapshot(cfg.larkAppId, latest);
+              if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId')) {
+                syncAntigravityBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
+              }
               if (changed.changedKeys.includes('allowedUsers') || changed.changedKeys.includes('blockedUsers')) {
                 const live = getBot(cfg.larkAppId);
                 const allowed = await resolveIdentityEntriesForReload(latest.allowedUsers ?? []);
@@ -40098,6 +40113,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onScreenStatus(ds, context) {
       if (context.status === 'idle' || context.status === 'limited') resumeQueuedForks(ds);
       void cardCommandQueue.screenStatus(ds, context.status);
+      void claudeAdvisorApply.screenStatus(ds, context.status);
       observeAutoCompact(ds, context.status);
       // A main-bot wake waits for its main session to be idle; the end of a
       // wake turn there also ends a checkpoint's review (bot-executed runs only).
@@ -40298,6 +40314,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
       resumeQueuedForks(ds);
       void cardCommandQueue.turnTerminal(ds);
+      void claudeAdvisorApply.turnTerminal(ds);
       // Principal lanes are parallel across runtime keys but own a durable,
       // full-turn FIFO inside each key. Release/advance only on this exact
       // terminal edge; a stale terminal cannot dequeue a newer head.
@@ -42761,10 +42778,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         + `${error instanceof Error ? error.message : String(error)}`);
     });
   });
-  const remoteElapsedTimer = setInterval(() => {
-    try { refreshRemoteElapsedCards(activeSessions); } catch { /* cosmetic */ }
-  }, REMOTE_ELAPSED_SWEEP_MS);
-  remoteElapsedTimer.unref?.();
+  const elapsedCardTimer = setInterval(() => {
+    try { refreshElapsedCards(activeSessions); } catch { /* cosmetic */ }
+  }, ELAPSED_CARD_SWEEP_MS);
+  elapsedCardTimer.unref?.();
   const idleWorkerSweepTimer = setInterval(() => {
     // Before the idle reclaims: a session the idleAutoCompact default turns on
     // is treated like one turned on by hand (the strict reclaims hold for it;
@@ -44581,7 +44598,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
-    clearInterval(remoteElapsedTimer);
+    clearInterval(elapsedCardTimer);
     clearInterval(idleWorkerSweepTimer);
     for (const reconciler of durableRemoteOrphanReconcilers) reconciler.stop();
     clearInterval(orphanSessionSweepTimer);
@@ -44874,7 +44891,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setCrossPrincipalInterruptionDisableHandler(null);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
-    clearInterval(remoteElapsedTimer);
+    clearInterval(elapsedCardTimer);
     clearInterval(idleWorkerSweepTimer);
     for (const reconciler of durableRemoteOrphanReconcilers) reconciler.stop();
     clearInterval(orphanSessionSweepTimer);

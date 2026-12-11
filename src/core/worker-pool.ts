@@ -107,7 +107,7 @@ import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
-import { sessionExecutionActivity } from './session-execution-activity.js';
+import { sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
@@ -469,14 +469,15 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
-import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
+import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
+import { CLAUDE_ADVISOR_DISABLE_ENV_KEY, claudeAdvisorLaunchKey, claudeAdvisorLaunchOf, claudeAdvisorVersionSupported, type ClaudeAdvisorChoice, type ClaudeAdvisorLaunch } from '../services/claude-advisor-session.js';
 import { readLatestClaudeAdvisorReceipt, type ClaudeAdvisorNote, type ClaudeAdvisorReceipt } from '../services/claude-advisor-note.js';
 import { resolveSubstituteCardControl, type SubstituteCardControl } from '../im/lark/substitute-card-control.js';
 import { isLarkContentAuditError, larkErrorCode } from '../im/lark/content-audit.js';
@@ -1183,7 +1184,10 @@ export function getDaemonStreamingCardUsageSnapshot(
   const idleAutoCompact = idleAutoCompactCardState(ds);
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   const commandButtons = streamingCardCommandButtonsFor(ds);
-  const advisorNote = claudeAdvisorNoteFor(ds);
+  const advisorControl = claudeAdvisorControl(ds);
+  // With a choice made on the picker, the picker shows the state; a typed
+  // /advisor from earlier in the transcript would contradict it.
+  const advisorNote = ds.session.claudeAdvisor ? undefined : claudeAdvisorNoteFor(ds);
   // Task-progress aggregation needs a cli id even when the caller did not pass
   // effectiveCliId. A missing/unregistered bot config must degrade to
   // undefined cli rather than crash the snapshot (minimal test/restore ds).
@@ -1208,6 +1212,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(taskProgress ? { taskProgress } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
+    ...(advisorControl ? { advisorControl } : {}),
   };
 }
 
@@ -1232,7 +1237,7 @@ function sessionTakesCardCommands(ds: DaemonSession): boolean {
 }
 
 /** Latest `/advisor` result in this conversation's transcript. Read only while
- *  the bot's Advisor button is on, so other bots never touch the file. */
+ *  the bot's Advisor picker is on, so other bots never touch the file. */
 function claudeAdvisorReceiptFor(ds: DaemonSession): ClaudeAdvisorReceipt | undefined {
   let botCfg: ReturnType<typeof getBot>['config'];
   try { botCfg = getBot(ds.larkAppId).config; } catch { return undefined; }
@@ -3421,6 +3426,22 @@ export function idleCardLabel(ds: DaemonSession): IdleCardLabel | undefined {
   return undefined;
 }
 
+/** A local card may only describe the visible execution. A surviving worker can
+ * also be serving a silent or background turn while an older card is on screen. */
+function visibleCardExecutionActivity(ds: DaemonSession, now: number) {
+  const observed = sessionExecutionActivity(ds, now);
+  if (observed?.startedAtMs === undefined) return undefined;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
+  if (cliId !== 'traex') {
+    const source = sessionExecutionSource(ds);
+    const target = ds.streamCardDisplayTarget;
+    if (isRemoteBackendSession(ds) || isRemoteCliId(cliId) || ds.lastScreenStatusFromSuppressedFrame
+      || !source?.turnId || screenshotSourceSuppressed(ds, source.turnId, source.dispatchAttempt)
+      || (target?.mode === 'waiting-exact-turn' && target.turnId !== source.turnId)) return undefined;
+  }
+  return { cliId, observed };
+}
+
 /** 活卡卡头标签（重建活卡的 buildStreamingCard 调用点统一从这里取）：主回合已结束
  *  但仍有后台子任务在跑时为「后台子任务运行中（N）」，盖过 idle 标签；否则同
  *  {@link idleCardLabel}。冻结卡不用它——后台计数只描述当下。 */
@@ -3462,9 +3483,8 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
-  const waiting = sessionWaiting(ds);
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-  const observed = sessionExecutionActivity(ds);
+  const waiting = sessionWaiting(ds, now);
+  const { cliId, observed } = visibleCardExecutionActivity(ds, now) ?? {};
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
@@ -3535,14 +3555,26 @@ function sameRemoteTurnTodos(a: RemoteRunnerTurnTodos | undefined, b: RemoteRunn
   return true;
 }
 
-export const REMOTE_ELAPSED_SWEEP_MS = 5_000;
+export const ELAPSED_CARD_SWEEP_MS = 5_000;
 export const REMOTE_TODOS_MIN_PATCH_INTERVAL_MS = 3_000;
 const REMOTE_STARTUP_ELAPSED_TICK_MS = 5_000;
-const REMOTE_WORKING_ELAPSED_TICK_MS = 30_000;
+const WORKING_ELAPSED_TICK_MS = 30_000;
 
-/** Periodically refresh live Remote Runner cards carrying startup stages,
+/** Recheck the exact turn at write time too: the Lark API gate may have queued the PATCH. */
+function localHeartbeatStart(ds: DaemonSession, now: number): number | undefined {
+  if (ds.session.status !== 'active' || ds.lastScreenStatus !== 'working' || ds.backgroundTaskCount
+    || ds.suppressRecoveryCard || isStreamingCardParkedOrPending(ds)
+    || effectiveCardRenderStatus(ds) !== 'working') return undefined;
+  const execution = visibleCardExecutionActivity(ds, now);
+  if (!execution || execution.cliId === 'traex') return undefined;
+  const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  if (streamingCardDisabled(ds, turnId) || hasPendingTriggerStreamingCard(ds, turnId)) return undefined;
+  return execution.observed.startedAtMs;
+}
+
+/** Periodically refresh local working cards and Remote Runner cards carrying startup stages,
  * working elapsed timers, or throttled TODO snapshots. */
-export function refreshRemoteElapsedCards(
+export function refreshElapsedCards(
   activeSessions: Map<string, DaemonSession>,
   now: number = Date.now(),
 ): number {
@@ -3554,7 +3586,6 @@ export function refreshRemoteElapsedCards(
     const startup = activeRemoteStartupStage(ds);
     const working = startup ? undefined : activeRemoteWorkingSince(ds);
     const timer = startup ?? working;
-    if (!timer && !ds.remoteTurnTodosPendingPatch) continue;
     if (ds.suppressRecoveryCard || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
       continue;
     }
@@ -3568,8 +3599,21 @@ export function refreshRemoteElapsedCards(
       refreshed += 1;
       continue;
     }
-    if (!timer) continue;
-    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : REMOTE_WORKING_ELAPSED_TICK_MS;
+    if (!timer) {
+      if (ds.cardPatchInFlight || ds.pendingCardJson) continue;
+      const startedAt = localHeartbeatStart(ds, now);
+      if (startedAt === undefined || now - Math.max(ds.localActivityPatchedAt ?? startedAt, startedAt) < WORKING_ELAPSED_TICK_MS) continue;
+      // An existing usage/wait timer already paints this card every 12 seconds.
+      if (ds.usageRefreshTimer && (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds))) continue;
+      const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+      const owns = () => localHeartbeatStart(ds, Date.now()) === startedAt;
+      if (scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId, { owns, visibleStatus: 'working' })) {
+        ds.localActivityPatchedAt = now;
+        refreshed += 1;
+      }
+      continue;
+    }
+    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : WORKING_ELAPSED_TICK_MS;
     const patchedAt = Math.max(ds.remoteElapsedPatchedAt ?? timer.since, timer.since);
     if (now - patchedAt < tick) continue;
     ds.remoteElapsedPatchedAt = now;
@@ -4013,7 +4057,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
     try {
       if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
         const label = streamCardLabel(ds);
-        return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
+        return !!label && typeof label === 'object' && (('activity' in label && !label.workerAlive) || 'waiting' in label);
       }
     } catch { /* missing config → default streaming → allowed */ }
   }
@@ -5729,7 +5773,7 @@ export function ensureReadonlyTaskContinuationAttached(
           content: dispatch.prompt,
           turnId: dispatch.turnId,
           dispatchAttempt: dispatch.dispatchAttempt,
-          ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           trustedCaller: current.trustedCaller,
           ...(turnCallerOpenIdFor(ds, dispatch.turnId)
@@ -5813,7 +5857,7 @@ function sessionCliDisplayName(
     ?? getCliDisplayName(sessionCliId(ds, botCfg));
 }
 
-function storedSessionCliDisplayName(ds: DaemonSession): string {
+export function storedSessionCliDisplayName(ds: DaemonSession): string {
   try {
     return sessionCliDisplayName(ds, getBot(ds.larkAppId).config);
   } catch {
@@ -11604,7 +11648,9 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
   // askUserQuestion 接管策略与 skill 文件无关：hook 该装还得装（Codex 无 hook,
   // 靠 botmux-ask skill / catalog 兜底）。
   if (adapter.hookInstall) {
-    try { installHook(cliId, adapter.hookInstall, hookCommandFor(cliId)); }
+    try {
+      installHook(cliId, adapter.hookInstall, hookCommandFor(cliId), () => loadBotConfigsCached({ strictRead: true }));
+    }
     catch (err) { logger.warn(`[hook] install failed for ${cliId}: ${err instanceof Error ? err.message : String(err)}`); }
   }
   if (adapter.ensureAskHook) {
@@ -12633,6 +12679,19 @@ export interface SessionRestartOptions {
    * refused while another restart was in flight (a join would not deliver it).
    */
   updateWorkingDir?: string;
+  /** A reload the user asked for to apply a per-session launch setting (the
+   *  card's Advisor pick). Not crash recovery, so the worker does not count it
+   *  toward its "second restart in a row starts a new conversation" fallback;
+   *  a launch that then fails still counts through the crash restart after it. */
+  launchSettingChange?: true;
+  /** A single-setting in-place reload (the Claude reasoning-effort pick) must
+   *  leave the running process's Advisor launch untouched. The restart IPC then
+   *  carries the explicit value last confirmed by the worker
+   *  (`preservedClaudeAdvisorForRespawn`) instead of the switch-gated
+   *  `latestClaudeAdvisorForRespawn`, which emits null when the picker is off.
+   *  With no live worker the reload is aborted as startFailure rather than
+   *  falling through to a switch-gated fork. */
+  preserveClaudeAdvisor?: true;
 }
 
 export interface SessionRestartRequest {
@@ -12756,7 +12815,8 @@ export function requestSessionRestart(
           const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort }), model, codexModelPinApply,
+            ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
+            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
@@ -12798,6 +12858,14 @@ export function requestSessionRestart(
         return;
       }
       if (opts.applyModelPinNow) throw new Error('Codex model pin worker changed before restart');
+      if (opts.preserveClaudeAdvisor) {
+        // A single-setting reload must preserve the running Advisor launch, but
+        // there is no live worker to receive the explicit tri-state. The workerless
+        // fork below is switch-gated and would relaunch default with the picker
+        // off, so abort before tearing the pane down; the saved effort applies on
+        // the next launch and the caller maps this startFailure to saved-for-later.
+        throw new Error('preserve_claude_advisor_requires_live_worker');
+      }
       // No live worker but the persistent pane may still be alive (e.g. after a
       // daemon restart). Tear it down first so forkWorker → spawnCli spawns a
       // fresh CLI instead of reattaching the old one and falsely reporting a
@@ -16203,6 +16271,189 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
     && (!live || ds.activeReasoningEffort === selected)) return 'saved';
   persistEffortSelection(ds, selected, currentEffortModel(ds), actor);
   return 'saved';
+}
+
+// ─── Claude Code Advisor: per-session live-card choice ─────────────────────
+// services/claude-advisor-session.ts holds the launch contract. The choice is
+// saved on the session and carried by every launch of it; a pick takes effect
+// through an in-place reload (core/claude-advisor-apply.ts).
+
+/** What this session's next launch carries: its saved choice while the bot
+ *  offers the picker. With the switch off it launches as follow-default and the
+ *  saved choice waits, so nothing applies that the card can neither show nor
+ *  change; switching it back on makes the choice pending again. */
+export function claudeAdvisorLaunchFor(ds: DaemonSession): ClaudeAdvisorLaunch | undefined {
+  let pickerOn = false;
+  try { pickerOn = getBot(ds.larkAppId).config.claudeAdvisorButton === true; } catch { /* unknown bot ⇒ off */ }
+  return pickerOn ? claudeAdvisorLaunchOf(ds.session.claudeAdvisor) : undefined;
+}
+
+/** The launch for a respawn IPC. null ⇒ none (the worker drops what its
+ *  snapshot carried); absent for other CLIs. */
+export function latestClaudeAdvisorForRespawn(ds: DaemonSession): { claudeAdvisor?: ClaudeAdvisorLaunch | null } {
+  return sessionUsesClaudeCode(ds) ? { claudeAdvisor: claudeAdvisorLaunchFor(ds) ?? null } : {};
+}
+
+/** The explicit launch a single-setting reload (e.g. reasoning effort) must
+ *  preserve. It is reconstructed from the last launch the worker confirmed and
+ *  persisted (`session.claudeAdvisorLaunch`), which survives a daemon restart
+ *  and a tmux reattach — unlike the worker's in-memory snapshot, which a
+ *  switch-off init does not seed. Returning the value explicitly (rather than
+ *  omitting the field) keeps a reattached worker's respawn on the same Advisor
+ *  the live pane runs. `null` means confirmed default. Absent for other CLIs. */
+export function preservedClaudeAdvisorForRespawn(ds: DaemonSession): { claudeAdvisor?: ClaudeAdvisorLaunch | null } {
+  if (!sessionUsesClaudeCode(ds)) return {};
+  const key = ds.session.claudeAdvisorLaunch;
+  if (key === 'off') return { claudeAdvisor: { mode: 'off' } };
+  if (key && key.startsWith('on:')) {
+    const model = normalizeClaudeAdvisorButtonModel(key.slice('on:'.length));
+    if (model) return { claudeAdvisor: { mode: 'on', model } };
+  }
+  return { claudeAdvisor: null };
+}
+
+/** The version the next launch is gated on: a live worker respawns in place
+ *  from its fork-time snapshot, a new worker gets the version probed now. */
+function claudeAdvisorGateVersion(ds: DaemonSession): string | undefined {
+  if (ds.worker && !ds.worker.killed && ds.initConfig) return ds.initConfig.cliVersion;
+  return getCurrentCliVersion(runtimeInstallationKey({
+    cliId: ds.session.cliId ?? 'claude-code',
+    cliRuntime: ds.session.cliRuntime,
+    cliPathOverride: ds.session.cliPathOverride,
+  }));
+}
+
+/** The launch environment (bot env, or the env the CLI inherits) already sets
+ *  the disable variable, which wins over any choice made on the card. */
+function claudeAdvisorSetByEnv(ds: DaemonSession, botCfg: ReturnType<typeof getBot>['config']): boolean {
+  const launchEnv = resolveSessionEnvForSession(ds, botCfg);
+  const policy = ds.worker && !ds.worker.killed && ds.initConfig ? ds.initConfig.envPolicy : botCfg.envPolicy;
+  const inherited = buildSessionChildEnv(process.env, policy, launchEnv.envUnset);
+  return (launchEnv.env?.[CLAUDE_ADVISOR_DISABLE_ENV_KEY] ?? inherited[CLAUDE_ADVISOR_DISABLE_ENV_KEY]) !== undefined;
+}
+
+/** The card's Advisor picker; undefined ⇒ not offered for this session. */
+export function claudeAdvisorControl(ds: DaemonSession): CardUsageSnapshot['advisorControl'] {
+  let botCfg: ReturnType<typeof getBot>['config'];
+  try { botCfg = getBot(ds.larkAppId).config; } catch { return undefined; }
+  if (botCfg.claudeAdvisorButton !== true || !sessionTakesCardCommands(ds) || !supportsClaudeSessionSettings(ds)) return undefined;
+  if (!claudeAdvisorVersionSupported(claudeAdvisorGateVersion(ds)) || claudeAdvisorSetByEnv(ds, botCfg)) return undefined;
+  const configured = normalizeClaudeAdvisorButtonModel(botCfg.claudeAdvisorButtonModel) ?? CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL;
+  const launch = claudeAdvisorLaunchOf(ds.session.claudeAdvisor);
+  const selected = claudeAdvisorLaunchKey(launch);
+  // A session switched on before the bot's model changed keeps showing (and
+  // offering) the model it runs with, next to the configured one.
+  const models = launch?.mode === 'on' && launch.model !== configured ? [configured, launch.model] : [configured];
+  const pending = selected !== (ds.session.claudeAdvisorLaunch ?? 'default');
+  // The next start applies it: no live process, or this choice's one reload
+  // is spent (it could not be handed over, or ended without the new process
+  // carrying the choice) and no restart is on its way.
+  const nextStart = !ds.worker || ds.worker.killed
+    || (pending && ds.claudeAdvisorReloadRequested === selected && !isSessionRestartInFlight(ds));
+  return {
+    choices: ['default', ...models.map(model => `on:${model}`), 'off'],
+    selected,
+    pending,
+    ...(nextStart ? { nextStart: true as const } : {}),
+  };
+}
+
+/** Save this session's pick (`default` | `off` | `on:<model>` from the picker).
+ *  Only the choice is written here; applying it is a reload. */
+export function setSessionClaudeAdvisor(
+  ds: DaemonSession,
+  value: unknown,
+  actor?: { setBy?: string },
+): 'saved' | 'unchanged' | 'unsupported' | 'invalid' | 'busy' {
+  const control = claudeAdvisorControl(ds);
+  if (!control) return 'unsupported';
+  if (typeof value !== 'string' || !control.choices.includes(value)) return 'invalid';
+  if (value === control.selected) return 'unchanged';
+  const lifecycle = ds.session.sessionLifecycle;
+  if ((lifecycle && lifecycle !== 'active' && lifecycle !== 'suspended') || isSessionTransferring(ds)) return 'busy';
+  const before = ds.session.claudeAdvisor;
+  const stamp = { setAt: new Date().toISOString(), ...(actor?.setBy ? { setBy: actor.setBy } : {}) };
+  const next: ClaudeAdvisorChoice | undefined = value === 'default' ? undefined
+    : value === 'off' ? { mode: 'off', ...stamp } : { mode: 'on', model: value.slice('on:'.length), ...stamp };
+  const { rows } = sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], fresh => {
+    const row = fresh.get(ds.session.sessionId)!;
+    // Compare inside the write: a stale click must not replace a newer pick.
+    if (row.status !== 'active' || JSON.stringify(row.claudeAdvisor) !== JSON.stringify(before)) {
+      throw new Error('session_advisor_changed');
+    }
+    if (next) row.claudeAdvisor = next;
+    else delete row.claudeAdvisor;
+  }, { nonblocking: true });
+  const row = rows.get(ds.session.sessionId)!;
+  Object.assign(ds.session, row);
+  if (!row.claudeAdvisor) delete ds.session.claudeAdvisor;
+  return 'saved';
+}
+
+/** The worker started a new process carrying `key`. Unchanged ⇒ no write, so
+ *  sessions that never use the picker never gain the field. */
+export function noteClaudeAdvisorLaunch(ds: DaemonSession, key: string): boolean {
+  const before = ds.session.claudeAdvisorLaunch;
+  if ((before ?? 'default') === key) return false;
+  ds.session.claudeAdvisorLaunch = key;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.claudeAdvisorLaunch = before;
+    throw error;
+  }
+  return true;
+}
+
+/** A fresh Claude Code process that carried `--advisor <model>` died before
+ *  it became ready, and its output names the advisor (a model Claude Code will
+ *  not take as one exits right at launch). Drop the choice before the one
+ *  retry the startup budget allows, so the retry launches without the flag.
+ *  Returns the dropped model. */
+export function dropClaudeAdvisorAfterStartupFailure(ds: DaemonSession, logTail: string | undefined): string | undefined {
+  const launch = claudeAdvisorLaunchOf(ds.session.claudeAdvisor);
+  if (launch?.mode !== 'on' || ds.session.claudeAdvisorLaunch !== claudeAdvisorLaunchKey(launch)) return undefined;
+  if (logTail !== undefined && !/advisor/i.test(logTail)) return undefined;
+  const before = ds.session.claudeAdvisor;
+  delete ds.session.claudeAdvisor;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.claudeAdvisor = before;
+    logger.warn(`[${tag(ds)}] Advisor choice not cleared after a startup failure: ${String(error)}`);
+    return undefined;
+  }
+  return launch.model;
+}
+
+/** Clear the saved `on:<model>` choice after the worker's fatal path reports
+ *  an explicit Claude Code advisor rejection (structured evidence, so the
+ *  redacted chat error cannot be used). Unlike the claude_exit path this does
+ *  not require the launch receipt to already equal the choice: under a fast
+ *  bad-model exit the launch report can lose the race with the fatal exit.
+ *  Model matching protects a newer pick made while the rejected attempt was
+ *  dying. Idempotent: a second report (duplicate/stale worker, or the later
+ *  claude_exit) finds no `on:` choice and returns undefined, so cleanup and
+ *  its notice happen exactly once. Returns the dropped model. */
+export function dropClaudeAdvisorAfterRejection(
+  ds: DaemonSession,
+  rejectedModel: string | undefined,
+): string | undefined {
+  const choice = ds.session.claudeAdvisor;
+  if (!choice || choice.mode !== 'on') return undefined;
+  const model = normalizeClaudeAdvisorButtonModel(choice.model);
+  if (!model) return undefined;
+  if (rejectedModel && normalizeClaudeAdvisorButtonModel(rejectedModel) !== model) return undefined;
+  const before = choice;
+  delete ds.session.claudeAdvisor;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.claudeAdvisor = before;
+    logger.warn(`[${tag(ds)}] Advisor choice not cleared after an explicit rejection: ${String(error)}`);
+    return undefined;
+  }
+  return model;
 }
 
 export interface SuspendBackingVerificationOps {
@@ -24205,7 +24456,7 @@ function sendWorkerInputUnmetered(
     // refresh its launch snapshot — so carry the current model on the message
     // itself. Only while parked: an ordinary turn changes no launch config, and
     // an unconditional field would be pure noise on every message.
-    ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
@@ -24881,7 +25132,7 @@ export function promoteQueuedActivationTail(
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
       // Same parked-worker launch-snapshot refresh as the ordinary send.
-      ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
@@ -28179,6 +28430,9 @@ function forkWorkerPrepared(
     traexAutoModelRuntime: ds.session.traexAutoModelRuntime,
     modelBackendVariant: agentCfg.modelBackendVariant,
     reasoningEffort: agentCfg.reasoningEffort,
+    // This session's live-card Advisor choice while the bot offers the picker;
+    // the worker applies it to Claude Code only, on a version that knows it.
+    ...(claudeAdvisorLaunchFor(ds) ? { claudeAdvisor: claudeAdvisorLaunchFor(ds) } : {}),
     codexProfile: agentCfg.codexProfile,
     codexProfileHome: agentCfg.codexProfileHome,
     serviceTier: agentCfg.serviceTier,
@@ -28933,6 +29187,12 @@ function setupWorkerHandlers(
   // CLI 崩溃自动重启不换 worker、不经过这里，#2551 的快速退出循环熔断照常。
   restartCounts.delete(ds.session.sessionId);
   ds.cliStartupFailureReason = undefined;
+  // Per-worker latch: a structured Advisor-rejection error only owns the generic
+  // fatal path once THIS worker has actually cleared the choice. A later
+  // duplicate error then skips generic handling; but a first fatal with no saved
+  // choice (e.g. a bad Advisor enabled via Claude Code's global default) must
+  // still fall through to the ordinary startup-failure notification.
+  let advisorRejectionCleared = false;
   // Tier authority belongs to this exact worker generation. Start unknown and
   // wait for the new worker's rollout-bound observation; this also clears a
   // Codex badge before a role switch starts a non-Codex worker.
@@ -34067,6 +34327,18 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'claude_advisor_launch': {
+        // What the process this worker just started carries: the card shows a
+        // saved Advisor choice as pending until a start reports it.
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        try {
+          if (noteClaudeAdvisorLaunch(ds, msg.key)) refreshStreamingCardUsage(ds, { stateChange: true });
+        } catch (error) {
+          logger.warn(`[${t}] Advisor launch record not saved: ${String(error)}`);
+        }
+        break;
+      }
+
       case 'claude_effort': {
         if (config.terminalEffortWriteback && msg.userSelection) {
           try {
@@ -36282,6 +36554,14 @@ function setupWorkerHandlers(
           break;
         }
 
+        // A fresh launch that carried this session's Advisor and died before it
+        // became ready (a model Claude Code will not take as an advisor exits
+        // at launch): drop the choice so the restart below starts without it.
+        const advisorDropped = msg.startupFailure ? dropClaudeAdvisorAfterStartupFailure(ds, msg.logTail) : undefined;
+        if (advisorDropped) {
+          logger.warn(`[${t}] Claude Code exited at launch with --advisor ${advisorDropped}; the session's Advisor choice was cleared for the retry`);
+        }
+
         // Rate-limit auto-restart to prevent crash loops. 判定纳入退出码语义：
         // 永久失败（身份 77/命令缺失 127）只给一次重启且不被 60s 时间窗豁免，
         // 避免慢启动 CLI 的确定性失败无限静默重启（见 restart-policy）。
@@ -36290,8 +36570,19 @@ function setupWorkerHandlers(
           prev: restartCounts.get(key),
           now: Date.now(),
           code: msg.code,
-          startupFailure: msg.startupFailure,
+          // A launch that died of the Advisor flag just dropped is no sign the
+          // CLI cannot start: it does not spend the one startup retry (the crash
+          // window still bounds repeats, and a drop needs a new pick each time).
+          startupFailure: msg.startupFailure && !advisorDropped,
         });
+        if (advisorDropped && !suppressExitUi && callbacks) {
+          const content = tr(decision.shouldRestart ? 'card.advisor.startup_dropped' : 'card.advisor.startup_dropped_stopped',
+            { model: advisorDropped }, loc);
+          void callbacks.sessionReply(sessionAnchorId(ds), content, 'text', ds.larkAppId, msg.turnId,
+            { sourceSessionId: ds.session.sessionId }).catch(replyError => {
+            logger.warn(`[${t}] Advisor fallback notice failed: ${String(replyError)}`);
+          });
+        }
         if (decision.shouldRestart) {
           restartCounts.set(key, decision.next);
         } else {
@@ -36446,6 +36737,31 @@ function setupWorkerHandlers(
 
       case 'error': {
         logger.error(`[${t}] Worker error: ${msg.message}`);
+        // The worker's fatal path can win the race with the `claude_exit`
+        // drop when a rejected Advisor model exits within a few hundred ms.
+        // The structured flag carries the exact CLI rejection (the chat-safe
+        // message strips the tail). Clear the choice here, synchronously and
+        // before any await, so the supervisor replacement forks default.
+        // Generation/model guards + an idempotent delete make this exactly-once.
+        if (msg.advisorRejected && ds.worker === worker && ds.workerGeneration === workerGeneration) {
+          const droppedAdvisor = dropClaudeAdvisorAfterRejection(ds, msg.advisorModel);
+          if (droppedAdvisor) {
+            advisorRejectionCleared = true;
+            if (callbacks) {
+              const advisorContent = tr('card.advisor.startup_dropped', { model: droppedAdvisor }, loc);
+              void callbacks.sessionReply(sessionAnchorId(ds), advisorContent, 'text', ds.larkAppId, msg.turnId,
+                { sourceSessionId: ds.session.sessionId }).catch(replyError => {
+                logger.warn(`[${t}] Advisor rejection notice failed: ${String(replyError)}`);
+              });
+            }
+          }
+          // Own the generic fatal path only when this rejection was resolved by
+          // this worker: cleared on this delivery, or cleared by an earlier
+          // delivery (a duplicate). A first fatal with no saved choice (global
+          // default bad Advisor), a failed persist (rollback), or a model
+          // mismatch that leaves a newer pick in place falls through.
+          if (droppedAdvisor || advisorRejectionCleared) break;
+        }
         noteRemoteRunnerStartupFailure(ds.session.sessionId, msg.message);
         if (isPermanentRemoteRunnerStartupFailure(msg.message)) permanentStartupFailureHandler?.(ds);
         // A start failure while recovering from a backend outage belongs to

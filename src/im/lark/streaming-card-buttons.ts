@@ -106,7 +106,7 @@ export function parseStreamingCardCommandButtonsConfig(
   return { ok: true, value: buttons };
 }
 
-/** Model the Advisor button passes to `/advisor` when the bot names none. */
+/** Model the Advisor picker's 「on」 launches with when the bot names none. */
 export const CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL = 'opus';
 /** One model alias or id, e.g. `fable`, `opus`, `claude-opus-5-5`, `opus[1m]`. */
 const ADVISOR_MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]*(?:\[[A-Za-z0-9]+\])?$/;
@@ -120,31 +120,16 @@ export function normalizeClaudeAdvisorButtonModel(value: unknown): string | unde
 
 const ADVISOR_ALIASES = new Set(['fable', 'opus', 'sonnet', 'haiku']);
 
-/** The Advisor button (bots.json `claudeAdvisorButton`, default off): types
- *  `/advisor <claudeAdvisorButtonModel>`. Undefined when the switch is off. */
-export function claudeAdvisorCommandButton(
-  config: { claudeAdvisorButton?: unknown; claudeAdvisorButtonModel?: unknown },
-): StreamingCardCommandButton | undefined {
-  if (config.claudeAdvisorButton !== true) return undefined;
-  const model = normalizeClaudeAdvisorButtonModel(config.claudeAdvisorButtonModel) ?? CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL;
-  const shown = ADVISOR_ALIASES.has(model.toLowerCase()) ? model[0]!.toUpperCase() + model.slice(1).toLowerCase() : model;
-  // Same label limit as a configured button; a long model id is cut short.
-  const label = [...`🧠 Advisor · ${shown}`];
-  return {
-    label: label.length > COMMAND_BUTTON_LABEL_MAX ? `${label.slice(0, COMMAND_BUTTON_LABEL_MAX - 1).join('')}…` : label.join(''),
-    command: `/advisor ${model}`,
-  };
+/** How the picker names an Advisor model: aliases capitalized, ids as given. */
+export function claudeAdvisorModelDisplayName(model: string): string {
+  return ADVISOR_ALIASES.has(model.toLowerCase()) ? model[0]!.toUpperCase() + model.slice(1).toLowerCase() : model;
 }
 
-/** Every command button the bot offers: its configured list, then the Advisor
- *  button when switched on (outside the four-button cap). Positions are stable
- *  for the configured ones; the card's fingerprint check covers any change. */
+/** The command buttons the bot configured (at most four, positions stable). */
 export function resolveStreamingCardCommandButtons(
-  config: { streamingCardCommandButtons?: unknown; claudeAdvisorButton?: unknown; claudeAdvisorButtonModel?: unknown },
+  config: { streamingCardCommandButtons?: unknown },
 ): StreamingCardCommandButton[] {
-  const advisor = claudeAdvisorCommandButton(config);
-  const configured = normalizeStreamingCardCommandButtons(config.streamingCardCommandButtons) ?? [];
-  return advisor ? [...configured, advisor] : configured;
+  return normalizeStreamingCardCommandButtons(config.streamingCardCommandButtons) ?? [];
 }
 
 /** Fingerprint carried on the card instead of the command itself. The click

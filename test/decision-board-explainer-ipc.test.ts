@@ -4,10 +4,12 @@
  *     鉴权和声明长度在读正文前就拦，流式超限 413；
  *   - GET /api/decision-board/files/:id：HTML 带 CSP sandbox，视频按 Range 回 206 / 416，截图响应不变。
  */
+import { once } from 'node:events';
 import { request } from 'node:http';
-import { existsSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, truncateSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   routeHasNarrowUntrustedAuth,
@@ -20,6 +22,8 @@ import {
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { decisionBoardFilesDir } from '../src/services/decision-board-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { BOARD_HTML_CSP, BOARD_HTML_MAX_BYTES, BOARD_UPLOAD_HEADERS as H, BOARD_VIDEO_MAX_BYTES, BOARD_VIDEO_RANGE_CHUNK } from '../src/core/decision-board/files.js';
 import * as workerPool from '../src/core/worker-pool.js';
 
@@ -35,13 +39,15 @@ const VIDEO = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.from(
 let dir: string;
 let service: DecisionBoardService;
 let handle: IpcServerHandle;
+let boardSyncHook: boolean;
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'decision-board-explainer-ipc-'));
+  boardSyncHook = false;
   service = new DecisionBoardService({
     dataDir: dir,
     larkAppId: () => APP,
-    steward: () => ({ enabled: true, chatId: 'oc_steward' }),
+    steward: () => ({ enabled: true, chatId: 'oc_steward', boardSyncHook }),
     locale: () => 'zh',
     brand: () => 'feishu',
     dashboardOrigin: () => undefined,
@@ -177,6 +183,66 @@ describe('POST /api/sessions/:id/decision-board/upload', () => {
     expect(res.body.message).toContain(`${BOARD_HTML_MAX_BYTES / 1024 / 1024}MB`);
   });
 });
+
+it('updates a linked item from the native Antigravity hook only through authenticated, enabled board IPC', async () => {
+  const configPath = join(dir, 'bots.json');
+  writeFileSync(configPath, JSON.stringify([{ larkAppId: APP, steward: { enabled: true, boardSyncHook: true, chatId: 'oc_steward' } }]));
+  const configDir = join(dir, '.botmux');
+  mkdirSync(configDir, { mode: 0o700 });
+  writeFileSync(join(configDir, '.dashboard-secret'), SECRET, { mode: 0o600 });
+  const sessionsDir = join(dir, 'session-stores', APP);
+  mkdirSync(sessionsDir, { recursive: true });
+  const db = openDatabaseSyncOrThrow(join(sessionsDir, 'sessions.db'));
+  try {
+    db.exec(`CREATE TABLE sessions(session_id TEXT PRIMARY KEY, row TEXT,
+      chat_id TEXT GENERATED ALWAYS AS (json_extract(row, '$.chatId')) VIRTUAL,
+      root_message_id TEXT GENERATED ALWAYS AS (json_extract(row, '$.rootMessageId')) VIRTUAL)`);
+    db.prepare('INSERT INTO sessions VALUES (?, ?)').run(SID, JSON.stringify({
+      sessionId: SID, larkAppId: APP, chatId: 'oc_work', rootMessageId: 'om_work', larkThreadId: 'omt_work',
+      lastCliInputTurnId: 'turn_work',
+    }));
+  } finally { db.close(); }
+  const board = service.store();
+  const item = board.addItem(APP, {
+    title: 'Review', state: 'waiting', waitingOn: 'reviewer', links: [{ kind: 'thread', ref: 'oc_work/omt_work' }],
+  }, SID).item;
+  const route = `/api/sessions/${SID}/decision-board`;
+  const denied = await fetch(`${base()}${route}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'hook-sync-target', links: ['thread=oc_work/omt_work'] }),
+  });
+  expect(denied.status).toBe(403);
+  const runHook = async () => {
+    const script = fileURLToPath(new URL('../src/standalone-entry.ts', import.meta.url));
+    const child = spawnTsScript(script, ['hook', 'antigravity', 'board-sync'], {
+      timeout: 10_000, env: {
+        PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: dir, BOTS_CONFIG: configPath,
+        BOTMUX_LARK_APP_ID: APP, BOTMUX_SESSION_ID: SID, BOTMUX_CHAT_ID: 'oc_work',
+        BOTMUX_DAEMON_IPC_PORT: String(handle.port),
+      },
+    });
+    let output = '', errors = '';
+    child.stdout!.on('data', chunk => { output += String(chunk); });
+    child.stderr!.on('data', chunk => { errors += String(chunk); });
+    const closed = once(child, 'close');
+    child.stdin!.end(JSON.stringify({
+      hookEventName: 'PostToolUse', conversationId: 'conversation', artifactDirectoryPath: dir,
+      toolCall: { name: 'run_command', args: { CommandLine: 'botmux dispatch --into om_work --brief redo' } },
+    }));
+    const [code] = await closed;
+    expect(code, errors).toBe(0);
+    expect(JSON.parse(output)).toEqual({});
+  };
+  await runHook();
+  expect(board.detail(APP, item.seq)?.item.state).toBe('waiting');
+  boardSyncHook = true;
+  const start = Date.now();
+  await runHook();
+  const updated = board.detail(APP, item.seq)!;
+  expect(updated.item.state).toBe('active');
+  expect(updated.item.nextCheckAt).toBeGreaterThanOrEqual(start + 60 * 60_000);
+  expect(updated.events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'note', text: expect.stringContaining('重派') })]));
+}, 25_000);
 
 describe('GET /api/decision-board/files/:id', () => {
   it('说明页：CSP sandbox（不给 allow-same-origin / allow-scripts）、nosniff、no-referrer、UTF-8', async () => {

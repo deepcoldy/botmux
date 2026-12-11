@@ -131,6 +131,9 @@ vi.mock('../src/core/worker-pool.js', async () => {
   isSessionRestartInFlight: vi.fn(() => false),
   streamingCardCommandButtonsFor: vi.fn(() => undefined),
   scheduleClaudeAdvisorNoteRefresh: vi.fn(),
+  claudeAdvisorControl: vi.fn(() => undefined),
+  setSessionClaudeAdvisor: vi.fn(() => 'saved'),
+  storedSessionCliDisplayName: vi.fn(() => 'Claude Code'),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
   withActiveSessionKeyLock: vi.fn(async (_map: any, _key: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
@@ -1188,7 +1191,7 @@ describe('toggle_keys_panel card action', () => {
 
 import {
   MAX_STREAMING_CARD_COMMAND_BUTTONS,
-  claudeAdvisorCommandButton,
+  claudeAdvisorModelDisplayName,
   normalizeClaudeAdvisorButtonModel,
   normalizeStreamingCardCommandButtons,
   parseStreamingCardCommandButtonsConfig,
@@ -1253,50 +1256,32 @@ describe('streamingCardCommandButtons config', () => {
   });
 });
 
-describe('Advisor button switch (bots.json claudeAdvisorButton)', () => {
-  it('is off unless the switch is exactly true', () => {
-    for (const claudeAdvisorButton of [undefined, false, 'true', 1]) {
-      expect(claudeAdvisorCommandButton({ claudeAdvisorButton, claudeAdvisorButtonModel: 'fable' })).toBeUndefined();
-      expect(resolveStreamingCardCommandButtons({ claudeAdvisorButton, streamingCardCommandButtons: [ADVISOR] })).toEqual([ADVISOR]);
+describe('Advisor picker settings (bots.json claudeAdvisorButton / claudeAdvisorButtonModel)', () => {
+  it('the switch adds no command button: only the configured ones are offered', () => {
+    for (const claudeAdvisorButton of [undefined, false, true]) {
+      const config = { claudeAdvisorButton, claudeAdvisorButtonModel: 'fable', streamingCardCommandButtons: [ADVISOR] };
+      expect(resolveStreamingCardCommandButtons(config)).toEqual([ADVISOR]);
     }
-    expect(resolveStreamingCardCommandButtons({})).toEqual([]);
+    const switchOnly = { claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable' };
+    expect(resolveStreamingCardCommandButtons(switchOnly)).toEqual([]);
   });
 
-  it('types /advisor with the named model, opus when none or a malformed one is named', () => {
-    const command = (model?: unknown) => claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: model })?.command;
-    expect(command()).toBe('/advisor opus');
-    expect(command('fable')).toBe('/advisor fable');
-    expect(command(' sonnet ')).toBe('/advisor sonnet');
-    expect(command('claude-opus-5-5')).toBe('/advisor claude-opus-5-5');
-    expect(command('opus[1m]')).toBe('/advisor opus[1m]');
-    for (const bad of ['fable; /clear', 'fable opus', '/advisor', '', 'x'.repeat(65), 'fable\n/clear', 42]) {
+  it('takes one model alias or id; nothing that could become another launch flag or command', () => {
+    expect(normalizeClaudeAdvisorButtonModel('fable')).toBe('fable');
+    expect(normalizeClaudeAdvisorButtonModel(' sonnet ')).toBe('sonnet');
+    expect(normalizeClaudeAdvisorButtonModel('claude-opus-5-5')).toBe('claude-opus-5-5');
+    expect(normalizeClaudeAdvisorButtonModel('opus[1m]')).toBe('opus[1m]');
+    for (const bad of ['--dangerously-skip-permissions', '-p', 'fable; /clear', 'fable opus', '/advisor', '', 'x'.repeat(65), 'fable\n/clear', 42]) {
       expect(normalizeClaudeAdvisorButtonModel(bad)).toBeUndefined();
-      expect(command(bad)).toBe('/advisor opus');
     }
   });
 
-  it('the label names the model, aliases capitalized', () => {
-    const label = (model?: string) => claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: model })!.label;
-    expect(label('fable')).toContain('Fable');
-    expect(label('FABLE')).toContain('Fable');
-    expect(label()).toContain('Opus');
-    expect(label('sonnet-5-5')).toContain('sonnet-5-5');
-    expect(label('claude-opus-5-5-20261101')).toMatch(/^🧠 Advisor · claude-opus.*…$/);
-    // Every synthesized button passes the same entry rules as a configured one.
-    for (const model of ['fable', 'claude-opus-5-5', 'opus[1m]', 'x'.repeat(64)]) {
-      const button = claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: model })!;
-      expect(parseStreamingCardCommandButtonsConfig([button])).toEqual({ ok: true, value: [button] });
-    }
-  });
-
-  it('comes after the configured buttons, outside their cap', () => {
-    const configured = Array.from({ length: MAX_STREAMING_CARD_COMMAND_BUTTONS }, (_, i) => ({ label: `B${i}`, command: `/cmd${i}` }));
-    const all = resolveStreamingCardCommandButtons({
-      streamingCardCommandButtons: configured, claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable',
-    });
-    expect(all.slice(0, -1)).toEqual(configured);
-    expect(all.at(-1)!.command).toBe('/advisor fable');
-    expect(resolveStreamingCardCommandButtons({ claudeAdvisorButton: true }).map(b => b.command)).toEqual(['/advisor opus']);
+  it('names aliases capitalized and model ids as written', () => {
+    expect(claudeAdvisorModelDisplayName('fable')).toBe('Fable');
+    expect(claudeAdvisorModelDisplayName('FABLE')).toBe('Fable');
+    expect(claudeAdvisorModelDisplayName('opus')).toBe('Opus');
+    expect(claudeAdvisorModelDisplayName('sonnet-5-5')).toBe('sonnet-5-5');
+    expect(claudeAdvisorModelDisplayName('claude-opus-5-5')).toBe('claude-opus-5-5');
   });
 });
 
@@ -1503,46 +1488,49 @@ describe('run_card_command card action', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
-  describe('the Advisor button', () => {
+  describe('Advisor clicks after the picker replaced the Advisor button', () => {
     const COMPACT = { label: 'Compact', command: '/compact' };
-    const ADVISOR_ON = { claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable' };
-    const advisorButton = claudeAdvisorCommandButton(ADVISOR_ON)!;
-    function offer(buttons: Array<{ label: string; command: string }>, config: Record<string, unknown>) {
+    // What the removed switch used to append after the configured buttons.
+    const OLD_ADVISOR = { label: '🧠 Advisor · Fable', command: '/advisor fable' };
+    function offerFromLiveConfig(config: Record<string, unknown>) {
       vi.mocked(getBot).mockReturnValue(botWith(config));
-      vi.mocked(pool.streamingCardCommandButtonsFor)
-        .mockReturnValue(buttons.map(button => ({ label: button.label, digest: streamingCardCommandDigest(button) })));
+      // As the real helper does: this session's buttons come from live config.
+      vi.mocked(pool.streamingCardCommandButtonsFor).mockImplementation((ds: any) =>
+        resolveStreamingCardCommandButtons(getBot(ds.larkAppId).config)
+          .map(button => ({ label: button.label, digest: streamingCardCommandDigest(button) })));
     }
     beforeEach(() => { vi.mocked(pool.scheduleClaudeAdvisorNoteRefresh).mockClear(); });
 
-    it('types /advisor <model> from its position after the configured buttons and has the card pick up the result', async () => {
-      offer([COMPACT, advisorButton], { ...ADVISOR_ON, streamingCardCommandButtons: [COMPACT] });
+    it('the Advisor button on an old card types nothing, now or later, and says the button is out of date', async () => {
+      offerFromLiveConfig({ claudeAdvisorButton: true, claudeAdvisorButtonModel: 'fable', streamingCardCommandButtons: [COMPACT] });
+      for (const atBoundary of [true, false]) {
+        liveSessionAtTurnBoundaryMock.mockReturnValue(atBoundary);
+        const ds = makeDs({ cliReady: true });
+        const deliver = delivering();
+        const result = await handleCardAction(click('1', streamingCardCommandDigest(OLD_ADVISOR)), depsWith(ds, deliver), LARK_APP_ID);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(hasQueuedCardCommand(ds)).toBe(false);
+        expect(result.toast).toEqual({ type: 'warning', content: text('card.action.command_button_stale') });
+      }
+    });
+
+    it('a configured /advisor button still types it; the card picks up the result only while the picker is on', async () => {
+      offerFromLiveConfig({ claudeAdvisorButton: true, streamingCardCommandButtons: [COMPACT, ADVISOR] });
       const ds = makeDs({ cliReady: true });
       const deliver = delivering();
-      const result = await handleCardAction(click('1', streamingCardCommandDigest(advisorButton)), depsWith(ds, deliver), LARK_APP_ID);
-      expect(deliver).toHaveBeenCalledTimes(1);
+      const result = await handleCardAction(click('1', streamingCardCommandDigest(ADVISOR)), depsWith(ds, deliver), LARK_APP_ID);
       expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
       expect(result.toast).toEqual({ type: 'success', content: text('card.action.command_button_sent', { command: '/advisor fable' }) });
       expect(pool.scheduleClaudeAdvisorNoteRefresh).toHaveBeenCalledWith(ds);
-    });
 
-    it('a card from before the model changed is refused', async () => {
-      offer([advisorButton], ADVISOR_ON);
-      const old = claudeAdvisorCommandButton({ claudeAdvisorButton: true, claudeAdvisorButtonModel: 'opus' })!;
-      const deliver = delivering();
-      const result = await handleCardAction(click('0', streamingCardCommandDigest(old)), depsWith(makeDs({ cliReady: true }), deliver), LARK_APP_ID);
-      expect(deliver).not.toHaveBeenCalled();
-      expect(result.toast).toEqual({ type: 'warning', content: text('card.action.command_button_stale') });
-    });
-
-    it('no result pickup for another command, a refused write, or with the switch off', async () => {
-      offer([COMPACT, advisorButton], { ...ADVISOR_ON, streamingCardCommandButtons: [COMPACT] });
+      vi.mocked(pool.scheduleClaudeAdvisorNoteRefresh).mockClear();
+      // Another command, a refused write, and the picker off: no pickup.
       await handleCardAction(click('0', streamingCardCommandDigest(COMPACT)), depsWith(makeDs({ cliReady: true }), delivering()), LARK_APP_ID);
-      await handleCardAction(click('1', streamingCardCommandDigest(advisorButton)), depsWith(makeDs({ cliReady: true }), vi.fn(() => false)), LARK_APP_ID);
-      // Switch off: a configured `/advisor fable` is an ordinary command button.
-      offer([ADVISOR], { streamingCardCommandButtons: [ADVISOR] });
-      const deliver = delivering();
-      await handleCardAction(click(), depsWith(makeDs({ cliReady: true }), deliver), LARK_APP_ID);
-      expect(deliver.mock.calls[0]![1]).toBe('/advisor fable');
+      await handleCardAction(click('1', streamingCardCommandDigest(ADVISOR)), depsWith(makeDs({ cliReady: true }), vi.fn(() => false)), LARK_APP_ID);
+      offerFromLiveConfig({ streamingCardCommandButtons: [COMPACT, ADVISOR] });
+      const offDeliver = delivering();
+      await handleCardAction(click('1', streamingCardCommandDigest(ADVISOR)), depsWith(makeDs({ cliReady: true }), offDeliver), LARK_APP_ID);
+      expect(offDeliver.mock.calls[0]![1]).toBe('/advisor fable');
       expect(pool.scheduleClaudeAdvisorNoteRefresh).not.toHaveBeenCalled();
     });
   });
@@ -1591,6 +1579,9 @@ describe('Claude card effort with claudeEffortApplyNow', () => {
     expect(observer).toMatchObject({ source: 'card', notify: expect.any(Function) });
     // An effort reload must never replay unconfirmed input.
     expect(opts?.allowUnconfirmedActivationReplay).toBeUndefined();
+    // A single-setting reload preserves the running process's Advisor launch
+    // even when the Advisor picker switch is off (P2-1).
+    expect(opts?.preserveClaudeAdvisor).toBe(true);
     expect(result).toMatchObject({ toast: { type: 'success', content: text('card.effort.claude_restarting') }, card: { type: 'raw' } });
     expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
   });
@@ -1675,6 +1666,203 @@ describe('Claude card effort with claudeEffortApplyNow', () => {
     const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
     expect(pool.requestSessionRestart).not.toHaveBeenCalled();
     expect(result.toast.type).toBe('warning');
+  });
+});
+
+describe('Advisor picker on the live card (set_claude_advisor)', () => {
+  const control = (selected: string, pending: boolean, extra: Record<string, unknown> = {}) =>
+    ({ choices: ['default', 'on:fable', 'off'], selected, pending, ...extra });
+  const text = (key: string) => t(key, undefined, localeForBot(LARK_APP_ID));
+
+  function setup(overrides: Partial<DaemonSession> & { sessionOverrides?: Partial<Session> } = {}) {
+    const ds = makeDs({
+      streamCardId: 'om_clicked', streamCardNonce: 'nonce', lastScreenStatus: 'idle', cliReady: true,
+      sessionOverrides: { cliId: 'claude-code', cliSessionId: 'native-1' },
+      ...overrides,
+    } as any);
+    const data = actionData('set_claude_advisor');
+    Object.assign(data.action.value, { card_nonce: 'nonce', expected_advisor: 'default' });
+    data.action.option = 'on:fable';
+    return { ds, data };
+  }
+
+  beforeEach(() => {
+    vi.mocked(pool.claudeAdvisorControl).mockReset()
+      .mockReturnValueOnce(control('default', false) as any)   // the click's gate, before the save
+      .mockReturnValue(control('on:fable', true) as any);      // after the save: the pick is pending
+    vi.mocked(pool.setSessionClaudeAdvisor).mockReset().mockReturnValue('saved');
+    vi.mocked(pool.requestSessionRestart).mockReset().mockReturnValue({ attemptId: 'a1', joined: false } as any);
+    vi.mocked(pool.isSessionRestartInFlight).mockReset().mockReturnValue(false);
+  });
+  afterEach(() => { vi.mocked(pool.claudeAdvisorControl).mockReset().mockReturnValue(undefined); });
+
+  it('saves the pick for this session, then reloads the idle session in place', async () => {
+    const { ds, data } = setup();
+    const sessionReply = vi.fn(async () => 'om_restart_card');
+    const result = await handleCardAction(data, { ...depsWith(ds), sessionReply }, LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).toHaveBeenCalledWith(ds, 'on:fable', { setBy: OWNER });
+    expect(pool.requestSessionRestart).toHaveBeenCalledTimes(1);
+    const [target, observer, opts] = vi.mocked(pool.requestSessionRestart).mock.calls[0]!;
+    expect(target).toBe(ds);
+    expect(observer).toMatchObject({ source: 'card', notify: expect.any(Function) });
+    // A reload for a setting must never replay unconfirmed input, and is no
+    // crash recovery (the worker keeps the conversation if the launch fails).
+    expect(opts?.allowUnconfirmedActivationReplay).toBeUndefined();
+    expect(opts).toMatchObject({ launchSettingChange: true });
+    expect(result).toMatchObject({ toast: { type: 'success', content: text('card.advisor.restarting') }, card: { type: 'raw' } });
+    // The reload's progress card goes into this session's thread.
+    await (observer as any).notify('in_progress', 'a1');
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply.mock.calls[0]![0]).toBe(ROOT);
+    expect(sessionReply.mock.calls[0]![2]).toBe('interactive');
+  });
+
+  it.each([
+    ['a turn still running', () => { liveSessionAtTurnBoundaryMock.mockReturnValue(false); return setup(); }],
+    ['background tasks running', () => setup({ backgroundTaskCount: 1 } as any)],
+    ['another restart in flight', () => { vi.mocked(pool.isSessionRestartInFlight).mockReturnValue(true); return setup(); }],
+    ['input waiting to be typed', () => setup({ pendingRawInput: 'next message' } as any)],
+  ])('keeps the pick and leaves the reload for the next turn boundary with %s', async (_name, make) => {
+    const { ds, data } = make();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).toHaveBeenCalledWith(ds, 'on:fable', { setBy: OWNER });
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'success', content: text('card.advisor.saved_waiting') });
+  });
+
+  it('a session with no running process takes the pick at its next start', async () => {
+    vi.mocked(pool.claudeAdvisorControl).mockReset()
+      .mockReturnValueOnce(control('default', false, { nextStart: true }) as any)
+      .mockReturnValue(control('on:fable', true, { nextStart: true }) as any);
+    const { ds, data } = setup({ worker: null as any });
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).toHaveBeenCalled();
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'success', content: text('card.advisor.saved_next_start') });
+  });
+
+  it('without a conversation to resume, the pick waits for the next start instead of a reload into a new one', async () => {
+    const { ds, data } = setup({ sessionOverrides: { cliId: 'claude-code' } });
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'success', content: text('card.advisor.saved_next_start') });
+  });
+
+  it.each([
+    ['joined one already running', { attemptId: 'a0', joined: true }, 'card.advisor.saved_waiting'],
+    ['was refused', undefined, 'card.advisor.saved_waiting'],
+    ['could not start', { attemptId: 'a2', joined: false, startFailure: { error: new Error('ipc') } }, 'card.advisor.saved_next_start'],
+  ])('reports the pick as kept when the reload %s', async (_name, restart, key) => {
+    vi.mocked(pool.requestSessionRestart).mockReturnValue(restart as any);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).toHaveBeenCalledTimes(1);
+    expect(result.toast).toEqual({ type: 'success', content: text(key) });
+  });
+
+  it('picking a model again after its reload did not take asks for a new reload', async () => {
+    // Saved state follows the picks; the process never reports carrying one.
+    vi.mocked(pool.setSessionClaudeAdvisor).mockImplementation(((target: any, value: string) => {
+      target.session.claudeAdvisorPick = value;
+      return 'saved';
+    }) as any);
+    vi.mocked(pool.claudeAdvisorControl).mockReset().mockImplementation(((target: any) => {
+      const selected = target.session.claudeAdvisorPick ?? 'default';
+      return control(selected, selected !== 'default');
+    }) as any);
+    const { ds } = setup();
+    const pick = async (option: string, expected: string) => {
+      const data = actionData('set_claude_advisor');
+      Object.assign(data.action.value, { card_nonce: 'nonce', expected_advisor: expected });
+      data.action.option = option;
+      return (await handleCardAction(data, depsWith(ds), LARK_APP_ID)).toast;
+    };
+    expect(await pick('on:fable', 'default')).toEqual({ type: 'success', content: text('card.advisor.restarting') });
+    expect(await pick('default', 'on:fable')).toEqual({ type: 'success', content: text('card.advisor.unchanged') });
+    expect(await pick('on:fable', 'default')).toEqual({ type: 'success', content: text('card.advisor.restarting') });
+    expect(pool.requestSessionRestart).toHaveBeenCalledTimes(2);
+  });
+
+  it('picking what the process already runs reloads nothing', async () => {
+    vi.mocked(pool.claudeAdvisorControl).mockReset()
+      .mockReturnValueOnce(control('default', true) as any)
+      .mockReturnValue(control('on:fable', false) as any);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'success', content: text('card.advisor.unchanged') });
+  });
+
+  it('picking the pending choice again after its reload did not take asks for a new reload, saving nothing', async () => {
+    // The session's real rule: the next start applies a pending choice whose one reload is spent.
+    vi.mocked(pool.claudeAdvisorControl).mockReset().mockImplementation(((target: any) =>
+      control('off', true, target.claudeAdvisorReloadRequested === 'off' ? { nextStart: true } : {})) as any);
+    const { ds, data } = setup({ claudeAdvisorReloadRequested: 'off' } as any);
+    Object.assign(data.action.value, { expected_advisor: 'off' });
+    data.action.option = 'off';
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).not.toHaveBeenCalled();
+    expect(pool.requestSessionRestart).toHaveBeenCalledTimes(1);
+    expect(result.toast).toEqual({ type: 'success', content: text('card.advisor.restarting') });
+  });
+
+  it('picking back to what the process runs while a reload is on its way waits for it instead of saying nothing changed', async () => {
+    vi.mocked(pool.claudeAdvisorControl).mockReset()
+      .mockReturnValueOnce(control('off', true) as any)      // the click's gate: off picked, its reload on its way
+      .mockReturnValue(control('default', false) as any);    // after the save: what the old process runs
+    vi.mocked(pool.isSessionRestartInFlight).mockReturnValue(true);
+    const { ds, data } = setup();
+    Object.assign(data.action.value, { expected_advisor: 'off' });
+    data.action.option = 'default';
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).toHaveBeenCalledWith(ds, 'default', { setBy: OWNER });
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'success', content: text('card.advisor.saved_waiting') });
+  });
+
+  it.each([
+    ['the choice changed since the card was drawn', (data: any) => { data.action.value.expected_advisor = 'off'; }],
+    ['a card from before the last repaint', (data: any) => { data.action.value.card_nonce = 'old-nonce'; }],
+  ])('refuses a stale click (%s) without saving', async (_name, mutate) => {
+    const { ds, data } = setup();
+    mutate(data);
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).not.toHaveBeenCalled();
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'warning', content: text('card.advisor.stale') });
+  });
+
+  it('refuses when the session no longer offers the picker', async () => {
+    vi.mocked(pool.claudeAdvisorControl).mockReset().mockReturnValue(undefined);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'warning', content: text('card.advisor.unsupported') });
+  });
+
+  it.each(['invalid', 'busy', 'unsupported'] as const)('reports a save that came back %s, without reloading', async outcome => {
+    vi.mocked(pool.setSessionClaudeAdvisor).mockReturnValue(outcome);
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'warning', content: text(`card.advisor.${outcome}`) });
+  });
+
+  it('reports a save the store refused, without reloading', async () => {
+    vi.mocked(pool.setSessionClaudeAdvisor).mockImplementation(() => { throw new Error('session_advisor_changed'); });
+    const { ds, data } = setup();
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast).toEqual({ type: 'warning', content: text('card.advisor.save_failed') });
+  });
+
+  it('sits behind the canOperate gate', async () => {
+    expect(sensitiveCardActionMeta('set_claude_advisor')).toBeDefined();
+    vi.mocked(canOperate).mockReturnValue(false);
+    const { ds, data } = setup();
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.setSessionClaudeAdvisor).not.toHaveBeenCalled();
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
   });
 });
 
@@ -1769,5 +1957,59 @@ describe('live card rendering of command buttons and the apply-now effort note',
     expect(json(build({ folded: false, usage: effort({}) }))).toContain(t('card.effort.claude_scope', undefined, 'zh'));
     expect(json(build({ folded: false, usage: effort({}) }))).not.toContain(t('card.effort.claude_scope_apply_now', undefined, 'zh'));
     expect(json(build({ folded: false, usage: effort({ applyNow: true }, true) }))).toContain(t('card.effort.claude_pending', undefined, 'zh'));
+  });
+
+  describe('the Advisor picker', () => {
+    const picker = (extra: Record<string, unknown> = {}) => ({
+      context: null, tokens: null,
+      advisorControl: { choices: ['default', 'on:fable', 'off'], selected: 'default', pending: false, ...extra },
+    });
+    function advisorSelects(node: any): any[] {
+      if (!node || typeof node !== 'object') return [];
+      if (node.tag === 'select_static' && node.value?.action === 'set_claude_advisor') return [node];
+      return Object.values(node).flatMap(value => Array.isArray(value) ? value.flatMap(advisorSelects) : advisorSelects(value));
+    }
+
+    it('offers follow-default / on with the bot model / off and shows the session choice, in both layouts', () => {
+      for (const folded of [false, true]) {
+        const selects = advisorSelects(build({ folded, usage: picker({ selected: 'on:fable' }), hidden: HIDDEN }));
+        expect(selects).toHaveLength(1);
+        const [select] = selects;
+        expect(select.options.map((o: any) => o.value)).toEqual(['default', 'on:fable', 'off']);
+        expect(select.initial_option).toBe('on:fable');
+        expect(select.options[1].text.content).toContain('Fable');
+        expect(select.value).toMatchObject({
+          action: 'set_claude_advisor', session_id: SID, root_id: ROOT, card_nonce: 'nonce', expected_advisor: 'on:fable',
+        });
+      }
+    });
+
+    it('folded layout: the picker opens the more-actions panel even when nothing else is in it', () => {
+      const hidden = [...HIDDEN, 'writeLink'];
+      const panelOf = (card: any) => card.elements.find((e: any) => e.tag === 'collapsible_panel');
+      // Nothing else would open the panel on this card.
+      expect(panelOf(build({ folded: true, usage: { context: null, tokens: null }, hidden }))).toBeUndefined();
+      const panel = panelOf(build({ folded: true, usage: picker(), hidden }));
+      expect(advisorSelects(panel)).toHaveLength(1);
+    });
+
+    it('says when a pick is waiting for a reload or for the next start', () => {
+      for (const folded of [false, true]) {
+        const json = (u: any) => JSON.stringify(build({ folded, usage: u, hidden: HIDDEN }));
+        expect(json(picker())).toContain(t('card.advisor.scope', undefined, 'zh'));
+        expect(json(picker({ pending: true }))).toContain(t('card.advisor.pending_reload', undefined, 'zh'));
+        expect(json(picker({ pending: true, nextStart: true }))).toContain(t('card.advisor.pending_next_start', undefined, 'zh'));
+      }
+    });
+
+    it('no picker without the control, for an adopted pane or a remote CLI', () => {
+      for (const folded of [false, true]) {
+        expect(advisorSelects(build({ folded, usage: { context: null, tokens: null } }))).toHaveLength(0);
+        expect(advisorSelects(build({ folded, usage: picker(), adopt: true }))).toHaveLength(0);
+        for (const cli of ['riff', 'mojo', 'remote-runner']) {
+          expect(advisorSelects(build({ folded, usage: picker(), cli }))).toHaveLength(0);
+        }
+      }
+    });
   });
 });
