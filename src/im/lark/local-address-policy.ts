@@ -225,35 +225,65 @@ function destinationEnd(input: string, pos: number): number {
   return Math.min(end, input.length);
 }
 
+/** Extent of the destination opened by the `](` whose `]` is at `at`, including
+ * optional whitespace and the closing ')'. `target` has wrapping angle brackets
+ * removed and is left escaped for `localDestination` to decode. */
+function tailDestinationSpan(input: string, at: number, lastAngleClose: number): { end: number; target: string } | undefined {
+  let pos = at + 2;
+  while (pos < input.length && /\s/.test(input[pos]!)) pos++;
+  if (pos >= input.length) return undefined;
+  // With no '>' left an unfinished angle destination is read to the end,
+  // like the label walk does.
+  let end = input[pos] === '<' && lastAngleClose < pos ? input.length : destinationEnd(input, pos);
+  if (end <= pos) return undefined;
+  const raw = input.slice(pos, end);
+  const target = raw.startsWith('<') ? raw.slice(1, raw.endsWith('>') && raw.length > 1 ? -1 : undefined) : raw;
+  let after = end;
+  while (after < input.length && /\s/.test(input[after]!)) after++;
+  if (input[after] === ')') end = after + 1;
+  return { end, target };
+}
+
+/** A spurious outer `](` can parse as a short plain destination that stops at
+ * a space inside a nested angle destination (angle destinations allow spaces).
+ * Absorb every nested `](` whose destination runs past `end` so advancing to
+ * the next candidate cannot skip the inner destination and leave its tail behind. */
+function absorbNestedTailDestinations(input: string, outerAt: number, outerEnd: number, lastAngleClose: number): number {
+  let end = outerEnd;
+  let from = outerAt + 2;
+  while (from < end) {
+    const nestedAt = input.indexOf('](', from);
+    if (nestedAt < 0 || nestedAt >= end) break;
+    const nested = tailDestinationSpan(input, nestedAt, lastAngleClose);
+    if (nested && nested.end > end) end = nested.end;
+    from = nestedAt + 2;
+  }
+  return end;
+}
+
 /** Past the label-scan budget the rest of the text is not read as links.
  * Every destination after a `](` is replaced: a local one as the label walk
  * would rewrite it, any other with the unavailable label, so no destination
- * bytes are left for later text rules to misread. Each is read once and the
- * search resumes after it, so the pass is linear. neutralizeClosers then
- * keeps the labels left behind from closing. */
+ * bytes are left for later text rules to misread. Each candidate's span absorbs
+ * nested links and the search resumes after it, so the pass is linear.
+ * neutralizeClosers then keeps the labels left behind from closing. */
 function maskTailDestinations(input: string, from: number, lastAngleClose: number, ctx: Context): string {
   let out = '';
   let cursor = from;
   let at = input.indexOf('](', from);
   while (at >= 0) {
-    let pos = at + 2;
-    while (pos < input.length && /\s/.test(input[pos]!)) pos++;
-    // With no '>' left an unfinished angle destination is read to the end,
-    // like the label walk does.
-    let end = input[pos] === '<' && lastAngleClose < pos ? input.length : destinationEnd(input, pos);
-    if (end > pos) {
-      const raw = input.slice(pos, end);
-      const target = raw.startsWith('<') ? raw.slice(1, raw.endsWith('>') && raw.length > 1 ? -1 : undefined) : raw;
-      let after = end;
-      while (after < input.length && /\s/.test(input[after]!)) after++;
-      if (input[after] === ')') end = after + 1;
+    const span = tailDestinationSpan(input, at, lastAngleClose);
+    if (span) {
+      const end = absorbNestedTailDestinations(input, at, span.end, lastAngleClose);
       // A destination holding a link tail spans more than one link; echoed as
       // a workspace path it would bring the inner destination back.
-      const local = !target.includes('](') && localDestination(target, ctx);
-      out += input.slice(cursor, at + 1) + (local ? localLinkLabel('', target, ctx) : ctx.unavailableLink);
+      const local = !span.target.includes('](') && localDestination(span.target, ctx);
+      out += input.slice(cursor, at + 1) + (local ? localLinkLabel('', span.target, ctx) : ctx.unavailableLink);
       cursor = end;
+      at = input.indexOf('](', Math.max(end, at + 2));
+    } else {
+      at = input.indexOf('](', at + 2);
     }
-    at = input.indexOf('](', Math.max(end, at + 2));
   }
   return out + input.slice(cursor);
 }

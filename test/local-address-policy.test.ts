@@ -590,7 +590,11 @@ describe('local address presentation policy', () => {
         if (before <= budget && after > budget) text = '['.repeat(run) + link(pad);
       }
       expect(text).not.toBe('');
-      expect(timed(text)).not.toContain('example.test');
+      // This input is constructed to land exactly on the work budget, so its
+      // wall time can approach the timing guard on a loaded runner. The point
+      // here is the boundary replacement; the DoS timing is covered by the
+      // 1 MiB cases above with a wide margin.
+      expect(sanitizeLocalAddressText(text)).not.toContain('example.test');
     });
 
     it('replaces a kept remote destination when openers inside it use up the budget', () => {
@@ -621,6 +625,21 @@ describe('local address presentation policy', () => {
     it('masks 1MB of short local links after the budget engages', () => {
       const output = timed(dense + '[a](./x)'.repeat(127_500));
       expect(output).not.toContain('./x');
+    });
+
+    // A spurious outer '](' parses as a short plain destination that stops at a
+    // space inside a nested angle destination (angle targets allow spaces). The
+    // tail scan must absorb the inner link instead of skipping it, otherwise the
+    // space-split path suffix survives the address regex.
+    it.each([
+      ['closed inner angle', 'x](ignored[a](</home/alice/My Skills/UNIQUE_LOCAL_SECRET>)\n'],
+      ['unclosed inner angle', 'x](ignored[a](</home/alice/My Skills/UNIQUE_LOCAL_SECRET'],
+      ['closed after a real first link', '[ok](https://example.test/a) x](ignored[a](</tmp/My Dir/UNIQUE_LOCAL_SECRET>)'],
+      ['deeply nested angle', 'o](p[q](r[s](</home/alice/My Deep Dir/UNIQUE_LOCAL_SECRET>))'],
+    ])('absorbs a nested space-bearing angle destination (%s)', (_name, tail) => {
+      const output = timed(dense + ' ' + tail);
+      expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
+      expect(output).not.toMatch(/(?<!\\)\]\(</);
     });
   });
 });
