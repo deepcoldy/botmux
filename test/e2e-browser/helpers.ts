@@ -1,3 +1,4 @@
+import { AGENT_DESTROY_TIMEOUT_MS, boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
 import {
   chromium,
   type Browser,
@@ -120,11 +121,18 @@ export function checkPrerequisites(): void {
 // Browser / page / agent creation
 // ---------------------------------------------------------------------------
 
-export async function createBrowser(headless = true): Promise<Browser> {
-  return chromium.launch({ headless });
+export async function createBrowser(headless = true, retainOnSuccess = false): Promise<Browser> {
+  scenarioSignal()?.throwIfAborted();
+  const browser = await chromium.launch({ headless });
+  const close = browser.close.bind(browser);
+  let closing: Promise<void> | undefined;
+  browser.close = (...args) => closing ??= boundedCleanup('Browser close', () => close(...args));
+  registerScenarioResource(() => browser.close(), retainOnSuccess);
+  scenarioSignal()?.throwIfAborted();
+  return browser;
 }
 
-export async function createContext(browser: Browser): Promise<BrowserContext> {
+export async function createContext(browser: Browser, retainOnSuccess = false): Promise<BrowserContext> {
   const contextOpts: BrowserContextOptions = {
     viewport: BROWSER_CONFIG.viewport,
     deviceScaleFactor: BROWSER_CONFIG.deviceScaleFactor,
@@ -147,7 +155,13 @@ export async function createContext(browser: Browser): Promise<BrowserContext> {
       },
     };
   }
-  return browser.newContext(contextOpts);
+  const context = await browser.newContext(contextOpts);
+  const close = context.close.bind(context);
+  let closing: Promise<void> | undefined;
+  context.close = (...args) => closing ??= boundedCleanup('Context close', () => close(...args));
+  registerScenarioResource(() => context.close(), retainOnSuccess);
+  scenarioSignal()?.throwIfAborted();
+  return context;
 }
 
 export async function createPage(
@@ -155,13 +169,24 @@ export async function createPage(
   existingContext?: BrowserContext,
 ): Promise<{ context: BrowserContext; page: Page }> {
   const context = existingContext ?? await createContext(browser);
+  if (existingContext) registerScenarioResource(() => context.close(), true);
   const page = await context.newPage();
+  const close = page.close.bind(page);
+  let closing: Promise<void> | undefined;
+  page.close = (...args) => closing ??= boundedCleanup('Page close', () => close(...args));
+  registerScenarioResource(() => page.close());
+  scenarioSignal()?.throwIfAborted();
   return { context, page };
 }
 
 export function createAgent(page: Page): PlaywrightAgent {
   const agent = new PlaywrightAgent(page);
   attachAgentToReportScope(agent);
+  const destroy = agent.destroy.bind(agent);
+  let destroying: Promise<void> | undefined;
+  agent.destroy = () => destroying ??= boundedCleanup('Agent destroy', () => destroy(), AGENT_DESTROY_TIMEOUT_MS);
+  registerScenarioResource(() => agent.destroy());
+  scenarioSignal()?.throwIfAborted();
   return agent;
 }
 
@@ -178,21 +203,14 @@ const messengerLoadQueue = new BoundedSerialQueue(100_000, 120_000);
  * A loaded shell has real, uncovered controls or feed rows — never a Bot name
  * that a virtualized list may have scrolled out. Skeleton rows have no usable
  * text and are excluded explicitly. This function is serialized into the page,
- * so keep it self-contained (no imported helpers).
+ * so keep it self-contained (no imported helpers). Do not assign nested
+ * functions: tsx's keepNames adds __name calls that the browser cannot resolve.
  */
 export function messengerShellReady({ requireChatList }: { requireChatList: boolean }): boolean {
   const titleReady = /messenger|飞书|lark/i.test(document.title);
   const body = document.body?.innerText ?? '';
   const messengerReady = /messenger|messages|消息/i.test(`${document.title}\n${body}`);
   const viewportWidth = document.documentElement?.clientWidth || 1920;
-  const onTop = (el: Element): boolean => {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const x = Math.max(0, Math.min(viewportWidth - 1, r.left + r.width / 2));
-    const y = Math.max(0, Math.min((document.documentElement?.clientHeight || 1080) - 1, r.top + r.height / 2));
-    const hit = document.elementFromPoint(x, y);
-    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
-  };
   const searchReady = [...document.querySelectorAll(
     'input,textarea,[contenteditable="true"],button,[role="button"],[role="search"],[class*="search" i]',
   )].some((el) => {
@@ -200,7 +218,13 @@ export function messengerShellReady({ requireChatList }: { requireChatList: bool
     const label = [
       el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.textContent,
     ].filter(Boolean).join(' ');
-    return /search|搜索/i.test(label) && onTop(el);
+    if (!/search|搜索/i.test(label)) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const x = Math.max(0, Math.min(viewportWidth - 1, r.left + r.width / 2));
+    const y = Math.max(0, Math.min((document.documentElement?.clientHeight || 1080) - 1, r.top + r.height / 2));
+    const hit = document.elementFromPoint(x, y);
+    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
   });
   const skeleton = '[class*="skeleton" i],[class*="shimmer" i],[data-loading="true"]';
   const feedReady = [...document.querySelectorAll('body *')].some((el) => {
@@ -213,7 +237,10 @@ export function messengerShellReady({ requireChatList }: { requireChatList: bool
     const text = ((el as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
     if (text.length < 2 || text.length > 240) return false;
     if (/^(messages?|消息|搜索|search|unread|未读|话题|topics?|@我)$/i.test(text)) return false;
-    return onTop(el);
+    const x = Math.max(0, Math.min(viewportWidth - 1, r.left + r.width / 2));
+    const y = Math.max(0, Math.min((document.documentElement?.clientHeight || 1080) - 1, r.top + r.height / 2));
+    const hit = document.elementFromPoint(x, y);
+    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
   });
   return titleReady && messengerReady && (searchReady || feedReady) && (!requireChatList || feedReady);
 }
@@ -233,8 +260,10 @@ export async function closePageContextBounded(page: Page, timeoutMs = 5_000): Pr
 
 /** Navigate to Messenger with bounded queueing and two short recovery attempts. */
 export async function navigateToMessenger(page: Page, url = getMessengerUrl()): Promise<void> {
+  const signal = scenarioSignal();
+  signal?.throwIfAborted();
   try {
-    await messengerLoadQueue.push(() => loadMessenger(page, url));
+    await messengerLoadQueue.push(() => { signal?.throwIfAborted(); return loadMessenger(page, url, signal); });
   } catch (error) {
     // Includes a browser-level hang that ignored Playwright's own timeouts.
     // A fresh queue generation lets the next case proceed even if close hangs.
@@ -247,10 +276,12 @@ const MESSENGER_LOAD_ATTEMPTS = 2;
 const MESSENGER_LOAD_WAIT_MS = 30_000;
 const MESSENGER_GOTO_TIMEOUT_MS = 15_000;
 
-async function loadMessenger(page: Page, url: string): Promise<void> {
+async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Promise<void> {
   // The saved account can render either English or Chinese. A deep link may
   // open a view without the chat list, so only Messenger home requires a feed.
   for (let attempt = 1; attempt <= MESSENGER_LOAD_ATTEMPTS; attempt++) {
+    signal?.throwIfAborted();
+    if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
     await page.goto(url, {
       waitUntil: 'domcontentloaded',
       timeout: MESSENGER_GOTO_TIMEOUT_MS,
@@ -264,7 +295,15 @@ async function loadMessenger(page: Page, url: string): Promise<void> {
         { timeout: MESSENGER_LOAD_WAIT_MS, polling: 1_000 },
       );
       return;
-    } catch {
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
+      // Playwright wraps page exceptions in Error, retaining their JS type in
+      // the message. A broken predicate must not masquerade as a loading timeout.
+      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      if (/\b(?:ReferenceError|TypeError|SyntaxError):/.test(message)) {
+        throw new Error(`Feishu Messenger readiness evaluation failed: ${message}`, { cause: error });
+      }
       console.warn(`[e2e] Feishu Messenger chat list not loaded (attempt ${attempt}/${MESSENGER_LOAD_ATTEMPTS}); reopening`);
     }
   }

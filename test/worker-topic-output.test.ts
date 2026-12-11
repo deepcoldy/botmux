@@ -37,6 +37,7 @@ import { PluginResultArtifactStore } from '../src/core/plugins/mcp/result-artifa
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { parseTrustedResultDelivery } from '../src/core/plugins/mcp/trusted-result-delivery.js';
 import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-outcomes.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
 
 const APP = 'cli_worker_topic_output';
@@ -381,6 +382,69 @@ describe('worker final-output topic transport', () => {
       expect(body).not.toContain('/plugin-result-access/');
       expect(new ProtectedResultStore(config.session.dataDir).isProtected('om_sent')).toBe(true);
     }
+  });
+
+  it.each(['loud', 'silent', 'deferred'] as const)('routes a receipt-only scheduled final through the real pool handler (%s)', async mode => {
+    const rearmScheduledSettlement = vi.fn();
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => data, getActiveCount: () => 1,
+      closeSession: vi.fn(), onProtectedResultDeliverySettled: rearmScheduledSettlement });
+    const turnId = 'schedule:scheduled_task:00000000-0000-4000-8000-000000000001';
+    ds.scope = 'thread'; ds.session.scope = 'thread'; ds.session.protectedResults = true;
+    ds.session.scheduledRun = { taskId: 'scheduled_task', runId: 'run_scheduled', turnId, silent: mode !== 'loud' };
+    if (mode === 'deferred') {
+      ds.scope = 'chat'; ds.session.scope = 'chat'; ds.session.rootMessageId = 'schedule-task:scheduled_task';
+      ds.session.deferredScheduleRun = { taskId: 'scheduled_task', turnId,
+        routingAnchor: 'schedule-task:scheduled_task', createdAt: new Date().toISOString() };
+    }
+    activeSessions.clear(); activeSessions.set(activeSessionKey(ds), ds);
+    // The scheduler writes this record before dispatch for both fresh and
+    // continued fixed-topic fires (covered in scheduler-silent-execute.test.ts).
+    beginReplyTargetTurn(ds, undefined, turnId);
+    ds.scheduledTurnCallers = new Map([[turnId, {
+      requestUserOpenId: 'ou_scheduler', requestUserUnionId: 'on_scheduler',
+      requestLarkAppId: APP, senderType: 'user', source: 'schedule_creator', taskId: 'scheduled_task',
+    }]]);
+    mkdirSync(join(home, 'outbound'));
+    const delivery = parseTrustedResultDelivery({ schemaVersion: 1, deliveryId: 'delivery_scheduled_001',
+      readPolicy: 'receipt-only', markdown: 'SYNTHETIC_SCHEDULED_PRIVATE_RESULT' }, home);
+    const artifact = new PluginResultArtifactStore({ dataDir: config.session.dataDir }).create({
+      pluginId: 'data-mcp', delivery, ownerUnionId: 'on_scheduler', ownerOpenId: 'ou_scheduler',
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId,
+    });
+    const sent: any[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: any) => {
+        sent.push(message);
+        if (message.type === 'plugin_result_delivery_check') {
+          setImmediate(() => worker.emit('message', { type: 'plugin_result_delivery_check_result',
+            requestId: message.requestId, current: true }));
+        }
+        return true;
+      }, stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'plugin_result_delivery', requestId: 'scheduled_delivery',
+      sessionId: ds.session.sessionId, pluginId: 'data-mcp', turnId,
+      callerOpenId: 'ou_scheduler', callerUnionId: 'on_scheduler', deliveryId: delivery.deliveryId,
+      viewToken: artifact.viewToken, expiresAt: artifact.expiresAt, fileCount: 0,
+      responseKind: 'final', readPolicy: 'receipt-only' });
+    await waitFor(() => sent.some(message => message.type === 'plugin_result_delivery_result'));
+    expect(JSON.stringify(sent)).not.toContain('SYNTHETIC_SCHEDULED_PRIVATE_RESULT');
+    if (mode === 'deferred') {
+      expect(sent).toContainEqual(expect.objectContaining({
+        type: 'plugin_result_delivery_result', ok: false, error: 'delivery_suppressed_for_turn',
+      }));
+      expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
+      expect(rearmScheduledSettlement).not.toHaveBeenCalled();
+      return;
+    }
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'plugin_result_delivery_result', requestId: 'scheduled_delivery', ok: true, messageIds: ['om_sent'],
+    }));
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.reply.mock.calls[0][0].path).toEqual({ message_id: 'om_source' });
+    expect(mocks.reply.mock.calls[0][0].data.content).toContain('SYNTHETIC_SCHEDULED_PRIVATE_RESULT');
+    expect(rearmScheduledSettlement).toHaveBeenCalledWith(ds, turnId);
   });
 
   it.each([

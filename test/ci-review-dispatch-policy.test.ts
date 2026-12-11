@@ -28,7 +28,6 @@ import {
   normalizeRepoPath,
   parseCiCommand,
   parseLoginList,
-  parseTrustedForkAuthors,
   resolveMaintainerAllowlist,
   runDispatchGate,
   runReportStatuses,
@@ -95,10 +94,10 @@ function makePr(overrides: Record<string, unknown> = {}) {
     number: 4242,
     state: 'open',
     changed_files: 2,
-    user: { login: 'trusted-fork-dev' },
+    user: { login: 'external-dev' },
     head: {
       sha: HEAD_SHA,
-      repo: { full_name: 'trusted-fork-dev/botmux' },
+      repo: { full_name: 'external-dev/botmux' },
     },
     base: {
       sha: BASE_SHA,
@@ -199,8 +198,6 @@ describe('Gate 1 — /ci command parsing and maintainer allowlist', () => {
     expect(resolveMaintainerAllowlist('   ,  ', REPO)).toEqual(['deepcoldy']);
     expect(resolveMaintainerAllowlist('*, invalid/user', REPO)).toEqual(['deepcoldy']);
     expect(resolveMaintainerAllowlist('DeepColdy, Review-Bot', REPO)).toEqual(['deepcoldy', 'review-bot']);
-    expect(parseTrustedForkAuthors('')).toEqual([]);
-    expect(parseTrustedForkAuthors('  , \n ')).toEqual([]);
   });
 
   it('exits silently for non-PR issue comments, non-command comments, and non-maintainers', () => {
@@ -219,7 +216,7 @@ describe('Gate 1 — /ci command parsing and maintainer allowlist', () => {
     })).toMatchObject({ proceed: false, action: 'ignore', reason: 'no-command', shouldComment: false });
 
     // Non-maintainer sending valid OR malformed /ci MUST exit silently with zero comment.
-    for (const body of [`/ci ${HEAD_SHA}`, '/ci badsha']) {
+    for (const body of [`/ci ${HEAD_SHA}`, `/ci ${HEAD_SHA} --runner=self-hosted`, '/ci badsha']) {
       expect(evaluatePreApiGate({
         isPullRequest: true,
         commentBody: body,
@@ -256,7 +253,6 @@ describe('Gate 2 — zero-TOCTOU exact SHA and base ancestry verification', () =
       commentAuthor: 'deepcoldy',
       repository: REPO,
       selfHostedEnabledRaw: 'true',
-      trustedForkAuthorsRaw: 'trusted-fork-dev',
       baseAncestry: { ok: true, status: 'ahead' },
       compareDiff: makeCleanCompare(),
     };
@@ -275,7 +271,7 @@ describe('Gate 2 — zero-TOCTOU exact SHA and base ancestry verification', () =
 
     const mismatch = evaluateDispatchGates({
       ...baseInput,
-      pr: makePr({ head: { sha: OTHER_SHA, repo: { full_name: 'trusted-fork-dev/botmux' } } }),
+      pr: makePr({ head: { sha: OTHER_SHA, repo: { full_name: 'external-dev/botmux' } } }),
     });
     expect(mismatch).toMatchObject({
       approved: false,
@@ -377,7 +373,7 @@ describe('Gate 3 — sensitive path hard interception', () => {
   });
 });
 
-describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
+describe('Gate 4 — explicit self-hosted authorization & anti-escalation', () => {
   const baseArgs = {
     isPullRequest: true,
     commentAuthor: 'deepcoldy',
@@ -385,7 +381,6 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     defaultBranch: 'master',
     maintainersRaw: '',
     selfHostedEnabledRaw: 'true',
-    trustedForkAuthorsRaw: 'Trusted-Fork-Dev, partner-dev',
     baseAncestry: { ok: true, status: 'identical' },
     compareDiff: makeCleanCompare(),
   };
@@ -410,26 +405,52 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     });
   });
 
-  it('routes trusted external fork authors with clean diffs to self-hosted (case-insensitive)', () => {
+  it('defaults external forks without --runner to hosted and ignores legacy author-list fields', () => {
     const decision = evaluateDispatchGates({
       ...baseArgs,
       commentBody: `/ci ${HEAD_SHA}`,
-      pr: makePr({ user: { login: 'trusted-fork-dev' } }),
+      pr: makePr({ user: { login: 'new-contributor' } }),
+      // Extra fields from older callers are harmless and confer no authority.
+      trustedForkAuthorsRaw: 'new-contributor',
+    });
+    expect(decision).toMatchObject({
+      approved: true,
+      isSameRepo: false,
+      useSelfHosted: false,
+      routingReason: 'external-fork-default-hosted',
+    });
+  });
+
+  it('routes a clean external fork to self-hosted only with explicit exact-SHA authorization', () => {
+    const decision = evaluateDispatchGates({
+      ...baseArgs,
+      commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
+      pr: makePr({ user: { login: 'new-contributor' } }),
     });
     expect(decision).toMatchObject({
       approved: true,
       isSameRepo: false,
       useSelfHosted: true,
-      routingReason: 'trusted-fork-author',
+      routingReason: 'explicit-self-hosted-external-fork',
     });
+
+    const receipt = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: decision.useSelfHosted,
+      routingReason: decision.routingReason,
+      runUrl: 'https://example.invalid/run/1',
+    });
+    expect(receipt).toContain('maintainer explicitly selected self-hosted');
+    expect(receipt).toContain('--runner=self-hosted');
   });
 
-  it('hard-blocks trusted external fork PRs touching any sensitive file to ubuntu-latest even with --runner=self-hosted', () => {
-    for (const cmd of [`/ci ${HEAD_SHA}`, `/ci ${HEAD_SHA} --runner=self-hosted`]) {
+  it('hard-blocks external fork PRs touching any sensitive file to ubuntu-latest even with --runner=self-hosted', () => {
+    for (const cmd of [`/ci ${HEAD_SHA} --runner=self-hosted`, `/ci ${HEAD_SHA}`]) {
       const decision = evaluateDispatchGates({
         ...baseArgs,
         commentBody: cmd,
-        pr: makePr({ user: { login: 'trusted-fork-dev' } }),
+        pr: makePr({ user: { login: 'external-dev' } }),
         compareDiff: makeCleanCompare(['src/cli.ts', 'scripts/run-bun-tests.mjs']),
       });
       expect(decision).toMatchObject({
@@ -446,7 +467,7 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     const truncated = evaluateDispatchGates({
       ...baseArgs,
       commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
-      pr: makePr({ user: { login: 'trusted-fork-dev' }, changed_files: GITHUB_COMPARE_FILE_CAP }),
+      pr: makePr({ user: { login: 'external-dev' }, changed_files: GITHUB_COMPARE_FILE_CAP }),
       compareDiff: { ok: true, files: manyFiles, totalFiles: manyFiles.length, truncated: false },
     });
     expect(truncated).toMatchObject({
@@ -458,7 +479,7 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     const apiError = evaluateDispatchGates({
       ...baseArgs,
       commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
-      pr: makePr({ user: { login: 'trusted-fork-dev' } }),
+      pr: makePr({ user: { login: 'external-dev' } }),
       compareDiff: { ok: false, error: 'HTTP 500' },
     });
     expect(apiError).toMatchObject({
@@ -471,7 +492,7 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     const emptyMismatch = evaluateDispatchGates({
       ...baseArgs,
       commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
-      pr: makePr({ user: { login: 'trusted-fork-dev' }, changed_files: 3 }),
+      pr: makePr({ user: { login: 'external-dev' }, changed_files: 3 }),
       compareDiff: { ok: true, files: [], totalFiles: 0, truncated: false },
     });
     expect(emptyMismatch).toMatchObject({
@@ -485,7 +506,7 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     const truncated = evaluateDispatchGates({
       ...baseArgs,
       commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
-      pr: makePr({ user: { login: 'trusted-fork-dev' } }),
+      pr: makePr({ user: { login: 'external-dev' } }),
       compareDiff: { ok: true, files: [{ filename: 'src/cli.ts' }], totalFiles: 1, truncated: true },
     });
     expect(truncated).toMatchObject({
@@ -495,28 +516,25 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     });
   });
 
-  it('routes untrusted external fork authors and missing head.repo PRs to ubuntu-latest even with --runner=self-hosted', () => {
-    for (const pr of [
-      makePr({ user: { login: 'stranger-dev' }, head: { sha: HEAD_SHA, repo: { full_name: 'stranger-dev/botmux' } } }),
-      makePr({ user: { login: 'deepcoldy' }, head: { sha: HEAD_SHA, repo: null } }),
-    ]) {
-      const decision = evaluateDispatchGates({
-        ...baseArgs,
-        commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
-        pr,
-      });
-      expect(decision).toMatchObject({
-        approved: true,
-        useSelfHosted: false,
-        routingReason: 'untrusted-fork-author',
-      });
-    }
+  it('fails closed for a missing head.repo when the external diff is unverified, even with --runner=self-hosted', () => {
+    const decision = evaluateDispatchGates({
+      ...baseArgs,
+      commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
+      pr: makePr({ user: { login: 'deepcoldy' }, head: { sha: HEAD_SHA, repo: null } }),
+      compareDiff: null,
+    });
+    expect(decision).toMatchObject({
+      approved: true,
+      isSameRepo: false,
+      useSelfHosted: false,
+      routingReason: 'external-fork-diff-unverified',
+    });
   });
 
-  it('honors --runner=hosted downgrade for both same-repo and trusted fork PRs', () => {
+  it('honors --runner=hosted downgrade for both same-repo and external fork PRs', () => {
     for (const pr of [
       makePr({ user: { login: 'deepcoldy' }, head: { sha: HEAD_SHA, repo: { full_name: REPO } } }),
-      makePr({ user: { login: 'trusted-fork-dev' } }),
+      makePr({ user: { login: 'external-dev' } }),
     ]) {
       const decision = evaluateDispatchGates({
         ...baseArgs,
@@ -531,19 +549,25 @@ describe('Gate 4 — tiered self-hosted pool routing & anti-escalation', () => {
     }
   });
 
-  it('falls back to ubuntu-latest whenever SELF_HOSTED_TEST_RUNNERS kill-switch is not "true"', () => {
+  it('falls back to ubuntu-latest whenever SELF_HOSTED_TEST_RUNNERS kill-switch is not "true", including explicit external forks', () => {
+    const pullRequests = [
+      makePr({ user: { login: 'new-contributor' } }),
+      makePr({ user: { login: 'deepcoldy' }, head: { sha: HEAD_SHA, repo: { full_name: REPO } } }),
+    ];
     for (const killSwitch of ['', 'false', '0', '1', 'yes']) {
-      const decision = evaluateDispatchGates({
-        ...baseArgs,
-        selfHostedEnabledRaw: killSwitch,
-        commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
-        pr: makePr({ user: { login: 'deepcoldy' }, head: { sha: HEAD_SHA, repo: { full_name: REPO } } }),
-      });
-      expect(decision).toMatchObject({
-        approved: true,
-        useSelfHosted: false,
-        routingReason: 'kill-switch-disabled',
-      });
+      for (const pr of pullRequests) {
+        const decision = evaluateDispatchGates({
+          ...baseArgs,
+          selfHostedEnabledRaw: killSwitch,
+          commentBody: `/ci ${HEAD_SHA} --runner=self-hosted`,
+          pr,
+        });
+        expect(decision).toMatchObject({
+          approved: true,
+          useSelfHosted: false,
+          routingReason: 'kill-switch-disabled',
+        });
+      }
     }
   });
 });
@@ -593,7 +617,7 @@ describe('Dispatch generation ordering and freshness', () => {
 });
 
 describe('End-to-end GitHub API gate & Commit Status writeback', () => {
-  it('makes zero API requests when a non-maintainer comments /ci', async () => {
+  it('makes zero API requests when a non-maintainer comments /ci with --runner=self-hosted', async () => {
     let calls = 0;
     const outputs: Record<string, string> = {};
     const res = await runDispatchGate({
@@ -605,7 +629,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
       },
       eventPayload: {
         issue: { number: 4242, pull_request: { url: 'https://api.github.com/repos/deepcoldy/botmux/pulls/4242' } },
-        comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'untrusted-commenter' } },
+        comment: { body: `/ci ${HEAD_SHA} --runner=self-hosted`, user: { login: 'untrusted-commenter' } },
       },
       withLockImpl: immediateLock,
       fetchImpl: async () => {
@@ -623,6 +647,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
   it('writes pending build/test/bun-test statuses and receipt comment on approved dispatch', async () => {
     const requests: Array<{ method: string; url: string; body: unknown }> = [];
     const outputs: Record<string, string> = {};
+    const logs: string[] = [];
     const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method ?? 'GET';
       const parsedBody = init?.body ? JSON.parse(init.body) : null;
@@ -651,17 +676,16 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         GITHUB_RUN_ID: '987654',
         DEFAULT_BRANCH: 'master',
         SELF_HOSTED_TEST_RUNNERS: 'true',
-        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
       },
       eventPayload: {
         issue: { number: 4242, pull_request: {} },
-        comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
+        comment: { body: `/ci ${HEAD_SHA} --runner=self-hosted`, user: { login: 'deepcoldy' } },
       },
       withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       writeOutput: (entries) => Object.assign(outputs, entries),
-      log: () => {},
+      log: (msg) => logs.push(msg),
     });
 
     expect(res.approved).toBe(true);
@@ -672,7 +696,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
       base_ref: 'master',
       head_sha: HEAD_SHA,
       use_self_hosted: 'true',
-      routing_reason: 'trusted-fork-author',
+      routing_reason: 'explicit-self-hosted-external-fork',
       dispatch_generation: '987654.1',
     });
 
@@ -690,7 +714,12 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     const commentBody = (commentPost!.body as { body: string }).body;
     expect(commentBody).toContain(HEAD_SHA);
     expect(commentBody).toContain('self-hosted');
+    expect(commentBody).toContain('maintainer explicitly selected self-hosted');
+    expect(commentBody).toContain('--runner=self-hosted');
     expect(commentBody).toContain('https://github.com/deepcoldy/botmux/actions/runs/987654');
+    expect(logs.some((line) => line.includes('Maintainer explicitly selected self-hosted')
+      && line.includes(HEAD_SHA)
+      && line.includes('--runner=self-hosted'))).toBe(true);
   });
 
   it('publishes dispatch outputs and tries every pending context after a partial Status API outage', async () => {
@@ -728,7 +757,6 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         GITHUB_RUN_ID: '987654',
         GITHUB_RUN_ATTEMPT: '1',
         SELF_HOSTED_TEST_RUNNERS: 'true',
-        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
       },
       eventPayload: {
         issue: { number: 4242, pull_request: {} },
@@ -783,7 +811,6 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         GITHUB_RUN_ID: '987654',
         GITHUB_RUN_ATTEMPT: '1',
         SELF_HOSTED_TEST_RUNNERS: 'true',
-        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
       },
       eventPayload: {
         issue: { number: 4242, pull_request: {} },
@@ -814,7 +841,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify(makePr({ head: { sha: OTHER_SHA, repo: { full_name: 'trusted-fork-dev/botmux' } } })),
+          text: async () => JSON.stringify(makePr({ head: { sha: OTHER_SHA, repo: { full_name: 'external-dev/botmux' } } })),
         };
       }
       return { ok: true, status: 201, text: async () => '{}' };
@@ -878,7 +905,6 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         GITHUB_RUN_ID: '987655',
         DEFAULT_BRANCH: 'master',
         SELF_HOSTED_TEST_RUNNERS: 'true',
-        SELF_HOSTED_TRUSTED_FORK_AUTHORS: 'trusted-fork-dev',
       },
       eventPayload: {
         issue: { number: 4242, pull_request: {} },
@@ -1733,14 +1759,12 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     }
   });
 
-  it('keeps new scripts and workflows free of hardcoded corporate domains or external fork lists', () => {
+  it('keeps new scripts and workflows free of hardcoded corporate domains', () => {
     const corporateHostRe = /\b(?:[a-z0-9-]+\.)+(?:bytedance\.net|byted\.org)\b/i;
     for (const filePath of [POLICY_SCRIPT_PATH, MERGE_SCRIPT_PATH, DISPATCH_YML_PATH, SELF_FILE_PATH]) {
       const content = readFileSync(filePath, 'utf8');
       expect(content, filePath).not.toMatch(corporateHostRe);
     }
-    // Policy module reads trusted fork authors exclusively from env/vars — zero hardcoded entries.
-    expect(parseTrustedForkAuthors(undefined)).toEqual([]);
     expect(SELF_HOSTED_LABELS).toEqual(['self-hosted', 'Linux', 'X64', 'botmux-ci']);
   });
 });

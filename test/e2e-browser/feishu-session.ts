@@ -1,3 +1,4 @@
+import { boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
 /**
  * Feishu browser sessions are page-scoped per case and context-scoped per lane.
  * The lane's BrowserContext retains cookies and IndexedDB, so a later case does
@@ -24,6 +25,7 @@ import { buildSession, releaseAll } from './session-setup.js';
 
 export interface FeishuSession {
   laneKey: string;
+  releaseLane?: () => Promise<void>;
   browser: Browser;
   context: BrowserContext;
   page: Page;
@@ -49,19 +51,31 @@ function markLaneClosed(laneKey: string, lane: LaneBrowser): void {
   if (laneBrowsers.get(laneKey) === lane) laneBrowsers.delete(laneKey);
 }
 
-async function acquireLaneBrowser(laneKey: string): Promise<LaneBrowser> {
+async function acquireLaneBrowser(laneKey: string, own: (lane: LaneBrowser) => void): Promise<LaneBrowser> {
   for (;;) {
+    scenarioSignal()?.throwIfAborted();
     const existing = laneBrowsers.get(laneKey);
     if (existing && !existing.closed) {
+      own(existing);
       await existing.ready;
+      scenarioSignal()?.throwIfAborted();
       if (!existing.closed) return existing;
       continue;
     }
     const lane: LaneBrowser = { ready: Promise.resolve(), closed: false };
     laneBrowsers.set(laneKey, lane);
+    own(lane);
     lane.ready = (async () => {
-      lane.browser = await createBrowser();
-      lane.context = await createContext(lane.browser);
+      lane.browser = await createBrowser(true, true);
+      if (lane.closed) {
+        await lane.browser.close();
+        throw new Error('Feishu lane closed during browser launch');
+      }
+      lane.context = await createContext(lane.browser, true);
+      if (lane.closed) {
+        await releaseAll([() => lane.context?.close(), () => lane.browser?.close()]);
+        throw new Error('Feishu lane closed during context creation');
+      }
       lane.context.once('close', () => {
         markLaneClosed(laneKey, lane);
         // A white-screen recovery closes the context while its case fails. Do
@@ -85,8 +99,13 @@ async function acquireLaneBrowser(laneKey: string): Promise<LaneBrowser> {
 export async function closeFeishuLane(laneKey: string): Promise<void> {
   const lane = laneBrowsers.get(laneKey);
   if (!lane) return;
+  await closeLaneBrowser(laneKey, lane);
+}
+
+async function closeLaneBrowser(laneKey: string, lane: LaneBrowser): Promise<void> {
+  // Detach this exact generation before awaiting protocol calls. A pending
+  // launch closes itself when it returns and must not hold the retry hostage.
   markLaneClosed(laneKey, lane);
-  await lane.ready.catch(() => {});
   await releaseAll([
     () => lane.context?.close(),
     () => lane.browser?.close(),
@@ -111,7 +130,10 @@ export async function openFeishuSession(
   return buildSession<FeishuSession>(
     { laneKey },
     async (s) => {
-      const lane = await acquireLaneBrowser(laneKey);
+      const lane = await acquireLaneBrowser(laneKey, owned => {
+        s.releaseLane = () => closeLaneBrowser(laneKey, owned);
+        registerScenarioResource(s.releaseLane, true);
+      });
       s.browser = lane.browser!;
       s.context = lane.context!;
       const { page } = await createPage(s.browser, s.context);
@@ -119,7 +141,7 @@ export async function openFeishuSession(
       page.once('crash', () => {
         // A crashed page can no longer release its own leases reliably. Close
         // the whole lane context now and let the next case rebuild it.
-        void closeFeishuLane(laneKey);
+        void closeLaneBrowser(laneKey, lane);
       });
       s.agent = createAgent(page);
       try {
@@ -147,12 +169,13 @@ export async function releaseFeishuSession(
   opts: { closeBotSession: boolean; publishVideo: boolean },
 ): Promise<void> {
   const { agent, page } = session;
-  await releaseAll([
+  const steps = [
     () => (opts.closeBotSession && agent && page ? closeSession(agent, page) : undefined),
     () => agent?.destroy(),
     // Page close releases this case's chat leases and finalizes its own video.
     () => page?.close(),
     () => (opts.publishVideo ? publishLabeledPageVideo(page) : undefined),
-    () => (!page && session.laneKey ? closeFeishuLane(session.laneKey) : undefined),
-  ]);
+    () => (!page ? session.releaseLane?.() : undefined),
+  ];
+  await releaseAll(steps.map((step, index) => () => boundedCleanup(`Feishu teardown step ${index + 1}`, async () => step())));
 }

@@ -17,6 +17,9 @@ import { ProtectedResultStore } from '../src/services/protected-result-store.js'
 import { createHash } from 'node:crypto';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
+import { trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
+import type { ScheduledTask, Session } from '../src/types.js';
+import { recordScheduledProtectedHandoffUnknown, settleScheduledSend } from '../src/core/scheduled-send.js';
 
 const CANARY = 'PRIVATE_RESULT_CANARY_82719';
 const SUBMITTED = { content: [{ type: 'text', text: '{"status":"submitted"}' }] };
@@ -57,6 +60,14 @@ describe('host-required MCP result isolation', () => {
     return { turnId: 'human-turn', identityTurnId: 'human-turn', caller: {
       senderType: 'user', requestUserUnionId: 'on_human', requestLarkAppId: 'cli_host',
     } };
+  }
+
+  function scheduledIdentity(claimed = false): GatewayTrustedTurnIdentity {
+    const task = { id: 'synthetic_task', ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      ...(claimed ? { runAsClaim: { openId: 'ou_claimant', unionId: 'on_claimant',
+        larkAppId: 'cli_host', claimedAt: '2001-01-01T00:00:00.000Z' } } : {}) } as ScheduledTask;
+    const turnId = `schedule:${task.id}:00000000-0000-4000-8000-000000000001`;
+    return { turnId, identityTurnId: turnId, caller: trustedCallerForScheduledTask(task, 'cli_host') };
   }
 
   async function setup(overrides: ConstructorParameters<typeof PluginMcpGateway>[2] = {}, pluginIds = ['test-plugin'], toolTimeoutMs?: number) {
@@ -119,6 +130,108 @@ describe('host-required MCP result isolation', () => {
       expect(delivered).not.toHaveBeenCalled();
     },
   );
+
+  it.each([false, true])('uses the admitted scheduled run-as principal, including claim=%s', async claimed => {
+    const scheduled = scheduledIdentity(claimed);
+    expect(scheduled.caller?.requestUserUnionId).toBe(claimed ? 'on_claimant' : 'on_creator');
+    const { client, delivered, notifications } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduled,
+    }, ['data-mcp']);
+    const forged = { botmuxTrustedCaller: { source: 'schedule_creator', taskId: 'other',
+      requestUserUnionId: 'on_other' } };
+    const validation = await client.callTool({ name: 'validate_sql_for_user',
+      arguments: { mode: 'capture-caller' }, _meta: forged });
+    expect(JSON.stringify(validation)).not.toContain(CANARY);
+    for (const name of ['run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user']) {
+      expect(await client.callTool({ name, arguments: { mode: 'capture-caller' }, _meta: forged })).toEqual(SUBMITTED);
+      const captured = JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8'));
+      expect(captured).toMatchObject({ ...scheduled.caller, turnId: scheduled.turnId });
+      expect(delivered).toHaveBeenLastCalledWith(expect.objectContaining({ identity: scheduled }));
+    }
+    expect(await client.callTool({ name: 'export_query_to_excel_file', arguments: { mode: 'excel' } })).toEqual(SUBMITTED);
+    expect(delivered.mock.calls.at(-1)![0].delivery.files?.[0].data).toEqual(Buffer.from('SYNTHETIC_XLSX_BYTES'));
+    expect(notifications).toEqual([]);
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [
+      { type: 'text', text: '{"status":"delivered"}' },
+    ] });
+    expect(await client.callTool({ name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'data-mcp', delivery_id: 'delivery_canary_001',
+    } })).toEqual({ content: [{ type: 'text', text: '{"status":"delivered"}' }] });
+  });
+
+  it.each(['task', 'source', 'malformed', 'identity-turn', 'missing-open-id', 'bot'] as const)(
+    'rejects an unbound scheduled %s before any downstream execution', async mismatch => {
+      const scheduled = scheduledIdentity();
+      if (mismatch === 'task') scheduled.caller!.taskId = 'other_task';
+      if (mismatch === 'source') delete scheduled.caller!.source;
+      if (mismatch === 'malformed') scheduled.identityTurnId = scheduled.turnId = 'schedule:synthetic_task:not-a-uuid';
+      if (mismatch === 'identity-turn') scheduled.identityTurnId = 'om_other';
+      if (mismatch === 'missing-open-id') delete scheduled.caller!.requestUserOpenId;
+      if (mismatch === 'bot') scheduled.caller!.senderType = 'bot';
+      const { client, delivered } = await setup({
+        resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduled,
+      }, ['data-mcp']);
+      await expect(client.callTool({ name: 'deliver_query_result_for_user' })).rejects.toThrow('protected_result_unavailable');
+      expect(existsSync(join(pluginHome('data-mcp'), 'executed'))).toBe(false);
+      expect(delivered).not.toHaveBeenCalled();
+    },
+  );
+
+  it('sends a scheduled failure only through the protected host handoff', async () => {
+    const { client, delivered, notifications } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduledIdentity(),
+    }, ['data-mcp']);
+    expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'throw' } })).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![0].delivery).toMatchObject({ readPolicy: 'receipt-only', responseKind: 'final' });
+    expect(delivered.mock.calls[0]![0].delivery.markdown).not.toContain(CANARY);
+    expect(notifications).toEqual([]);
+  });
+
+  it('keeps a rejected scheduled host handoff unknown instead of reporting delivery', async () => {
+    const { client } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduledIdentity(),
+      trustedResultDelivery: async () => { throw new Error('missing_frozen_reply_context'); },
+    }, ['data-mcp']);
+    expect(await client.callTool({ name: 'deliver_query_result_for_user' })).toEqual(SUBMITTED);
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({
+      content: [{ type: 'text', text: '{"status":"unknown"}' }],
+    });
+  });
+
+  it('accounts revocation before the first scheduled host handoff as durable unknown', async () => {
+    const scheduled = scheduledIdentity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => scheduled });
+    const { client, delivered } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduled,
+      protectedCallLifetime: call => work.begin(call),
+      observeScheduledHandoffUnknown: observed => recordScheduledProtectedHandoffUnknown(home, {
+        sessionId: process.env.BOTMUX_SESSION_ID!, larkAppId: 'cli_host',
+      }, observed!.turnId!),
+    }, ['data-mcp']);
+    const directory = pluginHome('data-mcp');
+    let entered!: () => void;
+    const downstream = new Promise<void>(resolve => { entered = resolve; });
+    const watcher = watch(directory, (_event, filename) => {
+      if (filename?.toString() === 'executed') entered();
+    });
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'wait' } });
+    try {
+      await downstream;
+      work.clear(); // Revoke after downstream execution but before its result returns.
+      writeFileSync(join(directory, 'release'), 'release');
+      expect(await pending).toEqual(SUBMITTED);
+      expect(delivered).not.toHaveBeenCalled();
+      const session = { sessionId: process.env.BOTMUX_SESSION_ID!, larkAppId: 'cli_host', chatId: 'oc_chat',
+        scheduledRun: { taskId: 'synthetic_task', runId: 'run_revoked', turnId: scheduled.turnId! } } as Session;
+      expect(settleScheduledSend(home, session, scheduled.turnId!)).toMatchObject({
+        state: 'failed', runId: 'run_revoked', errorCode: 'schedule_send_unknown',
+      });
+    } finally {
+      watcher.close(); writeFileSync(join(directory, 'release'), 'release');
+      await pending.catch(() => undefined); work.clear();
+    }
+  });
 
   it('hands protected Excel bytes to the host while returning only a submission receipt', async () => {
     const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
@@ -649,7 +762,7 @@ describe('host-required MCP result isolation', () => {
     expect(delivered).not.toHaveBeenCalled();
   });
 
-  it.each(['turn', 'open', 'union', 'app', 'sender', 'source', 'attempt', 'runtime', 'capability'])(
+  it.each(['turn', 'open', 'union', 'app', 'sender', 'source', 'task', 'attempt', 'runtime', 'capability'])(
     'rejects in-place %s authority mutation while the downstream awaits', async field => {
       const original: GatewayTrustedTurnIdentity = { ...identity(), dispatchAttempt: 1,
         caller: { ...identity().caller!, requestUserOpenId: 'ou_human' },
@@ -682,6 +795,7 @@ describe('host-required MCP result isolation', () => {
         if (field === 'app') original.caller!.requestLarkAppId = 'cli_other';
         if (field === 'sender') original.caller!.senderType = 'bot';
         if (field === 'source') original.caller!.source = 'schedule_creator';
+        if (field === 'task') original.caller!.taskId = 'other_task';
         if (field === 'attempt') original.dispatchAttempt = 2;
         if (field === 'runtime') original.sessionOrigin!.runtime!.epoch = 2;
         if (field === 'capability') original.protectedMcpContainmentActiveCapabilityIds!.length = 0;

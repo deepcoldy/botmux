@@ -356,6 +356,7 @@ import {
   automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
+import { recordScheduledProtectedHandoffUnknown } from './core/scheduled-send.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs, type ArgvSubmissionProbeState } from './core/argv-first-turn-gate.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
@@ -3228,6 +3229,22 @@ async function resolveMcpLinkRefsThroughHost(input: {
   }
 }
 
+function observeScheduledProtectedHandoffUnknown(
+  identity: GatewayTrustedTurnIdentity | undefined,
+  responseKind?: 'final' | 'auxiliary',
+): void {
+  const cfg = lastInitConfig;
+  if (!cfg || !identity?.turnId || identity.caller?.source !== 'schedule_creator'
+    || (responseKind ?? 'final') !== 'final') return;
+  try {
+    recordScheduledProtectedHandoffUnknown(config.session.dataDir, {
+      sessionId, larkAppId: cfg.larkAppId,
+    }, identity.turnId);
+  } catch (error) {
+    log(`[plugin-result] scheduled handoff failure observation failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = async (input) => {
   const { identity, delivery } = input;
   const sessionOrigin = identity.sessionOrigin ?? workerSessionEventScope?.origin(identity.turnId, identity.dispatchAttempt);
@@ -3235,6 +3252,8 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
   if (!cfg || !identity.turnId || !identity.caller?.requestUserUnionId) {
     throw new Error('plugin_result_delivery_missing_identity');
   }
+  const observeScheduledHandoffUnknown = (): void =>
+    observeScheduledProtectedHandoffUnknown(identity, delivery.responseKind);
   const artifactStore = new PluginResultArtifactStore();
   let artifact!: ReturnType<PluginResultArtifactStore['create']>;
   const resolvedDelivery = await resolveTrustedResultDeliveryLinkRefs({
@@ -3261,6 +3280,9 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
           : {}),
       });
     },
+  }).catch(error => {
+    observeScheduledHandoffUnknown();
+    throw error;
   });
   const requestId = randomUUID();
   let resolveResponse!: (value: { messageIds: string[] }) => void;
@@ -3300,6 +3322,7 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
       },
     }, scopedPayload);
   } catch (error) {
+    observeScheduledHandoffUnknown();
     pendingPluginResultDeliveries.delete(requestId);
     artifactStore.revoke(artifact.artifactId);
     rejectResponse(error instanceof Error ? error : new Error(String(error)));
@@ -3309,6 +3332,9 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
   }
   const response = await awaitTrustedResultDeliveryAck(responsePromise, {
     revoke: () => artifactStore.revoke(artifact.artifactId),
+  }).catch(error => {
+    observeScheduledHandoffUnknown();
+    throw error;
   }).finally(() => {
     pendingPluginResultDeliveries.delete(requestId);
   });
@@ -3773,8 +3799,16 @@ function beginProtectedMcpCallLifetime(call: ProtectedMcpCallLifetime) {
   return protectedMcpTurnLifetime.begin({ ...call, authorityCurrent: () => {
     if (lastInitConfig !== cfg || cliSpawnGeneration !== generation || closeRequested
       || cliRestartInProgress || workerSessionEventScope !== scope) return false;
+    const currentIdentity = currentGatewayTrustedTurnIdentity();
+    // A protected call deliberately survives a later foreground progress turn
+    // on the same runtime. Within its own turn/attempt, however, no caller or
+    // task-binding mutation may reuse the lease (the runtime-only check would
+    // otherwise hide the scheduled taskId from resultAuthorityScope).
+    if (currentIdentity.turnId === call.identity.turnId
+      && currentIdentity.dispatchAttempt === call.identity.dispatchAttempt
+      && resultAuthorityScope(currentIdentity) !== resultAuthorityScope(call.identity)) return false;
     const current = scope?.currentBinding();
-    if (!origin || !current) return resultAuthorityScope(currentGatewayTrustedTurnIdentity()) === resultAuthorityScope(call.identity);
+    if (!origin || !current) return resultAuthorityScope(currentIdentity) === resultAuthorityScope(call.identity);
     return origin.runtime && current.runtime
       ? origin.runtime.runtimeId === current.runtime.runtimeId && origin.runtime.epoch === current.runtime.epoch
       : origin.bindingId === current.bindingId;
@@ -3828,6 +3862,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
       },
     } } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
+    observeScheduledHandoffUnknown: identity => observeScheduledProtectedHandoffUnknown(identity),
     protectedCallLifetime: beginProtectedMcpCallLifetime,
     ...(lastInitConfig?.protectedResults === true ? {
       resultEgressPolicy: protectedResultEgressPolicy(true, lastInitConfig.protectedResultTools),
