@@ -32,6 +32,31 @@ function fixture(options: ConstructorParameters<typeof ProtectedResultStore>[1] 
 afterEach(() => { vi.useRealTimers(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe('protected plugin result delivery', () => {
+  it('persists admitted scheduled sources through replay, restart and a later human follow-up', async () => {
+    const f = fixture();
+    const scheduled = { ...context, turnId: 'schedule:abc01234:11111111-1111-4111-8111-111111111111' };
+    const input = { ...f.input, context: scheduled };
+    expect((await deliverProtectedResult(input)).messageIds).toEqual(['om_primary', 'om_attachment']);
+    const restarted = new ProtectedResultStore(f.root);
+    expect(restarted.status(scheduled, input.deliveryId).status).toBe('delivered');
+    const later = { ...scheduled, turnId: 'om_later_human' };
+    expect((await deliverProtectedResult({ ...input, store: restarted, context: later })).messageIds).toEqual(['om_primary', 'om_attachment']);
+    expect(f.input.send).toHaveBeenCalledTimes(2);
+    expect(new ProtectedResultStore(f.root).completedFinal(context.appId, context.sessionId, later.turnId)).toEqual(['om_primary', 'om_attachment']);
+    expect(restarted.status({ ...scheduled, ownerUnionId: 'on_other' }, input.deliveryId).status).toBe('not_found');
+    expect(restarted.redactMessage(raw()).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+  });
+  it.each(['schedule:abc01234:', 'schedule:abc01234:forged', 'schedule::11111111-1111-4111-8111-111111111111'])('rejects malformed scheduled source %s before sending', async turnId => {
+    const f = fixture();
+    await expect(deliverProtectedResult({ ...f.input, context: { ...context, turnId } })).rejects.toThrow(/invalid_context/);
+    expect(f.input.send).not.toHaveBeenCalled();
+  });
+  it('keeps provider message and topic ids restricted to message ids', async () => {
+    const f = fixture(), turnId = 'schedule:abc01234:11111111-1111-4111-8111-111111111111';
+    expect(() => f.store.begin({ ...context, turnId, rootMessageId: turnId }, 'scheduled', 'a'.repeat(64))).toThrow(/invalid_context/);
+    f.store.begin({ ...context, turnId }, 'scheduled', 'a'.repeat(64));
+    expect(() => f.store.update({ ...context, turnId }, 'scheduled', { message: { messageId: turnId, kind: 'primary' } })).toThrow(/invalid_message/);
+  });
   it('only advertises result delivery for an oncall managed local session without requiring credential withholding', () => {
     const input = { enabled: true, managedBinding: true, sandboxMode: 'oncall', platform: 'linux' as const };
     expect(protectedResultProfileAvailable(input)).toBe(true);

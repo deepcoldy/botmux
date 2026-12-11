@@ -3,6 +3,7 @@ import type { Session } from '../types.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
@@ -234,6 +235,17 @@ export function settleScheduledSend(
     // accounted as unknown — never silently dropped. A later receipt reconciles it.
     if (receipt?.publication || receipt?.nonIdempotentSequence?.inFlightStep !== undefined) {
       return unknown('scheduled final delivery ended with an unconfirmed provider publication');
+    }
+    // Protected host delivery has its own receipt store and deliberately writes
+    // neither the ordinary final ledger nor a ScheduleSendAttempt sidecar. Only
+    // observe it after every ordinary outcome is absent; accounting must never
+    // replay an uncertain protected delivery. Object-only deliveries have no
+    // primary message receipt and retain the existing silent settlement.
+    const protectedResults = new ProtectedResultStore(dataDir);
+    const protectedFinal = protectedResults.finalDeliveryStatus(key.larkAppId, key.sessionId, turnId);
+    if (protectedFinal.completed?.length) return { state: 'delivered', messageId: protectedFinal.completed[0] };
+    if (protectedFinal.uncertain) {
+      return unknown('scheduled protected result delivery remains uncertain');
     }
     return { state: 'silent' };
   };
