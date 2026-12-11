@@ -24,12 +24,14 @@ const state: {
   failLoad: boolean;
   failBootout: boolean;
   printFail: boolean;
+  bootoutKeepsLoaded: boolean;
 } = {
   loaded: new Set(),
   calls: [],
   failLoad: false,
   failBootout: false,
   printFail: false,
+  bootoutKeepsLoaded: false,
 };
 
 vi.mock('node:child_process', () => ({
@@ -51,7 +53,9 @@ vi.mock('node:child_process', () => ({
       if (a[0] === 'bootout') {
         if (state.failBootout) return { status: 1, stdout: '', stderr: 'bootout denied' };
         const label = a[1]?.split('/').pop() ?? '';
-        state.loaded.delete(label);
+        // Simulate bootout reporting success while launchd still registers the
+        // label (a re-add/race): the post-print must catch it.
+        if (!state.bootoutKeepsLoaded) state.loaded.delete(label);
         return { status: 0, stdout: '', stderr: '' };
       }
       if (a[0] === 'load') {
@@ -128,6 +132,7 @@ describe('macOS watchdog plist rendering', () => {
     state.failLoad = false;
     state.failBootout = false;
     state.printFail = false;
+    state.bootoutKeepsLoaded = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -212,6 +217,7 @@ describe('macOS autostart enable/disable/status', () => {
     state.failLoad = false;
     state.failBootout = false;
     state.printFail = false;
+    state.bootoutKeepsLoaded = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -347,11 +353,11 @@ describe('macOS autostart enable/disable/status', () => {
   });
 
   it('P2-2: disable fails loudly and keeps the watchdog plist when bootout+unload both fail', () => {
-    // The agent is registered but launchd refuses to unload it. Deleting the
-    // plist and returning success would leave a live periodic job the user
-    // believes is disabled. The command must throw (CLI maps this to exit 1),
-    // retain the plist so inspectAutostart() stays honest, and write the
-    // stop-intent marker so the orphaned tick cannot resurrect the fleet.
+    // The agent is registered and the re-check confirms it is still loaded.
+    // Deleting the plist and returning success would leave a live periodic job
+    // the user believes is disabled. The command must throw (CLI maps this to
+    // exit 1), retain the plist so inspectAutostart() stays honest, and print
+    // the manual remediation.
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(watchdogPlist(), '<plist/>');
     state.loaded.add(WATCHDOG_LABEL);
@@ -361,46 +367,51 @@ describe('macOS autostart enable/disable/status', () => {
 
     expect(existsSync(watchdogPlist())).toBe(true);
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
-    // The disable-scoped suppression marker is armed (NOT the botmux-stop marker).
-    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
-    expect(existsSync(join(home, '.botmux', 'watchdog-stopped'))).toBe(false);
     expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('bootout'))).toBe(true);
   });
 
-  it('P2-2c: print false-negative + unload failure combo is neutralized by the disable marker', () => {
+  it('P2-2c: print false-negative + unload failure combo fails closed instead of false success', () => {
     // Every launchctl probe/command fails while the registry still holds the
-    // label. The code cannot positively confirm survival, but it must not leave
-    // a resurrecting watchdog: the watchdog-disabled marker is armed and the
-    // tick gate honors it. (The command may report success once print lies
-    // "absent"; the marker is what guarantees safety.)
+    // label. A bare non-zero print must NOT be read as "absent": with no
+    // successful unload and no not-found wording, the state is inconclusive,
+    // so disable must throw and retain the plist (no false success).
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(watchdogPlist(), '<plist/>');
     state.loaded.add(WATCHDOG_LABEL);
     state.printFail = true;
     state.failBootout = true;
 
-    expect(() => disableAutostart(opts())).not.toThrow();
-    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
+    expect(() => disableAutostart(opts())).toThrow(/不确定|launchctl/);
+    expect(existsSync(watchdogPlist())).toBe(true);
   });
 
-  it('P2-3: a successful re-enable clears the disable marker so the watchdog is armed again', () => {
-    // Recovery sequence from the review: failed disable arms marker → retry
-    // disable succeeds after launchd recovers → enable re-arms and clears it.
+  it('P2-2d: bootout reports success but re-print still shows loaded -> fail closed', () => {
+    // Narrow race/re-add: bootout exits 0 yet the label is still registered on
+    // re-check. The post-print guard must refuse to delete the plist / succeed.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.bootoutKeepsLoaded = true;
+
+    expect(() => disableAutostart(opts())).toThrow(/复核仍为已加载/);
+    expect(existsSync(watchdogPlist())).toBe(true);
+    expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
+  });
+
+  it('P2-3: after a failed disable, launchd recovery lets a retry disable succeed and remove the plist', () => {
+    // Recovery sequence: first disable fails (bootout denied, re-check loaded)
+    // and retains the plist; once launchd recovers the retry unloads and removes.
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(watchdogPlist(), '<plist/>');
     state.loaded.add(WATCHDOG_LABEL);
     state.failBootout = true;
     expect(() => disableAutostart(opts())).toThrow();
-    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
+    expect(existsSync(watchdogPlist())).toBe(true);
 
     state.failBootout = false;
     expect(() => disableAutostart(opts())).not.toThrow();
-    // A successful disable does not itself clear the suppression (a lying print
-    // must not reopen the hole); only an explicit enable re-arm clears it.
-    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
-
-    enableAutostart(opts());
-    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(false);
+    expect(existsSync(watchdogPlist())).toBe(false);
+    expect(state.loaded.has(WATCHDOG_LABEL)).toBe(false);
   });
 
   it('P2-2b: a `print` false-negative still attempts unload and succeeds once bootout works', () => {
@@ -450,6 +461,7 @@ describe('macOS autostart refresh / upgrade', () => {
     state.failLoad = false;
     state.failBootout = false;
     state.printFail = false;
+    state.bootoutKeepsLoaded = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });

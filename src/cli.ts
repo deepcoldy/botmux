@@ -120,7 +120,6 @@ import {
   clearWatchdogStopped,
   markWatchdogStopped,
   watchdogStopRequested,
-  watchdogDisableRequested,
 } from './autostart.js';
 import { tmuxEnv, clientTmuxVersionForEnv, tmuxVersionAtLeast } from './setup/ensure-tmux.js';
 import { tmuxSocketArgs } from './adapters/backend/tmux-socket.js';
@@ -3686,7 +3685,7 @@ async function cmdStart(): Promise<void> {
     // The periodic path must stay local and cheap while healthy. In particular,
     // do not run dependency installers or one credential request per bot every
     // 30 seconds merely to discover that the supervisor is already alive.
-    if (watchdogStopRequested(CONFIG_DIR) || watchdogDisableRequested(CONFIG_DIR)) return;
+    if (watchdogStopRequested(CONFIG_DIR)) return;
     const { liveSupervisorPid } = await import('./core/fleet-runtime.js');
     let pid: number | undefined;
     try {
@@ -3786,10 +3785,9 @@ async function startConfiguredFleet(
     await withFileLock(BOTS_JSON_FILE, async () => {
       options.assertDeploymentCurrent?.();
       // Re-check under the fleet mutation lock. This closes the race where an
-      // operator runs `botmux stop` (or `autostart disable`) after the watchdog's
-      // initial cheap check but before it reaches the actual spawn.
-      if (options.watchdogStart
-        && (watchdogStopRequested(CONFIG_DIR) || watchdogDisableRequested(CONFIG_DIR))) {
+      // operator runs `botmux stop` after the watchdog's initial cheap check but
+      // before it reaches the actual spawn.
+      if (options.watchdogStart && watchdogStopRequested(CONFIG_DIR)) {
         skippedForIntentionalStop = true;
         return;
       }

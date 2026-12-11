@@ -75,11 +75,6 @@ const WATCHDOG_SERVICE_NAME = 'botmux-watchdog.service';
 const WATCHDOG_TIMER_NAME = 'botmux-watchdog.timer';
 const WATCHDOG_INTERVAL_SEC = 30;
 const WATCHDOG_STOP_INTENT_FILE = 'watchdog-stopped';
-// Separate, mac `autostart disable`-scoped suppression. Unlike
-// watchdog-stopped (an explicit `botmux stop` intent cleared by start/restart),
-// this survives a disable whose launchd unload could not be positively
-// confirmed and is cleared only by an explicit `autostart enable` re-arm.
-const WATCHDOG_DISABLE_INTENT_FILE = 'watchdog-disabled';
 const WINDOWS_FALLBACK_PATH = '%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem';
 
 /**
@@ -196,30 +191,6 @@ export function markWatchdogStopped(configDir: string): void {
 
 export function clearWatchdogStopped(configDir: string): void {
   const path = watchdogStopIntentPath(configDir);
-  if (existsSync(path)) unlinkSync(path);
-}
-
-function watchdogDisableIntentPath(configDir: string): string {
-  return join(configDir, WATCHDOG_DISABLE_INTENT_FILE);
-}
-
-/**
- * Whether the macOS `autostart disable` path armed watchdog suppression. The
- * periodic `__watchdog` tick checks this so an agent that survives an
- * inconclusive launchd unload (or a `print` false-negative) cannot resurrect
- * the fleet until the user explicitly re-enables autostart.
- */
-export function watchdogDisableRequested(configDir: string): boolean {
-  return existsSync(watchdogDisableIntentPath(configDir));
-}
-
-export function markWatchdogDisabled(configDir: string): void {
-  mkdirSync(configDir, { recursive: true });
-  writeFileSync(watchdogDisableIntentPath(configDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
-}
-
-export function clearWatchdogDisabled(configDir: string): void {
-  const path = watchdogDisableIntentPath(configDir);
   if (existsSync(path)) unlinkSync(path);
 }
 
@@ -809,6 +780,23 @@ function launchctlIsLoadedLabel(label: string): boolean {
   return r.status === 0;
 }
 
+interface LaunchctlCall {
+  status: number | null;
+  output: string;
+}
+
+function launchctlCall(args: string[]): LaunchctlCall {
+  const r = spawnSync('launchctl', args, { stdio: 'pipe', encoding: 'utf8' });
+  return { status: r.status, output: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+}
+
+// launchd phrases used when a label is not registered (wording varies by macOS
+// release). Recognising these lets us treat a failed unload as "absent" instead
+// of an inconclusive launchd state.
+function launchctlLooksAbsent(r: LaunchctlCall): boolean {
+  return /could not find service|no such process|no such service|service not found|not found in domain|Boot-out failed:\s*3\b/i.test(r.output);
+}
+
 // Serializes the macOS enable/disable/refresh read-modify-write sequences
 // across processes (`botmux autostart disable` vs the refresh that `start` /
 // `restart` runs in another CLI invocation). Without it a refresh that snapshotted
@@ -826,14 +814,6 @@ function withMacAutostartLock<T>(configDir: string, fn: () => T): T {
 }
 
 function enableMac(opts: AutostartOpts): void {
-  // Re-enabling lifts any disable-scoped watchdog suppression left by a prior
-  // `autostart disable` (including one whose unload was inconclusive). It does
-  // NOT touch watchdog-stopped, which belongs to an explicit `botmux stop`.
-  try {
-    clearWatchdogDisabled(opts.configDir);
-  } catch {
-    /* best-effort; the freshly bootstrapped watchdog is authoritative */
-  }
   const path = plistPath();
   mkdirSync(dirname(path), { recursive: true });
   mkdirSync(opts.logDir, { recursive: true });
@@ -918,38 +898,59 @@ function enableMacWatchdog(opts: AutostartOpts): void {
 }
 
 /**
- * Remove the watchdog agent. Returns an Error when the label is positively
- * still registered after the unload attempt; in that case the plist is
- * deliberately KEPT so inspectAutostart() stays honest and a retry can finish.
- *
- * `launchctl print` is advisory and can false-negative on a transient
- * launchd/domain error. To make the safety invariant independent of probe
- * reliability, arm the dedicated `watchdog-disabled` suppression marker FIRST:
- * every surviving/racing tick then no-ops until an explicit `autostart enable`
- * clears it. This is separate from `watchdog-stopped` (an explicit `botmux
- * stop` intent) so re-enable never erases a real stop.
+ * Remove the watchdog agent. Returns an Error whenever it cannot POSITIVELY
+ * confirm the agent is gone; in that case the plist is deliberately KEPT so
+ * inspectAutostart() stays honest and a retry/manual step can finish. We never
+ * treat a bare non-zero `launchctl print` as "absent", because print can
+ * false-negative on a transient launchd/domain error. The decision combines
+ * the pre/post `print` state with the bootout/unload exit codes and not-found
+ * wording:
+ *   - post print exits 0            -> still registered (fail closed);
+ *   - an unload command exits 0     -> unloaded (safe to delete);
+ *   - errors say not-found/absent   -> never registered (safe to delete);
+ *   - anything else                 -> inconclusive launchd state (fail closed).
+ * No persistent suppression marker is used: the loud failure + retained plist
+ * + printed manual command is the contract for the degraded-launchd case.
  */
-function removeMacWatchdog(configDir: string): Error | undefined {
+function removeMacWatchdog(): Error | undefined {
   const path = watchdogPlistPath();
-  try {
-    markWatchdogDisabled(configDir);
-  } catch {
-    /* best-effort neutralization; the loud error + manual command remain */
+  const uid = userInfo().uid;
+  const domain = `gui/${uid}/${WATCHDOG_LABEL}`;
+  const before = launchctlCall(['print', domain]);
+  const beforeLoaded = before.status === 0;
+
+  const boot = launchctlCall(['bootout', domain]);
+  let unloaded = boot.status === 0;
+  let unloadEvidence: LaunchctlCall = boot;
+  if (!unloaded) {
+    const legacy = launchctlCall(['unload', '-w', path]);
+    if (legacy.status === 0) unloaded = true;
+    unloadEvidence = legacy;
   }
-  // Always attempt the unload: on a genuinely absent label bootout/unload just
-  // fail with not-found and are harmless (stdio is piped).
-  const wasLoaded = launchctlIsLoadedLabel(WATCHDOG_LABEL);
-  launchctlBootoutLabel(WATCHDOG_LABEL, path);
-  const stillLoaded = launchctlIsLoadedLabel(WATCHDOG_LABEL);
-  if (stillLoaded) {
-    console.warn(`⚠️  launchctl 卸载崩溃守护失败；保留 plist 以便重试，本会话内该守护可能仍在运行（已临时抑制其自动拉起）。可手动执行:`);
-    console.warn(`     launchctl bootout gui/${userInfo().uid}/${WATCHDOG_LABEL}`);
+
+  const after = launchctlCall(['print', domain]);
+  if (after.status === 0) {
+    console.warn(`⚠️  launchctl 卸载崩溃守护失败；保留 plist 以便重试，本会话内该守护可能仍在运行。可手动执行:`);
+    console.warn(`     launchctl bootout gui/${uid}/${WATCHDOG_LABEL}`);
     console.warn(`     rm -f ${path}`);
     return new Error(
-      `launchctl 无法卸载崩溃守护 ${WATCHDOG_LABEL}（bootout 与 unload 均失败）；已保留 ${path}，请按上面的命令处理后重试`,
+      `launchctl 无法卸载崩溃守护 ${WATCHDOG_LABEL}（复核仍为已加载）；已保留 ${path}，请按上面的命令处理后重试`,
     );
   }
-  if (wasLoaded) console.log(`✅ 已从 launchd 卸载 ${WATCHDOG_LABEL}`);
+
+  const absent = launchctlLooksAbsent(after)
+    || launchctlLooksAbsent(unloadEvidence)
+    || launchctlLooksAbsent(before);
+  if (!unloaded && !absent) {
+    console.warn(`⚠️  无法确认崩溃守护已卸载（launchctl 状态不确定）；保留 plist 以免假成功。可手动执行:`);
+    console.warn(`     launchctl bootout gui/${uid}/${WATCHDOG_LABEL}`);
+    console.warn(`     rm -f ${path}`);
+    return new Error(
+      `launchctl 未能确认崩溃守护 ${WATCHDOG_LABEL} 已卸载；已保留 ${path}，请按上面的命令处理后重试`,
+    );
+  }
+
+  if (beforeLoaded || unloaded) console.log(`✅ 已从 launchd 卸载 ${WATCHDOG_LABEL}`);
   if (existsSync(path)) {
     unlinkSync(path);
     console.log(`✅ 已删除 ${path}`);
@@ -959,10 +960,10 @@ function removeMacWatchdog(configDir: string): Error | undefined {
   return undefined;
 }
 
-function disableMac(configDir: string): void {
+function disableMac(): void {
   // Surface a watchdog unload failure AFTER the primary daemon removal is
   // attempted, so `autostart disable` exits non-zero instead of claiming success.
-  const watchdogError = removeMacWatchdog(configDir);
+  const watchdogError = removeMacWatchdog();
   const path = plistPath();
   // bootout removes the agent from launchd's registry. Because the LaunchAgent's
   // ExecStart (`botmux start`) is fire-and-forget — pm2 forks away and the
@@ -1433,7 +1434,7 @@ export function enableAutostart(opts: AutostartOpts): void {
 
 export function disableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return withMacAutostartLock(opts.configDir, () => disableMac(opts.configDir));
+    case 'macos': return withMacAutostartLock(opts.configDir, () => disableMac());
     case 'linux': return disableLinux();
     case 'windows': return disableWindows();
     default:

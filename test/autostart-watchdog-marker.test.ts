@@ -71,30 +71,4 @@ describe('__watchdog stop-intent marker', () => {
     // The marker is consumed only by an explicit start, not by a watchdog tick.
     expect(existsSync(marker)).toBe(true);
   }, 150_000);
-
-  it('exits quietly and starts nothing when the mac disable marker is present', () => {
-    home = mkdtempSync(join(tmpdir(), 'botmux-wd-disable-'));
-    const configDir = join(home, '.botmux');
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(join(configDir, 'bots.json'), '[]');
-    const marker = join(configDir, 'watchdog-disabled');
-    writeFileSync(marker, `${new Date().toISOString()}\n`, { mode: 0o600 });
-
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
-    for (const key of EXACT_PATH_OVERRIDES) delete childEnv[key];
-
-    const result = spawnSyncTsScript('src/cli.ts', ['__watchdog'], {
-      cwd: process.cwd(),
-      env: childEnv,
-      encoding: 'utf8',
-      timeout: 120_000,
-    }) as SpawnSyncReturns<string>;
-
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe('');
-    expect(existsSync(join(configDir, 'fleet-state.json'))).toBe(false);
-    const lockFiles = readdirSync(configDir).filter((name) => name.endsWith('.lock'));
-    expect(lockFiles).toEqual([]);
-    expect(existsSync(marker)).toBe(true);
-  }, 150_000);
 });
