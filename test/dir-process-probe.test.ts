@@ -214,7 +214,17 @@ describe('findLiveProcessReferences', () => {
     children.push(child);
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
 
-    const found = await findLiveProcessReferences([scratch, other]);
+    // The 'spawn' event can precede the point where the process/cwd is readable
+    // through /proc under heavy parallel shard load; a single immediate scan
+    // intermittently misses it (CI flake #5044). Wait for visibility instead of
+    // weakening the assertion: the real process must still be detected.
+    let found: Set<string> | null = null;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      found = await findLiveProcessReferences([scratch, other]);
+      if (found?.has(scratch)) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
 
     expect(found?.has(scratch)).toBe(true);
     expect(found?.has(other)).toBe(false);
