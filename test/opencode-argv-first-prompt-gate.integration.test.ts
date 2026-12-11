@@ -1,0 +1,249 @@
+import { type ChildProcess } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
+import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+
+// Regression for the OpenCode argv-baked first-prompt false sequence observed
+// in Midscene E2E runs (e.g. run 48549929948 session b2aa222b):
+//   spawn opencode --prompt <msg>
+//   ~2.4s later the durable store confirmation misses (cold start has not
+//   consumed --prompt yet) -> deferred submit chain armed
+//   ~6s   the TUI paints its composer and goes quiet -> FALSE screen idle,
+//         prompt_ready released the turn authority and seeded working->idle
+//   ~44s  the chain emits submit_unconfirmed even though OpenCode is alive
+//
+// The deterministic fix anchors the first idle to the OpenCode SQLite user row
+// (the proof that --prompt was consumed) and keeps the argv confirmation chain
+// silent while that start gate holds. This test drives the real worker + a fake
+// opencode and a real (minimal-schema) opencode.db.
+
+const children = new Set<ChildProcess>();
+const tempDirs = new Set<string>();
+
+beforeAll(() => {
+  workerTestModules({ forceSource: true });
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
+useWorkerTestModulesCleanup();
+
+const BOOT_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 120_000;
+const POLL_MS = 25;
+
+function spawnWorker(env: NodeJS.ProcessEnv): ChildProcess {
+  const modules = workerTestModules({ forceSource: true });
+  const child = modules.spawn(modules.path('worker.ts'), [], {
+    cwd: resolve('.'),
+    env,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  children.add(child);
+  return child;
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((resolvePromise) => child.once('exit', () => resolvePromise()));
+  child.kill('SIGKILL');
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 2_000))]);
+}
+
+afterEach(async () => {
+  await Promise.all([...children].map(stopChild));
+  children.clear();
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
+async function waitForLog(logs: string[], child: ChildProcess, needle: string, timeoutMs = EVENT_TIMEOUT_MS): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (logs.join('').includes(needle)) return;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`worker exited before log "${needle}"\n${logs.join('')}`);
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+  throw new Error(`timed out waiting for log "${needle}"\n${logs.join('')}`);
+}
+
+async function delay(ms: number): Promise<void> {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+// Minimal opencode v1 schema subset that detectNewSubmit / snapPartBaseline use.
+function createOpenCodeDb(dbPath: string): void {
+  mkdirSync(join(dbPath, '..'), { recursive: true });
+  const db = openDatabaseSyncNow(dbPath);
+  if (!db) throw new Error('sqlite engine unavailable in test runtime');
+  db.exec(`
+    CREATE TABLE message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT,
+      time_created INTEGER,
+      data TEXT
+    );
+    CREATE TABLE part (
+      id TEXT PRIMARY KEY,
+      message_id TEXT,
+      session_id TEXT,
+      time_created INTEGER,
+      data TEXT
+    );
+  `);
+  db.close();
+}
+
+function insertUserPart(dbPath: string, content: string, sessionId: string): void {
+  const db = openDatabaseSyncNow(dbPath);
+  if (!db) throw new Error('sqlite engine unavailable in test runtime');
+  const now = Date.now();
+  db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)')
+    .run('msg-1', sessionId, now, JSON.stringify({ role: 'user' }));
+  db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, ?, ?, ?)')
+    .run('part-1', 'msg-1', sessionId, now, JSON.stringify({ type: 'text', text: content }));
+  db.close();
+}
+
+// Fake OpenCode: a Bubble Tea TUI that paints the home composer once, then
+// (after the phase flips) repaints a running frame. It never consumes --prompt
+// itself; the test simulates the store write that proves consumption.
+const FAKE_OPENCODE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const phaseFile = process.env.FAKE_PHASE_FILE;
+const startup = [
+  '                 █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█',
+  '',
+  '   ┃',
+  '   ┃  Ask anything…',
+  '   ┃',
+  '   ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀',
+  '                                         tab agents  ctrl+p commands',
+  '',
+].join('\\n');
+const running = [
+  '   ┃  hello from argv',
+  '   ⠋ thinking…',
+  '',
+].join('\\n');
+let painted = '';
+let phaseSeen = false;
+process.on('SIGHUP', () => process.exit(0));
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {
+  let phase = '';
+  try { phase = fs.readFileSync(phaseFile, 'utf8'); phaseSeen = true; }
+  catch {
+    // Before the phase file exists the fake just waits; once the test temp dir
+    // is removed (afterEach), exit so the fake never leaks as an orphan.
+    if (phaseSeen) process.exit(0);
+    return;
+  }
+  if (phase === painted) return;
+  painted = phase;
+  if (phase === 'startup') process.stdout.write(startup);
+  if (phase === 'running') process.stdout.write('\\n' + running);
+}, 20);
+`;
+
+describe('OpenCode argv-baked first prompt start gate', () => {
+  it('holds the cold-start false idle and the submit warning until the --prompt user row lands', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencode-argv-gate-'));
+    tempDirs.add(root);
+    const dataDir = join(root, 'session');
+    const xdg = join(root, 'xdg-data');
+    const dbPath = join(xdg, 'opencode', 'opencode.db');
+    const phaseFile = join(root, 'paint-phase');
+    const fakeBin = join(root, 'fake-opencode');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(join(xdg, 'opencode'), { recursive: true });
+    createOpenCodeDb(dbPath);
+    writeFileSync(fakeBin, FAKE_OPENCODE);
+    chmodSync(fakeBin, 0o755);
+
+    const prompt = 'hello from argv';
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnWorker({
+      ...process.env,
+      HOME: root,
+      XDG_DATA_HOME: xdg,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'sid-opencode-argv-gate',
+      LARK_APP_ID: 'app_test',
+      LARK_APP_SECRET: 'secret',
+      FAKE_PHASE_FILE: phaseFile,
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '150',
+      BOTMUX_TEST_SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS: '30000',
+      BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '60000',
+      BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '120000',
+      BOTMUX_TIME_SCALE: '0.01',
+    });
+    child.on('message', (raw) => messages.push(raw as WorkerToDaemon));
+    child.stdout?.on('data', (chunk) => logs.push(chunk.toString()));
+    child.stderr?.on('data', (chunk) => logs.push(chunk.toString()));
+
+    child.send({
+      type: 'init',
+      sessionId: 'sid-opencode-argv-gate',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: dataDir,
+      cliId: 'opencode',
+      cliPathOverride: fakeBin,
+      backendType: 'pty',
+      prompt,
+      larkAppId: 'app_test',
+      larkAppSecret: 'secret',
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+      cliVersion: '1.19.3',
+    } satisfies DaemonToWorker);
+
+    // Let the fake paint the cold-start composer as soon as the CLI spawns.
+    await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
+    writeFileSync(phaseFile, 'startup');
+
+    // The startup-window quiescence idle must be caught by the start gate.
+    await waitForLog(logs, child, 'Argv-baked first prompt has not visibly started', 25_000);
+
+    // Across several fast deferred rechecks the worker must NOT settle the turn
+    // or emit the false submit_unconfirmed terminal while the row is absent.
+    await delay(1_200);
+    expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
+    expect(
+      messages.some((m) => m.type === 'turn_terminal' && (m as { errorCode?: string }).errorCode === 'submit_unconfirmed'),
+      JSON.stringify(messages),
+    ).toBe(false);
+    expect(logs.join('').includes('Deferred recheck still missing — notifying user')).toBe(false);
+
+    // OpenCode finally consumes --prompt: the user row + session exist, and the
+    // TUI redraws into the running frame.
+    insertUserPart(dbPath, prompt, 'ses_test_opencode_1');
+    writeFileSync(phaseFile, 'running');
+
+    // The next idle edge must now pass the gate and publish prompt_ready, and
+    // the argv completion seed must run only AFTER the row landed.
+    const deadline = Date.now() + EVENT_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (messages.some((m) => m.type === 'prompt_ready')) break;
+      if (child.exitCode !== null) throw new Error(`worker exited early\n${logs.join('')}`);
+      await delay(POLL_MS);
+    }
+    expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(true);
+    await waitForLog(logs, child, 'Argv-baked first prompt completed', EVENT_TIMEOUT_MS);
+
+    // The confirmation chain must have found the row and cancelled silently
+    // (no user-facing terminal for this attempt).
+    expect(
+      messages.some((m) => m.type === 'turn_terminal' && (m as { errorCode?: string }).errorCode === 'submit_unconfirmed'),
+      JSON.stringify(messages),
+    ).toBe(false);
+  }, CASE_TIMEOUT_MS);
+});

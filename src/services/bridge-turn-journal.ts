@@ -51,6 +51,22 @@ export interface BridgeTurnJournalEntry {
     transcriptCursorComplete?: boolean;
     transcriptGeneration?: number;
   };
+  /** Antigravity-only scheduled recovery sidecar entry. The pre-wake cursor and
+   *  byte offset let a successor replay the native wake without replaying CLI
+   *  input. Stable fire/turn identity is shared with the V2 output journal. */
+  scheduledFire?: {
+    fireId: string;
+    taskId?: string;
+    replyAnchorTurnId?: string;
+    replyContextTurnId?: string;
+  };
+  /** A quiet, fully reconciled transcript boundary. Only daemon liveness
+   *  identities cross the restart; pending waits/finals never do. */
+  scheduledFrontier?: {
+    activeDaemonTaskIds?: string[];
+    scheduleDaemonTaskIds?: string[];
+    ignoredDaemonTaskIds?: string[];
+  };
   /** Exact native user record already attributed before a persistent reattach. */
   nativeUserProof?: { uuid: string; hash: string; timestampMs: number; trajectoryOffset: number };
   /** Only newly admitted turns under the negotiated protocol opt in. */
@@ -222,7 +238,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         || !Number.isFinite(entry.pendingNotice.createdAtMs))) {
         throw new Error('Invalid pending bridge notice journal');
       }
-      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, ...rest } = entry;
+      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, scheduledFire, scheduledFrontier, ...rest } = entry;
       const cursorStepsValid = antigravityCursor?.transcriptConsumedSteps === undefined
         || (Array.isArray(antigravityCursor.transcriptConsumedSteps)
           && antigravityCursor.transcriptConsumedSteps.every((item: any) => typeof item?.type === 'string'
@@ -279,8 +295,33 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         ...(typeof antigravityCursor.transcriptGeneration === 'number'
           ? { transcriptGeneration: antigravityCursor.transcriptGeneration } : {}),
       } : undefined;
+      const validStringArray = (value: unknown): boolean => value === undefined
+        || (Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0));
+      const validScheduledFire = scheduledFire === undefined || (isJsonObject(scheduledFire)
+        && typeof scheduledFire.fireId === 'string' && scheduledFire.fireId.length > 0
+        && (scheduledFire.taskId === undefined || typeof scheduledFire.taskId === 'string')
+        && (scheduledFire.replyAnchorTurnId === undefined || typeof scheduledFire.replyAnchorTurnId === 'string')
+        && (scheduledFire.replyContextTurnId === undefined || typeof scheduledFire.replyContextTurnId === 'string'));
+      const validScheduledFrontier = scheduledFrontier === undefined || (isJsonObject(scheduledFrontier)
+        && validStringArray(scheduledFrontier.activeDaemonTaskIds)
+        && validStringArray(scheduledFrontier.scheduleDaemonTaskIds)
+        && validStringArray(scheduledFrontier.ignoredDaemonTaskIds));
+      const scheduled = {
+        ...(validScheduledFire && isJsonObject(scheduledFire) ? { scheduledFire: {
+          fireId: scheduledFire.fireId as string,
+          ...(typeof scheduledFire.taskId === 'string' ? { taskId: scheduledFire.taskId } : {}),
+          ...(typeof scheduledFire.replyAnchorTurnId === 'string' ? { replyAnchorTurnId: scheduledFire.replyAnchorTurnId } : {}),
+          ...(typeof scheduledFire.replyContextTurnId === 'string' ? { replyContextTurnId: scheduledFire.replyContextTurnId } : {}),
+        } } : {}),
+        ...(validScheduledFrontier && isJsonObject(scheduledFrontier) ? { scheduledFrontier: {
+          ...(Array.isArray(scheduledFrontier.activeDaemonTaskIds) ? { activeDaemonTaskIds: [...new Set(scheduledFrontier.activeDaemonTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.scheduleDaemonTaskIds) ? { scheduleDaemonTaskIds: [...new Set(scheduledFrontier.scheduleDaemonTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.ignoredDaemonTaskIds) ? { ignoredDaemonTaskIds: [...new Set(scheduledFrontier.ignoredDaemonTaskIds as string[])] } : {}),
+        } } : {}),
+      };
       const plain = {
         ...rest,
+        ...scheduled,
         ...(cursor ? { antigravityCursor: cursor } : {}),
         ...(typeof inputTextHash === 'string' && /^[a-f0-9]{64}$/.test(inputTextHash) ? { inputTextHash } : {}),
         ...(typeof wholeInputHash === 'string' && /^[a-f0-9]{64}$/.test(wholeInputHash) ? { wholeInputHash } : {}),
@@ -321,7 +362,8 @@ export function writeBridgeTurnJournal(path: string, pending: BridgeTurnJournalE
     if (index < 0) pending.push(entry);
     else pending[index] = { ...entry, ...pending[index] };
   }
-  const retained = pending.filter(entry => !!entry.pendingFinal || !!entry.pendingNotice || entry.handoffVersion === 1);
+  const retained = pending.filter(entry => !!entry.pendingFinal || !!entry.pendingNotice || entry.handoffVersion === 1
+    || entry.scheduledFire !== undefined || entry.scheduledFrontier !== undefined);
   if (retained.length > MAX_JOURNAL_ENTRIES) throw new Error('final_output_handoff_backpressure');
   const slots = MAX_JOURNAL_ENTRIES - retained.length;
   const ordinary = pending.filter(entry => !entry.pendingFinal && !entry.pendingNotice && entry.handoffVersion !== 1);
@@ -330,7 +372,8 @@ export function writeBridgeTurnJournal(path: string, pending: BridgeTurnJournalE
   const payload: BridgeTurnJournalFile = { version: 1, pending: bounded };
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false,
-    durable: pending.some(entry => entry.handoffVersion === 1 || entry.pendingNotice) });
+    durable: pending.some(entry => entry.handoffVersion === 1 || entry.pendingNotice
+      || entry.scheduledFire !== undefined || entry.scheduledFrontier !== undefined) });
 }
 
 export function stageBridgeFinalOutput(path: string, snapshot: FinalOutputSnapshot, allowFinalSnapshot = false): void {

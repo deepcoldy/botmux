@@ -168,6 +168,48 @@ export function withChatSessionCreationFenceSync<T>(
 /** Publish the marker and verify inventory under one lock. `inventoryIsEmpty`
  * runs synchronously and may read every bot store. No Lark await occurs under
  * this lock, so peers never block their event loop behind network latency. */
+function completeGuard(paths: GuardPaths, operationId: string): void {
+  withGuardLock(paths, () => {
+    const marker = readMarker(paths);
+    if (marker?.operationId !== operationId) {
+      throw new ChatDeletionGuardOwnershipError(`chat deletion guard changed before completion: ${paths.marker}`);
+    }
+    writeMarker(paths, { ...marker, phase: 'completed', completedAt: marker.completedAt ?? new Date().toISOString() });
+  });
+}
+
+function abortGuard(paths: GuardPaths, operationId: string): void {
+  withGuardLock(paths, () => {
+    const marker = readMarker(paths);
+    if (!marker) return;
+    if (marker.operationId !== operationId || marker.phase !== 'pending') {
+      throw new ChatDeletionGuardOwnershipError(`chat deletion guard changed before abort: ${paths.marker}`);
+    }
+    unlinkSync(paths.marker);
+  });
+}
+
+export interface ChatDeletionGuardSnapshot extends ChatDeletionGuard {
+  readonly phase: 'pending' | 'completed';
+}
+
+/** Return an operation-owned marker for explicit, authorized recovery. Callers
+ * must still prove the chat outcome before aborting it; this is not a bypass for
+ * ordinary session creation. */
+export function getChatDeletionGuardSync(dataDir: string, chatId: string): ChatDeletionGuardSnapshot | undefined {
+  const paths = pathsFor(dataDir, chatId);
+  return withGuardLock(paths, () => {
+    const marker = readMarker(paths);
+    if (!marker) return undefined;
+    return {
+      operationId: marker.operationId,
+      phase: marker.phase,
+      complete: () => completeGuard(paths, marker.operationId),
+      abort: () => abortGuard(paths, marker.operationId),
+    };
+  });
+}
+
 export function acquireChatDeletionGuardSync(
   dataDir: string,
   chatId: string,
@@ -196,21 +238,8 @@ export function acquireChatDeletionGuardSync(
 
     return {
       operationId,
-      complete: () => withGuardLock(paths, () => {
-        const marker = readMarker(paths);
-        if (marker?.operationId !== operationId) {
-          throw new ChatDeletionGuardOwnershipError(`chat deletion guard changed before completion: ${chatId}`);
-        }
-        writeMarker(paths, { ...marker, phase: 'completed', completedAt: new Date().toISOString() });
-      }),
-      abort: () => withGuardLock(paths, () => {
-        const marker = readMarker(paths);
-        if (!marker) return;
-        if (marker.operationId !== operationId) {
-          throw new ChatDeletionGuardOwnershipError(`chat deletion guard changed before abort: ${chatId}`);
-        }
-        unlinkSync(paths.marker);
-      }),
+      complete: () => completeGuard(paths, operationId),
+      abort: () => abortGuard(paths, operationId),
     };
   });
 }

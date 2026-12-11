@@ -224,8 +224,8 @@ describe('edit ordering inheritance and chat mode warmer', () => {
       },
       timeoutMs: 200,
     });
-    const p1 = warmer('oc_topic_group');
-    const p2 = warmer('oc_topic_group');
+    const p1 = warmer('oc_topic_group', 'event-warmup-1');
+    const p2 = warmer('oc_topic_group', 'event-warmup-1');
     expect(p1).toBeDefined();
     expect(p2).toBeDefined();
     expect(fetches).toBe(1);

@@ -87,3 +87,15 @@ export function upsertScheduledTaskAnchor(
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false });
 }
+
+/** Remove a retired/killed scheduled task's anchor from the durable store.
+ *  No-op when the file or key does not exist. */
+export function deleteScheduledTaskAnchor(path: string, taskId: string): void {
+  const existing = readAnchorFile(path);
+  if (!existing || !(taskId in existing.tasks)) return;
+  const tasks: Record<string, ScheduledTaskAnchorRecord> = { ...existing.tasks };
+  delete tasks[taskId];
+  const payload: ScheduledTaskAnchorFile = { version: 1, tasks };
+  mkdirSync(dirname(path), { recursive: true });
+  atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false });
+}
