@@ -194,7 +194,8 @@ import { SESSION_STORE_PROTOCOL } from './utils/daemon-version-display.js';
 import { readSupervisorProcessStartIdentity } from './core/process-start-identity.js';
 import { statSync } from 'node:fs';
 import { deliverWelcomeMessageOnce, planStartupWelcomeMessages } from './services/welcome-message.js';
-import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { ChatModeEventAttemptRegistry } from './im/lark/chat-mode-event-attempt.js';
 import { GROUP_JOIN_ANCHOR_SCAN_LIMIT, pickGroupJoinAnchorMessageId, resolveGroupJoinPrompt, waitForAllowedUserInChat } from './core/auto-start.js';
 import {
   hotReloadBotConfigSnapshot,
@@ -262,6 +263,7 @@ import { authorizationContinuationHolds } from './core/external-authorization-li
 import { effortTaskFingerprint, effortTaskSenderFingerprint, findEffortTaskConfirmation } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
 import { startDurableInboxShadowConsumer } from './services/durable-inbox-shadow-consumer.js';
+import type { DurableLarkMessageEventType } from './services/durable-inbox-shadow.js';
 import {
   createDurableSessionFacade,
   type DurableSessionFacade,
@@ -41578,6 +41580,26 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           if (!taken || 'kind' in taken) return taken;
           return taken.session;
         };
+        const chatModeEventAttempts = new ChatModeEventAttemptRegistry(createChatModeEventAttempt);
+        const primaryGroupChatId = (
+          eventType: DurableLarkMessageEventType | undefined,
+          data: unknown,
+        ): string | undefined => {
+          if (eventType !== undefined && eventType !== 'lark.im.message.receive_v1') return undefined;
+          const root = data && typeof data === 'object' ? data as Record<string, any> : undefined;
+          const raw = root?.message ?? root?.event?.message;
+          const chatId = raw?.chat_id;
+          return (raw?.chat_type ?? 'group') === 'group' && typeof chatId === 'string' && chatId
+            ? chatId
+            : undefined;
+        };
+        const primaryOrderingWarmup = createOrderingChatModeWarmer({
+          lastKnownChatMode: chatId => getLastKnownChatMode(cfg.larkAppId, chatId),
+          fetchChatMode: (chatId, eventId) => eventId
+            ? chatModeEventAttempts.acquire(eventId, cfg.larkAppId, chatId).resolveStrict()
+            : getChatModeStrict(cfg.larkAppId, chatId),
+          timeoutMs: 300,
+        });
         const eventRuntime = createLarkEventDispatcherRuntime(
           cfg.larkAppId,
           cfg.larkAppSecret,
@@ -41629,11 +41651,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 })
                 : await resolveLarkUpdatedOrdering(lookup);
             },
-            awaitPrimaryOrderingChatMode: createOrderingChatModeWarmer({
-              lastKnownChatMode: chatId => getLastKnownChatMode(cfg.larkAppId, chatId),
-              fetchChatMode: chatId => getChatModeStrict(cfg.larkAppId, chatId),
-              timeoutMs: 300,
-            }),
+            awaitPrimaryOrderingChatMode: (chatId, eventId) => {
+              if (chatId && eventId) chatModeEventAttempts.acquire(eventId, cfg.larkAppId, chatId);
+              return primaryOrderingWarmup(chatId, eventId);
+            },
             persistPrimaryGroupContextRecall: async input => {
               if (!primaryRuntime || !durableGroupContextRecallFacade) {
                 throw new Error('durable primary recall runtime is not ready');
@@ -41848,8 +41869,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             store: durableCoordinationRuntime.store,
             larkAppId: cfg.larkAppId,
             inboxInitiallyPaused: replicaPoolConfig?.enabled === true,
-            handleCanonical: eventRuntime.processDurableMessage,
-            resolveOrderingKey: ({ eventType, data }) => {
+            handleCanonical: (message, context) => {
+              const chatId = primaryGroupChatId(message.eventType, message.data);
+              const attempt = chatId
+                ? chatModeEventAttempts.claim(message.eventId, cfg.larkAppId, chatId, context.claim)
+                : undefined;
+              if (!attempt) return eventRuntime.processDurableMessage(message, context);
+              return eventRuntime.processDurableMessage(message, { ...context, chatModeAttempt: attempt })
+                .finally(() => chatModeEventAttempts.release(message.eventId, attempt));
+            },
+            resolveOrderingKey: ({ eventId, eventType, data }) => {
               const raw = data && typeof data === 'object' ? data as Record<string, any> : undefined;
               const chatId = raw?.message?.chat_id ?? raw?.event?.message?.chat_id;
               return resolveLarkInboxOrdering({
@@ -41858,7 +41887,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 chatId: typeof chatId === 'string' ? chatId : undefined,
                 lastKnownChatMode: id => getLastKnownChatMode(cfg.larkAppId, id),
                 refreshChatMode: id => {
-                  void getChatMode(cfg.larkAppId, id).catch(() => undefined);
+                  const attempt = chatModeEventAttempts.peek(eventId);
+                  void (attempt?.larkAppId === cfg.larkAppId && attempt.chatId === id
+                    ? attempt.resolveLenient()
+                    : getChatMode(cfg.larkAppId, id)).catch(() => undefined);
                 },
               }).orderingKey;
             },

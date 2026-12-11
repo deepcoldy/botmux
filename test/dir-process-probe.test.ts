@@ -8,7 +8,13 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { findLiveProcessReferences, findProcessesWithCwdUnder, parseLsofCwdOutput } from '../src/utils/dir-process-probe.js';
+import {
+  deniedReadRequiresIncompleteProof,
+  findLiveProcessReferences,
+  findProcessesWithCwdUnder,
+  parseLsofCwdOutput,
+  procEntryOwnership,
+} from '../src/utils/dir-process-probe.js';
 
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
@@ -19,10 +25,36 @@ function tempDir(): string {
   return dir;
 }
 
-async function sleeper(cwd: string): Promise<ChildProcess> {
-  const child = spawn('sleep', ['30'], { cwd, stdio: 'ignore' });
+const READY_TOKEN = 'botmux-sleeper-ready';
+
+/**
+ * Long-lived sleeper whose cwd/env are already in place when it resolves.
+ * The ready line is printed by the child shell AFTER the parent's chdir/exec
+ * setup, so waiting for it is a deterministic barrier that /proc/<pid>/cwd
+ * and environ are populated; the bare 'spawn' event can precede chdir/execve
+ * under heavy parallel load (#5044 hazard B). `sh` then `exec sleep`, so the
+ * tracked pid is the sleeper's pid.
+ */
+async function sleeper(cwd: string, env?: Record<string, string>): Promise<ChildProcess> {
+  const child = spawn('sh', ['-c', `printf '%s\\n' '${READY_TOKEN}'; exec sleep 30`], {
+    cwd,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+  });
   children.push(child);
-  await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('sleeper did not become ready within 5s')), 5_000);
+    let output = '';
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      output += String(chunk);
+      if (output.includes(READY_TOKEN)) {
+        clearTimeout(timer);
+        child.stdout?.destroy();
+        resolve();
+      }
+    });
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+  });
   return child;
 }
 
@@ -136,6 +168,11 @@ describe('findLiveProcessReferences', () => {
     // exercises the real EACCES path (verified separately with a nobody probe).
     if (typeof process.getuid === 'function' && process.getuid() === 0) return;
     const proc = tempDir();
+    // Positive control: a fully readable sibling makes observedAnyProcess=true,
+    // so the null below can only come from the same-user denial flag rather
+    // than the "no process evidence at all" fallback. Otherwise disconnecting
+    // the denial wiring would still leave this test green via that fallback.
+    fakeProcess(proc, '101', { argv: ['readable-sibling'] });
     const pidDir = join(proc, '777');
     mkdirSync(pidDir, { recursive: true });
     writeFileSync(join(pidDir, 'cmdline'), 'cli\0');
@@ -210,22 +247,59 @@ describe('findLiveProcessReferences', () => {
   it.runIf(process.platform === 'linux')('sees a real process that runs with TMPDIR and cwd in the directory', async () => {
     const scratch = tempDir();
     const other = tempDir();
-    const child = spawn('sleep', ['30'], { cwd: scratch, env: { ...process.env, TMPDIR: scratch }, stdio: 'ignore' });
-    children.push(child);
-    await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    const child = await sleeper(scratch, { TMPDIR: scratch });
 
-    // The 'spawn' event precedes /proc/<pid>/cwd and environ becoming readable;
-    // under high bun-shard parallelism the first scan can race the evidence
-    // (#5044). Poll until the child is observable instead of asserting once.
-    const deadline = Date.now() + 5_000;
-    let found: Awaited<ReturnType<typeof findLiveProcessReferences>> | null = null;
-    do {
-      found = await findLiveProcessReferences([scratch, other]);
-      if (found?.has(scratch)) break;
-      await new Promise(resolve => setTimeout(resolve, 50));
-    } while (Date.now() < deadline);
+    // The default global /proc scan is deliberately fail-closed: an unrelated
+    // same-user PR_SET_DUMPABLE=0 process (a parallel shard's sandbox or lock
+    // holder) denies environ/cwd/fd reads and correctly forces null even when
+    // this child is fully visible. That noise says nothing about the needles.
+    // Give the probe an isolated proc root containing ONLY this child's real
+    // /proc entry via a symlink farm: the kernel evidence is unchanged, but
+    // unrelated processes cannot poison the completeness proof (#5044).
+    const procRoot = tempDir();
+    symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
 
+    const found = await findLiveProcessReferences([scratch, other], { procRoot });
+    expect(found).not.toBeNull();
     expect(found?.has(scratch)).toBe(true);
     expect(found?.has(other)).toBe(false);
+  });
+});
+
+describe('denied-read completeness classification (#5044)', () => {
+  const deniedError = Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  const missingError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+
+  it('ignores a denied read from a pid that already raced away', () => {
+    // The uid lookup landing on a vanished entry used to be read as "same
+    // user, incomplete", returning null for a scan whose denied process was
+    // already dead. A dead pid cannot reference any directory.
+    expect(deniedReadRequiresIncompleteProof(deniedError, { exists: false }, 1000)).toBe(false);
+  });
+
+  it('keeps the fail-closed proof for a live same-user denial', () => {
+    expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: 1000 }, 1000)).toBe(true);
+  });
+
+  it('tolerates a live denial from another user', () => {
+    expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: 2000 }, 1000)).toBe(false);
+  });
+
+  it('fails closed when ownership or scanner uid is unknown on a live entry', () => {
+    expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: undefined }, 1000)).toBe(true);
+    expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: 1000 }, undefined)).toBe(true);
+  });
+
+  it('does not treat a non-denied (racing-away) error as incomplete', () => {
+    expect(deniedReadRequiresIncompleteProof(missingError, { exists: true, uid: 1000 }, 1000)).toBe(false);
+  });
+
+  it('reads ownership from a fake proc entry and reports a missing entry as gone', () => {
+    const proc = tempDir();
+    expect(procEntryOwnership(proc, '99999999')).toEqual({ exists: false });
+    fakeProcess(proc, '4242', { argv: ['sleep', '30'] });
+    const ownership = procEntryOwnership(proc, '4242');
+    expect(ownership.exists).toBe(true);
+    if (ownership.exists) expect(typeof ownership.uid).toBe('number');
   });
 });
