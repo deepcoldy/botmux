@@ -94,10 +94,13 @@ function parseNativeQuotaRefusal(
   ) {
     return undefined;
   }
-  const afterTransport = transportIdx + TRANSPORT_EXHAUSTED_MARKER.length;
-  const quotaMatch = QUOTA_TEXT_RE.exec(line.slice(afterTransport));
+  // Match anywhere on the line, independent of the wrapping order of the
+  // transport/RESOURCE_EXHAUSTED fragments: agy's error chain may place the
+  // quota sentence before or after the `transport error ...` prefix. The three
+  // structural guards above already confine this to a genuine executor 429.
+  const quotaMatch = QUOTA_TEXT_RE.exec(line);
   if (!quotaMatch) return undefined;
-  const quotaIdx = afterTransport + quotaMatch.index;
+  const quotaIdx = quotaMatch.index;
   const tsMatch = GLOG_TIMESTAMP_RE.exec(line);
   if (!tsMatch) return undefined;
   const refusalAtMs = parseGlogTimestampMs(tsMatch, nowMs);

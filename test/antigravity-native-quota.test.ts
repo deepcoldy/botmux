@@ -102,6 +102,26 @@ describe('Antigravity native quota log reader and correlation', () => {
     expect(thirdParty?.text).toContain('Resets in 24h56m14s.');
   });
 
+  it('matches the quota sentence regardless of its order relative to the transport marker', () => {
+    // agy error-chain wrapping order is not guaranteed: the quota sentence can
+    // precede `transport error (ResourceExhausted, HTTP 429)`. The pre-PR
+    // matcher searched the whole line; narrowing to the post-transport slice
+    // dropped this shape. The three structural guards still gate the line.
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('do work'));
+    ingestAntigravityNativeLogLine(
+      state,
+      'E1207 13:35:04.331374 727 errorreport.go:282] agent executor error: '
+      + 'Individual quota reached. Resets in 2h39m35s.: generating and executing: '
+      + 'transport error (ResourceExhausted, HTTP 429): upstream detail: '
+      + 'RESOURCE_EXHAUSTED (code 429): upstream detail',
+    );
+    const quota = currentAntigravityNativeQuota(state, 'do work');
+    expect(quota).toBeDefined();
+    expect(quota?.text).toMatch(/^Individual quota reached\./);
+    expect(quota?.text).toContain('Resets in 2h39m35s.');
+  });
+
   it('drains >256 KiB logs from byte 0 on initial read and large incremental appends without truncation', () => {
     const root = makeTempDir();
     const reader = new AntigravityNativeQuotaLog('sess-big', root);
