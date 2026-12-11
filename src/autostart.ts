@@ -1282,15 +1282,13 @@ function enableLinux(opts: AutostartOpts): void {
 
 function disableLinux(): void {
   const path = unitPath();
-  // Capture whether any unit/timer files were installed BEFORE removal: the
-  // no-bus idempotent success is only valid when there was nothing to disable.
-  const hadAnyUnit = existsSync(path)
-    || existsSync(watchdogTimerPath())
-    || existsSync(watchdogServicePath());
-
-  // Remove the crash watchdog first so it does not resurrect the fleet while
-  // (or right after) we disable the boot hook.
-  removeWatchdogUnits();
+  const timerPath = watchdogTimerPath();
+  const servicePath = watchdogServicePath();
+  // Capture whether any unit/timer files were installed BEFORE any removal:
+  // the no-bus idempotent success is only valid when there was nothing to
+  // disable, and the incomplete-cleanup failure must stay observable across
+  // retries (the files are the durable evidence that a resident unit may remain).
+  const hadAnyUnit = existsSync(path) || existsSync(timerPath) || existsSync(servicePath);
 
   if (!userSystemdAvailable()) {
     // No reachable user manager (container / ssh-without-DBus). When nothing
@@ -1301,23 +1299,25 @@ function disableLinux(): void {
       return;
     }
     // Unit/timer files existed but we could not ask the manager to disable the
-    // in-memory units. Deleting files is NOT proof a resident timer is gone;
-    // fail closed rather than reporting success.
-    if (existsSync(path)) {
-      try {
-        unlinkSync(path);
-        console.log(`✅ 已删除 ${path}`);
-      } catch (err) {
-        console.warn(`⚠️  删除 ${path} 失败: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
+    // in-memory units. Deleting the files is NOT proof a resident timer is gone;
+    // deleting them here would also make a later retry see "nothing installed"
+    // and report success while the timer is still active. Keep every file as
+    // evidence of incomplete cleanup and fail closed on every retry until a
+    // manager-reachable run confirms the disable.
     console.error(`❌ 当前会话连不上 user systemd，无法确认已加载的 timer 已停止。`);
     console.error(`   请在可连接 user systemd 的会话中重新运行 botmux autostart disable，或手动执行:`);
     console.error(`     systemctl --user disable --now botmux-watchdog.timer botmux.service`);
-    console.error(`   并删除 ${path} 等 unit 文件。`);
+    console.error(`   确认 timer/service 已停止后，再删除以下 unit 文件：`);
+    console.error(`     ${path}`);
+    console.error(`     ${timerPath}`);
+    console.error(`     ${servicePath}`);
     process.exit(1);
     return; // unreachable in production; keeps the mock-based test from falling through
   }
+
+  // Bus is reachable: remove the crash watchdog first so it does not resurrect
+  // the fleet while (or right after) we disable the boot hook.
+  removeWatchdogUnits();
 
   // No `--now`: only undo the boot hook. Without --now systemd skips ExecStop,
   // so the running pm2 daemon is left untouched. To stop it, the user runs

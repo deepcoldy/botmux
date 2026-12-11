@@ -3,9 +3,14 @@
  * (container / ssh-without-DBus). The Dashboard always invokes the CLI for an
  * explicit toggle; an already-disabled host with no unit files must succeed
  * instead of exiting 1.
+ *
+ * When unit files DO exist but the manager cannot be reached, disable must fail
+ * closed AND stay failing across retries: deleting the files would make a second
+ * call see "nothing installed" and report success while an in-memory timer may
+ * still be active. The files are therefore preserved as durable evidence.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -30,6 +35,22 @@ function opts() {
   };
 }
 
+function unitDir(): string {
+  return join(home, '.config', 'systemd', 'user');
+}
+
+function writeInstalledUnits(): string[] {
+  const dir = unitDir();
+  mkdirSync(dir, { recursive: true });
+  const files = [
+    join(dir, 'botmux.service'),
+    join(dir, 'botmux-watchdog.service'),
+    join(dir, 'botmux-watchdog.timer'),
+  ];
+  for (const f of files) writeFileSync(f, '[Unit]\n');
+  return files;
+}
+
 describe('Linux disable without user systemd bus', () => {
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'botmux-nobus-'));
@@ -49,17 +70,30 @@ describe('Linux disable without user systemd bus', () => {
     expect(exitSpy).not.toHaveBeenCalled();
   });
 
-  it('fails closed when unit files existed but the manager cannot be reached', () => {
+  it('fails closed and preserves the unit files when the manager cannot be reached', () => {
     // File deletion is not proof an in-memory timer was unloaded; with files
     // present and every systemctl call failing, disable must report failure
-    // (process.exit(1)) rather than a false success.
-    const unitDir = join(home, '.config', 'systemd', 'user');
-    mkdirSync(unitDir, { recursive: true });
-    writeFileSync(join(unitDir, 'botmux.service'), '[Unit]\n');
-    writeFileSync(join(unitDir, 'botmux-watchdog.timer'), '[Unit]\n');
+    // (process.exit(1)) and must NOT remove the evidence.
+    const files = writeInstalledUnits();
 
     disableAutostart(opts());
 
     expect(exitSpy).toHaveBeenCalledWith(1);
+    for (const f of files) expect(existsSync(f), `expected ${f} to be preserved`).toBe(true);
+  });
+
+  it('keeps failing on a second consecutive disable instead of reporting success', () => {
+    // Cross-retry invariant: the first failed call must not delete the files,
+    // otherwise the second call would take the "nothing installed" no-op branch
+    // and exit 0 while the resident timer is still active.
+    const files = writeInstalledUnits();
+
+    disableAutostart(opts());
+    disableAutostart(opts());
+
+    expect(exitSpy).toHaveBeenCalledTimes(2);
+    expect(exitSpy).toHaveBeenNthCalledWith(1, 1);
+    expect(exitSpy).toHaveBeenNthCalledWith(2, 1);
+    for (const f of files) expect(existsSync(f), `expected ${f} to survive both calls`).toBe(true);
   });
 });
