@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -19,6 +19,7 @@ import {
   readLatestTraexRuntime,
   readTraexRolloutEvents,
   traexHistoryMatchDelta,
+  createTraexHistoryDeltaCursor,
   traexHistorySize,
   traexHistorySidIsOwned,
   traexSessionIdFromRolloutPath,
@@ -3282,5 +3283,386 @@ describe('TraeX native thread metadata', () => {
     expect(readTraexThreadDetails(['old-native'], dbPath).get('old-native')).toMatchObject({ title: 'Old schema title' });
     expect(readTraexThreadTitle('old-native', dbPath)).toBe('Old schema title');
     expect(readTraexThreadTitle('old-botmux', dbPath)).toBeUndefined();
+  });
+});
+
+
+describe('createTraexHistoryDeltaCursor (polled history.jsonl receipt, #3583)', () => {
+  let histPath: string;
+
+  function histLine(sessionId: string | undefined, text: string): string {
+    const record: Record<string, unknown> = { ts: 1785900000, text };
+    if (sessionId !== undefined) record.session_id = sessionId;
+    return `${JSON.stringify(record)}\n`;
+  }
+
+  function noiseLine(i: number, bytes = 220): string {
+    return histLine(`noise-${(i % 9000) + 1}`, `unrelated turn ${i} ${'x'.repeat(bytes)}`);
+  }
+
+  beforeEach(() => {
+    histPath = join(dir, 'history.jsonl');
+  });
+
+  it('never matches at or before baseByte, and reads each appended byte exactly once across polls', () => {
+    const target = 'parked while busy';
+    // The baseline already contains our text (an earlier turn): it must never match.
+    writeFileSync(histPath, histLine('sid-base', target) + noiseLine(0));
+    const baseByte = statSync(histPath).size;
+
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    expect(cursor.match(target).found).toBe(false);
+    expect(cursor.bytesRead()).toBe(0);
+
+    // 30 receipt polls while the GLOBAL submit log keeps growing from other panes.
+    let appended = 0;
+    for (let i = 1; i <= 30; i++) {
+      const chunk = noiseLine(i) + noiseLine(i + 100);
+      appendFileSync(histPath, chunk);
+      appended += Buffer.byteLength(chunk);
+      // The worker fires the owned and the any-text closure on the same tick;
+      // the second call must not touch the disk while nothing settles.
+      expect(cursor.match(target, () => false).found).toBe(false);
+      expect(cursor.match(target).found).toBe(false);
+    }
+    expect(cursor.bytesRead()).toBe(appended);
+
+    // Our receipt finally lands: only this poll's new bytes are read.
+    const receipt = histLine('sid-owned', target);
+    appendFileSync(histPath, receipt);
+    appended += Buffer.byteLength(receipt);
+    expect(cursor.match(target, (sid) => sid === 'sid-owned')).toEqual({
+      found: true,
+      cliSessionId: 'sid-owned',
+    });
+    expect(cursor.bytesRead()).toBe(appended);
+
+    // No growth afterwards: no more disk reads.
+    expect(cursor.match(target, () => true).found).toBe(true);
+    expect(cursor.bytesRead()).toBe(appended);
+  });
+
+  it('re-probes an earlier foreign same-text line after ownership flips, with no new bytes', () => {
+    const target = 'duplicate text';
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    const foreignSid = 'sid-foreign';
+
+    appendFileSync(histPath, histLine(foreignSid, target));
+    // Ownership enumeration does not know this rollout yet (lazy fd, #3444).
+    expect(cursor.match(target, (sid) => sid === 'sid-owned').found).toBe(false);
+    const bytesAfterFirst = cursor.bytesRead();
+
+    // Next poll: no file growth, but the pane's rollout fd is now open.
+    expect(cursor.match(target, (sid) => sid === foreignSid)).toEqual({
+      found: true,
+      cliSessionId: foreignSid,
+    });
+    expect(cursor.bytesRead()).toBe(bytesAfterFirst);
+  });
+
+  it('keeps earliest-wins ordering: foreign-first rejected for owned, any-text sees the earliest', () => {
+    const target = 'duplicate text';
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    appendFileSync(histPath, histLine('sid-foreign', target));
+    appendFileSync(histPath, histLine('sid-owned', target));
+
+    expect(cursor.match(target, (sid) => sid === 'sid-owned')).toEqual({
+      found: true,
+      cliSessionId: 'sid-owned',
+    });
+
+    const anyCursor = createTraexHistoryDeltaCursor(histPath, 0);
+    expect(anyCursor.match(target)).toEqual({ found: true, cliSessionId: 'sid-foreign' });
+  });
+
+  it('carries a half-written line across polls, including a multibyte char split mid-UTF8', () => {
+    const target = '中文 parked 🚀 message';
+    const fullBytes = Buffer.from(histLine('sid-mb', target), 'utf8');
+
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    // Cut one byte into the 3-byte UTF-8 sequence of 中 (e5 90 ad).
+    const charOffset = fullBytes.indexOf(0xe5);
+    const cutBytes = charOffset + 1;
+    appendFileSync(histPath, fullBytes.subarray(0, cutBytes));
+    expect(cursor.match(target).found).toBe(false);
+
+    appendFileSync(histPath, fullBytes.subarray(cutBytes));
+    expect(cursor.match(target)).toEqual({ found: true, cliSessionId: 'sid-mb' });
+
+    // A second line under a NEW cursor (one cursor per submit), also split mid-byte.
+    const cursor2 = createTraexHistoryDeltaCursor(histPath, statSync(histPath).size);
+    const second = Buffer.from(histLine('sid-mb2', '第二条'), 'utf8');
+    appendFileSync(histPath, second.subarray(0, 5));
+    expect(cursor2.match('第二条').found).toBe(false);
+    appendFileSync(histPath, second.subarray(5));
+    expect(cursor2.match('第二条')).toEqual({ found: true, cliSessionId: 'sid-mb2' });
+  });
+
+  it('treats an absent file as not-found and starts scanning once it appears', () => {
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    expect(cursor.match('anything').found).toBe(false);
+    appendFileSync(histPath, histLine('sid-new', 'first ever submit'));
+    expect(cursor.match('first ever submit')).toEqual({
+      found: true,
+      cliSessionId: 'sid-new',
+    });
+  });
+
+  it('rescans a rotated/truncated file from byte 0 and keeps probing earlier candidates', () => {
+    const target = 'parked message';
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+
+    appendFileSync(histPath, histLine('sid-foreign', target));
+    expect(cursor.match(target, (sid) => sid === 'sid-owned').found).toBe(false);
+
+    // Rotation replaces the file with a SMALLER file (size < cursor position).
+    writeFileSync(histPath, histLine('sid-owned', target));
+    expect(cursor.match(target, (sid) => sid === 'sid-owned')).toEqual({
+      found: true,
+      cliSessionId: 'sid-owned',
+    });
+
+    // Rotation whose replacement lacks our receipt: observed evidence keeps the
+    // now-passing filter confirmed; a non-owner filter rescans the new file from 0.
+    const cursor2 = createTraexHistoryDeltaCursor(histPath, 0);
+    expect(cursor2.match(target).found).toBe(true);
+    writeFileSync(histPath, histLine('sid-other', 'rotated unrelated'));
+    expect(cursor2.match(target, () => true).found).toBe(true);
+    expect(cursor2.match(target, (sid) => sid === 'sid-other').found).toBe(false);
+    appendFileSync(histPath, histLine('sid-other', target));
+    expect(cursor2.match(target, (sid) => sid === 'sid-other')).toEqual({
+      found: true,
+      cliSessionId: 'sid-other',
+    });
+  });
+
+  it('normalises CRLF/CR the same way as the stateless matcher', () => {
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    appendFileSync(histPath, histLine('sid-crlf', 'line one\nline two'));
+    expect(cursor.match('line one\r\nline two')).toEqual({
+      found: true,
+      cliSessionId: 'sid-crlf',
+    });
+  });
+
+  it('differential: poll-by-poll results equal fresh stateless scans under evolving ownership', () => {
+    const target = 'the parked differential message';
+    const sids = ['sid-a', 'sid-b', 'sid-c', 'sid-d', 'sid-e'];
+    writeFileSync(histPath, histLine('sid-prefix', target) + noiseLine(77));
+    const baseByte = statSync(histPath).size;
+
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    const owned = new Set<string>();
+
+    // Deterministic LCG so failures are reproducible.
+    let seed = 0x1234abcd;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
+
+    let lineNo = 0;
+    for (let poll = 0; poll < 80; poll++) {
+      // A lazily-opened rollout fd may make a previously foreign sid owned.
+      if (rand() < 0.08 && owned.size < sids.length) owned.add(sids[owned.size]);
+
+      const chunks = Math.floor(rand() * 4);
+      for (let c = 0; c < chunks; c++) {
+        if (rand() < 0.18) {
+          const sid = sids[Math.floor(rand() * sids.length)];
+          const line = histLine(sid, target);
+          if (rand() < 0.5) {
+            // Fragment the receipt line across two appends (no newline first).
+            const at = Math.max(1, Math.floor(rand() * (line.length - 1)));
+            appendFileSync(histPath, line.slice(0, at));
+            appendFileSync(histPath, line.slice(at));
+          } else {
+            appendFileSync(histPath, line);
+          }
+        } else {
+          appendFileSync(histPath, noiseLine(lineNo++));
+        }
+      }
+
+      const filter = (sid: string | undefined) => sid !== undefined && owned.has(sid);
+      // Stateless reference: a fresh full-delta scan on every poll.
+      expect(cursor.match(target, filter)).toEqual(
+        traexHistoryMatchDelta(histPath, baseByte, target, filter),
+      );
+      // The any-text closure fires on the same tick and shares the cursor.
+      expect(cursor.match(target)).toEqual(
+        traexHistoryMatchDelta(histPath, baseByte, target),
+      );
+    }
+
+    // Incremental read bound: the cursor can never read more bytes than were
+    // appended (it settles as soon as evidence is found, so it usually reads
+    // far less than the final size), whereas N stateless scans re-read the
+    // whole delta every poll (triangular volume).
+    const finalSize = statSync(histPath).size;
+    expect(finalSize).toBeGreaterThan(baseByte);
+    expect(cursor.bytesRead()).toBeGreaterThan(0);
+    expect(cursor.bytesRead()).toBeLessThanOrEqual(finalSize - baseByte);
+  });
+
+  it('P2-1: a same-inode truncate must not confirm a same-text line at or before baseByte', () => {
+    const target = 'duplicate text from an earlier turn';
+    const oldLine = histLine('sid-before-base', target);
+    const noise = histLine('sid-noise', `unrelated ${'x'.repeat(120)}`);
+    writeFileSync(histPath, oldLine + noise);
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    expect(cursor.match(target).found).toBe(false);
+
+    // The submit's own Enter never writes a receipt; truncation leaves only the
+    // pre-baseByte same-text prefix. Rescanning from 0 would falsely confirm
+    // the earlier turn's line as this submit's receipt.
+    writeFileSync(histPath, oldLine);
+    expect(statSync(histPath).size).toBeLessThan(baseByte);
+    expect(cursor.match(target)).toEqual({ found: false });
+    expect(cursor.match(target, (sid) => sid === 'sid-before-base').found).toBe(false);
+    // The stateless reference shares the fixed-baseByte boundary.
+    expect(traexHistoryMatchDelta(histPath, baseByte, target).found).toBe(false);
+  });
+
+  it('P2-2: an atomic same-size rename replacement is rescanned from baseByte', () => {
+    const target = 'rename replacement receipt';
+    const basePrefix = 'p'.repeat(62);
+    writeFileSync(histPath, basePrefix);
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    // Advance the cursor past baseByte to POS with unrelated appended bytes.
+    appendFileSync(histPath, 'n'.repeat(109));
+    const pos = statSync(histPath).size;
+    cursor.match(target);
+    expect(pos).toBeGreaterThan(baseByte);
+
+    // Atomic replace via temp file + rename: new inode, same size as `pos`,
+    // receipt starts exactly at baseByte (inside the window the oracle scans).
+    const receipt = histLine('owned-sid', target);
+    let replacement = 'q'.repeat(baseByte) + receipt;
+    replacement += 'd'.repeat(Math.max(0, pos - Buffer.byteLength(replacement)));
+    const tmp = `${histPath}.new`;
+    writeFileSync(tmp, replacement);
+    renameSync(tmp, histPath);
+    expect(statSync(histPath).size).toBe(pos);
+
+    expect(cursor.match(target, (sid) => sid === 'owned-sid')).toEqual({
+      found: true,
+      cliSessionId: 'owned-sid',
+    });
+    expect(
+      traexHistoryMatchDelta(histPath, baseByte, target, (sid) => sid === 'owned-sid'),
+    ).toEqual({ found: true, cliSessionId: 'owned-sid' });
+  });
+
+  it('P2-2: a larger rename replacement still surfaces a receipt in [baseByte,pos)', () => {
+    const target = 'larger rename replacement receipt';
+    writeFileSync(histPath, 'p'.repeat(62));
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    appendFileSync(histPath, 'n'.repeat(97));
+    cursor.match(target);
+
+    const receipt = histLine('owned-sid', target);
+    const newSize = 216;
+    let replacement = 'q'.repeat(baseByte) + receipt;
+    replacement += 'd'.repeat(Math.max(0, newSize - Buffer.byteLength(replacement)));
+    const tmp = `${histPath}.new`;
+    writeFileSync(tmp, replacement);
+    renameSync(tmp, histPath);
+
+    expect(cursor.match(target, (sid) => sid === 'owned-sid')).toEqual({
+      found: true,
+      cliSessionId: 'owned-sid',
+    });
+  });
+
+  it('P2-1 boundary: a renamed replacement whose only same-text line is below baseByte does not match', () => {
+    const target = 'below base in replacement';
+    writeFileSync(histPath, 'p'.repeat(80));
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    appendFileSync(histPath, 'n'.repeat(40));
+    cursor.match(target);
+
+    // New inode replacement: same-text line lives in the excluded prefix, plus
+    // an unrelated tail that pushes the file past baseByte.
+    const tmp = `${histPath}.new`;
+    writeFileSync(tmp, histLine('old-sid', target) + 't'.repeat(baseByte + 20));
+    renameSync(tmp, histPath);
+    expect(cursor.match(target).found).toBe(false);
+  });
+
+  it('cap overflow: a dropped 65th sid is still found by the owned query after late ownership', () => {
+    const target = 'cap overflow identical text';
+    const cursor = createTraexHistoryDeltaCursor(histPath, 0);
+    // 65 distinct sibling sessions submit the identical text; cache keeps 64.
+    for (let i = 0; i < 65; i++) appendFileSync(histPath, histLine(`sid-${i}`, target));
+    // First owned query: nobody owned yet.
+    expect(cursor.match(target, () => false).found).toBe(false);
+    // Any-text still confirms from the earliest retained candidate.
+    expect(cursor.match(target).found).toBe(true);
+    // The dropped last sid (sid-64) gains its rollout fd late; the owned query
+    // falls back to the authoritative full scan and must find it.
+    expect(cursor.match(target, (sid) => sid === 'sid-64')).toEqual({
+      found: true,
+      cliSessionId: 'sid-64',
+    });
+  });
+
+  it('R2-A: same-inode truncate-and-regrow to the same size is detected by the content anchor', () => {
+    const target = 'copytruncate same-size receipt';
+    const receipt = histLine('owned-sid', target);
+    const basePrefix = 'p'.repeat(62);
+    writeFileSync(histPath, basePrefix);
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    // Advance the frontier to a position POS with unrelated bytes, then poll so
+    // the cursor records the tail anchor and pos == POS.
+    appendFileSync(histPath, 'n'.repeat(113));
+    const pos = statSync(histPath).size;
+    expect(pos).toBe(175);
+    cursor.match(target);
+    const inoBefore = statSync(histPath).ino;
+
+    // copytruncate-shaped rewrite: same path, same inode, regrown to exactly
+    // POS before the next poll, with the receipt inside [baseByte, POS).
+    let rewritten = 'q'.repeat(baseByte) + receipt;
+    rewritten += 'd'.repeat(Math.max(0, pos - Buffer.byteLength(rewritten)));
+    writeFileSync(histPath, rewritten);
+    const st = statSync(histPath);
+    expect(st.ino).toBe(inoBefore);
+    expect(st.size).toBe(pos);
+
+    expect(cursor.match(target, (sid) => sid === 'owned-sid')).toEqual({
+      found: true,
+      cliSessionId: 'owned-sid',
+    });
+    expect(
+      traexHistoryMatchDelta(histPath, baseByte, target, (sid) => sid === 'owned-sid'),
+    ).toEqual({ found: true, cliSessionId: 'owned-sid' });
+  });
+
+  it('R2-B: unlink/recreate (even with inode reuse) still surfaces the new receipt', () => {
+    const target = 'recreated file receipt';
+    const receipt = histLine('new-sid', target);
+    writeFileSync(histPath, 'p'.repeat(40));
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    appendFileSync(histPath, histLine('old-noise', 'z'.repeat(60)));
+    const oldSize = statSync(histPath).size;
+    cursor.match(target);
+
+    unlinkSync(histPath);
+    let recreated = 'q'.repeat(baseByte) + receipt;
+    recreated += 'd'.repeat(Math.max(0, oldSize - Buffer.byteLength(recreated)));
+    writeFileSync(histPath, recreated);
+    expect(statSync(histPath).size).toBe(oldSize);
+
+    expect(cursor.match(target, (sid) => sid === 'new-sid')).toEqual({
+      found: true,
+      cliSessionId: 'new-sid',
+    });
   });
 });

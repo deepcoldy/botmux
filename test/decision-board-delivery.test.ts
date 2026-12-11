@@ -99,6 +99,7 @@ vi.mock('../src/core/session-activity.js', () => ({
 }));
 
 import { deliverOwnerBatchTurn } from '../src/core/session-manager.js';
+import { recordDispatchInputCommit } from '../src/core/dispatch.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as sessionActivity from '../src/core/session-activity.js';
 import { sessionKey } from '../src/core/types.js';
@@ -165,6 +166,87 @@ describe('deliverOwnerBatchTurn', () => {
     expect(JSON.stringify(payload)).toContain('/tmp/x.png');
     expect(wp.forkWorker).not.toHaveBeenCalled();
     expect(map.size).toBe(1);
+  });
+
+  it('Super-Agent 稳定 turnId 重投复用已交接会话，不向 Worker 注入第二次', async () => {
+    const map = new Map<string, any>();
+    const ds = liveSession(map);
+    const input = {
+      ...INPUT,
+      turnId: 'sa-pt:om_crash:T-1',
+      prompt: '继续处理崩溃前的原始消息',
+      announcement: { texts: [], images: [] },
+      attachments: [],
+    };
+    const first = await deliverOwnerBatchTurn(input, map, () => false);
+    const second = await deliverOwnerBatchTurn(input, map, () => false);
+    expect(second).toEqual({ sessionId: first.sessionId, created: false });
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(ds.superAgentAcceptedTurnIds?.has(input.turnId)).toBe(true);
+
+    await deliverOwnerBatchTurn({ ...input, turnId: 'sa-pt:om_next:T-1' }, map, () => false);
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(2);
+  });
+
+  it('Super-Agent 重启仅由 Worker commit 收据抑制重投，未 commit 的进程内标记不误挡恢复', async () => {
+    const map = new Map<string, any>();
+    const ds = liveSession(map);
+    const input = {
+      ...INPUT,
+      turnId: 'sa-pt:om_before_commit:T-1',
+      announcement: { texts: [], images: [] },
+      attachments: [],
+    };
+    await deliverOwnerBatchTurn(input, map, () => false);
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(1);
+
+    const restarted = { ...ds, superAgentAcceptedTurnIds: undefined, worker: { killed: false } };
+    map.set(sessionKey('oc_steward', 'app_s'), restarted);
+    await deliverOwnerBatchTurn(input, map, () => false);
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(2);
+
+    const committed = {
+      ...restarted,
+      superAgentAcceptedTurnIds: undefined,
+      session: { ...restarted.session, scope: 'chat', workerGeneration: 1, currentReplyTarget: undefined, replyTargets: undefined },
+    };
+    expect(recordDispatchInputCommit(committed.session, input.turnId, 1)).toBe(true);
+    expect(committed.session.superAgentInputReceipts?.[input.turnId]?.workerGeneration).toBe(1);
+    map.set(sessionKey('oc_steward', 'app_s'), committed);
+    const deduped = await deliverOwnerBatchTurn(input, map, () => false);
+    expect(deduped.created).toBe(false);
+    expect(wp.sendWorkerInput).toHaveBeenCalledTimes(2);
+  });
+
+  it('Super-Agent adopt 恢复精确 closed session，并按新会话显式工作目录启动', async () => {
+    const map = new Map<string, any>();
+    const old = liveSession(map);
+    const oldId = old.session.sessionId;
+    sessionStore.closeSession(oldId);
+    map.clear();
+    const adopted = await deliverOwnerBatchTurn({
+      ...INPUT,
+      turnId: 'sa-adopt:T-1:1000',
+      prompt: '恢复原 transcript 后继续',
+      announcement: { texts: [], images: [] },
+      attachments: [],
+      resumeClosedSessionId: oldId,
+    }, map, () => false);
+    expect(adopted.sessionId).toBe(oldId);
+    expect(wp.forkWorker).toHaveBeenCalledTimes(1);
+    expect(wp.sendWorkerInput).not.toHaveBeenCalled();
+
+    const freshMap = new Map<string, any>();
+    await deliverOwnerBatchTurn({
+      ...INPUT,
+      turnId: 'sa-init:T-2:1000',
+      announcement: { texts: [], images: [] },
+      attachments: [],
+      workingDir: '/repo/superagent-explicit',
+    }, freshMap, () => false);
+    const fresh = freshMap.get(sessionKey('oc_steward', 'app_s'));
+    expect(fresh.workingDir).toBe('/repo/superagent-explicit');
+    expect(fresh.session.workingDir).toBe('/repo/superagent-explicit');
   });
 
   it('没有会话：新建 chat 级会话，首轮就是批次消息', async () => {

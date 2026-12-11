@@ -29,6 +29,7 @@ import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
+import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
 import { normalizeSessionOwnerReminderConfig } from '../core/session-owner-reminder.js';
 import type { SessionOwnerReminderConfig } from '../core/session-owner-reminder-config.js';
 
@@ -374,6 +375,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       return parsed.ok ? parsed.value : null;
     })(),
     oncallSelfImprovement: oncallImprovementConfig(j?.oncallSelfImprovement),
+    superAgent: (() => {
+      const parsed = normalizeSuperAgentConfig(j?.superAgent);
+      return parsed.ok ? parsed.value : null;
+    })(),
     ownerGroupFollow: j?.ownerGroupFollow && typeof j.ownerGroupFollow === 'object' ? j.ownerGroupFollow : null,
     noProgressNotify: j?.noProgressNotify && typeof j.noProgressNotify === 'object' ? j.noProgressNotify : null,
     executionConcurrency: j?.executionConcurrency && typeof j.executionConcurrency === 'object' ? j.executionConcurrency : null,
@@ -496,6 +501,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   botLoopBreaker: { enabled?: boolean; limit?: number } | null;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
+  superAgent: unknown;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
   herdr: HerdrBackendConfig | null;
@@ -559,6 +565,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
+    superAgent: rawEntry?.superAgent,
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
     sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,

@@ -62,6 +62,21 @@ export const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
+    id: 'superagent',
+    href: '#/superagent',
+    labelKey: 'nav.superAgent',
+    aliases: ['superagent', '超级智能体', '全局路由', '订阅直通'],
+    manage: true,
+    icon: (
+      <>
+        <circle cx="8" cy="3.2" r="2" />
+        <circle cx="3.2" cy="12.4" r="1.8" />
+        <circle cx="12.8" cy="12.4" r="1.8" />
+        <path d="M7 5 4.2 10.7M9 5 11.8 10.7M5 12.4h6" />
+      </>
+    ),
+  },
+  {
     // 驾驶舱（Agent Workbench）：桌面/移动壳内与带沉浸式标记的直达入口是无边框壳
     // （见 workbenchSurface），从侧边栏进入时走正常壳。不属于 manage 项。
     id: 'agent-workbench',
@@ -134,7 +149,7 @@ export const NAV_ITEMS: NavItem[] = [
  */
 export const NAV_GROUPS: Array<{ id: string; labelKey: string; items: string[] }> = [
   { id: 'overview', labelKey: 'nav.group.overview', items: ['overview'] },
-  { id: 'collab', labelKey: 'nav.group.collab', items: ['sessions', 'decision-board', 'task-routing', 'agent-workbench', 'groups', 'schedules', 'workflows'] },
+  { id: 'collab', labelKey: 'nav.group.collab', items: ['sessions', 'decision-board', 'task-routing', 'superagent', 'agent-workbench', 'groups', 'schedules', 'workflows'] },
   { id: 'workforce', labelKey: 'nav.group.workforce', items: ['roles', 'federation', 'skills', 'customization', 'message-listeners', 'doc-watches', 'bot-defaults', 'agents'] },
   { id: 'analytics', labelKey: 'nav.group.analytics', items: ['monitoring', 'insights', 'feedback', 'usage'] },
   { id: 'manage', labelKey: 'nav.group.manage', items: ['terminal', 'authorizations', 'connectors', 'plugins', 'whiteboards', 'settings'] },

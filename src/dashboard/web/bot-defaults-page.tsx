@@ -37,6 +37,13 @@ import {
   TASK_ROUTING_LIMITS,
   type TaskRoutingCostTier,
 } from '../../core/task-routing/model.js';
+import {
+  SUPERAGENT_GLOBAL_SCOPES,
+  SUPERAGENT_LIMITS,
+  SUPERAGENT_ROUTER_SESSION_MODES,
+  type SuperAgentGlobalScope,
+  type SuperAgentRouterSessionMode,
+} from '../../core/superagent/model.js';
 import { DEFAULT_OWNER_REMINDER_QUIET_HOURS, normalizeOwnerReminderQuietHours } from '../../core/session-owner-reminder-quiet-hours.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import type { OncallPresetOptions } from '../../services/oncall-preset-options.js';
@@ -2117,7 +2124,7 @@ export function BotDefaultsCard(props: {
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
           <BdTabGrid filter={filterForTab('sessions')}>
-            <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} bots={props.bots} patchBot={patchBot} putCardPref={putCardPref} active={activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
@@ -11698,8 +11705,10 @@ function summaryRange(bot: BotDefaultsRow): { limit: number; sinceHours: number 
 
 function SessionModeSection(props: {
   bot: BotDefaultsRow;
+  bots?: BotDefaultsRow[];
   patchBot: PatchBot;
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
+  active?: boolean;
 }) {
   const tr = useT();
   const [nativeRegular,setNativeRegular]=useState<'user'|'chat'>(props.bot.providerSessionMode?.regularGroupReplyMode??'user');
@@ -11709,6 +11718,50 @@ function SessionModeSection(props: {
   const [mention, setMention] = useState(mentionMode(props.bot));
   const [docMode, setDocMode] = useState(props.bot.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
   const [busy, setBusy] = useState<string | null>(null);
+  const [superAgentModeStatus, setSuperAgentModeStatus] = useState<StatusMessage>(null);
+  const superAgentEnabled = props.bot.superAgent?.enabled === true;
+  const superAgentEligible = props.bot.apiOnly !== true;
+  const conversationModeRef = useRef<HTMLDivElement | null>(null);
+  const conversationMode: 'standard' | 'superagent' = superAgentEnabled ? 'superagent' : 'standard';
+  const conversationModeOptions: ReadonlyArray<{ value: 'standard' | 'superagent'; name: string; short: string }> = [
+    {
+      value: 'standard',
+      name: tr('botDefaults.conversationArchStandard'),
+      short: tr('botDefaults.conversationArchStandardDesc'),
+    },
+    {
+      value: 'superagent',
+      name: tr('botDefaults.conversationArchSuperAgent'),
+      short: tr('botDefaults.conversationArchSuperAgentDesc'),
+    },
+  ];
+  useEffect(() => { setSuperAgentModeStatus(null); }, [props.bot.larkAppId]);
+
+  async function switchConversationArchitecture(next: 'standard' | 'superagent'): Promise<void> {
+    if ((next === 'superagent') === superAgentEnabled) return;
+    const payload = next === 'superagent'
+      ? {
+          ...(props.bot.superAgent ?? {}),
+          enabled: true,
+          routerSessionMode: props.bot.superAgent?.routerSessionMode ?? 'unified',
+          // 与服务端归一化、完整配置表单一致，默认最小范围 allowlist；
+          // all_chats 是显式放宽，必须由用户在高级表单里主动选择。
+          globalScope: props.bot.superAgent?.globalScope ?? 'allowlist',
+          includeDm: props.bot.superAgent?.includeDm !== false,
+        }
+      : null;
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/super-agent`, {
+        superAgent: payload,
+      }),
+      setStatus: setSuperAgentModeStatus,
+      setBusy: on => setBusy(on ? 'superagent' : null),
+      saved: tr('botDefaults.superAgentSaved'),
+      onSaved: body => {
+        props.patchBot(props.bot.larkAppId, { superAgent: body.superAgent ?? null });
+      },
+    });
+  }
   const [p2pStatus, setP2pStatus] = useState<StatusMessage>(null);
   const [regularStatus, setRegularStatus] = useState<StatusMessage>(null);
   const [mentionStatus, setMentionStatus] = useState<StatusMessage>(null);
@@ -11885,6 +11938,77 @@ function SessionModeSection(props: {
       <h3 className="bd-section-title">{tr('botDefaults.sectionSessionMode')}</h3>
       <p className="bd-session-mode-intro">{tr('botDefaults.sessionModeIntro')}</p>
 
+      {superAgentEligible ? (
+        <div className="bd-mode-group" id="bd-super-agent-mode">
+          <div className="bd-mode-group-head">
+            <div className="bd-mode-group-heading">
+              <h4 className="bd-mode-group-title">{tr('botDefaults.conversationArchTitle')}</h4>
+              <span className="bd-mode-group-sub">{tr('botDefaults.conversationArchSub')}</span>
+            </div>
+          </div>
+          <div className="bd-mode-opts-wrap">
+            <div
+              ref={conversationModeRef}
+              className="bd-mode-opt-grid"
+              role="radiogroup"
+              aria-label={tr('botDefaults.conversationArchTitle')}
+              data-input="conversationArchitecture"
+              style={{ '--bd-wide-cols': '2', '--bd-narrow-cols': '1' } as React.CSSProperties}
+            >
+              {conversationModeOptions.map((option, index) => {
+                const selected = option.value === conversationMode;
+                const move = (delta: number) => {
+                  const target = (index + delta + conversationModeOptions.length) % conversationModeOptions.length;
+                  conversationModeRef.current?.querySelectorAll<HTMLButtonElement>('.bd-mode-opt')[target]?.focus();
+                  void switchConversationArchitecture(conversationModeOptions[target].value);
+                };
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
+                    disabled={busy === 'superagent'}
+                    className={`bd-mode-opt${selected ? ' is-selected' : ''}`}
+                    data-value={option.value}
+                    onClick={() => { if (busy !== 'superagent') void switchConversationArchitecture(option.value); }}
+                    onKeyDown={event => {
+                      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                        event.preventDefault();
+                        move(1);
+                      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                        event.preventDefault();
+                        move(-1);
+                      }
+                    }}
+                  >
+                    <span className={`bd-mode-opt-radio${selected ? ' is-on' : ''}`} aria-hidden="true" />
+                    <span className="bd-mode-opt-text">
+                      <span className="bd-mode-opt-name">{option.name}</span>
+                      <span className="bd-mode-opt-short">{option.short}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="bd-mode-group-side">
+            <StatusSpan status={superAgentModeStatus} attr={{ 'data-super-agent-mode-status': '' }} />
+          </div>
+          {superAgentEnabled ? (
+            <SuperAgentModePanel
+              bot={props.bot}
+              bots={props.bots}
+              patchBot={props.patchBot}
+              active={props.active}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {!superAgentEnabled ? (
+        <>
       <ModeOptionGroup<'thread' | 'chat' | 'group'>
         dataInput="p2pMode"
         groupName={tr('botDefaults.groupP2p')}
@@ -11924,6 +12048,8 @@ function SessionModeSection(props: {
       >
         <div className="bd-mode-group-side"><StatusSpan status={regularStatus} attr={{ 'data-regular-group-status': '' }} /></div>
       </ModeOptionGroup>
+        </>
+      ) : null}
 
       <ModeOptionGroup
         dataInput="regularGroupMentionMode"
@@ -12149,6 +12275,314 @@ export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: Patch
         </div>
       ) : null}
     </section>
+  );
+}
+
+/** Super-Agent 对话模式展开的配置面板（隶属于 SessionModeSection）。 */
+function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow[]; patchBot: PatchBot; active?: boolean }) {
+  const tr = useT();
+  const appId = props.bot.larkAppId;
+  const current = props.bot.superAgent ?? null;
+
+  const savedRouterMode: SuperAgentRouterSessionMode = current?.routerSessionMode ?? 'unified';
+  const savedRouterHomeChat = current?.routerHomeChatId ?? '';
+  const savedScope: SuperAgentGlobalScope = current?.globalScope ?? 'allowlist';
+  const savedIncludeDm = current?.includeDm !== false;
+  const savedWorkerChat = current?.defaultWorkerChatId ?? '';
+  const savedWorkerApp = current?.defaultWorkerAppId ?? '';
+  const savedGlobalChatsKey = JSON.stringify(current?.globalChatIds ?? []);
+  const savedExcludedChatsKey = JSON.stringify(current?.excludedChatIds ?? []);
+  const savedInlineTickets = String(current?.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets);
+  const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
+  const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
+  const savedRouterPrompt = current?.routerPrompt ?? '';
+
+  const [routerSessionMode, setRouterSessionMode] = useState<SuperAgentRouterSessionMode>(savedRouterMode);
+  const [routerHomeChatId, setRouterHomeChatId] = useState(savedRouterHomeChat);
+  const [globalScope, setGlobalScope] = useState<SuperAgentGlobalScope>(savedScope);
+  const [includeDm, setIncludeDm] = useState<boolean>(savedIncludeDm);
+  const [defaultWorkerChatId, setDefaultWorkerChatId] = useState(savedWorkerChat);
+  const [defaultWorkerAppId, setDefaultWorkerAppId] = useState(savedWorkerApp);
+  const [globalChatIds, setGlobalChatIds] = useState<string[]>(() => current?.globalChatIds ?? []);
+  const [excludedChatIds, setExcludedChatIds] = useState<string[]>(() => current?.excludedChatIds ?? []);
+  const [maxInlineTickets, setMaxInlineTickets] = useState(savedInlineTickets);
+  const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
+  const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
+  const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [chats, setChats] = useState<GroupChat[] | null>(null);
+  const chatsGateRef = useRef(createOncePerKeyGate());
+  const [busy, setBusy] = useState(false);
+  const [formStatus, setFormStatus] = useState<StatusMessage>(null);
+  const routerHomePickerId = useId();
+  const workerChatPickerId = useId();
+  const workerBotPickerId = useId();
+  const globalChatsPickerId = useId();
+  const excludedChatsPickerId = useId();
+
+  useEffect(() => {
+    setRouterSessionMode(savedRouterMode);
+    setRouterHomeChatId(savedRouterHomeChat);
+    setGlobalScope(savedScope);
+    setIncludeDm(savedIncludeDm);
+    setDefaultWorkerChatId(savedWorkerChat);
+    setDefaultWorkerAppId(savedWorkerApp);
+    setGlobalChatIds(JSON.parse(savedGlobalChatsKey) as string[]);
+    setExcludedChatIds(JSON.parse(savedExcludedChatsKey) as string[]);
+    setMaxInlineTickets(savedInlineTickets);
+    setMaxHandbacks(savedMaxHandbacks);
+    setStickyWindowMs(savedStickyMs);
+    setRouterPrompt(savedRouterPrompt);
+    setFormStatus(null);
+  }, [
+    appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
+    savedGlobalChatsKey, savedExcludedChatsKey, savedInlineTickets, savedMaxHandbacks,
+    savedStickyMs, savedRouterPrompt,
+  ]);
+
+  useEffect(() => {
+    if (props.active === false) return;
+    if (!chatsGateRef.current.claim(appId)) return;
+    setChats(null);
+    void fetchGroupsSnapshot().then(snapshot => {
+      if (!chatsGateRef.current.claimed(appId)) return;
+      setChats(snapshot.chats.filter(chat => chat.memberBots.some(member => member.larkAppId === appId && member.inChat)));
+    }).catch(() => {
+      setChats([]);
+      chatsGateRef.current.release(appId);
+    });
+  }, [appId, props.active]);
+
+  function buildPayload(): Record<string, unknown> {
+    const cleanGlobalChats = [...new Set(globalChatIds.map(s => s.trim()).filter(Boolean))];
+    const cleanExcludedChats = [...new Set(excludedChatIds.map(s => s.trim()).filter(Boolean))];
+    return {
+      enabled: true,
+      routerSessionMode,
+      ...(routerHomeChatId.trim() ? { routerHomeChatId: routerHomeChatId.trim() } : {}),
+      globalScope,
+      includeDm,
+      ...(cleanGlobalChats.length > 0 ? { globalChatIds: cleanGlobalChats } : {}),
+      ...(cleanExcludedChats.length > 0 ? { excludedChatIds: cleanExcludedChats } : {}),
+      ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
+      ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
+      ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
+      maxInlineTickets: Number(maxInlineTickets) || SUPERAGENT_LIMITS.defaultInlineTickets,
+      maxHandbacksPerMessage: Number(maxHandbacks) || SUPERAGENT_LIMITS.defaultHandbacksPerMessage,
+      stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
+    };
+  }
+
+  const noRouterHome = '__superagent_auto_router_home__';
+  const noWorkerChat = '__superagent_no_worker_chat__';
+  const knownChatIds = new Set((chats ?? []).map(chat => chat.chatId));
+  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds].filter(id => id && !knownChatIds.has(id)))]
+    .map(chatId => ({ chatId }));
+  const allGroupOptions = [...(chats ?? []), ...extraChatEntries];
+  const routerHomeOptions = [{ chatId: noRouterHome, name: tr('botDefaults.superAgentRouterHomeAuto') }, ...allGroupOptions];
+  const workerChatOptions = [{ chatId: noWorkerChat, name: tr('botDefaults.superAgentWorkerChatDefault') }, ...allGroupOptions];
+  const workerBotOptions = (props.bots ?? []).filter(item => item.larkAppId !== appId && item.larkAppId.startsWith('cli_'));
+
+  async function saveForm(): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(appId)}/super-agent`, {
+        superAgent: buildPayload(),
+      }),
+      setStatus: setFormStatus,
+      setBusy,
+      saved: tr('botDefaults.superAgentSaved'),
+      onSaved: body => {
+        props.patchBot(appId, { superAgent: body.superAgent ?? null });
+      },
+    });
+  }
+
+  return (
+    <div className="bd-tr-section" aria-busy={busy} data-super-agent-section>
+      <div className="bd-tr-profile-fields">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterSessionModeHelp')}>{tr('botDefaults.superAgentRouterSessionMode')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentRouterSessionMode')}>
+              {SUPERAGENT_ROUTER_SESSION_MODES.map(modeOpt => (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={routerSessionMode === modeOpt}
+                  className={`bd-tr-tier-btn${routerSessionMode === modeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setRouterSessionMode(modeOpt)}
+                >
+                  {modeOpt === 'unified' ? tr('botDefaults.superAgentRouterModeUnified') : tr('botDefaults.superAgentRouterModePerChat')}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {routerSessionMode === 'unified' ? (
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.superAgentRouterHomeChatHelp')}>{tr('botDefaults.superAgentRouterHomeChat')}</FieldTitle>
+              <SearchableGroupPicker
+                id={routerHomePickerId}
+                label={tr('botDefaults.superAgentRouterHomeChat')}
+                groups={routerHomeOptions}
+                value={routerHomeChatId || noRouterHome}
+                disabled={busy || chats === null}
+                placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentRouterHomeAuto')}
+                searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+                emptyLabel={tr('botDefaults.stewardChatEmpty')}
+                selectedCountLabel={count => String(count)}
+                onChange={value => setRouterHomeChatId(value === noRouterHome ? '' : String(value))}
+              />
+            </div>
+          ) : null}
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentGlobalScopeHelp')}>{tr('botDefaults.superAgentGlobalScope')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentGlobalScope')}>
+              {SUPERAGENT_GLOBAL_SCOPES.map(scopeOpt => (
+                <button
+                  key={scopeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={globalScope === scopeOpt}
+                  className={`bd-tr-tier-btn${globalScope === scopeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setGlobalScope(scopeOpt)}
+                >
+                  {scopeOpt === 'all_chats' ? tr('botDefaults.superAgentScopeAllChats') : tr('botDefaults.superAgentScopeAllowlist')}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <ToggleRow
+            checked={includeDm}
+            disabled={busy}
+            dataAction="toggle-super-agent-dm"
+            title={tr('botDefaults.superAgentIncludeDm')}
+            help={tr('botDefaults.superAgentIncludeDmHelp')}
+            onChange={checked => setIncludeDm(checked)}
+          />
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentDefaultWorkerChatHelp')}>{tr('botDefaults.superAgentDefaultWorkerChat')}</FieldTitle>
+            <SearchableGroupPicker
+              id={workerChatPickerId}
+              label={tr('botDefaults.superAgentDefaultWorkerChat')}
+              groups={workerChatOptions}
+              value={defaultWorkerChatId || noWorkerChat}
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentWorkerChatDefault')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => String(count)}
+              onChange={value => setDefaultWorkerChatId(value === noWorkerChat ? '' : String(value))}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentDefaultWorkerAppHelp')}>{tr('botDefaults.superAgentDefaultWorkerApp')}</FieldTitle>
+            <div className="connector-group-picker">
+              <select
+                id={workerBotPickerId}
+                className="connector-group-picker-trigger"
+                data-input="super-agent-worker-app"
+                aria-label={tr('botDefaults.superAgentDefaultWorkerApp')}
+                disabled={busy}
+                value={defaultWorkerAppId}
+                onChange={e => setDefaultWorkerAppId(e.currentTarget.value)}
+              >
+                <option value="">{tr('botDefaults.superAgentWorkerAppSelf')}</option>
+                {defaultWorkerAppId && !workerBotOptions.some(item => item.larkAppId === defaultWorkerAppId)
+                  ? <option value={defaultWorkerAppId}>{defaultWorkerAppId}</option>
+                  : null}
+                {workerBotOptions.map(item => (
+                  <option key={item.larkAppId} value={item.larkAppId}>
+                    {item.botName ? `${item.botName} (${item.larkAppId})` : item.larkAppId}
+                  </option>
+                ))}
+              </select>
+              <span className="connector-group-picker-chevron" aria-hidden="true" />
+            </div>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentGlobalChatsHelp')}>{tr('botDefaults.superAgentGlobalChats')}</FieldTitle>
+            <SearchableGroupPicker
+              id={globalChatsPickerId}
+              label={tr('botDefaults.superAgentGlobalChats')}
+              groups={allGroupOptions}
+              value={globalChatIds}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setGlobalChatIds(Array.isArray(value) ? value : [])}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentExcludedChatsHelp')}>{tr('botDefaults.superAgentExcludedChats')}</FieldTitle>
+            <SearchableGroupPicker
+              id={excludedChatsPickerId}
+              label={tr('botDefaults.superAgentExcludedChats')}
+              groups={allGroupOptions}
+              value={excludedChatIds}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setExcludedChatIds(Array.isArray(value) ? value : [])}
+            />
+          </div>
+
+          <div className="sa-num-row">
+            <label className="bd-field">
+              <FieldTitle>{tr('botDefaults.superAgentMaxInline')}</FieldTitle>
+              <input type="number" min={1} max={50} disabled={busy} value={maxInlineTickets} onChange={e => setMaxInlineTickets(e.currentTarget.value)} />
+            </label>
+            <label className="bd-field">
+              <FieldTitle>{tr('botDefaults.superAgentMaxHandbacks')}</FieldTitle>
+              <input type="number" min={1} max={5} disabled={busy} value={maxHandbacks} onChange={e => setMaxHandbacks(e.currentTarget.value)} />
+            </label>
+            <label className="bd-field">
+              <FieldTitle>{tr('botDefaults.superAgentStickyMs')}</FieldTitle>
+              <input type="number" min={0} max={86400000} disabled={busy} value={stickyWindowMs} onChange={e => setStickyWindowMs(e.currentTarget.value)} />
+            </label>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterPromptHelp')}>{tr('botDefaults.superAgentRouterPrompt')}</FieldTitle>
+            <textarea
+              className="bd-tr-textarea"
+              rows={3}
+              maxLength={SUPERAGENT_LIMITS.maxRouterPromptChars}
+              disabled={busy}
+              value={routerPrompt}
+              placeholder={tr('botDefaults.superAgentRouterPromptPlaceholder')}
+              onChange={e => setRouterPrompt(e.currentTarget.value)}
+            />
+          </div>
+
+          <div className="actions bd-tr-actions">
+            <button
+              type="button"
+              className="primary"
+              data-action="save-super-agent"
+              disabled={busy}
+              onClick={() => { void saveForm(); }}
+            >
+              {tr('botDefaults.superAgentSave')}
+            </button>
+            <StatusSpan status={formStatus} attr={{ 'data-super-agent-form-status': '' }} />
+          </div>
+          <a className="bd-steward-open" href="#/superagent">{tr('botDefaults.superAgentOpenPage')} →</a>
+        </div>
+    </div>
   );
 }
 
