@@ -90,7 +90,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     expect(links[0]!.hasEm).toBe(false);
     expect(hasAnyEmphasis(output)).toBe(false);
     // Destination has no raw Markdown-special or link-breaking characters after authority.
-    expect(links[0]!.href).not.toMatch(/[_*~()[\]{}\\|^\s<>"`]/);
+    expect(links[0]!.href).not.toMatch(/[*()[\]{}\\|^\s<>"`]/);
     expect(decodeURIComponent(links[0]!.href)).toBe(complexPlotUrl);
     // Idempotent on second pass.
     expect(protectCardMarkdownUrls(output)).toBe(output);
@@ -117,7 +117,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     expect(rawLinkLabels(output)).toEqual(['example.com/…/metrics']);
     expect(links[0]!.hasEm).toBe(false);
     expect(hasAnyEmphasis(output)).toBe(false);
-    expect(links[0]!.href).not.toMatch(/[_*~()[\]{}\\|^\s<>"`]/);
+    expect(links[0]!.href).not.toMatch(/[*()[\]{}\\|^\s<>"`]/);
     expect(decodeURIComponent(links[0]!.href)).toBe(complexPlotUrl);
     expect(protectCardMarkdownUrls(output)).toBe(output);
   });
@@ -180,7 +180,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
       expect(links[0]!.label).not.toContain('\\');
       expect(links[0]!.hasEm).toBe(false);
       expect(hasAnyEmphasis(output)).toBe(false);
-      expect(links[0]!.href).not.toMatch(/[_*~()[\]{}\\|^\s<>"`]/);
+      expect(links[0]!.href).not.toMatch(/[*()[\]{}\\|^\s<>"`]/);
       expect(decodeURIComponent(links[0]!.href)).toBe(url);
       expect(protectCardMarkdownUrls(output)).toBe(output);
     }
@@ -193,7 +193,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     expect(links).toHaveLength(1);
     expect(links[0]!.label).toBe('2001:db8::1:8080/metrics');
     expect(links[0]!.label).not.toContain('\\');
-    expect(output).toContain('](http://[2001:db8::1]:8080/metrics?a%5Fb=1)');
+    expect(output).toContain('](http://[2001:db8::1]:8080/metrics?a_b=1)');
   });
 
   it('encodes Markdown-breaking chars absorbed into the authority and stays idempotent', () => {
@@ -202,8 +202,8 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     // unmatched opener at the very end of the candidate is trimmed as external
     // junk instead (covered by the R2 regression block below).
     const cases: Array<[string, string]> = [
-      ['https://example.com(a_b)', '[link](https://example.com%28a%5Fb%29)'],
-      ['see https://example.com(a_b', 'see [link](https://example.com%28a%5Fb)'],
+      ['https://example.com(a_b)', '[link](https://example.com%28a_b%29)'],
+      ['see https://example.com(a_b', 'see [link](https://example.com%28a_b)'],
     ];
     for (const [input, expected] of cases) {
       const output = protectCardMarkdownUrls(input);
@@ -217,7 +217,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     // The IPv6 literal brackets in the authority stay raw even though other
     // authority characters are now encoded.
     const ipv6 = protectCardMarkdownUrls('http://[2001:db8::1]:8080/metrics?a_b=1');
-    expect(ipv6).toContain('](http://[2001:db8::1]:8080/metrics?a%5Fb=1)');
+    expect(ipv6).toContain('](http://[2001:db8::1]:8080/metrics?a_b=1)');
     expect(protectCardMarkdownUrls(ipv6)).toBe(ipv6);
   });
 
@@ -226,7 +226,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     const output = protectCardMarkdownUrls(input);
     expect(protectCardMarkdownUrls(output)).toBe(output);
     expect(output.startsWith('['.repeat(4000))).toBe(true);
-    expect(output).toContain('[example.com/…](https://example.com/a%5Fb)');
+    expect(output).toContain('[example.com/…](https://example.com/a_b)');
     expect(parsedLinks(output)).toHaveLength(1);
   });
 
@@ -236,7 +236,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     const links = parsedLinks(output);
     expect(links).toHaveLength(1);
     expect(links[0]!.label).toBe('example.com/search');
-    expect(links[0]!.href).toBe('https://example.com/search?q=hello%20world&filter=a%5Fb%281%29');
+    expect(links[0]!.href).toBe('https://example.com/search?q=hello%20world&filter=a_b%281%29');
   });
 
   it('does not swallow matching emphasis wrappers around a bare URL', () => {
@@ -247,7 +247,7 @@ describe('protectCardMarkdownUrls: protects Feishu Card 2.0 HTTP(S) links withou
     expect(decodeURIComponent(links[0]!.href)).toBe('https://example.com/a_b');
     expect(decodeURIComponent(links[1]!.href)).toBe('https://example.com/c_d');
     expect(output).toBe(
-      '**[example.com/…](https://example.com/a%5Fb)** and ~~[example.com/…](https://example.com/c%5Fd)~~',
+      '**[example.com/…](https://example.com/a_b)** and ~~[example.com/…](https://example.com/c_d)~~',
     );
   });
 
@@ -394,17 +394,17 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
   it('prefix-aware: a bang before a bare URL stays a literal bang plus a real link (not an image)', () => {
     const input = '!https://example.com/a_b';
     const output = protectCardMarkdownUrls(input);
-    expect(output).toBe('\\![example.com/…](https://example.com/a%5Fb)');
+    expect(output).toBe('\\![example.com/…](https://example.com/a_b)');
     expect(protectCardMarkdownUrls(output)).toBe(output);
     const tokens = parsedTokens(output);
     expect(tokens).toHaveLength(1);
     expect(tokens[0]!.kind).toBe('link');
-    expect(tokens[0]!.href).toBe('https://example.com/a%5Fb');
+    expect(tokens[0]!.href).toBe('https://example.com/a_b');
   });
 
   it('prefix-aware: odd/even backslash runs before a bare URL both yield a stable link', () => {
     const odd = protectCardMarkdownUrls('\\https://example.com/a_b');
-    expect(odd).toBe('\\\\[example.com/…](https://example.com/a%5Fb)');
+    expect(odd).toBe('\\\\[example.com/…](https://example.com/a_b)');
     expect(protectCardMarkdownUrls(odd)).toBe(odd);
     expect(parsedTokens(odd)[0]?.kind).toBe('link');
 
@@ -416,7 +416,7 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
   it('prefix-aware: backslash plus IPv6 URL stays one idempotent link without nesting', () => {
     const input = '\\http://[::1]/a_b';
     const output = protectCardMarkdownUrls(input);
-    expect(output).toBe('\\\\[::1/…](http://[::1]/a%5Fb)');
+    expect(output).toBe('\\\\[::1/…](http://[::1]/a_b)');
     expect(output).not.toContain(']([');
     expect(protectCardMarkdownUrls(output)).toBe(output);
     const tokens = parsedTokens(output);
@@ -424,18 +424,18 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
     expect(tokens[0]!.kind).toBe('link');
     // The card markdown itself keeps the raw IPv6 literal brackets (the token
     // oracle's attr normalization may percent-encode them).
-    expect(output).toContain('](http://[::1]/a%5Fb)');
+    expect(output).toContain('](http://[::1]/a_b)');
   });
 
   it('keeps a real HTTP link after a comma-separated bare URL instead of swallowing it', () => {
     const input = 'https://a.com/a,[y](https://b.com/a_b)';
     const output = protectCardMarkdownUrls(input);
-    expect(output).toBe('https://a.com/a,[y](https://b.com/a%5Fb)');
+    expect(output).toBe('https://a.com/a,[y](https://b.com/a_b)');
     expect(protectCardMarkdownUrls(output)).toBe(output);
     const links = parsedTokens(output).filter(token => token.kind === 'link');
     expect(links).toHaveLength(1);
     expect(links[0]!.label).toBe('y');
-    expect(links[0]!.href).toBe('https://b.com/a%5Fb');
+    expect(links[0]!.href).toBe('https://b.com/a_b');
     expect(output).toContain('https://a.com/a,');
   });
 
@@ -443,24 +443,24 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
     const input = '[foo\n\nbar](https://example.com/a_b)';
     const output = protectCardMarkdownUrls(input);
     expect(protectCardMarkdownUrls(output)).toBe(output);
-    expect(output).toContain('[example.com/…](https://example.com/a%5Fb)');
-    expect(output).not.toContain('bar](https://example.com/a%5Fb)');
+    expect(output).toContain('[example.com/…](https://example.com/a_b)');
+    expect(output).not.toContain('bar](https://example.com/a_b)');
     expect(parsedTokens(output).some(
-      token => token.kind === 'link' && token.href === 'https://example.com/a%5Fb',
+      token => token.kind === 'link' && token.href === 'https://example.com/a_b',
     )).toBe(true);
   });
 
   it('does not let an unmatched backtick span cross an ATX heading boundary', () => {
     const input = '`open\n# head https://example.com/a_b\nclose`';
     const output = protectCardMarkdownUrls(input);
-    expect(output).toContain('# head [example.com/…](https://example.com/a%5Fb)');
+    expect(output).toContain('# head [example.com/…](https://example.com/a_b)');
     expect(protectCardMarkdownUrls(output)).toBe(output);
   });
 
   it('protects a bare URL on its own paragraph inside a fake cross-blank outer link', () => {
     const input = '[foo\n\nhttps://example.com/a_b\n\nbar](https://target.test/plain)';
     const output = protectCardMarkdownUrls(input);
-    expect(output).toContain('\n[example.com/…](https://example.com/a%5Fb)\n');
+    expect(output).toContain('\n[example.com/…](https://example.com/a_b)\n');
     expect(protectCardMarkdownUrls(output)).toBe(output);
   });
 
@@ -486,7 +486,7 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
 
   it('percent-encodes Unicode whitespace as UTF-8 bytes so targets stay decodable', () => {
     const nbsp = protectCardMarkdownUrls('[x](https://example.com/a\u00a0b_c)');
-    expect(nbsp).toBe('[x](https://example.com/a%C2%A0b%5Fc)');
+    expect(nbsp).toBe('[x](https://example.com/a%C2%A0b_c)');
     const nbspHref = parsedTokens(nbsp)[0]!.href;
     expect(decodeURIComponent(nbspHref)).toBe('https://example.com/a\u00a0b_c');
 
@@ -497,9 +497,9 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
 
   it('normalizes backslash path separators in http(s) destinations to slash and keeps targets valid', () => {
     const bare = protectCardMarkdownUrls('https://example.com\\foo_bar');
-    expect(bare).toBe('[example.com/…](https://example.com/foo%5Fbar)');
+    expect(bare).toBe('[example.com/…](https://example.com/foo_bar)');
     const explicit = protectCardMarkdownUrls('[x](https://example.com\\foo_bar)');
-    expect(explicit).toBe('[x](https://example.com/foo%5Fbar)');
+    expect(explicit).toBe('[x](https://example.com/foo_bar)');
     for (const output of [bare, explicit]) {
       const href = parsedTokens(output)[0]!.href;
       expect(() => new URL(href)).not.toThrow();
@@ -511,7 +511,7 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
   it('trims trailing unmatched opening brackets as external junk without encoding them into the href', () => {
     expect(protectCardMarkdownUrls('https://example.com(')).toBe('https://example.com(');
     const trailed = protectCardMarkdownUrls('https://example.com/a_b[');
-    expect(trailed).toContain('[example.com/…](https://example.com/a%5Fb)');
+    expect(trailed).toContain('[example.com/…](https://example.com/a_b)');
     expect(trailed.endsWith('[')).toBe(true);
     expect(protectCardMarkdownUrls(trailed)).toBe(trailed);
   });
@@ -520,12 +520,12 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
     const closes = `https://example.com/a_b${')'.repeat(8000)}`;
     const closesOut = protectCardMarkdownUrls(closes);
     expect(protectCardMarkdownUrls(closesOut)).toBe(closesOut);
-    expect(closesOut).toContain('[example.com/…](https://example.com/a%5Fb)');
+    expect(closesOut).toContain('[example.com/…](https://example.com/a_b)');
 
     const brackets = `<a>https://example.com/a_b${'['.repeat(8000)}`;
     const bracketsOut = protectCardMarkdownUrls(brackets);
     expect(protectCardMarkdownUrls(bracketsOut)).toBe(bracketsOut);
-    expect(bracketsOut).toContain('[example.com/…](https://example.com/a%5Fb)');
+    expect(bracketsOut).toContain('[example.com/…](https://example.com/a_b)');
   }, 30_000);
 });
 
@@ -559,7 +559,7 @@ describe('protectCardMarkdownUrls: R4 review regressions (CHANGES_REQUESTED 6234
   it('bundles an inner http link inside a bare URL fragment into one encoded link', () => {
     const input = 'https://example.com/a_b#[y](https://other.test/c_d)';
     const output = protectCardMarkdownUrls(input);
-    expect(output).toBe('[example.com/…](https://example.com/a%5Fb#%5By%5D%28https://other.test/c%5Fd%29)');
+    expect(output).toBe('[example.com/…](https://example.com/a_b#%5By%5D%28https://other.test/c_d%29)');
     expect(protectCardMarkdownUrls(output)).toBe(output);
     const links = tokensOf(output).filter(t => t.kind === 'link');
     expect(links).toHaveLength(1);
@@ -591,12 +591,12 @@ describe('protectCardMarkdownUrls: R4 review regressions (CHANGES_REQUESTED 6234
   it('reference definition continuation does not swallow the next blockquote line or list item', () => {
     const blockquote = '> [ref]: https://example.com/plain\n> https://example.com/a_b';
     const bqOut = protectCardMarkdownUrls(blockquote);
-    expect(bqOut).toBe('> [ref]: https://example.com/plain\n> [example.com/…](https://example.com/a%5Fb)');
+    expect(bqOut).toBe('> [ref]: https://example.com/plain\n> [example.com/…](https://example.com/a_b)');
     expect(protectCardMarkdownUrls(bqOut)).toBe(bqOut);
 
     const list = '- [ref]: https://example.com/plain\n- https://example.com/a_b';
     const listOut = protectCardMarkdownUrls(list);
-    expect(listOut).toBe('- [ref]: https://example.com/plain\n- [example.com/…](https://example.com/a%5Fb)');
+    expect(listOut).toBe('- [ref]: https://example.com/plain\n- [example.com/…](https://example.com/a_b)');
     expect(protectCardMarkdownUrls(listOut)).toBe(listOut);
   });
 
@@ -612,8 +612,8 @@ describe('protectCardMarkdownUrls: R4 review regressions (CHANGES_REQUESTED 6234
     const paragraphs = Array.from({ length: 2000 }, (_, i) => `[x${i}](https://example.com/a_b${i})`).join('\n\n');
     const paraOut = protectCardMarkdownUrls(paragraphs);
     expect(protectCardMarkdownUrls(paraOut)).toBe(paraOut);
-    expect(paraOut).toContain('https://example.com/a%5Fb0)');
-    expect(paraOut).toContain('https://example.com/a%5Fb1999)');
+    expect(paraOut).toContain('https://example.com/a_b0)');
+    expect(paraOut).toContain('https://example.com/a_b1999)');
 
     const defs = Array.from({ length: 2000 }, (_, i) => `> [r${i}]: https://example.com/a_b${i}`).join('\n');
     const defsOut = protectCardMarkdownUrls(defs);
@@ -633,10 +633,10 @@ describe('protectCardMarkdownUrls: active-token boundaries and parser-owned refe
   it('keeps independent absolute and relative links after a query-bearing bare URL', () => {
     const absolute = 'https://a.com/a?x=1,[y](https://b.com/c_d)';
     const absoluteOut = protectCardMarkdownUrls(absolute);
-    expect(absoluteOut).toBe('https://a.com/a?x=1,[y](https://b.com/c%5Fd)');
+    expect(absoluteOut).toBe('https://a.com/a?x=1,[y](https://b.com/c_d)');
     expect(protectCardMarkdownUrls(absoluteOut)).toBe(absoluteOut);
     expect(parsedLinks(absoluteOut).map(link => [link.label, link.href])).toEqual([
-      ['y', 'https://b.com/c%5Fd'],
+      ['y', 'https://b.com/c_d'],
     ]);
 
     const relative = 'https://a.com/a?x=1,[y](/a_b)';
@@ -682,7 +682,7 @@ describe('protectCardMarkdownUrls: active-token boundaries and parser-owned refe
     ]) {
       const before = referencesOf(input);
       const output = protectCardMarkdownUrls(input);
-      expect(output.endsWith('[example.com/…](https://example.com/a%5Fb)')).toBe(true);
+      expect(output.endsWith('[example.com/…](https://example.com/a_b)')).toBe(true);
       expect(referencesOf(output)).toEqual(before);
       expect(protectCardMarkdownUrls(output)).toBe(output);
     }
@@ -706,4 +706,79 @@ describe('protectCardMarkdownUrls: active-token boundaries and parser-owned refe
     expect(decodeURIComponent(links[0]!.href)).toBe(input);
     expect(protectCardMarkdownUrls(output)).toBe(output);
   }, 10_000);
+});
+
+describe('protectCardMarkdownUrls: Issue #4989 keeps RFC 3986 unreserved _ and ~ raw in targets', () => {
+  // Real shape from the issue report: a code-hosting blob URL with several
+  // underscored path segments and a line anchor. Encoding `_` as `%5F` made
+  // hosts that do not reverse that encoding return 404.
+  const codePlatformUrl = 'https://git.example.com/org/repo_idl/blob/0123456789abcdef0123456789abcdef01234567/pb_idl/common/promotion.proto#L153';
+
+  it('wraps a multi-underscore bare code-platform URL in a short link with the raw target', () => {
+    const output = protectCardMarkdownUrls(`详见 ${codePlatformUrl} 第 153 行`);
+    expect(output).not.toContain('%5F');
+    expect(output).not.toContain('%7E');
+    expect(output).toContain(`[git.example.com/…/promotion.proto](${codePlatformUrl})`);
+
+    const links = parsedLinks(output);
+    expect(links).toHaveLength(1);
+    expect(links[0]!.href).toBe(codePlatformUrl);
+    expect(links[0]!.label).toBe('git.example.com/…/promotion.proto');
+    expect(links[0]!.label).not.toMatch(/[\\`*_~[\](){}<>|]/);
+    expect(links[0]!.hasEm).toBe(false);
+    expect(hasAnyEmphasis(output)).toBe(false);
+    // Strict idempotency on the wrapped form.
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+  });
+
+  it('leaves an explicit [title](url) whose only special chars are _ untouched', () => {
+    const input = `[promotion.proto](${codePlatformUrl})`;
+    const output = protectCardMarkdownUrls(input);
+    expect(output).toBe(input);
+    expect(output).not.toContain('%5F');
+    expect(parsedLinks(output)[0]!.href).toBe(codePlatformUrl);
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+  });
+
+  it('keeps _ raw in query/fragment and ~ raw in paths for both bare and explicit links', () => {
+    const urls = [
+      'https://example.com/path/to/~user/page?a_b=1&c_d=2#frag_e',
+      'https://example.com/users/~alice/doc~v2',
+      'https://example.com/repo_idl/pb_idl/file_name.go?x=1#section_2',
+    ];
+    for (const url of urls) {
+      const bare = protectCardMarkdownUrls(`see ${url}`);
+      expect(bare).not.toMatch(/%5F|%7E/i);
+      expect(bare).toContain(`](${url})`);
+      expect(parsedLinks(bare)[0]!.href).toBe(url);
+      expect(protectCardMarkdownUrls(bare)).toBe(bare);
+
+      const explicitInput = `[doc](${url})`;
+      const explicit = protectCardMarkdownUrls(explicitInput);
+      expect(explicit).toBe(explicitInput);
+      expect(explicit).not.toMatch(/%5F|%7E/i);
+      expect(parsedLinks(explicit)[0]!.href).toBe(url);
+      expect(protectCardMarkdownUrls(explicit)).toBe(explicit);
+    }
+  });
+
+  it('still encodes genuinely link-breaking characters beside raw _ and ~', () => {
+    // The fix must not disable encoding of the characters #4813 exists for.
+    const explicit = protectCardMarkdownUrls('[x](https://example.com/a_b~c*d(e)f)');
+    expect(explicit).toBe('[x](https://example.com/a_b~c%2Ad%28e%29f)');
+    expect(protectCardMarkdownUrls(explicit)).toBe(explicit);
+
+    const bare = protectCardMarkdownUrls('https://example.com/a_b~c*d(e)');
+    expect(bare).toContain('](https://example.com/a_b~c%2Ad%28e%29)');
+    expect(bare).not.toContain('%5F');
+    expect(protectCardMarkdownUrls(bare)).toBe(bare);
+    const links = parsedLinks(bare);
+    expect(links).toHaveLength(1);
+    expect(decodeURIComponent(links[0]!.href)).toBe('https://example.com/a_b~c*d(e)');
+  });
+
+  it('leaves pre-existing percent-encoded %5F sequences as-is without double processing', () => {
+    const input = '[x](https://example.com/repo%5Fidl/file)';
+    expect(protectCardMarkdownUrls(input)).toBe(input);
+  });
 });

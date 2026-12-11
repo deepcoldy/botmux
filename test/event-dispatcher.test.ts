@@ -77,7 +77,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-const breakerAdmit = vi.hoisted(() => ({ fn: vi.fn((_key: string, _id: string) => true), notice: vi.fn((_key: string) => false) }));
+const breakerAdmit = vi.hoisted(() => ({ fn: vi.fn((_key: string, _id: string, _limit: number) => true), notice: vi.fn((_key: string) => false) }));
 vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
   return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, claimDropNotice: breakerAdmit.notice, humanMessage: vi.fn() }) } };
@@ -8755,7 +8755,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     });
 
-    it('counts an authorized bot and drops it once the breaker trips', async () => {
+    it('counts an authorized bot keyed by sender+topic and drops it once the breaker trips', async () => {
       setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
       mockGetChatMode.mockResolvedValue('group');
       mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
@@ -8765,7 +8765,11 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         messageId: 'om_authorized', content: atMe(), messageType: 'post', chatType: 'group' });
       await capturedHandlers['im.message.receive_v1'](event);
       await flushEventWork();
-      expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.stringContaining('om_loop_root'), 'om_authorized');
+      // 新键包含话题根与发送方身份，且第三参是生效上限。
+      expect(breakerAdmit.fn).toHaveBeenCalledWith(
+        expect.stringContaining('om_loop_root'), 'om_authorized', expect.any(Number),
+      );
+      expect(breakerAdmit.fn.mock.calls[0][0]).toContain(OTHER_BOT_OPEN_ID);
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     });
 
@@ -8786,7 +8790,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       expect(mockReplyMessage.mock.calls.map(call => call.slice(0, 2))).toEqual([[MY_APP_ID, 'om_dropped_1']]);
     });
 
-    it('does not exempt a program-looking title from the bot loop breaker', async () => {
+    it('still counts a program-looking title (no structured-message exemption)', async () => {
       setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
       mockGetChatMode.mockResolvedValue('group');
       mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
@@ -8795,7 +8799,23 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         messageId: 'om_fake_followup', content: atMe('补充要求'), messageType: 'post', chatType: 'group' });
       await capturedHandlers['im.message.receive_v1'](event);
       await flushEventWork();
-      expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.any(String), 'om_fake_followup');
+      expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.any(String), 'om_fake_followup', expect.any(Number));
+    });
+
+    it('skips counting and drops nothing when the bot-level breaker is disabled', async () => {
+      setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
+      mockGetChatMode.mockResolvedValue('group');
+      mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+      handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-loop');
+      // 单 Bot 显式关闭：解析器应返回 enabled=false，整个计数/丢弃分支不执行。
+      mockGetBot().config.botLoopBreaker = { enabled: false };
+      const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', chatId: 'chat-loop', rootId: 'om_loop_root',
+        messageId: 'om_disabled', content: atMe(), messageType: 'post', chatType: 'group' });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(breakerAdmit.fn).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).toHaveBeenCalled();
+      delete mockGetBot().config.botLoopBreaker;
     });
   });
 

@@ -32,6 +32,7 @@ async function postClose(sessionId: string, opts: {
   authRequired?: boolean;
   capability?: string;
   rootId?: string;
+  cardVisibility?: 'private';
 } = {}): Promise<Response> {
   if (!handle) {
     if (opts.authRequired) setIpcAuthSecret(HOST_SECRET);
@@ -46,6 +47,7 @@ async function postClose(sessionId: string, opts: {
   const body: Record<string, unknown> = {};
   if (auth === 'capability') body.originCapability = opts.capability ?? CAP;
   if (opts.rootId) body.rootId = opts.rootId;
+  if (opts.cardVisibility) body.cardVisibility = opts.cardVisibility;
   const headers: HeadersInit = auth === 'signed'
     ? daemonIpcAuthHeaders({
       secret: HOST_SECRET,
@@ -203,6 +205,22 @@ describe('POST /api/sessions/:sessionId/close', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, outcome: 'closed', alreadyClosed: true });
     expect(closeSpy).toHaveBeenCalledWith('missing', expect.objectContaining({ onCodexCleanupRelease: expect.any(Function) }));
+  });
+
+  it('forwards private card visibility for a trusted peer dismissal close', async () => {
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's-peer-private' },
+      larkAppId: 'app-1',
+    } as any);
+    const closeSpy = vi.spyOn(workerPool, 'closeSession')
+      .mockResolvedValue({ ok: true, outcome: 'closed', alreadyClosed: false });
+
+    const res = await postClose('s-peer-private', {
+      auth: 'signed', authRequired: true, cardVisibility: 'private',
+    });
+
+    expect(res.status).toBe(200);
+    expect(closeSpy).toHaveBeenCalledWith('s-peer-private', expect.objectContaining({ cardVisibility: 'private' }));
   });
 
   it('replays the residual for an already-closed row instead of a bare success', async () => {

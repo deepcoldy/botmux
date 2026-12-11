@@ -92,6 +92,48 @@ export function checkpointCodexAdoptTurns(
   else writeBridgeTurnJournal(path, entries);
 }
 
+/** Mark only scheduled wake→terminal chains as recovery-live. Ordinary journal
+ *  marks keep their existing timestamp/passed-mark rules, while the Antigravity
+ *  sidecar may replay a missed cron whose native timestamp precedes attach. */
+function partitionScheduledRecoveryEvents(
+  events: readonly CodexBridgeEvent[],
+  fromOffset: number,
+  reanchored: boolean,
+  timeFloorMs: number,
+): { live: Set<CodexBridgeEvent>; preFrontier: Set<CodexBridgeEvent>; recoveredStartUuids: Set<string> } {
+  const live = new Set<CodexBridgeEvent>();
+  const preFrontier = new Set<CodexBridgeEvent>();
+  const recoveredStartUuids = new Set<string>();
+  let scheduledState: 'none' | 'live' | 'pre-frontier' = 'none';
+  for (const event of events) {
+    const offset = codexBridgeEventRolloutOffset(event);
+    const afterFrontier = reanchored || (offset !== undefined ? offset >= fromOffset : event.timestampMs >= timeFloorMs);
+    if (event.kind === 'user') {
+      scheduledState = 'none';
+      continue;
+    }
+    if (event.kind === 'scheduled_turn_start') {
+      if (afterFrontier) {
+        scheduledState = 'live';
+        if (event.uuid) recoveredStartUuids.add(event.uuid);
+      } else {
+        scheduledState = 'pre-frontier';
+      }
+    }
+    if (afterFrontier && (event.kind === 'scheduled_task_created' || event.kind === 'scheduled_task_retired')) {
+      live.add(event);
+    }
+    if (scheduledState === 'live') {
+      live.add(event);
+      if (event.kind === 'assistant_final' || event.kind === 'turn_aborted') scheduledState = 'none';
+    } else if (scheduledState === 'pre-frontier') {
+      preFrontier.add(event);
+      if (event.kind === 'assistant_final' || event.kind === 'turn_aborted') scheduledState = 'none';
+    }
+  }
+  return { live, preFrontier, recoveredStartUuids };
+}
+
 /** Called only on the first adopted Codex attach in a worker generation.
  * Keep old completed turns behind the watermark, but replay the persisted
  * pending input so its future terminal still belongs to the original message.
@@ -99,8 +141,8 @@ export function checkpointCodexAdoptTurns(
 export function restoreCodexAdoptTurns(
   path: string, rolloutPath: string, queue: CodexBridgeQueue,
   events: readonly CodexBridgeEvent[], cutoffMs: number, nowMs = Date.now(),
-  opts: { transcriptReanchored?: boolean } = {},
-): { history: CodexBridgeEvent[]; live: CodexBridgeEvent[]; restored: number } {
+  opts: { transcriptReanchored?: boolean; scheduledRecoveryFromOffset?: number } = {},
+): { history: CodexBridgeEvent[]; live: CodexBridgeEvent[]; restored: number; recoveredScheduledTurnUuids?: ReadonlySet<string> } {
   // New pre-attach inputs stay in place behind the restored marks. A duplicate
   // message belongs to this generation, including any durable delivery attempt.
   const existing = new Set(queue.peek().map(turn => turn.turnId));
@@ -110,10 +152,35 @@ export function restoreCodexAdoptTurns(
       ? [{ ...entry, fingerprint: entry.fingerprint }] : []);
   queue.restorePendingTurns(entries);
   const replayCutoff = Math.min(cutoffMs, ...entries.map(entry => entry.markTimeMs - 5_000));
+  const scheduledPartition = opts.scheduledRecoveryFromOffset !== undefined
+    ? partitionScheduledRecoveryEvents(events, opts.scheduledRecoveryFromOffset, opts.transcriptReanchored === true, replayCutoff)
+    : undefined;
+  const scheduledLive = scheduledPartition?.live ?? new Set<CodexBridgeEvent>();
+  const scheduledPreFrontier = scheduledPartition?.preFrontier ?? new Set<CodexBridgeEvent>();
+  const recoveredScheduledTurnUuids = scheduledPartition && scheduledPartition.recoveredStartUuids.size > 0
+    ? scheduledPartition.recoveredStartUuids
+    : undefined;
   const passed = entries.filter(entry => entry.passedBySuccessor !== undefined);
   if (passed.length === 0) {
-    const { history, live } = splitCodexEventsByCutoff(events, replayCutoff);
-    return { history, live: live.filter(event => event.kind !== 'cot' || event.timestampMs >= cutoffMs), restored: entries.length };
+    if (opts.scheduledRecoveryFromOffset === undefined) {
+      const { history, live } = splitCodexEventsByCutoff(events, replayCutoff);
+      return { history, live: live.filter(event => event.kind !== 'cot' || event.timestampMs >= cutoffMs), restored: entries.length };
+    }
+    const history: CodexBridgeEvent[] = [];
+    const live: CodexBridgeEvent[] = [];
+    for (const event of events) {
+      const ordinaryLive = !scheduledPreFrontier.has(event)
+        && event.timestampMs >= replayCutoff
+        && (event.kind !== 'cot' || event.timestampMs >= cutoffMs);
+      if (scheduledLive.has(event) || ordinaryLive) live.push(event);
+      else history.push(event);
+    }
+    return {
+      history,
+      live,
+      restored: entries.length,
+      ...(recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids } : {}),
+    };
   }
 
   // Split-live recovery reads the whole rollout, unlike baseline-existing's
@@ -134,9 +201,16 @@ export function restoreCodexAdoptTurns(
     const beforeByteFloor = byteFloor !== undefined && offset !== undefined && offset < byteFloor;
     const beforePassedTime = onlyPassed && (byteFloor === undefined || offset === undefined)
       && event.timestampMs <= passedFloorMs;
-    if (beforeByteFloor || beforePassedTime || event.timestampMs < replayCutoff) history.push(event);
-    else if (event.kind !== 'cot' || event.timestampMs >= cutoffMs) live.push(event);
+    if (scheduledPreFrontier.has(event)) history.push(event);
+    else if (!scheduledLive.has(event)
+      && (beforeByteFloor || beforePassedTime || event.timestampMs < replayCutoff)) history.push(event);
+    else if (event.kind !== 'cot' || event.timestampMs >= cutoffMs || scheduledLive.has(event)) live.push(event);
     else history.push(event);
   }
-  return { history, live, restored: entries.length };
+  return {
+    history,
+    live,
+    restored: entries.length,
+    ...(recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids } : {}),
+  };
 }
