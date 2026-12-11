@@ -1,0 +1,88 @@
+// Must be the first import: this file mocks node:fs, so it must run inside the
+// data-dir fence (same requirement as midscene-session-leak.test.ts).
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Fakes node:fs so the storage-state prerequisite passes without a real login state.
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  const existsSync = (p: import('node:fs').PathLike) =>
+    String(p).endsWith('storageState.json') || fs.existsSync(p);
+  return { ...fs, existsSync, default: { ...fs, existsSync } };
+});
+
+const fake = vi.hoisted(() => ({
+  browsers: [] as any[],
+  contexts: [] as any[],
+  pages: [] as any[],
+  // First navigation fails (as after the bounded context-close recovery); the
+  // second succeeds so the test can inspect which lane it reused.
+  navigate: vi.fn(async () => {}),
+}));
+
+vi.mock('./e2e-browser/e2e-video.js', () => ({
+  e2eVideoRecordingEnabled: () => false,
+  E2E_VIDEO_DIR: '/tmp/x',
+  publishLabeledPageVideo: vi.fn(),
+  publishPageVideo: vi.fn(),
+}));
+
+vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
+  const helpers = await importOriginal<typeof import('./e2e-browser/helpers.js')>();
+  const makeContext = () => {
+    const context: any = {
+      // close() resolves for teardown but deliberately never dispatches the
+      // 'close' event, so the lane cannot be retired by the event listener.
+      once: () => {},
+      close: async () => {},
+    };
+    fake.contexts.push(context);
+    return context;
+  };
+  return {
+    ...helpers,
+    checkPrerequisites: () => {},
+    createBrowser: async () => {
+      const browser: any = { once: () => {}, close: async () => {} };
+      fake.browsers.push(browser);
+      return browser;
+    },
+    createContext: async () => makeContext(),
+    createPage: async (_b: any, existing?: any) => {
+      const context = existing ?? makeContext();
+      const page: any = { close: async () => {}, once: () => {}, context: () => context };
+      fake.pages.push(page);
+      return { context, page };
+    },
+    createAgent: () => ({ destroy: async () => {} }),
+    navigateToMessenger: (...args: any[]) => fake.navigate(...args),
+  };
+});
+
+const { openFeishuSession, closeAllFeishuLanes } = await import('./e2e-browser/feishu-session.js');
+
+afterEach(async () => {
+  await closeAllFeishuLanes();
+  fake.browsers.length = 0;
+  fake.contexts.length = 0;
+  fake.pages.length = 0;
+  fake.navigate.mockReset();
+});
+
+describe('Feishu lane recovery after a failed navigation', () => {
+  it('rebuilds the lane instead of reusing a context whose close event never fires', async () => {
+    fake.navigate.mockImplementationOnce(async () => {
+      throw new Error('Feishu Messenger chat list did not load');
+    });
+
+    await expect(openFeishuSession(undefined, { laneKey: 'lane-recovery' }))
+      .rejects.toThrow(/did not load/);
+
+    const second = await openFeishuSession(undefined, { laneKey: 'lane-recovery' });
+    // The failed first attempt must have retired its lane; the second open builds
+    // a fresh browser/context rather than reusing the poisoned one.
+    expect(fake.browsers).toHaveLength(2);
+    expect(fake.contexts).toHaveLength(2);
+    expect(second.context).not.toBe(fake.contexts[0]);
+  });
+});

@@ -287,6 +287,7 @@ import {
 } from '../services/failed-turn-retry.js';
 import { acceptQueuedRecoveryReplyCardHandoff, noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import type { QuotaFallbackChainTrigger } from './quota-fallback-chain-switch.js';
+import { cancelQuotaFallbackChainSwitch } from './quota-fallback-switch-cancel.js';
 import { TRAEX_QUOTA_ERROR_CODE } from '../services/traex-quota.js';
 import { appendFailedPromptActions } from '../im/lark/failed-prompt-card.js';
 import { appendTraexImageRecoveryAction } from '../im/lark/traex-image-recovery-card.js';
@@ -20246,7 +20247,8 @@ export function sendWorkerSessionInput(
   // unregistered app (IPC tests / in-flight teardown), and every other input
   // type (inject_command, set_display_mode, …) must reach worker.send without
   // this registry lookup at all. Only a Ctrl+C/ESC needs the recovery cancel.
-  if (message.type === 'term_action' && (message.key === 'ctrlc' || message.key === 'esc')) {
+  const isStopAction = message.type === 'term_action' && (message.key === 'ctrlc' || message.key === 'esc');
+  if (isStopAction) {
     // A stopped turn must not be re-sent by a waiting quota-chain retry.
     if (ds.quotaFallbackChainRetries?.timer) clearTimeout(ds.quotaFallbackChainRetries.timer);
     ds.quotaFallbackChainRetries = undefined;
@@ -20332,6 +20334,11 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      // send() returning false is IPC backpressure, not rejection; real send
+      // failures throw above (caught below) or fail the connected check above.
+      if (isStopAction) {
+        cancelQuotaFallbackChainSwitch(ds, { worker });
+      }
       if (annotated.type === 'message' && ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, annotated.turnId, annotated.content, annotated.dispatchAttempt);
       }
@@ -20437,6 +20444,12 @@ function requestCodexTurnControl(ds: DaemonSession, target: DaemonSession['codex
       clearTimeout(timer);
       worker.off('message', onMessage);
       worker.off('exit', onExit);
+      if (!tailId && status === 'delivered') {
+        cancelQuotaFallbackChainSwitch(ds, {
+          worker,
+          ...(target.replyTurnId ? { turnId: target.replyTurnId } : {}),
+        });
+      }
       resolve(status);
     };
     const onMessage = (msg: WorkerToDaemon): void => {
@@ -21241,7 +21254,10 @@ export function interruptExactWorkerTurn(
   if (controller && (!execution || !execution.runtime)) return Promise.resolve({ ok: false, reason: 'stale_turn' });
   if (execution?.terminal) return Promise.resolve({ ok: false, reason: 'stale_turn' });
   const previousCancel = controller && execution ? controller.store.latestCancel(controller.ref, execution.ref.executionId) : undefined;
-  if (previousCancel?.phase === 'confirmed') return Promise.resolve({ ok: true, operationId: previousCancel.operationId, confirmation: 'interrupt_delivered' });
+  if (previousCancel?.phase === 'confirmed') {
+    cancelQuotaFallbackChainSwitch(ds, { worker, turnId });
+    return Promise.resolve({ ok: true, operationId: previousCancel.operationId, confirmation: 'interrupt_delivered' });
+  }
   if (controller?.operation()?.kind === 'cancel') return Promise.resolve({ ok: false, operationId: controller.operation()!.operationId, reason: 'timeout' });
   let operationId: string | undefined;
   if (controller && execution) {
@@ -21261,6 +21277,7 @@ export function interruptExactWorkerTurn(
       clearTimeout(timer);
       worker.off('message', onMessage);
       worker.off('exit', onExit);
+      if (result.ok) cancelQuotaFallbackChainSwitch(ds, { worker, turnId });
       if (operationId) controller!.controlResult(operationId, result.ok ? 'confirmed' : ['timeout', 'no_worker', 'delivery_failed'].includes(result.reason) ? 'uncertain' : 'rejected');
       resolve({ ...result, ...(operationId ? { operationId } : {}), ...(result.ok ? { confirmation: 'interrupt_delivered' as const } : {}) });
     };
@@ -29297,7 +29314,11 @@ function setupWorkerHandlers(
       });
     },
     acknowledge: key => worker.send({ type: 'cli_launch_notice_ack', key }),
-    log: line => logger.warn(`[${t}] ${line}`),
+    // Resolution/report traces are informational; a supported launch used to
+    // log at WARN and look like the upgrade notice itself in CI. Genuine
+    // ACK/delivery failures still go through warn().
+    log: line => logger.info(`[${t}] ${line}`),
+    warn: line => logger.warn(`[${t}] ${line}`),
   };
   const flushVisibleCliLaunchNotices = (turnId: string, dispatchAttempt?: number): void => {
     if (managedAuxUiSuppressed(turnId, dispatchAttempt)) return;

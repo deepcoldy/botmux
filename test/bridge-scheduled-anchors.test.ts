@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  deleteScheduledTaskAnchor,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from '../src/services/bridge-scheduled-anchors.js';
@@ -117,5 +118,17 @@ describe('readScheduledTaskAnchors', () => {
     expect(map.has('job5')).toBe(false);
     expect(map.has('job6')).toBe(true);
     expect(map.get('job69')).toBe('om_69');
+  });
+
+  it('deletes a retired task anchor while preserving sibling anchors and ignoring missing keys', () => {
+    deleteScheduledTaskAnchor(file, 'missing-before-create');
+    expect(readScheduledTaskAnchors(file).size).toBe(0);
+
+    upsertScheduledTaskAnchor(file, 'jobA', 'om_A', 100);
+    upsertScheduledTaskAnchor(file, 'jobB', 'om_B', 200);
+    deleteScheduledTaskAnchor(file, 'jobA');
+    deleteScheduledTaskAnchor(file, 'jobMissing');
+    const map = readScheduledTaskAnchors(file);
+    expect([...map.entries()]).toEqual([['jobB', 'om_B']]);
   });
 });

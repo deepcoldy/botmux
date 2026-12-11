@@ -88,6 +88,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/no-progress-notify', '/api/bot-no-progress-notify', 'raw'],
   ['PUT', '/api/bots/cli_a/prompt-cache', '/api/bot-prompt-cache', 'raw'],
   ['PUT', '/api/bots/cli_a/provider-recovery', '/api/bot-provider-recovery', 'raw'],
+  ['PUT', '/api/bots/cli_a/bot-loop-breaker', '/api/bot-bot-loop-breaker', 'raw'],
   ['PUT', '/api/bots/cli_a/idle-suspend-minutes', '/api/bot-idle-suspend-minutes', 'raw'],
   ['PUT', '/api/bots/cli_a/session-owner-reminder', '/api/bot-session-owner-reminder', 'raw'],
   ['PUT', '/api/bots/cli_a/long-task-reminder', '/api/bot-long-task-reminder', 'raw'],

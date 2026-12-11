@@ -126,6 +126,18 @@ describe('Midscene E2E runs after merge on master', () => {
     expect(workflow.on).toHaveProperty('workflow_dispatch');
   });
 
+  it('defaults live Feishu to two lanes and uses the resilient Chromium installer in both jobs', () => {
+    const dispatch = workflow.on.workflow_dispatch as any;
+    expect(dispatch.inputs.feishu_concurrency.default).toBe('2');
+    for (const jobId of ['dashboard', 'feishu']) {
+      const install = workflow.jobs[jobId].steps!.find((step) => step.run?.includes('install-midscene-chromium'));
+      expect(install?.run, jobId).toContain('node scripts/install-midscene-chromium.mjs');
+      expect(install?.run, jobId).not.toContain('--with-deps');
+    }
+    const run = workflow.jobs.feishu.steps!.find((step) => step.id === 'feishu_midscene')!;
+    expect(run.env?.FEISHU_E2E_CONCURRENCY).toContain("|| '2'");
+  });
+
   it('a later merge never cancels the master run testing earlier merges', () => {
     const first = concurrency(masterPush());
     expect(concurrency(masterPush()).group).toBe(first.group);

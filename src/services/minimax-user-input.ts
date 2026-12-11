@@ -1,18 +1,14 @@
-import { bridgeCodexUserInput, CodexAskAnswerInvalidError, type CodexUserInputContext } from './codex-user-input.js';
+import {
+  bridgeCodexUserInput,
+  CodexAskAnswerInvalidError,
+  isAskCancellationError,
+  type CodexUserInputContext,
+} from './codex-user-input.js';
 
 type Field = { id: string; prompt: string; multi: boolean; required: boolean;
   options?: Array<{ value: string; label: string }>; other?: Field };
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const unsupported = () => new Error('mcode ACP 表单包含不支持或不完整的字段');
-
-function isAskCancellationError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  // Anchor to the exact message prefix produced by codexUserInputAnswer.
-  // Transport/delivery errors wrap remote body/detail text (e.g.
-  // "ask broker HTTP 503: …" or "Confirmation card could not be delivered: …")
-  // which must stay propagated even if the remote text contains this phrase.
-  return /^ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i.test(error.message);
-}
 
 /** Accept the native questionnaire's bounded schema subset. Preserve native
  * option ids separately from labels; never infer questions from prose. */

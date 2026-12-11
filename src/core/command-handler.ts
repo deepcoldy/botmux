@@ -15,6 +15,10 @@ import { showDefaultModelPicker, showSessionModelPicker, authorizeSessionPinMode
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { inspectAntigravityAccounts } from '../services/antigravity-accounts.js';
 import { cancelAntigravityRotationReplay, formatAntigravityStatusLine } from './antigravity-rotation.js';
+import {
+  cancelQuotaFallbackChainSwitch,
+  consumeCancelledQuotaFallbackSwitchMessageId,
+} from './quota-fallback-switch-cancel.js';
 import { resetSessionCodexModelSelection, dshRuntimeForSession } from './worker-pool.js';
 import { formatSlashGroupName, parseGroupCreationArgs, resolveGroupCreationAgents, resolveGroupDecorations, knownGroupBotMentions, knownGroupBotNames, shouldOpenGroupCreateCard, type GroupCreationArgs } from '../services/group-creation-options.js';
 import { recordCreatedGroup } from '../services/created-groups-store.js';
@@ -4371,8 +4375,16 @@ export async function handleCommand(
           break;
         }
         if (effectiveCliId === 'codex-app' && !isRemoteBackendSession(ds)) {
+          const preCancelled = consumeCancelledQuotaFallbackSwitchMessageId(ds, message.messageId);
+          const liveCancelled = !!ds.worker && !ds.worker.killed && cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker });
+          const cancelledFallbackSwitch = preCancelled || liveCancelled;
           const status = await interruptCodexAppTurn(ds);
-          await sessionReply(rootId, t(`cmd.stop.app_${status}`, undefined, loc));
+          const replyText = cancelledFallbackSwitch
+            ? (status === 'stale_turn'
+                ? t('worker.quota_chain.stop_cancelled', undefined, loc)
+                : `${t(`cmd.stop.app_${status}`, undefined, loc)}\n${t('worker.quota_chain.stop_cancelled', undefined, loc)}`)
+            : t(`cmd.stop.app_${status}`, undefined, loc);
+          await sessionReply(rootId, replyText);
           break;
         }
         const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
@@ -4408,6 +4420,7 @@ export async function handleCommand(
           break;
         }
         const cancelledAgyReplay = cancelAntigravityRotationReplay(ds.antigravityRotation);
+        consumeCancelledQuotaFallbackSwitchMessageId(ds, message.messageId);
         if (!ds.worker || ds.worker.killed) {
           if (cancelledAgyReplay) {
             await sessionReply(rootId, t('worker.agy_rotate.stop_cancelled', undefined, loc));
