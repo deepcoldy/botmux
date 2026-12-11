@@ -230,9 +230,11 @@ function destinationEnd(input: string, pos: number): number {
  * the tail pass stays linear. Unlike a plain parse this is nesting-aware: a
  * nested `](<...>)` angle target may contain spaces, so the outer scan enters
  * the angle frame instead of stopping at those spaces and skipping the inner
- * link. Returns the destination text (wrapping angle brackets removed) and the
- * index after the destination plus its optional closing ')'. */
-function scanTailDestination(input: string, at: number): { end: number; target: string } | undefined {
+ * link. An unfinished angle with no `>` after it is consumed to end of input
+ * (fail-closed across newlines), matching the label walk. Returns the
+ * destination text (wrapping angle brackets removed) and the index after the
+ * destination plus its optional closing ')'. */
+function scanTailDestination(input: string, at: number, lastAngleClose: number): { end: number; target: string } | undefined {
   let pos = at + 2;
   while (pos < input.length && /\s/.test(input[pos]!)) pos++;
   if (pos >= input.length) return undefined;
@@ -240,14 +242,21 @@ function scanTailDestination(input: string, at: number): { end: number; target: 
   let destEnd = input.length;
 
   if (input[pos] === '<') {
-    // A leading angle destination ends at the first unescaped '>' or newline.
-    let i = pos + 1;
-    while (i < input.length && input[i] !== '>' && input[i] !== '\n') {
-      if (input[i] === '\\') i++;
-      i++;
+    if (lastAngleClose < pos) {
+      // No '>' anywhere after this opener: the angle target is unfinished and
+      // may span spaces/newlines (LF/CRLF). Consume the rest so a path suffix
+      // on the next line cannot lose its absolute prefix and escape masking.
+      destEnd = input.length;
+    } else {
+      // A leading angle destination ends at the first unescaped '>' or newline.
+      let i = pos + 1;
+      while (i < input.length && input[i] !== '>' && input[i] !== '\n') {
+        if (input[i] === '\\') i++;
+        i++;
+      }
+      if (input[i] === '>') i++;
+      destEnd = i;
     }
-    if (input[i] === '>') i++;
-    destEnd = i;
   } else {
     let i = pos;
     let depth = 0;
@@ -297,12 +306,12 @@ function scanTailDestination(input: string, at: number): { end: number; target: 
  * bytes are left for later text rules to misread. Candidates are scanned once
  * over disjoint ranges, so the pass is linear even for dense `]((` runs.
  * neutralizeClosers then keeps the labels left behind from closing. */
-function maskTailDestinations(input: string, from: number, ctx: Context): string {
+function maskTailDestinations(input: string, from: number, lastAngleClose: number, ctx: Context): string {
   let out = '';
   let cursor = from;
   let at = input.indexOf('](', from);
   while (at >= 0) {
-    const span = scanTailDestination(input, at);
+    const span = scanTailDestination(input, at, lastAngleClose);
     if (span) {
       // A destination holding a link tail spans more than one link; echoed as
       // a workspace path it would bring the inner destination back.
@@ -508,7 +517,7 @@ function scrubLinks(input: string, ctx: Context): string {
   if (start >= 0) {
     out += input.slice(cursor, start);
     tail = out.length;
-    out += maskTailDestinations(input, start, ctx);
+    out += maskTailDestinations(input, start, lastAngleClose, ctx);
   } else {
     out += input.slice(cursor);
   }

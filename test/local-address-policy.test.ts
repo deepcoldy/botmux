@@ -658,5 +658,18 @@ describe('local address presentation policy', () => {
         expect(elapsed).toBeLessThan(1000);
       }
     });
+
+    // An unfinished angle destination with no '>' after the opener must be
+    // consumed to end of input even across LF/CRLF, so the path suffix on the
+    // next line cannot lose its absolute prefix and escape masking.
+    it.each([
+      ['LF', '\n'],
+      ['CRLF', '\r\n'],
+    ])('consumes an unfinished angle target across %s', (_name, eol) => {
+      const tail = '[a](</home/alice/My' + eol + 'Skills/UNIQUE_LOCAL_SECRET';
+      const output = timed(dense + tail);
+      expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
+      expect(output).not.toContain('Skills/');
+    });
   });
 });
