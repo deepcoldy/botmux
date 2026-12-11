@@ -22,9 +22,21 @@ function daemonCallback(name: string, scope: Record<string, unknown>) {
 
 function harness() {
   const onInputAccepted = vi.fn();
+  // The extracted daemon callback now also drives the internal-parent wait
+  // store; this acceptance only proves workflow-wake forwarding, so stub the
+  // unrelated parent-wait/notification seam (same inert pattern as the shared
+  // worker harness). listActive is the only unconditional store call.
+  const InternalParentWaitStore = class {
+    listActive(): unknown[] { return []; }
+    recordNativeAcceptance(): void {}
+    recordWakeAcceptance(): void {}
+  };
   const scope = {
     workflowMainWake: { onInputAccepted },
     logger: { warn: vi.fn(), error: vi.fn() },
+    config: { session: { dataDir: '' } },
+    InternalParentWaitStore,
+    notifyInternalWorkerNativeReceipt: () => {},
     deploymentContinuationAuthority: () => undefined,
     recordDeploymentContinuation: () => false,
     sessionStore: {},

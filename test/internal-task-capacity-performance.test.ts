@@ -10,5 +10,5 @@ it('unchanged capacity transactions neither fsync nor repeatedly deserialize the
  capacity.syncParent('main','p',runtime);
  const write=vi.spyOn(atomic,'atomicWriteFileSync'),snapshot=vi.spyOn(InternalTaskRuntimeStore.prototype,'snapshot'),facts=vi.spyOn(InternalTaskRuntimeStore.prototype,'executionFacts');
  expect(capacity.loads().get('worker')).toBe(50);
- expect.soft(write).not.toHaveBeenCalled();expect.soft(snapshot).toHaveBeenCalledTimes(1);expect(facts).toHaveBeenCalledTimes(1);
+ expect(write).not.toHaveBeenCalled();expect(snapshot).toHaveBeenCalledTimes(1);expect(facts).toHaveBeenCalledTimes(1);
 });

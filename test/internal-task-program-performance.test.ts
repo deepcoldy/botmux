@@ -49,7 +49,12 @@ it('1000 delivered waits are read only at index rebuild; new waits appear immedi
 it('program events coalesce, notifications during await survive, overdue failures back off, idle does not spin',async()=>{
  let finish!:()=>void;const run=vi.fn().mockImplementationOnce(()=>new Promise<void>(r=>{finish=r;})).mockResolvedValue(undefined);
  const pump=new InternalTaskProgramPump({run,nextDueAt:()=>undefined,recoveryMs:60000});stops.push(()=>pump.stop());pump.start();await vi.advanceTimersByTimeAsync(1);
- for(let i=0;i<100;i++)pump.notify();expect(run).toHaveBeenCalledTimes(1);finish();await vi.advanceTimersByTimeAsync(1);expect(run).toHaveBeenCalledTimes(2);
+ for(let i=0;i<100;i++)pump.notify();expect(run).toHaveBeenCalledTimes(1);finish();
+ // Bun's fake-timer advance does not always drain the resolved-run continuation
+ // before firing the coalesced schedule(0); flush the promise chain explicitly
+ // so both engines observe the same post-await coalesced second run.
+ for(let i=0;i<10;i++)await Promise.resolve();
+ await vi.advanceTimersByTimeAsync(1);expect(run).toHaveBeenCalledTimes(2);
  await vi.advanceTimersByTimeAsync(59000);expect(run).toHaveBeenCalledTimes(2);await vi.advanceTimersByTimeAsync(1001);expect(run).toHaveBeenCalledTimes(3);
  const failing=vi.fn(async()=>{throw new Error('offline');});const retry=new InternalTaskProgramPump({run:failing,nextDueAt:()=>Date.now()});stops.push(()=>retry.stop());retry.start();await vi.advanceTimersByTimeAsync(60000);expect(failing.mock.calls.length).toBeLessThan(8);
 });

@@ -49,7 +49,12 @@ describe('independent active-index transaction attacks',()=>{
   const wake=vi.fn().mockImplementationOnce(()=>new Promise<void>(r=>release=r)).mockResolvedValue(undefined);
   const control={registry:new InternalAgentRegistry([],{hostId:'host',isLocalApp:()=>false}),capacity:new InternalTaskCapacity(fixture().dir,'host')};
   const driver=new InternalTaskOutbox({appId:'main',runtime:runtime as any,control:control as any,transport:{} as any,prepareOffer:async()=>({}),wake});stops.push(()=>driver.stop());driver.start();await vi.advanceTimersByTimeAsync(1);
-  actions.push({id:'b',kind:'wake_review',parentTaskId:'p',planRevision:1});notify('p');release();await vi.advanceTimersByTimeAsync(2);
+  actions.push({id:'b',kind:'wake_review',parentTaskId:'p',planRevision:1});notify('p');release();
+  // Bun's fake-timer advance does not drain the resolved-wake continuation
+  // chain before the next deadline sweep; flush microtasks explicitly so the
+  // notification-during-await survival assertion runs identically on both engines.
+  for(let i=0;i<10;i++)await Promise.resolve();
+  await vi.advanceTimersByTimeAsync(2);
   expect(delivered).toEqual(['a','b']);expect(runtime.listReadyParents).toHaveBeenCalledTimes(1);
  });
  it('lost process-local update heals from durable wait at bounded sweep while stale terminal index never remains authority',()=>{
