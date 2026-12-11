@@ -90,17 +90,56 @@ function isDeniedRead(error: unknown): boolean {
   return code === 'EACCES' || code === 'EPERM';
 }
 
-/** Real uid of a proc entry. `/proc/<pid>/status` keeps the Uid line readable
- * even for a PR_SET_DUMPABLE=0 process whose cwd/environ/fd are locked down;
- * fall back to the proc directory owner (the fake-proc tests have no status). */
-function procEntryUid(procRoot: string, pid: string): number | undefined {
+/** ENOENT/ESRCH/ENOTDIR mean the proc entry (and thus the process) raced away. */
+function isMissingProcEntry(error: unknown): boolean {
+  const code = errnoCode(error);
+  return code === 'ENOENT' || code === 'ESRCH' || code === 'ENOTDIR';
+}
+
+export type ProcEntryOwnership =
+  | { exists: true; uid: number | undefined }
+  | { exists: false };
+
+/** Real uid of a proc entry and whether the entry still exists. `/proc/<pid>/status`
+ * keeps the Uid line readable even for a PR_SET_DUMPABLE=0 process whose
+ * cwd/environ/fd are locked down; fall back to the proc directory owner (the
+ * fake-proc tests have no status). A vanished entry is reported separately: a
+ * pid that exits in the gap between a denied read and this lookup cannot hold
+ * any reference, so its EACCES must not poison the zero-reference proof. */
+export function procEntryOwnership(procRoot: string, pid: string): ProcEntryOwnership {
+  let statusUid: number | undefined;
   try {
     const status = readFileSync(`${procRoot}/${pid}/status`, 'utf8');
     const line = status.split('\n').find(candidate => candidate.startsWith('Uid:'));
     const realUid = Number.parseInt(line?.slice(4).trim().split(/\s+/)[0] ?? '', 10);
-    if (Number.isInteger(realUid)) return realUid;
-  } catch { /* fall through to stat */ }
-  try { return statSync(`${procRoot}/${pid}`).uid; } catch { return undefined; }
+    if (Number.isInteger(realUid)) statusUid = realUid;
+  } catch { /* no status (fake proc) or transient denial: fall through to stat */ }
+  try {
+    const stat = statSync(`${procRoot}/${pid}`);
+    return { exists: true, uid: statusUid ?? stat.uid };
+  } catch (error) {
+    if (isMissingProcEntry(error)) return { exists: false };
+    // The entry is still there but its owner cannot be read: keep the proof
+    // incomplete rather than guessing (fail closed).
+    return { exists: true, uid: undefined };
+  }
+}
+
+/**
+ * Safety classification of one denied per-process read. A denied read blocks
+ * the zero-reference proof only while the denied process is still alive and
+ * is owned by this user (or its ownership cannot be established). A pid that
+ * raced away is harmless: it cannot reference the directory anymore.
+ * Pure so the fail-closed truth table is directly testable.
+ */
+export function deniedReadRequiresIncompleteProof(
+  error: unknown,
+  ownership: ProcEntryOwnership,
+  myUid: number | undefined,
+): boolean {
+  if (!isDeniedRead(error)) return false;
+  if (!ownership.exists) return false;
+  return myUid === undefined || ownership.uid === undefined || ownership.uid === myUid;
 }
 
 export async function findProcessesWithCwdUnder(
@@ -199,8 +238,8 @@ export async function findLiveProcessReferences(
   let incompleteSameUser = false;
   const noteReadError = (error: unknown, pid: string): void => {
     if (!isDeniedRead(error)) return; // ENOENT/ESRCH = the process raced away
-    const uid = procEntryUid(procRoot, pid);
-    if (myUid === undefined || uid === undefined || uid === myUid) incompleteSameUser = true;
+    const ownership = procEntryOwnership(procRoot, pid);
+    if (deniedReadRequiresIncompleteProof(error, ownership, myUid)) incompleteSameUser = true;
   };
   for (const pid of pids) {
     let blob = '';
