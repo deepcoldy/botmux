@@ -41,6 +41,10 @@ interface ParentRecord {
   format: 1; origin: InternalTaskCaller; parentTaskId: string; acceptedAt?:number;
   revisions: Record<string, { digest: string; specs: InternalTaskSpec[]; contracts: TaskContract[]; acceptedAt?:number; requestContext?: string }>;
   pending?: InternalTaskEvent;
+  /** Deterministic pending events that could never apply (e.g. a stale ack for
+   * a block already resumed). Quarantined for audit so they cannot wedge every
+   * later control command. Transient I/O/lock failures are NOT moved here. */
+  deadPending?: Array<{ event: InternalTaskEvent; error: string; at: number }>;
 }
 const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -107,8 +111,39 @@ export class InternalTaskControl {
   }
   private recover(parent: ParentRecord): void {
     if (!parent.pending) return;
-    this.runtime.transition(parent.pending);
+    try {
+      this.runtime.transition(parent.pending);
+    } catch (error) {
+      // Only quarantine a DETERMINISTIC rejection (the pure reducer rejects the
+      // event against the durable snapshot). A lock/I/O failure or an unreadable
+      // runtime store is transient and must keep the pending for retry.
+      if (this.isDeterministicRejection(parent)) {
+        const reason = error instanceof Error ? error.message : String(error);
+        parent.deadPending ??= [];
+        parent.deadPending.push({ event: structuredClone(parent.pending), error: reason.slice(0, 512), at: Date.now() });
+        delete parent.pending;
+        this.write(parent);
+        return;
+      }
+      throw error;
+    }
     delete parent.pending; this.write(parent);
+  }
+  private isDeterministicRejection(parent: ParentRecord): boolean {
+    if (!parent.pending) return false;
+    let state;
+    try {
+      state = this.runtime.snapshot(parent.parentTaskId) ?? createInternalTaskState(parent.parentTaskId);
+    } catch {
+      // Runtime store unavailable/corrupt: the pending is not the cause.
+      return false;
+    }
+    try {
+      transitionInternalTask(state, parent.pending);
+      return false; // pure reducer accepts it; the locked failure was transient
+    } catch {
+      return true;
+    }
   }
   execute(caller: InternalTaskCaller, value: unknown): unknown {
     if (caller.appId !== this.appId || !['appId', 'sessionId', 'turnId', 'userOpenId', 'chatId', 'rootId', 'messageId'].every(k => nonempty(caller[k as keyof InternalTaskCaller]))) throw new Error('internal_caller_unverified');
@@ -124,7 +159,7 @@ export class InternalTaskControl {
       if (parent.origin.userOpenId !== caller.userOpenId || parent.origin.appId !== caller.appId
         || parent.origin.sessionId !== caller.sessionId) throw new Error('internal_parent_owner_mismatch');
       this.recover(parent);
-      if (command.action === 'status' || command.action === 'park' || command.action === 'usage') return { parentTaskId, state: this.runtime.snapshot(parentTaskId), origin: parent.origin, executionFacts: this.runtime.executionFacts(parentTaskId) };
+      if (command.action === 'status' || command.action === 'park' || command.action === 'usage') return { parentTaskId, state: this.runtime.snapshot(parentTaskId), origin: parent.origin, executionFacts: this.runtime.executionFacts(parentTaskId), deadPending: parent.deadPending ?? [] };
       if (command.action === 'accept-result') return {parentTaskId, state:this.runtime.resolveCompletedFact(parentTaskId,command.taskId,command.expectedVersion,command.factDigest,command.evidence,command.requestId)};
       if (command.action === 'bind-block-ask') {
         const state=this.runtime.snapshot(parentTaskId),task=state?.tasks[command.taskId],block=task?.blocks?.[command.blockId];

@@ -66,6 +66,9 @@ export type InternalTaskEvent = EventIdentity & (
   | { kind: 'result'; taskId: string; attempt: number; result: TaskResult }
   | { kind: 'failed'; taskId: string; attempt: number; result?: TaskResult }
   | { kind: 'retry'; taskId: string; attempt: number }
+  /** Host-only repair: the operation ledger proves every execution is
+   * terminally side-effect-free, so a barrier-wedged task may recompute. */
+  | { kind: 'release_no_effect'; taskId: string; reason: string }
 );
 export function createInternalTaskState(parentTaskId: string): InternalTaskState {
   return { parentTaskId, planRevision: 0, version: 0, reviewGeneration: 0, phase: 'active', tasks: {}, seenEvents: [], cancellationTombstones: [], replayBarriers: [], reconciledOperations: [], intents: [] };
@@ -92,7 +95,7 @@ export function validateInternalTaskResult(value: unknown, outcome: 'completed' 
 function validateEvent(event: InternalTaskEvent): void {
   if (!isRecord(event) || !nonempty(event.eventId) || !nonempty(event.parentTaskId)
     || !Number.isSafeInteger(event.planRevision) || event.planRevision < 1) throw new Error('Invalid task event');
-  const extra: Record<string, string[]> = { plan: ['tasks', 'reuse'], park: [], unpark: [], cancel: ['taskId'], started: ['taskId', 'attempt'], result: ['taskId', 'attempt', 'result'], failed: ['taskId', 'attempt', 'result'], retry: ['taskId', 'attempt'], reconcile: ['operationId', 'reason'], resolve_result: ['taskId', 'attempt', 'result'], block:['taskId','attempt','blockId','reason','request','receivedAt'], block_issue:['taskId','attempt','blockId','issue'], resume_block:['taskId','attempt','blockId'], acknowledge_block:['taskId','attempt','blockId'] };
+  const extra: Record<string, string[]> = { plan: ['tasks', 'reuse'], park: [], unpark: [], cancel: ['taskId'], started: ['taskId', 'attempt'], result: ['taskId', 'attempt', 'result'], failed: ['taskId', 'attempt', 'result'], retry: ['taskId', 'attempt'], reconcile: ['operationId', 'reason'], resolve_result: ['taskId', 'attempt', 'result'], block:['taskId','attempt','blockId','reason','request','receivedAt'], block_issue:['taskId','attempt','blockId','issue'], resume_block:['taskId','attempt','blockId'], acknowledge_block:['taskId','attempt','blockId'] , release_no_effect: ['taskId', 'reason'] };
   if (typeof event.kind !== 'string' || !Object.hasOwn(extra, event.kind) || !exact(event, ['eventId', 'parentTaskId', 'planRevision', 'kind', ...extra[event.kind]])) throw new Error('Invalid task event kind or fields');
   if (event.kind === 'plan') {
     validatePlan(event.tasks);
@@ -102,6 +105,8 @@ function validateEvent(event: InternalTaskEvent): void {
     if (!nonempty(event.operationId) || !nonempty(event.reason)) throw new Error('Invalid reconciliation');
   } else if (event.kind === 'cancel') {
     if (event.taskId !== undefined && !nonempty(event.taskId)) throw new Error('Invalid cancel task');
+  } else if (event.kind === 'release_no_effect') {
+    if (!nonempty(event.taskId) || !nonempty(event.reason)) throw new Error('Invalid release_no_effect');
   } else if (event.kind !== 'park' && event.kind !== 'unpark') {
     if (!nonempty(event.taskId) || !Number.isSafeInteger(event.attempt) || event.attempt < 1) throw new Error('Invalid attempt');
     if (event.kind === 'block' || event.kind === 'block_issue' || event.kind === 'resume_block' || event.kind === 'acknowledge_block') {
@@ -171,6 +176,19 @@ export function transitionInternalTask(previous: InternalTaskState, event: Inter
       executionRevision: task.executionRevision, attempt: task.attempt, result: task.result })).digest('hex');
     state.reconciledOperations = state.reconciledOperations.filter(id => id !== task.operationId);
     if (state.phase === 'review') { state.reviewGeneration++; state.phase = 'active'; }
+  } else if (event.kind === 'release_no_effect') {
+    // Host-only repair after the operation ledger proves EVERY execution is
+    // terminally side-effect-free. Release the replay barrier and let the wedged
+    // current-revision task recompute; the trailing offer loop re-emits OFFER.
+    state.replayBarriers = state.replayBarriers.filter(id => id !== event.taskId);
+    const releaseTask = Object.hasOwn(state.tasks, event.taskId) ? state.tasks[event.taskId] : undefined;
+    if (releaseTask && releaseTask.status === 'failed') {
+      releaseTask.status = 'pending';
+      delete releaseTask.result;
+      delete releaseTask.resultIdentity;
+      delete releaseTask.blocks;
+      delete releaseTask.resumedBlocks;
+    }
   } else if (event.kind === 'cancel') {
     const key = cancellationKey(event.planRevision, event.taskId);
     if (!state.cancellationTombstones.includes(key)) state.cancellationTombstones.push(key);
@@ -272,7 +290,10 @@ export function transitionInternalTask(previous: InternalTaskState, event: Inter
           task.resumedBlocks ??= []; if (!task.resumedBlocks.includes(event.blockId)) task.resumedBlocks.push(event.blockId);
         } else {
           const block = task.blocks && Object.hasOwn(task.blocks,event.blockId) ? task.blocks[event.blockId] : undefined;
-          if (!block) throw new Error('unknown active block');
+          // A late ack can arrive after a concurrent resume removed the block.
+          // Acknowledging an already-resumed block is harmless and idempotent;
+          // throwing here would permanently poison the parent's durable pending.
+          if (!block) return { state, actions };
           block.acknowledged = true;
           if (state.phase === 'review') { state.reviewGeneration++; state.phase = 'active'; }
         }
