@@ -317,6 +317,8 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['toggle_substitute', { denyToastKey: 'cmd.substitute.owner_only' }],
   ['quote_confirm', NO_META],
   ['set_reasoning_effort', NO_META],
+  // Claude Code Advisor 下拉框：改的是本会话的持久设置并会原地重载，过 canOperate。
+  ['set_claude_advisor', NO_META],
   // 普通回复卡右下角操作菜单（#1877）：展开菜单与模型选择注入都必须过 canOperate。
   ['reply_card_menu', NO_META],
   ['reply_model_pick', NO_META],

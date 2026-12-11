@@ -94,7 +94,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Claude Code: a live-card effort pick reloads the idle session in place.
    *  Default false; only true persists. */
   claudeEffortApplyNow: boolean;
-  /** Claude Code: live-card Advisor button. Default false; only true persists. */
+  /** Claude Code: live-card Advisor picker. Default false; only true persists. */
   claudeAdvisorButton: boolean;
   /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
   streamingCardAutoTitle: boolean;
