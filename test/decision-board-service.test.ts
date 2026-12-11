@@ -77,6 +77,47 @@ async function addDecideItem(title = 'PR #1 合不合') {
   return res.item;
 }
 
+describe('board sync hook native mutation', () => {
+  it('checks the current opt-in before opening the board and restricts exact target links', async () => {
+    await expect(service.cli({ action: 'hook-sync-target', links: ['session=target-session'] }, { sessionId: 'caller' })).resolves.toEqual({ synced: false });
+    expect(existsSync(decisionBoardDbPath(dir))).toBe(false);
+    steward = { enabled: true, boardSyncHook: true, chatId: 'oc_steward' };
+    for (const links of [[], ['chat=oc_work'], ['thread=oc_work/om_root'], Array(65).fill('session=target-session')]) {
+      await expect(service.cli({ action: 'hook-sync-target', links }, { sessionId: 'caller' })).rejects.toMatchObject({ code: 'invalid_link' });
+    }
+  });
+
+  it('updates a unique target with native events and refuses a manual close or an ambiguous historical item', async () => {
+    steward = { enabled: true, boardSyncHook: true, chatId: 'oc_steward' };
+    const store = service.store();
+    const item = store.addItem(APP, { title: 'target', state: 'waiting', waitingOn: 'owner', links: [{ kind: 'session', ref: 'target-session' }] }, 'original', 1_000).item;
+    const request = { action: 'hook-sync-target', links: ['session=target-session'] };
+    await expect(service.cli(request, { sessionId: 'caller' })).resolves.toEqual({ synced: true });
+    expect(store.getItem(APP, item.seq)).toMatchObject({ state: 'active', rev: item.rev + 1 });
+    expect(store.getItem(APP, item.seq)?.waitingOn).toBeUndefined();
+    expect(store.events(APP, item.seq).some(event => event.actorRef === 'caller' && event.kind === 'state')).toBe(true);
+    store.updateItem(APP, item.seq, { state: 'closed' });
+    await expect(service.cli(request, { sessionId: 'caller' })).resolves.toEqual({ synced: false });
+    store.updateItem(APP, item.seq, { state: 'accept' });
+    store.addItem(APP, { title: 'historical target', state: 'done', links: [{ kind: 'session', ref: 'target-session' }] });
+    await expect(service.cli(request, { sessionId: 'caller' })).resolves.toEqual({ synced: false });
+    expect(store.getItem(APP, item.seq)?.state).toBe('accept');
+    steward = { ...steward, boardSyncHook: false };
+    await expect(service.cli(request, { sessionId: 'caller' })).resolves.toEqual({ synced: false });
+  });
+
+  it('rolls back state, timestamp and native history together if writing the note fails', async () => {
+    steward = { enabled: true, boardSyncHook: true, chatId: 'oc_steward' };
+    const store = service.store();
+    const item = store.addItem(APP, { title: 'target', state: 'accept', links: [{ kind: 'session', ref: 'target-session' }] }, 'original', 1_000).item;
+    const db = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
+    try { db.exec("CREATE TRIGGER reject_hook_note BEFORE INSERT ON board_events WHEN NEW.kind = 'note' BEGIN SELECT RAISE(ABORT, 'note write failed'); END"); } finally { db.close(); }
+    await expect(service.cli({ action: 'hook-sync-target', links: ['session=target-session'] }, { sessionId: 'caller' })).rejects.toThrow('note write failed');
+    expect(store.getItem(APP, item.seq)).toEqual(item);
+    expect(store.events(APP, item.seq).filter(event => event.kind === 'state' || event.kind === 'note')).toEqual([]);
+  });
+});
+
 it('透过管家 CLI 记录上报回执，owner 时间线仍可看到回执', async () => {
   const item = await addDecideItem();
   const store = service.store();

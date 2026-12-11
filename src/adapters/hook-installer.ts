@@ -6,10 +6,12 @@
  */
 import { readFileSync, mkdirSync, existsSync, chmodSync, statSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync } from '../utils/file-lock.js';
+import { stewardBoardSyncHookOn, type StewardConfig } from '../core/decision-board/model.js';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { logger } from '../utils/logger.js';
-import { hookCommandParts, zcodeSessionHookCommandParts } from './hook-command.js';
+import { antigravityBoardSyncHookCommandParts, hookCommandParts, zcodeSessionHookCommandParts } from './hook-command.js';
 import { shellQuote } from '../core/cli-launch-mode.js';
 
 // ─── 类型 ────────────────────────────────────────────────────────────────────
@@ -1130,6 +1132,9 @@ function installZcodeHooks(configPath: string, parts: { cmd: string; args: strin
 
 /** Our named hook in agy's hooks.json. */
 export const ANTIGRAVITY_HOOK_NAME = 'botmux';
+export const ANTIGRAVITY_HOOK_INSTALL = { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' } as const;
+const ANTIGRAVITY_BOARD_SYNC_TIMEOUT_S = 9;
+type ReadHookBots = () => readonly { cliId: string; steward?: StewardConfig }[];
 /** agy kills the handler at this many seconds and fails the tool call. Above
  *  the hook client's own default ask wait (24h, cli.ts runHook), so the client
  *  answers "nobody answered" before agy kills it. */
@@ -1146,20 +1151,31 @@ const ANTIGRAVITY_HOOK_TIMEOUT_S = 90_000;
  *  The checks first: with the runtime or the script gone (a moved checkout,
  *  an uninstall) the command drains stdin and prints nothing — no decision,
  *  agy opens its own picker — instead of failing every ask_question. */
-export function antigravityHookCommand(parts: { cmd: string; args: string[] }): string {
-  const checks = [`[ -x ${shellQuote(parts.cmd)} ]`,
+export function antigravityHookCommand(parts: { cmd: string; args: string[] }, boardSync = false): string {
+  const checks = [...(boardSync ? ['[ -n "${BOTMUX_LARK_APP_ID:-}" ]'] : []), `[ -x ${shellQuote(parts.cmd)} ]`,
     ...parts.args.filter(arg => arg.startsWith('/')).map(arg => `[ -f ${shellQuote(arg)} ]`)];
   const run = [parts.cmd, ...parts.args].map(arg => /^[A-Za-z0-9_-]+$/.test(arg) ? arg : shellQuote(arg)).join(' ');
-  return `if ${checks.join(' && ')}; then exec ${run}; fi; cat >/dev/null 2>&1 || :`;
+  const fallback = boardSync ? `; printf '{}\\n'` : '';
+  return `if ${checks.join(' && ')}; then exec ${run}; fi; cat >/dev/null 2>&1 || :${fallback}`;
 }
 
-function installAntigravityHooks(configPath: string, parts: { cmd: string; args: string[] }): void {
+function installAntigravityHooks(configPath: string, parts: { cmd: string; args: string[] },
+  readBots: ReadHookBots, ensureAsk: boolean): void {
   if (process.platform === 'win32') {
     // agy runs hook commands through cmd.exe there; the guard above is POSIX
     // sh, and a broken command would fail every ask_question.
     logger.info(`[hook] Windows 上不安装 Antigravity ask hook（命令是 POSIX sh）→ ${configPath}`);
     return;
   }
+  if (!ensureAsk && !existsSync(configPath)
+    && !readBots().some(bot => bot.cliId === 'antigravity' && stewardBoardSyncHookOn(bot.steward))) return;
+  mkdirSync(dirname(configPath), { recursive: true });
+  // Dashboard, daemon reload and session startup may arrive from different processes.
+  withFileLockSync(configPath, () => writeAntigravityHooks(configPath, parts, readBots, ensureAsk));
+}
+
+function writeAntigravityHooks(configPath: string, parts: { cmd: string; args: string[] },
+  readBots: ReadHookBots, ensureAsk: boolean): void {
   // Never rebuild a file agy (or the user) owns from scratch: an unparseable
   // one would lose every other named hook.
   let existing: Record<string, unknown> = {};
@@ -1172,21 +1188,48 @@ function installAntigravityHooks(configPath: string, parts: { cmd: string; args:
     }
     existing = parsed;
   }
-  const previous = isRecord(existing[ANTIGRAVITY_HOOK_NAME]) ? existing[ANTIGRAVITY_HOOK_NAME] as Record<string, unknown> : {};
+  const previous = existing[ANTIGRAVITY_HOOK_NAME];
+  const installed = isRecord(previous);
+  let boardSync = false;
+  try {
+    boardSync = readBots().some(bot => stewardBoardSyncHookOn(bot.steward)
+      && (ensureAsk || installed || bot.cliId === 'antigravity'));
+  } catch (error) {
+    if (!ensureAsk) throw error;
+    logger.warn(`[hook] Antigravity board sync bot config unavailable: ${String(error)}`);
+  }
+  if (!ensureAsk && !boardSync && !(installed && (previous.PostToolUse || previous.Stop))) return;
   const spec: Record<string, unknown> = {
     // An explicit `"enabled": false` on our hook is the user's choice.
-    ...(previous.enabled === false ? { enabled: false } : {}),
+    ...(installed && previous.enabled === false ? { enabled: false } : {}),
     PreToolUse: [{
       matcher: 'ask_question',
       hooks: [{ type: 'command', command: antigravityHookCommand(parts), timeout: ANTIGRAVITY_HOOK_TIMEOUT_S }],
     }],
   };
+  if (boardSync) {
+    const handler = {
+      type: 'command', command: antigravityHookCommand(antigravityBoardSyncHookCommandParts(), true),
+      timeout: ANTIGRAVITY_BOARD_SYNC_TIMEOUT_S,
+    };
+    spec.PostToolUse = [{ matcher: 'run_command', hooks: [handler] }];
+    spec.Stop = [handler];
+  }
   const content = JSON.stringify({ ...existing, [ANTIGRAVITY_HOOK_NAME]: spec }, null, 2) + '\n';
   const changed = writeIfChanged(configPath, content);
   if (changed) {
-    logger.info(`[hook] 已写入 Antigravity ask_question hook → ${configPath}`);
+    logger.info(`[hook] 已同步 Antigravity hooks → ${configPath}`);
   } else {
-    logger.info(`[hook] Antigravity ask_question hook 已是最新，跳过写入 → ${configPath}`);
+    logger.info(`[hook] Antigravity hooks 已是最新，跳过写入 → ${configPath}`);
+  }
+}
+
+/** Reconcile the optional events without installing the ask hook on an unused CLI. */
+export function syncAntigravityBoardSyncHooks(readBots: ReadHookBots): void {
+  try {
+    installAntigravityHooks(expandHome(ANTIGRAVITY_HOOK_INSTALL.configPath), hookCommandParts('antigravity'), readBots, false);
+  } catch (error) {
+    logger.warn(`[hook] Antigravity board sync install failed: ${String(error)}`);
   }
 }
 
@@ -1204,6 +1247,7 @@ export function installHook(
   cliId: string,
   hookInstall: HookInstallConfig,
   hookCommand: string,
+  readAntigravityBots: ReadHookBots = () => [],
 ): void {
   try {
     const configPath = expandHome(hookInstall.configPath);
@@ -1239,7 +1283,7 @@ export function installHook(
         break;
       case 'antigravity-hooks':
         // agy runs `sh -c` command strings: argv parts rendered with a guard.
-        installAntigravityHooks(configPath, hookCommandParts(cliId));
+        installAntigravityHooks(configPath, hookCommandParts(cliId), readAntigravityBots, true);
         break;
       default: {
         // TypeScript exhaustiveness（编译时保障，运行时防御）

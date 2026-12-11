@@ -52,13 +52,14 @@ export function botmuxInvocation(
   standalone: boolean = isStandaloneBinary(),
   moduleUrl: string = import.meta.url,
   bunRuntime: boolean = 'Bun' in globalThis,
+  entry: 'cli' | 'standalone-entry' = 'cli',
 ): { cmd: string; args: string[] } {
   if (standalone) {
     // process.execPath 是**真实磁盘路径**（编译态下也是），所以对别的进程有效。
     return { cmd: process.execPath, args: [...subcommand] };
   }
   if (moduleUrl.endsWith('.ts')) {
-    const cli = fileURLToPath(new URL('../cli.ts', moduleUrl));
+    const cli = fileURLToPath(new URL(`../${entry}.ts`, moduleUrl));
     // `tsx src/index-daemon.ts` is also a supported source-mode daemon. A Node
     // parent therefore must carry the loader into the hook child; Bun can run
     // the TypeScript entry directly.
@@ -67,7 +68,12 @@ export function botmuxInvocation(
       : { cmd: process.execPath, args: ['--import', require.resolve('tsx'), cli, ...subcommand] };
   }
   const moduleDir = dirname(fileURLToPath(moduleUrl));
-  return { cmd: process.execPath, args: [join(moduleDir, '..', 'cli.js'), ...subcommand] };
+  return { cmd: process.execPath, args: [join(moduleDir, '..', `${entry}.js`), ...subcommand] };
+}
+
+/** PostToolUse can run after every shell call, so enter before loading the full CLI. */
+export function antigravityBoardSyncHookCommandParts(): { cmd: string; args: string[] } {
+  return botmuxInvocation(['hook', 'antigravity', 'board-sync'], undefined, undefined, undefined, 'standalone-entry');
 }
 
 export function botmuxShellCommand(

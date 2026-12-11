@@ -921,6 +921,8 @@ export interface StewardForm {
   closeHints: boolean;
   /** 关联群里一轮交付 / 举手 / 中断时提醒管家；默认关。 */
   taskHints: boolean;
+  /** Antigravity 回合内同步看板，默认关。 */
+  boardSyncHook: boolean;
 }
 
 export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardForm {
@@ -939,6 +941,7 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
     decisionCards: cfg?.decisionCards !== false,
     closeHints: cfg?.closeHints === true,
     taskHints: cfg?.taskHints === true,
+    boardSyncHook: cfg?.boardSyncHook === true,
   };
 }
 
@@ -965,10 +968,12 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(form.decisionCards ? {} : { decisionCards: false }),
     ...(form.closeHints ? { closeHints: true } : {}),
     ...(form.taskHints ? { taskHints: true } : {}),
+    ...(form.boardSyncHook ? { boardSyncHook: true } : {}),
   };
   if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.boardCard && !value.vars) return null;
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true
+    && value.boardSyncHook !== true && !value.boardCard && !value.vars) return null;
   return value;
 }
 
