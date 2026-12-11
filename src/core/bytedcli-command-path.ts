@@ -121,6 +121,10 @@ export function bytedcliClassifyCommandPath(
   if (canonicalArgv[rootOffset] !== '--site' || canonicalArgv[rootOffset + 1] !== 'cn') return 'none';
   const { words, ambiguousAtWordCount } = tokenizeBytedcliContent(canonicalArgv, arity);
   if (words[0] !== path[0]) return 'none';
+  // Words before the first unknown option are authoritative. An already
+  // different command prefix cannot become this command through later options.
+  const confirmedPrefix = words.slice(0, ambiguousAtWordCount ?? words.length);
+  if (confirmedPrefix.some((word, index) => index < path.length && word !== path[index])) return 'none';
   const prefixMatches = path.every((word, index) => words[index] === word);
   // Ambiguity before the path's words were all seen makes the match unprovable.
   if (ambiguousAtWordCount !== null && ambiguousAtWordCount < path.length) return 'ambiguous';

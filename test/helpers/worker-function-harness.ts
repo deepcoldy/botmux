@@ -4,6 +4,7 @@ import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } f
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection } from '../../src/services/claude-advisor-session.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
+import { stripAnsiScreenText } from '../../src/utils/idle-detector.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
 import { traeSessionsRoot } from '../../src/services/traex-paths.js';
 /**
@@ -680,6 +681,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'readTraexCatalogWithRetry') return readTraexCatalogWithRetry;
     if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
     if (key === 'parseTestMsEnv') return parseTestMsEnv;
+    // Replay screen-evidence gate judges ANSI-stripped visible text; wire the
+    // real pure stripper so extracted scheduleSubmitFailureNotify resolves it.
+    if (key === 'stripAnsiScreenText') return stripAnsiScreenText;
     if (key === 'isAbsolute') return isAbsolute;
     if (key === 'traexAutoModelPolicyKey') return traexAutoModelPolicyKey;
     if (key === 'traexAutoModelPreflightEnabled') return traexAutoModelPreflightEnabled;

@@ -76,6 +76,20 @@ export function shouldArmReadyGate(state: {
     && !state.willReattachPersistent;
 }
 
+/** Only this exact startup sequence may make a missing first-input receipt
+ *  eligible for the worker's one-shot swallowed-paste replay. A real signal
+ *  before the fallback/write, a resume/clear/compact signal, or a signal before
+ *  any managed write keeps the historical read-only warning path. */
+export function lateStartupSessionStartFollowsFallbackWrite(state: {
+  timeoutFallbackReleased: boolean;
+  source: string | undefined;
+  managedWrites: number;
+}): boolean {
+  return state.timeoutFallbackReleased
+    && state.source === 'startup'
+    && state.managedWrites > 0;
+}
+
 export class ReadyGate {
   private armed = false;
   private received = false;

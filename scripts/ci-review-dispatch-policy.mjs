@@ -16,14 +16,18 @@
  *            Compare API (`base_sha...requested_sha`, checking both `filename`
  *            and `previous_filename` for renames, failing closed on >=300 file
  *            truncation or API error). External fork PRs touching any sensitive
- *            path are ALWAYS routed to `ubuntu-latest` regardless of fork author
- *            trust or `--runner=self-hosted`.
- *   Gate 4 — Tiered self-hosted pool routing: when `SELF_HOSTED_TEST_RUNNERS ==
- *            'true'`, not downgraded by `--runner=hosted`, and not blocked by
- *            Gate 3, same-repo PRs and external fork PRs authored by logins in
- *            `SELF_HOSTED_TRUSTED_FORK_AUTHORS` route to `botmux-ci`; all other
- *            external PRs run safely on `ubuntu-latest`. `--runner=self-hosted`
- *            never escalates privilege past any gate.
+ *            path are ALWAYS routed to `ubuntu-latest`, even with
+ *            `--runner=self-hosted`.
+ *   Gate 4 — Explicit self-hosted pool authorization: when
+ *            `SELF_HOSTED_TEST_RUNNERS == 'true'` and `--runner=hosted` is absent,
+ *            same-repo PRs route to `botmux-ci` by default. An external fork PR
+ *            routes there only after Gate 3 verifies its complete diff is clean
+ *            AND a maintainer or Review Bot explicitly supplies
+ *            `--runner=self-hosted` for the exact SHA. That flag is permitted only
+ *            after the reviewer has read the complete exact-SHA diff and confirmed
+ *            it contains no malicious code. A bare `/ci <sha>` on an external fork
+ *            fails closed to `ubuntu-latest`; no flag bypasses Gates 1–3 or the
+ *            global kill-switch.
  *
  * Zero external dependencies — Node built-ins only (Node >= 22 / Bun compatible).
  */
@@ -205,17 +209,6 @@ export function resolveMaintainerAllowlist(raw, repository = '') {
     ? repoOwner.toLowerCase()
     : DEFAULT_MAINTAINER_FALLBACK;
   return [fallback];
-}
-
-/**
- * Resolve the trusted external fork authors list from
- * `vars.SELF_HOSTED_TRUSTED_FORK_AUTHORS`. Never hardcodes any external login.
- *
- * @param {string | null | undefined} raw
- * @returns {string[]}
- */
-export function parseTrustedForkAuthors(raw) {
-  return parseLoginList(raw);
 }
 
 /**
@@ -518,7 +511,6 @@ export function evaluateDispatchGates({
   defaultBranch = 'master',
   maintainersRaw = '',
   selfHostedEnabledRaw = '',
-  trustedForkAuthorsRaw = '',
   pr = null,
   baseAncestry = null,
   compareDiff = null,
@@ -678,13 +670,12 @@ export function evaluateDispatchGates({
     };
   }
 
-  // Gate 3 & Gate 4: Sensitive file hard block + tiered self-hosted routing.
+  // Gate 3 & Gate 4: Sensitive file hard block + explicit self-hosted routing.
   const headRepoFull = typeof pr.head?.repo?.full_name === 'string' ? pr.head.repo.full_name.trim() : '';
   const isSameRepo = Boolean(repository && headRepoFull)
     && headRepoFull.toLowerCase() === repository.trim().toLowerCase();
   const prAuthor = typeof pr.user?.login === 'string' ? pr.user.login.trim().toLowerCase() : '';
   const selfHostedEnabled = String(selfHostedEnabledRaw ?? '').trim() === 'true';
-  const trustedForkAuthors = parseTrustedForkAuthors(trustedForkAuthorsRaw);
 
   let diffVerified = false;
   let sensitiveBlocked = false;
@@ -715,7 +706,7 @@ export function evaluateDispatchGates({
   }
 
   let useSelfHosted = false;
-  let routingReason = 'untrusted-fork-author';
+  let routingReason = 'external-fork-default-hosted';
 
   if (!selfHostedEnabled) {
     useSelfHosted = false;
@@ -733,15 +724,19 @@ export function evaluateDispatchGates({
     routingReason = 'external-fork-diff-unverified';
   } else if (sensitiveBlocked) {
     // Gate 3 hard block: external fork touching sensitive paths NEVER enters
-    // self-hosted pool, even for trusted fork authors or `--runner=self-hosted`.
+    // the self-hosted pool, even with `--runner=self-hosted`.
     useSelfHosted = false;
     routingReason = 'external-fork-sensitive-paths';
-  } else if (prAuthor && trustedForkAuthors.includes(prAuthor)) {
+  } else if (requestedRunner === 'self-hosted') {
+    // The maintainer/Review Bot must read the complete exact-SHA diff and confirm
+    // it has no malicious code before explicitly authorizing the self-hosted pool.
     useSelfHosted = true;
-    routingReason = 'trusted-fork-author';
+    routingReason = 'explicit-self-hosted-external-fork';
   } else {
+    // A bare `/ci <sha>` never implicitly authorizes external fork code for the
+    // self-hosted pool, regardless of author identity or legacy caller fields.
     useSelfHosted = false;
-    routingReason = 'untrusted-fork-author';
+    routingReason = 'external-fork-default-hosted';
   }
 
   return {
@@ -768,10 +763,10 @@ const ROUTING_REASON_LABELS = Object.freeze({
   'kill-switch-disabled': 'SELF_HOSTED_TEST_RUNNERS kill-switch is disabled',
   'forced-hosted-by-flag': 'explicitly downgraded via `--runner=hosted`',
   'same-repo-pr': 'same-repository PR',
-  'trusted-fork-author': 'trusted external fork author with clean diff',
+  'explicit-self-hosted-external-fork': 'maintainer explicitly selected self-hosted for this exact-SHA external fork via `--runner=self-hosted`; complete Compare diff verified clean',
   'external-fork-sensitive-paths': 'external fork PR touched sensitive CI/build/config paths (hard-blocked to hosted)',
   'external-fork-diff-unverified': 'external fork PR diff could not be fully verified or hit 300-file cap (fail-closed to hosted)',
-  'untrusted-fork-author': 'external fork author not in SELF_HOSTED_TRUSTED_FORK_AUTHORS (fail-closed to hosted)',
+  'external-fork-default-hosted': 'external fork requires complete exact-SHA diff review and explicit `--runner=self-hosted` (fail-closed to hosted)',
 });
 
 function formatMarkdownCodeSpan(value) {
@@ -1439,7 +1434,6 @@ async function runDispatchGateUnlocked({
     defaultBranch,
     maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
     selfHostedEnabledRaw: env.SELF_HOSTED_TEST_RUNNERS ?? '',
-    trustedForkAuthorsRaw: env.SELF_HOSTED_TRUSTED_FORK_AUTHORS ?? '',
     pr,
     baseAncestry,
     compareDiff,
@@ -1591,6 +1585,12 @@ async function runDispatchGateUnlocked({
     log(`[ci-dispatch] Warning: failed to post dispatch receipt comment: ${commentRes.error}`);
   }
 
+  if (decision.routingReason === 'explicit-self-hosted-external-fork') {
+    log(
+      `[ci-dispatch] Maintainer explicitly selected self-hosted for external fork PR #${prNumber} `
+      + `at exact head=${decision.headSha} via --runner=self-hosted`,
+    );
+  }
   log(
     `[ci-dispatch] Approved PR #${prNumber} head=${decision.headSha} base=${decision.baseSha} `
     + `use_self_hosted=${decision.useSelfHosted} reason=${decision.routingReason} generation=${dispatchGeneration}`,

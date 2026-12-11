@@ -93,6 +93,12 @@ function harness() {
     // Captured unconditionally at every flush entry; unused while the fence
     // above stays disarmed.
     webTerminalInputGeneration: 0,
+    // The late-startup first-input replay fence reads this per-generation
+    // one-shot at the top of the real flushPending. These Codex upgrade
+    // scenarios never arm it; a plain-object `with(state)` throws
+    // ReferenceError on a name absent from state (Bun partition), so model
+    // the module global as unset.
+    lateStartupFirstInputReplay: null,
     // No writable web terminal exists in these Codex upgrade scenarios, so the
     // paste-uncertainty gate must never hold a flush.
     webTerminalInputWireDirty: () => false,

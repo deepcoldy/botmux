@@ -27,6 +27,7 @@ const BOTMUX_CARD_ACTION_PREFIXES = [
   'ask_',
   'board_card_',
   'clean_',
+  'cli_runtime_upgrade_',
   'close_',
   'codex_',
   'compact_',

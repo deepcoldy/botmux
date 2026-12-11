@@ -70,6 +70,7 @@ export async function startSessionMcpGatewayHost(opts: {
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   trustedResultStatus?: GatewayTrustedResultStatusHandler;
   protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+  observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
   protectedResultDeliveryAvailable?: () => boolean;
   resultEgressPolicy?: GatewayResultEgressPolicy;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -120,6 +121,7 @@ export async function startSessionMcpGatewayHost(opts: {
         trustedResultDelivery: opts.trustedResultDelivery,
         trustedResultStatus: opts.trustedResultStatus,
         protectedCallLifetime: opts.protectedCallLifetime,
+        observeScheduledHandoffUnknown: opts.observeScheduledHandoffUnknown,
         protectedResultDeliveryAvailable: opts.protectedResultDeliveryAvailable,
         resultEgressPolicy,
         linkRefRegistration: opts.linkRefRegistration,

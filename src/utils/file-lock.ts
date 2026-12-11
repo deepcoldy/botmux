@@ -27,6 +27,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  ftruncateSync,
   linkSync,
   lstatSync,
   openSync,
@@ -35,6 +36,7 @@ import {
   readdirSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
@@ -81,6 +83,7 @@ interface LockHolder {
   pid: number;
   procStart?: string;
   bootId?: string;
+  parent?: LockHolder;
 }
 
 let selfProcStartResolved = false;
@@ -104,6 +107,23 @@ function currentLockHolderPayload(): string {
         ...(selfBootId ? { bootId: selfBootId } : {}),
       })
     : String(process.pid);
+}
+
+/** Lend a lock to a child blocked on its start gate. Older callers still
+ * understand the primary PID. New callers also keep the parent protected
+ * until it finishes the transaction and releases the lock. */
+export interface FileLockLease {
+  lendToChild(pid: number): void;
+}
+
+function writeChildLockHolder(fd: number, pid: number): void {
+  if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error('Invalid lock delegate PID');
+  const parent = parseLockHolder(currentLockHolderPayload());
+  const procStart = readProcessStartIdentity(pid);
+  const payload = Buffer.from(JSON.stringify({ pid, procStart, bootId: selfBootId, parent }));
+  const written = writeSync(fd, payload, 0, payload.length, 0);
+  if (written !== payload.length) throw new Error('Unable to publish lock delegate');
+  ftruncateSync(fd, written);
 }
 
 function parseLockHolder(raw: string): LockHolder | undefined {
@@ -130,13 +150,22 @@ function parseLockHolder(raw: string): LockHolder | undefined {
       pid: record.pid as number,
       ...(typeof record.procStart === 'string' ? { procStart: record.procStart } : {}),
       ...(typeof record.bootId === 'string' ? { bootId: record.bootId } : {}),
+      ...validatedParentLockHolder(record.parent),
     };
   } catch {
     return undefined;
   }
 }
 
+function validatedParentLockHolder(raw: unknown): Pick<LockHolder, 'parent'> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const { pid, procStart, bootId } = raw as Record<string, unknown>;
+  const parent = parseLockHolder(JSON.stringify({ pid, procStart, bootId }));
+  return parent ? { parent } : {};
+}
+
 async function isHolderAlive(holder: LockHolder): Promise<boolean> {
+  if (holder.parent && await isHolderAlive(holder.parent)) return true;
   if (holder.bootId) {
     const liveBoot = readLinuxBootIdentity();
     if (liveBoot === undefined) return true;
@@ -153,6 +182,7 @@ async function isHolderAlive(holder: LockHolder): Promise<boolean> {
 }
 
 function isHolderAliveSync(holder: LockHolder): boolean {
+  if (holder.parent && isHolderAliveSync(holder.parent)) return true;
   if (holder.bootId) {
     const liveBoot = readLinuxBootIdentity();
     if (liveBoot === undefined) return true;
@@ -839,7 +869,7 @@ export interface FileLockOptions {
 
 export async function withFileLock<T>(
   targetPath: string,
-  fn: () => Promise<T>,
+  fn: (lease: FileLockLease) => Promise<T>,
   opts: FileLockOptions = {},
 ): Promise<T> {
   const maxWaitMs = opts.maxWaitMs ?? MAX_WAIT_MS;
@@ -872,7 +902,7 @@ export async function withFileLock<T>(
         throw writeErr;
       }
       try {
-        return await fn();
+        return await fn({ lendToChild: pid => writeChildLockHolder(fh.fd, pid) });
       } finally {
         try { if (owned) await releaseOwnedLock(lockPath, owned); } catch { /* tolerate */ }
         try { await fh.close(); } catch { /* tolerate */ }
