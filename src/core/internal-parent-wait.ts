@@ -34,6 +34,13 @@ export interface InternalParentWaitRecord extends InternalWaitRequest {
   delivery?: { messageId: string; deliveredAt: number };
 }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+interface ParentOwnership {
+  version:1; appId:string; parentTaskId:string;
+  heads:Record<string,{request:InternalWaitRequest;preparedAt:number}>;
+  claims:Record<string,{turn:InternalWaitTurn;stableTurnId:string;intentId?:string;phase?:'claimed'|'accepted'|'refused';
+    claimedAt?:number;acceptedAt?:number;dispatch?:InternalWakeDispatch;execution?:NonNullable<InternalParentWaitRecord['wake']>['execution']}>;
+}
+const dutyKey=(origin:InternalWaitOrigin)=>hash([origin.chatId,origin.rootMessageId??null,origin.sourceMessageId,origin.requesterOpenId,origin.authContextRef]);
 const tuple = (key: InternalWaitTurn) => [key.larkAppId, key.sessionId, key.turnId, key.dispatchAttempt ?? null];
 function sameExecution(a: InternalWaitExecution, b: InternalWaitExecution): boolean {
   return a.workerGeneration === b.workerGeneration && a.nativeSessionId === b.nativeSessionId && a.nativeTurnId === b.nativeTurnId && a.runtimeBindingId === b.runtimeBindingId;
@@ -79,6 +86,81 @@ export class InternalParentWaitStore {
       return structuredClone(next);
     });
   }
+  private ownershipPath(record:Pick<InternalWaitRequest,'turn'|'parentTaskId'>):string {
+    return join(this.dataDir,'internal-parent-ownership-v1',`${hash([record.turn.larkAppId,record.parentTaskId])}.json`);
+  }
+  private ownership(record:InternalWaitRequest):ParentOwnership {
+    const path=this.ownershipPath(record);
+    if(existsSync(path)){
+      const document=JSON.parse(readFileSync(path,'utf8')) as ParentOwnership;
+      if(document.version!==1||document.appId!==record.turn.larkAppId||document.parentTaskId!==record.parentTaskId||!document.heads||!document.claims)throw new Error('invalid parent ownership');
+      return document;
+    }
+    // One-time migration of pre-ownership waits. No historical projection is
+    // erased: accepted/unknown executions remain evidence and delivery duties.
+    const document:ParentOwnership={version:1,appId:record.turn.larkAppId,parentTaskId:record.parentTaskId,heads:{},claims:{}};
+    for(const row of this.listActive().filter(r=>r.turn.larkAppId===record.turn.larkAppId&&r.parentTaskId===record.parentTaskId)){
+      const key=dutyKey(row.origin),old=document.heads[key];
+      if(!old||row.planRevision>old.request.planRevision||row.planRevision===old.request.planRevision&&row.preparedAt>old.preparedAt)document.heads[key]={request:row,preparedAt:row.preparedAt};
+      if(row.wake&&['issuing','resumed'].includes(row.phase)){
+        const id=hash(row.wake.intentId),prior=document.claims[id];
+        if(prior&&JSON.stringify(tuple(prior.turn))!==JSON.stringify(tuple(row.turn)))throw new Error('conflicting historical parent wake owners');
+        document.claims[id]={turn:row.turn,stableTurnId:row.wake.stableTurnId,intentId:row.wake.intentId,
+          phase:row.phase==='resumed'?'accepted':'claimed',claimedAt:row.wake.issuedAt,acceptedAt:row.wake.acceptedAt,dispatch:row.wake.dispatch,execution:row.wake.execution};
+      }
+    }
+    return document;
+  }
+  private writeOwnership(record:InternalWaitRequest,document:ParentOwnership):void {
+    atomicWriteFileSync(this.ownershipPath(record),JSON.stringify(document),{mode:0o600,durable:true,followTargetSymlink:false});
+  }
+  private withOwnership<T>(record:InternalWaitRequest,run:(document:ParentOwnership)=>T):T {
+    const path=this.ownershipPath(record);mkdirSync(join(this.dataDir,'internal-parent-ownership-v1'),{recursive:true,mode:0o700});
+    return withFileLockSync(path,()=>{const document=this.ownership(record);if(!existsSync(path))this.writeOwnership(record,document);return run(document);});
+  }
+  currentOwner(record:InternalWaitRequest):InternalParentWaitRecord|undefined {
+    return this.withOwnership(record,document=>{
+      const head=document.heads[dutyKey(record.origin)];if(!head)return;
+      let current=this.read(head.request.turn)??this.materialize(head.request,head.preparedAt);
+      if(['cancelled_waiting_delivery','delivered','aborted'].includes(current.phase))return current;
+      const claims=Object.values(document.claims).filter(c=>JSON.stringify(tuple(c.turn))===JSON.stringify(tuple(current.turn)));
+      if(claims.length>1)throw new Error('multiple wake claims for one native wait');
+      const claim=claims[0];if(!claim)return current;
+      const intentId=claim.intentId??current.wake?.intentId;
+      if(!intentId)throw new Error('wake claim missing intent; manual reconciliation required');
+      // The claim journal is independent of the reconstructible wait projection.
+      // Missing/rebuilt fields NEVER turn an unknown/accepted send into refusal.
+      current=this.mutate(current.turn,previous=>{
+        if(!previous)throw new Error('missing parent head');
+        if(['cancelled_waiting_delivery','delivered','aborted'].includes(previous.phase))return previous;
+        if(claim.phase==='refused'){
+          if(previous.phase!=='issuing')return previous;
+          return {...previous,phase:'wake_pending',reconciliation:undefined,wake:{intentId,stableTurnId:claim.stableTurnId}};
+        }
+        if(previous.phase==='resumed')return previous;
+        const accepted=claim.phase==='accepted';
+        if(!accepted&&previous.phase==='issuing')return previous;
+        return {...previous,phase:accepted?'resumed':'issuing',wake:{intentId,stableTurnId:claim.stableTurnId,
+          issuedAt:claim.claimedAt??head.preparedAt,...(claim.dispatch?{dispatch:claim.dispatch}:{}),
+          ...(accepted?{acceptedAt:claim.acceptedAt??head.preparedAt,...(claim.execution?{execution:claim.execution}:{})}:{})}};
+      });return current;
+    });
+  }
+  isCurrentWakeOwner(key:InternalWaitTurn):boolean {
+    const record=this.read(key);if(!record)return false;
+    const head=this.currentOwner(record);return !!head&&JSON.stringify(tuple(head.turn))===JSON.stringify(tuple(key));
+  }
+  private materialize(request:InternalWaitRequest,now:number):InternalParentWaitRecord {
+    return this.mutate(request.turn,previous=>{
+      if(previous){
+        if(previous.parentTaskId!==request.parentTaskId||previous.planRevision!==request.planRevision||!sameExecution(previous.execution,request.execution)
+          ||JSON.stringify(previous.origin)!==JSON.stringify(request.origin))throw new Error('internal wait authority conflict');
+        return previous;
+      }
+      return {...structuredClone(request),format:1,version:0,phase:'stopping',preparedAt:now,updatedAt:now,
+        stopRequestId:`internal-park:${hash([tuple(request.turn),request.execution])}`};
+    });
+  }
   /** Only the daemon native-input callback writes these proofs. */
   recordNativeAcceptance(turn: InternalWaitTurn, execution: InternalWaitExecution): void {
     validateKey(turn); validateExecution(execution);
@@ -122,14 +204,15 @@ export class InternalParentWaitStore {
   }
   prepare(request: InternalWaitRequest, now = Date.now()): InternalParentWaitRecord {
     validateRequest(request);
-    return this.mutate(request.turn, previous => {
-      if (previous) {
-        if (previous.parentTaskId !== request.parentTaskId || previous.planRevision !== request.planRevision || !sameExecution(previous.execution, request.execution)
-          || JSON.stringify(previous.origin) !== JSON.stringify(request.origin)) throw new Error('internal wait authority conflict');
-        return previous;
-      }
-      return { ...structuredClone(request), format: 1, version: 0, phase: 'stopping', preparedAt: now, updatedAt: now,
-        stopRequestId: `internal-park:${hash([tuple(request.turn), request.execution])}` };
+    return this.withOwnership(request,document=>{
+      const existing=this.read(request.turn);
+      if(existing)return this.materialize(request,now);
+      const key=dutyKey(request.origin),head=document.heads[key],current=head&&this.read(head.request.turn);
+      if(!head||request.planRevision>=(current?.planRevision??head.request.planRevision))document.heads[key]={request:structuredClone(request),preparedAt:now};
+      // Commit transfer before recording stopping: a crash can reconstruct the
+      // new owner, but cannot let an older revision acquire another wake.
+      this.writeOwnership(request,document);
+      return this.materialize(request,now);
     });
   }
   confirmTerminal(key: InternalWaitTurn, execution: InternalWaitExecution, now = Date.now()): InternalParentWaitRecord {
@@ -147,34 +230,70 @@ export class InternalParentWaitStore {
     });
   }
   queueWake(key: InternalWaitTurn, intentId: string, now = Date.now()): InternalParentWaitRecord {
-    if (!intentId) throw new Error('missing wake intent');
-    return this.mutate(key, previous => {
-      if (!previous || previous.phase === 'aborted') throw new Error('parent is not parked');
-      if (previous.phase === 'delivered' || previous.phase === 'cancelled_waiting_delivery') return previous;
-      if (previous.wake) { if (previous.wake.intentId !== intentId) throw new Error('wake intent conflict'); return previous; }
-      return { ...previous, updatedAt: now, phase: previous.phase === 'stopping' ? 'stopping' : 'wake_pending',
-        wake: { intentId, stableTurnId: `trg_runas_internal_${hash([previous.parentTaskId, previous.planRevision, intentId])}` } };
+    if(!intentId)throw new Error('missing wake intent');
+    const record=this.read(key);if(!record)throw new Error('parent is not parked');
+    return this.withOwnership(record,document=>{
+      const head=document.heads[dutyKey(record.origin)];
+      if(head&&JSON.stringify(tuple(head.request.turn))!==JSON.stringify(tuple(key)))return record;
+      return this.mutate(key,previous=>{
+        if(!previous||previous.phase==='aborted')throw new Error('parent is not parked');
+        if(previous.phase==='delivered'||previous.phase==='cancelled_waiting_delivery')return previous;
+        if(previous.wake){if(previous.wake.intentId!==intentId)throw new Error('wake intent conflict');return previous;}
+        return {...previous,updatedAt:now,phase:previous.phase==='stopping'?'stopping':'wake_pending',
+          wake:{intentId,stableTurnId:`trg_runas_internal_${hash([previous.turn.larkAppId,previous.parentTaskId,intentId])}`}};
+      });
+    });
+  }
+  canAttemptWake(key:InternalWaitTurn):boolean {
+    const record=this.read(key);if(!record?.wake||record.phase!=='wake_pending')return false;
+    return this.withOwnership(record,document=>{
+      const head=document.heads[dutyKey(record.origin)];
+      if(head&&JSON.stringify(tuple(head.request.turn))!==JSON.stringify(tuple(key)))return false;
+      const prior=document.claims[hash(record.wake!.intentId)];
+      if(prior&&prior.phase!=='refused'){
+        this.markReconciliation(key,'wake','parent_review_intent_owned_by_previous_wait');return false;
+      }
+      return true;
     });
   }
   claimWake(key: InternalWaitTurn, stableTurnId: string, now = Date.now(), dispatch?: InternalWakeDispatch): boolean {
     if (dispatch && (!dispatch.sessionId || !dispatch.bootId || !Number.isSafeInteger(dispatch.workerGeneration) || dispatch.workerGeneration < 1
       || !Number.isSafeInteger(dispatch.dispatchAttempt) || dispatch.dispatchAttempt < 1)) throw new Error('invalid wake dispatch proof');
-    let claimed = false;
-    this.mutate(key, previous => {
-      if (!previous || previous.wake?.stableTurnId !== stableTurnId) throw new Error('wake identity mismatch');
-      if (previous.phase !== 'wake_pending') return previous;
-      claimed = true;
-      return { ...previous, phase: 'issuing', reconciliation: undefined, updatedAt: now, wake: { ...previous.wake, issuedAt: now, ...(dispatch ? {dispatch:structuredClone(dispatch)} : {}) } };
+    const record=this.read(key);if(!record)throw new Error('wake identity mismatch');
+    return this.withOwnership(record,document=>{
+      const head=document.heads[dutyKey(record.origin)];
+      if(head&&JSON.stringify(tuple(head.request.turn))!==JSON.stringify(tuple(key)))return false;
+      const current=this.read(key)!;
+      if(current.wake?.stableTurnId!==stableTurnId)throw new Error('wake identity mismatch');
+      if(current.phase!=='wake_pending')return false;
+      const id=hash(current.wake.intentId),prior=document.claims[id];
+      if(prior){
+        // Only an independently recorded positive refusal can be reclaimed.
+        // An unknown or accepted execution owns the intent across every wait.
+        if(prior.phase!=='refused'){this.markReconciliation(key,'wake','parent_review_intent_owned_by_previous_wait');return false;}
+      }
+      document.claims[id]={turn:structuredClone(key),stableTurnId,intentId:current.wake.intentId,phase:'claimed',claimedAt:now,...(dispatch?{dispatch:structuredClone(dispatch)}:{})};
+      this.writeOwnership(record,document);
+      this.mutate(key,previous=>{
+        if(!previous||previous.phase!=='wake_pending'||previous.wake?.stableTurnId!==stableTurnId)throw new Error('wake claim changed');
+        return {...previous,phase:'issuing',reconciliation:undefined,updatedAt:now,wake:{...previous.wake,issuedAt:now,...(dispatch?{dispatch:structuredClone(dispatch)}:{})}};
+      });return true;
     });
-    return claimed;
   }
   settleWake(key: InternalWaitTurn, stableTurnId: string, outcome: 'accepted' | 'refused' | 'unknown', now = Date.now()): void {
-    this.mutate(key, previous => {
-      if (!previous || previous.wake?.stableTurnId !== stableTurnId) throw new Error('wake identity mismatch');
-      if (previous.phase !== 'issuing') return previous;
-      if (outcome === 'unknown') return previous; // Never replay a possibly accepted input.
-      return { ...previous, reconciliation: undefined, phase: outcome === 'accepted' ? 'resumed' : 'wake_pending', updatedAt: now,
-        wake: outcome === 'accepted' ? { ...previous.wake, acceptedAt: now } : { intentId: previous.wake.intentId, stableTurnId } };
+    const record=this.read(key);if(!record)throw new Error('wake identity mismatch');
+    this.withOwnership(record,document=>{
+      const current=this.read(key);if(!current||current.wake?.stableTurnId!==stableTurnId)throw new Error('wake identity mismatch');
+      if(current.phase!=='issuing'||outcome==='unknown')return;
+      const id=hash(current.wake.intentId),prior=document.claims[id];
+      if(!prior||JSON.stringify(tuple(prior.turn))!==JSON.stringify(tuple(key))||prior.stableTurnId!==stableTurnId)throw new Error('wake settlement owner mismatch');
+      document.claims[id]={...prior,phase:outcome==='accepted'?'accepted':'refused',...(outcome==='accepted'?{acceptedAt:now}:{})};
+      this.writeOwnership(record,document);
+      this.mutate(key,previous=>{
+        if(!previous||previous.phase!=='issuing'||previous.wake?.stableTurnId!==stableTurnId)throw new Error('wake settlement changed');
+        return {...previous,reconciliation:undefined,phase:outcome==='accepted'?'resumed':'wake_pending',updatedAt:now,
+          wake:outcome==='accepted'?{...previous.wake,acceptedAt:now}:{intentId:previous.wake.intentId,stableTurnId}};
+      });
     });
   }
   /** Called only for an authenticated native input receipt. Cold attachment may
@@ -183,14 +302,22 @@ export class InternalParentWaitStore {
     execution: { sessionId: string; dispatchAttempt?: number; workerGeneration: number }, now = Date.now()): void {
     if (typeof execution.sessionId !== 'string' || !execution.sessionId || !Number.isSafeInteger(execution.workerGeneration) || execution.workerGeneration < 1
       || execution.dispatchAttempt !== undefined && (!Number.isSafeInteger(execution.dispatchAttempt) || execution.dispatchAttempt < 1)) throw new Error('invalid wake execution');
-    this.mutate(key, previous => {
+    const record=this.read(key);if(!record)throw new Error('wake acceptance without issuance');
+    this.withOwnership(record,document=>{
+    const previous=this.read(key);
       if (!previous || previous.wake?.stableTurnId !== stableTurnId || !['issuing', 'resumed'].includes(previous.phase)) throw new Error('wake acceptance without issuance');
       if(previous.wake.dispatch && (previous.wake.dispatch.sessionId!==execution.sessionId || previous.wake.dispatch.workerGeneration!==execution.workerGeneration
         || previous.wake.dispatch.dispatchAttempt!==execution.dispatchAttempt))throw new Error('wake acceptance dispatch mismatch');
       if (previous.wake.execution && JSON.stringify(previous.wake.execution) !== JSON.stringify(execution)) throw new Error('conflicting wake execution');
-      if (previous.wake.execution && previous.phase === 'resumed') return previous;
-      return { ...previous, reconciliation: undefined, phase: 'resumed', updatedAt: now,
-        wake: { ...previous.wake, acceptedAt: now, execution: structuredClone(execution) } };
+      if (previous.wake.execution && previous.phase === 'resumed') return;
+      const id=hash(previous.wake.intentId),prior=document.claims[id];
+      if(!prior||JSON.stringify(tuple(prior.turn))!==JSON.stringify(tuple(key))||prior.stableTurnId!==stableTurnId)throw new Error('wake acceptance owner mismatch');
+      document.claims[id]={...prior,phase:'accepted',acceptedAt:now,execution:structuredClone(execution)};
+      this.writeOwnership(record,document);
+      this.mutate(key,current=>{
+        if(!current||!['issuing','resumed'].includes(current.phase)||current.wake?.stableTurnId!==stableTurnId)throw new Error('wake acceptance changed');
+        return {...current,reconciliation:undefined,phase:'resumed',updatedAt:now,wake:{...current.wake,acceptedAt:now,execution:structuredClone(execution)}};
+      });
     });
   }
   /** Only after this exact resumed executor's authenticated plan command commits.
@@ -218,7 +345,7 @@ export class InternalParentWaitStore {
   markReconciliation(key: InternalWaitTurn, stage: 'stop'|'wake', reason: string, now=Date.now()): void {
     this.mutate(key, previous=>{
       if (!previous)throw new Error('missing reconciliation wait');
-      if(previous.phase !== (stage==='stop'?'stopping':'issuing'))return previous;
+      if(stage==='stop'?previous.phase!=='stopping':!['issuing','wake_pending'].includes(previous.phase))return previous;
       if(previous.reconciliation?.stage===stage && previous.reconciliation.reason===reason)return previous;
       return {...previous,reconciliation:{stage,reason,observedAt:now},updatedAt:now};
     });
@@ -268,7 +395,7 @@ export class InternalParentWaitStore {
   }
   sessionWaiting(larkAppId: string, sessionId: string): boolean {
     return this.list().some(r => r.turn.larkAppId === larkAppId && r.turn.sessionId === sessionId
-      && ['stopping', 'waiting', 'wake_pending', 'issuing'].includes(r.phase));
+      && ['stopping', 'waiting', 'wake_pending', 'issuing'].includes(r.phase) && this.isCurrentWakeOwner(r.turn));
   }
 }
 
@@ -304,7 +431,9 @@ export class InternalParentWaitCoordinator {
   }
   async tick(key: InternalWaitTurn): Promise<void> {
     let record = this.store.read(key);
+    if(record){this.store.currentOwner(record);record=this.store.read(key);}
     if (!record || record.phase === 'delivered' || record.phase === 'aborted' || record.phase === 'resumed' || record.phase === 'cancelled_waiting_delivery') return;
+    if(record.phase!=='issuing'&&!this.store.isCurrentWakeOwner(key))return;
     if (record.phase === 'stopping') {
       const status=await this.host.probeTerminal(record);
       if(status==='running') {
@@ -321,6 +450,7 @@ export class InternalParentWaitCoordinator {
       return;
     }
     if (record.phase !== 'wake_pending' || this.host.sessionState(record) === 'busy' || this.host.sessionState(record) === 'starting') return;
+    if(!this.store.canAttemptWake(key))return;
     const stableTurnId = record.wake!.stableTurnId;
     let claimed = false;
     const outcome = await this.host.dispatchWake(record, { stableTurnId, queueAfterActiveTurn: true, beforeDispatch: dispatch => {

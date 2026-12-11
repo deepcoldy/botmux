@@ -9,6 +9,9 @@ export function reconcileInternalParentDeliveries(dataDir: string, appId: string
   const waits = new InternalParentWaitStore(dataDir), ledger = new TurnSendLedger(dataDir);
   let completed = 0;
   const records=waits.listActive((_path,error)=>onError(error));
+  // A new owner whose park was refused continues in its ordinary user turn.
+  // Its real final can settle inherited duties without reactivating old waits.
+  for(const record of [...records]){try{const head=waits.currentOwner(record);if(head&&!records.some(r=>JSON.stringify(r.turn)===JSON.stringify(head.turn)))records.push(head);}catch(error){onError(error);}}
   for (const record of records) {
     if (record.turn.larkAppId !== appId) continue;
     const family=records.filter(r=>r.turn.larkAppId===appId && r.parentTaskId===record.parentTaskId
@@ -18,8 +21,8 @@ export function reconcileInternalParentDeliveries(dataDir: string, appId: string
       && !['aborted','delivered'].includes(r.phase));
     // Reparking transfers the same original obligation to the next native
     // execution. An old wake's late final cannot settle newer work.
-    if(family.some(r=>r.preparedAt>record.preparedAt || r!==record && r.turn.turnId===record.wake?.stableTurnId))continue;
-    const target = record.phase === 'cancelled_waiting_delivery' ? record.cancellation?.turn
+    try{if(!waits.isCurrentWakeOwner(record.turn))continue;}catch(error){onError(error);continue;}
+    const target = record.phase === 'aborted' ? record.turn : record.phase === 'cancelled_waiting_delivery' ? record.cancellation?.turn
       : record.phase === 'resumed' && record.wake?.execution ? { larkAppId: appId, sessionId: record.wake.execution.sessionId,
         turnId: record.wake.stableTurnId, dispatchAttempt: record.wake.execution.dispatchAttempt } : undefined;
     if (!target) continue;

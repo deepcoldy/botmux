@@ -1,3 +1,4 @@
+import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
 import { probeInternalParentTerminal, probeInternalParentWake, notifyInternalParentReconciliation } from './services/internal-parent-native-recovery.js';
@@ -18,7 +19,7 @@ import { TurnSendLedger } from './services/turn-send-ledger.js';
 import { InternalParentExecutionAuthority } from './services/internal-parent-execution-authority.js';
 import { setInternalWorkerNativeReceiptHandler, validateInternalWorkerReport, reconcileInternalWorkerExecutions } from './services/internal-task-worker-runtime.js';
 import { launchInternalTaskSession } from './core/session-manager.js';
-import { notifyInternalWorkerNativeReceipt } from './services/internal-task-worker-runtime.js';
+import { notifyInternalWorkerNativeReceipt,notifyInternalWorkerSlotStopped,setInternalWorkerSlotStopHandler,isInternalWorkerNativeStopProof,reconcileInternalWorkerCancellation } from './services/internal-task-worker-runtime.js';
 import { InternalTaskExecutionAuthority } from './services/internal-task-execution-authority.js';
 import { InternalParentWaitStore, InternalParentWaitCoordinator, type InternalWaitOrigin, type InternalWaitTurn } from './core/internal-parent-wait.js';
 import { sendInternalParentPark } from './core/internal-parent-park-ipc.js';
@@ -9143,7 +9144,7 @@ function internalParentWaitRuntime(): InternalParentWaitCoordinator {
     dispatchWake: async (record, controls) => {
       let refused = false, dispatched = false;
       const snapshot = new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).snapshot(record.parentTaskId);
-      const wakeStillCurrent = () => new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).pendingActions(record.parentTaskId).some(a => a.id === record.wake?.intentId);
+      const wakeStillCurrent = () => store.isCurrentWakeOwner(record.turn) && new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).pendingActions(record.parentTaskId).some(a => a.id === record.wake?.intentId && a.planRevision === record.planRevision);
       if (!wakeStillCurrent()) return 'refused';
       const response = await triggerSessionTurn({
         runAs: record.origin.requesterOpenId,
@@ -9210,21 +9211,12 @@ export async function parkInternalTaskParent(ds: DaemonSession, parentTaskId: st
 }
 
 export async function recoverInternalTaskParents(appId: string): Promise<void> {
-  const coordinator = internalParentWaitRuntime();
-  for (const record of coordinator.store.listActive((path, error) => logger.warn(`[internal-parent] corrupt record retained ${path}: ${error}`))) {
-    if (record.turn.larkAppId !== appId || ['delivered', 'aborted', 'cancelled_waiting_delivery'].includes(record.phase)) continue;
-    try {
-      const runtime = new InternalTaskRuntimeStore(config.session.dataDir, appId);
-      if (runtime.snapshot(record.parentTaskId)?.phase === 'cancelled') { coordinator.store.markCancelled(record.turn); continue; }
-      if (record.phase === 'resumed') continue;
-      for (const action of runtime.pendingActions(record.parentTaskId)) if (action.kind === 'wake_review') coordinator.store.queueWake(record.turn, action.id);
-      await coordinator.tick(record.turn);
-      const reconciled=coordinator.store.read(record.turn);
-      if(reconciled?.reconciliation)await notifyInternalParentReconciliation(config.session.dataDir,reconciled,
+  await recoverInternalParentWakeActions({appId,coordinator:internalParentWaitRuntime(),runtime:new InternalTaskRuntimeStore(config.session.dataDir,appId),
+    onRecord:async record=>{
+      if(record.reconciliation)await notifyInternalParentReconciliation(config.session.dataDir,record,
         (content,uuid)=>record.origin.rootMessageId?replyMessage(appId,record.origin.rootMessageId,content,'text',true,uuid)
           :sendMessage(appId,record.origin.chatId,content,'text',uuid));
-    } catch (error) { logger.warn(`[internal-parent] recovery deferred session=${record.turn.sessionId}: ${error}`); }
-  }
+    },onError:(error,record)=>logger.warn(`[internal-parent] recovery deferred session=${record?.turn.sessionId}: ${error}`)});
 }
 
 /** M6: a bot-executed run's stuck / failed node, a bot reporting it cannot
@@ -40288,6 +40280,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     async onTurnTerminal(ds, terminal, context) {
       workflowMainWake.onTurnEnded(ds.session.sessionId, terminal.turnId);
+      if(ds.workerGeneration===context.workerGeneration&&isInternalWorkerNativeStopProof(terminal))notifyInternalWorkerSlotStopped(ds.larkAppId,ds.session.sessionId,terminal.turnId,context.workerGeneration,'native_terminal');
       const internalParentDeliveryPending = new InternalParentWaitStore(config.session.dataDir).ownsDelivery({
         larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: terminal.turnId, dispatchAttempt: terminal.dispatchAttempt });
       if (internalParentDeliveryPending) context = { ...context, deliveryStatus: 'pending' };
@@ -41614,7 +41607,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           notifyInternalParentRecovery?.();
         });
       }
-      if (cfg.internalTaskExecution?.enabled) internalWorkerInbox ??= new InternalTaskWorkerInbox(config.session.dataDir, cfg.larkAppId);
+      if (cfg.internalTaskExecution?.enabled) internalWorkerInbox ??= new InternalTaskWorkerInbox(config.session.dataDir,cfg.larkAppId,{capacity:cfg.internalTaskExecution?.agents.find(a=>a.appId===cfg.larkAppId)?.capacity??1});
       return { inbox: internalTaskInbox, runtime: internalTaskRuntime, controls: internalWorkerInbox };
     };
     if (internalTaskIngressConfig && cfg.internalTaskExecution?.enabled) {
@@ -41690,6 +41683,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 )return;
         controls.queueUsage(sessionId,await collectInternalWorkerUsage({hostId:execution.hostId,appId:cfg.larkAppId,sessionId,nativeSessionId:row.cliSessionId,createdAt:row.createdAt}));
       };
+      const cancellingInternalWorkers=new Set<string>();
       let workerPumpBusy = false, workerPumpStopped = false;
       const workerPump = async () => {
         if (workerPumpBusy || workerPumpStopped) return;
@@ -41697,22 +41691,32 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         try {
           const controls = internalTaskResources().controls!;
           controls.recoverActiveIndexes();
+          controls.recoverSlotStops(()=>logger.warn('[internal-task] proven stop receipt delivery deferred'));
           for (const peer of controls.observedPeers()) {
             try{if(execution.agents.some(a=>a.appId===peer.appId))ensureInternalControl().registry.observe(peer.appId,peer.presence);}
             catch{logger.warn('[internal-task] invalid peer presence isolated');}
           }
           for (const sessionId of controls.pendingCancelledSessions()) {
+            if(cancellingInternalWorkers.has(sessionId))continue;
             const ds = [...activeSessions.values()].find(v => v.session.sessionId === sessionId && v.larkAppId === cfg.larkAppId);
             const row = ds?.session ?? sessionStore.getOwnedSession(sessionId);
             const marker = row && (row as import('./services/session-store.js').InternalTaskSession).internalTask;
-            if (marker && marker.phase !== 'reserved' && !controls.hasReport(sessionId,'RESULT')) controls.queueUnknownExecution(sessionId);
-            if (ds) {
-              // Revoke pending deferred starts as well as already running workers.
-              sessionStore.closeSession(sessionId); ds.session.status = 'closed'; ds.initialStartPending = false;
-              for (const [key,value] of activeSessions) if (value === ds) activeSessions.delete(key);
-              if (ds.worker && !ds.worker.killed) killWorker(ds);
+            if(!ds?.worker&&marker?.phase==='reserved'){
+              controls.releaseSlot(sessionId,{reason:'never_started',workerGeneration:null,turnId:null});
+              if(row)sessionStore.closeSession(sessionId);
+              if(ds){ds.initialStartPending=false;for(const[key,value]of activeSessions)if(value===ds)activeSessions.delete(key);}
+              controls.cancellationHandled(sessionId);continue;
             }
-            controls.cancellationHandled(sessionId);
+            if(ds?.workerGeneration&&ds.currentTurnId)controls.bindSlotExecution(sessionId,ds.currentTurnId,ds.workerGeneration);
+            // Close must own the native protocol BEFORE any row/registry removal.
+            // Do not await one backend timeout in the shared transport pump.
+            cancellingInternalWorkers.add(sessionId);
+            void reconcileInternalWorkerCancellation(controls,sessionId,onExecutionStopped=>
+              closeSessionHelper(sessionId,{awaitWorkerExit:true,onExecutionStopped})).then(outcome=>{
+                if(outcome==='reconcile')logger.warn('[internal-task] native cancellation unconfirmed; durable reconciliation retained');
+              }).catch(()=>logger.warn('[internal-task] native cancellation reconciliation failed')).finally(()=>{
+                cancellingInternalWorkers.delete(sessionId);notifyInternalWorker?.();
+              });
           }
           for (const claim of controls.claimOffers()) {
             const offer = claim.envelope;
@@ -41733,6 +41737,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   controls.queueReport(claim.sessionId,'ACK',{}); return true;
                 },
               },activeSessions,refreshCliVersion);
+              const launched=findActiveBySessionId(claim.sessionId);
+              if(launched?.workerGeneration&&launched.worker)controls.bindSlotExecution(claim.sessionId,launched.currentTurnId??offer.eventId,launched.workerGeneration);
             } catch { logger.warn('[internal-task] worker start deferred; no default identity fallback'); }
           }
           await internalBlocks.tick();
@@ -41744,8 +41750,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           },Date.now(),internalBlocks.store,()=>logger.warn('[internal-task] worker execution record recovery deferred'));
           try {
             const presenceRoot=await transport.ensureTopic('presence',cfg.larkAppId,1,1);
-            const running=[...activeSessions.values()].filter(v=>v.larkAppId===cfg.larkAppId && (v.initialStartPending
-              || (!!v.worker && !v.worker.killed && v.worker.connected!==false && !!v.currentTurnId && v.lastTurnTerminalTurnId!==v.currentTurnId))).length;
+            const running=Math.max(controls.occupiedSlots(),[...activeSessions.values()].filter(v=>v.larkAppId===cfg.larkAppId && (v.initialStartPending
+              || (!!v.worker && !v.worker.killed && v.worker.connected!==false && !!v.currentTurnId && v.lastTurnTerminalTurnId!==v.currentTurnId))).length);
             const capacity=execution.agents.find(a=>a.appId===cfg.larkAppId)?.capacity ?? 1;
             for(const peer of transport.config.peers) controls.queuePresence(peer.appId,transport.config.fixedChatId,presenceRoot,running,capacity);
           } catch { logger.warn('[internal-task] presence publication deferred; task reports continue'); }
@@ -41772,12 +41778,28 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         onError:()=>logger.warn('[internal-task] worker reconciliation deferred')});
       notifyInternalWorker=()=>workerProgram.notify();workerProgram.start();
       stopInternalTaskConsumers.push(()=>{workerPumpStopped=true;workerProgram.stop();});
+      stopInternalTaskConsumers.push(setInternalWorkerSlotStopHandler(cfg.larkAppId,(sessionId,turnId,generation,reason)=>{
+        try{
+          const controls=internalTaskResources().controls!,offer=controls.sessionOffer(sessionId);if(!offer)return;
+          const ds=findActiveBySessionId(sessionId);
+          if(ds&&(ds.workerGeneration!==generation||(reason==='native_terminal'&&ds.currentTurnId&&ds.currentTurnId!==turnId)))return;
+          const continuation=internalBlocks.store.continuationFor(sessionId,turnId);
+          if(turnId!==offer.eventId&&!continuation)return;
+          // Authentication/confirmation may finish this model turn and later
+          // resume the same task; retain its slot until a business result/exit.
+          const final=controls.hasReport(sessionId,'RESULT')||controls.hasReport(sessionId,'RESULT',':recovery')||controls.hasReport(sessionId,'RESULT',':output-exception');
+          if(reason==='native_terminal'&&!final&&!controls.isCancelled(sessionId)&&internalBlocks.store.activeForSession(sessionId).length)return;
+          if(!final)controls.queueUnknownExecution(sessionId);
+          controls.releaseSlot(sessionId,{reason,workerGeneration:generation,turnId});notifyInternalWorker?.();
+        }catch{logger.warn('[internal-task] worker stop settlement deferred; unproven capacity remains reserved');}
+      }));
       stopInternalTaskConsumers.push(setInternalWorkerNativeReceiptHandler(cfg.larkAppId,(sessionId,turnId)=>{
         const controls = internalTaskResources().controls!, offer = controls.sessionOffer(sessionId);
-        if (!offer || offer.eventId !== turnId || controls.isCancelled(sessionId)) return;
+        if(!offer||controls.isCancelled(sessionId))return;
+        if(offer.eventId!==turnId&&!internalBlocks.store.continuationFor(sessionId,turnId))return;
         const ds = [...activeSessions.values()].find(v=>v.larkAppId === cfg.larkAppId && v.session.sessionId === sessionId);
-        if (ds) ds.initialStartPending = false;
-        controls.queueReport(sessionId,'STARTED',{}); notifyInternalWorker?.();
+        if(ds){ds.initialStartPending=false;if(ds.workerGeneration)controls.bindSlotExecution(sessionId,turnId,ds.workerGeneration);}
+        if(offer.eventId===turnId)controls.queueReport(sessionId,'STARTED',{}); notifyInternalWorker?.();
       }));
       setInternalTaskReportHandler(cfg.larkAppId,async(ds,report)=>{
         validateInternalWorkerReport(report);
@@ -41819,8 +41841,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // queued outbox intent is an accepted model input.
         wake: async action => {
           const coordinator = internalParentWaitRuntime();
-          const waiting = coordinator.store.list((path, error) => logger.warn(`[internal-parent] corrupt record retained ${path}: ${error}`)).filter(r => r.parentTaskId === action.parentTaskId && r.turn.larkAppId === cfg.larkAppId
-            && !['delivered', 'aborted'].includes(r.phase)).sort((a, b) => b.preparedAt - a.preparedAt)[0];
+          const waiting = coordinator.store.list((path, error) => logger.warn(`[internal-parent] corrupt record retained ${path}: ${error}`)).filter(r => r.parentTaskId === action.parentTaskId && r.turn.larkAppId === cfg.larkAppId && r.planRevision === action.planRevision
+            && coordinator.store.isCurrentWakeOwner(r.turn) && !['delivered', 'aborted'].includes(r.phase)).sort((a, b) => b.preparedAt - a.preparedAt)[0];
           if (!waiting) throw new Error('internal_parent_wait_not_prepared');
           coordinator.store.queueWake(waiting.turn, action.id);
           await coordinator.tick(waiting.turn);

@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { INTERNAL_TASK_PREFIX, isInternalTaskEnvelope, isInternalTaskId, internalTaskEventKey, internalTaskFingerprint, type InternalTaskEnvelope } from './internal-task-protocol.js';
 
+type InternalSlotStopProof={reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null};
+function validSlotStopProof(value:unknown):value is InternalSlotStopProof{
+ if(!value||typeof value!=='object'||Array.isArray(value))return false;const p=value as Record<string,unknown>;
+ return Object.keys(p).length===3&&Object.keys(p).every(k=>['reason','workerGeneration','turnId'].includes(k))
+  &&(p.reason==='never_started'?p.workerGeneration===null&&p.turnId===null:(p.reason==='native_terminal'||p.reason==='native_close')&&Number.isSafeInteger(p.workerGeneration)&&Number(p.workerGeneration)>=1&&isInternalTaskId(p.turnId));
+}
 export interface InternalTransportPeer { appId: string; openId: string }
 export interface InternalTaskTransportConfig { appId: string; fixedChatId: string; peers: InternalTransportPeer[] }
 export interface InternalTaskWireWrite {
@@ -42,9 +48,13 @@ class TransportDatabase {
           lease_until INTEGER NOT NULL DEFAULT 0, token TEXT);
         CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY,event_id TEXT NOT NULL,target_app TEXT NOT NULL,envelope TEXT NOT NULL,fingerprint TEXT NOT NULL,round INTEGER NOT NULL DEFAULT 0,last_at INTEGER NOT NULL,received_at INTEGER);
         CREATE TABLE IF NOT EXISTS worker_confirmations (execution_id TEXT NOT NULL,block_id TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(execution_id,block_id));
+        CREATE TABLE IF NOT EXISTS worker_slots (control_id TEXT PRIMARY KEY,session_id TEXT NOT NULL UNIQUE,worker_generation INTEGER,turn_id TEXT);
+        CREATE TABLE IF NOT EXISTS worker_slot_stop_pending (session_id TEXT PRIMARY KEY,control_id TEXT NOT NULL,proof TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS worker_stopped (control_id TEXT PRIMARY KEY,proof TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_quarantine (kind TEXT NOT NULL,id TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS worker_active (session_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS worker_cancel_pending (session_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS worker_cancel_reconcile (session_id TEXT PRIMARY KEY,next_at INTEGER NOT NULL,attempts INTEGER NOT NULL,reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_usage_pending (session_id TEXT PRIMARY KEY,next_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS worker_usage_due ON worker_usage_pending(next_at);
         CREATE TABLE IF NOT EXISTS worker_terminal (session_id TEXT PRIMARY KEY, completed_at INTEGER NOT NULL);
@@ -140,7 +150,7 @@ export class InternalTaskTransport {
     // JSON escapes prevent body text containing literal <at> from becoming extra
     // provider mentions. The receiver recovers exactly the original JSON values.
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_envelope_cancelled');
-    if(['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION'].includes(envelope.kind))this.store.transaction(db=>{
+    if(['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION','STOPPED'].includes(envelope.kind))this.store.transaction(db=>{
       const id=internalTaskEventKey(envelope),fingerprint=internalTaskFingerprint(envelope);
       const old=db.prepare('SELECT fingerprint FROM deliveries WHERE id=?').get(id) as {fingerprint:string}|undefined;
       if(old&&old.fingerprint!==fingerprint)throw new Error('internal delivery content conflict');
@@ -252,7 +262,10 @@ export interface InternalTaskWorkerClaim { id: string; token: string; sessionId:
  * no ACK/worker launch is inferred just from an inbound message being received. */
 export class InternalTaskWorkerInbox {
   private readonly store: TransportDatabase;
-  constructor(dataDir: string, private readonly appId: string) { this.store = new TransportDatabase(dataDir, appId); }
+  constructor(dataDir:string,private readonly appId:string,private readonly options:{capacity?:number}={}){
+    if(options.capacity!==undefined&&(!Number.isSafeInteger(options.capacity)||options.capacity<1))throw new Error('invalid_internal_worker_capacity');
+    this.store=new TransportDatabase(dataDir,appId);
+  }
   private key(e: InternalTaskEnvelope): string { return JSON.stringify([e.sourceAppId, e.parentTaskId, e.taskId, e.planRevision, e.attempt]); }
   acceptControl(envelope: InternalTaskEnvelope, fingerprint: string): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
     if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.appId || !/^[a-f0-9]{64}$/.test(fingerprint)) return 'rejected';
@@ -297,6 +310,18 @@ export class InternalTaskWorkerInbox {
           db.prepare('DELETE FROM worker_active WHERE session_id IN (SELECT session_id FROM controls WHERE id=?)').run(id);
         }
         else if (!existing.envelope) db.prepare('UPDATE controls SET envelope=? WHERE id=?').run(JSON.stringify(envelope), id);
+        if(envelope.kind==='CANCEL'){
+          const control=db.prepare('SELECT session_id FROM controls WHERE id=?').get(id) as {session_id:string|null};
+          if(control.session_id===null){
+            // CANCEL before OFFER (or before a claim) is proven no-start in the
+            // same admission transaction; a user need not wait for a session
+            // that will never exist to release the source's scheduling slot.
+            const proof={reason:'never_started',workerGeneration:null,turnId:null};
+            const stopped:InternalTaskEnvelope={...envelope,eventId:hash(`${id}:STOPPED`),kind:'STOPPED',seq:6,sourceAppId:this.appId,targetAppId:envelope.sourceAppId,payload:proof};
+            db.prepare('INSERT OR IGNORE INTO worker_stopped(control_id,proof) VALUES(?,?)').run(id,JSON.stringify(proof));
+            db.prepare('INSERT OR IGNORE INTO worker_reports(id,envelope) VALUES(?,?)').run(stopped.eventId,JSON.stringify(stopped));
+          }
+        }
       }
       db.prepare('INSERT INTO control_events(id,fingerprint) VALUES(?,?)').run(eventKey, fingerprint);
       return 'processed';
@@ -307,7 +332,7 @@ export class InternalTaskWorkerInbox {
     return this.store.use(db => (db.prepare('SELECT fingerprint FROM control_events WHERE id=?').get(internalTaskEventKey(envelope)) as { fingerprint: string } | undefined)?.fingerprint === fingerprint);
   }
   queueReceipt(envelope:InternalTaskEnvelope,fingerprint:string):void {
-    if(!['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION'].includes(envelope.kind))return;
+    if(!['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION','STOPPED'].includes(envelope.kind))return;
     if(envelope.targetAppId!==this.appId||internalTaskFingerprint(envelope)!==fingerprint)throw new Error('invalid_receipt_source');
     const eventId=hash(`receipt:${this.appId}:${envelope.sourceAppId}:${envelope.eventId}:${fingerprint}:${Math.floor(Date.now()/30_000)}`);
     const receipt:InternalTaskEnvelope={...envelope,eventId,kind:'RECEIPT',sourceAppId:this.appId,targetAppId:envelope.sourceAppId,payload:{eventId:envelope.eventId,fingerprint}};
@@ -336,13 +361,20 @@ export class InternalTaskWorkerInbox {
   }
   claimOffers(now = Date.now(), limit = 16): InternalTaskWorkerClaim[] {
     return this.store.transaction(db => {
-      const rows = db.prepare("SELECT id,envelope,session_id FROM controls WHERE status IN ('offered','starting') AND lease_until<=? ORDER BY rowid LIMIT ?").all(now, limit) as Array<{ id: string; envelope: string; session_id: string | null }>;
+      this.restoreSlots(db);
+      let occupied=Number((db.prepare('SELECT COUNT(*) AS n FROM worker_slots').get() as {n:number}).n);
+      const capacity=this.options.capacity??1;
+      const rows = db.prepare("SELECT id,envelope,session_id FROM controls WHERE status IN ('offered','starting') AND lease_until<=? ORDER BY CASE status WHEN 'starting' THEN 0 ELSE 1 END,rowid LIMIT ?").all(now, limit) as Array<{ id: string; envelope: string; session_id: string | null }>;
       const claims:InternalTaskWorkerClaim[]=[];
       for(const row of rows){
         let envelope:InternalTaskEnvelope;try{envelope=JSON.parse(row.envelope);if(!isInternalTaskEnvelope(envelope)||envelope.kind!=='OFFER'||envelope.targetAppId!==this.appId)throw new Error('invalid offer');}
         catch{db.prepare("UPDATE controls SET status='quarantined',token=NULL,lease_until=0 WHERE id=?").run(row.id);db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('control',?,'corrupt_offer')").run(row.id);continue;}
+        const owned=db.prepare('SELECT session_id FROM worker_slots WHERE control_id=?').get(row.id) as {session_id:string}|undefined;
+        if(!owned&&occupied>=capacity)continue;
         const token=randomUUID(),digest=hash(`${this.appId}:${row.id}`);
         const sessionId=row.session_id??`${digest.slice(0,8)}-${digest.slice(8,12)}-5${digest.slice(13,16)}-a${digest.slice(17,20)}-${digest.slice(20,32)}`;
+        if(owned&&owned.session_id!==sessionId)throw new Error('internal_slot_session_conflict');
+        if(!owned){db.prepare('INSERT INTO worker_slots(control_id,session_id) VALUES(?,?)').run(row.id,sessionId);occupied++;}
         db.prepare("UPDATE controls SET status='starting',token=?,lease_until=?,session_id=? WHERE id=?").run(token,now+120000,sessionId,row.id);
         claims.push({id:row.id,token,sessionId,envelope});
       }return claims;
@@ -431,20 +463,81 @@ export class InternalTaskWorkerInbox {
     return output;
   });}
   reportSent(eventId: string): void { this.store.use(db => { db.prepare('UPDATE worker_reports SET sent=1 WHERE id=?').run(eventId); }); }
+  /** Occupancy is NOT a result/effect judgment. Unknown processes keep their
+   * slot across restart; RESULT and CANCEL alone cannot release physical load. */
+  private restoreSlots(db:DatabaseSyncLike,force=false):void{
+    if(!force&&db.prepare("SELECT id FROM transport_migrations WHERE id='worker-slots-v1'").get())return;
+    db.exec("INSERT OR IGNORE INTO worker_slots(control_id,session_id) SELECT id,session_id FROM controls WHERE session_id IS NOT NULL AND status IN ('starting','started','cancelled') AND NOT EXISTS (SELECT 1 FROM worker_stopped s WHERE s.control_id=controls.id)");
+    db.prepare("INSERT OR IGNORE INTO transport_migrations(id) VALUES('worker-slots-v1')").run();
+  }
+  bindSlotExecution(sessionId:string,turnId:string,workerGeneration:number):void{
+    if(!isInternalTaskId(turnId)||!Number.isSafeInteger(workerGeneration)||workerGeneration<1)throw new Error('invalid_internal_slot_executor');
+    this.store.transaction(db=>{
+      const row=db.prepare('SELECT worker_generation FROM worker_slots WHERE session_id=?').get(sessionId) as {worker_generation:number|null}|undefined;
+      if(!row)throw new Error('internal_worker_slot_missing');
+      if(row.worker_generation!==null&&row.worker_generation>workerGeneration)throw new Error('stale_internal_slot_executor');
+      db.prepare('UPDATE worker_slots SET worker_generation=?,turn_id=? WHERE session_id=?').run(workerGeneration,turnId,sessionId);
+    });
+  }
+  releaseSlot(sessionId:string,proof:{reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null}):boolean{
+    if(!validSlotStopProof(proof))throw new Error('invalid_internal_slot_stop_proof');
+    const recorded=this.store.transaction(db=>{
+      const row=db.prepare('SELECT s.control_id,s.worker_generation,s.turn_id,c.status FROM worker_slots s JOIN controls c ON c.id=s.control_id WHERE s.session_id=?').get(sessionId) as {control_id:string;worker_generation:number|null;turn_id:string|null;status:string}|undefined;
+      if(!row)return false;
+      if(proof.reason==='never_started'&&(row.worker_generation!==null||row.status!=='cancelled'))throw new Error('internal_slot_may_have_started');
+      if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==proof.workerGeneration||row.turn_id!==proof.turnId))throw new Error('stale_internal_slot_stop');
+      const previous=db.prepare('SELECT proof FROM worker_slot_stop_pending WHERE session_id=?').get(sessionId) as {proof:string}|undefined;
+      if(previous&&previous.proof!==JSON.stringify(proof))throw new Error('conflicting_internal_slot_stop');
+      db.prepare('INSERT OR IGNORE INTO worker_slot_stop_pending(session_id,control_id,proof) VALUES(?,?,?)').run(sessionId,row.control_id,JSON.stringify(proof));return true;
+    });
+    return recorded?this.finishSlotStop(sessionId):false;
+  }
+  private finishSlotStop(sessionId:string):boolean{return this.store.transaction(db=>{
+    const row=db.prepare('SELECT p.control_id,p.proof,s.worker_generation,s.turn_id,c.status,c.envelope FROM worker_slot_stop_pending p JOIN worker_slots s ON s.control_id=p.control_id AND s.session_id=p.session_id JOIN controls c ON c.id=s.control_id WHERE p.session_id=?').get(sessionId) as {control_id:string;proof:string;worker_generation:number|null;turn_id:string|null;status:string;envelope:string}|undefined;
+    if(!row)return false;const proof:unknown=JSON.parse(row.proof);
+    if(!validSlotStopProof(proof)||proof.reason==='never_started'&&(row.worker_generation!==null||row.status!=='cancelled'))throw new Error('corrupt_internal_slot_stop_proof');
+    if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==proof.workerGeneration||row.turn_id!==proof.turnId))throw new Error('stale_internal_slot_stop');
+    const offer=JSON.parse(row.envelope) as InternalTaskEnvelope;if(!isInternalTaskEnvelope(offer)||offer.kind!=='OFFER')throw new Error('corrupt_internal_slot_offer');
+    const envelope:InternalTaskEnvelope={...offer,eventId:hash(`${row.control_id}:STOPPED`),kind:'STOPPED',seq:6,sourceAppId:this.appId,targetAppId:offer.sourceAppId,payload:{...proof}};
+    db.prepare('INSERT OR IGNORE INTO worker_stopped(control_id,proof) VALUES(?,?)').run(row.control_id,row.proof);
+    db.prepare('INSERT OR IGNORE INTO worker_reports(id,envelope) VALUES(?,?)').run(envelope.eventId,JSON.stringify(envelope));
+    db.prepare('DELETE FROM worker_slots WHERE control_id=?').run(row.control_id);
+    db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);return true;
+  });}
+  recoverSlotStops(onError:(error:unknown)=>void=()=>{}):void{
+    const pending=this.store.use(db=>db.prepare('SELECT session_id FROM worker_slot_stop_pending').all() as Array<{session_id:string}>);
+    for(const row of pending){try{this.finishSlotStop(row.session_id);}catch(error){onError(error);}}
+  }
+  slotExecution(sessionId:string):{workerGeneration:number|null;turnId:string|null}|undefined{return this.store.use(db=>{
+    const r=db.prepare('SELECT worker_generation,turn_id FROM worker_slots WHERE session_id=?').get(sessionId) as {worker_generation:number|null;turn_id:string|null}|undefined;
+    return r?{workerGeneration:r.worker_generation,turnId:r.turn_id}:undefined;
+  });}
+  deferCancellation(sessionId:string,reason:string,now=Date.now()):void{this.store.transaction(db=>{
+    const old=db.prepare('SELECT attempts FROM worker_cancel_reconcile WHERE session_id=?').get(sessionId) as {attempts:number}|undefined;
+    const attempts=(old?.attempts??0)+1,next=now+Math.min(300000,60000*attempts);
+    db.prepare('INSERT INTO worker_cancel_reconcile(session_id,next_at,attempts,reason) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET next_at=excluded.next_at,attempts=excluded.attempts,reason=excluded.reason').run(sessionId,next,attempts,reason);
+  });}
+  cancellationReconciliation(sessionId:string):{nextAt:number;attempts:number;reason:string}|undefined{return this.store.use(db=>{
+    const r=db.prepare('SELECT next_at,attempts,reason FROM worker_cancel_reconcile WHERE session_id=?').get(sessionId) as {next_at:number;attempts:number;reason:string}|undefined;
+    return r?{nextAt:r.next_at,attempts:r.attempts,reason:r.reason}:undefined;
+  });}
+  occupiedSlots():number{return this.store.use(db=>Number((db.prepare('SELECT COUNT(*) AS n FROM worker_slots').get() as {n:number}).n));}
   private activeRecoveryAt=0;
   recoverActiveIndexes(now=Date.now()):void {
     if(now<this.activeRecoveryAt)return;
     this.store.transaction(db=>{
+      this.restoreSlots(db,true);
       db.exec("DELETE FROM worker_active; INSERT OR IGNORE INTO worker_active SELECT session_id FROM controls WHERE status='started' AND NOT EXISTS (SELECT 1 FROM worker_terminal t WHERE t.session_id=controls.session_id); DELETE FROM worker_cancel_pending; INSERT OR IGNORE INTO worker_cancel_pending SELECT session_id FROM controls WHERE status='cancelled' AND session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM worker_cancel_handled h WHERE h.session_id=controls.session_id); DELETE FROM worker_usage_pending; INSERT OR IGNORE INTO worker_usage_pending SELECT t.session_id,COALESCE(u.last_at+60000,0) FROM worker_terminal t LEFT JOIN worker_usage_checks u ON u.session_id=t.session_id WHERE u.session_id IS NULL OR u.checks<4;");
     });this.activeRecoveryAt=now+300_000;
   }
-  pendingCancelledSessions():string[]{return this.store.use(db=>(db.prepare("SELECT session_id FROM worker_cancel_pending").all() as Array<{session_id:string}>).map(r=>r.session_id));}
-  cancellationHandled(sessionId:string):void{this.store.use(db=>{db.prepare('INSERT OR IGNORE INTO worker_cancel_handled(session_id) VALUES(?)').run(sessionId);db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sessionId);});}
+  pendingCancelledSessions(now=Date.now()):string[]{return this.store.use(db=>(db.prepare("SELECT p.session_id FROM worker_cancel_pending p LEFT JOIN worker_cancel_reconcile r ON r.session_id=p.session_id WHERE r.next_at IS NULL OR r.next_at<=?").all(now) as Array<{session_id:string}>).map(r=>r.session_id));}
+  cancellationHandled(sessionId:string):void{this.store.use(db=>{db.prepare('INSERT OR IGNORE INTO worker_cancel_handled(session_id) VALUES(?)').run(sessionId);db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sessionId);db.prepare('DELETE FROM worker_cancel_reconcile WHERE session_id=?').run(sessionId);});}
   dueUsageSessions(now=Date.now()):string[]{return this.store.use(db=>(db.prepare('SELECT session_id FROM worker_usage_pending WHERE next_at<=?').all(now) as Array<{session_id:string}>).map(r=>r.session_id));}
   nextWorkAt(now=Date.now()):number|undefined{return this.store.use(db=>{
     const due:number[]=[];
     const offer=db.prepare("SELECT MIN(lease_until) AS at FROM controls WHERE status IN ('offered','starting')").get() as {at:number|null};if(offer.at!==null)due.push(offer.at);
-    if(db.prepare('SELECT 1 FROM worker_reports WHERE sent=0 LIMIT 1').get()||db.prepare("SELECT 1 FROM worker_cancel_pending LIMIT 1").get())due.push(now);
+    if(db.prepare('SELECT 1 FROM worker_reports WHERE sent=0 LIMIT 1').get())due.push(now);
+    const cancellation=db.prepare('SELECT MIN(COALESCE(r.next_at,0)) AS at FROM worker_cancel_pending p LEFT JOIN worker_cancel_reconcile r ON r.session_id=p.session_id').get() as {at:number|null};if(cancellation.at!==null)due.push(Math.max(now,cancellation.at));
     if(db.prepare("SELECT 1 FROM worker_active LIMIT 1").get())due.push((Math.floor(now/60000)+1)*60000);
     const usage=db.prepare('SELECT MIN(next_at) AS at FROM worker_usage_pending').get() as {at:number|null};if(usage.at!==null)due.push(usage.at);
     return due.length?Math.min(...due):undefined;

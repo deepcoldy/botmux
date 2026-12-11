@@ -1,3 +1,4 @@
+import { InternalTaskCapacity } from '../services/internal-task-capacity.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -93,8 +94,10 @@ export function parseInternalTaskCommand(value: unknown): Command {
  * The durable outbox is consumed separately; a plan reply is not a send receipt. */
 export class InternalTaskControl {
   private readonly directory: string;
+  readonly capacity:InternalTaskCapacity;
   constructor(dataDir: string, readonly appId: string, readonly registry: InternalAgentRegistry,
     readonly runtime: InternalTaskRuntimeStore) {
+    this.capacity=new InternalTaskCapacity(dataDir,registry.hostId);
     this.directory = join(dataDir, 'internal-task-control-v1', hash(appId));
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
   }
@@ -128,6 +131,7 @@ export class InternalTaskControl {
       throw error;
     }
     delete parent.pending; this.write(parent);
+    this.capacity.syncParent(this.appId,parent.parentTaskId,this.runtime);
   }
   private isDeterministicRejection(parent: ParentRecord): boolean {
     if (!parent.pending) return false;
@@ -150,7 +154,7 @@ export class InternalTaskControl {
     const command = parseInternalTaskCommand(value);
     if (command.action === 'agents') return command.requirement ? this.registry.match(command.requirement) : { agents: this.registry.list() };
     const parentTaskId = command.parentTaskId ?? `it_${hash([caller.appId, caller.sessionId, caller.turnId])}`;
-    return withFileLockSync(this.path(parentTaskId), () => {
+    const run=()=>withFileLockSync(this.path(parentTaskId), () => {
       let parent = this.read(parentTaskId);
       if (!parent) {
         if (command.action !== 'plan' || command.revision !== 1 || command.parentTaskId !== undefined) throw new Error('unknown_internal_parent');
@@ -192,6 +196,17 @@ export class InternalTaskControl {
         }
         const state = this.runtime.snapshot(parentTaskId) ?? createInternalTaskState(parentTaskId);
         if (command.revision !== state.planRevision + 1 || state.phase === 'cancelled') throw new Error('internal_revision_conflict');
+        // Revisions may change inputs or executor, not the business identity of
+        // an existing logical task. Consult all admitted plans so removing and
+        // re-adding a task cannot erase an in-flight/settled operation barrier.
+        // A genuinely distinct operation gets its own task and business key.
+        for (const task of command.tasks) {
+          for (const revision of Object.values(parent.revisions)) {
+            const original = revision.specs.find(spec => spec.taskId === task.taskId);
+            if (original && original.operationKey !== task.operationKey) throw new Error('internal_operation_identity_changed');
+          }
+        }
+        const assigned=this.capacity.loads();
         const contracts = command.tasks.map(task => {
           const operationId = `op_${hash([caller.appId, caller.userOpenId, task.operationKey])}`;
           const inputDigest = hash({input:task.input,attachments:task.attachments??[]}), contractDigest = hash([task.instruction, task.acceptance, task.requirement]);
@@ -201,9 +216,11 @@ export class InternalTaskControl {
             && (!task.agentAppId || task.agentAppId === prior.producerId);
           // A load/presence fluctuation is not a plan edit. Preserve an unchanged
           // branch's exact execution/result association; timeouts are separate events.
-          const match = unchanged ? undefined : this.registry.match(task.requirement);
+          const match = unchanged ? undefined : this.registry.match(task.requirement,{allowBusy:true});
+          match?.eligible.sort((a,b)=> ((assigned.get(a.appId)??0)/(a.effectiveCapacity??a.capacity??1)+(a.load??0))-((assigned.get(b.appId)??0)/(b.effectiveCapacity??b.capacity??1)+(b.load??0)) || a.appId.localeCompare(b.appId));
           const agent = match && (task.agentAppId ? match.eligible.find(a => a.appId === task.agentAppId) : match.eligible[0]);
           const producerId = unchanged ? prior.producerId : agent?.appId;
+          if(agent)assigned.set(agent.appId,(assigned.get(agent.appId)??0)+1);
           if (!producerId) throw new Error(`internal_agent_unavailable:${task.taskId}`);
           const identityMode = unchanged ? prior.identityMode : agent?.deployment==='local' ? 'original_local' as const : 'independent_remote' as const;
           if(!identityMode)throw new Error('internal_legacy_identity_contract_unverified');
@@ -219,6 +236,7 @@ export class InternalTaskControl {
       this.write(parent); this.recover(parent);
       return { parentTaskId, state: this.runtime.snapshot(parentTaskId), delivery: 'durable_outbox' };
     });
+    return command.action==='plan'?withFileLockSync(this.capacity.planningPath,run):run();
   }
   milestones(parentTaskId:string):{acceptedAt:number|null;revisions:Array<{revision:number;acceptedAt:number|null}>} {
     const parent=this.read(parentTaskId);

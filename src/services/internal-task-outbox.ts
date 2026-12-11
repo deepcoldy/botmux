@@ -15,6 +15,9 @@ export class InternalTaskOutbox {
   private readonly active=new Map<string,number>();
   private readonly failures=new Map<string,number>();
   private unsubscribe?:()=>void;
+  private unsubscribeCapacity?:()=>void;
+  private unsubscribePresence?:()=>void;
+  private readonly capacityWaiting=new Set<string>();
   constructor(private readonly options: {
     appId: string;
     runtime: InternalTaskRuntimeStore;
@@ -25,14 +28,17 @@ export class InternalTaskOutbox {
     onError?: (parentTaskId: string, error: unknown) => void;
     intervalMs?: number;
     recoveryMs?:number;
+    capacityRecoveryMs?:number;
     now?:()=>number;
   }) {}
   private now():number{return (this.options.now??Date.now)();}
   start():void {
     if(!this.stopped)return;this.stopped=false;this.recoveryAt=0;
-    this.unsubscribe=this.options.runtime.onReady(parent=>this.notify(parent));this.schedule(0);
+    this.unsubscribeCapacity=this.options.control.capacity.onReady(()=>{for(const parent of this.capacityWaiting)this.notify(parent);});
+    this.unsubscribePresence=this.options.control.registry.onAvailabilityChange(()=>this.options.control.capacity.signal());
+    this.unsubscribe=this.options.runtime.onReady(parent=>{this.notify(parent);this.options.control.capacity.signal();});this.schedule(0);
   }
-  stop():void{this.stopped=true;this.unsubscribe?.();this.unsubscribe=undefined;if(this.timer)clearTimeout(this.timer);this.timer=undefined;this.dueAt=Infinity;}
+  stop():void{this.stopped=true;this.unsubscribe?.();this.unsubscribe=undefined;this.unsubscribeCapacity?.();this.unsubscribeCapacity=undefined;this.unsubscribePresence?.();this.unsubscribePresence=undefined;this.capacityWaiting.clear();if(this.timer)clearTimeout(this.timer);this.timer=undefined;this.dueAt=Infinity;}
   notify(parentTaskId?:string):void {
     if(parentTaskId)this.active.set(parentTaskId,this.now());else this.recoveryAt=0;
     if(!this.stopped)this.schedule(0);
@@ -57,22 +63,24 @@ export class InternalTaskOutbox {
         }
       }
       for(const [parentTaskId,due] of [...this.active]){
-        if(!force&&due>now)continue;let failed=false;
+        if(!force&&due>now)continue;let failed=false,capacityBlocked=false;
         try{
           this.options.runtime.expireExecutions(parentTaskId,now);
           for(const action of this.options.runtime.pendingActions(parentTaskId)){
-            try{await this.deliver(action);}catch(error){failed=true;this.options.onError?.(parentTaskId,error);}
+            try{if(await this.deliver(action)===false)capacityBlocked=true;}catch(error){failed=true;this.options.onError?.(parentTaskId,error);}
           }
           const next=this.options.runtime.nextMaintenanceAt(parentTaskId,this.now());
+          if(capacityBlocked)this.capacityWaiting.add(parentTaskId);else this.capacityWaiting.delete(parentTaskId);
           if(next===undefined){this.active.delete(parentTaskId);this.failures.delete(parentTaskId);}
           else if(failed){const count=(this.failures.get(parentTaskId)??0)+1;this.failures.set(parentTaskId,count);this.active.set(parentTaskId,this.now()+Math.min(60_000,(this.options.intervalMs??1000)*2**Math.min(count-1,6)));}
+          else if(capacityBlocked){this.active.set(parentTaskId,this.now()+Math.max(1000,this.options.capacityRecoveryMs??60_000));}
           else{this.failures.delete(parentTaskId);this.active.set(parentTaskId,Math.max(next,this.now()+1));}
         }catch(error){this.options.onError?.(parentTaskId,error);this.active.delete(parentTaskId);}
       }
     }catch(error){this.options.onError?.('recovery',error);this.recoveryAt=this.now()+60_000;}
     finally{this.running=false;this.schedule(Math.max(1,Math.min(this.recoveryAt,...this.active.values())-this.now()));}
   }
-  private async deliver(action: InternalAction): Promise<void> {
+  private async deliver(action: InternalAction): Promise<void|false> {
     const { runtime, transport, control } = this.options;
     const current = () => runtime.pendingActions(action.parentTaskId).some(a => a.id === action.id);
     if (!current()) return;
@@ -84,8 +92,13 @@ export class InternalTaskOutbox {
     if (!task || !action.attempt) throw new Error('internal_action_descriptor_missing');
     let payload: Record<string, unknown> = {};
     if (action.kind === 'offer') {
-      runtime.markDispatchStarted(action.parentTaskId, action.id);
-      try { runtime.claimOperation(action); }
+      try {
+        runtime.checkOperationClaim(action);
+        const agent=control.registry.list().find(a=>a.appId===task.contract.producerId);
+        if(!agent||!control.capacity.acquire(this.options.appId,action,agent))return false;
+        runtime.markDispatchStarted(action.parentTaskId, action.id);
+        runtime.claimOperation(action);
+      }
       catch (error) {
         if (error instanceof Error && error.message === 'operation_reconciliation_required' && current()) {
           // Another parent already owns this business operation. Inform this

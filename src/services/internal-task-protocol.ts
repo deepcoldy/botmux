@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 /** Reserved wire prefix: malformed/unsupported envelopes never become chat prompts. */
 export const INTERNAL_TASK_PREFIX = 'BOTMUX_INTERNAL_TASK:';
 export const INTERNAL_TASK_KINDS = [
-  'OFFER', 'ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'CANCEL', 'RECEIPT', 'PRESENCE', 'BLOCKED', 'RESUMED', 'USAGE', 'CONFIRMATION',
+  'OFFER', 'ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'CANCEL', 'RECEIPT', 'PRESENCE', 'BLOCKED', 'RESUMED', 'USAGE', 'CONFIRMATION', 'STOPPED',
 ] as const;
 export type InternalTaskEventKind = typeof INTERNAL_TASK_KINDS[number];
 export interface InternalTaskEnvelope {

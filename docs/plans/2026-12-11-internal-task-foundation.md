@@ -146,7 +146,7 @@ PR #5067 的最终范围是内部协作所需的**全部 BotMux 源码能力**�
 | stopping/issuing 恢复自证 | 休眠/唤醒恢复必须查独立 SessionContract、native acceptance 与真实发送绑定；领取与发送之间崩溃分成未执行/已执行/未知，未知要显式对账 | 已接独立 native receipt/SessionContract 对账并有崩溃窗口回归；真实重启待验 |
 | 冷恢复后二次规划/park | 保留原任务主体与原入口，通过前序已接受 native execution 的持久绑定接续；不得把新的 sessionId 当新的用户权限来源 | 已接原身份 lineage 并有冷 session 二次 park 回归；真实联调待验 |
 | 冲突归属 | Inbox 保留原parent；runtime 的 event→execution 覆盖 PROGRESS 等事件；冲突以原归属冻结，拒绝被后报的已有execution/parent/root劫持；冲突不按改写路由下载附件 | 已有另一execution、跨parent、PROGRESS→RESULT、改root、wrapper及半写重启回归通过 |
-| 空计划/未知候选 | 空计划在持久化前拒绝；unknown/过期/offline/busy不派单。未知不能冒充空闲；原已执行且未变的分支不因presence波动重选 | 定向回归；实际离线/接单超时待验 |
+| 空计划/未知候选 | 空计划在持久化前拒绝；unknown/过期/offline不派单，busy只排队不占超额执行槽。未知不能冒充空闲；原已执行且未变的分支不因presence波动重选 | 定向回归；实际离线/接单超时待验 |
 | 四环身份一致 | 同机可复用profile固定original_local；不支持复用的同机配置不用于内部执行；异机固定independent_remote。计划合同、OFFER、接单和每次工具调用核对同一模式 | 定向组件；真实本人CLI/Git仍待验 |
 | 程序等待资源 | 事件驱动唤起活跃父任务，按到期时间/退避处理；历史完成任务退出高频扫描，低频全量用于恢复。Worker、回报和交付索引须同样覆盖 | 已接活跃索引、事件合并与退避；1000历史/半写恢复回归通过 |
 | 请求级Token证据 | 独立隔离测试 recorder 在真实HTTP请求边界计数和采usage；测试实例所有推理生产者必须经过该入口，未证实覆盖不声称0。分别对齐planning/dispatch/park/wait/wake/review/delivery时段 | 请求级 recorder 与10项真实 loopback 协议测试通过；30分钟/2小时真实模型及单Agent对照未验 |
@@ -171,3 +171,26 @@ Unix socket 测试还发现 canonical TMPDIR 路径117字节超出系统108字�
 回退必须先停止新的内部计划并清点/排空或显式取消在途任务、完成原入口交付责任，再停用候选实例；不能直接关闭已有任务的恢复程序，或让不认识新持久格式的旧版本接管在途任务。本轮未启用任何正式环境。
 
 最终整合验证（`428e3ebdd` 基线上本轮完整源码快照）：**73 个测试文件、2219 条测试全部通过**。上游 `internal-task-conflict-identity.test.ts` 的6项原断言完整保留。命令使用 `TMPDIR=/tmp`，覆盖全部 internal-task/internal-parent 用例及消息接入、防循环、原生终止、配置解析、保活、MCP、broker、认证、usage 和测试卫生兼容回归。未把该定向综合集称为全仓所有测试，也未将其称为真实平台验收。
+
+
+### 追加复核：计划接续、容量与原生停止
+
+本地与远端已保留 `428e3ebdd` 的原始事件归属、`32c8426d3` 的失败终态保护及 `2cea29d6b` 的 pending 隔离和无副作用恢复；主干整合基线为 `f2fc5a6c0`。没有改写这些上游提交或缩减本 PR 范围。
+
+| 问题 | 本次改动与实际回归 | 尚需验证 |
+|---|---|---|
+| 修改计划后同一汇合重复唤醒 | `internal-parent-wait/recovery/delivery` 使用 parent 级 ownership 与 intent claim journal；稳定 native ID 不依赖 wait revision。覆盖连续修改、并发恢复、取消、时钟回拨、旧 final、wait 投影丢失及坏 parent 隔离；去掉 claim 守卫后实际 dispatch 从1变2 | 真实模型请求次数和原入口多轮接续 |
+| 附件变更后 completed/none 不能重算 | `claimOperation` 允许同一父任务、同一逻辑任务的新计划在全部事实有无副作用证据时重新计算；跨任务、已写、未知和冲突仍阻断。真实 control→runtime→outbox→wire 回归覆盖依赖产物更新、迟到写入及领取后中断 | 原用户实际工具与平台写入回执 |
+| 更换 operationKey 绕过同任务历史 | control 对历史 taskId 的 operationKey 保持不可变，删除后重加或重启也不能换键；新独立业务操作可用独立任务。新旧输入仍可按上条规则复算 | 业务 Skill 提供稳定、正确的资源/action/business key；不声称能从任意自然语言识别所有同义业务操作 |
+| 五个任务全部投向同一 Bot | source-host 持久排队和容量预留，能力/权限硬匹配后批内、跨 parent/app 负载均衡；target-host SQLite 原子 admission 限制跨 source 的并发。覆盖两 Bot 容量各1、五任务、固定执行者、依赖、取消、重启、旧代停止回报和写盘中断 | 真实混合部署吞吐与离线替代 |
+| 容量等待重新引入频繁磁盘访问 | 结果/STOPPED/presence 事件驱动继续派发，低频兜底；无变化不重写容量文件，同 parent 每事务只读一次。50子任务实测从1次写+各50次状态/事实读取降至0次写+各1次读取；另以60子任务反复读取验证 inode/mtime 不变 | 长时间真实 CPU、磁盘及任务堆积数据 |
+| worker 退出被误当作 native 执行停止 | 物理执行槽不因 RESULT/CANCEL/进程退出释放；宿主 STOPPED 必须绑定确切原生 turn/generation 或证明从未启动。停止凭证先持久化，出站失败后恢复同一回报，未知业务副作用仍保留围栏 | 各实际 backend 的取消、独立停止回读及故障联调 |
+
+远端 `c0f3697e4` 的 CI 实际发现4个新增文件未登记 Vitest 分区，Bun self-check 又发现 scope 空数组被参数行展开。修复保留全部用例及断言，登记需要 Vitest 模块替换的文件，并把 scope 数据改成对象行；本地 self-check 与关联5文件110项通过。该结果不是远端新 SHA 的 CI 结论。
+
+`6b0c4d2eb` 基线上开发快照的综合定向回归为 **81 文件、2273 项通过**，尚须在全部修复冻结后的最终提交上重跑，并继续远端 CI。真实多 Bot、真实本人认证读写、30分钟/2小时零请求和同题单 Agent 对照仍为待验；不以 fake timer、loopback HTTP fixture 或账本无记录替代。
+
+
+### 交接时仍未关闭的阻断
+
+开发按请求停止并交接，**不代表本 PR 已完成或可合入**。新增 native-close 独立回归发现：already-closed remote-runner 仍保留 remoteSessionId 时，仅凭本机 PID 不存在和本地 backing target 为空，可能错误触发 `onExecutionStopped`。没有远端停止凭证，不能据此发送 STOPPED 或释放执行槽。该用例保持失败，不改成跳过或期望成功；具体入口和接续项见 [实施交接](../internal-task-handoff-20261211.md)。其余组件已通过的证据仍保留，但不能覆盖此已确认风险。

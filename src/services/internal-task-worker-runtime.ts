@@ -10,6 +10,19 @@ export function setInternalWorkerNativeReceiptHandler(appId: string, handler: (s
 export function notifyInternalWorkerNativeReceipt(appId: string, sessionId: string, turnId: string): void {
   listeners.get(appId)?.(sessionId, turnId);
 }
+/** A supervisor exit or ambiguous/cancelled status is not a native close proof.
+ * Persistent tmux/relay/remote backends may continue executing independently. */
+export function isInternalWorkerNativeStopProof(terminal:{status:string;backgroundTasks?:number;authorityHeldForBackground?:boolean}):boolean{
+ return terminal.status==='completed'&&!terminal.authorityHeldForBackground&&(terminal.backgroundTasks===undefined||terminal.backgroundTasks===0);
+}
+const stopListeners=new Map<string,(sessionId:string,turnId:string,workerGeneration:number,reason:'native_terminal')=>void>();
+export function setInternalWorkerSlotStopHandler(appId:string,handler:NonNullable<ReturnType<typeof stopListeners.get>>):()=>void{
+ stopListeners.set(appId,handler);return()=>{if(stopListeners.get(appId)===handler)stopListeners.delete(appId);};
+}
+/** Called only by host-verified native terminal callbacks; supervisor exit is insufficient. */
+export function notifyInternalWorkerSlotStopped(appId:string,sessionId:string,turnId:string,workerGeneration:number,reason:'native_terminal'):void{
+ stopListeners.get(appId)?.(sessionId,turnId,workerGeneration,reason);
+}
 export function validateInternalWorkerReport(value: unknown): asserts value is {outcome: 'completed'|'failed';evidence:string[];output: unknown;sideEffect:'none'|'confirmed'|'unknown'} {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['outcome','evidence','output','sideEffect'].includes(k))) throw new Error('invalid_internal_worker_report');
   const p = value as Record<string, unknown>;
@@ -32,4 +45,25 @@ export function reconcileInternalWorkerExecutions(controls: InternalTaskWorkerIn
     else if (controls.hasReport(accepted.sessionId,'STARTED')) controls.queueHeartbeat(accepted.sessionId,now);
     }catch(error){onError?.(error);}
   }
+}
+
+/** Program-only cancellation. A native close readback callback, not the close
+ * return value or supervisor exit, is the sole release authority. Unknowns keep
+ * a durable bounded retry and an unknown business result for parent review. */
+export async function reconcileInternalWorkerCancellation(controls:InternalTaskWorkerInbox,sessionId:string,
+ close:(onStopped:()=>void)=>Promise<{ok:boolean;outcome?:string}>,now=Date.now(),timeoutMs=35000):Promise<'stopped'|'reconcile'> {
+ controls.deferCancellation(sessionId,'native_close_pending',now);
+ const slot=controls.slotExecution(sessionId);
+ if(!slot){controls.cancellationHandled(sessionId);return 'stopped';}
+ let proven=false,timer:ReturnType<typeof setTimeout>|undefined;
+ try{
+  const result=await Promise.race([close(()=>{proven=true;}),new Promise<{ok:boolean;outcome?:string}>(resolve=>{timer=setTimeout(()=>resolve({ok:false}),timeoutMs);timer.unref?.();})]);
+  if(result.ok&&result.outcome==='closed'&&proven&&slot.workerGeneration!==null&&slot.turnId!==null){
+   controls.releaseSlot(sessionId,{reason:'native_close',...slot});controls.cancellationHandled(sessionId);return 'stopped';
+  }
+ }catch{/* Exact native outcome may be unknown; never fabricate a stop proof. */}
+ finally{if(timer)clearTimeout(timer);}
+ controls.deferCancellation(sessionId,'native_close_unconfirmed',now);
+ if(!controls.hasReport(sessionId,'RESULT'))controls.queueUnknownExecution(sessionId);
+ return 'reconcile';
 }

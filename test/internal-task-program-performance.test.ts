@@ -1,3 +1,5 @@
+import {InternalTaskControl} from '../src/core/internal-task-control.js';
+import {InternalAgentRegistry} from '../src/services/internal-agent-registry.js';
 import {mkdtempSync,rmSync,readFileSync,writeFileSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';import {join} from 'node:path';import {createHash} from 'node:crypto';
 import {it,expect,vi,afterEach,beforeEach} from 'vitest';
@@ -12,6 +14,7 @@ function dir(){const p=mkdtempSync(join(tmpdir(),'internal-perf-'));dirs.push(p)
 beforeEach(()=>{vi.useFakeTimers();vi.setSystemTime(1800000000000);});afterEach(()=>{stops.splice(0).forEach(f=>f());vi.useRealTimers();vi.restoreAllMocks();dirs.splice(0).forEach(d=>rmSync(d,{recursive:true,force:true}));});
 it('1000 historical outbox parents leave the hot path; notifications address only the changed parent',async()=>{
  const root=dir(),runtime=new InternalTaskRuntimeStore(root,'main');
+ const control=new InternalTaskControl(root,'main',new InternalAgentRegistry([],{hostId:'host',isLocalApp:()=>false}),runtime);
  runtime.transition({kind:'plan',parentTaskId:'seed',planRevision:1,eventId:'plan',tasks:[{taskId:'task',operationId:'op',dependencies:[],inputDigest:'i',contractDigest:'c',producerId:'worker'}]});
  runtime.transition({kind:'cancel',parentTaskId:'seed',planRevision:1,eventId:'cancel'});
  for(const action of runtime.pendingActions('seed'))runtime.markActionDelivered('seed',action.id);
@@ -19,12 +22,12 @@ it('1000 historical outbox parents leave the hot path; notifications address onl
  for(let i=0;i<1000;i++){const parent=`old-${i}`,record=structuredClone(template);record.state.parentTaskId=parent;writeFileSync(join(path,`${hash(parent)}.json`),JSON.stringify(record));}
  writeFileSync(join(path,`${'f'.repeat(64)}.json`),'{'); // corrupt history cannot starve valid active work
  const scans=vi.spyOn(runtime,'listReadyParents'),reads=vi.spyOn(runtime,'nextMaintenanceAt');
- const driver=new InternalTaskOutbox({appId:'main',runtime,control:{} as any,transport:{} as any,prepareOffer:async()=>({}),wake:async()=>{}});stops.push(()=>driver.stop());driver.start();
+ const driver=new InternalTaskOutbox({appId:'main',runtime,control,transport:{} as any,prepareOffer:async()=>({}),wake:async()=>{}});stops.push(()=>driver.stop());driver.start();
  await vi.advanceTimersByTimeAsync(1);const initial=reads.mock.calls.length;expect(initial).toBe(1001);expect(scans).toHaveBeenCalledTimes(1);
  await vi.advanceTimersByTimeAsync(120000);expect(reads).toHaveBeenCalledTimes(initial);expect(scans).toHaveBeenCalledTimes(1);
  driver.notify('seed');await vi.advanceTimersByTimeAsync(1);expect(reads).toHaveBeenCalledTimes(initial+1);
  await vi.advanceTimersByTimeAsync(180000);expect(scans).toHaveBeenCalledTimes(2);
- driver.stop();const restarted=new InternalTaskOutbox({appId:'main',runtime:new InternalTaskRuntimeStore(root,'main'),control:{} as any,transport:{} as any,prepareOffer:async()=>({}),wake:async()=>{}});stops.push(()=>restarted.stop());restarted.start();await vi.advanceTimersByTimeAsync(1);
+ driver.stop();const restarted=new InternalTaskOutbox({appId:'main',runtime:new InternalTaskRuntimeStore(root,'main'),control,transport:{} as any,prepareOffer:async()=>({}),wake:async()=>{}});stops.push(()=>restarted.stop());restarted.start();await vi.advanceTimersByTimeAsync(1);
 });
 it('1000 delivered waits are read only at index rebuild; new waits appear immediately and corruption is isolated',()=>{
  const root=dir(),store=new InternalParentWaitStore(root);
@@ -33,6 +36,9 @@ it('1000 delivered waits are read only at index rebuild; new waits appear immedi
  const folder=join(root,'internal-parent-wait-v1');
  for(let i=0;i<1000;i++){const r={...original,phase:'delivered',turn:{...request.turn,sessionId:`history-${i}`}};const key=hash(JSON.stringify([r.turn.larkAppId,r.turn.sessionId,r.turn.turnId,1]));writeFileSync(join(folder,`${key}.json`),JSON.stringify(r));}
  writeFileSync(join(folder,`${'f'.repeat(64)}.json`),'{');const errors=vi.fn(),reads=vi.spyOn(store,'read');
+ // Synthetic writes bypass the index warmed by prepare; force the next
+ // authoritative rebuild while retaining the exact 1001-read assertion.
+ vi.advanceTimersByTime(300001);
  expect(store.listActive(errors)).toEqual([]);const initial=reads.mock.calls.length;expect(initial).toBe(1001);expect(errors).toHaveBeenCalledTimes(1);
  for(let i=0;i<100;i++)store.listActive(errors);expect(reads).toHaveBeenCalledTimes(initial);
  const active={...request,turn:{...request.turn,sessionId:'active'}};store.prepare(active);reads.mockClear();

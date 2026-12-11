@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
-import { internalTaskEventKey, isInternalTaskEnvelope, type InternalTaskEnvelope } from '../services/internal-task-protocol.js';
+import { internalTaskEventKey, isInternalTaskEnvelope, isInternalTaskId, type InternalTaskEnvelope } from '../services/internal-task-protocol.js';
 import { createInternalTaskState, transitionInternalTask, validateInternalTaskResult, type InternalAction, type InternalTaskEvent, type InternalTaskState, type InternalTask, type TaskResult } from './internal-task-state.js';
 
 interface ResultFact { eventKey: string; fingerprint: string; digest: string; outcome: 'completed' | 'failed'; result: TaskResult }
@@ -16,6 +16,7 @@ interface ExecutionRecord {
   route?: { chatId: string; rootId: string };
   facts: ResultFact[];
   /** Host reception clock; worker timestamps never extend a lease. */
+  stoppedAt?:number;
   offeredAt?: number; attemptedAt?: number; dispatchStartedAt?: number; lastActivityAt?: number; timedOutAt?: number;
 }
 interface OperationRecord { status: 'inflight' | 'none' | 'confirmed' | 'unknown' | 'conflict'; executions: string[] }
@@ -286,16 +287,21 @@ export class InternalTaskRuntimeStore {
   }
   /** Cross-parent business-operation fence, taken BEFORE an external OFFER.
    * Naming a different parent/task/producer does not make a write new. A retry
-   * within the same task needs all prior attempts to have failed with explicit
-   * no-effect evidence. Cross-parent reuse is deliberately reconciliation-only. */
-  claimOperation(action: InternalAction): void {
+   * within the same revision needs failed/no-effect facts; a newly admitted plan
+   * may recompute completed/no-effect facts. Cross-parent reuse remains blocked. */
+  claimOperation(action: InternalAction): void { this.operationClaim(action,true); }
+  /** Detect existing conflicts before capacity wait, without reserving new business work. */
+  checkOperationClaim(action: InternalAction):void { this.operationClaim(action,false); }
+  private operationClaim(action:InternalAction,reserve:boolean):void {
     if (action.kind !== 'offer' || !action.taskId || !action.attempt) throw new Error('invalid operation claim');
     const taskId=action.taskId,attempt=action.attempt;
     withFileLockSync(this.path(action.parentTaskId),()=>{
     const document = this.read(action.parentTaskId);
     const execution = document && own(document.executions, executionKey(taskId, action.planRevision, attempt));
     if (!document || !execution || !this.pendingActions(action.parentTaskId).some(a => a.id === action.id)) throw new Error('stale operation claim');
-    const directory = join(this.directory, 'operations'); mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const directory = join(this.directory, 'operations');
+    if(!reserve&&!existsSync(directory))return;
+    if(reserve)mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, `${digest(execution.operationId)}.json`);
     const binding = { parentTaskId: action.parentTaskId, taskId, revision: action.planRevision, attempt, producerId: execution.producerId };
     withFileLockSync(path, () => {
@@ -321,6 +327,7 @@ export class InternalTaskRuntimeStore {
           }
         }
       }
+      if(!reserve)return;
       atomicWriteFileSync(path, `${JSON.stringify({ format: 1, operationId: execution.operationId, claims: [...claims, binding] })}\n`,
         { durable: true, mode: 0o600, followTargetSymlink: false });
     });
@@ -380,7 +387,14 @@ export class InternalTaskRuntimeStore {
   }
   acceptReport(envelope: InternalTaskEnvelope, fingerprint: string, options:ReportAttribution={}): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
     if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.receiverAppId || !/^[a-f0-9]{64}$/.test(fingerprint)) return 'rejected';
-    if (!['ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'BLOCKED', 'RESUMED', 'USAGE'].includes(envelope.kind)) return 'deferred';
+    if (!['ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'BLOCKED', 'RESUMED', 'USAGE', 'STOPPED'].includes(envelope.kind)) return 'deferred';
+    if(envelope.kind==='STOPPED'){
+      const p=envelope.payload;
+      if(options.originalEventKey||Object.keys(p).length!==3||Object.keys(p).some(k=>!['reason','workerGeneration','turnId'].includes(k))
+        ||!['native_terminal','native_close','never_started'].includes(p.reason as string)
+        ||(p.reason==='never_started' ? p.workerGeneration!==null||p.turnId!==null
+          : !Number.isSafeInteger(p.workerGeneration)||Number(p.workerGeneration)<1||!isInternalTaskId(p.turnId)))return 'rejected';
+    }
     if(envelope.kind==='USAGE'&&!validInternalHostUsageSummary(envelope.payload))return 'rejected';
     if (envelope.kind === 'BLOCKED' || envelope.kind === 'RESUMED') {
       const p = envelope.payload;
@@ -448,6 +462,11 @@ export class InternalTaskRuntimeStore {
       const eventKey = internalTaskEventKey(envelope), seen = own(document.inbound, eventKey);
       if (seen === fingerprint) return 'duplicate';
       if (seen && !result) return 'rejected';
+      if(envelope.kind==='STOPPED'){
+        if(execution.route.chatId!==envelope.executionChatId||execution.route.rootId!==envelope.executionRootId)return 'rejected';
+        execution.stoppedAt??=Date.now();document.inbound[eventKey]=fingerprint;
+        (document.eventExecutions??=Object.create(null))[eventKey]=key;document.readyEpoch++;changed=true;this.write(document);return 'processed' as const;
+      }
       if(envelope.kind==='USAGE'){
         const summary=envelope.payload as unknown as InternalHostUsageSummary;
         if(execution.usage && (execution.usage.sessionId!==summary.sessionId || execution.usage.hostId!==summary.hostId))return 'rejected';

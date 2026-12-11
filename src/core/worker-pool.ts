@@ -18376,7 +18376,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
+  opts?: { onExecutionStopped?: () => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -18446,6 +18446,7 @@ async function closeSessionBody(
   const hadWorkerReference = !!ds?.worker;
   const hadLiveWorker = !!ds?.worker && !ds.worker.killed;
   const closingWorker = ds?.worker ?? undefined;
+  const internalClosePidSnapshot = opts?.onExecutionStopped ? closingWorker?.pid ?? stored?.pid : undefined;
   const closeWorkerGeneration = ds ? closeFenceGeneration(ds) : undefined;
   const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
   const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
@@ -18819,6 +18820,23 @@ async function closeSessionBody(
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;
+    // Internal delegation needs the SAME backend readback even when ordinary
+    // per-user execution capacity is not configured. Neither a closed row nor
+    // the supervisor exit alone proves the native execution stopped.
+    if (opts?.onExecutionStopped && workerExitProven && isOwnedClose && !prepared.residual
+        && !mojoCloseResidualForRow(sessionStore.getOwnedSession(sessionId))
+        && !findActiveBySessionId(sessionId)) {
+      const target = persistentBackendTargetForSession(ds ?? {session:closedSnapshot,larkAppId:capacityAppId} as DaemonSession);
+      const backingAbsent = !target || (target.backendType === 'tmux'
+        ? TmuxBackend.probeSessionForTeardown(target.sessionName,target.socketName)
+        : probePersistentBackendTarget(target)) === 'missing';
+      const workers = [...retiringWorkersForSession(sessionId),...(closingWorker?[closingWorker]:[])];
+      const pid = closeCapacity?.pid ?? internalClosePidSnapshot;
+      const row = sessionStore.getOwnedSession(sessionId);
+      const executorIdentified = !!closingWorker || !!pid || !!target || !!prepared.taskId;
+      if (executorIdentified && backingAbsent && workers.every(w=>w.exitCode!=null||w.signalCode!=null)
+          && (!pid || !defaultPidLiveness(pid)) && row?.status==='closed') opts.onExecutionStopped();
+    }
     if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
       const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
       // Worker exit is not backend absence: tmux/adopt/remote work can outlive it.
@@ -18864,7 +18882,7 @@ async function closeSessionBody(
     }
   };
 
-  if (closedSnapshot?.executionCapacity && !hadLiveWorker) {
+  if ((closedSnapshot?.executionCapacity || opts?.onExecutionStopped) && !hadLiveWorker) {
     cancelWaitingExecutionCapacity(capacityAppId, sessionId);
     // `.killed` only records a sent signal, and a cleared pointer may have a
     // retirement still in flight. Neither is proof that execution has ended.

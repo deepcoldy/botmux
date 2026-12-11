@@ -3,11 +3,13 @@ import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';import {tm
 import {InternalTaskWorkerInbox} from '../src/services/internal-task-transport.js';
 import {internalTaskFingerprint,type InternalTaskEnvelope} from '../src/services/internal-task-protocol.js';
 import {openDatabaseSyncOrThrow} from '../src/services/sqlite-compat.js';
+import {InternalAgentRegistry} from '../src/services/internal-agent-registry.js';
+import {InternalTaskCapacity} from '../src/services/internal-task-capacity.js';
 import {InternalTaskOutbox} from '../src/services/internal-task-outbox.js';
 import {InternalParentWaitStore} from '../src/core/internal-parent-wait.js';
 const dirs:string[]=[];const stops:Array<()=>void>=[];afterEach(()=>{stops.splice(0).forEach(f=>f());vi.useRealTimers();dirs.splice(0).forEach(d=>rmSync(d,{recursive:true,force:true}));});
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
-function fixture(){const dir=mkdtempSync(join(tmpdir(),'internal-perf-attack-'));dirs.push(dir);const inbox=new InternalTaskWorkerInbox(dir,'worker');
+function fixture(capacity=1){const dir=mkdtempSync(join(tmpdir(),'internal-perf-attack-'));dirs.push(dir);const inbox=new InternalTaskWorkerInbox(dir,'worker',{capacity});
  const offer:InternalTaskEnvelope={version:1,eventId:'offer',kind:'OFFER',sourceAppId:'main',targetAppId:'worker',parentTaskId:'p',taskId:'t',planRevision:1,attempt:1,seq:1,executionChatId:'c',executionRootId:'r',payload:{identityMode:'independent_remote'}};
  inbox.acceptControl(offer,internalTaskFingerprint(offer));const claim=inbox.claimOffers()[0];
  const db=()=>openDatabaseSyncOrThrow(join(dir,'internal-task-transport-v1',`${hash('worker')}.sqlite`));return{dir,inbox,offer,claim,db};}
@@ -45,7 +47,8 @@ describe('independent active-index transaction attacks',()=>{
   const runtime={onReady:(fn:any)=>{notify=fn;return()=>{};},listReadyParents:vi.fn(()=>[{parentTaskId:'p'}]),nextMaintenanceAt:()=>actions.length?Date.now():undefined,
    expireExecutions:()=>{},pendingActions:()=>[...actions],markActionDelivered:(_p:string,id:string)=>{actions.splice(actions.findIndex(a=>a.id===id),1);delivered.push(id);}};
   const wake=vi.fn().mockImplementationOnce(()=>new Promise<void>(r=>release=r)).mockResolvedValue(undefined);
-  const driver=new InternalTaskOutbox({appId:'main',runtime:runtime as any,control:{} as any,transport:{} as any,prepareOffer:async()=>({}),wake});stops.push(()=>driver.stop());driver.start();await vi.advanceTimersByTimeAsync(1);
+  const control={registry:new InternalAgentRegistry([],{hostId:'host',isLocalApp:()=>false}),capacity:new InternalTaskCapacity(fixture().dir,'host')};
+  const driver=new InternalTaskOutbox({appId:'main',runtime:runtime as any,control:control as any,transport:{} as any,prepareOffer:async()=>({}),wake});stops.push(()=>driver.stop());driver.start();await vi.advanceTimersByTimeAsync(1);
   actions.push({id:'b',kind:'wake_review',parentTaskId:'p',planRevision:1});notify('p');release();await vi.advanceTimersByTimeAsync(2);
   expect(delivered).toEqual(['a','b']);expect(runtime.listReadyParents).toHaveBeenCalledTimes(1);
  });
@@ -61,7 +64,7 @@ describe('independent active-index transaction attacks',()=>{
 });
 
 it('a corrupt durable control/report row cannot starve a separate healthy offer or pending ACK',()=>{
- const f=fixture();const db=f.db();try{
+ const f=fixture(2);const db=f.db();try{
   db.prepare("INSERT INTO controls(id,source_app,chat_id,root_id,envelope,status) VALUES(?,?,?,?,?,?)").run('corrupt','main','c','r','{broken','offered');
   db.prepare('INSERT INTO worker_reports(id,envelope) VALUES(?,?)').run('corrupt-report','{broken');
  }finally{db.close();}
