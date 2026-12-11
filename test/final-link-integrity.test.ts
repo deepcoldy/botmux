@@ -81,6 +81,23 @@ describe('registered-source final link integrity', () => {
       .toThrowError(expect.objectContaining({ code: 'link_ref_final_url_mismatch' }));
   });
 
+  it.each([4_000, 4_001])('detects a tampered last URL among %s adjacent links past the guard threshold', (n) => {
+    // A raw '[' count guard used to fall back at 4001 and merge adjacent links
+    // into one span whose pathname matched no registered endpoint, silently
+    // bypassing the per-URL comparison. Balanced adjacent links must stay
+    // precise so the tampered final URL is compared on its own.
+    const first = 'https://other.test/start';
+    const correct = (i: number) => (i === 0 ? first : `https://example.test/p${i}`);
+    const registered = Array.from({ length: n }, (_, i) => correct(i));
+    const links: string[] = [];
+    for (let i = 0; i < n; i += 1) {
+      const url = i === n - 1 ? `https://example.test/p${i}?tampered=1` : correct(i);
+      links.push(`[l${i}](${url})`);
+    }
+    expect(() => resolve(links.join(''), 'final', registered))
+      .toThrowError(expect.objectContaining({ code: 'link_ref_final_url_mismatch' }));
+  });
+
   it('checks bold links and changed targets inside a Markdown table', () => {
     const text = `| **[问题](${fullUrl})** |\n| --- |`;
     expect(resolve(text, 'final').text).toBe(text);

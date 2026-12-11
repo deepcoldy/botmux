@@ -678,6 +678,15 @@ setInterval(() => {}, 1_000);
     expect(postTurnMessages.filter(m => m.type === 'managed_turn_origin_revoked' && m.turnId === turnId)).toEqual([]);
     expect(postTurnMessages.slice(originIdx + 1).filter(m => m.type === 'screen_update' && m.status === 'idle')).toEqual([]);
 
+    // No transcript launch is pending for this reused agent. Its footer still
+    // holds lifecycle, but the completed narration must reach IM immediately.
+    await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
+    const preview = messages.find(m => m.type === 'absorbed_reply' && m.turnId === turnId)!;
+    expect(preview).toMatchObject({ answer: '已交由审查 subagent，等待反馈。', backgroundProgress: true, progress: true });
+    if (preview.type !== 'absorbed_reply') throw new Error('missing background preview');
+    child.send({ type: 'absorbed_reply_delivered', turnId, replyUuid: preview.replyUuid } satisfies DaemonToWorker);
+    expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
+
     // Now the subagent finishes silently (differential ANSI clear without re-emitting \`? for shortcuts\`).
     writeFileSync(subagentDoneGate, 'done');
     await waitFor(
@@ -689,5 +698,6 @@ setInterval(() => {}, 1_000);
       () => messages.slice(messageStart).some(m => m.type === 'screen_update' && m.status === 'idle' && !m.backgroundTasks),
       logs,
     );
+    expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
   }, 60_000);
 });
