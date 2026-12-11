@@ -123,7 +123,7 @@ export class InternalTaskInboxStore {
         const previous=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(parentTaskId) as {epoch:number}|undefined;
         if(!previous||epoch>previous.epoch){
           db.prepare('INSERT INTO internal_inbox_ready(parent_id,epoch) VALUES (?,?) ON CONFLICT(parent_id) DO UPDATE SET epoch=excluded.epoch').run(parentTaskId,epoch);
-          db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,next_at=?,reason=NULL WHERE parent_id=? AND status IN ('deferred','retryable','suspended')").run(now,parentTaskId);
+          db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=?,reason=NULL WHERE parent_id=? AND status IN ('deferred','retryable','suspended')").run(now,parentTaskId);
         }
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}

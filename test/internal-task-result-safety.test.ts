@@ -22,7 +22,14 @@ describe('review regression: result and write safety',()=>{
   expect(store.acceptReport({...base,payload:{...base.payload,sideEffect:['unknown']}},fp)).toBe('rejected');
   expect(store.pendingActions('parent').some(a=>a.taskId==='next')).toBe(false);
  });
- it.each([[],[''],['  ']])('requires actual completion evidence, not %j',(evidence)=>{
+ it('keeps a dependent pending when a completed dependency reports an unresolved unknown side effect',()=>{
+  const {store}=fixture();
+  const unknown={...base,payload:{outcome:'completed',sideEffect:'unknown',evidence:['ambiguous receipt'],output:null}};
+  expect(store.acceptReport(unknown,fp)).toBe('processed');
+  expect(store.snapshot('parent')?.tasks.next.status).toBe('pending');
+  expect(store.pendingActions('parent').some(a=>a.taskId==='next'&&a.kind==='offer')).toBe(false);
+ });
+ it.each([[[]],[''],['  ']])('requires actual completion evidence, not %j',(evidence)=>{
   const {store}=fixture();
   expect(store.acceptReport({...base,payload:{...base.payload,evidence}},fp)).toBe('rejected');
   expect(store.pendingActions('parent').some(a=>a.taskId==='next')).toBe(false);

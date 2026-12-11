@@ -5830,6 +5830,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       usageProvider,
       cardFooterExtension,
       budget: budget ?? undefined,
+      // 内部任务协议接入块不在解析层改写：daemon 的 validInternalTaskIngressConfig
+      // 是唯一校验缝，非法 enabled 块要保留到那里触发 warn 并 fail-closed，而不是在此静默丢弃。
+      internalTaskIngress: entry.internalTaskIngress as BotConfig['internalTaskIngress'],
     };
     const nativeSubagentRuntimeStatus: NativeSubagentRuntimeConfigState['status'] =
       entryCliId !== 'traex' || (normalizedNativeSubagentRuntime.ok && !normalizedNativeSubagentRuntime.value)

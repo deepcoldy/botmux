@@ -65,4 +65,17 @@ describe('independent operation-ledger adversarial review', () => {
     store.transition({ kind: 'plan', eventId: 'rename-downstream', parentTaskId: 'parent', planRevision: 2, tasks: [{ ...b, taskId: 'renamed-b', producerId: 'other', dependencies: [] }] });
     expect(store.pendingActions('parent').filter(x => x.kind === 'offer')).toEqual([]);
   });
+  it('treats a reserved __proto__ operation id as an own ledger key without losing the record or crashing', () => {
+    const { store, dir } = fixture([{ ...a, operationId: '__proto__' }]);
+    const envelope: InternalTaskEnvelope = { version: 1, eventId: 'proto-1', kind: 'RESULT', taskId: 'a', parentTaskId: 'parent', attempt: 1, planRevision: 1, seq: 1, sourceAppId: 'worker', targetAppId: 'main', executionChatId: 'group', executionRootId: 'root-a', payload: { outcome: 'completed', evidence: ['execution-receipt'], output: 'written', sideEffect: 'confirmed' } };
+    const fp = 'a'.repeat(64);
+    expect(store.acceptReport(envelope, fp)).toBe('processed');
+    const restored = new InternalTaskRuntimeStore(dir, 'main');
+    const facts = restored.executionFacts('parent');
+    expect(facts).toHaveLength(1);
+    expect(facts[0]!.operationId).toBe('__proto__');
+    expect(facts[0]!.facts).toHaveLength(1);
+    // The ledger survives reload and the same fingerprint is recognized as a duplicate.
+    expect(restored.acceptReport(envelope, fp)).toBe('duplicate');
+  });
 });

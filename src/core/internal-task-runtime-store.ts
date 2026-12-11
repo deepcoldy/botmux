@@ -28,6 +28,19 @@ interface RuntimeDocument {
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const executionKey = (taskId: string, revision: number, attempt: number) => JSON.stringify([taskId, revision, attempt]);
 const own = <T>(map: Record<string, T>, key: string): T | undefined => Object.hasOwn(map, key) ? map[key] : undefined;
+// JSON.parse yields ordinary objects, but a planner-supplied stable key may be
+// "__proto__". Assignment onto a plain object invokes the prototype setter and
+// silently drops the ledger row; rebuild the flat record maps as null-prototype
+// so reserved keys stay ordinary own entries.
+function nullProtoRecord<T>(value: unknown): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      (out as Record<string, unknown>)[key] = (value as Record<string, unknown>)[key];
+    }
+  }
+  return out;
+}
 /** Local durable execution facts and operation barriers. operationId is assigned
  * by the trusted planner from a stable business operation, never by a worker or
  * from an attempt/task/bot ID. A new task name cannot grant permission to replay.
@@ -61,6 +74,10 @@ export class InternalTaskRuntimeStore {
       || !Number.isSafeInteger(value.readyEpoch) || !Array.isArray(value.outbox) || !value.inbound || !value.observations || !value.executions || !value.operations) {
       throw new Error('unsupported/corrupt internal task runtime; refusing authority reset');
     }
+    value.inbound = nullProtoRecord<string>(value.inbound);
+    value.observations = nullProtoRecord<{ seq: number; kind: string }>(value.observations);
+    value.executions = nullProtoRecord<ExecutionRecord>(value.executions);
+    value.operations = nullProtoRecord<OperationRecord>(value.operations);
     return value;
   }
   private write(document: RuntimeDocument): void {
@@ -99,7 +116,7 @@ export class InternalTaskRuntimeStore {
   }
   transition(event: InternalTaskEvent, expectedVersion?: number): InternalTaskState {
     const state = withFileLockSync(this.path(event.parentTaskId), () => {
-      const document = this.read(event.parentTaskId) ?? { format: 2 as const, readyEpoch: 0, state: createInternalTaskState(event.parentTaskId), outbox: [], inbound: {}, observations: {}, executions: {}, operations: {} };
+      const document = this.read(event.parentTaskId) ?? { format: 2 as const, readyEpoch: 0, state: createInternalTaskState(event.parentTaskId), outbox: [], inbound: Object.create(null), observations: Object.create(null), executions: Object.create(null), operations: Object.create(null) };
       if (expectedVersion !== undefined && document.state.version !== expectedVersion) throw new Error('internal task version conflict');
       const version = document.state.version;
       this.apply(document, event);

@@ -143,4 +143,27 @@ describe('independent consumer crash and cancellation attacks', () => {
     expect(inbox.conflicts(original)[0].status).toBe('quarantined');
     expect(accept).toHaveBeenCalledTimes(3);
   });
+  it('clears the sticky reconcile-only flag when a durable ready epoch revives a suspended row', async () => {
+    const { dir, inbox, runtime } = fixture();
+    inbox.accept(report(), 'a'.repeat(64));
+    const base = Date.now();
+    // Last mutating claim at the attempt ceiling; its settlement is lost (process death).
+    const lost = inbox.claimDue(base, 1, 1, 100)[0]!;
+    expect(lost.reconcileOnly).toBeFalsy();
+    // Recovery after the lease expires enters read-only reconciliation and proves no commit.
+    const reconcile = inbox.claimDue(base + 1000, 1, 1, 100)[0]!;
+    expect(reconcile.reconcileOnly).toBe(true);
+    inbox.settle(reconcile, 'suspended', 0, 'execution_not_recorded');
+    expect(inbox.receipt(report())).toMatchObject({ status: 'suspended' });
+    // The missing route is finally bound, advancing the durable ready epoch; the
+    // startup/epoch sync revives the row at the current fake clock.
+    route(runtime);
+    inbox.ready('parent', runtime.readyEpoch('parent'));
+    // A new epoch must allow the row back into the mutating path, not stay read-only forever.
+    const consumer = run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: new InternalTaskRuntimeStore(dir, 'main') }), maxAttempts: 8 });
+    await vi.advanceTimersByTimeAsync(1);
+    consumer.stop();
+    expect(inbox.receipt(report())?.status).toBe('processed');
+    expect(new InternalTaskRuntimeStore(dir, 'main').executionFacts('parent')[0].facts).toHaveLength(1);
+  });
 });
