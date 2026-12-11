@@ -1,3 +1,4 @@
+import { extractInternalTaskProtocolText, isUnsupportedInternalTaskWire, type InternalTaskIngressHandler } from '../../services/internal-task-protocol.js';
 import { agentCommand } from './mention-entry-agent.js';
 import { ProtectedResultReadError, redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
@@ -6168,6 +6169,9 @@ export interface RootlessTopicRoute {
 }
 
 export interface EventHandlers {
+  /** Program-only reserved protocol ingress, before ordinary routing and loop budgets. */
+  internalTaskIngressChatId?: string;
+  handleInternalTaskMessage?: InternalTaskIngressHandler;
   /** Exact host-installed capture. Must synchronously persist before returning
    * true; thrown persistence errors must not fall through to ordinary routing. */
   captureHumanInput?: (data: any) => boolean;
@@ -7881,6 +7885,26 @@ export function createLarkEventDispatcherRuntime(
     return true;
   };
 
+  function internalTaskIngress(data: any): ReturnType<InternalTaskIngressHandler> | undefined {
+    if (!handlers.handleInternalTaskMessage) return undefined;
+    const message = data?.message;
+    if (!handlers.internalTaskIngressChatId || message?.chat_id !== handlers.internalTaskIngressChatId
+      || !['app', 'bot'].includes(data?.sender?.sender_type)) return undefined;
+    if (isUnsupportedInternalTaskWire(message)) {
+      logger.warn('[internal-task] unsupported protocol wire quarantined');
+      return Promise.resolve({ kind: 'consumed' as const });
+    }
+    const text = extractInternalTaskProtocolText(message);
+    if (text === undefined) return undefined;
+    const sender = data?.sender;
+    return handlers.handleInternalTaskMessage({
+      text, receiverAppId: larkAppId, messageId: message.message_id,
+      chatId: message.chat_id, rootId: message.root_id || message.message_id,
+      sender: { type: sender?.sender_type, appId: sender?.sender_id?.app_id,
+        openId: sender?.sender_id?.open_id, unionId: sender?.sender_id?.union_id },
+    });
+  }
+
   async function processMessageEvent(
     data: any,
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
@@ -7896,6 +7920,15 @@ export function createLarkEventDispatcherRuntime(
       let message = data.message;
       const sender = data.sender;
       if (!message) return;
+      const internal = internalTaskIngress(data);
+      if (internal) {
+        const result = await internal;
+        if (result.kind === 'retry') {
+          if (primary) return result;
+          throw new Error(`internal task ingress retry: ${result.reason}`);
+        }
+        return primary ? { kind: 'ignored', reason: 'internal task protocol consumed' } : undefined;
+      }
 
       // Close the open_id startup race: probeBotOpenId is fire-and-forget at
       // startup, so an @ arriving in that window would hit isBotMentioned with
@@ -10809,6 +10842,14 @@ export function createLarkEventDispatcherRuntime(
       // redacted event in Inbox. The claimed consumer performs capture below,
       // so a crash before ACK cannot lose accepted input and a crash after ACK
       // cannot bypass the provider-neutral retry/fencing path.
+      // Non-primary protocol acceptance must finish before SDK ACK and before
+      // generic seen-message claiming. The internal inbox owns event deduplication.
+      if (!runtimeOptions.enqueuePrimary) {
+        const internal = internalTaskIngress(data);
+        if (internal) return internal.then(result => {
+          if (result.kind === 'retry') throw new Error(`internal task ingress retry: ${result.reason}`);
+        });
+      }
       const privateIngressKind = privateOncallIngressKind(larkAppId, data);
       const privateIngress = privateIngressKind !== undefined;
       if (!privateReceiptSettled && !runtimeOptions.enqueuePrimary
@@ -11412,6 +11453,11 @@ export function createLarkEventDispatcherRuntime(
             if (threadPositionCache.observeMessage(larkAppId, rawMessage?.thread_id, rawMessage?.message_id ?? message.messageId)) {
               threadPositionCache.markDirty(larkAppId, rawMessage?.thread_id);
             }
+          }
+          if (message.eventType === 'lark.im.message.receive_v1') {
+            const internal = internalTaskIngress(message.data);
+            if (internal) return internal.then(result => result.kind === 'retry' ? result
+              : { kind: 'ignored' as const, reason: 'internal task protocol persisted' });
           }
           if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {

@@ -2010,6 +2010,8 @@ export interface WorkerPoolCallbacks {
   /** Host memory diagnostics go to the bot owner, independently of turn replies. */
   onMemoryAdmissionBlocked?: (ds: DaemonSession, decision: WorkerAdmissionDecision) => void;
   onTurnResult?: (result: Readonly<TurnResult>) => void | Promise<void>;
+  /** Rearm exact-run accounting when a protected final receipt arrives late. */
+  onProtectedResultDeliverySettled?: (ds: DaemonSession, turnId: string) => void;
   /** A Remote Runner's accepted turn needs the requesting actor's external
    * authorization. The daemon owns card delivery and the durable continuation. */
   onExternalAuthorizationRequested?: (ds: DaemonSession, turnId: string) => void | Promise<void>;
@@ -29543,7 +29545,11 @@ function setupWorkerHandlers(
   };
   /** Auxiliary worker UI is never an authorized output channel for a dedicated
    * VC receiver. Dashboard/audit state is still updated before these guards. */
-  const managedAuxUiSuppressed = (turnId?: string, dispatchAttempt?: number): boolean => {
+  const managedAuxUiSuppressed = (
+    turnId?: string,
+    dispatchAttempt?: number,
+    opts?: { allowExplicitScheduledFinal?: boolean },
+  ): boolean => {
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
     if (isSilentMessageListenerSession(ds.session)) return true;
     // No-transport session (apiOnly bot or HTTP virtual chat): there is no real
@@ -29554,7 +29560,11 @@ function setupWorkerHandlers(
     // → updateMessage would still dial Feishu). Dashboard/web-terminal state is
     // still updated before these guards, so the terminal view is unaffected.
     if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
-    if (isSilentScheduledTurn(ds, turnId)) return true;
+    // An explicit protected final is the receipt-only equivalent of `botmux
+    // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
+    // it; an unmaterialized deferred topic must never degrade to a top-level post.
+    if (isSilentScheduledTurn(ds, turnId)
+      && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
     // normal post/patch path like any group session (that was the "看不到流式
@@ -29766,32 +29776,39 @@ function setupWorkerHandlers(
    * folded or steered follow-up while another turn still holds capture, and
    * activate host-turn starting-card health when no live working frame has
    * proved the capture pipeline alive yet. Never clears `stalled` and never
-   * disarms a cold capture watchdog. */
+   * disarms a cold capture watchdog. Returns:
+   * - `'patched'`: visibly starting card was patched out of `starting`;
+   * - `'not_starting'`: acceptance recorded and card repaint is not suppressed,
+   *   but the card was already past `starting`;
+   * - `'suppressed'`: not applicable or card updates are suppressed (aux UI,
+   *   recovery card, or `stalled`). */
   const reconcileFoldedOrSteeredStartingCard = (
     turnId: string,
     dispatchAttempt: number | undefined,
     opts: { requireNotCapturing: boolean },
-  ): void => {
+  ): 'patched' | 'not_starting' | 'suppressed' => {
     const notCapturing = unifiedReplyTurnNotCapturing(ds, turnId);
-    if (opts.requireNotCapturing && !notCapturing) return;
+    if (opts.requireNotCapturing && !notCapturing) return 'suppressed';
     // Native acceptance is evidence for its explicit attempt. Advance only the
     // current turn (never a late predecessor) before testing terminal identity:
     // a strictly newer attempt is live retry evidence, while acceptance from the
     // just-terminalized attempt must not recreate the history cleared by close.
     if (turnId === ds.currentTurnId) noteTurnDispatchAttempt(ds, turnId, dispatchAttempt);
-    if (startingCardTurnTerminalCurrent(ds, turnId)) return;
+    if (startingCardTurnTerminalCurrent(ds, turnId)) return 'suppressed';
     noteStartingCardNativeAcceptance(ds, turnId, dispatchAttempt);
     if (managedAuxUiSuppressed(turnId, dispatchAttempt)
       || ds.suppressRecoveryCard
-      || startingCardHealthStalledStatus(ds, turnId)) return;
+      || startingCardHealthStalledStatus(ds, turnId)) return 'suppressed';
+    let patched = false;
     if (ds.currentTurnId === turnId
       && liveCardIsVisiblyStarting(ds)) {
-      reconcilePostedStartingCard(ds, turnId, -1, ds.usageLimit ? 'limited' : 'working');
+      patched = reconcilePostedStartingCard(ds, turnId, -1, ds.usageLimit ? 'limited' : 'working') !== undefined;
       syncUsageRefreshTimer(ds);
     }
     if (notCapturing && !workerHasProvenLiveWorking(ds)) {
       activateFoldedStartingCardHealth(ds, turnId, currentCaptureIdentity(ds, workerGeneration)?.turnId);
     }
+    return patched ? 'patched' : 'not_starting';
   };
   /** Shared owner notice + backup-bot handoff for screen and terminal quota
    * episodes. The caller supplies terminal ownership when no limited screen
@@ -32181,24 +32198,26 @@ function setupWorkerHandlers(
               .catch(() => { /* correction is best-effort */ });
           }
         }
-        reconcileFoldedOrSteeredStartingCard(msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true });
-        // The consumption fact refreshes the waiting projection (Dashboard /
-        // waiting-aware renders). Do NOT run the full streaming-card repaint
-        // here: it rebuilds the card with the host's lastScreenStatus (often
-        // still 'idle' before the host's first working frame) and schedules a
-        // status patch that overrides the 'working' reconcile above, regressing
-        // the folded/steered follow-up card to idle (post-terminal-status-settle
-        // guards). The reconcile patch and subsequent screen edges own card
-        // status; the waiting patch carries the queue-state change.
-        // The consumption fact refreshes the waiting projection (Dashboard /
-        // waiting-aware renders). Do NOT run the full streaming-card repaint
-        // here: it rebuilds the card with the host's lastScreenStatus (often
-        // still 'idle' before the host's first working frame) and schedules a
-        // status patch that overrides the 'working' reconcile above, regressing
-        // the folded/steered follow-up card to idle (post-terminal-status-settle
-        // guards). The reconcile patch and subsequent screen edges own card
-        // status; the waiting patch carries the queue-state change.
-        publishWaitingPatch(ds);
+        const prevWaiting = sessionWaiting(ds);
+        const reconcileOutcome = reconcileFoldedOrSteeredStartingCard(
+          msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true },
+        );
+        // Only trigger the full streaming-card repaint when native acceptance
+        // actually cleared a live `previous_turn` wait while the host is
+        // already `working` and the card was not already patched or suppressed
+        // (e.g. `stalled`). Otherwise stay on the Dashboard-only waiting patch:
+        // when the host's `lastScreenStatus` is still `'idle'` before its first
+        // working frame, a full repaint would rebuild the card with stale
+        // `'idle'` and regress the `'working'` reconcile above
+        // (post-terminal-status-settle guards).
+        if (reconcileOutcome === 'not_starting'
+          && prevWaiting?.reason === 'previous_turn'
+          && ds.lastScreenStatus === 'working'
+          && sessionWaiting(ds)?.reason !== 'previous_turn') {
+          publishWaitingStateChange(ds);
+        } else {
+          publishWaitingPatch(ds);
+        }
         try {
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
@@ -37289,12 +37308,15 @@ function setupWorkerHandlers(
           error,
           });
         };
+        const deliverySuppressed = () => managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt, {
+          allowExplicitScheduledFinal: msg.readPolicy === 'receipt-only' && msg.responseKind === 'final',
+        });
         if (!ownsWorkerSession() || msg.sessionId !== ds.session.sessionId) {
           logger.warn(`[${t}] Rejected plugin result delivery from stale worker`);
           reject('stale_worker');
           break;
         }
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+        if (deliverySuppressed()) {
           reject('delivery_suppressed_for_turn');
           break;
         }
@@ -37352,7 +37374,7 @@ function setupWorkerHandlers(
             if (manifest.readPolicy !== 'receipt-only') throw new Error('protected_result_artifact_policy_mismatch');
             const assertAuthority = async () => {
               if (ds.session.protectedResults !== true || !ownsWorkerSession() || msg.sessionId !== ds.session.sessionId
-                || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+                || deliverySuppressed()
                 || currentGatewayCallerOpenId(ds, msg.turnId) !== msg.callerOpenId) {
                 throw new Error('protected_result_stale_authority');
               }
@@ -37392,6 +37414,12 @@ function setupWorkerHandlers(
               }),
             });
             const { messageIds } = delivery;
+            if (msg.responseKind === 'final' && parseScheduledTurnId(msg.turnId)) {
+              try { callbacks?.onProtectedResultDeliverySettled?.(ds, msg.turnId); }
+              catch (error) {
+                logger.warn(`[${t}] Could not rearm scheduled protected delivery reconciliation: ${String(error)}`);
+              }
+            }
             observeDelivery('delivered', messageIds, undefined, delivery.messages);
             reply({ type: 'plugin_result_delivery_result', requestId: msg.requestId, ok: true, messageIds });
             break;

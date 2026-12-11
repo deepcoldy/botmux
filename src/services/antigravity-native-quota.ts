@@ -9,12 +9,17 @@ const USER_INPUT_CALL_MARKER = 'HandleUserInput called with text: ';
 const EXECUTOR_ERROR_MARKER = 'agent executor error:';
 const TRANSPORT_EXHAUSTED_MARKER = 'transport error (ResourceExhausted, HTTP 429)';
 const RESOURCE_EXHAUSTED_CODE_MARKER = 'RESOURCE_EXHAUSTED (code 429)';
-const QUOTA_TEXT_MARKER = 'Individual quota reached.';
+// Match Antigravity's native quota exhaustion messages (e.g. `Individual quota
+// reached.` and `Third-party quota reached.`) while rejecting generic 429
+// transport errors such as `Resource has been exhausted (e.g. check quota).`.
+const QUOTA_TEXT_RE = /\b(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?quota[ \t]+(?:reached|exceeded)\./i;
 const GLOG_TIMESTAMP_RE = /^([A-Z](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d+))/;
 
 export interface AntigravityNativeQuotaRefusal {
   readonly nativeEpisodeKey: `log:${string}`;
-  /** Substring starting at `Individual quota reached.` for reset-duration parsing. */
+  /** Substring starting at the matched quota exhaustion sentence (e.g.
+   *  `Individual quota reached.` or `Third-party quota reached.`) for
+   *  reset-duration parsing. */
   readonly text: string;
   /** Monotonic `HandleUserInput` sequence number observed before this refusal. */
   readonly inputSequence: number;
@@ -81,15 +86,21 @@ function parseNativeQuotaRefusal(
   inputSequence: number,
   nowMs = Date.now(),
 ): AntigravityNativeQuotaRefusal | undefined {
+  const transportIdx = line.indexOf(TRANSPORT_EXHAUSTED_MARKER);
   if (
     !line.includes(EXECUTOR_ERROR_MARKER)
-    || !line.includes(TRANSPORT_EXHAUSTED_MARKER)
+    || transportIdx < 0
     || !line.includes(RESOURCE_EXHAUSTED_CODE_MARKER)
   ) {
     return undefined;
   }
-  const quotaIdx = line.indexOf(QUOTA_TEXT_MARKER);
-  if (quotaIdx < 0) return undefined;
+  // Match anywhere on the line, independent of the wrapping order of the
+  // transport/RESOURCE_EXHAUSTED fragments: agy's error chain may place the
+  // quota sentence before or after the `transport error ...` prefix. The three
+  // structural guards above already confine this to a genuine executor 429.
+  const quotaMatch = QUOTA_TEXT_RE.exec(line);
+  if (!quotaMatch) return undefined;
+  const quotaIdx = quotaMatch.index;
   const tsMatch = GLOG_TIMESTAMP_RE.exec(line);
   if (!tsMatch) return undefined;
   const refusalAtMs = parseGlogTimestampMs(tsMatch, nowMs);

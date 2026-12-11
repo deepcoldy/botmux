@@ -1,3 +1,7 @@
+import { InternalTaskConsumer } from './services/internal-task-consumer.js';
+import { InternalTaskRuntimeStore } from './core/internal-task-runtime-store.js';
+import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskIngressConfig } from './services/internal-task-protocol.js';
+import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
@@ -183,10 +187,10 @@ import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js'
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
 import { createBotmuxUpdateNotifier, buildBotmuxUpdateNoticeCard } from './core/botmux-update-notify.js';
 import {
-  selectCodexRuntimeUpdateTargets,
   startCliRuntimeUpdateMonitor,
   stopCliRuntimeUpdateMonitor,
 } from './core/cli-runtime-update.js';
+import { resolveDashboardRuntimeUpdateTargets } from './dashboard/cli-executable-resolver.js';
 import { sendRestartReportIfPending } from './core/restart-report.js';
 import { botmuxVersion } from './utils/install-info.js';
 import { runtimeBuildIdentity } from './utils/runtime-build-id.js';
@@ -4459,6 +4463,13 @@ async function promoteMaterializedTaskPositionSession(
   );
 }
 
+function onProtectedResultDeliverySettled(ds: DaemonSession, turnId: string): void {
+  if (!parseScheduledTurnId(turnId)) return;
+  // The receipt store is already durable. Reuse the normal exact-turn accounting
+  // path so current-run/superseded checks and execution-log repair stay atomic.
+  settleScheduledDeliveryLater({ ds, session: ds.session, turnId }, 0, {});
+}
+
 /** Account a scheduled turn's send on its task row and execution log, then hand
  *  the outcome to `settled`. Re-arms while a sender is still delivering the turn
  *  and while the execution-log row is not writable yet. */
@@ -4486,9 +4497,11 @@ function settleScheduledDeliveryLater(
           && Date.now() - wait.inFlightSince >= SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
       }, {
         recordFailure: (taskId, runId, error, code) => scheduler.recordDeliveryFailure(taskId, runId, error, larkAppId, code, chatId),
-        recordDelivered: (taskId, runId) => scheduler.recordDeliverySuccess(taskId, runId, larkAppId, chatId),
+        recordDelivered: (taskId, runId, targetChatId) =>
+          scheduler.recordDeliverySuccess(taskId, runId, larkAppId, targetChatId ?? chatId),
         markRunLogFailed: (taskId, runId, failure) => markScheduleRunLogFailed(taskId, runId, { ...failure, chatId }, larkAppId),
-        markRunLogDelivered: (taskId, runId) => markScheduleRunLogDelivered(taskId, runId, chatId, larkAppId),
+        markRunLogDelivered: (taskId, runId, targetChatId) =>
+          markScheduleRunLogDelivered(taskId, runId, targetChatId ?? chatId, larkAppId),
       });
     } catch (error) {
       logger.warn(`[scheduler] Delivery settlement failed for ${sessionId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
@@ -6569,6 +6582,7 @@ export const __testOnly_sessionReply = sessionReply;
 export const __testOnly_activeSessions = activeSessions;
 export const __testOnly_promoteMaterializedTaskPositionSession = promoteMaterializedTaskPositionSession;
 export const __testOnly_scheduleDeferredScheduleSettlement = scheduleDeferredScheduleSettlement;
+export const __testOnly_onProtectedResultDeliverySettled = onProtectedResultDeliverySettled;
 export const __testOnly_reconcileScheduledDeliveriesAfterRestart = reconcileScheduledDeliveriesAfterRestart;
 export const __testOnly_scheduleRestoredStreamingCardPinRecovery = scheduleRestoredStreamingCardPinRecovery;
 export const __testOnly_restoreSessionsAndScheduleStartupRecovery = restoreSessionsAndScheduleStartupRecovery;
@@ -7534,14 +7548,9 @@ function refreshCliVersion(botCfg: Pick<BotConfig, 'cliId' | 'cliRuntime' | 'cli
   }
 }
 
-/** Host Codex binaries configured across every bot process. The probe is
- * read-only even for wrapper launchers; its notification names the exact path
- * so the owner remains in control of any update. Codex App shares this binary. */
-function configuredCodexUpdateTargets() {
-  return selectCodexRuntimeUpdateTargets(
-    loadBotConfigs(),
-    (cliPathOverride) => createCliAdapterSync('codex', cliPathOverride).resolvedBin,
-  );
+/** Host installations configured across the fleet. Codex App shares Codex's launcher. */
+function configuredCliUpdateTargets() {
+  return resolveDashboardRuntimeUpdateTargets(loadBotConfigs());
 }
 
 // ─── Helpers (local to daemon) ───────────────────────────────────────────────
@@ -39919,6 +39928,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onMemoryAdmissionBlocked: (ds, decision) =>
       memoryAdmissionOwnerAlerts.report(ds.larkAppId, ds.session.sessionId, decision),
+    onProtectedResultDeliverySettled,
     sessionReply,
     onZeroPromptFinal: reportZeroPromptFinal,
     getSessionWorkingDir,
@@ -41157,6 +41167,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // into the routing registry. Otherwise an inbound same-anchor turn can create
   // a second owner while the old unsettled row exists only on disk.
   const startEventDispatchers: Array<() => void> = [];
+  const stopInternalTaskConsumers: Array<() => void> = [];
 
   // Per-bot initialization
   for (const bot of getAllBots()) {
@@ -41437,7 +41448,65 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     });
     setInputCaptureRuntime(cfg.larkAppId, inputCapture);
     inputCapture.start();
+    const internalTaskIngressConfig = validInternalTaskIngressConfig(cfg.internalTaskIngress)
+      ? cfg.internalTaskIngress : undefined;
+    if (cfg.internalTaskIngress?.enabled && !internalTaskIngressConfig) {
+      logger.warn('[internal-task] invalid ingress configuration; internal transport disabled');
+    }
+    let internalTaskInbox: InternalTaskInboxStore | undefined;
+    let internalTaskRuntime: InternalTaskRuntimeStore | undefined;
+    let internalTaskConsumer: InternalTaskConsumer | undefined;
+    let unsubscribeInternalReady: (() => void) | undefined;
+    const internalTaskResources = () => {
+      internalTaskInbox ??= new InternalTaskInboxStore(config.session.dataDir, cfg.larkAppId);
+      if (!internalTaskRuntime) {
+        internalTaskRuntime = new InternalTaskRuntimeStore(config.session.dataDir, cfg.larkAppId);
+        unsubscribeInternalReady = internalTaskRuntime.onReady(parentTaskId => {
+          const epoch = internalTaskRuntime?.readyEpoch(parentTaskId);
+          if (epoch) internalTaskConsumer?.notifyReady(parentTaskId, epoch);
+        });
+      }
+      return { inbox: internalTaskInbox, runtime: internalTaskRuntime };
+    };
+    if (internalTaskIngressConfig) {
+      // Construction and recovery occur on the background program timer. Failed
+      // storage is retried without waiting for a new IM or blocking bot startup.
+      internalTaskConsumer = new InternalTaskConsumer({
+        getResources: internalTaskResources,
+        onError: () => logger.warn('[internal-task] background reconciliation deferred; durable input retained'),
+      });
+      internalTaskConsumer.start();
+      stopInternalTaskConsumers.push(() => { internalTaskConsumer?.stop(); unsubscribeInternalReady?.(); });
+    }
     const botEventHandlers: EventHandlers = {
+      ...(internalTaskIngressConfig?.enabled ? {
+        internalTaskIngressChatId: internalTaskIngressConfig.fixedChatId,
+        handleInternalTaskMessage: async (input: import('./services/internal-task-protocol.js').InternalTaskProviderInput) => {
+          const admitted = admitInternalTaskMessage(input.text, {
+            verifiedSourceAppId: resolveInternalTaskSource(input, internalTaskIngressConfig),
+            senderType: input.sender.type, receiverAppId: input.receiverAppId,
+            chatId: input.chatId, rootId: input.rootId,
+            fixedChatId: internalTaskIngressConfig.fixedChatId,
+            allowedAppIds: new Set([cfg.larkAppId, ...internalTaskIngressConfig.peers.map(peer => peer.appId)]),
+          });
+          if (admitted.kind === 'accepted') {
+            try {
+              internalTaskInbox ??= new InternalTaskInboxStore(config.session.dataDir, cfg.larkAppId);
+              const outcome = internalTaskInbox.accept(admitted.envelope, admitted.fingerprint);
+              if (outcome === 'conflict') logger.warn('[internal-task] rejected conflicting event replay');
+              // Reliable intake is the ACK boundary. Never consume reports here.
+              internalTaskConsumer?.notifyAccepted();
+            } catch {
+              internalTaskConsumer?.notifyAccepted();
+              return { kind: 'retry' as const, reason: 'internal task storage unavailable' };
+            }
+          } else if (admitted.kind === 'rejected') {
+            logger.warn(`[internal-task] rejected protocol: ${admitted.reason}`);
+          }
+          // Receipt-only stage: no ACK, model turn or user-visible output.
+          return { kind: 'consumed' as const };
+        },
+      } : {}),
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.
@@ -43742,9 +43811,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       primaryLarkAppId: cfg.larkAppId,
       ownerOpenId: () => resolvePrimaryOwnerOpenId(cfg.larkAppId),
       dashboardUrl: () => dashboardUrlForReport().url,
-      targets: configuredCodexUpdateTargets,
+      targets: configuredCliUpdateTargets,
+      cardUpgrade: {
+        isAdmin: openId => isBotAdmin(cfg.larkAppId, openId),
+        isCardGone: error => error instanceof MessageUpdateExpiredError || error instanceof MessageWithdrawnError,
+        updateCard: (messageId, card) => updateMessage(cfg.larkAppId, messageId, card).then(() => undefined),
+      },
       builtinCodexUpdateSource: readBuiltinCodexUpdateSource,
-      sendCard: (openId, card) => sendUserMessage(cfg.larkAppId, openId, card, 'interactive').then(() => undefined),
+      sendCard: (openId, card) => sendUserMessage(cfg.larkAppId, openId, card, 'interactive'),
       log: (m) => logger.info(`[cli-update] ${m}`),
     });
     // tmux below TMUX_RECOMMENDED_MIN → owner DM with one-click upgrade and an
@@ -43927,6 +44001,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     daemonShuttingDown = true;
+    for (const stop of stopInternalTaskConsumers) stop();
     syncPrimaryInboxClaims();
     // Stop the CPU guard before the worker fleet is drained: a tick that
     // started just before shutdown must not park a worker the shutdown path is

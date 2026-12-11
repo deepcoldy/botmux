@@ -374,6 +374,19 @@ claude 的登录 token 存在两个地方，两边不一致是 macOS 上报 `Ple
 - 扫码创建应用时会**自动识别**是国内还是国际版；手动粘贴 AppID / Secret 时会让你选一次。
 - 每个 bot 按自己的版本连对应的域名。同一台机器可以同时跑飞书和 Lark 的 bot，登录凭证互不干扰。
 
+### 飞书里的 CLI 更新提醒可以一键更新吗？
+
+可以。主机器人会检查宿主机上为 Bot 配置的 CLI，并把发现的新版本发给主人的私聊。可识别的安装会显示「一键更新」，更新中、成功和失败都回写到原卡。安装结束后，Botmux 会复查同一启动路径的版本。更新操作不会主动重启 Botmux 或会话。
+
+| CLI | 支持一键更新的宿主机安装 |
+| --- | --- |
+| Codex / Codex App | 官方 `@openai/codex` 的可写 npm 全局安装，包括自定义 npm prefix |
+| Claude Code | 官方 `@anthropic-ai/claude-code` 的可写 npm 全局安装 |
+| Antigravity CLI | 官方脚本默认位置的 `agy`，调用 `agy update` |
+| Cursor CLI | 官方脚本默认位置的 `agent` 或 `cursor-agent`，调用 `update --channel cursor` |
+
+自定义 wrapper、远端运行器、Claude Code 原生安装或系统包管理器安装请继续使用原安装方式。Cursor 发布号的日期相同且构建哈希不同时，Botmux 不推断升级顺序。
+
 ### 能用 ccr、自定义网关或 wrapper 启动 CLI 吗？
 
 能。写一个把参数（`"$@"`）原样传下去的 wrapper 脚本，在 `botmux setup` 编辑机器人时，把 `cliPathOverride` 设成这个脚本的路径。

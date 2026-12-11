@@ -2,7 +2,7 @@ import MarkdownIt from 'markdown-it';
 import { isIP } from 'node:net';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { posix } from 'node:path';
-import { extractHttpUrlSpans } from '../../services/link-ref-extractor.js';
+import { extractHttpUrlSpans, INLINE_LABEL_SCAN_WORK_BUDGET } from '../../services/link-ref-extractor.js';
 import { OutputDeliveryTerminalError } from '../../services/output-delivery-coordinator.js';
 import { FEISHU_IMG_KEY } from './card-markdown-image-references.js';
 
@@ -47,6 +47,11 @@ export class LocalAddressOutboundError extends OutputDeliveryTerminalError {
 const md = new MarkdownIt({ html: false, linkify: false });
 // Detect file links too; the renderer's default protocol filter would hide them.
 md.validateLink = () => true;
+// Reference definitions are collected in the block phase. Skipping the inline
+// phase keeps dense bracket runs from costing a full link-label parse here.
+const mdBlocks = new MarkdownIt({ html: false, linkify: false });
+mdBlocks.validateLink = () => true;
+mdBlocks.core.ruler.enableOnly(['normalize', 'block']);
 const LOCAL_SCHEME = /^(?:file|vscode(?:-insiders)?|vscode-remote|cursor|idea|jetbrains|subl|atom|skill):/i;
 const ROOT_PATH = /^(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volumes|opt|srv|etc|usr|bin|sbin|dev|proc|sys|data\d*|workspace|workspaces)(?:\/|$)|~(?:\/|$)|\$(?:HOME|\{HOME\})(?:\/|$)|%USERPROFILE%(?:[\\/]|$)|[a-z]:[\\/]|\\\\)/i;
 // /dev streams and the kernel's /proc and /sys views name no user file, so shell
@@ -200,20 +205,217 @@ function localLinkLabel(label: string, target: string, ctx: Context): string {
   return label + ctx.unavailableLink;
 }
 
+/** Where parseLinkDestination stops reading from `pos`, or later: an angle
+ * destination ends at '<', a newline or after '>'; a plain one at a space, a
+ * control character or an unmatched ')'. */
+function destinationEnd(input: string, pos: number): number {
+  let end = pos;
+  if (input[pos] === '<') {
+    for (end++; end < input.length && !'<>\n'.includes(input[end]!); end++) if (input[end] === '\\') end++;
+    if (input[end] === '>') end++;
+  } else {
+    for (let depth = 0; end < input.length; end++) {
+      const code = input.charCodeAt(end);
+      if (code <= 0x20 || code === 0x7f) break;
+      if (code === 0x5c) end++;
+      else if (code === 0x28) depth++;
+      else if (code === 0x29 && depth-- === 0) break;
+    }
+  }
+  return Math.min(end, input.length);
+}
+
+/** Single forward scan of the destination opened by the `](` whose `]` is at
+ * `at`. Each candidate is scanned once and candidate ranges are disjoint, so
+ * the tail pass stays linear. It is fail-closed and nesting-aware: a nested
+ * `](<...>)` angle target may contain spaces/newlines, and an angle scan keeps
+ * going past those and past a nested '<' until the next unescaped '>'; with no
+ * closing '>' it consumes to end of input. This covers LF/CRLF splits and
+ * multiple/escaped angle openers without the global last-'>' heuristic.
+ * Returns the destination text (wrapping angle brackets removed) and the index
+ * after the destination plus its optional closing ')'. */
+function scanTailDestination(input: string, at: number): { end: number; target: string } | undefined {
+  let pos = at + 2;
+  while (pos < input.length && /\s/.test(input[pos]!)) pos++;
+  if (pos >= input.length) return undefined;
+  const start = pos;
+  let destEnd = input.length;
+
+  if (input[pos] === '<') {
+    // Fail-closed angle scan: skip escaped '>' and cross spaces, newlines and
+    // nested '<'; stop only at the next unescaped '>'. No '>' -> end of input.
+    let i = pos + 1;
+    while (i < input.length) {
+      if (input[i] === '\\') { i += 2; continue; }
+      if (input[i] === '>') { i++; break; }
+      i++;
+    }
+    destEnd = i;
+  } else {
+    let i = pos;
+    let depth = 0;
+    let angle = 0;
+    while (i < input.length) {
+      const ch = input[i]!;
+      if (angle > 0) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '>') angle--;
+        i++;
+        continue;
+      }
+      const code = input.charCodeAt(i);
+      if (code <= 0x20 || code === 0x7f) { destEnd = i; break; }
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '(') { depth++; i++; continue; }
+      if (ch === ')') {
+        if (depth === 0) { destEnd = i; break; }
+        depth--; i++; continue;
+      }
+      // A nested `](<` opens an angle target whose spaces must not terminate
+      // the outer destination scan.
+      if (ch === '<' && i >= 2 && input[i - 1] === '(' && input[i - 2] === ']') {
+        angle++;
+      }
+      i++;
+    }
+    if (i >= input.length) destEnd = input.length;
+  }
+
+  // An empty destination (`]()` or `]( )`) is left for neutralizeClosers,
+  // which neutralizes the ']' because it is immediately followed by '('.
+  if (destEnd <= start) return undefined;
+
+  const raw = input.slice(start, destEnd);
+  const target = raw.startsWith('<') ? raw.slice(1, raw.endsWith('>') && raw.length > 1 ? -1 : undefined) : raw;
+  let end = destEnd;
+  let after = destEnd;
+  while (after < input.length && /\s/.test(input[after]!)) after++;
+  if (input[after] === ')') end = after + 1;
+  return { end, target };
+}
+
+/** Past the label-scan budget the rest of the text is not read as links.
+ * Every destination after a `](` is replaced: a local one as the label walk
+ * would rewrite it, any other with the unavailable label, so no destination
+ * bytes are left for later text rules to misread. Candidates are scanned once
+ * over disjoint ranges, so the pass is linear even for dense `]((` runs.
+ * neutralizeClosers then keeps the labels left behind from closing. */
+function maskTailDestinations(input: string, from: number, ctx: Context): string {
+  let out = '';
+  let cursor = from;
+  let at = input.indexOf('](', from);
+  while (at >= 0) {
+    const span = scanTailDestination(input, at);
+    if (span) {
+      // A destination holding a link tail spans more than one link; echoed as
+      // a workspace path it would bring the inner destination back.
+      const local = !span.target.includes('](') && localDestination(span.target, ctx);
+      out += input.slice(cursor, at + 1) + (local ? localLinkLabel('', span.target, ctx) : ctx.unavailableLink);
+      cursor = span.end;
+      at = input.indexOf('](', Math.max(span.end, at + 2));
+    } else {
+      at = input.indexOf('](', at + 2);
+    }
+  }
+  return out + input.slice(cursor);
+}
+
+const IPV6_LITERAL = /\[[ \t]*([0-9a-f:.]{2,45})(?:%[\w.-]{1,64})?[ \t]*\](?![([])/iy;
+// Same URL candidates scrubText protects, including protocol-relative ones.
+const URL_TOKEN = /[a-z][a-z0-9+.-]*(?::\/\/[^\s<>"'\x60]*)?|(?<![:/])\/\/(?=[a-z0-9[])[^\s<>"'\x60]*/gi;
+
+/** Replace every unescaped ']' from `from` on with a space so labels cannot
+ * close. A space rather than an escape also keeps escaped link tails out of
+ * the text; the link extractor in scrubText reads those slowly. Two kinds of
+ * pair keep their ']': one inside a bare remote URL, and a bracketed IPv6 host
+ * so URL and endpoint masking in scrubText still see it. Neither is kept when
+ * it is followed by '(' or names a local definition. */
+function neutralizeClosers(text: string, from: number, localDefinitions: Set<string>, ctx: Context): string {
+  const namesLocal = (key: string): boolean => localDefinitions.size > 0 && localDefinitions.has(md.utils.normalizeReference(key));
+  // A remote URL keeps its bytes: a bracket pair inside one, such as a
+  // `filter[status]` query, stays unless it could still form a link. URLs are
+  // read from the whole text so one that starts before `from` keeps its pairs.
+  const kept = new Set<number>();
+  for (const { 0: token, index } of text.matchAll(URL_TOKEN)) {
+    if (index + token.length <= from || (!token.includes('://') && !token.startsWith('//'))) continue;
+    // Each open pair remembers whether an unescaped '[' came inside it; such a
+    // pair cannot be a reference key, so only innermost pairs are normalized.
+    const opens: Array<{ at: number; nested: boolean }> = [];
+    for (let i = index, slashes = 0; i < index + token.length; i++) {
+      const ch = text[i];
+      if (slashes % 2 === 0 && ch === '[') {
+        if (opens.length) opens[opens.length - 1]!.nested = true;
+        opens.push({ at: i, nested: false });
+      } else if (slashes % 2 === 0 && ch === ']' && opens.length) {
+        const open = opens.pop()!;
+        // A pair before '(' would close an inline link; a pair naming a local
+        // definition would close a reference link to it.
+        if (text[i + 1] !== '(' && (open.nested || !namesLocal(text.slice(open.at + 1, i)))) kept.add(i);
+      }
+      slashes = ch === '\\' ? slashes + 1 : 0;
+    }
+  }
+  let out = '';
+  let cursor = from;
+  let slashes = 0;
+  for (let k = from - 1; k >= 0 && text[k] === '\\'; k--) slashes++;
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '[' && slashes % 2 === 0) {
+      IPV6_LITERAL.lastIndex = i;
+      const host = IPV6_LITERAL.exec(text);
+      const end = IPV6_LITERAL.lastIndex;
+      if (host && isIP(host[1]!) === 6
+        && (localServiceUrl(`http://[${host[1]}]`, ctx) || !namesLocal(text.slice(i + 1, end - 1)))) {
+        i = end - 1;
+        slashes = 0;
+        continue;
+      }
+    }
+    if (ch === ']' && slashes % 2 === 0 && !kept.has(i)) {
+      out += text.slice(cursor, i) + ' ';
+      cursor = i + 1;
+    }
+    slashes = ch === '\\' ? slashes + 1 : 0;
+  }
+  return text.slice(0, from) + out + text.slice(cursor);
+}
+
 /** Use MarkdownIt's destination/label helpers so angle brackets, escaped
  * punctuation and nested parentheses follow the renderer's syntax. */
 function scrubLinks(input: string, ctx: Context): string {
   if (!input.includes('[')) return input;
   const env: { references?: Record<string, { href: string }> } = {};
-  md.parse(input, env);
+  mdBlocks.parse(input, env);
   const replacements: Array<{ start: number; end: number; text: string }> = [];
   const localDefinitions = new Set<string>();
   for (const [name, reference] of Object.entries(env.references ?? {})) {
     if (localDestination(reference.href, ctx)) localDefinitions.add(name);
   }
   const state = new md.inline.State(input, md, env, []);
-  for (let start = input.indexOf('['); start >= 0; start = input.indexOf('[', start + 1)) {
+  const lastAngleClose = input.lastIndexOf('>');
+  // parseLinkLabel scans to the closing bracket or the end of the text, so a
+  // dense bracket run makes this walk quadratic. Scan cost is counted against
+  // the #5027 budget (unclosed openers count to the end of the text); past it
+  // the walk stops and the rest is not read as links.
+  let work = 0;
+  // The span of inline links the walk read but left as written, from the
+  // outermost one's start. The walk goes on inside them, so it may stop inside
+  // one of their destinations.
+  let kept: { start: number; end: number } | undefined;
+  let start = input.indexOf('[');
+  for (; start >= 0; start = input.indexOf('[', start + 1)) {
+    if (work > INLINE_LABEL_SCAN_WORK_BUDGET) {
+      // Start the fallback at that link instead, so its destination is
+      // replaced whole rather than cut and partly rewritten.
+      if (kept && start < kept.end) {
+        start = kept.start;
+        while (replacements.length && replacements[replacements.length - 1]!.start >= start) replacements.pop();
+      }
+      break;
+    }
     const labelEnd = md.helpers.parseLinkLabel(state, start, true);
+    work += (labelEnd < 0 ? input.length : labelEnd) - start;
     if (labelEnd < 0) continue;
     const label = input.slice(start + 1, labelEnd);
     let pos = labelEnd + 1;
@@ -223,6 +425,11 @@ function scrubLinks(input: string, ctx: Context): string {
       pos++;
       while (/\s/.test(input[pos] ?? '') && pos < input.length) pos++;
       const destination = md.helpers.parseLinkDestination(input, pos, input.length);
+      // A failed destination is charged up to where destinationEnd stops, at or
+      // past where the parser stopped; an unfinished angle destination is
+      // classified to the end of the text.
+      let scanned = destination.ok || (input[pos] === '<' && lastAngleClose < pos)
+        ? input.length : destinationEnd(input, pos) + 1;
       if (destination.ok) {
         target = destination.str;
         pos = destination.pos;
@@ -232,21 +439,30 @@ function scrubLinks(input: string, ctx: Context): string {
           if (title.ok) {
             pos = title.pos;
             while (pos < input.length && /\s/.test(input[pos]!)) pos++;
+            scanned = pos;
+          } else if (!'"\'('.includes(input[pos]!)) {
+            // Only a missing title marker fails at once; an opened title may
+            // fail late, so it keeps the conservative charge.
+            scanned = pos + 1;
           }
+        } else {
+          scanned = pos;
         }
         if (input[pos] === ')') end = pos + 1;
         // A stream may end halfway through a local destination. Never emit it.
         else if (pos === input.length && localDestination(target, ctx)) end = input.length;
-      } else if (input[pos] === '<' && !input.slice(pos + 1).includes('>')) {
+      } else if (input[pos] === '<' && lastAngleClose < pos) {
         // Angle-bracket destinations can contain spaces. The parser rejects
         // an unfinished one, so consume the complete local tail ourselves.
         const unfinished = input.slice(pos + 1);
         if (localDestination(unfinished, ctx)) { target = unfinished; end = input.length; }
       }
+      work += scanned - labelEnd;
     } else {
       let reference = label;
       if (input[pos] === '[') {
         const close = input.indexOf(']', pos + 1);
+        work += (close < 0 ? input.length : close) - pos;
         if (close < 0) continue;
         reference = input.slice(pos + 1, close) || label;
         pos = close + 1;
@@ -270,10 +486,18 @@ function scrubLinks(input: string, ctx: Context): string {
         end = pos;
       }
     }
-    if (target === undefined || end === undefined || !localDestination(target, ctx)) continue;
     const image = start > 0 && input[start - 1] === '!';
-    // Feishu Markdown accepts uploaded image keys as native media sources.
-    if (image && FEISHU_IMG_KEY.test(decoded(target))) continue;
+    if (target === undefined || end === undefined || !localDestination(target, ctx)
+      // Feishu Markdown accepts uploaded image keys as native media sources.
+      || (image && FEISHU_IMG_KEY.test(decoded(target)))) {
+      // A link that starts inside the kept one may end past it; extend the
+      // span so a later stop inside that link still falls back to the start.
+      if (end !== undefined && input[labelEnd + 1] === '(') {
+        if (kept && start < kept.end) kept.end = Math.max(kept.end, end);
+        else kept = { start, end };
+      }
+      continue;
+    }
     replacements.push({ start: image ? start - 1 : start, end, text: localLinkLabel(label, target, ctx) });
     start = end - 1;
   }
@@ -283,11 +507,24 @@ function scrubLinks(input: string, ctx: Context): string {
     out += input.slice(cursor, replacement.start) + replacement.text;
     cursor = replacement.end;
   }
-  out += input.slice(cursor);
-  if (localDefinitions.size) {
-    out = out.replace(/^ {0,3}\[([^\]\n]+)\]:[^\n]*(?:\n|$)/gm, (line, name: string) =>
-      localDefinitions.has(md.utils.normalizeReference(name)) ? '' : line);
+  let tail = -1;
+  if (start >= 0) {
+    out += input.slice(cursor, start);
+    tail = out.length;
+    out += maskTailDestinations(input, start, ctx);
+  } else {
+    out += input.slice(cursor);
   }
+  if (localDefinitions.size) {
+    let removed = 0;
+    out = out.replace(/^ {0,3}\[([^\]\n]+)\]:[^\n]*(?:\n|$)/gm, (line, name: string, offset: number) => {
+      if (!localDefinitions.has(md.utils.normalizeReference(name))) return line;
+      if (offset < tail) removed += Math.min(line.length, tail - offset);
+      return '';
+    });
+    tail -= removed;
+  }
+  if (tail >= 0) out = neutralizeClosers(out, tail, localDefinitions, ctx);
   return out;
 }
 
