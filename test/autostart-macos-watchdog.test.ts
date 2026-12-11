@@ -600,7 +600,7 @@ describe('macOS autostart refresh / upgrade', () => {
       .some((c) => c.args[2] === watchdogPlist())).toBe(true);
   });
 
-  it('a second refresh with stable inputs is a no-op', () => {
+  it('a second refresh with stable inputs rewrites nothing but still reconciles the watchdog', () => {
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
     refreshAutostart(opts());
@@ -608,11 +608,14 @@ describe('macOS autostart refresh / upgrade', () => {
     const watchdogAfter = readFileSync(watchdogPlist(), 'utf-8');
     state.calls.length = 0;
 
+    // No file rewrite and no "changed" result when rendering is stable.
     expect(refreshAutostart(opts())).toBe(false);
     expect(readFileSync(daemonPlist(), 'utf-8')).toBe(daemonAfter);
     expect(readFileSync(watchdogPlist(), 'utf-8')).toBe(watchdogAfter);
-    // Nothing changed → no bootout/reload.
-    expect(state.calls.some((c) => c.args[0] === 'bootout')).toBe(false);
+    // The RunAtLoad daemon is never actively reloaded by refresh (no start side
+    // effect); the RunAtLoad=false watchdog is reconciled so a prior failed
+    // reload is retried even with identical content.
+    expect(launchCalls((c) => c.args[0] === 'bootout' && c.args.join(' ').includes(DAEMON_LABEL))).toHaveLength(0);
   });
 
   it('refreshes the watchdog PATH without shrinking its persisted wider entries', () => {
@@ -664,9 +667,10 @@ describe('macOS autostart refresh / upgrade', () => {
 
   it('retries a failed watchdog reload on a later unchanged refresh', () => {
     // First refresh writes new content but the verified reload fails (launchd
-    // denied). The content is now identical, so a naive content-gated reload
-    // would never retry and the stale registration would stick. A durable
-    // pending flag makes the next refresh reconcile again.
+    // denied). The content is now identical, so a content-gated reload would
+    // never retry and the stale registration would stick. Refresh reconciles a
+    // loaded watchdog on every pass, so the next (byte-identical) refresh still
+    // bootouts and re-registers once launchd recovers.
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
     writeFileSync(watchdogPlist(), '<plist/>');
@@ -674,15 +678,28 @@ describe('macOS autostart refresh / upgrade', () => {
     state.failBootout = true;
 
     expect(refreshAutostart(opts())).toBe(true);
-    expect(existsSync(join(opts().configDir, 'watchdog-reload-pending'))).toBe(true);
 
-    // launchd recovers; the second render is byte-identical but must retry.
+    // launchd recovers; the second render is byte-identical but must reconcile.
     state.failBootout = false;
     state.calls.length = 0;
     expect(refreshAutostart(opts())).toBe(false);
     expect(launchCalls((c) => c.args[0] === 'bootout'
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
-    expect(existsSync(join(opts().configDir, 'watchdog-reload-pending'))).toBe(false);
+  });
+
+  it('reconciles an unchanged loaded watchdog on every refresh (no stale registration)', () => {
+    // Even when nothing on disk changed, a loaded watchdog is re-verified and
+    // re-registered so a previous failed reload cannot leave stale arguments.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    refreshAutostart(opts());
+    state.calls.length = 0;
+
+    expect(refreshAutostart(opts())).toBe(false);
+    expect(launchCalls((c) => c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
   });
 
   it('inherits the legacy daemon plist tool PATH into a newly created watchdog', () => {

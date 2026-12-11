@@ -75,10 +75,6 @@ const WATCHDOG_SERVICE_NAME = 'botmux-watchdog.service';
 const WATCHDOG_TIMER_NAME = 'botmux-watchdog.timer';
 const WATCHDOG_INTERVAL_SEC = 30;
 const WATCHDOG_STOP_INTENT_FILE = 'watchdog-stopped';
-// Durable "the live macOS watchdog registration may be stale" flag. Set when a
-// plist was written but the verified reload/bootstrap did not confirm; a later
-// refresh retries the reload even if the rendered content is already identical.
-const WATCHDOG_RELOAD_PENDING_FILE = 'watchdog-reload-pending';
 const WINDOWS_FALLBACK_PATH = '%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem';
 
 /**
@@ -196,32 +192,6 @@ export function markWatchdogStopped(configDir: string): void {
 export function clearWatchdogStopped(configDir: string): void {
   const path = watchdogStopIntentPath(configDir);
   if (existsSync(path)) unlinkSync(path);
-}
-
-function watchdogReloadPendingPath(configDir: string): string {
-  return join(configDir, WATCHDOG_RELOAD_PENDING_FILE);
-}
-
-export function watchdogReloadPending(configDir: string): boolean {
-  return existsSync(watchdogReloadPendingPath(configDir));
-}
-
-function markWatchdogReloadPending(configDir: string): void {
-  try {
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(watchdogReloadPendingPath(configDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
-  } catch {
-    /* best effort: the next content-changing refresh still retries */
-  }
-}
-
-function clearWatchdogReloadPending(configDir: string): void {
-  try {
-    const path = watchdogReloadPendingPath(configDir);
-    if (existsSync(path)) unlinkSync(path);
-  } catch {
-    /* best effort */
-  }
 }
 
 /**
@@ -976,10 +946,8 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     const state = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
     if (state === 'loaded') {
       if (reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded') {
-        clearWatchdogReloadPending(opts.configDir);
         console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
       } else {
-        markWatchdogReloadPending(opts.configDir);
         console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${path}`);
       }
       return;
@@ -987,7 +955,6 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     if (state === 'unknown') {
       // Do not blindly bootstrap: a legacy `load -w` could no-op over an
       // unconfirmed registration and report a false success.
-      markWatchdogReloadPending(opts.configDir);
       console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不加载；plist 已写入，下次 start/restart 重试: ${path}`);
       return;
     }
@@ -995,14 +962,11 @@ function enableMacWatchdog(opts: AutostartOpts): void {
     // `systemctl enable --now` for the Linux timer). RunAtLoad=false means the
     // first tick is one interval out and does not start the fleet immediately.
     if (bootstrapMacAgentVerified(WATCHDOG_LABEL, path)) {
-      clearWatchdogReloadPending(opts.configDir);
       console.log(`✅ 崩溃守护已启用：每 ${WATCHDOG_INTERVAL_SEC}s 检查一次，fleet 意外退出自动拉起`);
     } else {
-      markWatchdogReloadPending(opts.configDir);
       console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${path}`);
     }
   } catch (err) {
-    markWatchdogReloadPending(opts.configDir);
     console.warn(`⚠️  崩溃守护加载 launchd 失败，plist 已写入、下次 start/restart 重试: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -1550,10 +1514,7 @@ export function enableAutostart(opts: AutostartOpts): void {
 
 export function disableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return withMacAutostartLock(opts.configDir, () => {
-      disableMac();
-      clearWatchdogReloadPending(opts.configDir);
-    });
+    case 'macos': return withMacAutostartLock(opts.configDir, () => disableMac());
     case 'linux': return disableLinux();
     case 'windows': return disableWindows();
     default:
@@ -1664,30 +1625,24 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
         writeFileSync(watchdogPath, nextWatchdog);
         changed = true;
       }
-      // Retry a reload that a previous refresh could not confirm, even once the
-      // rendered content is identical (otherwise the stale registration sticks).
-      const pending = watchdogReloadPending(opts.configDir);
+      // Reconcile a loaded watchdog on every refresh (start/restart only). This
+      // guarantees a previous unverified/failed reload is retried even once the
+      // rendered content is identical — a content-gated reload would otherwise
+      // leave the stale registration permanently. The watchdog is RunAtLoad=
+      // false, so bootout/bootstrap never starts the fleet; a stop marker
+      // still makes each tick no-op.
       const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
       if (wdState === 'loaded') {
-        if ((contentChanged || pending)
-          && reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
-          markWatchdogReloadPending(opts.configDir);
+        if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
           console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
-        } else if (contentChanged || pending) {
-          clearWatchdogReloadPending(opts.configDir);
         }
       } else if (wdState === 'absent' && existsSync(watchdogPath)) {
-        // Arm the watchdog immediately for upgraded installs, equivalent to
-        // the Linux refresh's `systemctl enable --now` of the timer.
-        // RunAtLoad=false; an intentional stop marker still makes ticks no-op.
-        if (bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
-          clearWatchdogReloadPending(opts.configDir);
-        } else {
-          markWatchdogReloadPending(opts.configDir);
+        // Arm the watchdog for upgraded installs / after an unconfirmed load,
+        // equivalent to `systemctl enable --now` for the Linux timer.
+        if (!bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
           console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${watchdogPath}`);
         }
       } else if (wdState === 'unknown') {
-        markWatchdogReloadPending(opts.configDir);
         console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不重载，下次 start/restart 重试: ${watchdogPath}`);
       }
     } catch (err) {
