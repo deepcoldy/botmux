@@ -100,9 +100,7 @@ interface CloseOneOutcome {
 async function closeOne(ownAppId: string, target: ChatSession, cardVisibility?: 'private'): Promise<CloseOneOutcome> {
   const id = target.session.sessionId;
   if (target.larkAppId === ownAppId) {
-    const closed = cardVisibility
-      ? await closeSession(id, { cardVisibility })
-      : await closeSession(id);
+    const closed = await closeSession(id, cardVisibility ? { cardVisibility } : undefined);
     if (!closed.ok) return { alreadyClosed: false, failure: { kind: 'failed', reason: [closed.error, closed.taskId].filter(Boolean).join(' · ') } };
     if (!closed.known) return { alreadyClosed: false, failure: { kind: 'failed', reason: 'unknown_session' } };
     if (closed.outcome !== 'closed') return { alreadyClosed: false, failure: { kind: 'residual', reason: describeCloseResidual(closed.residual) } };

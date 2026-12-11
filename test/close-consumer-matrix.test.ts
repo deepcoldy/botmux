@@ -80,14 +80,15 @@ const CONSUMERS: Record<string, Rule> = {
     count: 2,
   },
   // ── user surfaces: must render refusal AND residual ──────────────────────
-  'core/dismiss-command.ts::dismissSessionGroup::closeSession': {
+  'core/dismiss-command.ts::closeOwnSession::closeSession': {
     category: 'user_surface',
-    why: '/dismiss returns refusal/residual details to the command handler and '
-      + 'preserves the group unless closure is known and clean; test/dismiss-command.test.ts covers both.',
+    why: '/dismiss resident-session close: the caller consumes refusal, unknown-session '
+      + 'and residual outcomes, surfaces their details and preserves the group unless closure is clean.',
+    count: 2,
   },
   'core/dismiss-command.ts::closeOne::closeSession': {
     category: 'user_surface',
-    why: '/dismiss co-resident sessions of this bot: a refusal, unknown session or residual is '
+    why: '/dismiss ordinary/co-resident local close: a refusal, unknown session or residual is '
       + 'reported per session and keeps both the resident session and the group.',
   },
   'core/command-handler.ts::handleCommand::closeSession': {
