@@ -17,6 +17,32 @@ export type BackendType = 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | '
 
 export type HerdrBackendPlacement = 'workspace' | 'tab' | 'split';
 
+/**
+ * Cap of the herdr backend's idle poll backoff. An unchanged pane is polled at
+ * 500 ms, then backs off by doubling up to this cap; new output, input or a
+ * status change returns it to 500 ms at once. Each idle poll costs Herdr CLI
+ * processes, so hosts with many idle topics can raise the cap per bot
+ * (`herdrIdlePollMaxMs`). Unset keeps the default.
+ */
+export const DEFAULT_HERDR_IDLE_POLL_MAX_MS = 5_000;
+export const MIN_HERDR_IDLE_POLL_MAX_MS = 500;
+export const MAX_HERDR_IDLE_POLL_MAX_MS = 120_000;
+
+/** A valid idle poll cap (integer ms within [MIN, MAX]), else undefined. */
+export function normalizeHerdrIdlePollMaxMs(value: unknown): number | undefined {
+  return typeof value === 'number'
+    && Number.isInteger(value)
+    && value >= MIN_HERDR_IDLE_POLL_MAX_MS
+    && value <= MAX_HERDR_IDLE_POLL_MAX_MS
+    ? value
+    : undefined;
+}
+
+/** The idle poll cap a herdr backend runs with: invalid or unset → default. */
+export function resolveHerdrIdlePollMaxMs(value: unknown): number {
+  return normalizeHerdrIdlePollMaxMs(value) ?? DEFAULT_HERDR_IDLE_POLL_MAX_MS;
+}
+
 export interface HerdrBackendConfig {
   /**
    * Named Herdr session to host Botmux-managed agents.
