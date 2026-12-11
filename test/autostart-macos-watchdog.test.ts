@@ -62,7 +62,7 @@ vi.mock('node:child_process', () => ({
         if (state.postBootoutUnknown && state.bootedOut) {
           return { status: 1, stdout: '', stderr: 'launchctl print: unknown domain state' };
         }
-        // Kimi round-7 stale-reload combo: the single print right after bootout
+        // Stale-reload combo: the single print right after bootout
         // is unknown, but later prints (after a no-op legacy load) show the old
         // registration still loaded.
         if (state.staleReload && state.bootedOut && !state.staleUnknownConsumed) {
@@ -445,7 +445,7 @@ describe('macOS autostart enable/disable/status', () => {
   });
 
   it('P2-1g: post-bootout unknown with a no-op legacy load must not claim reload success', () => {
-    // Kimi round-7 exact combo: initial loaded; the print right after bootout
+    // Exact combo: initial loaded; the print right after bootout
     // is unknown; modern bootstrap fails; legacy `load -w` exits 0 but leaves
     // the OLD registration (final print loaded). Strict post-bootout absent
     // requirement must stop before bootstrap and warn, never log "路径已更新".
@@ -662,7 +662,55 @@ describe('macOS autostart refresh / upgrade', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
   });
 
-  it('round-8: refresh never actively reloads the RunAtLoad daemon (no start side effect / stop TOCTOU)', () => {
+  it('retries a failed watchdog reload on a later unchanged refresh', () => {
+    // First refresh writes new content but the verified reload fails (launchd
+    // denied). The content is now identical, so a naive content-gated reload
+    // would never retry and the stale registration would stick. A durable
+    // pending flag makes the next refresh reconcile again.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.failBootout = true;
+
+    expect(refreshAutostart(opts())).toBe(true);
+    expect(existsSync(join(opts().configDir, 'watchdog-reload-pending'))).toBe(true);
+
+    // launchd recovers; the second render is byte-identical but must retry.
+    state.failBootout = false;
+    state.calls.length = 0;
+    expect(refreshAutostart(opts())).toBe(false);
+    expect(launchCalls((c) => c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
+    expect(existsSync(join(opts().configDir, 'watchdog-reload-pending'))).toBe(false);
+  });
+
+  it('inherits the legacy daemon plist tool PATH into a newly created watchdog', () => {
+    // Upgrade from a daemon-only install: the CLI tool dir persisted in the
+    // daemon plist must reach the new watchdog so its `botmux start` can find CLIs.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(
+      daemonPlist(),
+      '<plist><dict><key>PATH</key><string>/opt/agent-tools/bin:/usr/bin</string></dict></plist>',
+    );
+
+    expect(refreshAutostart(opts({ environmentPath: '/usr/bin' }))).toBe(true);
+    const wd = readFileSync(watchdogPlist(), 'utf-8');
+    expect(wd).toContain('/opt/agent-tools/bin');
+  });
+
+  it('enable also inherits the legacy daemon tool PATH when writing the watchdog', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(
+      daemonPlist(),
+      '<plist><dict><key>PATH</key><string>/opt/agent-tools/bin:/usr/bin</string></dict></plist>',
+    );
+
+    enableAutostart(opts({ environmentPath: '/usr/bin' }));
+    expect(readFileSync(watchdogPlist(), 'utf-8')).toContain('/opt/agent-tools/bin');
+  });
+
+  it('refresh never actively reloads the RunAtLoad daemon (no start side effect / stop TOCTOU)', () => {
     // Even with the daemon loaded and an intentional stop marker present, a
     // maintenance refresh must only rewrite the plist: it must not
     // bootout/bootstrap the RunAtLoad=true daemon (which would run
