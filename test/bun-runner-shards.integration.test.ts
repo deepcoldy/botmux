@@ -334,4 +334,89 @@ test(${JSON.stringify(label)}, async () => {
     expect(report.files).toEqual([]);
     expect(() => mergeBunShardReports([report], 1)).toThrow(/incomplete/);
   });
+
+  it('runs a serial-after file once after parallel groups, across selection modes', async () => {
+    const normal = (name: string) => `import { test } from 'bun:test';
+test('${name}', async () => {
+  await new Promise(resolve => setTimeout(resolve, ${name === 'a' ? 100 : 2000}));
+});`;
+    const serial = `import { test } from 'bun:test';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+test('serial', () => {
+  const run = process.env.FIXTURE_RUN_ID ?? 'full';
+  const countPath = join(process.env.FIXTURE_DIR!, run + '-serial.count');
+  const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0;
+  writeFileSync(countPath, String(count + 1));
+});`;
+    const dir = fixture({
+      'test/a.integration.test.ts': normal('a'),
+      'test/b.integration.test.ts': normal('b'),
+      'test/z.integration.test.ts': serial,
+    });
+    const serialEnv = { BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: 'test/z.integration.test.ts', FIXTURE_DIR: dir };
+    const fullOutput = join(dir, 'full.json');
+    const full = await launch(dir, [`--timings-output=${fullOutput}`], 'run-bun-tests.mjs', {
+      ...serialEnv, FIXTURE_RUN_ID: 'full',
+    }).completed;
+    expect(full.code, full.output).toBe(0);
+    expect(readFileSync(join(dir, 'full-serial.count'), 'utf8')).toBe('1');
+    const fullReport = JSON.parse(readFileSync(fullOutput, 'utf8'));
+    expect(fullReport.plannedCount).toBe(3);
+    expect(fullReport.complete).toBe(true);
+    expect(fullReport.files.map((file: { file: string }) => file.file).sort()).toEqual([
+      'test/a.integration.test.ts', 'test/b.integration.test.ts', 'test/z.integration.test.ts',
+    ]);
+    expect(fullReport.files.at(-1).file).toBe('test/z.integration.test.ts');
+    expect(fullReport.files.every((file: { seconds: number; ok: boolean }) => file.ok && file.seconds > 0)).toBe(true);
+
+    const targets = join(dir, 'targets.txt');
+    writeFileSync(targets, 'test/a.integration.test.ts\n');
+    const targeted = await launch(dir, [`--files-from=${targets}`], 'run-bun-tests.mjs', {
+      ...serialEnv, FIXTURE_RUN_ID: 'targeted',
+    }).completed;
+    expect(targeted.code, targeted.output).toBe(0);
+    expect(existsSync(join(dir, 'targeted-serial.count'))).toBe(false);
+
+    const shardFiles: string[] = [];
+    for (const index of [1, 2]) {
+      const output = join(dir, `shard-${index}.json`);
+      const result = await launch(dir, [`--shard=${index}/2`, `--timings-output=${output}`], 'run-bun-tests.mjs', {
+        ...serialEnv, FIXTURE_RUN_ID: `shard-${index}`,
+      }).completed;
+      expect(result.code, result.output).toBe(0);
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      expect(report.complete).toBe(true);
+      shardFiles.push(...report.files.map((file: { file: string }) => file.file));
+    }
+    expect(shardFiles.sort()).toEqual([
+      'test/a.integration.test.ts', 'test/b.integration.test.ts', 'test/z.integration.test.ts',
+    ]);
+    const serialRuns = [1, 2].reduce((total, index) => {
+      const path = join(dir, `shard-${index}-serial.count`);
+      return total + (existsSync(path) ? Number(readFileSync(path, 'utf8')) : 0);
+    }, 0);
+    expect(serialRuns).toBe(1);
+  });
+
+  it('keeps serial-after failure output, exit status, and complete timings in the shared ledger', async () => {
+    const dir = fixture({
+      'test/a.integration.test.ts': passing,
+      'test/z.integration.test.ts': `import { test } from 'bun:test'; test('serial fails', () => { throw new Error('serial failure'); });`,
+    });
+    const output = join(dir, 'failed.json');
+    const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
+      BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: 'test/z.integration.test.ts',
+    }).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('Failing files:');
+    expect(result.output).toContain('test/z.integration.test.ts');
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.plannedCount).toBe(2);
+    expect(report.files).toHaveLength(2);
+    expect(report.files.find((file: { file: string }) => file.file === 'test/a.integration.test.ts')).toMatchObject({ ok: true });
+    expect(report.files.find((file: { file: string }) => file.file === 'test/z.integration.test.ts')).toMatchObject({ ok: false });
+    expect(report.files.every((file: { seconds: number }) => file.seconds > 0)).toBe(true);
+  });
 });

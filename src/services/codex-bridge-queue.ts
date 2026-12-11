@@ -252,6 +252,18 @@ export interface CodexPendingTurn {
    *  formats these with both userText and finalText under a "终端本地对话"
    *  header — same rationale as Claude's BridgeTurnQueue local turns. */
   isLocal?: boolean;
+  /** Set when this turn was opened by a CLI-native scheduled daemon wakeup
+   *  (e.g. Antigravity `schedule(IsDaemon: true)`). Forwarded into the
+   *  originating Lark thread using {@link replyAnchorTurnId} rather than
+   *  being suppressed as ambient local typing or wrapped as a local-turn card. */
+  isScheduled?: boolean;
+  /** Native scheduled task ID that triggered this turn (when {@link isScheduled}). */
+  scheduledTaskId?: string;
+  /** Originating Lark turnId captured when the scheduled task was created, so
+   *  future fires route back to that topic even after newer turns or restarts. */
+  replyAnchorTurnId?: string;
+  /** Previous local/scheduled turn id for zero-prompt reply context inheritance. */
+  replyContextTurnId?: string;
   /** For local turns: the user's typed text, surfaced alongside the
    *  assistant reply so the Lark thread sees both sides of the exchange. */
   userText?: string;
@@ -414,6 +426,12 @@ export class CodexBridgeQueue {
   /** A Lark turn's own user record reached the transcript: the CLI has its
    *  input. Never affects attribution; exceptions are swallowed. */
   private turnStartObserver?: (turn: CodexPendingTurn, evidence?: CodexTurnStartEvidence) => void;
+  /** CLI-native scheduled taskId → originating Lark turnId captured at task
+   *  creation (`undefined` means created from a local turn with no Lark topic). */
+  private scheduledTaskAnchors = new Map<string, string | undefined>();
+  private lastLocalTurnId: string | undefined;
+  private scheduledTaskAnchorObserver?: (taskId: string, anchor: string | undefined) => void;
+  private scheduledTaskRetiredObserver?: (taskId: string) => void;
   private localTurnsEnabled = false;
   /** See wholeInputSuccessor. Off unless the worker enables it for a driver
    *  whose transcript timestamps and submit order it trusts. */
@@ -818,10 +836,66 @@ export class CodexBridgeQueue {
 
   /** Register events as historical without producing pending-turn side
    *  effects. Used at attach time when resume mode wants to swallow prior
-   *  conversation as already-processed. */
+   *  conversation as already-processed. Still observes scheduled task
+   *  creation/retirement so surviving pre-attach crons stay recognized
+   *  (with an explicit `undefined` anchor unless restored from disk). */
   absorb(events: CodexBridgeEvent[]): void {
     this.observeTranscriptEventTimes(events);
-    for (const ev of events) this.seen.add(ev.uuid);
+    for (const ev of events) {
+      this.seen.add(ev.uuid);
+      if (ev.kind === 'scheduled_task_created' && ev.scheduledTaskId) {
+        if (!this.scheduledTaskAnchors.has(ev.scheduledTaskId)) {
+          this.scheduledTaskAnchors.set(ev.scheduledTaskId, undefined);
+          // A cron first observed in absorbed/offline history still needs a
+          // durable null anchor; otherwise the next EOF-baselined worker would
+          // forget the surviving task even though this worker recognized it.
+          try { this.scheduledTaskAnchorObserver?.(ev.scheduledTaskId, undefined); } catch { /* observer only */ }
+        }
+      } else if (ev.kind === 'scheduled_task_retired' && ev.scheduledTaskId) {
+        // Historical retirement still reconciles the durable store and daemon
+        // pins: a kill folded into absorbed history must not leave a zombie
+        // anchor that a later restore treats as a live cron.
+        if (this.scheduledTaskAnchors.delete(ev.scheduledTaskId)) {
+          try { this.scheduledTaskRetiredObserver?.(ev.scheduledTaskId); } catch { /* observer only */ }
+        }
+      }
+    }
+  }
+
+  /** Register persistence/sync observers for CLI-native scheduled task anchors. */
+  setScheduledTaskAnchorObserver(
+    onAnchored?: (taskId: string, anchor: string | undefined) => void,
+    onRetired?: (taskId: string) => void,
+  ): void {
+    this.scheduledTaskAnchorObserver = onAnchored;
+    this.scheduledTaskRetiredObserver = onRetired;
+  }
+
+  /** Restore task→anchor pairs from the worker's durable store after a
+   *  restart. Live entries established this process win over disk. */
+  restoreScheduledTaskAnchors(restored: ReadonlyMap<string, string | undefined>): void {
+    for (const [taskId, anchor] of restored) {
+      if (!this.scheduledTaskAnchors.has(taskId)) {
+        this.scheduledTaskAnchors.set(taskId, anchor);
+      }
+    }
+  }
+
+  /** Anchor recorded for a known CLI-native scheduled task. */
+  scheduledTaskAnchor(taskId: string): string | undefined {
+    return this.scheduledTaskAnchors.get(taskId);
+  }
+
+  /** Known scheduled task IDs (including pre-attach/restored tasks) for
+   *  drivers that need to recognize daemon wakeups after baselining to EOF. */
+  scheduledTaskIds(): ReadonlySet<string> {
+    return new Set(this.scheduledTaskAnchors.keys());
+  }
+
+  /** Full taskId → create-time turnId snapshot for daemon LRU pin sync. */
+  scheduledTaskAnchorsSnapshot(): Array<{ taskId: string; turnId: string | null }> {
+    return [...this.scheduledTaskAnchors.entries()]
+      .map(([taskId, turnId]) => ({ taskId, turnId: turnId ?? null }));
   }
 
   /** Toggle adopt-mode local-turn synthesis. `lowerBoundMs` (typically
@@ -1616,13 +1690,20 @@ export class CodexBridgeQueue {
   }
 
   /** Process newly-appended events. Idempotent on uuid: events with seen
-   *  uuids are skipped, so callers can replay safely. */
-  ingest(events: CodexBridgeEvent[]): boolean {
+   *  uuids are skipped, so callers can replay safely.
+   *  `recoveredScheduledTurnUuids` explicitly exempts `scheduled_turn_start`
+   *  events proven unconsumed by a durable post-frontier recovery scan from
+   *  `localLowerBoundMs` (whose wall-clock floor is set when the replacement
+   *  worker boots and can easily lag a detached cron fire by >5s). */
+  ingest(
+    events: CodexBridgeEvent[],
+    opts?: { recoveredScheduledTurnUuids?: ReadonlySet<string> },
+  ): boolean {
     this.observeTranscriptEventTimes(events);
     for (const ev of events) {
       if (!ev.uuid || this.seen.has(ev.uuid)) continue;
       this.seen.add(ev.uuid);
-      this.ingestOne(ev, true);
+      this.ingestOne(ev, true, opts?.recoveredScheduledTurnUuids);
     }
     return this.settleCodexRolloutPredecessors();
   }
@@ -1675,7 +1756,11 @@ export class CodexBridgeQueue {
     }
   }
 
-  private ingestOne(ev: CodexBridgeEvent, bufferUnmatched: boolean): void {
+  private ingestOne(
+    ev: CodexBridgeEvent,
+    bufferUnmatched: boolean,
+    recoveredScheduledTurnUuids?: ReadonlySet<string>,
+  ): void {
     if (ev.softNewlineInput && this.ambiguousSoftNewlineInputs.has(ev.softNewlineInput)) return;
     // A stable-id replay from a closed turn is never evidence for the current
     // id-less turn. Reject it before any compatibility fallback can run.
@@ -1698,6 +1783,91 @@ export class CodexBridgeQueue {
       target.sourceTurnId = ev.sourceTurnId;
       if (ev.sourceMessageId) target.sourceMessageId = ev.sourceMessageId;
       this.rememberNativeUserMessage(ev);
+      return;
+    }
+    if (ev.kind === 'scheduled_task_created') {
+      const taskId = ev.scheduledTaskId;
+      if (!taskId) return;
+      // Bind ONLY to a turn that positively owns this creation in stream
+      // order. Antigravity records can be physically reordered (a planner that
+      // launches the cron may be read before its USER_INPUT), in which case the
+      // current collector is either the previous turn or null. Borrowing the
+      // last started Lark turn here would pin the new task's future reports to
+      // the wrong topic. Leave the anchor undefined (durable null): the
+      // scheduled final still routes to this session's topic by default, and a
+      // restored anchor from disk is never overwritten.
+      const anchor = this.collecting
+        ? (!this.collecting.isLocal
+          ? this.collecting.turnId
+          : (this.collecting.isScheduled ? this.collecting.replyAnchorTurnId : undefined))
+        : undefined;
+      if (anchor === undefined && this.scheduledTaskAnchors.has(taskId)) {
+        return;
+      }
+      this.scheduledTaskAnchors.set(taskId, anchor);
+      try { this.scheduledTaskAnchorObserver?.(taskId, anchor); } catch { /* observer only */ }
+      return;
+    }
+    if (ev.kind === 'scheduled_task_retired') {
+      const taskId = ev.scheduledTaskId;
+      if (!taskId) return;
+      if (this.scheduledTaskAnchors.delete(taskId)) {
+        try { this.scheduledTaskRetiredObserver?.(taskId); } catch { /* observer only */ }
+      }
+      return;
+    }
+    if (ev.kind === 'scheduled_turn_start') {
+      const recoveredByFrontier = recoveredScheduledTurnUuids?.has(ev.uuid) === true;
+      if (!recoveredByFrontier
+        && this.localLowerBoundMs > 0
+        && ev.timestampMs < this.localLowerBoundMs - UNMATCHED_REPLAY_WINDOW_MS) {
+        return;
+      }
+      if (this.collecting && this.collecting.finalText === undefined) {
+        if (!this.collecting.isLocal) {
+          // Never splice or discard an active explicit Lark turn on a
+          // scheduled wakeup; the active turn retains ownership until closed.
+          return;
+        }
+        if (!this.isProvisionalTaskStart(this.collecting)) {
+          const superseded = this.collecting;
+          const idx = this.queue.indexOf(superseded);
+          if (idx >= 0) this.queue.splice(idx, 1);
+          this.collecting = null;
+          if (idx >= 0) {
+            try { this.cotSupersededObserver?.(superseded); } catch { /* cosmetic only */ }
+          }
+        }
+      }
+      const fireId = ev.scheduledFireId || ev.uuid;
+      const taskId = ev.scheduledTaskId;
+      const recoveryPath = ev.rolloutPath ?? rolloutLinePath(ev.uuid);
+      const recoveryOffset = codexBridgeEventRolloutOffset(ev);
+      const anchor = taskId && this.scheduledTaskAnchors.has(taskId)
+        ? this.scheduledTaskAnchors.get(taskId)
+        : undefined;
+      const scheduledTurn: CodexPendingTurn = {
+        turnId: `scheduled-${fireId}`,
+        started: true,
+        isLocal: true,
+        isScheduled: true,
+        ...(taskId ? { scheduledTaskId: taskId } : {}),
+        ...(anchor ? { replyAnchorTurnId: anchor } : {}),
+        ...(this.lastLocalTurnId ? { replyContextTurnId: this.lastLocalTurnId } : {}),
+        userUuid: ev.uuid,
+        ...(ev.sourceSessionId ? { sourceSessionId: ev.sourceSessionId } : {}),
+        ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}),
+        markTimeMs: ev.timestampMs,
+        transcriptStartTimeMs: ev.timestampMs,
+        ...(recoveryPath ? { recoveryJsonlPathAtMark: recoveryPath } : {}),
+        ...(recoveryOffset !== undefined ? { recoveryOffsetAtMark: recoveryOffset } : {}),
+      };
+      const insertAt = this.queue.findIndex(t => !t.started);
+      if (insertAt === -1) this.queue.push(scheduledTurn);
+      else this.queue.splice(insertAt, 0, scheduledTurn);
+      this.collecting = scheduledTurn;
+      this.lastLocalTurnId = scheduledTurn.turnId;
+      try { this.onLocalTurnStarted?.(scheduledTurn); } catch { /* observer only */ }
       return;
     }
     if (ev.kind === 'turn_started') {
@@ -2033,6 +2203,7 @@ export class CodexBridgeQueue {
         if (insertAt === -1) this.queue.push(localTurn);
         else this.queue.splice(insertAt, 0, localTurn);
         this.collecting = localTurn;
+        this.lastLocalTurnId = localTurn.turnId;
         this.rememberNativeUserMessage(ev);
         this.onLocalTurnStarted?.(localTurn);
       } else if (bufferUnmatched && !this.localTurnsEnabled) {

@@ -1,5 +1,6 @@
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -2750,6 +2751,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * Toggled from the dashboard Bot Defaults tab; persisted via card-prefs-store.
    */
   botToBotSameDir?: boolean;
+  /**
+   * 单个 Bot 的 Bot↔Bot 互@熔断覆盖。字段缺省逐字段回退到全局
+   * config.json `botLoopBreaker`，再回退默认（开启、100 条/30 分钟）。
+   * `enabled:false` 关闭该 Bot 的接收端计数；`limit` 为按发送方隔离的上限。
+   * 关闭只用 enabled，不用 limit:0。Dashboard Bot 设置可配。
+   */
+  botLoopBreaker?: BotLoopBreakerConfig;
   /**
    * 平台团队页是否展示这个 bot. When false, this bot is hidden from the central
    * platform's team roster (人→机器→bot view). Default ON (undefined = shown);
@@ -5717,6 +5725,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
+      // Per-bot bot↔bot loop breaker override; invalid/garbage block → undefined
+      // (inherit global config.json / built-in defaults).
+      botLoopBreaker: normalizeBotLoopBreakerConfig(entry.botLoopBreaker),
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。
       showInTeam: entry.showInTeam === false ? false : undefined,
       autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true || undefined,

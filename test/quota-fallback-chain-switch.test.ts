@@ -64,6 +64,8 @@ vi.mock('../src/core/session-mutation-guard.js', () => ({ hasProtectedSessionMut
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canTalk: () => true, canOperate: () => true }));
 
 import { registerBot } from '../src/bot-registry.js';
+import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
+import { cancelQuotaFallbackChainSwitch } from '../src/core/quota-fallback-switch-cancel.js';
 import {
   QUOTA_FALLBACK_SAME_CLI_RETRIES,
   QUOTA_FALLBACK_TURN_PREFIX,
@@ -1111,6 +1113,247 @@ describe('quota fallback chain switch', () => {
       await settle();
       expect(ds.session.quotaFallback).toBeUndefined();
       expect(reply.mock.calls.at(-1)![0]).toMatch(/^<at id=ou_owner><\/at> .*安全拦截/);
+    });
+  });
+
+  describe('stop cancellation before commit', () => {
+    function registerAllKinds(): void {
+      registerBot({
+        larkAppId: APP,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        model: 'claude-opus-5-5',
+        allowedUsers: ['ou_owner'],
+        env: { ANTHROPIC_BASE_URL: 'https://relay.example' },
+        quotaFallbackChain: {
+          enabled: true,
+          kinds: ['usage', 'rate', 'refusal'],
+          steps: [
+            { cliId: 'claude-code', model: 'gateway-model-a' },
+            { cliId: 'claude-code', model: 'gateway-model-b' },
+          ],
+        },
+      } as any);
+    }
+
+    it.each(['usage', 'rate', 'refusal'] as const)(
+      'cancels %s switch while waiting for the mutation gate without retiring or forking',
+      async kind => {
+        registerAllKinds();
+        const ds = makeDs();
+        activeDs = ds;
+        let releaseGate!: () => void;
+        const holding = withBotTurnMutation(APP, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        const settleRefusedTurn = vi.fn(async (_resolution: 'switched' | 'failed') => {});
+        const { reply, fallThrough, args } = trigger(ds, kind);
+        expect(startQuotaFallbackChainSwitch(ds, {
+          ...args,
+          ...(kind === 'refusal' ? { settleRefusedTurn } : {}),
+        })).toBe(true);
+        expect(ds.quotaFallbackChainSwitching).toBe(true);
+
+        expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker })).toBe(true);
+        // Cancellation is idempotent and keeps the in-flight ownership latch until runSwitch settles.
+        expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker })).toBe(false);
+        expect(ds.quotaFallbackChainSwitching).toBe(true);
+
+        releaseGate();
+        await holding;
+        await settle();
+
+        expect(prepareMock).not.toHaveBeenCalled();
+        expect(killWorkerMock).not.toHaveBeenCalled();
+        expect(forkWorkerMock).not.toHaveBeenCalled();
+        expect(reply).not.toHaveBeenCalled();
+        expect(ds.session.quotaFallback).toBeUndefined();
+        expect(ds.quotaFallbackChainSwitching).toBe(false);
+        expect(ds.quotaFallbackChainSwitch).toBeUndefined();
+        if (kind === 'refusal') {
+          expect(settleRefusedTurn.mock.calls).toEqual([['failed']]);
+          expect(fallThrough).not.toHaveBeenCalled();
+        } else {
+          expect(fallThrough).toHaveBeenCalledTimes(1);
+        }
+      },
+    );
+
+    it.each(['usage', 'refusal'] as const)(
+      'cancels %s switch during identity preparation and restores routing state',
+      async kind => {
+        registerAllKinds();
+        let finishPrepare!: () => void;
+        prepareMock.mockImplementationOnce(() => new Promise<void>(resolve => { finishPrepare = resolve; }));
+
+        const priorTarget = { rootMessageId: 'om_root', turnId: TURN, updatedAt: '2026-11-23T00:00:00.000Z' };
+        const ds = makeDs({
+          scope: 'chat',
+          currentReplyTarget: priorTarget,
+        }, {
+          currentReplyTarget: { ...priorTarget },
+          turnReplyContexts: { [TURN]: { rootMessageId: 'om_root' } },
+        });
+        const originalActive = ds.activeInteractiveTurn;
+        const originalReplyTargets = ds.session.replyTargets;
+        const originalTurnReplyContexts = ds.session.turnReplyContexts;
+        activeDs = ds;
+
+        const settleRefusedTurn = vi.fn(async (_resolution: 'switched' | 'failed') => {});
+        const { reply, fallThrough, args } = trigger(ds, kind);
+        expect(startQuotaFallbackChainSwitch(ds, {
+          ...args,
+          ...(kind === 'refusal' ? { settleRefusedTurn } : {}),
+        })).toBe(true);
+
+        await vi.waitFor(() => expect(prepareMock).toHaveBeenCalledTimes(1));
+        expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker })).toBe(true);
+        finishPrepare();
+        await settle();
+
+        expect(killWorkerMock).not.toHaveBeenCalled();
+        expect(forkWorkerMock).not.toHaveBeenCalled();
+        expect(reply).not.toHaveBeenCalled();
+        expect(ds.activeInteractiveTurn).toBe(originalActive);
+        expect(ds.currentReplyTarget).toBe(priorTarget);
+        expect(ds.session.failedTurnRecovery).toBeUndefined();
+        expect(ds.session.replyTargets).toBe(originalReplyTargets);
+        expect(ds.session.turnReplyContexts).toBe(originalTurnReplyContexts);
+        expect(ds.quotaFallbackChainSwitching).toBe(false);
+        if (kind === 'refusal') {
+          expect(settleRefusedTurn.mock.calls).toEqual([['failed']]);
+        } else {
+          expect(fallThrough).toHaveBeenCalledTimes(1);
+        }
+      },
+    );
+
+    it('keeps in-flight ownership after cancel so a duplicate limit cannot launch a second switch before settle', async () => {
+      registerAllKinds();
+      const ds = makeDs();
+      activeDs = ds;
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(APP, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      const first = trigger(ds, 'usage');
+      expect(startQuotaFallbackChainSwitch(ds, first.args)).toBe(true);
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker })).toBe(true);
+
+      // Duplicate quota edge before settle is absorbed and swaps the guarded fallThrough;
+      // refusal still does not ride on the in-flight switch.
+      const second = trigger(ds, 'rate');
+      expect(startQuotaFallbackChainSwitch(ds, second.args)).toBe(true);
+      expect(startQuotaFallbackChainSwitch(ds, trigger(ds, 'refusal').args)).toBe(false);
+
+      releaseGate();
+      await holding;
+      await settle();
+
+      expect(killWorkerMock).not.toHaveBeenCalled();
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect(first.fallThrough).not.toHaveBeenCalled();
+      expect(second.fallThrough).toHaveBeenCalledTimes(1);
+      expect(ds.quotaFallbackChainSwitching).toBe(false);
+    });
+
+    it('settles an overlapping quota fallThrough when a cancelled refusal switch declines before commit', async () => {
+      registerAllKinds();
+      const ds = makeDs();
+      activeDs = ds;
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(APP, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      const settleRefusedTurn = vi.fn(async (_resolution: 'switched' | 'failed') => {});
+      const refTrigger = trigger(ds, 'refusal');
+      expect(startQuotaFallbackChainSwitch(ds, { ...refTrigger.args, settleRefusedTurn })).toBe(true);
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker })).toBe(true);
+
+      // An overlapping usage limit arrives while the refusal switch still owns the in-flight latch.
+      const quotaTrigger = trigger(ds, 'usage');
+      expect(startQuotaFallbackChainSwitch(ds, quotaTrigger.args)).toBe(true);
+
+      releaseGate();
+      await holding;
+      await settle();
+
+      expect(killWorkerMock).not.toHaveBeenCalled();
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect(settleRefusedTurn.mock.calls).toEqual([['failed']]);
+      expect(quotaTrigger.fallThrough).toHaveBeenCalledTimes(1);
+      expect(ds.quotaFallbackChainSwitching).toBe(false);
+    });
+
+    it('cannot be cancelled after the commit point (during refusal settle or worker exit)', async () => {
+      registerAllKinds();
+      let finishSettle!: () => void;
+      const settleRefusedTurn = vi.fn(
+        (_resolution: 'switched' | 'failed') => new Promise<void>(resolve => { finishSettle = resolve; }),
+      );
+      let finishExit!: (exited: boolean) => void;
+      waitExitMock.mockImplementationOnce(() => new Promise(resolve => { finishExit = resolve; }));
+
+      const ds = makeDs();
+      const originalWorker = ds.worker;
+      activeDs = ds;
+      const { args } = trigger(ds, 'refusal');
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, settleRefusedTurn })).toBe(true);
+
+      await vi.waitFor(() => expect(settleRefusedTurn).toHaveBeenCalledWith('switched'));
+      // Past commit point: stop during settleRefusedTurn('switched') is ignored.
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: originalWorker })).toBe(false);
+      finishSettle();
+
+      await vi.waitFor(() => expect(killWorkerMock).toHaveBeenCalledTimes(1));
+      // Still past commit point during worker retirement wait.
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: originalWorker })).toBe(false);
+      finishExit(true);
+      await settle();
+
+      expect(settleRefusedTurn.mock.calls).toEqual([['switched']]);
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toMatchObject({ step: 1, cliId: 'claude-code', model: 'gateway-model-a' });
+      expect(ds.quotaFallbackChainSwitching).toBe(false);
+    });
+
+    it('scopes cancellation to the exact worker and turn and does not poison a later switch', async () => {
+      registerAllKinds();
+      const ds = makeDs();
+      activeDs = ds;
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(APP, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      const first = trigger(ds, 'usage');
+      expect(startQuotaFallbackChainSwitch(ds, first.args)).toBe(true);
+
+      // Wrong worker or wrong turnId must not cancel.
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: fakeWorker() })).toBe(false);
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker, turnId: 'om_other_turn' })).toBe(false);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Exact turnId cancels the first switch cleanly.
+      expect(cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker, turnId: TURN })).toBe(true);
+      releaseGate();
+      await holding;
+      await settle();
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+
+      // A later switch on the next turn proceeds normally.
+      const nextTurn = 'om_second_turn';
+      ds.lastCliInputTurnId = nextTurn;
+      ds.activeInteractiveTurn = {
+        turnId: nextTurn,
+        caller: { requestUserOpenId: HUMAN, requestLarkAppId: APP, senderType: 'user' },
+        userPrompt: '继续处理第二个任务',
+      };
+      ds.session.replyTargets[nextTurn] = { ...ds.session.replyTargets[TURN] };
+      const second = trigger(ds, 'usage');
+      expect(startQuotaFallbackChainSwitch(ds, { ...second.args, sourceTurnId: nextTurn })).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'claude-code', model: 'gateway-model-a' });
     });
   });
 });
