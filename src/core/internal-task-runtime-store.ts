@@ -191,18 +191,26 @@ export class InternalTaskRuntimeStore {
   private findExecutionByEvent(document: RuntimeDocument, eventKey: string): ExecutionRecord | undefined {
     return Object.values(document.executions).find(execution => execution.facts.some(fact => fact.eventKey === eventKey));
   }
-  hasProcessedReport(envelope: InternalTaskEnvelope, fingerprint: string, options: { originalEventKey?: string } = {}): boolean {
+  hasProcessedReport(envelope: InternalTaskEnvelope, fingerprint: string, options: ReportAttribution = {}): boolean {
     if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.receiverAppId || !/^[a-f0-9]{64}$/.test(fingerprint)) return false;
-    const document = this.read(envelope.parentTaskId);
+    const id = options.originalIdentity;
+    const parentTaskId = id?.parentTaskId ?? envelope.parentTaskId;
+    const document = this.read(parentTaskId);
     if (!document) return false;
-    let execution = own(document.executions, executionKey(envelope.taskId, envelope.planRevision, envelope.attempt));
+    const taskId = id?.taskId ?? envelope.taskId;
+    const planRevision = id?.planRevision ?? envelope.planRevision;
+    const attempt = id?.attempt ?? envelope.attempt;
+    const producerId = id?.sourceAppId ?? envelope.sourceAppId;
+    const chatId = id?.chatId ?? envelope.executionChatId;
+    const rootId = id?.rootId ?? envelope.executionRootId;
+    let execution = own(document.executions, executionKey(taskId, planRevision, attempt));
     if (!execution && options.originalEventKey) execution = this.findExecutionByEvent(document, options.originalEventKey);
-    if (!execution || execution.producerId !== envelope.sourceAppId
-      || execution.route?.chatId !== envelope.executionChatId || execution.route?.rootId !== envelope.executionRootId) return false;
+    if (!execution || execution.producerId !== producerId
+      || execution.route?.chatId !== chatId || execution.route?.rootId !== rootId) return false;
     const key = internalTaskEventKey(envelope);
     return own(document.inbound, key) === fingerprint || execution.facts.some(fact => fact.eventKey === key && fact.fingerprint === fingerprint);
   }
-  acceptReport(envelope: InternalTaskEnvelope, fingerprint: string, options: { originalEventKey?: string } = {}): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
+  acceptReport(envelope: InternalTaskEnvelope, fingerprint: string, options: ReportAttribution = {}): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
     if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.receiverAppId || !/^[a-f0-9]{64}$/.test(fingerprint)) return 'rejected';
     if (!['ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT'].includes(envelope.kind)) return 'deferred';
     let result: TaskResult | undefined;
@@ -213,29 +221,38 @@ export class InternalTaskRuntimeStore {
       try { validateInternalTaskResult(candidate, p.outcome); } catch { return 'rejected'; }
       result = candidate;
     }
-    return withFileLockSync(this.path(envelope.parentTaskId), () => {
-      const document = this.read(envelope.parentTaskId);
+    const id = options.originalIdentity;
+    // A conflict replay may rewrite parent/task/root fields; the immutable
+    // intake identity determines the authoritative document and execution.
+    const parentTaskId = id?.parentTaskId ?? envelope.parentTaskId;
+    return withFileLockSync(this.path(parentTaskId), () => {
+      const document = this.read(parentTaskId);
       if (!document) return 'deferred';
-      const key = executionKey(envelope.taskId, envelope.planRevision, envelope.attempt);
+      const taskId = id?.taskId ?? envelope.taskId;
+      const planRevision = id?.planRevision ?? envelope.planRevision;
+      const attempt = id?.attempt ?? envelope.attempt;
+      const producerId = id?.sourceAppId ?? envelope.sourceAppId;
+      const chatId = id?.chatId ?? envelope.executionChatId;
+      const rootId = id?.rootId ?? envelope.executionRootId;
+      const key = executionKey(taskId, planRevision, attempt);
       let execution = own(document.executions, key);
       if (!execution && options.originalEventKey) {
-        // Conflict replay with a rewritten task identity: attribute to the
-        // execution that owns the original event, so the altered fact reconciles
-        // the original operation/downstream instead of being rejected.
+        // Fallback for rows accepted before the immutable identity table:
+        // attribute via durable facts carrying the original event key.
         execution = this.findExecutionByEvent(document, options.originalEventKey);
       }
       if (!execution) return 'rejected';
-      if (execution.producerId !== envelope.sourceAppId) return 'rejected';
+      if (execution.producerId !== producerId) return 'rejected';
       if (!execution.route) return 'deferred';
-      if (execution.route.chatId !== envelope.executionChatId || execution.route.rootId !== envelope.executionRootId) return 'rejected';
+      if (execution.route.chatId !== chatId || execution.route.rootId !== rootId) return 'rejected';
       const eventKey = internalTaskEventKey(envelope), seen = own(document.inbound, eventKey);
       if (seen === fingerprint) return 'duplicate';
       if (seen && !result) return 'rejected';
-      const task = own(document.state.tasks, envelope.taskId);
-      const activeExecution = task?.executionRevision === envelope.planRevision && task.attempt === envelope.attempt
+      const task = own(document.state.tasks, taskId);
+      const activeExecution = task?.executionRevision === planRevision && task.attempt === attempt
         && task.operationId === execution.operationId && task.producerId === execution.producerId
         && task.status !== 'cancelled' && document.state.phase !== 'cancelled';
-      const identity = { eventId: eventKey, parentTaskId: envelope.parentTaskId, planRevision: envelope.planRevision, taskId: envelope.taskId, attempt: envelope.attempt };
+      const identity = { eventId: eventKey, parentTaskId, planRevision, taskId, attempt };
       if (result) {
         const outcome = envelope.payload.outcome as 'completed' | 'failed';
         const factDigest = digest(canonicalJson({ outcome, result }));
@@ -267,7 +284,11 @@ export class InternalTaskRuntimeStore {
   }
 }
 
-import type { InternalInboxClaim, InternalTaskInboxStore } from './internal-task-inbox-store.js';
+import type { InternalInboxClaim, InternalTaskInboxStore, InternalEventIdentity } from './internal-task-inbox-store.js';
+
+/** Conflict attribution: the immutable original identity from intake is
+ * authoritative; the rewritten envelope fields are audit-only. */
+interface ReportAttribution { originalEventKey?: string; originalIdentity?: InternalEventIdentity }
 
 export interface InternalTaskPendingInbox {
   pendingEntries(): Array<{ envelope: InternalTaskEnvelope; fingerprint: string }>;

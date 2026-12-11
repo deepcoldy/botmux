@@ -1,8 +1,9 @@
-import type { InternalTaskInboxStore } from '../core/internal-task-inbox-store.js';
+import type { InternalTaskInboxStore, InternalEventIdentity } from '../core/internal-task-inbox-store.js';
 import type { InternalTaskEnvelope } from './internal-task-protocol.js';
+export interface InternalTaskReportAttribution { originalEventKey?: string; originalIdentity?: InternalEventIdentity }
 export interface InternalTaskReportConsumer {
-  acceptReport(envelope:InternalTaskEnvelope,fingerprint:string,options?:{originalEventKey?:string}):'processed'|'duplicate'|'deferred'|'rejected';
-  hasProcessedReport?(envelope:InternalTaskEnvelope,fingerprint:string,options?:{originalEventKey?:string}):boolean;
+  acceptReport(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):'processed'|'duplicate'|'deferred'|'rejected';
+  hasProcessedReport?(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):boolean;
   listReadyParents?():Array<{parentTaskId:string;epoch:number}>;
 }
 export interface InternalTaskConsumerOptions {
@@ -67,7 +68,7 @@ export class InternalTaskConsumer {
           // The last execution may already have committed. Never call the
           // mutating consumer again after its attempt limit just to find out.
           let recorded:boolean;
-          const attribution={originalEventKey:claim.conflictOriginalKey};
+          const attribution={originalEventKey:claim.conflictOriginalKey,originalIdentity:claim.originalIdentity};
           try{recorded=runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution)??false;}
           catch(error){
             this.options.onError?.(error);
@@ -79,7 +80,7 @@ export class InternalTaskConsumer {
           continue;
         }
         let outcome:ReturnType<InternalTaskReportConsumer['acceptReport']>|'retryable';
-        const attribution={originalEventKey:claim.conflictOriginalKey};
+        const attribution={originalEventKey:claim.conflictOriginalKey,originalIdentity:claim.originalIdentity};
         try{outcome=runtime.acceptReport(claim.envelope,claim.fingerprint,attribution);}
         catch(error){outcome='retryable';this.options.onError?.(error);}
         if(outcome==='processed'||outcome==='duplicate')inbox.settle(claim,'processed',0);

@@ -5,7 +5,12 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../services/sqli
 import { classifyInternalTaskReplay, internalTaskEventKey, type InternalTaskEnvelope } from '../services/internal-task-protocol.js';
 
 export type InternalInboxStatus = 'pending' | 'processing' | 'deferred' | 'retryable' | 'suspended' | 'quarantined' | 'processed';
-export interface InternalInboxClaim { envelope: InternalTaskEnvelope; fingerprint: string; token: string; attempts: number; eventKey: string; conflictOriginalKey?: string; reconcileOnly?: boolean; reconcileAttempts?: number; /** Durable ready epoch captured at claim time, for settlement epoch fencing. */ epoch?: number }
+/** Immutable original execution identity captured at first intake. A conflict
+ * replay may rewrite task/parent/root fields; the conflict path must attribute
+ * to this original identity. Survives inbox payload compaction and covers every
+ * event kind (not only RESULT facts). */
+export interface InternalEventIdentity { parentTaskId: string; taskId: string; planRevision: number; attempt: number; sourceAppId: string; chatId: string | null; rootId: string | null }
+export interface InternalInboxClaim { envelope: InternalTaskEnvelope; fingerprint: string; token: string; attempts: number; eventKey: string; conflictOriginalKey?: string; reconcileOnly?: boolean; reconcileAttempts?: number; /** Durable ready epoch captured at claim time, for settlement epoch fencing. */ epoch?: number; /** Immutable original identity for conflict rows. */ originalIdentity?: InternalEventIdentity }
 /** Receiver-local durable intake. Terminal fingerprints survive compaction. Claims,
  * retry clocks and quarantine survive restart; receiving never runs the consumer. */
 export class InternalTaskInboxStore {
@@ -26,7 +31,12 @@ export class InternalTaskInboxStore {
           parent_id TEXT, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
           next_at INTEGER NOT NULL DEFAULT 0, claim_token TEXT, reason TEXT, conflict_original_key TEXT, reconcile_only INTEGER NOT NULL DEFAULT 0, reconcile_attempts INTEGER NOT NULL DEFAULT 0
         );
-        CREATE TABLE IF NOT EXISTS internal_inbox_ready (parent_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL);`);
+        CREATE TABLE IF NOT EXISTS internal_inbox_ready (parent_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS internal_event_identity (
+          event_key TEXT PRIMARY KEY, parent_task_id TEXT NOT NULL, task_id TEXT NOT NULL,
+          plan_revision INTEGER NOT NULL, attempt INTEGER NOT NULL, source_app_id TEXT NOT NULL,
+          chat_id TEXT, root_id TEXT, created_at INTEGER NOT NULL
+        );`);
       // Additive upgrade of the pre-consumer development inbox. Serialize schema
       // inspection and alterations across receiver processes; never reset data.
       db.exec('BEGIN IMMEDIATE');
@@ -45,19 +55,29 @@ export class InternalTaskInboxStore {
     if (envelope.targetAppId !== this.receiverAppId || !/^[0-9a-f]{64}$/.test(fingerprint)) throw new Error('invalid internal task intake');
     return this.use(db => {
       const key = internalTaskEventKey(envelope);
-      const result = db.prepare('INSERT OR IGNORE INTO internal_inbox (event_key,fingerprint,payload,received_at,parent_id) VALUES (?,?,?,?,?)').run(key,fingerprint,JSON.stringify(envelope),now,envelope.parentTaskId);
-      if(Number(result.changes)===1)return 'new';
-      const previous=db.prepare('SELECT fingerprint FROM internal_inbox WHERE event_key=?').get(key) as {fingerprint:string}|undefined;
-      if(!previous)throw new Error('internal inbox insert not recorded');
-      const replay=classifyInternalTaskReplay(previous.fingerprint,fingerprint);
-      if(replay==='conflict') {
-        // Preserve the conflicting facts separately. RESULT must reach runtime
-        // reconciliation even when its original event was already consumed.
-        const conflictKey=JSON.stringify(['conflict',key,fingerprint]);
-        db.prepare('INSERT OR IGNORE INTO internal_inbox (event_key,fingerprint,payload,received_at,parent_id,status,reason,conflict_original_key) VALUES (?,?,?,?,?,?,?,?)')
-          .run(conflictKey,fingerprint,JSON.stringify(envelope),now,envelope.parentTaskId,envelope.kind==='RESULT'?'pending':'quarantined','event_fingerprint_conflict',key);
-      }
-      return replay;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = db.prepare('INSERT OR IGNORE INTO internal_inbox (event_key,fingerprint,payload,received_at,parent_id) VALUES (?,?,?,?,?)').run(key,fingerprint,JSON.stringify(envelope),now,envelope.parentTaskId);
+        if(Number(result.changes)===1){
+          // First sighting owns the immutable identity; never overwrite on replay.
+          db.prepare('INSERT OR IGNORE INTO internal_event_identity (event_key,parent_task_id,task_id,plan_revision,attempt,source_app_id,chat_id,root_id,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+            .run(key, envelope.parentTaskId, envelope.taskId, envelope.planRevision, envelope.attempt, envelope.sourceAppId, envelope.executionChatId ?? null, envelope.executionRootId ?? null, now);
+          db.exec('COMMIT');
+          return 'new';
+        }
+        const previous=db.prepare('SELECT fingerprint FROM internal_inbox WHERE event_key=?').get(key) as {fingerprint:string}|undefined;
+        if(!previous)throw new Error('internal inbox insert not recorded');
+        const replay=classifyInternalTaskReplay(previous.fingerprint,fingerprint);
+        if(replay==='conflict') {
+          // Preserve the conflicting facts separately. RESULT must reach runtime
+          // reconciliation even when its original event was already consumed.
+          const conflictKey=JSON.stringify(['conflict',key,fingerprint]);
+          db.prepare('INSERT OR IGNORE INTO internal_inbox (event_key,fingerprint,payload,received_at,parent_id,status,reason,conflict_original_key) VALUES (?,?,?,?,?,?,?,?)')
+            .run(conflictKey,fingerprint,JSON.stringify(envelope),now,envelope.parentTaskId,envelope.kind==='RESULT'?'pending':'quarantined','event_fingerprint_conflict',key);
+        }
+        db.exec('COMMIT');
+        return replay;
+      } catch(error) { db.exec('ROLLBACK'); throw error; }
     });
   }
   pendingEntries(): Array<{envelope:InternalTaskEnvelope;fingerprint:string}> {
@@ -80,7 +100,7 @@ export class InternalTaskInboxStore {
     return this.use(db=>{
       db.exec('BEGIN IMMEDIATE');
       try {
-        const rows=db.prepare("SELECT event_key,fingerprint,payload,attempts,conflict_original_key,status,reconcile_only,reconcile_attempts,(SELECT epoch FROM internal_inbox_ready r WHERE r.parent_id=internal_inbox.parent_id) AS ready_epoch FROM internal_inbox WHERE status IN ('pending','deferred','retryable','processing') AND next_at<=? ORDER BY next_at,received_at,rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number;ready_epoch:number|null}>;
+        const rows=db.prepare("SELECT i.event_key,i.fingerprint,i.payload,i.attempts,i.conflict_original_key,i.status,i.reconcile_only,i.reconcile_attempts,(SELECT epoch FROM internal_inbox_ready r WHERE r.parent_id=i.parent_id) AS ready_epoch,ie.parent_task_id AS oi_parent,ie.task_id AS oi_task,ie.plan_revision AS oi_rev,ie.attempt AS oi_attempt,ie.source_app_id AS oi_source,ie.chat_id AS oi_chat,ie.root_id AS oi_root FROM internal_inbox i LEFT JOIN internal_event_identity ie ON ie.event_key=i.conflict_original_key WHERE i.status IN ('pending','deferred','retryable','processing') AND i.next_at<=? ORDER BY i.next_at,i.received_at,i.rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number;ready_epoch:number|null;oi_parent:string|null;oi_task:string|null;oi_rev:number|null;oi_attempt:number|null;oi_source:string|null;oi_chat:string|null;oi_root:string|null}>;
         const claims:InternalInboxClaim[]=[];
         for(const row of rows){
           let envelope:InternalTaskEnvelope;
@@ -98,7 +118,10 @@ export class InternalTaskInboxStore {
           const claimEpoch=row.ready_epoch ?? 0;
           db.prepare("UPDATE internal_inbox SET status='processing',attempts=attempts+?,reconcile_only=?,next_at=?,claim_token=?,parent_id=?,claim_epoch=? WHERE event_key=?")
             .run(reconcileOnly?0:1,reconcileOnly?1:0,now+leaseMs,token,envelope.parentTaskId,claimEpoch,row.event_key);
-          claims.push({envelope,fingerprint:row.fingerprint,token,attempts:row.attempts+(reconcileOnly?0:1),eventKey:row.event_key,epoch:claimEpoch,...(row.conflict_original_key?{conflictOriginalKey:row.conflict_original_key}:{}),...(reconcileOnly?{reconcileOnly:true,reconcileAttempts:row.reconcile_attempts+1}:{})});
+          const originalIdentity: InternalEventIdentity | undefined = row.oi_parent
+            ? { parentTaskId: row.oi_parent, taskId: row.oi_task!, planRevision: row.oi_rev!, attempt: row.oi_attempt!, sourceAppId: row.oi_source!, chatId: row.oi_chat, rootId: row.oi_root }
+            : undefined;
+          claims.push({envelope,fingerprint:row.fingerprint,token,attempts:row.attempts+(reconcileOnly?0:1),eventKey:row.event_key,epoch:claimEpoch,...(row.conflict_original_key?{conflictOriginalKey:row.conflict_original_key}:{}),...(originalIdentity?{originalIdentity}:{}),...(reconcileOnly?{reconcileOnly:true,reconcileAttempts:row.reconcile_attempts+1}:{})});
         }
         db.exec('COMMIT');return claims;
       }catch(error){db.exec('ROLLBACK');throw error;}
