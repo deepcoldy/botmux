@@ -2297,6 +2297,79 @@ describe('HerdrBackend callbacks', () => {
     be.kill();
   });
 
+  describe('configurable idle poll cap', () => {
+    function idleBackend(opts: { idlePollMaxMs?: number } = {}) {
+      let paneText = 'idle';
+      setHerdrResponses([
+        { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },
+        { match: a => a.includes('agent') && a.includes('get'), reply: () => AGENT_GET_REPLY('1-1') },
+        { match: a => a.includes('agent') && a.includes('list'), reply: () => AGENT_LIST_REPLY('1-1') },
+        { match: a => a.includes('read') && (a.includes('agent') || a.includes('pane')), reply: () => PANE_READ_REPLY(paneText) },
+      ]);
+      vi.useFakeTimers();
+      const be = new HerdrBackend(SESSION, { isReattach: true, ...opts });
+      const seen: string[] = [];
+      be.onData(d => seen.push(d));
+      be.spawn('claude', [], { cwd: '/work', cols: 80, rows: 24, env: {} });
+      const reads = () => mockedExecFileSync.mock.calls.filter(call => (call[1] as string[]).includes('read')).length;
+      return { be, seen, reads, setText: (t: string) => { paneText = t; } };
+    }
+
+    it('backs off up to the configured cap and still wakes to 500 ms on output and input', () => {
+      const { be, seen, reads, setText } = idleBackend({ idlePollMaxMs: 30_000 });
+      const start = reads();
+      // Six unchanged polls at 500 ms, then 1, 2, 4, 8, 16 s and the 30 s cap.
+      vi.advanceTimersByTime(3_000);
+      expect(reads() - start).toBe(6);
+      vi.advanceTimersByTime(1_000 + 2_000 + 4_000 + 8_000 + 16_000 + 30_000);
+      expect(reads() - start).toBe(12);
+      vi.advanceTimersByTime(29_999);
+      expect(reads() - start).toBe(12);
+      vi.advanceTimersByTime(1);
+      expect(reads() - start).toBe(13);
+
+      // Output that appears while backed off arrives within one capped
+      // interval, and the cadence is fast again right after it.
+      setText('idle!');
+      vi.advanceTimersByTime(30_000);
+      expect(seen).toEqual(['!']);
+      const afterOutput = reads();
+      vi.advanceTimersByTime(1_000);
+      expect(reads() - afterOutput).toBe(2);
+
+      // Back at the cap, input pulls the pending poll in to 500 ms.
+      vi.advanceTimersByTime(180_000);
+      const beforeInput = reads();
+      be.write('hi');
+      vi.advanceTimersByTime(500);
+      expect(reads() - beforeInput).toBe(1);
+      be.kill();
+    });
+
+    it.each([
+      ['unset', undefined],
+      ['below the 500 ms floor', 499],
+      ['above the 120 s ceiling', 120_001],
+      ['fractional', 1_500.5],
+    ])('keeps the 5 s default cap when the configured cap is %s', (_label, idlePollMaxMs) => {
+      const { be, reads } = idleBackend(idlePollMaxMs === undefined ? {} : { idlePollMaxMs });
+      const start = reads();
+      vi.advanceTimersByTime(3_000 + 1_000 + 2_000 + 4_000 + 5_000);
+      expect(reads() - start).toBe(10);
+      vi.advanceTimersByTime(10_000);
+      expect(reads() - start).toBe(12);
+      be.kill();
+    });
+
+    it('a 500 ms cap disables the backoff', () => {
+      const { be, reads } = idleBackend({ idlePollMaxMs: 500 });
+      const start = reads();
+      vi.advanceTimersByTime(10_000);
+      expect(reads() - start).toBe(20);
+      be.kill();
+    });
+  });
+
   it('onData fresh-spawn baseline: lastText starts empty so listeners see initial output', () => {
     // Counterpart to the reattach test: a fresh spawn keeps lastText='' so
     // listeners attached *before* spawn don't miss output the agent emitted
@@ -2794,6 +2867,19 @@ describe('HerdrBackend callbacks', () => {
       const afterOutput = lists();
       vi.advanceTimersByTime(1_000);
       expect(lists() - afterOutput).toBe(2);
+      be.kill();
+    });
+
+    it('does not skip the list before the configured cap is reached', () => {
+      // Merge adaptation: the skip gate must compare against the bot's
+      // idlePollMaxMs, not the old hard-coded 5 s constant. With a 30 s cap the
+      // delay is 8 s at the t=18 s poll, so the gate is still false there; a
+      // hard-coded 5 s comparison would already skip that poll.
+      const { be, lists } = idleWatchedBackend({ idlePollMaxMs: 30_000 });
+      const start = lists();
+      vi.advanceTimersByTime(20_000);
+      // Six polls at 500 ms, then the 1/2/4/8 s backoff steps (t=4/6/10/18 s).
+      expect(lists() - start).toBe(10);
       be.kill();
     });
 

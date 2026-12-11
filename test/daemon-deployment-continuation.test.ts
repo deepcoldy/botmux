@@ -80,6 +80,9 @@ function manualInput(failPersistence: boolean) {
     getBot: () => ({ config: { cliId: 'codex' } }), sessionCliId: () => 'codex',
     codexCapacityRecoveryCli,
     cancelOrdinaryRecoveryForUserInput: () => {},
+    // The sliced sendWorkerSessionInput references the quota-fallback cancel
+    // helper; this seam does not exercise quota fallback, so a no-op suffices.
+    cancelQuotaFallbackChainSwitch: () => false,
     withTurnCaller: (_session: unknown, message: unknown) => message, bufferTransferInput: () => false,
     afterWorkerIpcBootstrap: (_worker: unknown, effect: () => void) => { effect(); return true; },
   };

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dropdownLabel } from './dashboard-components.js';
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
 import { useT } from './react-hooks.js';
@@ -8,7 +8,6 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
 import {
   updateResponseNeedsRestart,
-  hasDashboardVersionData,
   pollUpdateStatus,
   classifyOtherUpdate,
   observedInstallCompleted,
@@ -16,6 +15,7 @@ import {
   confirmLocalForceUpdate,
   localForceUpdateError,
 } from './update-action.js';
+import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
@@ -49,6 +49,8 @@ interface DashboardSettings {
   groupOwnerNotice: boolean;
   /** Machine-wide default for the #4583 bot-to-bot serial queue (default ON). */
   botToBotSerialInput: boolean;
+  /** Machine-wide bot↔Bot loop breaker (default ON, 100/30min, sender-isolated). */
+  botLoopBreaker: { enabled: boolean; limit: number };
   worktreeRoot: string;
   sessionTmpRoot: string;
   sessionTmpIdleMaxDays: number;
@@ -253,6 +255,14 @@ export function parseSettings(s: any): DashboardSettings {
     groupOwnerNotice: s?.groupOwnerNotice !== false,
     // default ON — only an explicit persisted false disables (server snapshot)
     botToBotSerialInput: s?.botToBotSerialInput !== false,
+    botLoopBreaker: {
+      enabled: s?.botLoopBreaker?.enabled !== false,
+      limit: typeof s?.botLoopBreaker?.limit === 'number'
+        && Number.isSafeInteger(s.botLoopBreaker.limit)
+        && s.botLoopBreaker.limit >= 1 && s.botLoopBreaker.limit <= 10000
+        ? s.botLoopBreaker.limit
+        : 100,
+    },
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
     sessionTmpRoot: typeof s?.sessionTmpRoot === 'string' ? s.sessionTmpRoot : '',
     sessionTmpIdleMaxDays: Number.isSafeInteger(s?.sessionTmpIdleMaxDays) && s.sessionTmpIdleMaxDays >= 0
@@ -418,8 +428,9 @@ export function SettingsPage() {
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
 
-  const [upStatus, setUpStatus] = useState<UpdateStatus | null>(null);
-  const [upStatusError, setUpStatusError] = useState<string | null>(null);
+  const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
+  const upStatus = versionSnapshot.status as UpdateStatus | null;
+  const upStatusError = versionSnapshot.error ? tr(versionSnapshot.error) : null;
   const [upChangelog, setUpChangelog] = useState<ReleaseNote[] | null>(null);
   const [upChangelogOpen, setUpChangelogOpen] = useState(false);
   const [upChangelogOk, setUpChangelogOk] = useState(true);
@@ -465,31 +476,8 @@ export function SettingsPage() {
   }, []);
 
   const fetchStatus = useCallback(async () => {
-    try {
-      const r = await fetch('/api/update/status');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        const message = [body?.error, body?.detail].find(
-          (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0,
-        );
-        setUpStatus(null);
-        setUpStatusError(message ?? `HTTP ${r.status}`);
-        return;
-      }
-      if (!hasDashboardVersionData(body)) {
-        setUpStatus(null);
-        setUpStatusError(tr('update.invalidStatusResponse'));
-        return;
-      }
-      setUpStatus(body as UpdateStatus);
-      setUpStatusError(null);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setUpStatus(null);
-      setUpStatusError(e instanceof Error ? e.message : String(e));
-    }
-  }, [tr]);
+    await dashboardVersionStatus.refresh();
+  }, []);
 
   const fetchAutostart = useCallback(async () => {
     setAutostartLoading(true);
@@ -916,11 +904,9 @@ export function SettingsPage() {
       busy={upBusy}
       message={upMsg}
       onCheck={() => {
-        setUpStatus(null);
         setUpChangelog(null);
         setUpChangelogOpen(false);
         setUpMsg(null);
-        setUpStatusError(null);
         void fetchStatus();
       }}
       onToggleChangelog={() => {
@@ -1229,6 +1215,17 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'botToBotSerialInput'}
             dataAction="toggle-bot-to-bot-serial-input"
             onChange={value => saveBoolean('botToBotSerialInput', value)}
+          />
+          <BotLoopBreakerRow
+            value={settings.botLoopBreaker}
+            disabled={dis || savingKey === 'botLoopBreaker'}
+            onSave={patch => {
+              void props.onSave(
+                'botLoopBreaker',
+                { botLoopBreaker: patch },
+                s => ({ ...s, botLoopBreaker: { ...s.botLoopBreaker, ...patch } }),
+              );
+            }}
           />
         </SettingsBlock>
         <SettingsBlock id="settings-experimental" title={tr('settings.sectionExperimental')}>
@@ -2428,8 +2425,53 @@ function SessionCleanupRow(props: {
   );
 }
 
-export function GroupNamePrefixRow(props: {
-  value: string;
+function BotLoopBreakerRow(props: {
+  value: { enabled: boolean; limit: number };
+  disabled: boolean;
+  onSave(patch: { enabled?: boolean; limit?: number }): void;
+}) {
+  const tr = useT();
+  const [limitDraft, setLimitDraft] = useState(String(props.value.limit));
+  useEffect(() => setLimitDraft(String(props.value.limit)), [props.value.limit]);
+  const parsedLimit = Number(limitDraft);
+  const limitValid = Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 10_000;
+  const limitDirty = limitValid && parsedLimit !== props.value.limit;
+  return (
+    <div className="settings-bot-loop-breaker">
+      <ToggleRow
+        title={tr('settings.botLoopBreaker')}
+        help={tr('settings.botLoopBreakerHelp')}
+        checked={props.value.enabled}
+        disabled={props.disabled}
+        dataAction="toggle-bot-loop-breaker"
+        onChange={value => props.onSave({ enabled: value })}
+      />
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.botLoopBreakerLimitHelp')}>
+          {tr('settings.botLoopBreakerLimit')}
+        </FieldTitle>
+        <input
+          type="number"
+          min={1}
+          max={10000}
+          step={1}
+          inputMode="numeric"
+          value={limitDraft}
+          disabled={props.disabled || !props.value.enabled}
+          aria-label={tr('settings.botLoopBreakerLimit')}
+          onChange={e => setLimitDraft(e.currentTarget.value)}
+          onBlur={() => {
+            if (limitDirty) props.onSave({ limit: parsedLimit });
+            else setLimitDraft(String(props.value.limit));
+          }}
+          onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function GroupNamePrefixRow(props: {  value: string;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
@@ -2995,7 +3037,8 @@ export function UpdateCard(props: {
   let inner: React.ReactNode;
   if (!props.canWrite) {
     inner = <p className="hint-warn">{tr('update.loginRequired')}</p>;
-  } else if (props.statusError) {
+  } else if (props.statusError && !props.status) {
+    // 首次读取就失败、没有任何缓存快照：只给错误与重试。
     inner = (
       <>
         <p className="hint-warn">{tr('update.checkFailed')}: {props.statusError}</p>
@@ -3006,14 +3049,26 @@ export function UpdateCard(props: {
     inner = <LoadingState label={tr('update.loading')} compact />;
   } else {
     const s = props.status;
+    // 已有缓存快照但最近一次读取失败（可能由顶部刷新等共享读取触发）：保留
+    // 版本、待重启等必要动作，只把更新/回滚按 readFailed fail-closed，并在卡内
+    // 显示失败原因与重试入口，不能用纯错误分支把 Restart 一并移除。
+    const errorBanner = props.statusError ? (
+      <p className="hint-warn" role="alert">{tr('update.checkFailed')}: {props.statusError}</p>
+    ) : null;
+    // 最近一次状态读取失败时，缓存快照的能力字段可能已过期：所有会改版本的
+    // 动作（普通更新、本地更新、强制更新、Install Release）一律禁用，只保留
+    // Check（重试）与 Restart（应用已安装版本）。store 失败时已把
+    // updateSupported/rollbackSupported 置 false，但本地开发与 source-release
+    // 分支不看这两个字段，这里用 statusError 统一兜住。
+    const versionActionBlocked = props.statusError !== null;
     // Local-dev: enable the button only when the checkout is a git worktree we
     // can pull; the generic path still requires a supported package manager.
-    const updateDisabled = props.busy || s.sourceReleasePending === true || (s.localDevInstall
-      ? !s.localDevUpdatable
-      : !s.updateSupported);
+    const updateDisabled = props.busy || versionActionBlocked || s.sourceReleasePending === true
+      || (s.localDevInstall ? !s.localDevUpdatable : !s.updateSupported);
     const updateLabel = s.localDevInstall ? tr('update.btnUpdateLocalDev') : tr('update.btnUpdate');
     inner = (
       <>
+        {errorBanner}
         <p className="update-version">
           <span>{tr('update.current')}: <strong>v{s.current}</strong></span>{' '}
           <UpdateBadge status={s} />
@@ -3033,7 +3088,7 @@ export function UpdateCard(props: {
           </button>
           <button type="button" className="page-primary-action" data-up="update" disabled={updateDisabled} onClick={props.onUpdate}>{updateLabel}</button>
           {s.localDevInstall && props.onForceUpdate ? <button type="button" data-up="force-update" disabled={updateDisabled} onClick={props.onForceUpdate}>{tr('update.forceButton')}</button> : null}
-          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
+          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || versionActionBlocked || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
           <button type="button" data-up="restart" disabled={props.busy} onClick={props.onRestart}>{tr('update.btnRestart')}</button>
         </div>
         {s.localDevInstall && props.onForceUpdate ? <p className="hint-warn">{tr('update.forceHint')}</p> : null}

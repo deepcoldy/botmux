@@ -532,6 +532,8 @@ export function selectSessionBackend(opts: {
   backendType: BackendType;
   backendConfig?: RiffBackendConfig | EffectiveMojoConfig | RemoteRunnerConfig | HerdrBackendConfig;
   herdrConfig?: HerdrBackendConfig;
+  /** Bot `herdrIdlePollMaxMs`; independent of placement and `chatTypes`. */
+  herdrIdlePollMaxMs?: number;
   hcHerdrTabTitle?: string;
   remoteBackendState?: RemoteRunnerBackendState;
   /** Canonical local ownership boundary used to keep machine-wide Herdr agent
@@ -661,6 +663,7 @@ export function selectSessionBackend(opts: {
     const isCustomSession = Boolean(configuredSession && configuredSession !== HerdrBackend.managedSessionName());
     const hostSessionName = configuredSession || HerdrBackend.managedSessionName();
     const placement = herdrCfg ? { herdrConfig: herdrCfg, isCustomHost: isCustomSession } : {};
+    const pollCap = opts.herdrIdlePollMaxMs !== undefined ? { idlePollMaxMs: opts.herdrIdlePollMaxMs } : {};
     // A restarted worker must reattach to the SAME shared host selected by the
     // prior generation. Re-selecting from UI current/default state could pick a
     // different workspace, start a duplicate CLI there, and orphan
@@ -693,6 +696,7 @@ export function selectSessionBackend(opts: {
             // A replacement started in the configured host keeps its Tab/split
             // placement instead of falling back to a new workspace.
             ...(recorded.sessionName === hostSessionName ? placement : {}),
+            ...pollCap,
           }),
           isTmuxMode: false,
           isPipeMode: true,
@@ -766,6 +770,7 @@ export function selectSessionBackend(opts: {
             // agent missing on a live host → in-place cold start (create the agent,
             // NOT the session, which already exists).
             isReattach: agentLive,
+            ...pollCap,
           }),
           isTmuxMode: false,
           isPipeMode: true,
@@ -799,6 +804,7 @@ export function selectSessionBackend(opts: {
         ownsSession: false,
         ownsAgent: true,
         ...placement,
+        ...pollCap,
       }),
       isTmuxMode: false,
       isPipeMode: true,

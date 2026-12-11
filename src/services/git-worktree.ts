@@ -560,6 +560,9 @@ export interface WorktreeSafetyStatus {
   ignoredCount: number;
   ignoredFiles: string[];
   ahead: number;
+  /** False when no upstream/base ref or a failed Git probe leaves publication
+   *  status unknown. Optional for older callers; destructive paths require true. */
+  aheadKnown?: boolean;
   unpushedCommits: string[];
   /** Stable snapshot used to reject stale destructive confirmation cards. */
   fingerprint: string;
@@ -764,12 +767,21 @@ export async function worktreeSafetyStatus(worktreePath: string): Promise<Worktr
   const uncommittedFiles = uncommittedEntries.map(entry => entry.path).slice(0, 20);
   const ignoredFiles = ignoredEntries.map(entry => entry.path).slice(0, 20);
   let ahead = 0;
+  let aheadKnown = false;
   let unpushedCommits: string[] = [];
   const head = await tryGit(['rev-parse', '--verify', 'HEAD'], dir, 5_000) ?? '';
   const upstream = await tryGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], dir, 5_000);
+  const readAhead = async (range: string): Promise<number | undefined> => {
+    const count = await tryGit(['rev-list', '--count', range], dir, 10_000);
+    if (count === null || !/^\d+$/.test(count)) return undefined;
+    return Number.parseInt(count, 10);
+  };
   if (upstream) {
-    const count = await tryGit(['rev-list', '--count', `${upstream}..HEAD`], dir, 10_000);
-    ahead = Number.parseInt(count ?? '0', 10) || 0;
+    const count = await readAhead(`${upstream}..HEAD`);
+    if (count !== undefined) {
+      ahead = count;
+      aheadKnown = true;
+    }
     if (ahead > 0) {
       const commits = await tryGit(['log', '--oneline', '--max-count=10', `${upstream}..HEAD`], dir, 10_000);
       unpushedCommits = commits?.split('\n').map(line => line.trim()).filter(Boolean) ?? [];
@@ -778,12 +790,19 @@ export async function worktreeSafetyStatus(worktreePath: string): Promise<Worktr
     const base = await tryGit(['merge-base', 'HEAD', 'origin/HEAD'], dir, 5_000)
       ?? await tryGit(['merge-base', 'HEAD', 'origin/main'], dir, 5_000)
       ?? await tryGit(['merge-base', 'HEAD', 'origin/master'], dir, 5_000);
-    if (head && base && head !== base) {
-      const count = await tryGit(['rev-list', '--count', `${base}..HEAD`], dir, 10_000);
-      ahead = Number.parseInt(count ?? '0', 10) || 0;
-      if (ahead > 0) {
-        const commits = await tryGit(['log', '--oneline', '--max-count=10', `${base}..HEAD`], dir, 10_000);
-        unpushedCommits = commits?.split('\n').map(line => line.trim()).filter(Boolean) ?? [];
+    if (head && base) {
+      if (head === base) {
+        aheadKnown = true;
+      } else {
+        const count = await readAhead(`${base}..HEAD`);
+        if (count !== undefined) {
+          ahead = count;
+          aheadKnown = true;
+        }
+        if (ahead > 0) {
+          const commits = await tryGit(['log', '--oneline', '--max-count=10', `${base}..HEAD`], dir, 10_000);
+          unpushedCommits = commits?.split('\n').map(line => line.trim()).filter(Boolean) ?? [];
+        }
       }
     }
   }
@@ -848,6 +867,7 @@ export async function worktreeSafetyStatus(worktreePath: string): Promise<Worktr
     ignoredCount: ignoredEntries.length,
     ignoredFiles,
     ahead,
+    aheadKnown,
     unpushedCommits,
     fingerprint,
   };

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { bridgeMinimaxForm, bridgeMinimaxPermission, parseMinimaxForm } from '../src/services/minimax-user-input.js';
-import { CodexAskAnswerInvalidError } from '../src/services/codex-user-input.js';
+import { CodexAskAnswerInvalidError, CodexAskCancelledError } from '../src/services/codex-user-input.js';
 const context = { sessionId: 'botmux', larkAppId: 'app', chatId: 'chat', originTurnId: 'turn', env: {} };
 const signal = () => new AbortController().signal;
 const form = (properties: object, required: string[] = []) => ({ mode: 'form', sessionId: 'native', message: 'Choose', requestedSchema: { type: 'object', properties, required } });
@@ -156,6 +156,8 @@ describe('mcode ACP questionnaire bridge', () => {
   });
 
   it.each([
+    ['typed timeout error', new CodexAskCancelledError('timedOut')],
+    ['typed custom input rejected error', new CodexAskCancelledError('cancelled', 'custom input disallowed')],
     ['custom input rejected by the broker', new Error('ask not answered (cancelled: custom input disallowed)')],
     ['invalid answer batch', new CodexAskAnswerInvalidError('ask returned invalid answers for question 1')],
     ['timeout', new Error('ask not answered (timedOut)')],
@@ -183,8 +185,10 @@ describe('mcode ACP questionnaire bridge', () => {
   });
 
   it.each([
-    ['http wrapper', new Error('ask broker HTTP 503: upstream said ask not answered (timedOut)')],
-    ['delivery wrapper', new Error('Confirmation card could not be delivered: feishu detail ask not answered (cancelled: x)')],
+    ['http 502 wrapper', new Error('ask broker HTTP 502: ask not answered (timedOut)')],
+    ['http 503 wrapper', new Error('ask broker HTTP 503: upstream said ask not answered (timedOut)')],
+    ['delivery wrapper', new Error('Confirmation card could not be delivered: ask not answered (cancelled)')],
+    ['delivery detail wrapper', new Error('Confirmation card could not be delivered: feishu detail ask not answered (cancelled: x)')],
   ])('does not fold a wrapped transport/delivery error into cancellation (%s)', async (_name, wrapped) => {
     const ask = vi.fn().mockRejectedValue(wrapped);
     await expect(bridgeMinimaxPermission(context, {
