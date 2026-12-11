@@ -1,18 +1,21 @@
+import { runWithScenarioLifecycle, runScenarioStage, scenarioSignal } from './scenario-lifecycle.js';
 import { CHAT_MODE_SCENARIOS, type ChatModeScenario } from './chat-mode-scenarios.js';
 import { runWithFeishuLane } from './feishu-session.js';
 
 type Hook = () => void | Promise<void>;
+interface RegisteredHook { run: Hook; timeoutMs: number }
 type TestBody = () => void | Promise<void>;
 
 interface RegisteredTest {
   name: string;
   run: TestBody;
+  timeoutMs: number;
 }
 
 interface RegisteredSuite {
   name: string;
-  beforeAll: Hook[];
-  afterAll: Hook[];
+  beforeAll: RegisteredHook[];
+  afterAll: RegisteredHook[];
   tests: RegisteredTest[];
 }
 
@@ -225,16 +228,22 @@ export function describe(name: string, register: () => void): void {
   }
 }
 
-export function beforeAll(hook: Hook, _timeout?: number): void {
-  requireActiveSuite().beforeAll.push(hook);
+export function beforeAll(hook: Hook, timeoutMs = 120_000): void {
+  requireActiveSuite().beforeAll.push({ run: hook, timeoutMs });
 }
 
-export function afterAll(hook: Hook, _timeout?: number): void {
-  requireActiveSuite().afterAll.push(hook);
+// Direct-hook factories (bot-test-factory) run a serial teardown chain:
+// UI close (~20-25s) -> agent report/destroy (outer bound 90s) ->
+// context.close (30s) -> video publish (60s) -> browser.close (30s).
+// The watchdog must exceed the slow-but-progressing sum (~235-265s); each
+// step also has its own bound, so a true hang is stopped there. 300s is the
+// outer backstop, far below the old unbounded teardown.
+export function afterAll(hook: Hook, timeoutMs = 300_000): void {
+  requireActiveSuite().afterAll.push({ run: hook, timeoutMs });
 }
 
-export function it(name: string, run: TestBody, _timeout?: number): void {
-  requireActiveSuite().tests.push({ name, run });
+export function it(name: string, run: TestBody, timeoutMs = 360_000): void {
+  requireActiveSuite().tests.push({ name, run, timeoutMs });
 }
 
 function requireActiveSuite(): RegisteredSuite {
@@ -264,20 +273,38 @@ async function loadSuites(moduleName: string): Promise<RegisteredSuite[]> {
 export async function runFeishuScenario(
   scenario: FeishuScenario,
   laneKey = 'feishu-standalone',
+  signal?: AbortSignal,
 ): Promise<void> {
   const { suite, test } = await resolveScenario(scenario);
 
-  await runWithFeishuLane(laneKey, async () => {
+  await runWithFeishuLane(laneKey, () => runWithScenarioLifecycle(signal, async () => {
     try {
-      for (const hook of suite.beforeAll) await hook();
-      await test.run();
+      for (const hook of suite.beforeAll) {
+        await runScenarioStage(`${scenario} setup`, hook.timeoutMs, async () => { await hook.run(); });
+      }
+      await runScenarioStage(scenario, test.timeoutMs, async () => { await test.run(); });
     } finally {
       // Match test-runner teardown semantics: a partially completed beforeAll may
       // already have created a page or agent. Always execute cleanup so a setup
       // failure cannot leave chat leases alive; the lane retains its Context.
-      for (const hook of [...suite.afterAll].reverse()) await hook();
+      if (!scenarioSignal()?.aborted) {
+        // One hook's failure must not skip the rest (e.g. a defensive task
+        // cleanup after the UI teardown failed). Run them all, then fail the
+        // attempt with the first error so cleanup failures stay visible.
+        let teardownError: unknown;
+        let hasTeardownError = false;
+        for (const hook of [...suite.afterAll].reverse()) {
+          try {
+            await runScenarioStage(`${scenario} teardown`, hook.timeoutMs, async () => { await hook.run(); });
+          } catch (error) {
+            console.error(`[e2e] ${scenario} afterAll hook failed:`, error);
+            if (!hasTeardownError) { teardownError = error; hasTeardownError = true; }
+          }
+        }
+        if (hasTeardownError) throw teardownError;
+      }
     }
-  });
+  }));
 }
 
 async function resolveScenario(scenario: FeishuScenario): Promise<{
