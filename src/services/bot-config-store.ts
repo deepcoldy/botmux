@@ -21,7 +21,7 @@ import { parseSandboxNetworkPolicy, networkPolicySupportError } from '../core/sa
  * （grants / quota）由既有 `/grant` 负责，不在此重复。
  */
 import { normalizeMojoConfig } from '../adapters/backend/mojo-types.js';
-import { normalizeHerdrBackendConfig, resolveHerdrBackendConfig } from '../adapters/backend/types.js';
+import { normalizeHerdrBackendConfig, resolveHerdrBackendConfig, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS } from '../adapters/backend/types.js';
 import { normalizeRemoteRunnerConfig } from '../adapters/backend/remote-runner-config.js';
 import { parseTriggerUserAuthConfig, type TriggerUserAuthConfig } from './trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './external-actor-authorizer.js';
@@ -286,6 +286,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'autoAvoidApproval', configKey: 'autoAvoidApproval', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '飞书开放平台卡审批自动避开 on|off（默认 on）：仅在提交版本前审批预判会命中企业管理员人工审批时介入，草稿态自动二分跳过需审权限并提示手动申请链接；免审账号零改动；off 则直接按原清单提交审批' },
   { key: 'backendType', configKey: 'backendType', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc', 'riff', 'mojo', 'remote-runner'], hint: '会话后端类型：pty=本地 PTY 子进程（默认）｜tmux=tmux 会话｜herdr=herdr 终端复用｜zellij=zellij 多路复用｜zmx=ZMX >=0.7.0 纯文本持久会话（无 Web TUI）｜hc=herdr-core 持久会话（显式选用，需 herdr-core >=0.1.19，支持 Linux 和 macOS，botmux 不自动安装）｜riff=远程 riff agent 服务｜mojo=远程 mojo agent（headless mojo CLI）｜remote-runner=外置 provider；选 riff 时需配置 riff 字段，mojo/remoteRunner 字段可选；unset 回 pty' },
   { key: 'hcHerdrTabs', configKey: 'hcHerdrTabs', kind: 'boolean', effect: 'next-session', clearable: true, hint: '自动为此 bot 的 hc 会话创建 Herdr 标签页 on|off（默认 off），从下次启动或重新接入 worker 起生效' },
+  { key: 'herdrIdlePollMaxMs', configKey: 'herdrIdlePollMaxMs', kind: 'number', effect: 'next-session', clearable: true, min: MIN_HERDR_IDLE_POLL_MAX_MS, max: MAX_HERDR_IDLE_POLL_MAX_MS, hint: 'herdr 后端空闲会话读屏退避上限（毫秒，500–120000，默认 5000）；画面不变时轮询间隔逐步翻倍到此上限，新消息、输入或状态变化立即回到 500ms；会话多时可调大（如 30000）以减少 herdr 子进程；从下次启动或重新接入 worker 起生效；unset 回默认' },
   { key: 'riff', configKey: 'riff', kind: 'json', effect: 'next-session', clearable: true, hint: 'riff 后端配置 JSON（baseUrl/agent/model/jwt 等），仅 backendType=riff 时生效；多用户共享主机上，用 jwtHome 指向该 bot 归属用户的 home（绝对路径）以读到他自己的 ByteCloud 登录态；unset 清除' },
   { key: 'mojo', configKey: 'mojo', kind: 'json', effect: 'next-session', clearable: true, hint: 'mojo 后端配置 JSON，仅 backendType=mojo 时生效，全部可选：cloud/localDaemon/baseUrl/ppeEnv/workspaceId/agentId/idleTimeoutSec/busyWaitSec/stream/systemPrompt/jwt/jwtEnv/env；model 与二进制路径请用顶层 model / cliPathOverride（写在此处会被拒绝）；unset 清除' },
   { key: 'remoteRunner', configKey: 'remoteRunner', kind: 'json', effect: 'next-session', clearable: true, hint: '通用 Remote Runner 协议配置 JSON（expectedProvider/requiredCapabilities/handshakeTimeoutMs/operationTimeoutMs/delegatedSlashCommands）；delegatedSlashCommands 仅允许 /adopt、/detach、/disconnect（默认关闭，下次 provider 启动生效）；provider 可执行文件用 cliPathOverride 指定；不得写入凭据；unset 清除' },

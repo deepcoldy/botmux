@@ -56,6 +56,10 @@
 - 读取工作区 / Tab / 窗格列表失败时直接报错，不会把「没读到」当成「没有」去新建工作区或 Tab。只有会话里确实一个工作区都没有时，才新建一个，标签用 `workspace` 配置值（没填时为 `botmux`）。
 - CLI 退出后关闭它留下的空窗格；重启或崩溃重试时沿用同一放置配置，回到原来的 Tab / 分屏。
 
+## 空闲读屏频率
+
+和放置无关的单独字段，写在机器人顶层（不在 `herdr` 块里）：`"herdrIdlePollMaxMs": 30000`。画面不变时读屏间隔从 500ms 逐步翻倍到这个上限，默认 5000，可填 500–120000；新输出、新消息或状态变化立即回到 500ms。`/botconfig unset herdrIdlePollMaxMs` 清除回默认。接管（adopt）的外部窗格不读这个字段，固定 5000。详见 [bots.json](../docs-site/docs/zh/bots-json.md) 的同名字段。
+
 ## 包装脚本
 
 `cliPathOverride` 指向包装脚本时，按 `cliId` 或可执行文件名前缀识别 agent 种类（如 `claude-botmux` 识别为 `claude`），不需要再套一层名叫 `claude` 的壳。
