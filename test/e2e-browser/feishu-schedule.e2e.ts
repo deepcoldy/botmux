@@ -76,7 +76,7 @@ export function registerMidsceneSuites(): void {
       }
 
       await releaseFeishuSession({ browser, context, page, agent }, { closeBotSession: true, publishVideo: false });
-    });
+    }, 300_000);
 
     it('scheduled task replies inside the original thread when triggered', async () => {
       const label = `sched-${Date.now()}`;

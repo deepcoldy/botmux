@@ -1,3 +1,4 @@
+import { runWithScenarioLifecycle } from './scenario-lifecycle.js';
 import { defineNode, z } from '@midscene/test';
 import { defineTestProject } from '@midscene/test/config';
 import { runWithE2EVideoLabel } from './e2e-video.js';
@@ -30,14 +31,14 @@ const runScenario = defineNode({
   async execute(ctx) {
     const laneKey = ctx.scope === 'case' ? ctx.case.projectName : ctx.document.projectName;
     if (ctx.scope !== 'case') {
-      await runFeishuScenario(ctx.input.scenario, laneKey);
+      await runFeishuScenario(ctx.input.scenario, laneKey, ctx.signal);
       return;
     }
     // The report scope gives the Pages index and Summary this step's
     // screenshots and deep link; the video label names its page recording.
     await runWithReportScope(ctx as ReportScopeContext, () =>
       runWithE2EVideoLabel(ctx.case.name, ctx.input.scenario, () =>
-        runFeishuScenario(ctx.input.scenario, laneKey),
+        runFeishuScenario(ctx.input.scenario, laneKey, ctx.signal),
       ),
     );
   },
@@ -48,7 +49,7 @@ const openAndSendNode = defineNode({
   description: 'Open Feishu Messenger and send the case prompt. Codex also opens the thread and clicks 直接开启会话 before any streaming-card wait.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return openAndSend(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
   },
 });
 
@@ -57,7 +58,7 @@ const waitForStreamingCardNode = defineNode({
   description: 'Wait until the current session streaming card is visible. Codex cases skip this.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return waitForStreamingCardPhase(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => waitForStreamingCardPhase(ctx), true);
   },
 });
 
@@ -66,7 +67,7 @@ const waitForBotResponseNode = defineNode({
   description: 'Wait for the Claude ACK reply bubble, or a Codex-side response. The card title 等待输入 is not the success gate.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return waitForBotResponse(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => waitForBotResponse(ctx), true);
   },
 });
 
@@ -75,7 +76,7 @@ const showStreamingOutputNode = defineNode({
   description: 'Unfold 更多操作 on the streaming card and turn 显示输出 on. Codex cases skip this.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return showStreamingOutputPhase(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => showStreamingOutputPhase(ctx), true);
   },
 });
 
@@ -84,7 +85,7 @@ const closeNode = defineNode({
   description: 'Click 关闭会话. The page recording is published when its case page closes.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return closeFeishuPhase(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => closeFeishuPhase(ctx), true);
   },
 });
 

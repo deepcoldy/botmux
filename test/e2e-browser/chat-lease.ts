@@ -65,7 +65,9 @@ export function acquireLease(
   key: string,
   mode: LeaseMode,
   timeoutMs = LEASE_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<() => void> {
+  signal?.throwIfAborted();
   const state = stateFor(key);
   return new Promise((resolve, reject) => {
     let released = false;
@@ -80,37 +82,57 @@ export function acquireLease(
       mode,
       grant: () => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         resolve(release);
       },
     };
-    const timer = setTimeout(() => {
+    const cancel = (error: unknown) => {
       const index = state.queue.indexOf(waiter);
-      if (index >= 0) state.queue.splice(index, 1);
+      if (index < 0) return;
+      state.queue.splice(index, 1);
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       pump(state);
-      reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${mode} chat lease ${key}`));
-    }, timeoutMs);
+      reject(error);
+    };
+    const abort = () => cancel(signal?.reason);
+    const timer = setTimeout(() => cancel(new Error(`Timed out after ${timeoutMs}ms waiting for ${mode} chat lease ${key}`)), timeoutMs);
+    signal?.addEventListener('abort', abort, { once: true });
     state.queue.push(waiter);
     pump(state);
   });
 }
 
-const pageLeases = new WeakMap<Page, Set<string>>();
+const pageLeases = new WeakMap<Page, Map<string, Promise<void>>>();
 
-/**
- * Hold `key` until `page` closes. A page that already holds the key keeps its
- * lease, so a case that took `dm:<bot>` exclusively can still call `openChat`.
- */
-export async function holdLeaseForPage(page: Page, key: string, mode: LeaseMode): Promise<void> {
-  const held = pageLeases.get(page) ?? new Set<string>();
+/** Await the same pending acquisition on repeated calls. A closed page cancels
+ * its waiter immediately, so it cannot starve another lane for 25 minutes. */
+export function holdLeaseForPage(page: Page, key: string, mode: LeaseMode): Promise<void> {
+  if (page.isClosed()) return Promise.reject(new Error('Cannot acquire a chat lease for a closed page'));
+  const held = pageLeases.get(page) ?? new Map<string, Promise<void>>();
   pageLeases.set(page, held);
-  if (held.has(key)) return;
-  held.add(key);
-  const release = await acquireLease(key, mode);
-  if (page.isClosed()) {
-    release();
-    return;
-  }
-  page.once('close', release);
+  const existing = held.get(key);
+  if (existing) return existing;
+  const controller = new AbortController();
+  const close = () => controller.abort(new Error('Page closed while waiting for a chat lease'));
+  page.once('close', close);
+  const acquisition = acquireLease(key, mode, LEASE_TIMEOUT_MS, controller.signal).then(release => {
+    page.removeListener?.('close', close);
+    if (page.isClosed()) {
+      release();
+      throw new Error('Page closed while acquiring a chat lease');
+    }
+    page.once('close', release);
+  }).catch(error => {
+    // A timeout (page still open) leaves the once-close listener attached; drop
+    // it so a long-lived page does not accumulate dead waiters. A close-driven
+    // abort already auto-removed the once listener; this remove is then a no-op.
+    page.removeListener?.('close', close);
+    held.delete(key);
+    throw error;
+  });
+  held.set(key, acquisition);
+  return acquisition;
 }
 
 export function dmLeaseKey(botName: string): string {
