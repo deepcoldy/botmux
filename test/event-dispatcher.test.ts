@@ -1978,6 +1978,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
     messageId: string,
     queuePostAdmissionOutput?: (output: unknown) => void,
     queuePostAdmissionControl?: (event: unknown) => void,
+    chatModeAttempt?: any,
   ) => runtime.processDurableMessage({
     eventType: 'lark.im.message.receive_v1',
     eventId: `im.message.receive_v1:${MY_APP_ID}:${messageId}`,
@@ -1998,6 +1999,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
     signal: new AbortController().signal,
     queuePostAdmissionOutput: queuePostAdmissionOutput ?? (() => undefined),
     queuePostAdmissionControl: queuePostAdmissionControl ?? (() => undefined),
+    ...(chatModeAttempt ? { chatModeAttempt } : {}),
   });
 
   it.each(['topic', 'group'] as const)('keeps the durable %s inbox ordering while a bot listener is screening', async chatMode => {
@@ -2217,35 +2219,55 @@ describe('Lark event dispatcher — durable primary processor', () => {
     }
   });
 
-  it('routes without opening WS and returns the admitted canonical Session', async () => {
-    setupBotState({ allowedUsers: [USER_OPEN_ID] });
-    mockGetChatMode.mockResolvedValue('group');
-    const handlers = makeHandlers();
-    handlers.handleNewTopic.mockImplementation(async (_data: any, ctx: any) => {
-      ctx.ingressAdmission = { admitted: true };
-    });
-    handlers.resolveDurableSession = vi.fn(() => ({
-      sessionId: 'session-primary', chatId: 'chat-primary', rootMessageId: 'msg-primary',
-      scope: 'thread', title: 'Primary', status: 'active',
-      createdAt: '2026-10-06T00:00:00.000Z', larkAppId: MY_APP_ID,
-    }));
-    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
-    expect(capturedWsClientOptions).toBeUndefined();
-    const data = makeUserMessageEvent({
-      senderOpenId: USER_OPEN_ID,
-      content: JSON.stringify({ text: '@BotA hello' }),
-      messageId: 'msg-primary',
-      chatId: 'chat-primary',
-      chatType: 'group',
-      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
-    });
-    await expect(processPrimary(runtime, data, 'msg-primary')).resolves.toMatchObject({
-      kind: 'admitted',
-      session: { sessionId: 'session-primary' },
-    });
-    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
-    runtime.close();
-  });
+  it.each(['none', 'matching', 'mismatched'] as const)(
+    'routes without opening WS and returns the admitted canonical Session (event attempt=%s)',
+    async attemptKind => {
+      __resetAnchorQueues();
+      __resetEventClaimsForTest();
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const messageId = `msg-primary-${attemptKind}`;
+      mockGetChatMode.mockReset().mockResolvedValue('group');
+      const resolveLenient = vi.fn(async () => 'group' as const);
+      const attempt = attemptKind === 'none' ? undefined : {
+        larkAppId: MY_APP_ID,
+        chatId: attemptKind === 'matching' ? 'chat-primary' : 'oc_unrelated_chat',
+        resolveStrict: vi.fn(async () => 'unknown' as const),
+        resolveLenient,
+      };
+      const handlers = makeHandlers();
+      handlers.handleNewTopic.mockImplementation(async (_data: any, ctx: any) => {
+        ctx.ingressAdmission = { admitted: true };
+      });
+      handlers.resolveDurableSession = vi.fn(() => ({
+        sessionId: 'session-primary', chatId: 'chat-primary', rootMessageId: messageId,
+        scope: 'thread', title: 'Primary', status: 'active',
+        createdAt: '2026-10-06T00:00:00.000Z', larkAppId: MY_APP_ID,
+      }));
+      const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+      expect(capturedWsClientOptions).toBeUndefined();
+      const data = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: '@BotA hello' }),
+        messageId,
+        chatId: 'chat-primary',
+        chatType: 'group',
+        mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+      });
+      await expect(processPrimary(runtime, data, messageId, undefined, undefined, attempt)).resolves.toMatchObject({
+        kind: 'admitted',
+        session: { sessionId: 'session-primary' },
+      });
+      expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+      if (attemptKind === 'matching') {
+        expect(resolveLenient).toHaveBeenCalledOnce();
+        expect(mockGetChatMode).not.toHaveBeenCalled();
+      } else {
+        expect(resolveLenient).not.toHaveBeenCalled();
+        expect(mockGetChatMode).toHaveBeenCalledOnce();
+      }
+      runtime.close();
+    },
+  );
 
   it.each([true, false])(
     'does not trust a replica-local solo-group cache for primary routing (ownsSession=%s)',
