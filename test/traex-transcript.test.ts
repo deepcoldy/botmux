@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -3608,6 +3608,61 @@ describe('createTraexHistoryDeltaCursor (polled history.jsonl receipt, #3583)', 
     expect(cursor.match(target, (sid) => sid === 'sid-64')).toEqual({
       found: true,
       cliSessionId: 'sid-64',
+    });
+  });
+
+  it('R2-A: same-inode truncate-and-regrow to the same size is detected by the content anchor', () => {
+    const target = 'copytruncate same-size receipt';
+    const receipt = histLine('owned-sid', target);
+    const basePrefix = 'p'.repeat(62);
+    writeFileSync(histPath, basePrefix);
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    // Advance the frontier to a position POS with unrelated bytes, then poll so
+    // the cursor records the tail anchor and pos == POS.
+    appendFileSync(histPath, 'n'.repeat(113));
+    const pos = statSync(histPath).size;
+    expect(pos).toBe(175);
+    cursor.match(target);
+    const inoBefore = statSync(histPath).ino;
+
+    // copytruncate-shaped rewrite: same path, same inode, regrown to exactly
+    // POS before the next poll, with the receipt inside [baseByte, POS).
+    let rewritten = 'q'.repeat(baseByte) + receipt;
+    rewritten += 'd'.repeat(Math.max(0, pos - Buffer.byteLength(rewritten)));
+    writeFileSync(histPath, rewritten);
+    const st = statSync(histPath);
+    expect(st.ino).toBe(inoBefore);
+    expect(st.size).toBe(pos);
+
+    expect(cursor.match(target, (sid) => sid === 'owned-sid')).toEqual({
+      found: true,
+      cliSessionId: 'owned-sid',
+    });
+    expect(
+      traexHistoryMatchDelta(histPath, baseByte, target, (sid) => sid === 'owned-sid'),
+    ).toEqual({ found: true, cliSessionId: 'owned-sid' });
+  });
+
+  it('R2-B: unlink/recreate (even with inode reuse) still surfaces the new receipt', () => {
+    const target = 'recreated file receipt';
+    const receipt = histLine('new-sid', target);
+    writeFileSync(histPath, 'p'.repeat(40));
+    const baseByte = statSync(histPath).size;
+    const cursor = createTraexHistoryDeltaCursor(histPath, baseByte);
+    appendFileSync(histPath, histLine('old-noise', 'z'.repeat(60)));
+    const oldSize = statSync(histPath).size;
+    cursor.match(target);
+
+    unlinkSync(histPath);
+    let recreated = 'q'.repeat(baseByte) + receipt;
+    recreated += 'd'.repeat(Math.max(0, oldSize - Buffer.byteLength(recreated)));
+    writeFileSync(histPath, recreated);
+    expect(statSync(histPath).size).toBe(oldSize);
+
+    expect(cursor.match(target, (sid) => sid === 'new-sid')).toEqual({
+      found: true,
+      cliSessionId: 'new-sid',
     });
   });
 });

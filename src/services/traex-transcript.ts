@@ -1621,6 +1621,12 @@ export function traexHistoryMatchDelta(
  *    predate this submit and must never be confirmed as its receipt; the
  *    observed candidates are retained since a line already seen stays valid
  *    submit evidence and ownership must keep being re-probed;
+ *  - dev/ino/size cannot by themselves prove a same-inode truncate-and-regrow
+ *    (copytruncate) or an unlink/recreate that reuses an inode and returns to
+ *    the same size before the next poll. The cursor therefore keeps bounded
+ *    head/tail content anchors of the consumed prefix and re-checks them each
+ *    poll; a mismatch forces the same baseFloor re-base, so a rewrite-inserted
+ *    receipt in `[baseFloor, pos)` is not permanently skipped;
  *  - bounds the candidate cache to 64 distinct session ids; if a distinct id
  *    has to be dropped, ownership queries fall back to the authoritative
  *    stateless baseline scan so a late-owned dropped line is still found.
@@ -1631,8 +1637,9 @@ export interface TraexHistoryDeltaCursor {
   /** Scan newly appended bytes for the submit text; `acceptSid` is re-evaluated
    *  live, including against same-text lines observed on earlier polls. */
   match(expectedText: string, acceptSid?: TraexHistorySidFilter): TraexHistoryMatch;
-  /** Cumulative bytes actually read from disk since the cursor was created
-   *  (tests/benchmarks assert the incremental-read bound). */
+  /** Bytes pulled into the matching/parse path since creation (the incremental
+   *  data-read bound; bounded head/tail anchor verification reads are a fixed
+   *  per-poll constant and are excluded). Tests/benchmarks assert the bound. */
   bytesRead(): number;
 }
 
@@ -1642,6 +1649,12 @@ export interface TraexHistoryDeltaCursor {
 // ownership query by falling back to the authoritative full baseline scan
 // (see `overflowed`), so the bound can never lose a late-owned receipt.
 const TRAEX_HISTORY_CURSOR_MAX_CANDIDATES = 64;
+// Bounded content anchors of the consumed prefix. dev/ino/size alone cannot prove
+// a same-inode truncate-and-regrow (copytruncate) or unlink/recreate that
+// reuses an inode and returns to the same size before the next poll. Verifying
+// these two windows each poll is O(ANCHOR_BYTES) and detects a rewrite of the
+// head/tail of the read window, after which the cursor re-bases to baseFloor.
+const TRAEX_HISTORY_CURSOR_ANCHOR_BYTES = 8192;
 
 export function createTraexHistoryDeltaCursor(
   path: string,
@@ -1658,6 +1671,10 @@ export function createTraexHistoryDeltaCursor(
   // changes dev/ino even when the new size equals or exceeds `pos`; a bare
   // size comparison cannot see that case.
   let identity: { dev: number; ino: number } | undefined;
+  // Content anchors over the consumed prefix, used to detect a same-inode
+  // rewrite that metadata (ino/size/ctime) cannot distinguish from an append.
+  let tailAnchor = Buffer.alloc(0);
+  let headAnchor: Buffer | undefined;
   // Session ids of complete same-text lines seen so far, in arrival order,
   // deduped (undefined at most once). Earliest-first preserves the stateless
   // scan's "earliest passing line wins" ordering.
@@ -1665,6 +1682,37 @@ export function createTraexHistoryDeltaCursor(
   const seenSids = new Set<string>();
   let overflowed = false;
   let totalBytesRead = 0;
+
+  const readRange = (offset: number, length: number): Buffer | undefined => {
+    if (length <= 0) return Buffer.alloc(0);
+    const out = Buffer.alloc(length);
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, 'r');
+      const n = readSync(fd, out, 0, length, offset);
+      return n === length ? out : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  };
+
+  // True when the bytes at the recorded frontier still match what was read.
+  // A mismatch means the file was rewritten/recreated underneath us, so the
+  // monotonic `pos` no longer indexes a stable append-only generation.
+  const anchorsIntact = (): boolean => {
+    if (tailAnchor.length > 0) {
+      const start = pos - tailAnchor.length;
+      const current = readRange(start, tailAnchor.length);
+      if (!current || !current.equals(tailAnchor)) return false;
+    }
+    if (headAnchor && headAnchor.length > 0) {
+      const currentHead = readRange(baseFloor, headAnchor.length);
+      if (!currentHead || !currentHead.equals(headAnchor)) return false;
+    }
+    return true;
+  };
 
   const rememberCandidate = (cliSessionId: string | undefined): void => {
     const key = cliSessionId ?? '';
@@ -1716,16 +1764,25 @@ export function createTraexHistoryDeltaCursor(
     const nextIdentity = { dev: st.dev, ino: st.ino };
     const identityChanged = identity !== undefined
       && (identity.dev !== nextIdentity.dev || identity.ino !== nextIdentity.ino);
+    // Content anchors catch the cases inode/size miss: same-inode
+    // truncate-and-regrow to the same size, or unlink/recreate whose inode is
+    // reused. Verify before trusting `pos`; a broken anchor forces a re-base.
+    const anchorBroken = identity !== undefined && !anchorsIntact();
     if (identity === undefined) {
       identity = nextIdentity;
-    } else if (identityChanged || st.size < pos) {
-      // The path now points at a different inode (atomic rename/replace), or
-      // the same inode was truncated. Restart the read at the paste-time
-      // boundary rather than 0: rescanning below `baseFloor` would confirm a
-      // same-text line from an EARLIER turn as this submit's receipt.
+    } else if (identityChanged || st.size < pos || anchorBroken) {
+      // The path now points at a different inode (atomic rename/replace), the
+      // same inode was truncated, or the read window's content was rewritten.
+      // Restart the read at the paste-time boundary rather than 0: rescanning
+      // below `baseFloor` would confirm a same-text line from an EARLIER turn
+      // as this submit's receipt. Observed candidates are retained (a line
+      // already seen stays valid evidence); the fresh scan may add the
+      // rewrite-inserted receipt.
       identity = nextIdentity;
       pos = baseFloor;
       pending = Buffer.alloc(0);
+      tailAnchor = Buffer.alloc(0);
+      headAnchor = undefined;
     }
     if (st.size <= pos) return { found: false };
 
@@ -1743,11 +1800,28 @@ export function createTraexHistoryDeltaCursor(
     }
     if (bytes <= 0) return { found: false };
     totalBytesRead += bytes;
+    const raw = buf.subarray(0, bytes);
     pos += bytes;
 
+    // Roll the bounded tail anchor and capture the head window once, so the
+    // next poll can prove the consumed prefix was not rewritten.
+    tailAnchor = tailAnchor.length > 0
+      ? Buffer.concat([tailAnchor, raw])
+      : Buffer.from(raw);
+    if (tailAnchor.length > TRAEX_HISTORY_CURSOR_ANCHOR_BYTES) {
+      tailAnchor = tailAnchor.subarray(
+        tailAnchor.length - TRAEX_HISTORY_CURSOR_ANCHOR_BYTES,
+      );
+    }
+    if (headAnchor === undefined) {
+      headAnchor = Buffer.from(raw.subarray(
+        0, Math.min(TRAEX_HISTORY_CURSOR_ANCHOR_BYTES, raw.length),
+      ));
+    }
+
     const chunk = pending.length > 0
-      ? Buffer.concat([pending, buf.subarray(0, bytes)])
-      : buf.subarray(0, bytes);
+      ? Buffer.concat([pending, raw])
+      : raw;
     const lastNewline = chunk.lastIndexOf(0x0a);
     let complete: Buffer;
     if (lastNewline < 0) {
