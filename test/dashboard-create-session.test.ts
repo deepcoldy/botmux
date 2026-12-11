@@ -25,6 +25,7 @@ vi.mock('../src/services/created-groups-store.js', () => ({
   recordCreatedGroup: vi.fn(),
 }));
 vi.mock('../src/services/session-store.js', () => ({
+  hasInternalTaskSessionBinding: (s: Session) => Object.hasOwn(s, 'internalTask'),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),

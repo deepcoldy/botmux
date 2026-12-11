@@ -291,6 +291,56 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each(['unchanged', 'generation', 'replacement', 'provider'] as const)(
+    'retries a prepared close only on its original worker (%s)', async change => {
+      const { ds, worker } = canonicalFixture();
+      const stopped = vi.fn();
+      const fail = vi.spyOn(sessionStore, 'closeSession').mockImplementationOnce(() => {
+        throw new Error('session unavailable after acknowledged prepare');
+      });
+      try {
+        await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({ ok: false });
+      } finally { fail.mockRestore(); }
+      expect(ds.remoteCloseState?.phase).toBe('prepared');
+      if (change === 'generation') ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+      if (change === 'replacement') ds.worker = createFakeWorker() as never;
+      if (change === 'provider') {
+        worker!.emit('message', {type:'remote_backend_state',
+          state:{...ds.session.remoteBackendState!, generation:2, remoteSessionId:'remote-2'}});
+        expect(sessionStore.getOwnedSession(ds.session.sessionId)?.remoteBackendState?.generation).toBe(2);
+      }
+      const outcome = await closeSession(ds.session.sessionId, { onExecutionStopped: stopped });
+      expect(worker!.send.mock.calls.filter(([m]) => m.type === 'close')).toHaveLength(1);
+      if (change === 'unchanged') {
+        expect(outcome).toMatchObject({ ok: true, outcome: 'closed' });
+        expect(stopped).toHaveBeenCalledOnce();
+      } else {
+        expect(outcome).toMatchObject({ ok: false });
+        expect(stopped).not.toHaveBeenCalled();
+        expect(sessionStore.getOwnedSession(ds.session.sessionId)?.status).toBe('active');
+      }
+    },
+  );
+
+  it.each(['lost-fence', 'new-provider'] as const)('rejects %s between close ACK and commit', async change => {
+    const { ds, worker } = canonicalFixture();
+    const stopped = vi.fn();
+    worker!.send.mockImplementation((m:{type:string;requestId?:string}) => {
+      if (m.type !== 'close') return;
+      queueMicrotask(() => {
+        worker!.emit('message', {type:'close_result', requestId:m.requestId, ok:true});
+        queueMicrotask(() => {
+          if (change === 'lost-fence') ds.remoteCloseState = undefined;
+          else worker!.emit('message', {type:'remote_backend_state',
+            state:{...ds.session.remoteBackendState!, generation:2, remoteSessionId:'remote-2'}});
+        });
+      });
+    });
+    await expect(closeSession(ds.session.sessionId,{onExecutionStopped:stopped})).resolves.toMatchObject({ok:false});
+    expect(stopped).not.toHaveBeenCalled();
+    expect(sessionStore.getOwnedSession(ds.session.sessionId)?.status).toBe('active');
+  });
+
   it('does not attest a remote close when the provider rejected it', async () => {
     const { ds, worker } = createFixture(true);
     const stopped = vi.fn();

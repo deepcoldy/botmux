@@ -1,11 +1,13 @@
 import { hasInternalNativeClose } from '../core/internal-task-native-close.js';
 import {validInternalHostUsageSummary,type InternalHostUsageSummary} from './internal-task-usage-summary.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { INTERNAL_TASK_PREFIX, isInternalTaskEnvelope, isInternalTaskId, internalTaskEventKey, internalTaskFingerprint, type InternalTaskEnvelope } from './internal-task-protocol.js';
 
+type TerminalPolicy=(sessionId:string,turnId:string,workerGeneration:number)=>boolean;
 type InternalSlotStopProof={reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null};
 function validSlotStopProof(value:unknown):value is InternalSlotStopProof{
  if(!value||typeof value!=='object'||Array.isArray(value))return false;const p=value as Record<string,unknown>;
@@ -53,6 +55,7 @@ class TransportDatabase {
         CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY,event_id TEXT NOT NULL,target_app TEXT NOT NULL,envelope TEXT NOT NULL,fingerprint TEXT NOT NULL,round INTEGER NOT NULL DEFAULT 0,last_at INTEGER NOT NULL,received_at INTEGER);
         CREATE TABLE IF NOT EXISTS worker_confirmations (execution_id TEXT NOT NULL,block_id TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(execution_id,block_id));
         CREATE TABLE IF NOT EXISTS worker_slots (control_id TEXT PRIMARY KEY,session_id TEXT NOT NULL UNIQUE,worker_generation INTEGER,turn_id TEXT);
+        CREATE TABLE IF NOT EXISTS worker_retired_turns (session_id TEXT NOT NULL,turn_id TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(session_id,turn_id,generation));
         CREATE TABLE IF NOT EXISTS worker_slot_stop_pending (session_id TEXT PRIMARY KEY,control_id TEXT NOT NULL,proof TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_stopped (control_id TEXT PRIMARY KEY,proof TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_quarantine (kind TEXT NOT NULL,id TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(kind,id));
@@ -488,68 +491,119 @@ export class InternalTaskWorkerInbox {
   bindSlotExecution(sessionId:string,turnId:string,workerGeneration:number):void{
     if(!isInternalTaskId(turnId)||!Number.isSafeInteger(workerGeneration)||workerGeneration<1)throw new Error('invalid_internal_slot_executor');
     this.store.transaction(db=>{
-      const row=db.prepare('SELECT worker_generation FROM worker_slots WHERE session_id=?').get(sessionId) as {worker_generation:number|null}|undefined;
+      const row=db.prepare('SELECT worker_generation,turn_id FROM worker_slots WHERE session_id=?').get(sessionId) as {worker_generation:number|null;turn_id:string|null}|undefined;
       if(!row)throw new Error('internal_worker_slot_missing');
-      if(row.worker_generation!==null&&row.worker_generation>workerGeneration)throw new Error('stale_internal_slot_executor');
-      db.prepare('UPDATE worker_slots SET worker_generation=?,turn_id=? WHERE session_id=?').run(workerGeneration,turnId,sessionId);
-      // A successful bind proves the worker started and supersedes any
-      // speculative never-started stop intent recorded in the release gap.
-      // Remove it in the same write transaction so a later precise native-close
-      // proof is not rejected as conflicting and recoverSlotStops() does not
-      // resurrect a no-start STOPPED after restart.
+      // A native bind proves that a pending no-start assumption was overtaken.
+      // Invalidate it atomically with binding; never erase a real stop proof.
       const pending=db.prepare('SELECT proof FROM worker_slot_stop_pending WHERE session_id=?').get(sessionId) as {proof:string}|undefined;
-      if(pending&&parseSlotStopProof(pending.proof)?.reason==='never_started'){
+      if(pending){
+        const prior=parseSlotStopProof(pending.proof);
+        if(prior?.reason!=='never_started')throw new Error('internal_worker_slot_stopping');
         db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);
       }
+      if(row.worker_generation!==null&&row.worker_generation>workerGeneration)throw new Error('stale_internal_slot_executor');
+      if(row.worker_generation===workerGeneration && row.turn_id===turnId)return;
+      if(db.prepare('SELECT 1 FROM worker_retired_turns WHERE session_id=? AND turn_id=? AND generation=?').get(sessionId,turnId,workerGeneration))throw new Error('stale_internal_slot_executor');
+      if(row.worker_generation===workerGeneration && row.turn_id!==null){
+        db.prepare('INSERT OR IGNORE INTO worker_retired_turns VALUES(?,?,?)').run(sessionId,row.turn_id,workerGeneration);
+      }
+      db.prepare('UPDATE worker_slots SET worker_generation=?,turn_id=? WHERE session_id=?').run(workerGeneration,turnId,sessionId);
     });
   }
-  releaseSlot(sessionId:string,proof:{reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null}):boolean{
+  private get stopDirectory():string {
+    return join(this.dataDir,'internal-task-stop-intents-v1',hash(this.appId));
+  }
+  // Only native terminal events have no other recovery source. Native closes
+  // have a host receipt and unstarted cancellations remain pending in controls.
+  // Persist the exact binding before the first SQLite write. A stale journal
+  // can never create an execution or release a replacement worker.
+  releaseSlot(sessionId:string,proof:InternalSlotStopProof):boolean {
     if(!validSlotStopProof(proof))throw new Error('invalid_internal_slot_stop_proof');
+    if(proof.reason!=='native_terminal')return this.recordSlotStop(sessionId,proof);
+    return this.stageTerminal(sessionId,proof);
+  }
+  // The callback can require inbox reads itself. Journal even before those
+  // reads, and require the same policy to be provided on every recovery.
+  observeTerminal(sessionId:string,turnId:string,workerGeneration:number,policy:TerminalPolicy):boolean {
+    return this.stageTerminal(sessionId,{reason:'native_terminal',turnId,workerGeneration},policy);
+  }
+  private stageTerminal(sessionId:string,proof:InternalSlotStopProof,policy?:TerminalPolicy):boolean {
+    if(!validId(sessionId)||!validSlotStopProof(proof))throw new Error('invalid_internal_slot_stop_proof');
+    const payload=JSON.stringify({appId:this.appId,sessionId,proof,observed:!!policy});
+    const dir=this.stopDirectory, path=join(dir,hash(payload)+'.json');
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    atomicWriteFileSync(path,payload,{mode:0o600,durable:true,followTargetSymlink:false});
+    const released=(!policy || policy(sessionId,proof.turnId!,proof.workerGeneration!)) && this.recordSlotStop(sessionId,proof);
+    this.retireStopIntent(path);
+    return released;
+  }
+  private retireStopIntent(path:string):void {
+    try{unlinkSync(path);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  }
+  private recordSlotStop(sessionId:string,proof:InternalSlotStopProof):boolean {
     const recorded=this.store.transaction(db=>{
       const row=db.prepare('SELECT s.control_id,s.worker_generation,s.turn_id,c.status FROM worker_slots s JOIN controls c ON c.id=s.control_id WHERE s.session_id=?').get(sessionId) as {control_id:string;worker_generation:number|null;turn_id:string|null;status:string}|undefined;
       if(!row)return false;
-      if(proof.reason==='never_started'&&(row.worker_generation!==null||row.status!=='cancelled'))throw new Error('internal_slot_may_have_started');
+      if(proof.reason==='never_started'&&(row.worker_generation!==null||row.turn_id!==null||row.status!=='cancelled'))throw new Error('internal_slot_may_have_started');
       if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==proof.workerGeneration||row.turn_id!==proof.turnId))throw new Error('stale_internal_slot_stop');
       const previous=db.prepare('SELECT proof FROM worker_slot_stop_pending WHERE session_id=?').get(sessionId) as {proof:string}|undefined;
       if(previous&&previous.proof!==JSON.stringify(proof)){
-        // A speculative never-started intent can race a startup that bound a
-        // generation between the intent's first transaction and finalization.
-        // Once a real binding exists, the binding wins: revoke the stale
-        // never_started intent and let the precise generation-bound proof
-        // supersede it instead of wedging with conflicting_internal_slot_stop.
-        const previousProof=parseSlotStopProof(previous.proof);
-        const supersededNeverStarted=previousProof?.reason==='never_started'
-          && row.worker_generation!==null && row.turn_id!==null;
-        if(!supersededNeverStarted)throw new Error('conflicting_internal_slot_stop');
+        // Upgrade a pre-fix stranded no-start intent only after the exact
+        // generation and turn above have both been proven by the native stop.
+        const prior=parseSlotStopProof(previous.proof);
+        if(prior?.reason!=='never_started'||proof.reason==='never_started')throw new Error('conflicting_internal_slot_stop');
         db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);
       }
       db.prepare('INSERT OR IGNORE INTO worker_slot_stop_pending(session_id,control_id,proof) VALUES(?,?,?)').run(sessionId,row.control_id,JSON.stringify(proof));return true;
     });
-    return recorded?this.finishSlotStop(sessionId):false;
+    if(!recorded)return false;
+    const finished=this.finishSlotStop(sessionId);
+    if(!finished&&this.slotExecution(sessionId))throw new Error('internal_slot_stop_overtaken');
+    return finished;
   }
   private finishSlotStop(sessionId:string):boolean{return this.store.transaction(db=>{
     const row=db.prepare('SELECT p.control_id,p.proof,s.worker_generation,s.turn_id,c.status,c.envelope FROM worker_slot_stop_pending p JOIN worker_slots s ON s.control_id=p.control_id AND s.session_id=p.session_id JOIN controls c ON c.id=s.control_id WHERE p.session_id=?').get(sessionId) as {control_id:string;proof:string;worker_generation:number|null;turn_id:string|null;status:string;envelope:string}|undefined;
     if(!row)return false;const proof:unknown=JSON.parse(row.proof);
     if(!validSlotStopProof(proof))throw new Error('corrupt_internal_slot_stop_proof');
     if(proof.reason==='never_started'&&(row.worker_generation!==null||row.turn_id!==null||row.status!=='cancelled')){
-      // The binding/state moved after the speculative no-start intent was
-      // recorded (the bind-vs-finalize race, including recovery after restart).
-      // The start wins: drop the stale intent without emitting a never-started
-      // STOPPED and keep the slot for the precise native-close proof.
       db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);
       return false;
     }
-    if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==(proof as {workerGeneration:number}).workerGeneration||row.turn_id!==(proof as {turnId:string}).turnId))throw new Error('stale_internal_slot_stop');
+    if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==proof.workerGeneration||row.turn_id!==proof.turnId))throw new Error('stale_internal_slot_stop');
     const offer=JSON.parse(row.envelope) as InternalTaskEnvelope;if(!isInternalTaskEnvelope(offer)||offer.kind!=='OFFER')throw new Error('corrupt_internal_slot_offer');
     const envelope:InternalTaskEnvelope={...offer,eventId:hash(`${row.control_id}:STOPPED`),kind:'STOPPED',seq:6,sourceAppId:this.appId,targetAppId:offer.sourceAppId,payload:{...proof}};
     db.prepare('INSERT OR IGNORE INTO worker_stopped(control_id,proof) VALUES(?,?)').run(row.control_id,row.proof);
     db.prepare('INSERT OR IGNORE INTO worker_reports(id,envelope) VALUES(?,?)').run(envelope.eventId,JSON.stringify(envelope));
+    db.prepare('DELETE FROM worker_retired_turns WHERE session_id=?').run(sessionId);
     db.prepare('DELETE FROM worker_slots WHERE control_id=?').run(row.control_id);
     db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);return true;
   });}
-  recoverSlotStops(onError:(error:unknown)=>void=()=>{}):void{
+  recoverSlotStops(onError:(error:unknown)=>void=()=>{},policy?:TerminalPolicy):void{
     const pending=this.store.use(db=>db.prepare('SELECT session_id FROM worker_slot_stop_pending').all() as Array<{session_id:string}>);
     for(const row of pending){try{this.finishSlotStop(row.session_id);}catch(error){onError(error);}}
+    const dir=this.stopDirectory;
+    let files:string[];
+    try{files=readdirSync(dir);}catch(error){
+      if((error as NodeJS.ErrnoException).code!=='ENOENT')onError(error);
+      return;
+    }
+    for(const name of files){
+      if(!/^[a-f0-9]{64}\.json$/.test(name))continue;
+      const path=join(dir,name);
+      try{
+        const raw=readFileSync(path,'utf8');
+        const record=JSON.parse(raw) as {appId:string;sessionId:string;proof:InternalSlotStopProof;observed:boolean};
+        const {sessionId,proof}=record;
+        if(hash(raw)+'.json'!==name||record.appId!==this.appId||!validId(sessionId)||typeof record.observed!=='boolean'
+            ||!validSlotStopProof(proof)||proof.reason!=='native_terminal')throw new Error('corrupt_internal_stop_intent');
+        const live=this.slotExecution(sessionId);
+        if(live&&live.workerGeneration===proof.workerGeneration&&live.turnId===proof.turnId){
+          if(record.observed&&!policy)continue;
+          if(!record.observed||policy!(sessionId,proof.turnId!,proof.workerGeneration!))this.recordSlotStop(sessionId,proof);
+        }
+        this.retireStopIntent(path);
+      }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')onError(error);}
+    }
   }
   hasNativeClose(sessionId: string, workerGeneration: number, turnId: string): boolean {
     const offer = this.sessionOffer(sessionId);
@@ -577,6 +631,20 @@ export class InternalTaskWorkerInbox {
       this.restoreSlots(db,true);
       db.exec("DELETE FROM worker_active; INSERT OR IGNORE INTO worker_active SELECT session_id FROM controls WHERE status='started' AND NOT EXISTS (SELECT 1 FROM worker_terminal t WHERE t.session_id=controls.session_id); DELETE FROM worker_cancel_pending; INSERT OR IGNORE INTO worker_cancel_pending SELECT session_id FROM controls WHERE status='cancelled' AND session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM worker_cancel_handled h WHERE h.session_id=controls.session_id); DELETE FROM worker_usage_pending; INSERT OR IGNORE INTO worker_usage_pending SELECT t.session_id,COALESCE(u.last_at+60000,0) FROM worker_terminal t LEFT JOIN worker_usage_checks u ON u.session_id=t.session_id WHERE u.session_id IS NULL OR u.checks<4;");
     });this.activeRecoveryAt=now+300_000;
+  }
+  // STOPPED may win the race with CANCEL (including journal replay on
+  // restart). Only consume cancellation when a committed proof exists.
+  settleStoppedCancellation(sessionId:string):boolean {
+    return this.store.transaction(db=>{
+      const stopped=db.prepare(`SELECT 1 FROM controls c JOIN worker_stopped w ON w.control_id=c.id
+        WHERE c.session_id=? AND c.status='cancelled'
+          AND NOT EXISTS (SELECT 1 FROM worker_slots s WHERE s.session_id=c.session_id)`).get(sessionId);
+      if(!stopped)return false;
+      db.prepare('INSERT OR IGNORE INTO worker_cancel_handled(session_id) VALUES(?)').run(sessionId);
+      db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sessionId);
+      db.prepare('DELETE FROM worker_cancel_reconcile WHERE session_id=?').run(sessionId);
+      return true;
+    });
   }
   pendingCancelledSessions(now=Date.now()):string[]{return this.store.use(db=>(db.prepare("SELECT p.session_id FROM worker_cancel_pending p LEFT JOIN worker_cancel_reconcile r ON r.session_id=p.session_id WHERE r.next_at IS NULL OR r.next_at<=?").all(now) as Array<{session_id:string}>).map(r=>r.session_id));}
   cancellationHandled(sessionId:string):void{this.store.use(db=>{db.prepare('INSERT OR IGNORE INTO worker_cancel_handled(session_id) VALUES(?)').run(sessionId);db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sessionId);db.prepare('DELETE FROM worker_cancel_reconcile WHERE session_id=?').run(sessionId);});}

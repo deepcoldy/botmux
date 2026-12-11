@@ -13323,6 +13323,7 @@ function retireOrphanedSandboxTree(ds: DaemonSession, target: PersistentBackendT
 type RemoteClosePreparation =
   | {
       ok: true;
+      runnerRequestId?: string;
       taskId?: string;
       residual?: CloseResidual;
       /** Move this still-uncancellable lineage into the PARKED slot as part of the
@@ -13498,6 +13499,37 @@ async function abortLiveRemoteWorkerClose(
   return false;
 }
 
+// Runtime-only receipt. A replacement process can share both the same session
+// and the same generation during recovery, so bind the actual worker as well.
+const preparedRunnerOwners = new WeakMap<NonNullable<DaemonSession['remoteCloseState']>, () => boolean>();
+
+// Provider rebinding can happen on the SAME local worker. Freeze both views
+// independently so a dropped reference or a stale durable write also fences retry.
+function remoteRunnerCloseBinding(ds: DaemonSession): () => boolean {
+  const sessionId = ds.session.sessionId;
+  const appId = ds.larkAppId;
+  const key = (raw: unknown) => {
+    const state = normalizeRemoteRunnerBackendState(raw);
+    if (!state) return raw == null ? 'absent' : undefined;
+    return JSON.stringify([state.provider, state.generation, state.remoteSessionId, state.agentThreadId]);
+  };
+  const live = key(ds.session.remoteBackendState);
+  const stored = sessionStore.getOwnedSession(sessionId);
+  const saved = key(stored?.remoteBackendState);
+  return () => {
+    const row = sessionStore.getOwnedSession(sessionId);
+    return !!stored && !!row && row.status === 'active' && ds.larkAppId === appId
+      && ds.session.sessionId === sessionId && findActiveBySessionId(sessionId) === ds
+      && live !== undefined && saved === live && key(ds.session.remoteBackendState) === live
+      && key(row.remoteBackendState) === saved;
+  };
+}
+
+function ownsPreparedRunner(ds: DaemonSession): boolean {
+  const state = ds.remoteCloseState;
+  return state?.phase === 'prepared' && preparedRunnerOwners.get(state)?.() === true;
+}
+
 async function prepareLiveRemoteWorkerClose(
   ds: DaemonSession,
   backendType: 'riff' | 'mojo' | 'remote-runner',
@@ -13515,6 +13547,7 @@ async function prepareLiveRemoteWorkerClose(
 ): Promise<RemoteClosePreparation> {
   const ownsRemoteRunnerClose = backendType === 'remote-runner' ? remoteRunnerCloseAuthority(ds) : undefined;
   const ownsWorker = remoteRunnerCloseWorkerCurrent(ds);
+  const originalBackend = backendType === 'remote-runner' ? remoteRunnerCloseBinding(ds) : undefined;
   const worker = ds.worker;
   if (!worker || worker.killed) {
     return {
@@ -13605,7 +13638,11 @@ async function prepareLiveRemoteWorkerClose(
     && ds.remoteCloseState.requestId === opts.reconcileFenceRequestId;
   if (ds.remoteCloseState && !reconcilingRiffFence) {
     if (backendType === 'remote-runner' && ds.remoteCloseState.phase === 'prepared') {
-      return { ok: true };
+      if (!ownsPreparedRunner(ds)) {
+        return { ok: false, error: 'remote_runner_close_reconciliation_required',
+          retryable: false, recovery: 'uncertain', effect: 'unknown' };
+      }
+      return { ok: true, runnerRequestId: ds.remoteCloseState.requestId };
     }
     if (backendType === 'remote-runner' && ds.remoteCloseState.phase === 'uncertain') {
       return {
@@ -13775,7 +13812,7 @@ async function prepareLiveRemoteWorkerClose(
     }
   });
 
-  if (ownsRemoteRunnerClose && (!ownsRemoteRunnerClose() || !ownsWorker())) {
+  if (ownsRemoteRunnerClose && (!ownsRemoteRunnerClose() || !ownsWorker() || !originalBackend?.())) {
     return { ok: false, error: 'remote_runner_close_reconciliation_required',
       retryable: false, recovery: 'uncertain', effect: 'unknown' };
   }
@@ -14122,6 +14159,11 @@ async function prepareLiveRemoteWorkerClose(
     requestId,
     ...(taskId ? { taskId } : {}),
   };
+  if (backendType === 'remote-runner') {
+    const backend = remoteRunnerCloseBinding(ds);
+    preparedRunnerOwners.set(ds.remoteCloseState, () => ownsWorker() && backend());
+    return { ok: true, runnerRequestId: requestId };
+  }
   logger.info(`[${tag(ds)}] ${backendType} worker close prepared and remote cancellation confirmed`);
   return { ok: true, ...(taskId ? { taskId } : {}) };
 }
@@ -18583,6 +18625,12 @@ async function closeSessionBody(
   const preparedRemoteRequestId = ds?.remoteCloseState?.phase === 'prepared'
     ? ds.remoteCloseState.requestId
     : undefined;
+  // The prepare above yielded. Fence a worker swap before committing the row.
+  if (isOwnedRemoteRunnerClose && !opts?.remoteOrphanProof && (prepared.runnerRequestId || preparedRemoteRequestId)
+      && (!ds || !prepared.runnerRequestId || preparedRemoteRequestId !== prepared.runnerRequestId || !ownsPreparedRunner(ds))) {
+    return { ok: false, alreadyClosed: false, error: 'remote_runner_close_reconciliation_required',
+      retryable: false, recovery: 'uncertain', effect: 'unknown' };
+  }
   // A dormant runner may spawn a control worker during prepare. Its
   // retirement has a different lifetime from the original turn.
   if (isOwnedRemoteRunnerClose && preparedRemoteRequestId && ds?.worker && !hadLiveWorker) {

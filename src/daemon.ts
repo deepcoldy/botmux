@@ -40280,7 +40280,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     async onTurnTerminal(ds, terminal, context) {
       workflowMainWake.onTurnEnded(ds.session.sessionId, terminal.turnId);
-      if(ds.workerGeneration===context.workerGeneration&&isInternalWorkerNativeStopProof(terminal))notifyInternalWorkerSlotStopped(ds.larkAppId,ds.session.sessionId,terminal.turnId,context.workerGeneration,'native_terminal');
+      if((ds.session as sessionStore.InternalTaskSession).internalTask && ds.workerGeneration===context.workerGeneration&&isInternalWorkerNativeStopProof(terminal))notifyInternalWorkerSlotStopped(ds.larkAppId,ds.session.sessionId,terminal.turnId,context.workerGeneration,'native_terminal');
       const internalParentDeliveryPending = new InternalParentWaitStore(config.session.dataDir).ownsDelivery({
         larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: terminal.turnId, dispatchAttempt: terminal.dispatchAttempt });
       if (internalParentDeliveryPending) context = { ...context, deliveryStatus: 'pending' };
@@ -41683,6 +41683,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 )return;
         controls.queueUsage(sessionId,await collectInternalWorkerUsage({hostId:execution.hostId,appId:cfg.larkAppId,sessionId,nativeSessionId:row.cliSessionId,createdAt:row.createdAt}));
       };
+      const settleTerminal=(sessionId:string,turnId:string,generation:number):boolean=>{
+        const controls=internalTaskResources().controls!,offer=controls.sessionOffer(sessionId);
+        if(!offer)return false;
+        const ds=findActiveBySessionId(sessionId);
+        if(ds&&(ds.workerGeneration!==generation||(ds.currentTurnId&&ds.currentTurnId!==turnId)))return false;
+        if(turnId!==offer.eventId&&!internalBlocks.store.continuationFor(sessionId,turnId))return false;
+        const final=controls.hasReport(sessionId,'RESULT')||controls.hasReport(sessionId,'RESULT',':recovery')||controls.hasReport(sessionId,'RESULT',':output-exception');
+        if(!final&&!controls.isCancelled(sessionId)&&internalBlocks.store.activeForSession(sessionId).length)return false;
+        if(!final)controls.queueUnknownExecution(sessionId);
+        return true;
+      };
       const cancellingInternalWorkers=new Set<string>();
       let workerPumpBusy = false, workerPumpStopped = false;
       const workerPump = async () => {
@@ -41691,32 +41702,39 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         try {
           const controls = internalTaskResources().controls!;
           controls.recoverActiveIndexes();
-          controls.recoverSlotStops(()=>logger.warn('[internal-task] proven stop receipt delivery deferred'));
+          controls.recoverSlotStops(()=>logger.warn('[internal-task] proven stop receipt delivery deferred'),settleTerminal);
           for (const peer of controls.observedPeers()) {
             try{if(execution.agents.some(a=>a.appId===peer.appId))ensureInternalControl().registry.observe(peer.appId,peer.presence);}
             catch{logger.warn('[internal-task] invalid peer presence isolated');}
           }
           for (const sessionId of controls.pendingCancelledSessions()) {
             if(cancellingInternalWorkers.has(sessionId))continue;
-            const ds = [...activeSessions.values()].find(v => v.session.sessionId === sessionId && v.larkAppId === cfg.larkAppId);
-            const row = ds?.session ?? sessionStore.getOwnedSession(sessionId);
-            const marker = row && (row as import('./services/session-store.js').InternalTaskSession).internalTask;
-            if(!ds?.worker&&marker?.phase==='reserved'){
-              controls.releaseSlot(sessionId,{reason:'never_started',workerGeneration:null,turnId:null});
-              if(row)sessionStore.closeSession(sessionId);
-              if(ds){ds.initialStartPending=false;for(const[key,value]of activeSessions)if(value===ds)activeSessions.delete(key);}
-              controls.cancellationHandled(sessionId);continue;
+            try {
+              const ds = [...activeSessions.values()].find(v => v.session.sessionId === sessionId && v.larkAppId === cfg.larkAppId);
+              const row = ds?.session ?? sessionStore.getOwnedSession(sessionId);
+              const marker = row && (row as import('./services/session-store.js').InternalTaskSession).internalTask;
+              if(!ds?.worker&&marker?.phase==='reserved'){
+                controls.releaseSlot(sessionId,{reason:'never_started',workerGeneration:null,turnId:null});
+                if(row)sessionStore.closeSession(sessionId);
+                if(ds){ds.initialStartPending=false;for(const[key,value]of activeSessions)if(value===ds)activeSessions.delete(key);}
+                controls.cancellationHandled(sessionId);continue;
+              }
+              if(controls.settleStoppedCancellation(sessionId))continue;
+              if(ds?.workerGeneration&&ds.currentTurnId)controls.bindSlotExecution(sessionId,ds.currentTurnId,ds.workerGeneration);
+              // Close must own the native protocol BEFORE any row/registry removal.
+              // Do not await one backend timeout in the shared transport pump.
+              cancellingInternalWorkers.add(sessionId);
+              void reconcileInternalWorkerCancellation(controls,sessionId,onExecutionStopped=>
+                closeSessionHelper(sessionId,{awaitWorkerExit:true,onExecutionStopped})).then(outcome=>{
+                  if(outcome==='reconcile')logger.warn('[internal-task] native cancellation unconfirmed; durable reconciliation retained');
+                }).catch(()=>logger.warn('[internal-task] native cancellation reconciliation failed')).finally(()=>{
+                  cancellingInternalWorkers.delete(sessionId);notifyInternalWorker?.();
+                });
+            } catch {
+              // A single stale bind must not starve other workers or reports.
+              try { controls.deferCancellation(sessionId,'cancellation_dispatch_deferred'); } catch { /* retry on recovery */ }
+              logger.warn('[internal-task] cancellation remains pending for recovery');
             }
-            if(ds?.workerGeneration&&ds.currentTurnId)controls.bindSlotExecution(sessionId,ds.currentTurnId,ds.workerGeneration);
-            // Close must own the native protocol BEFORE any row/registry removal.
-            // Do not await one backend timeout in the shared transport pump.
-            cancellingInternalWorkers.add(sessionId);
-            void reconcileInternalWorkerCancellation(controls,sessionId,onExecutionStopped=>
-              closeSessionHelper(sessionId,{awaitWorkerExit:true,onExecutionStopped})).then(outcome=>{
-                if(outcome==='reconcile')logger.warn('[internal-task] native cancellation unconfirmed; durable reconciliation retained');
-              }).catch(()=>logger.warn('[internal-task] native cancellation reconciliation failed')).finally(()=>{
-                cancellingInternalWorkers.delete(sessionId);notifyInternalWorker?.();
-              });
           }
           for (const claim of controls.claimOffers()) {
             const offer = claim.envelope;
@@ -41778,19 +41796,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         onError:()=>logger.warn('[internal-task] worker reconciliation deferred')});
       notifyInternalWorker=()=>workerProgram.notify();workerProgram.start();
       stopInternalTaskConsumers.push(()=>{workerPumpStopped=true;workerProgram.stop();});
-      stopInternalTaskConsumers.push(setInternalWorkerSlotStopHandler(cfg.larkAppId,(sessionId,turnId,generation,reason)=>{
+      stopInternalTaskConsumers.push(setInternalWorkerSlotStopHandler(cfg.larkAppId,(sessionId,turnId,generation)=>{
         try{
-          const controls=internalTaskResources().controls!,offer=controls.sessionOffer(sessionId);if(!offer)return;
-          const ds=findActiveBySessionId(sessionId);
-          if(ds&&(ds.workerGeneration!==generation||(reason==='native_terminal'&&ds.currentTurnId&&ds.currentTurnId!==turnId)))return;
-          const continuation=internalBlocks.store.continuationFor(sessionId,turnId);
-          if(turnId!==offer.eventId&&!continuation)return;
-          // Authentication/confirmation may finish this model turn and later
-          // resume the same task; retain its slot until a business result/exit.
-          const final=controls.hasReport(sessionId,'RESULT')||controls.hasReport(sessionId,'RESULT',':recovery')||controls.hasReport(sessionId,'RESULT',':output-exception');
-          if(reason==='native_terminal'&&!final&&!controls.isCancelled(sessionId)&&internalBlocks.store.activeForSession(sessionId).length)return;
-          if(!final)controls.queueUnknownExecution(sessionId);
-          controls.releaseSlot(sessionId,{reason,workerGeneration:generation,turnId});notifyInternalWorker?.();
+          if(internalTaskResources().controls!.observeTerminal(sessionId,turnId,generation,settleTerminal))notifyInternalWorker?.();
         }catch{logger.warn('[internal-task] worker stop settlement deferred; unproven capacity remains reserved');}
       }));
       stopInternalTaskConsumers.push(setInternalWorkerNativeReceiptHandler(cfg.larkAppId,(sessionId,turnId)=>{

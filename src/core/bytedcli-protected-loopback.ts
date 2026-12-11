@@ -1,3 +1,4 @@
+import { INTERNAL_TASK_BLOCK_ROUTE } from '../services/internal-task-blocked-runtime.js';
 import { INTERNAL_TASK_REPORT_ROUTE } from '../services/internal-task-worker-runtime.js';
 import type { IncomingMessage } from 'node:http';
 import { isLoopbackPeer } from '../utils/loopback-peers.js';
@@ -22,6 +23,7 @@ export function bytedcliLoopbackServices(port: number): ProtectedLoopbackService
     ['current-actor', CURRENT_ACTOR_ROUTE, GRANT_ROUTE_CLIENT_TIMEOUT_MS],
     ['internal-task-control', INTERNAL_TASK_CONTROL_ROUTE, 30_000],
     ['internal-task-report', INTERNAL_TASK_REPORT_ROUTE, 30_000],
+    ['internal-task-block', INTERNAL_TASK_BLOCK_ROUTE, 30_000],
   ];
   return routes.map(([id, path, timeout]) => ({
     id, path, upstreamTimeoutMs: timeout,

@@ -39,3 +39,112 @@ it('a late old-generation stop never opens a second physical worker slot',()=>{
  try{f.worker.releaseSlot(claim.sessionId,{reason:'native_terminal',workerGeneration:8,turnId:'turn-old'});}catch{/* reject exact stale proof */}
  expect(f.worker.occupiedSlots()).toBe(1);expect(f.worker.claimOffers(1000000)).toEqual([]);expect(f.worker.pendingReports().filter(e=>e.kind==='STOPPED')).toEqual([]);
 });
+
+it.each([false, true])('recovers a failed first stop transaction without releasing a new generation (%s)', replaced => {
+ const f=setup(), claim=f.worker.claimOffers(1)[0];
+ f.worker.completeStart(claim);
+ f.worker.bindSlotExecution(claim.sessionId,'turn-a',8);
+ let db=f.db();
+ db.exec("CREATE TRIGGER fail_first BEFORE INSERT ON worker_slot_stop_pending BEGIN SELECT RAISE(ABORT,'first write failed'); END");
+ db.close();
+ expect(()=>f.worker.releaseSlot(claim.sessionId,{reason:'native_terminal',workerGeneration:8,turnId:'turn-a'})).toThrow('first write failed');
+ expect(f.worker.occupiedSlots()).toBe(1);
+ db=f.db();db.exec('DROP TRIGGER fail_first');db.close();
+ if(replaced) f.worker.bindSlotExecution(claim.sessionId,'turn-new',9);
+ const restarted=new InternalTaskWorkerInbox(f.root,'worker',{capacity:1});
+ for(let i=0;i<3;i++) restarted.recoverSlotStops();
+ expect(restarted.occupiedSlots()).toBe(replaced?1:0);
+ expect(restarted.pendingReports().filter(e=>e.kind==='STOPPED')).toHaveLength(replaced?0:1);
+ if(replaced) {
+  expect(restarted.releaseSlot(claim.sessionId,{reason:'native_terminal',workerGeneration:9,turnId:'turn-new'})).toBe(true);
+ }
+ expect(restarted.claimOffers(300000).map(c=>c.envelope.taskId)).toEqual(['b']);
+});
+
+it('retains a terminal callback before any inbox read and requires fresh host policy',()=>{
+ const f=setup(), claim=f.worker.claimOffers(1)[0];
+ f.worker.completeStart(claim);f.worker.bindSlotExecution(claim.sessionId,'turn-a',8);
+ const db=f.db();
+ try{
+  db.exec('BEGIN EXCLUSIVE');
+  expect(()=>f.worker.observeTerminal(claim.sessionId,'turn-a',8,()=>!!f.worker.sessionOffer(claim.sessionId))).toThrow(/locked|busy/i);
+ }finally{db.exec('ROLLBACK');db.close();}
+ const restarted=new InternalTaskWorkerInbox(f.root,'worker',{capacity:1});
+ restarted.recoverSlotStops();
+ expect(restarted.occupiedSlots()).toBe(1);
+ const policy=vi.fn(()=>true);
+ restarted.recoverSlotStops(undefined,policy);
+ restarted.recoverSlotStops(undefined,policy);
+ expect(policy).toHaveBeenCalledTimes(1);expect(policy).toHaveBeenCalledWith(claim.sessionId,'turn-a',8);
+ expect(restarted.occupiedSlots()).toBe(0);
+ expect(restarted.pendingReports().filter(e=>e.kind==='STOPPED')).toHaveLength(1);
+},20000);
+it('rejects an old turn rebinding after a continuation and preserves waiting capacity',()=>{
+ const f=setup(), claim=f.worker.claimOffers(1)[0];
+ f.worker.completeStart(claim);f.worker.bindSlotExecution(claim.sessionId,'turn-a',8);
+ expect(f.worker.observeTerminal(claim.sessionId,'turn-a',8,()=>false)).toBe(false);
+ f.worker.bindSlotExecution(claim.sessionId,'turn-b',8);
+ expect(()=>f.worker.bindSlotExecution(claim.sessionId,'turn-a',8)).toThrow('stale_internal_slot_executor');
+ f.worker.recoverSlotStops(undefined,()=>true);
+ expect(f.worker.slotExecution(claim.sessionId)).toEqual({workerGeneration:8,turnId:'turn-b'});
+});
+
+it.each(['bind','legacy','native-first'] as const)('reconciles an overtaken no-start intent (%s)', order=>{
+ const f=setup(), claim=f.worker.claimOffers(1)[0], sid=claim.sessionId;
+ const cancel={...claim.envelope,eventId:'cancel',kind:'CANCEL' as const};
+ f.worker.acceptControl(cancel,internalTaskFingerprint(cancel));
+ const noStart={reason:'never_started' as const,workerGeneration:null,turnId:null};
+ const db=f.db();
+ try{
+  db.exec("CREATE TRIGGER delay_finish BEFORE INSERT ON worker_stopped BEGIN SELECT RAISE(ABORT,'finish delayed'); END");
+  expect(()=>f.worker.releaseSlot(sid,noStart)).toThrow('finish delayed');
+  db.exec('DROP TRIGGER delay_finish');
+  if(order==='bind'){
+   const count=()=>db.prepare('SELECT count(*) AS n FROM worker_slot_stop_pending WHERE session_id=?').get(sid);
+   db.exec("CREATE TRIGGER reject_bind BEFORE UPDATE ON worker_slots BEGIN SELECT RAISE(ABORT,'bind failed'); END");
+   expect(()=>f.worker.bindSlotExecution(sid,'turn-a',1)).toThrow('bind failed');
+   expect(count()).toMatchObject({n:1});
+   db.exec('DROP TRIGGER reject_bind');
+   f.worker.bindSlotExecution(sid,'turn-a',1);
+   expect(count()).toMatchObject({n:0});
+  }
+  else db.prepare('UPDATE worker_slots SET worker_generation=1,turn_id=? WHERE session_id=?').run('turn-a',sid);
+ }finally{db.close();}
+ const restored=new InternalTaskWorkerInbox(f.root,'worker',{capacity:1});
+ if(order!=='native-first')restored.recoverSlotStops();
+ expect(restored.occupiedSlots()).toBe(1);
+ expect(restored.pendingReports().some(e=>e.kind==='STOPPED')).toBe(false);
+ expect(()=>restored.releaseSlot(sid,{reason:'native_close',workerGeneration:2,turnId:'turn-a'})).toThrow('stale');
+ const exact={reason:'native_close' as const,workerGeneration:1,turnId:'turn-a'};
+ expect(restored.releaseSlot(sid,exact)).toBe(true);
+ restored.recoverSlotStops();
+ expect(restored.pendingReports().filter(e=>e.kind==='STOPPED').map(e=>e.payload)).toEqual([exact]);
+ expect(restored.occupiedSlots()).toBe(0);
+});
+
+it.each(['early','late','restart'] as const)('settles %s cancellation without rebinding or swallowing queued reports',order=>{
+ const f=setup(),claim=f.worker.claimOffers(1)[0],id=claim.sessionId;
+ f.worker.completeStart(claim);
+ f.worker.bindSlotExecution(id,'turn-a',8);
+ f.worker.queueReport(id,'RESULT',{outcome:'completed',evidence:['done'],sideEffect:'none',output:'ok'});
+ const cancel={...claim.envelope,eventId:'cancel',kind:'CANCEL' as const};
+ const request=()=>f.worker.acceptControl(cancel,internalTaskFingerprint(cancel));
+ if(order!=='late')request();
+ expect(f.worker.settleStoppedCancellation(id)).toBe(false);
+ if(order==='restart'){
+  const db=f.db();
+  try{
+   db.exec("CREATE TRIGGER reject_stop BEFORE INSERT ON worker_stopped BEGIN SELECT RAISE(ABORT,'outbox unavailable'); END");
+   expect(()=>f.worker.releaseSlot(id,{reason:'native_terminal',workerGeneration:8,turnId:'turn-a'})).toThrow('outbox unavailable');
+   db.exec('DROP TRIGGER reject_stop');
+  }finally{db.close();}
+ }else f.worker.releaseSlot(id,{reason:'native_terminal',workerGeneration:8,turnId:'turn-a'});
+ if(order==='late')request();
+ const next=new InternalTaskWorkerInbox(f.root,'worker',{capacity:1});
+ next.recoverSlotStops();
+ expect(next.settleStoppedCancellation(id)).toBe(true);
+ next.recoverActiveIndexes();
+ expect(next.pendingCancelledSessions()).toEqual([]);
+ expect(next.pendingReports().map(e=>e.kind)).toEqual(expect.arrayContaining(['RESULT','STOPPED']));
+ expect(next.claimOffers().map(e=>e.envelope.taskId)).toEqual(['b']);
+});
