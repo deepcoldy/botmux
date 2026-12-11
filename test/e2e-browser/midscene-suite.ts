@@ -1,4 +1,5 @@
 import { CHAT_MODE_SCENARIOS, type ChatModeScenario } from './chat-mode-scenarios.js';
+import { runWithFeishuLane } from './feishu-session.js';
 
 type Hook = () => void | Promise<void>;
 type TestBody = () => void | Promise<void>;
@@ -260,19 +261,23 @@ async function loadSuites(moduleName: string): Promise<RegisteredSuite[]> {
   return suites;
 }
 
-export async function runFeishuScenario(scenario: FeishuScenario): Promise<void> {
+export async function runFeishuScenario(
+  scenario: FeishuScenario,
+  laneKey = 'feishu-standalone',
+): Promise<void> {
   const { suite, test } = await resolveScenario(scenario);
 
-  try {
-    for (const hook of suite.beforeAll) await hook();
-    await test.run();
-  } finally {
-    // Match test-runner teardown semantics: a partially completed beforeAll may
-    // already have created a browser, context, page, or agent. Always execute
-    // cleanup so a setup failure cannot leave Chromium handles alive and keep
-    // the Midscene CLI process running after it has printed the final summary.
-    for (const hook of [...suite.afterAll].reverse()) await hook();
-  }
+  await runWithFeishuLane(laneKey, async () => {
+    try {
+      for (const hook of suite.beforeAll) await hook();
+      await test.run();
+    } finally {
+      // Match test-runner teardown semantics: a partially completed beforeAll may
+      // already have created a page or agent. Always execute cleanup so a setup
+      // failure cannot leave chat leases alive; the lane retains its Context.
+      for (const hook of [...suite.afterAll].reverse()) await hook();
+    }
+  });
 }
 
 async function resolveScenario(scenario: FeishuScenario): Promise<{
