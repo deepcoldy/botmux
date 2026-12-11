@@ -5,7 +5,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../services/sqli
 import { classifyInternalTaskReplay, internalTaskEventKey, type InternalTaskEnvelope } from '../services/internal-task-protocol.js';
 
 export type InternalInboxStatus = 'pending' | 'processing' | 'deferred' | 'retryable' | 'suspended' | 'quarantined' | 'processed';
-export interface InternalInboxClaim { envelope: InternalTaskEnvelope; fingerprint: string; token: string; attempts: number; eventKey: string; conflictOriginalKey?: string; reconcileOnly?: boolean; reconcileAttempts?: number }
+export interface InternalInboxClaim { envelope: InternalTaskEnvelope; fingerprint: string; token: string; attempts: number; eventKey: string; conflictOriginalKey?: string; reconcileOnly?: boolean; reconcileAttempts?: number; /** Durable ready epoch captured at claim time, for settlement epoch fencing. */ epoch?: number }
 /** Receiver-local durable intake. Terminal fingerprints survive compaction. Claims,
  * retry clocks and quarantine survive restart; receiving never runs the consumer. */
 export class InternalTaskInboxStore {
@@ -32,7 +32,7 @@ export class InternalTaskInboxStore {
       db.exec('BEGIN IMMEDIATE');
       try {
         const columns = new Set((db.prepare('PRAGMA table_info(internal_inbox)').all() as Array<{name:string}>).map(row=>row.name));
-        for (const [name, definition] of Object.entries({ parent_id: 'TEXT', status: "TEXT NOT NULL DEFAULT 'pending'", attempts: 'INTEGER NOT NULL DEFAULT 0', next_at: 'INTEGER NOT NULL DEFAULT 0', claim_token: 'TEXT', reason: 'TEXT', conflict_original_key: 'TEXT', reconcile_only: 'INTEGER NOT NULL DEFAULT 0', reconcile_attempts: 'INTEGER NOT NULL DEFAULT 0' })) {
+        for (const [name, definition] of Object.entries({ parent_id: 'TEXT', status: "TEXT NOT NULL DEFAULT 'pending'", attempts: 'INTEGER NOT NULL DEFAULT 0', next_at: 'INTEGER NOT NULL DEFAULT 0', claim_token: 'TEXT', reason: 'TEXT', conflict_original_key: 'TEXT', reconcile_only: 'INTEGER NOT NULL DEFAULT 0', reconcile_attempts: 'INTEGER NOT NULL DEFAULT 0', claim_epoch: 'INTEGER NOT NULL DEFAULT 0' })) {
           if (!columns.has(name)) db.exec(`ALTER TABLE internal_inbox ADD COLUMN ${name} ${definition}`);
         }
         db.exec("UPDATE internal_inbox SET status='processed' WHERE payload IS NULL AND status='pending'; CREATE INDEX IF NOT EXISTS internal_inbox_due ON internal_inbox(status,next_at); CREATE INDEX IF NOT EXISTS internal_inbox_parent ON internal_inbox(parent_id,status);");
@@ -80,7 +80,7 @@ export class InternalTaskInboxStore {
     return this.use(db=>{
       db.exec('BEGIN IMMEDIATE');
       try {
-        const rows=db.prepare("SELECT event_key,fingerprint,payload,attempts,conflict_original_key,status,reconcile_only,reconcile_attempts FROM internal_inbox WHERE status IN ('pending','deferred','retryable','processing') AND next_at<=? ORDER BY next_at,received_at,rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number}>;
+        const rows=db.prepare("SELECT event_key,fingerprint,payload,attempts,conflict_original_key,status,reconcile_only,reconcile_attempts,(SELECT epoch FROM internal_inbox_ready r WHERE r.parent_id=internal_inbox.parent_id) AS ready_epoch FROM internal_inbox WHERE status IN ('pending','deferred','retryable','processing') AND next_at<=? ORDER BY next_at,received_at,rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number;ready_epoch:number|null}>;
         const claims:InternalInboxClaim[]=[];
         for(const row of rows){
           let envelope:InternalTaskEnvelope;
@@ -95,9 +95,10 @@ export class InternalTaskInboxStore {
             db.prepare("UPDATE internal_inbox SET status='suspended',claim_token=NULL,reason=? WHERE event_key=?").run(reconcileOnly?'reconciliation_limit':'attempt_limit',row.event_key);continue;
           }
           const token=randomUUID();
-          db.prepare("UPDATE internal_inbox SET status='processing',attempts=attempts+?,reconcile_only=?,next_at=?,claim_token=?,parent_id=? WHERE event_key=?")
-            .run(reconcileOnly?0:1,reconcileOnly?1:0,now+leaseMs,token,envelope.parentTaskId,row.event_key);
-          claims.push({envelope,fingerprint:row.fingerprint,token,attempts:row.attempts+(reconcileOnly?0:1),eventKey:row.event_key,...(row.conflict_original_key?{conflictOriginalKey:row.conflict_original_key}:{}),...(reconcileOnly?{reconcileOnly:true,reconcileAttempts:row.reconcile_attempts+1}:{})});
+          const claimEpoch=row.ready_epoch ?? 0;
+          db.prepare("UPDATE internal_inbox SET status='processing',attempts=attempts+?,reconcile_only=?,next_at=?,claim_token=?,parent_id=?,claim_epoch=? WHERE event_key=?")
+            .run(reconcileOnly?0:1,reconcileOnly?1:0,now+leaseMs,token,envelope.parentTaskId,claimEpoch,row.event_key);
+          claims.push({envelope,fingerprint:row.fingerprint,token,attempts:row.attempts+(reconcileOnly?0:1),eventKey:row.event_key,epoch:claimEpoch,...(row.conflict_original_key?{conflictOriginalKey:row.conflict_original_key}:{}),...(reconcileOnly?{reconcileOnly:true,reconcileAttempts:row.reconcile_attempts+1}:{})});
         }
         db.exec('COMMIT');return claims;
       }catch(error){db.exec('ROLLBACK');throw error;}
@@ -106,6 +107,20 @@ export class InternalTaskInboxStore {
   settle(claim:InternalInboxClaim,status:'processed'|'quarantined'|'deferred'|'retryable'|'suspended',nextAt:number,reason?:string):void {
     if(claim.conflictOriginalKey && status==='processed'){status='quarantined';reason='conflict_reconciled';}
     this.use(db=>{
+      // Epoch fence: a readiness epoch advanced while this claim was in flight
+      // (e.g. the route was bound after claimDue but before settle). Recording
+      // the newer epoch means a following same-epoch ready()/restart sweep will
+      // not revive a suspended row. Requeue it with a fresh budget instead of
+      // stranding it; the mutation path is idempotent via inbound/fact markers.
+      if(status==='suspended' && typeof claim.epoch==='number'){
+        const epochRow=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(claim.envelope.parentTaskId) as {epoch:number}|undefined;
+        const currentEpoch=epochRow?.epoch ?? 0;
+        if(currentEpoch>claim.epoch){
+          const requeue=db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=0,reason=NULL,claim_token=NULL WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
+            .run(claim.eventKey,claim.fingerprint,claim.token);
+          if(Number(requeue.changes)===1)return;
+        }
+      }
       const result=db.prepare("UPDATE internal_inbox SET status=?,next_at=?,reason=?,reconcile_attempts=CASE WHEN ? THEN ? ELSE reconcile_attempts END,claim_token=NULL,payload=CASE WHEN ?='processed' THEN NULL ELSE payload END WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
         .run(status,nextAt,reason?.slice(0,256)??null,claim.reconcileOnly && (reason==='reconciliation_retry'||reason==='reconciliation_limit')?1:0,claim.reconcileAttempts??0,status,claim.eventKey,claim.fingerprint,claim.token);
       if(Number(result.changes)!==1)throw new Error('internal inbox claim lost');

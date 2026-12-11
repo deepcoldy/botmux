@@ -1608,6 +1608,9 @@ function configEffectNote(effect: ConfigEffect, loc: Locale): string {
   if (effect === 'next-session') {
     return t('cmd.config.effect_next_session', undefined, loc);
   }
+  if (effect === 'daemon-restart') {
+    return t('cmd.config.effect_daemon_restart', undefined, loc);
+  }
   // followUpReply：Antigravity/adopt 走实时开关推送，Codex 沿用 worker 启动配置。
   return t('cmd.config.effect_mixed_follow_up', undefined, loc);
 }

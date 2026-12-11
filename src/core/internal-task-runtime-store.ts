@@ -146,8 +146,13 @@ export class InternalTaskRuntimeStore {
       // recovery of another task. Its pending reports retain their own errors.
       try {
         const value = JSON.parse(readFileSync(join(this.directory, file), 'utf8')) as RuntimeDocument;
+        // Every persisted transition/bind bumps readyEpoch from 0, so a
+        // format-2 document with epoch 0/negative is semantically corrupt.
+        // Skip it rather than feeding inbox.ready() an invalid epoch and
+        // aborting the whole receiver's recovery sweep.
         if (value.format === 2 && typeof value.state?.parentTaskId === 'string'
-          && file === `${digest(value.state.parentTaskId)}.json` && Number.isSafeInteger(value.readyEpoch)) {
+          && file === `${digest(value.state.parentTaskId)}.json`
+          && Number.isSafeInteger(value.readyEpoch) && value.readyEpoch >= 1) {
           result.push({ parentTaskId: value.state.parentTaskId, epoch: value.readyEpoch });
         }
       } catch { /* no readiness proof from this document */ }

@@ -46,8 +46,16 @@ export class InternalTaskConsumer {
     try {
       const {inbox,runtime}=this.options.getResources();
       if(this.syncReadyEpochs){
-        for(const entry of runtime.listReadyParents?.()??[])inbox.ready(entry.parentTaskId,entry.epoch,this.now());
-        this.syncReadyEpochs=false;
+        let readySweepFailed=false;
+        for(const entry of runtime.listReadyParents?.()??[]){
+          // One corrupt/unreadable parent must not abort the sweep before
+          // other parents' epochs or the due-claim loop run.
+          try { inbox.ready(entry.parentTaskId,entry.epoch,this.now()); }
+          catch(error){ readySweepFailed=true; this.options.onError?.(error); }
+        }
+        // Retry the sweep on the next tick if a parent's epoch could not be
+        // persisted; a fatal inbox error will also be caught by the outer handler.
+        this.syncReadyEpochs=readySweepFailed;
       }
       for(const [parent,epoch] of this.readyParents){inbox.ready(parent,epoch,this.now());this.readyParents.delete(parent);}
       const maximum=this.options.maxAttempts??8;

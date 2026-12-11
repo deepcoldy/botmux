@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -126,6 +126,21 @@ describe('independent consumer crash and cancellation attacks', () => {
     expect(inbox.receipt(good)?.status).toBe('processed');
     expect(inbox.receipt(poison)?.status).toBe('quarantined');
   });
+  it('isolates a parent with a semantically invalid ready epoch instead of blocking every other parent', async () => {
+    const { dir, inbox, runtime } = fixture(); route(runtime);
+    inbox.accept(report('good-parent'), 'a'.repeat(64));
+    // A format-2 document whose readyEpoch is 0 (semantically corrupt: every
+    // persisted transition bumps the epoch to >=1). Hash-named like a real doc.
+    const receiver = createHash('sha256').update('main').digest('hex');
+    const badParent = 'bad-parent';
+    const badDir = join(dir, 'internal-task-runtime-v1', receiver);
+    const badPath = join(badDir, createHash('sha256').update(badParent).digest('hex') + '.json');
+    writeFileSync(badPath, JSON.stringify({ format: 2, readyEpoch: 0, state: { parentTaskId: badParent, version: 1, phase: 'active', tasks: {} }, outbox: [], inbound: {}, observations: {}, executions: {}, operations: {} }));
+    const onError = vi.fn();
+    run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: new InternalTaskRuntimeStore(dir, 'main') }), onError, baseDelayMs: 10, maxDelayMs: 20 });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(inbox.receipt(report('good-parent'))?.status).toBe('processed');
+  });
   it('deduplicates rejected floods and altered result replays without suppressing conflict evidence', async () => {
     const { inbox, runtime } = fixture(); route(runtime);
     const accept = vi.spyOn(runtime, 'acceptReport');
@@ -164,6 +179,31 @@ describe('independent consumer crash and cancellation attacks', () => {
     await vi.advanceTimersByTimeAsync(1);
     consumer.stop();
     expect(inbox.receipt(report())?.status).toBe('processed');
+    expect(new InternalTaskRuntimeStore(dir, 'main').executionFacts('parent')[0].facts).toHaveLength(1);
+  });
+  it('does not let a stale reconcile settlement strand work after an epoch advanced in flight', async () => {
+    const { dir, inbox, runtime } = fixture();
+    inbox.accept(report(), 'a'.repeat(64));
+    const base = Date.now();
+    // Exhaust the mutating budget; the final settlement is lost.
+    const lost = inbox.claimDue(base, 1, 1, 100)[0]!;
+    expect(lost.reconcileOnly).toBeFalsy();
+    const reconcile = inbox.claimDue(base + 1000, 1, 1, 100)[0]!;
+    expect(reconcile.reconcileOnly).toBe(true);
+    // The route is bound and the ready epoch advances WHILE the read-only claim
+    // is still in flight (row is processing, so ready() cannot revive it yet).
+    route(runtime);
+    const epoch = runtime.readyEpoch('parent');
+    inbox.ready('parent', epoch, base + 2000);
+    // The stale claim then settles as not-recorded. Epoch fencing must requeue
+    // it rather than write a suspended row that the already-recorded epoch will
+    // never revive on repeat notification or restart sweep.
+    inbox.settle(reconcile, 'suspended', 0, 'execution_not_recorded');
+    inbox.ready('parent', epoch, base + 3000);
+    const consumer = run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: new InternalTaskRuntimeStore(dir, 'main') }), maxAttempts: 8 });
+    await vi.advanceTimersByTimeAsync(1);
+    consumer.stop();
+    expect(new InternalTaskInboxStore(dir, 'main').receipt(report())?.status).toBe('processed');
     expect(new InternalTaskRuntimeStore(dir, 'main').executionFacts('parent')[0].facts).toHaveLength(1);
   });
 });
