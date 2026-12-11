@@ -274,6 +274,58 @@ describe('scheduled send settlement', () => {
     });
   });
 
+  it('finds a completed protected final in the original chat index after session transfer', () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId,
+      { message: { messageId: 'om_before_transfer', kind: 'primary' } });
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'delivered' });
+    writeFileSync(join(dataDir, 'protected-results-v1', `${'0'.repeat(64)}.json`), 'unrelated corrupt index');
+    const transferred = { ...session, chatId: 'oc_transferred' } as Session;
+    expect(settleScheduledSend(dataDir, transferred, turnId)).toEqual({
+      state: 'delivered', messageId: 'om_before_transfer', targetChatId: 'oc_chat',
+    });
+  });
+
+  it.each(['unknown', 'object-only', 'corrupt-current'] as const)('keeps original-chat completed precedence over transferred current %s', async mode => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId,
+      { message: { messageId: 'om_original_primary', kind: 'primary' } });
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'delivered' });
+    const transferred = { ...session, chatId: 'oc_transferred', projectRouteRevision: 2 } as Session;
+    const indexDirectory = join(dataDir, 'protected-results-v1');
+    const before = readdirSync(indexDirectory);
+    const currentContext = { ...protectedResult.context, chatId: transferred.chatId };
+    protectedResult.store.begin(currentContext, 'delivery_current_chat', 'b'.repeat(64));
+    if (mode === 'unknown') {
+      protectedResult.store.update(currentContext, 'delivery_current_chat', { status: 'unknown' });
+    } else if (mode === 'object-only') {
+      protectedResult.store.registerObject(currentContext, 'delivery_current_chat', { kind: 'document', id: 'doc_current' });
+      protectedResult.store.completeObjects(currentContext, 'delivery_current_chat');
+    } else {
+      const currentIndex = readdirSync(indexDirectory).find(name => !before.includes(name))!;
+      writeFileSync(join(indexDirectory, currentIndex), 'current chat damage');
+    }
+    expect(settleScheduledSend(dataDir, transferred, turnId)).toEqual({
+      state: 'delivered', messageId: 'om_original_primary', targetChatId: 'oc_chat',
+    });
+  });
+
+  it('does not downgrade an unreadable original-chat index to silence after transfer', () => {
+    const dataDir = dir();
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId,
+      { message: { messageId: 'om_original_primary', kind: 'primary' } });
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'delivered' });
+    const transferred = { ...session, chatId: 'oc_transferred', projectRouteRevision: 2 } as Session;
+    const indexDirectory = join(dataDir, 'protected-results-v1');
+    for (const name of readdirSync(indexDirectory)) writeFileSync(join(indexDirectory, name), 'original chat damage');
+    expect(settleScheduledSend(dataDir, transferred, turnId)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_unknown',
+    });
+  });
+
   it('does not let another turn protected unknown change ordinary silence', () => {
     const dataDir = dir();
     const otherTurn = 'schedule:abcdef12:aaaaaaaa-1234-1234-1234-123456789abc';

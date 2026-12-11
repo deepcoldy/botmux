@@ -7,7 +7,7 @@ import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
-type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
+type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'projectRouteRevision' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
 
 export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | 'message' | undefined;
 
@@ -214,7 +214,7 @@ export class ScheduleSendAttempt {
 
 export type ScheduledSendSettlement =
   | { state: 'ignored' | 'silent' | 'in_flight' }
-  | { state: 'delivered'; messageId: string }
+  | { state: 'delivered'; messageId: string; targetChatId?: string }
   | { state: 'failed'; taskId: string; runId: string; errorCode: 'schedule_send_rejected' | 'schedule_send_unknown'; error: string };
 
 /** How long a send that is still being delivered may hold back its settlement
@@ -246,10 +246,11 @@ export function settleScheduledSend(
   const key = { sessionId: session.sessionId, larkAppId: session.larkAppId, turnId };
   const unknown = (error: string): ScheduledSendSettlement => ({ state: 'failed', taskId: run.taskId,
     runId: run.runId, errorCode: 'schedule_send_unknown', error });
-  const readProtectedFinal = (): { completed: string[] | undefined; uncertain: boolean } => {
+  const readProtectedFinal = (): { completed: string[] | undefined; completedChatId?: string; uncertain: boolean } => {
     try {
       return new ProtectedResultStore(dataDir)
-        .finalDeliveryStatus(key.larkAppId, key.sessionId, turnId, session.chatId);
+        .finalDeliveryStatus(key.larkAppId, key.sessionId, turnId, session.chatId,
+          (session.projectRouteRevision ?? 1) > 1);
     } catch {
       // An unreadable current-chat index is not evidence of silence. Convert it
       // to explicit unknown accounting; a later reconciliation can observe a
@@ -257,6 +258,13 @@ export function settleScheduledSend(
       return { completed: undefined, uncertain: true };
     }
   };
+  const protectedDelivered = (
+    final: { completed: string[]; completedChatId?: string },
+  ): ScheduledSendSettlement => ({
+    state: 'delivered', messageId: final.completed[0],
+    ...(final.completedChatId && final.completedChatId !== session.chatId
+      ? { targetChatId: final.completedChatId } : {}),
+  });
   // A sender that is still delivering writes the receipt itself; its publication
   // is pending, not unknown, until it finishes or the wait expires. A confirmed
   // protected primary receipt is already a real external effect and wins even
@@ -265,7 +273,7 @@ export function settleScheduledSend(
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
     const protectedFinal = readProtectedFinal();
-    if (protectedFinal.completed?.length) return { state: 'delivered', messageId: protectedFinal.completed[0] };
+    if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
     return inFlight.expired
       ? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
       : { state: 'in_flight' };
@@ -279,7 +287,7 @@ export function settleScheduledSend(
     // uncertainty must likewise outrank a definite rejection from another arm.
     // Object-only deliveries have no primary message receipt and remain silent.
     const protectedFinal = readProtectedFinal();
-    if (protectedFinal.completed?.length) return { state: 'delivered', messageId: protectedFinal.completed[0] };
+    if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
     if (protectedFinal.uncertain) {
       return unknown('scheduled protected result delivery remains uncertain');
     }
@@ -312,10 +320,10 @@ export function settleScheduledSend(
 export interface ScheduledDeliveryAccounting {
   /** Both return false once a newer run owns the task. */
   recordFailure(taskId: string, runId: string, error: string, errorCode: string): boolean;
-  recordDelivered(taskId: string, runId: string): boolean;
+  recordDelivered(taskId: string, runId: string, targetChatId?: string): boolean;
   /** Both return false while the run's execution-log row is not available. */
   markRunLogFailed(taskId: string, runId: string, failure: { error: string; errorCode: string }): boolean;
-  markRunLogDelivered(taskId: string, runId: string): boolean;
+  markRunLogDelivered(taskId: string, runId: string, targetChatId?: string): boolean;
 }
 
 export type ScheduledDeliveryStep =
@@ -339,11 +347,11 @@ export function reconcileScheduledDelivery(
   if (!run || (delivery.state !== 'failed' && delivery.state !== 'delivered')) return { next: 'settled', delivery };
   const current = delivery.state === 'failed'
     ? accounting.recordFailure(run.taskId, run.runId, delivery.error, delivery.errorCode)
-    : accounting.recordDelivered(run.taskId, run.runId);
+    : accounting.recordDelivered(run.taskId, run.runId, delivery.targetChatId);
   if (!current) return { next: 'settled', delivery, superseded: true };
   const logged = delivery.state === 'failed'
     ? accounting.markRunLogFailed(run.taskId, run.runId, { error: delivery.error, errorCode: delivery.errorCode })
-    : accounting.markRunLogDelivered(run.taskId, run.runId);
+    : accounting.markRunLogDelivered(run.taskId, run.runId, delivery.targetChatId);
   return logged ? { next: 'settled', delivery } : { next: 'retry_log', delivery };
 }
 

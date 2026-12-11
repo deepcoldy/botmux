@@ -17,7 +17,7 @@ vi.mock('../src/im/lark/client.js', async () => {
   return { ...actual, sendMessage: refuse, replyMessage: refuse };
 });
 
-import { mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import ts from 'typescript';
@@ -667,6 +667,50 @@ describe('scheduled send settlement for in-flight sends, restarts and superseded
     expect(settleScheduledSend(isolated.dataDir, s, run.turnId)).toEqual({
       state: 'delivered', messageId: 'om_late_protected',
     });
+  });
+
+  it('repairs task and log from the original chat receipt after a late transfer to another chat', async () => {
+    const appId = enrollProtectedApp();
+    const s = { ...session(), larkAppId: appId };
+    const task = add({ schedule: 'every 6h', larkAppId: appId });
+    const run = await dispatched(s, task);
+    const attempt = new ScheduleSendAttempt(isolated.dataDir, s, run.turnId);
+    attempt.providerRequestStarted(); attempt.fail(new Error('ACK timeout before transfer'));
+    settleLater({ ...daemonSession(s), larkAppId: appId }, { turnId: run.turnId, source: 'terminal' });
+    await pumpUntil(() => expect(taskRow(task.id, appId)).toMatchObject({
+      lastStatus: 'error', lastDeliveryErrorCode: 'schedule_send_unknown', runStats: { failed: 1 },
+    }), 30_000, 500);
+
+    const context: ProtectedResultContext = { appId, pluginId: 'synthetic-plugin',
+      sessionId: s.sessionId, turnId: run.turnId, ownerUnionId: 'on_owner', chatId: CHAT };
+    const deliveryId = 'protected_completed_before_transfer';
+    const protectedStore = new ProtectedResultStore(isolated.dataDir);
+    protectedStore.begin(context, deliveryId, 'a'.repeat(64));
+    protectedStore.update(context, deliveryId, { message: { messageId: 'om_original_chat', kind: 'primary' } });
+    protectedStore.update(context, deliveryId, { status: 'delivered' });
+    s.chatId = 'oc_transferred_after_ack';
+    const transferred = { ...daemonSession(s), larkAppId: appId, chatId: s.chatId };
+    expect(settleScheduledSend(isolated.dataDir, s, run.turnId)).toEqual({
+      state: 'delivered', messageId: 'om_original_chat', targetChatId: CHAT,
+    });
+    protectedReceiptSettled(transferred, run.turnId);
+    await pumpUntil(() => expect(taskRow(task.id, appId)).toMatchObject({
+      lastStatus: 'ok', runStats: { failed: 0 },
+    }), 30_000, 500);
+    expect(logFor(run, appId)).toMatchObject({ outcome: 'model_dispatched' });
+
+    // A later current-chat failure must not re-fail an already repaired run:
+    // the original valid primary remains authoritative on repeated reconcile.
+    const indexDirectory = join(isolated.dataDir, 'protected-results-v1');
+    const before = readdirSync(indexDirectory);
+    protectedStore.begin({ ...context, chatId: s.chatId }, 'current_chat_damage', 'c'.repeat(64));
+    const currentIndex = readdirSync(indexDirectory).find(name => !before.includes(name))!;
+    writeFileSync(join(indexDirectory, currentIndex), 'current chat damage after repair');
+    protectedReceiptSettled(transferred, run.turnId);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(taskRow(task.id, appId)).toMatchObject({ lastStatus: 'ok', runStats: { failed: 0 } });
+    expect(logFor(run, appId)).toMatchObject({ outcome: 'model_dispatched' });
+    rmSync(join(indexDirectory, currentIndex), { force: true });
   });
 
   it('does not rewrite an ordinary final as protected unknown after receipt retention and restart', async () => {

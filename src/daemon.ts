@@ -4484,9 +4484,11 @@ function settleScheduledDeliveryLater(
           && Date.now() - wait.inFlightSince >= SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
       }, {
         recordFailure: (taskId, runId, error, code) => scheduler.recordDeliveryFailure(taskId, runId, error, larkAppId, code, chatId),
-        recordDelivered: (taskId, runId) => scheduler.recordDeliverySuccess(taskId, runId, larkAppId, chatId),
+        recordDelivered: (taskId, runId, targetChatId) =>
+          scheduler.recordDeliverySuccess(taskId, runId, larkAppId, targetChatId ?? chatId),
         markRunLogFailed: (taskId, runId, failure) => markScheduleRunLogFailed(taskId, runId, { ...failure, chatId }, larkAppId),
-        markRunLogDelivered: (taskId, runId) => markScheduleRunLogDelivered(taskId, runId, chatId, larkAppId),
+        markRunLogDelivered: (taskId, runId, targetChatId) =>
+          markScheduleRunLogDelivered(taskId, runId, targetChatId ?? chatId, larkAppId),
       });
     } catch (error) {
       logger.warn(`[scheduler] Delivery settlement failed for ${sessionId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);

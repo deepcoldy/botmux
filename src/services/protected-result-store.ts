@@ -219,11 +219,7 @@ export class ProtectedResultStore {
       record.updatedAt = this.options.now?.() ?? Date.now();
     });
   }
-  private indices(chatId?: string): ChatIndex[] {
-    if (chatId !== undefined) {
-      const index = this.readPath(this.path(chatId));
-      return index ? [index] : [];
-    }
+  private indices(onUnreadable?: (path: string) => void): ChatIndex[] {
     let names: string[];
     try {
       const root = lstatSync(this.root);
@@ -233,10 +229,17 @@ export class ProtectedResultStore {
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
     return names.filter(name => /^[a-f0-9]{64}\.json$/.test(name))
-      .map(name => {
-        const value = this.readPath(join(this.root, name));
-        if (!value) throw new Error('protected_result_missing_index');
-        return value;
+      .flatMap(name => {
+        const path = join(this.root, name);
+        try {
+          const value = this.readPath(path);
+          if (!value) throw new Error('protected_result_missing_index');
+          return [value];
+        } catch (error) {
+          if (!onUnreadable) throw error;
+          onUnreadable(path);
+          return [];
+        }
       });
   }
   registerObject(context: ProtectedResultContext, deliveryId: string, object: ProtectedResultObject): void {
@@ -371,24 +374,48 @@ export class ProtectedResultStore {
   }
   /** One consistent snapshot for callers whose settlement depends on both
    * completed and uncertain state (a writer may commit between separate reads). */
-  finalDeliveryStatus(appId: string, sessionId: string, turnId: string, chatId?: string): {
+  finalDeliveryStatus(appId: string, sessionId: string, turnId: string, chatId?: string, mayHaveTransferred = false): {
     completed: string[] | undefined;
+    completedChatId?: string;
     uncertain: boolean;
   } {
-    let completed: string[] | undefined;
-    let uncertain = false;
-    // Scheduled settlement already knows its host-owned chat. Reading only that
-    // index keeps an unrelated chat's corruption from blocking every bot's runs.
-    for (const record of this.indices(chatId).flatMap(index => Object.values(index.deliveries))) {
-      if (record.context.appId !== appId || record.context.sessionId !== sessionId
-        || !record.acknowledgedTurns.includes(turnId) || record.context.responseKind === 'auxiliary') continue;
-      if (!completed && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary')) {
-        completed = [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
-          .map(message => message.messageId);
+    const matchingRecords = (indices: ChatIndex[]): ProtectedResultRecord[] => indices
+      .flatMap(index => Object.values(index.deliveries))
+      .filter(record => record.context.appId === appId && record.context.sessionId === sessionId
+        && record.acknowledgedTurns.includes(turnId) && record.context.responseKind !== 'auxiliary'
+        && record.status !== 'aborted');
+    const summarize = (records: ProtectedResultRecord[]): {
+      completed: string[] | undefined; completedChatId?: string; uncertain: boolean;
+    } => {
+      let completed: string[] | undefined;
+      let completedChatId: string | undefined;
+      let uncertain = false;
+      for (const record of records) {
+        if (!completed && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary')) {
+          completed = [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
+            .map(message => message.messageId);
+          completedChatId = record.context.chatId;
+        }
+        if (['pending', 'unknown'].includes(record.status)) uncertain = true;
       }
-      if (['pending', 'unknown'].includes(record.status)) uncertain = true;
-    }
-    return { completed, uncertain };
+      return { completed, ...(completedChatId ? { completedChatId } : {}), uncertain };
+    };
+    // A valid historical primary completion is durable evidence and outranks
+    // current uncertainty, object-only records, or damage. Without a completion,
+    // current damage is always unknown; historical damage is unknown only for a
+    // session whose route revision proves it may have crossed chats. This keeps
+    // unrelated corruption isolated for ordinary, never-transferred sessions.
+    let currentUnreadable = false;
+    let historicalUnreadable = false;
+    const currentPath = chatId ? this.path(chatId) : undefined;
+    const snapshot = chatId === undefined ? this.indices() : this.indices(path => {
+      if (path === currentPath) currentUnreadable = true;
+      else historicalUnreadable = true;
+    });
+    const result = summarize(matchingRecords(snapshot));
+    if (result.completed?.length) return result;
+    return { ...result,
+      uncertain: result.uncertain || currentUnreadable || (mayHaveTransferred && historicalUnreadable) };
   }
   completedFinal(appId: string, sessionId: string, turnId: string): string[] | undefined {
     return this.finalDeliveryStatus(appId, sessionId, turnId).completed;
