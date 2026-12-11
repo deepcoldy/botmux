@@ -172,7 +172,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.boardCardThreadJump', 'botDefaults.boardCardStats', 'botDefaults.boardCardAll',
       'botDefaults.boardCard.headerTip', 'botDefaults.boardCard.footerTip',
       'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints',
-      'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective',
+      'botDefaults.stewardTaskHints', 'botDefaults.stewardBoardSyncHook', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective',
     ],
   },
   {
@@ -212,7 +212,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.commandTriggerChats', 'botDefaults.commandTriggerExcludedChats',
     ],
   },
-  { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir', 'botDefaults.botToBotSerialInput'] },
+  { id: 'cross-bot', tab: 'sessions', titleKey: 'botDefaults.sectionCrossBot', fieldKeys: ['botDefaults.botToBotSameDir', 'botDefaults.botToBotSerialInput', 'botDefaults.botLoopBreaker', 'botDefaults.botLoopBreakerLimit'] },
   { id: 'session-cap', tab: 'sessions', titleKey: 'botDefaults.sectionSessionCap', fieldKeys: ['botDefaults.maxLiveWorkers', 'botDefaults.idleSuspendMinutes'] },
   { id: 'execution-concurrency', tab: 'sessions', titleKey: 'botDefaults.sectionExecutionConcurrency', fieldKeys: [
     'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
@@ -773,6 +773,10 @@ export type BotDefaultsRow = {
   botToBotSerialInput?: boolean | null;
   /** Resolved global effective value used by the inherit option label. */
   botToBotSerialInputDefault?: boolean;
+  /** Per-bot bot↔Bot loop breaker override; null/absent = inherit global. */
+  botLoopBreaker?: { enabled?: boolean; limit?: number } | null;
+  /** Resolved inherited value (global config + env + built-in default). */
+  botLoopBreakerDefault?: { enabled: boolean; limit: number };
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;

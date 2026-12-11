@@ -252,6 +252,62 @@ describe('Feishu creation failures stay visible and recoverable', () => {
   });
 });
 
+describe('Feishu keyless hosting handoff', () => {
+  it('submits an existing app without Secret and retries the same hosted job', async () => {
+    const handoff = 'https://platform.example.com/hosted-bots?machineId=machine_1&appId=cli_existing1&claimId=hocl_1&brand=feishu&source=dashboard';
+    stubFetch(url => {
+      if (url === '/api/cli-options') return { body: {
+        ...cliOptions(false),
+        webSession: { status: 'ready', source: 'botmux_cache', identity: {
+          userId: 'u1', userName: 'Owner', tenantId: 't1', tenantName: 'Tenant', email: 'owner@example.com',
+        } },
+        platformBinding: { bound: true, platformUrl: 'https://platform.example.com', machineId: 'machine_1', bindingsCount: 1 },
+      } };
+      if (url === '/api/open-platform/apps') return { body: {
+        ok: true, apps: [{ clientId: 'cli_existing1', name: 'Existing bot' }],
+      } };
+      if (url === '/api/bot-onboarding/start') return { status: 202, body: { job: {
+        id: 'job-hosted', status: 'needs_hosted_enrollment', registrationMode: 'web',
+        appSource: 'existing', accessMode: 'auto', appId: 'cli_existing1', keylessTspRequired: true,
+        hostedHandoffUrl: handoff, message: '已检测到强制无密钥',
+      } } };
+      if (url === '/api/bot-onboarding/job-hosted/hosted-enrollment/retry') return { body: {
+        ok: true, job: {
+          id: 'job-hosted', status: 'needs_hosted_enrollment', registrationMode: 'web',
+          appSource: 'existing', accessMode: 'hosted', appId: 'cli_existing1', keylessTspRequired: true,
+          hostedHandoffUrl: handoff, message: '重新检测完成',
+        },
+      } };
+      return undefined;
+    });
+    const dialog = await openDialog();
+    const source = dialog.root.findAll(node => node.props.id === 'ob-app-source' && typeof node.props.onChange === 'function')[0];
+    expect(source).toBeDefined();
+    await act(async () => source!.props.onChange('existing'));
+    await flush();
+    const input = dialog.root.findByProps({ id: 'ob-existing-app' });
+    await act(async () => input.props.onChange({ currentTarget: { value: 'cli_existing1' } }));
+    await submitForm();
+
+    expect(startBodies()).toHaveLength(1);
+    expect(startBodies()[0]).toMatchObject({
+      registrationMode: 'web', appSource: 'existing', existingAppId: 'cli_existing1', accessMode: 'auto',
+      expectedIdentity: { userId: 'u1', tenantId: 't1' },
+    });
+    expect(startBodies()[0]).not.toHaveProperty('appSecret');
+    expect(dialog.root.findAll(node => node.props.className === 'onboarding-status status-needs_hosted_enrollment')).toHaveLength(1);
+    expect(dialog.root.findAll(node => node.type === 'a' && node.props.href === handoff)).toHaveLength(1);
+
+    const retry = buttonsWithText(t('botOnboarding.retryHosted'))[0];
+    expect(retry).toBeDefined();
+    await act(async () => retry!.props.onClick());
+    await flush();
+    expect(calls.filter(call => call.url === '/api/bot-onboarding/job-hosted/hosted-enrollment/retry')).toHaveLength(1);
+    expect(startBodies()).toHaveLength(1);
+    expect(textOf(dialog.root)).toContain('重新检测完成');
+  });
+});
+
 describe('WeCom creation polling', () => {
   it('shows a failed job read and retries with a growing, bounded back-off', async () => {
     vi.useFakeTimers();

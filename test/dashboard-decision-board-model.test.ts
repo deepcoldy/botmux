@@ -309,6 +309,18 @@ describe('steward config payload', () => {
     expect(stewardPayload({ ...base, taskHints: true, closeHints: true })).toEqual({ enabled: true, chatId: 'oc_abc', closeHints: true, taskHints: true });
   });
 
+  it('round-trips the board sync hook and omits the default from the API payload', () => {
+    const old = { enabled: true, taskBoardCard: true };
+    expect(stewardFormFrom(old).boardSyncHook).toBe(false);
+    expect(stewardPayload(stewardFormFrom(old))).toEqual(old);
+    const on = { ...old, boardSyncHook: true };
+    expect(stewardFormFrom(on).boardSyncHook).toBe(true);
+    expect(stewardPayload(stewardFormFrom(on))).toEqual(on);
+    expect(normalizeStewardConfig(on)).toEqual({ ok: true, value: on });
+    expect(normalizeStewardConfig({ ...old, boardSyncHook: false })).toEqual({ ok: true, value: old });
+    expect(normalizeStewardConfig({ ...old, boardSyncHook: 'true' })).toMatchObject({ ok: false });
+  });
+
   it('produces exactly what the server validator accepts and stores', () => {
     for (const form of forms) {
       const payload = stewardPayload(form);

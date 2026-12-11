@@ -6,6 +6,7 @@ import {
   decideCrashExit,
   assertProjectionIdentity,
   planStart,
+  statusForDeadProcAtStart,
   freshProc,
   DEFAULT_RESTART_POLICY,
   type FleetProcState,
@@ -168,6 +169,15 @@ describe('fleet-supervisor-policy — planStart (invariant 4: idempotent)', () =
     const cur = [proc({ name: 'botmux-0', pid: 100, status: 'online' })];
     // injected probe: pid 100 is actually dead
     expect(planStart(['botmux-0'], cur, () => false)).toEqual(['botmux-0']);
+  });
+});
+
+describe('fleet-supervisor-policy — statusForDeadProcAtStart (#4865 stop window)', () => {
+  it('keeps a still-configured dead row launching so stop-bot cannot short-circuit', () => {
+    expect(statusForDeadProcAtStart(true)).toBe('launching');
+  });
+  it('marks a removed/unconfigured dead row honestly stopped', () => {
+    expect(statusForDeadProcAtStart(false)).toBe('stopped');
   });
 });
 

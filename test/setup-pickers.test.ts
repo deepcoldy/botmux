@@ -6,6 +6,7 @@ import {
   createOpenPlatformAppWithClient,
   listOpenPlatformApps,
   fetchOpenPlatformAppSecret,
+  probeOpenPlatformAppCredential,
   nextAppVersion,
   OpenPlatformApiError,
   type OpenPlatformApiClient,
@@ -111,6 +112,7 @@ function stubClient(responses: unknown[] | ((path: string, body: unknown) => unk
   // 镜像真实 client:业务错误码(code!==0)会抛 OpenPlatformApiError,而不是把
   // 错误响应当正常返回值——否则 catch 分支永远测不到。
   const throwIfError = (resp: unknown) => {
+    if (resp instanceof Error) throw resp;
     const r = resp as { code?: unknown; msg?: unknown };
     if (r && typeof r === 'object' && typeof r.code === 'number' && r.code !== 0) {
       throw new OpenPlatformApiError(`code=${r.code} msg=${r.msg ?? ''}`, resp);
@@ -189,9 +191,32 @@ describe('fetchOpenPlatformAppSecret', () => {
     expect(client.calls[0].path).toBe('/developers/v1/secret/cli_a');
   });
 
-  it('throws when the response has no secret field', async () => {
+  it('classifies the observed code=0 response without a secret as enforced keyless TSP', async () => {
     const client = stubClient([{ code: 0, data: {} }]);
-    await expect(fetchOpenPlatformAppSecret(client, 'cli_a')).rejects.toThrow(/secret/);
+    await expect(probeOpenPlatformAppCredential(client, 'cli_a')).resolves.toMatchObject({
+      kind: 'keyless_tsp_enforced',
+    });
+    await expect(fetchOpenPlatformAppSecret(stubClient([{ code: 0, data: {} }]), 'cli_a'))
+      .rejects.toThrow(/无密钥/);
+  });
+
+  it('recognizes an explicit keyless business error without swallowing other API errors', async () => {
+    const keyless = new OpenPlatformApiError('disabled', {
+      code: 40001, msg: '当前已启用无密钥认证，应用无需携带 App Secret 即可完成鉴权',
+    }, 200);
+    await expect(probeOpenPlatformAppCredential(stubClient([keyless]), 'cli_a'))
+      .resolves.toMatchObject({ kind: 'keyless_tsp_enforced' });
+
+    const unauthorized = new OpenPlatformApiError('HTTP 401', { code: 99991641, msg: '已启用无密钥认证；please log in again' }, 401);
+    await expect(probeOpenPlatformAppCredential(stubClient([unauthorized]), 'cli_a'))
+      .rejects.toBe(unauthorized);
+  });
+
+  it('propagates network failures and rejects ambiguous successful-shaped payloads', async () => {
+    const network = new TypeError('fetch failed');
+    await expect(probeOpenPlatformAppCredential(stubClient([network]), 'cli_a')).rejects.toBe(network);
+    await expect(probeOpenPlatformAppCredential(stubClient([{ data: {} }]), 'cli_a'))
+      .rejects.toThrow(/未明确确认无密钥/);
   });
 });
 
@@ -294,6 +319,25 @@ describe('createOpenPlatformAppWithClient', () => {
     expect(bodyOf('/publish/commit/')).toEqual({ clientId: 'cli_new' });
   });
 
+  it('returns a successful keyless result after publishing instead of orphaning the new app', async () => {
+    const client = stubClient([
+      { code: 0, data: { url: 'https://cdn.example/botmux.png' } },
+      { code: 0, data: { ClientID: 'cli_tsp' } },
+      { code: 0 },
+      { code: 0 },
+      { code: 0, data: { privileges: [], scopeBiz: [] } },
+      { code: 0, data: { versionId: 'v-init' } },
+      { code: 0, data: { nodes: [] } },
+      { code: 0 },
+      { code: 0, data: {} },
+    ]);
+    await expect(createOpenPlatformAppWithClient(client, {
+      name: 'botmux-tsp', creatorUserId: 'u_creator', iconFilePath: undefined,
+    })).resolves.toMatchObject({
+      appId: 'cli_tsp', appSecret: '', authMode: 'keyless_tsp', keylessTspRequired: true,
+    });
+  });
+
   it('falls back to the plain favicon when the gradient icon cannot be rendered', async () => {
     vi.doMock('../src/services/bot-app-icon.js', () => ({
       renderBotAppIconPng: () => { throw new Error('render exploded'); },
@@ -375,7 +419,7 @@ describe('createOpenPlatformAppWithClient', () => {
       { code: 0, data: { versionId: 'v-init' } },
       { code: 0, data: { nodes: [] } }, // approval_nodes/get
       { code: 0 },
-      { code: 0, data: {} }, // secret 缺失
+      new TypeError('fetch failed'), // 传输失败仍结果未知，保留 appId；code=0 无 secret 则属于正常 TSP 结果
     ]);
     await expect(createOpenPlatformAppWithClient(client, { name: 'botmux-3', creatorUserId: 'u_creator' }))
       .rejects.toThrow(/cli_orphan_guard.*AppSecret/);

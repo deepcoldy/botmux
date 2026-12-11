@@ -6,6 +6,7 @@ import { codexGenerationSessionIdFromRolloutPath, codexSessionIdFromRolloutPath,
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from '../src/services/codex-rollout-replay.js';
 import { CodexBridgeQueue, CodexMidTurnReplyCollector, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID = 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa';
 const GENERATION = 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb';
@@ -188,12 +189,192 @@ describe('Codex bridge replay across file generations', () => {
     q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
     expect(q.peek()[0].started).toBe(true);
     const next = rollout('30', `_${GENERATION}`, SID, meta() + '\n' + history + final('native-turn', 'finished', T2));
+    q.noteCodexRolloutRotation(next, SID);
     const events = codexEventsWithStableIds(next, drainCodexRollout(next, 0).events);
     q.ingest(events);
     expect(q.drainEmittable()).toEqual([expect.objectContaining({ turnId: 'delivery', finalText: 'finished' })]);
     q.ingest(events);
     expect(q.drainEmittable()).toEqual([]);
     expect(q.peek()).toEqual([]);
+  });
+
+  it.each([T0, T1])('delivers later replies after a rollout handoff with successor timestamp %s', successorAt => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('interrupted', T0) + user('previous work', T0));
+    const consumed = drainCodexRollout(old, 0);
+    q.ingest(codexEventsWithStableIds(old, consumed.events));
+    expect(q.hasBlockingTurn()).toBe(true);
+    q.absorb(codexConsumedRolloutEvents(old, consumed.newOffset));
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('resumed', successorAt) + user('resume work', successorAt));
+    q.noteCodexRolloutRotation(next, SID);
+    const live = drainCodexRollout(next, 0);
+    q.ingest(codexEventsWithStableIds(next, live.events));
+    expect(q.drainEmittable()).toEqual([]);
+    expect(q.hasBlockingTurn()).toBe(true);
+
+    appendFileSync(next, final('resumed', 'resumed answer', T1));
+    const resumed = drainCodexRollout(next, live.newOffset, live.state);
+    q.ingest(codexEventsWithStableIds(next, resumed.events));
+    expect(q.drainEmittable()).toEqual([]);
+    now += 10_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ sourceTurnId: 'interrupted', terminalStatus: 'ambiguous', finalText: '' }),
+      expect.objectContaining({ sourceTurnId: 'resumed', finalText: 'resumed answer' }),
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+
+    q.mark('feishu-follow-up', 'follow-up', Date.parse(T2));
+    appendFileSync(next, start('follow-up', T2) + user('follow-up', T2) + final('follow-up', 'next answer', T2));
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, resumed.newOffset).events));
+    expect(q.drainEmittable()).toEqual([expect.objectContaining({
+      turnId: 'feishu-follow-up', finalText: 'next answer',
+    })]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it.each([false, true])('preserves an exact predecessor terminal after successor completion (split=%s)', split => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('first', T0) + user('first prompt', T0));
+    const consumed = drainCodexRollout(old, 0);
+    q.ingest(codexEventsWithStableIds(old, consumed.events));
+    q.absorb(codexConsumedRolloutEvents(old, consumed.newOffset));
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1)
+      + final('second', 'second answer', T1) + (split ? '' : final('first', 'first answer', T2)));
+    q.noteCodexRolloutRotation(next, SID);
+    const completed = drainCodexRollout(next, 0);
+    q.ingest(codexEventsWithStableIds(next, completed.events));
+    if (split) {
+      expect(q.drainEmittable()).toEqual([]);
+      now += 1_000;
+      appendFileSync(next, final('first', 'first answer', T2));
+      q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, completed.newOffset, completed.state).events));
+    }
+    expect(q.drainEmittable().map(turn => turn.finalText)).toEqual(['first answer', 'second answer']);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it('keeps an unarmed predecessor waiting through empty ticks inside the grace window', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('first', T0) + user('first prompt', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(next, SID);
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, 0).events));
+
+    // The 1s bridge tick calls ingest even when no bytes were appended. The
+    // exact predecessor terminal may still land in a later separate append,
+    // so an empty tick inside the 5s grace must not settle it.
+    now += 1_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().some(turn => turn.sourceTurnId === 'first' && turn.finalText === undefined)).toBe(true);
+
+    now += 4_001;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText, turn.terminalStatus])).toEqual([
+      ['first', '', 'ambiguous'],
+      ['second', 'second answer', undefined],
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it('does not reset an armed grace deadline when another rotation follows', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('first', T0) + user('first prompt', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+
+    const second = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(second, SID);
+    q.ingest(codexEventsWithStableIds(second, drainCodexRollout(second, 0).events));
+
+    // A further rotation lands while the first grace is still running (the
+    // rotation checker is throttled on the same scale as the grace window).
+    now += 1_000;
+    const third = rollout('31', `_${GENERATION}`, SID, meta());
+    q.noteCodexRolloutRotation(third, SID);
+    q.ingest(codexEventsWithStableIds(third, drainCodexRollout(third, 0).events));
+
+    // No later terminal ever arrives on the newest file; the original deadline
+    // must still release the predecessor so the completed successor is not
+    // trapped behind it.
+    now += 5_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => turn.sourceTurnId)).toEqual(['first', 'second']);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it('keeps an RPC-hydration turn out of the rollout handoff until its own window settles it', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('rpc-old', T0) + user('rpc task', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+    const rpcTurn = q.peek()[0]!;
+    q.markRpcActive(rpcTurn.turnId, rpcTurn.dispatchAttempt);
+    // settleRpcTurnTerminal clears rpcActive and opens the ~11.6s hydration
+    // window; the worker tracks those owners separately.
+    q.stopRpcActive(rpcTurn.turnId, rpcTurn.dispatchAttempt);
+    const hydrating = new Set([`${rpcTurn.turnId}\0${rpcTurn.dispatchAttempt ?? ''}`]);
+    const isProtected = (turn: CodexPendingTurn) =>
+      hydrating.has(`${turn.turnId}\0${turn.dispatchAttempt ?? ''}`);
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(next, SID, isProtected);
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, 0).events));
+
+    // The 5s handoff deadline passes while hydration is still open: the RPC
+    // turn must not be abandoned/tombstoned.
+    now += 6_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().some(turn => turn.sourceTurnId === 'rpc-old')).toBe(true);
+
+    // Its real output hydrates inside the longer RPC window and is delivered.
+    appendFileSync(next, final('rpc-old', 'the real rpc answer', T2));
+    const hydrated = drainCodexRollout(next, 0);
+    q.ingest(codexEventsWithStableIds(next, hydrated.events.filter(event => event.sourceTurnId === 'rpc-old')));
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText])).toEqual([
+      ['rpc-old', 'the real rpc answer'],
+      ['second', 'second answer'],
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it('releases a turn that enters RPC hydration after the handoff was armed', () => {
+    let now = Date.parse(T1);
+    const q = new CodexBridgeQueue(() => now);
+    q.setLocalTurns(true, Date.parse(T0));
+    const old = rollout('29', '', SID, meta() + start('rpc-late', T0) + user('rpc task', T0));
+    q.ingest(codexEventsWithStableIds(old, drainCodexRollout(old, 0).events));
+    const rpcTurn = q.peek()[0]!;
+    const hydrating = new Set<string>();
+    const isProtected = (turn: CodexPendingTurn) =>
+      hydrating.has(`${turn.turnId}\0${turn.dispatchAttempt ?? ''}`);
+
+    const next = rollout('30', `_${GENERATION}`, SID, meta()
+      + start('second', T1) + user('second prompt', T1) + final('second', 'second answer', T1));
+    q.noteCodexRolloutRotation(next, SID, isProtected);
+    q.ingest(codexEventsWithStableIds(next, drainCodexRollout(next, 0).events));
+
+    hydrating.add(`${rpcTurn.turnId}\0${rpcTurn.dispatchAttempt ?? ''}`);
+    now += 6_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().some(turn => turn.sourceTurnId === 'rpc-late' && turn.finalText === undefined)).toBe(true);
   });
 
   it('does not compare bare byte offsets across rollout generations for a live steer reply', () => {
@@ -309,5 +490,226 @@ describe('Codex bridge replay across file generations', () => {
     expect(backwardCots.length).toBeGreaterThan(0);
     expect(backwardCots.map(e => e.rawId).sort()).toEqual(forwardCots.map(e => e.rawId).sort());
     expect(forwardCots.every(e => typeof e.rawId === 'string' && e.rawId.length === 64)).toBe(true);
+  });
+});
+
+describe('Codex rollout handoff adversarial overlaps', () => {
+  const oldPath = '/sessions/old.jsonl';
+  const newPath = '/sessions/new.jsonl';
+  let sequence = 0;
+  const ev = (kind: 'user' | 'assistant_final' | 'turn_started', turn: string, timestampMs: number,
+    text: string, path = oldPath, uuid = `handoff-${sequence++}`): CodexBridgeEvent => ({
+    uuid, timestampMs, kind, text, sourceSessionId: SID, sourceTurnId: turn, rolloutPath: path,
+    ...(kind === 'user' ? { sourceMessageId: `message-${uuid}` } : {}),
+  });
+  const localQueue = (now: () => number) => {
+    const queue = new CodexBridgeQueue(now);
+    queue.setLocalTurns(true, -10_000);
+    return queue;
+  };
+  const rpcRig = () => {
+    const scope: Record<string, unknown> = {
+      rpcTurnsAwaitingActivation: new Map(),
+      pendingRpcTurnTerminals: new Map(),
+      rpcLifecycleFailClosedOwners: new Map(),
+      rpcActiveOwners: new Map(),
+      settlingRpcTerminalOwners: new Map(),
+      rpcTerminalHydrationOwners: new Map(),
+    };
+    scope.rpcTurnOwnerKey = loadWorkerFunction('rpcTurnOwnerKey', scope);
+    const predicate = loadWorkerFunction<(turn: CodexPendingTurn) => boolean>(
+      'codexRolloutTurnHasRpcOwnership', scope,
+    );
+    const key = (turnId: string, dispatchAttempt?: number) =>
+      (scope.rpcTurnOwnerKey as (identity: { turnId: string; dispatchAttempt?: number }) => string)({
+        turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      });
+    return { scope, predicate, key };
+  };
+
+  it('never lets an older final arm or tombstone a newer live turn with the same timestamp', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    q.ingest([ev('user', 'A', 1, 'A'), ev('user', 'B', 1, 'B')]);
+    q.noteCodexRolloutRotation(newPath, SID);
+    q.ingest([ev('assistant_final', 'A', 2, 'A done', newPath)]);
+
+    now = 6_000;
+    expect(q.ingest([])).toBe(false);
+    q.ingest([ev('assistant_final', 'B', 7, 'B live answer', newPath)]);
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText, turn.terminalStatus])).toEqual([
+      ['A', 'A done', undefined], ['B', 'B live answer', undefined],
+    ]);
+  });
+
+  it('lets a newer tracked predecessor final release an older one after the whole batch', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    q.ingest([ev('user', 'A', 1, 'A'), ev('user', 'B', 2, 'B')]);
+    q.noteCodexRolloutRotation(newPath, SID);
+    q.ingest([ev('assistant_final', 'B', 3, 'B done', newPath)]);
+    expect(q.drainEmittable()).toEqual([]);
+
+    now = 10_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText, turn.terminalStatus])).toEqual([
+      ['A', '', 'ambiguous'], ['B', 'B done', undefined],
+    ]);
+  });
+
+  it('arms at note time from an already-final successor consumed by the pre-rotation drain', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    const copiedFinal = ev('assistant_final', 'B', 3, 'B done', oldPath, 'stable-final-B');
+    q.ingest([ev('user', 'A', 1, 'A'), ev('user', 'B', 2, 'B'), copiedFinal]);
+    expect(q.drainEmittable()).toEqual([]);
+
+    q.noteCodexRolloutRotation(newPath, SID);
+    // No copied event or fresh terminal is needed: the note itself must arm
+    // from queue state left by the worker's pre-rotation drain.
+    now = 5_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText])).toEqual([
+      ['A', ''], ['B', 'B done'],
+    ]);
+  });
+
+  it('preserves a delayed same-native RPC steer and resumes if its owner clears', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    q.ingest([ev('user', 'shared-native', 1, 'A')]);
+    q.mark('rpc-B', 'steer B', 1, 1);
+    q.markRpcActive('rpc-B', 1);
+    const rpc = rpcRig();
+    q.noteCodexRolloutRotation(newPath, SID, rpc.predicate);
+    q.ingest([
+      ev('user', 'other-C', 2, 'C', newPath),
+      ev('assistant_final', 'other-C', 3, 'C done', newPath),
+    ]);
+    // Arm first; only then does the same-native RPC owner enter.
+    (rpc.scope.rpcActiveOwners as Map<string, unknown>).set(rpc.key('rpc-B', 1), {
+      steerNativeTurnId: 'shared-native',
+    });
+
+    now = 6_000;
+    expect(q.ingest([])).toBe(false);
+    // A further rotation during ownership must carry the protected edge too.
+    q.noteCodexRolloutRotation('/sessions/third.jsonl', SID, rpc.predicate);
+    (rpc.scope.rpcActiveOwners as Map<string, unknown>).clear();
+    q.stopRpcActive('rpc-B', 1);
+    // A periodic empty tick can beat the delayed transcript. Release must
+    // open a fresh bounded window rather than tombstoning at the old deadline.
+    expect(q.ingest([])).toBe(false);
+    q.ingest([
+      ev('user', 'shared-native', 4, 'steer B', newPath),
+      ev('assistant_final', 'shared-native', 5, 'B answer', newPath),
+    ]);
+    const beforeDrain = q.peek().map(turn => ({ ...turn }));
+    const drained = q.drainEmittable();
+    expect(drained.some(turn => turn.turnId === 'rpc-B' && turn.finalText === 'B answer'),
+      JSON.stringify({ beforeDrain, drained, remaining: q.peek() })).toBe(true);
+  });
+
+  it('does not tombstone a live same-native successor even without a worker owner map', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    q.ingest([ev('user', 'shared-native', 1, 'A')]);
+    q.mark('rpc-B', 'steer B', 1, 1);
+    q.markRpcActive('rpc-B', 1);
+    q.noteCodexRolloutRotation(newPath, SID);
+    q.ingest([
+      { ...ev('user', 'shared-native', 2, 'steer B', newPath), preserveCollecting: true },
+      ev('user', 'other-C', 3, 'C', newPath),
+      ev('assistant_final', 'other-C', 4, 'C done', newPath),
+    ]);
+
+    now = 6_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().find(turn => turn.turnId === 'rpc-B')?.started).toBe(true);
+    expect(q.peek()[0]?.finalText).toBeUndefined();
+
+    // Even if the user-side preserve flag left both owners open, the shared
+    // terminal must settle the newest exact owner and supersede older A.
+    q.stopRpcActive('rpc-B', 1);
+    q.ingest([ev('assistant_final', 'shared-native', 5, 'B answer', newPath)]);
+    expect(q.drainEmittable().map(turn => [turn.turnId, turn.finalText])).toEqual([
+      ['rpc-B', 'B answer'], [expect.any(String), 'C done'],
+    ]);
+  });
+
+  it('routes a shared-native final to the newest steer after provisional corroboration', () => {
+    const q = localQueue(() => 0);
+    q.ingest([
+      ev('user', 'shared-native', 1, 'A'),
+      ev('user', 'other-C', 2, 'C'),
+    ]);
+    q.mark('rpc-B', 'steer B', 2, 1);
+    // task_started claims B provisionally before its fingerprinted user row.
+    q.ingest([ev('turn_started', 'shared-native', 2, '', newPath)]);
+    q.ingest([
+      ev('user', 'shared-native', 3, 'steer B', newPath),
+      ev('assistant_final', 'other-C', 4, 'C done', newPath),
+    ]);
+    q.ingest([ev('assistant_final', 'shared-native', 5, 'B answer', newPath)]);
+    expect(q.drainEmittable().map(turn => [turn.sourceTurnId, turn.finalText])).toEqual([
+      ['other-C', 'C done'], ['shared-native', 'B answer'],
+    ]);
+    expect(q.hasBlockingTurn()).toBe(false);
+  });
+
+  it.each([
+    'rpcTurnsAwaitingActivation', 'pendingRpcTurnTerminals', 'rpcLifecycleFailClosedOwners',
+    'rpcActiveOwners', 'settlingRpcTerminalOwners', 'rpcTerminalHydrationOwners',
+  ])('protects the exact attempt while %s owns it', owner => {
+    const rpc = rpcRig();
+    (rpc.scope[owner] as Map<string, unknown>).set(rpc.key('exact-turn', 3), {});
+    expect(rpc.predicate({ turnId: 'exact-turn', dispatchAttempt: 3, started: true })).toBe(true);
+    expect(rpc.predicate({ turnId: 'exact-turn', dispatchAttempt: 4, started: true })).toBe(false);
+  });
+
+  it('parks a fail-closed RPC predecessor and resumes its deadline after owner release', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    q.mark('ambiguous-A', 'A', 0, 1);
+    q.ingest([ev('user', 'native-A', 1, 'A')]);
+    const rpc = rpcRig();
+    const owners = rpc.scope.rpcLifecycleFailClosedOwners as Map<string, unknown>;
+    owners.set(rpc.key('ambiguous-A', 1), {});
+    q.noteCodexRolloutRotation(newPath, SID, rpc.predicate);
+    q.ingest([
+      ev('user', 'external-B', 2, 'B', newPath),
+      ev('assistant_final', 'external-B', 3, 'B done', newPath),
+    ]);
+
+    now = 10_000;
+    expect(q.ingest([])).toBe(false);
+    expect(q.peek().find(turn => turn.turnId === 'ambiguous-A')?.finalText).toBeUndefined();
+
+    owners.clear();
+    // Release does not lose the handoff: existing final evidence re-arms now.
+    expect(q.ingest([])).toBe(false);
+    now = 15_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.drainEmittable().map(turn => [turn.turnId, turn.terminalStatus])).toEqual([
+      ['ambiguous-A', 'ambiguous'], [expect.any(String), undefined],
+    ]);
+  });
+
+  it('refreshes a type-ahead lease when synthetic settlement follows a long stall', () => {
+    let now = 0;
+    const q = localQueue(() => now);
+    q.ingest([ev('user', 'A', 1, 'A')]);
+    q.mark('typeahead-C', 'queued C', 0, 1);
+    q.confirmPendingTurn('typeahead-C', 0, 1);
+    q.noteCodexRolloutRotation(newPath, SID);
+    q.ingest([
+      ev('user', 'B', 2, 'B', newPath),
+      ev('assistant_final', 'B', 3, 'B done', newPath),
+    ]);
+
+    now = 30_000;
+    expect(q.ingest([])).toBe(true);
+    expect(q.pruneExpiredPreStartHeads(now)).toEqual([]);
+    expect(q.hasPendingTurn('typeahead-C', 1)).toBe(true);
   });
 });

@@ -42,7 +42,7 @@ import { cascadeTiming } from './cli-idle-wait.js';
 export { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { configuredCliExecutionMode, isWorkerCliExecution, type WorkerCliExecution } from './cli-execution-mode.js';
-import { SharedThreadClient, openSharedThread } from './shared-thread-opening.js';
+import { SharedThreadClient, openSharedThread, isUnsupportedAppServerMethodError } from './shared-thread-opening.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 export { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 
@@ -107,7 +107,7 @@ import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
-import { sessionExecutionActivity } from './session-execution-activity.js';
+import { sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
@@ -287,6 +287,7 @@ import {
 } from '../services/failed-turn-retry.js';
 import { acceptQueuedRecoveryReplyCardHandoff, noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import type { QuotaFallbackChainTrigger } from './quota-fallback-chain-switch.js';
+import { cancelQuotaFallbackChainSwitch } from './quota-fallback-switch-cancel.js';
 import { TRAEX_QUOTA_ERROR_CODE } from '../services/traex-quota.js';
 import { appendFailedPromptActions } from '../im/lark/failed-prompt-card.js';
 import { appendTraexImageRecoveryAction } from '../im/lark/traex-image-recovery-card.js';
@@ -468,11 +469,11 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
@@ -3422,6 +3423,22 @@ export function idleCardLabel(ds: DaemonSession): IdleCardLabel | undefined {
   return undefined;
 }
 
+/** A local card may only describe the visible execution. A surviving worker can
+ * also be serving a silent or background turn while an older card is on screen. */
+function visibleCardExecutionActivity(ds: DaemonSession, now: number) {
+  const observed = sessionExecutionActivity(ds, now);
+  if (observed?.startedAtMs === undefined) return undefined;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
+  if (cliId !== 'traex') {
+    const source = sessionExecutionSource(ds);
+    const target = ds.streamCardDisplayTarget;
+    if (isRemoteBackendSession(ds) || isRemoteCliId(cliId) || ds.lastScreenStatusFromSuppressedFrame
+      || !source?.turnId || screenshotSourceSuppressed(ds, source.turnId, source.dispatchAttempt)
+      || (target?.mode === 'waiting-exact-turn' && target.turnId !== source.turnId)) return undefined;
+  }
+  return { cliId, observed };
+}
+
 /** 活卡卡头标签（重建活卡的 buildStreamingCard 调用点统一从这里取）：主回合已结束
  *  但仍有后台子任务在跑时为「后台子任务运行中（N）」，盖过 idle 标签；否则同
  *  {@link idleCardLabel}。冻结卡不用它——后台计数只描述当下。 */
@@ -3463,9 +3480,8 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
-  const waiting = sessionWaiting(ds);
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-  const observed = sessionExecutionActivity(ds);
+  const waiting = sessionWaiting(ds, now);
+  const { cliId, observed } = visibleCardExecutionActivity(ds, now) ?? {};
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
@@ -3536,14 +3552,26 @@ function sameRemoteTurnTodos(a: RemoteRunnerTurnTodos | undefined, b: RemoteRunn
   return true;
 }
 
-export const REMOTE_ELAPSED_SWEEP_MS = 5_000;
+export const ELAPSED_CARD_SWEEP_MS = 5_000;
 export const REMOTE_TODOS_MIN_PATCH_INTERVAL_MS = 3_000;
 const REMOTE_STARTUP_ELAPSED_TICK_MS = 5_000;
-const REMOTE_WORKING_ELAPSED_TICK_MS = 30_000;
+const WORKING_ELAPSED_TICK_MS = 30_000;
 
-/** Periodically refresh live Remote Runner cards carrying startup stages,
+/** Recheck the exact turn at write time too: the Lark API gate may have queued the PATCH. */
+function localHeartbeatStart(ds: DaemonSession, now: number): number | undefined {
+  if (ds.session.status !== 'active' || ds.lastScreenStatus !== 'working' || ds.backgroundTaskCount
+    || ds.suppressRecoveryCard || isStreamingCardParkedOrPending(ds)
+    || effectiveCardRenderStatus(ds) !== 'working') return undefined;
+  const execution = visibleCardExecutionActivity(ds, now);
+  if (!execution || execution.cliId === 'traex') return undefined;
+  const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  if (streamingCardDisabled(ds, turnId) || hasPendingTriggerStreamingCard(ds, turnId)) return undefined;
+  return execution.observed.startedAtMs;
+}
+
+/** Periodically refresh local working cards and Remote Runner cards carrying startup stages,
  * working elapsed timers, or throttled TODO snapshots. */
-export function refreshRemoteElapsedCards(
+export function refreshElapsedCards(
   activeSessions: Map<string, DaemonSession>,
   now: number = Date.now(),
 ): number {
@@ -3555,7 +3583,6 @@ export function refreshRemoteElapsedCards(
     const startup = activeRemoteStartupStage(ds);
     const working = startup ? undefined : activeRemoteWorkingSince(ds);
     const timer = startup ?? working;
-    if (!timer && !ds.remoteTurnTodosPendingPatch) continue;
     if (ds.suppressRecoveryCard || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
       continue;
     }
@@ -3569,8 +3596,21 @@ export function refreshRemoteElapsedCards(
       refreshed += 1;
       continue;
     }
-    if (!timer) continue;
-    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : REMOTE_WORKING_ELAPSED_TICK_MS;
+    if (!timer) {
+      if (ds.cardPatchInFlight || ds.pendingCardJson) continue;
+      const startedAt = localHeartbeatStart(ds, now);
+      if (startedAt === undefined || now - Math.max(ds.localActivityPatchedAt ?? startedAt, startedAt) < WORKING_ELAPSED_TICK_MS) continue;
+      // An existing usage/wait timer already paints this card every 12 seconds.
+      if (ds.usageRefreshTimer && (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds))) continue;
+      const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+      const owns = () => localHeartbeatStart(ds, Date.now()) === startedAt;
+      if (scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId, { owns, visibleStatus: 'working' })) {
+        ds.localActivityPatchedAt = now;
+        refreshed += 1;
+      }
+      continue;
+    }
+    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : WORKING_ELAPSED_TICK_MS;
     const patchedAt = Math.max(ds.remoteElapsedPatchedAt ?? timer.since, timer.since);
     if (now - patchedAt < tick) continue;
     ds.remoteElapsedPatchedAt = now;
@@ -4014,7 +4054,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
     try {
       if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
         const label = streamCardLabel(ds);
-        return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
+        return !!label && typeof label === 'object' && (('activity' in label && !label.workerAlive) || 'waiting' in label);
       }
     } catch { /* missing config → default streaming → allowed */ }
   }
@@ -11605,7 +11645,9 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
   // askUserQuestion 接管策略与 skill 文件无关：hook 该装还得装（Codex 无 hook,
   // 靠 botmux-ask skill / catalog 兜底）。
   if (adapter.hookInstall) {
-    try { installHook(cliId, adapter.hookInstall, hookCommandFor(cliId)); }
+    try {
+      installHook(cliId, adapter.hookInstall, hookCommandFor(cliId), () => loadBotConfigsCached({ strictRead: true }));
+    }
     catch (err) { logger.warn(`[hook] install failed for ${cliId}: ${err instanceof Error ? err.message : String(err)}`); }
   }
   if (adapter.ensureAskHook) {
@@ -20248,7 +20290,8 @@ export function sendWorkerSessionInput(
   // unregistered app (IPC tests / in-flight teardown), and every other input
   // type (inject_command, set_display_mode, …) must reach worker.send without
   // this registry lookup at all. Only a Ctrl+C/ESC needs the recovery cancel.
-  if (message.type === 'term_action' && (message.key === 'ctrlc' || message.key === 'esc')) {
+  const isStopAction = message.type === 'term_action' && (message.key === 'ctrlc' || message.key === 'esc');
+  if (isStopAction) {
     // A stopped turn must not be re-sent by a waiting quota-chain retry.
     if (ds.quotaFallbackChainRetries?.timer) clearTimeout(ds.quotaFallbackChainRetries.timer);
     ds.quotaFallbackChainRetries = undefined;
@@ -20334,6 +20377,11 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      // send() returning false is IPC backpressure, not rejection; real send
+      // failures throw above (caught below) or fail the connected check above.
+      if (isStopAction) {
+        cancelQuotaFallbackChainSwitch(ds, { worker });
+      }
       if (annotated.type === 'message' && ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, annotated.turnId, annotated.content, annotated.dispatchAttempt);
       }
@@ -20439,6 +20487,12 @@ function requestCodexTurnControl(ds: DaemonSession, target: DaemonSession['codex
       clearTimeout(timer);
       worker.off('message', onMessage);
       worker.off('exit', onExit);
+      if (!tailId && status === 'delivered') {
+        cancelQuotaFallbackChainSwitch(ds, {
+          worker,
+          ...(target.replyTurnId ? { turnId: target.replyTurnId } : {}),
+        });
+      }
       resolve(status);
     };
     const onMessage = (msg: WorkerToDaemon): void => {
@@ -21243,7 +21297,10 @@ export function interruptExactWorkerTurn(
   if (controller && (!execution || !execution.runtime)) return Promise.resolve({ ok: false, reason: 'stale_turn' });
   if (execution?.terminal) return Promise.resolve({ ok: false, reason: 'stale_turn' });
   const previousCancel = controller && execution ? controller.store.latestCancel(controller.ref, execution.ref.executionId) : undefined;
-  if (previousCancel?.phase === 'confirmed') return Promise.resolve({ ok: true, operationId: previousCancel.operationId, confirmation: 'interrupt_delivered' });
+  if (previousCancel?.phase === 'confirmed') {
+    cancelQuotaFallbackChainSwitch(ds, { worker, turnId });
+    return Promise.resolve({ ok: true, operationId: previousCancel.operationId, confirmation: 'interrupt_delivered' });
+  }
   if (controller?.operation()?.kind === 'cancel') return Promise.resolve({ ok: false, operationId: controller.operation()!.operationId, reason: 'timeout' });
   let operationId: string | undefined;
   if (controller && execution) {
@@ -21263,6 +21320,7 @@ export function interruptExactWorkerTurn(
       clearTimeout(timer);
       worker.off('message', onMessage);
       worker.off('exit', onExit);
+      if (result.ok) cancelQuotaFallbackChainSwitch(ds, { worker, turnId });
       if (operationId) controller!.controlResult(operationId, result.ok ? 'confirmed' : ['timeout', 'no_worker', 'delivery_failed'].includes(result.reason) ? 'uncertain' : 'rejected');
       resolve({ ...result, ...(operationId ? { operationId } : {}), ...(result.ok ? { confirmation: 'interrupt_delivered' as const } : {}) });
     };
@@ -22368,11 +22426,22 @@ async function forkFromSource(
       try {
         client = new SharedThreadClient(sourceEndpoint);
         await client.initialize();
-        const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
-        if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
-          return { ok: false, error: 'fork_source_unavailable' };
+        let last: { id?: string; status?: string } | undefined;
+        try {
+          const page = await client.request('thread/turns/list', {
+            threadId: lockedCliSessionId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+          });
+          if (!Array.isArray(page?.data)) return { ok: false, error: 'fork_source_unavailable' };
+          last = page.data[0];
+        } catch (error) {
+          // Older shared App Servers may not support paginated turn reads.
+          if (!isUnsupportedAppServerMethodError(error, 'thread/turns/list')) throw error;
+          const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
+          if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
+            return { ok: false, error: 'fork_source_unavailable' };
+          }
+          last = read.thread.turns.at(-1);
         }
-        const last = read.thread.turns.at(-1);
         if (!last?.id) return { ok: false, error: 'not_started_yet' };
         // This is a SERVER-reported turn state (the shared App Server may be
         // driven by another client such as Codex Desktop/CLI while the local
@@ -22382,7 +22451,7 @@ async function forkFromSource(
         // strand the queued fork forever. The distinct code maps to a typed
         // "wait and resend" notice without entering that queue.
         if (last?.status === 'inProgress') return { ok: false, error: 'fork_source_turn_in_progress' };
-        sourceLastTurnId = last?.id;
+        sourceLastTurnId = last.id;
       } catch (error) {
         logger.warn(`Shared fork source read failed: ${String(error)}`);
         return { ok: false, error: 'fork_source_unavailable' };
@@ -28272,6 +28341,7 @@ function forkWorkerPrepared(
     // from live config, so a dashboard backend switch only affects NEW sessions.
     backendType: resolvedBackendType,
     hcHerdrTabTitle: resolvedBackendType === 'hc' && botCfg.hcHerdrTabs === true ? ds.session.title : undefined,
+    herdrIdlePollMaxMs: resolvedBackendType === 'herdr' ? botCfg.herdrIdlePollMaxMs : undefined,
     // Shared Herdr is not derivable from sessionId: preserve the exact host +
     // managed-agent affinity across daemon/worker replacement.
     persistentBackendTarget: ds.session.persistentBackendTarget,
@@ -29306,7 +29376,11 @@ function setupWorkerHandlers(
       });
     },
     acknowledge: key => worker.send({ type: 'cli_launch_notice_ack', key }),
-    log: line => logger.warn(`[${t}] ${line}`),
+    // Resolution/report traces are informational; a supported launch used to
+    // log at WARN and look like the upgrade notice itself in CI. Genuine
+    // ACK/delivery failures still go through warn().
+    log: line => logger.info(`[${t}] ${line}`),
+    warn: line => logger.warn(`[${t}] ${line}`),
   };
   const flushVisibleCliLaunchNotices = (turnId: string, dispatchAttempt?: number): void => {
     if (managedAuxUiSuppressed(turnId, dispatchAttempt)) return;

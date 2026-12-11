@@ -595,6 +595,7 @@ export interface DaemonSession {
   remoteFollowUpQueued?: { turnId: string };
   /** Last elapsed/stage card patch timestamp for throttling. */
   remoteElapsedPatchedAt?: number;
+  localActivityPatchedAt?: number;
   /** Set on sessions restored after a daemon restart: suppresses the automatic
    *  card post/patch from the recovery re-fork so a restart stays silent in the
    *  group (the owner gets a private DM summary instead). Cleared on the first
@@ -1244,6 +1245,18 @@ export interface DaemonSession {
   quotaFallbackAttemptToken?: string;
   /** A same-bot quota fallback chain switch is in flight. In-memory only. */
   quotaFallbackChainSwitching?: boolean;
+  /** Per-attempt handle for the in-flight same-bot quota fallback chain switch,
+   *  used to cancel before the commit point without releasing the in-flight
+   *  ownership latch early. In-memory only. */
+  quotaFallbackChainSwitch?: {
+    sourceTurnId: string;
+    worker: ChildProcess;
+    cancelled: boolean;
+    committed: boolean;
+  };
+  /** Inbound `/stop` message id that pre-cancelled an in-flight quota fallback
+   *  switch before admission, consumed when `handleCommand('/stop')` replies. */
+  quotaFallbackChainSwitchCancelledMessageId?: string;
   /** Latest swallowed limit episode's guarded fallback, settled if the switch declines. */
   quotaFallbackChainSwitchFallThrough?: () => void;
   /** Same-CLI retries spent on one logical turn's transient rate limits before

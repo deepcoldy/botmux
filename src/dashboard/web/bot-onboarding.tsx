@@ -33,6 +33,7 @@ type OnboardingStatus =
   | 'configuring_permissions'
   | 'waiting_for_platform_scan'
   | 'needs_owner'
+  | 'needs_hosted_enrollment'
   | 'completed'
   | 'failed';
 
@@ -83,6 +84,15 @@ type OnboardingJob = {
   appName?: string;
   brand?: 'feishu' | 'lark';
   registrationMode?: 'web' | 'compat' | 'local' | 'manual';
+  appSource?: 'create' | 'existing';
+  accessMode?: 'auto' | 'hosted' | 'direct';
+  keylessTspRequired?: boolean;
+  transportMode?: 'direct' | 'hosted';
+  hostedBotId?: string;
+  hostedHandoffUrl?: string;
+  hostedClaimExpiresAt?: string;
+  activationPending?: boolean;
+  criticalScopeActivationRequired?: boolean;
   cliId?: string;
   workingDir?: string;
   addedBotIndex?: number;
@@ -119,6 +129,13 @@ type CliOptionsState = {
   ttadkModelDefault: string;
   ttadkModelSuggestions: string[];
   suggestedAppName: string;
+  platformBinding: {
+    bound: boolean;
+    platformUrl?: string;
+    machineId?: string;
+    machineName?: string;
+    bindingsCount: number;
+  };
   webSession:
     | { status: 'checking' }
     | { status: 'scan_required'; reason?: string }
@@ -141,6 +158,8 @@ type OnboardingFormState = {
   appId: string;
   appSecret: string;
   owner: string;
+  appSource: 'create' | 'existing';
+  accessMode: 'auto' | 'hosted' | 'direct';
   appName: string;
   cliId: string;
   dirMode: 'fixed' | 'card';
@@ -167,6 +186,7 @@ function defaultCliOptionsState(): CliOptionsState {
     ttadkModelDefault: DEFAULT_TTADK_MODEL,
     ttadkModelSuggestions: [],
     suggestedAppName: 'botmux-0',
+    platformBinding: { bound: false, bindingsCount: 0 },
     webSession: { status: 'checking' },
   };
 }
@@ -178,6 +198,8 @@ function defaultFormState(): OnboardingFormState {
     appId: '',
     appSecret: '',
     owner: '',
+    appSource: 'create',
+    accessMode: 'auto',
     appName: '',
     cliId: DEFAULT_CLI_OPTION.id,
     dirMode: 'fixed',
@@ -267,7 +289,9 @@ export function statusText(job: OnboardingJob): string {
   }
   if (job.status === 'waiting_for_platform_scan') return t('botOnboarding.platformScanHint');
   if (job.status === 'needs_owner') return t('botOnboarding.needsOwnerTitle');
+  if (job.status === 'needs_hosted_enrollment') return t('botOnboarding.needsHostedTitle');
   if (job.status === 'completed') {
+    if (job.activationPending) return t('botOnboarding.activationPending');
     if (job.registrationMode === 'local') {
       return t('botOnboarding.completedLocal', { name: job.appName ?? t('botOnboarding.botFallback') });
     }
@@ -315,6 +339,14 @@ async function fetchCliOptions(): Promise<CliOptionsState> {
         ? body.suggestedAppName.trim()
         : 'botmux-0';
       const identity = body?.webSession?.identity;
+      const binding = body?.platformBinding;
+      const platformBinding: CliOptionsState['platformBinding'] = {
+        bound: binding?.bound === true,
+        ...(typeof binding?.platformUrl === 'string' ? { platformUrl: binding.platformUrl } : {}),
+        ...(typeof binding?.machineId === 'string' ? { machineId: binding.machineId } : {}),
+        ...(typeof binding?.machineName === 'string' ? { machineName: binding.machineName } : {}),
+        bindingsCount: Number.isInteger(binding?.bindingsCount) ? binding.bindingsCount : 0,
+      };
       const webSession: CliOptionsState['webSession'] = body?.webSession?.status === 'ready'
         && typeof identity?.userId === 'string'
         && typeof identity?.userName === 'string'
@@ -348,6 +380,7 @@ async function fetchCliOptions(): Promise<CliOptionsState> {
         ttadkModelDefault,
         ttadkModelSuggestions,
         suggestedAppName,
+        platformBinding,
         webSession,
       };
     }
@@ -669,6 +702,8 @@ function OnboardingJobView(props: {
   onOwnerIdInputChange(value: string): void;
   onSubmitOwner(job: OnboardingJob, owner: string, ownerId: string): void;
   onRetry(mode: 'web' | 'compat' | 'local'): void;
+  onRetryHosted(job: OnboardingJob): void;
+  retryingHosted: boolean;
   onBackToManualForm(prefill?: { appId?: string; brand?: 'feishu' | 'lark' }): void;
   onClose(): void;
 }): React.JSX.Element {
@@ -752,8 +787,27 @@ function OnboardingJobView(props: {
           </div>
         </form>
       ) : null}
+      {job.status === 'needs_hosted_enrollment' ? (
+        <div className="onboarding-hosted-panel">
+          <p className="hint-warn">{job.message ?? t('botOnboarding.needsHostedDescription')}</p>
+          <p className="onboarding-field-hint">{t('botOnboarding.hostedRetryHint')}</p>
+          <p className="onboarding-field-hint">{t('botOnboarding.hostedPlatformErrorHint')}</p>
+          <div className="actions onboarding-actions">
+            {job.hostedHandoffUrl ? (
+              <a className="primary onboarding-submit" href={job.hostedHandoffUrl} target="_blank" rel="noopener noreferrer">
+                {t('botOnboarding.openHostedHandoff')}
+              </a>
+            ) : null}
+            <button type="button" disabled={props.retryingHosted} onClick={() => props.onRetryHosted(job)}>
+              {props.retryingHosted ? t('botOnboarding.hostedRetrying') : t('botOnboarding.retryHosted')}
+            </button>
+          </div>
+        </div>
+      ) : null}
       {job.status === 'completed' ? (
-        job.liveStarted === false ? (
+        job.activationPending ? (
+          <p className="hint-warn">{t('botOnboarding.activationPendingHint')}</p>
+        ) : job.liveStarted === false ? (
           <>
             <p className="hint-warn">
               {job.registrationMode === 'local' ? t('botOnboarding.restartHintLocal') : t('botOnboarding.restartHint')}
@@ -792,6 +846,10 @@ function OnboardingJobView(props: {
                 onClick={() => props.onBackToManualForm({ appId: job.appId, brand: job.brand })}
               >
                 {t('botOnboarding.backToForm')}
+              </button>
+            ) : job.appSource === 'existing' ? (
+              <button type="button" className="primary onboarding-submit" onClick={() => props.onRetry('web')}>
+                {t('botOnboarding.retryExisting')}
               </button>
             ) : !job.appId ? (
               onboardingRetryMode(job) === 'local' ? (
@@ -860,6 +918,33 @@ function OnboardingForm(props: {
   onClose(): void;
 }): React.JSX.Element {
   const [showSecret, setShowSecret] = useState(false);
+  const [existingApps, setExistingApps] = useState<Array<{ clientId: string; name: string; description?: string }>>([]);
+  const [existingAppsError, setExistingAppsError] = useState('');
+  const appSource = props.form.appSource;
+  const webSessionStatus = props.cliState.webSession.status;
+  useEffect(() => {
+    if (appSource !== 'existing' || webSessionStatus !== 'ready') {
+      setExistingApps([]);
+      return;
+    }
+    let stale = false;
+    setExistingAppsError('');
+    void fetch('/api/open-platform/apps', { credentials: 'same-origin' })
+      .then(async res => {
+        const body = await res.json();
+        if (!res.ok || body?.ok !== true || !Array.isArray(body.apps)) {
+          throw new Error(typeof body?.message === 'string' ? body.message : `http_${res.status}`);
+        }
+        return body.apps.filter((app: unknown) => (
+          app && typeof app === 'object'
+          && typeof (app as any).clientId === 'string'
+          && typeof (app as any).name === 'string'
+        ));
+      })
+      .then(apps => { if (!stale) setExistingApps(apps); })
+      .catch(error => { if (!stale) setExistingAppsError(caughtErrorText(error)); });
+    return () => { stale = true; };
+  }, [appSource, webSessionStatus]);
   const selectedCli = props.cliState.options.find(option => option.id === props.form.cliId);
   const availabilityStatus = useCliAvailability(
     props.form.cliId,
@@ -932,6 +1017,15 @@ function OnboardingForm(props: {
     { value: 'feishu', label: t('botOnboarding.brandFeishu') },
     { value: 'lark', label: t('botOnboarding.brandLark') },
   ];
+  const appSourceOptions: Array<{ value: OnboardingFormState['appSource']; label: string }> = [
+    { value: 'create', label: t('botOnboarding.appSourceCreate') },
+    { value: 'existing', label: t('botOnboarding.appSourceExisting') },
+  ];
+  const accessModeOptions: Array<{ value: OnboardingFormState['accessMode']; label: string }> = [
+    { value: 'auto', label: t('botOnboarding.accessModeAuto') },
+    { value: 'hosted', label: t('botOnboarding.accessModeHosted') },
+    { value: 'direct', label: t('botOnboarding.accessModeDirect') },
+  ];
   // 企业微信流程不用飞书的接入方式：本地 / 手动都按「否」算，下面飞书专属的字段都不出现。
   const wecom = props.platform === 'wecom';
   const local = !wecom && props.form.connection === 'local' && props.allowLocal;
@@ -957,6 +1051,37 @@ function OnboardingForm(props: {
             ? t('botOnboarding.connectionManualHint')
             : t('botOnboarding.connectionFeishuHint')}</small>
       </div> : null}
+      {effectiveConnection === 'feishu' ? (
+        <>
+          <div className="onboarding-field">
+            <span>{t('botOnboarding.appSourceLabel')}</span>
+            <DropdownMenu
+              id="ob-app-source"
+              className="onboarding-menu"
+              ariaLabel={t('botOnboarding.appSourceLabel')}
+              label={onboardingOptionLabel(appSourceOptions, props.form.appSource)}
+              value={props.form.appSource}
+              options={appSourceOptions}
+              onChange={appSource => props.onFormChange({ ...props.form, appSource })}
+            />
+          </div>
+          <div className="onboarding-field">
+            <span>{t('botOnboarding.accessModeLabel')}</span>
+            <DropdownMenu
+              id="ob-access-mode"
+              className="onboarding-menu"
+              ariaLabel={t('botOnboarding.accessModeLabel')}
+              label={onboardingOptionLabel(accessModeOptions, props.form.accessMode)}
+              value={props.form.accessMode}
+              options={accessModeOptions}
+              onChange={accessMode => props.onFormChange({ ...props.form, accessMode })}
+            />
+            <small className="onboarding-field-hint">{props.form.accessMode === 'hosted' && !props.cliState.platformBinding.bound
+              ? t('botOnboarding.hostedBindingRequired')
+              : t('botOnboarding.accessModeAutoHint')}</small>
+          </div>
+        </>
+      ) : null}
       {effectiveConnection === 'feishu' ? <div className="onboarding-session" aria-live="polite" hidden={wecom}>
         {props.sessionMode === 'checking' ? (
           <p>{t('botOnboarding.sessionChecking')}</p>
@@ -994,6 +1119,27 @@ function OnboardingForm(props: {
           </div>
         )}
       </div> : null}
+      {effectiveConnection === 'feishu' && props.form.appSource === 'existing' ? (
+        <label className="onboarding-field">
+          <span>{t('botOnboarding.existingAppLabel')}</span>
+          <input
+            id="ob-existing-app"
+            type="text"
+            list="ob-existing-app-list"
+            value={props.form.appId}
+            placeholder={t('botOnboarding.existingAppPlaceholder')}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={event => props.onFormChange({ ...props.form, appId: event.currentTarget.value })}
+          />
+          <datalist id="ob-existing-app-list">
+            {existingApps.map(app => <option key={app.clientId} value={app.clientId}>{app.name}</option>)}
+          </datalist>
+          <small className="onboarding-field-hint">
+            {existingAppsError || t('botOnboarding.existingAppHint', { count: existingApps.length })}
+          </small>
+        </label>
+      ) : null}
       {manual ? (
         <>
           <div className="onboarding-field">
@@ -1574,7 +1720,13 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
         body: JSON.stringify({
           appName: registrationMode === 'compat' ? undefined : form.appName.trim() || undefined,
           registrationMode,
-          ...(registrationMode === 'web' ? { sessionMode: effectiveSessionMode, expectedIdentity } : {}),
+          ...(registrationMode === 'web' ? {
+            sessionMode: effectiveSessionMode,
+            expectedIdentity,
+            appSource: form.appSource,
+            accessMode: form.accessMode,
+            ...(form.appSource === 'existing' ? { existingAppId: form.appId.trim() } : {}),
+          } : {}),
           ...(registrationMode === 'manual' ? {
             brand: form.brand,
             appId: form.appId.trim(),
@@ -1654,6 +1806,13 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
     if (cancellingRef.current) return false;
     const currentView = viewRef.current;
     if (currentView.kind !== 'job' || !currentView.job.id || shouldStopPolling(currentView.job)) {
+      stopPolling();
+      return true;
+    }
+    if (currentView.job.status === 'needs_hosted_enrollment') {
+      // Closing the dialog must not discard the already-created app or its
+      // owner-bearing private draft. Stop only this view's polling; platform
+      // apply remains safe and idempotent.
       stopPolling();
       return true;
     }
@@ -1743,6 +1902,27 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
     void startOnboarding(registrationMode, requiresFreshLogin ? 'qr' : undefined);
   }, [startOnboarding, view]);
 
+  const retryHosted = useCallback(async (job: OnboardingJob) => {
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/bot-onboarding/${encodeURIComponent(job.id)}/hosted-enrollment/retry`, {
+        method: 'POST', credentials: 'same-origin', headers: controlCsrfHeaders(),
+      });
+      const body = await res.json();
+      if (body?.job) {
+        const next = body.job as OnboardingJob;
+        applyJob(next);
+        if (!shouldStopPolling(next)) startPolling(next.id, next.registrationMode);
+      } else {
+        setView({ kind: 'job', job: { ...job, message: body?.message ?? body?.error ?? `http_${res.status}` } });
+      }
+    } catch (error) {
+      setView({ kind: 'job', job: { ...job, message: caughtErrorText(error) } });
+    } finally {
+      setSubmitting(false);
+    }
+  }, [applyJob, startPolling]);
+
   const handleCliChange = useCallback((cliId: string) => {
     cliTouchedRef.current = true;
     setCliRecheckSeq(0);
@@ -1820,11 +2000,15 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
         setView({ kind: 'job', job, ownerError: body?.message ?? body?.error ?? t('botOnboarding.ownerInvalid') });
         return;
       }
-      if (body?.job) applyJob(body.job as OnboardingJob);
+      if (body?.job) {
+        const next = body.job as OnboardingJob;
+        applyJob(next);
+        if (!shouldStopPolling(next)) startPolling(next.id, next.registrationMode);
+      }
     } catch (error) {
       setView({ kind: 'job', job, ownerError: caughtErrorText(error) });
     }
-  }, [applyJob]);
+  }, [applyJob, startPolling]);
 
   const body = useMemo(() => {
     // The dialog stays mounted in the shell from the first paint, before the
@@ -1892,13 +2076,15 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
         onOwnerIdInputChange={setOwnerIdInput}
         onSubmitOwner={submitOwner}
         onRetry={retry}
+        onRetryHosted={retryHosted}
+        retryingHosted={submitting}
         onBackToManualForm={switchToManualForm}
         onClose={close}
       />
     );
-  }, [backend, botId, cancelling, cliRecheckSeq, cliState, close, form, handleCliChange, handleRecheckCli, ownerIdInput, ownerInput, platform, props.open, retry, secret, selectPlatform, sessionMode, submitForm, submitOwner, submitting, switchToManualForm, view, wecomAction, wecomMode]);
+  }, [backend, botId, cancelling, cliRecheckSeq, cliState, close, form, handleCliChange, handleRecheckCli, ownerIdInput, ownerInput, platform, props.open, retry, retryHosted, secret, selectPlatform, sessionMode, submitForm, submitOwner, submitting, switchToManualForm, view, wecomAction, wecomMode]);
 
-  const canClose = platform !== 'lark' || (!cancelling && (view.kind === 'form' || (view.kind === 'job' && (view.job.status === 'completed' || view.job.status === 'failed' || view.job.status === 'waiting_for_scan'))));
+  const canClose = platform !== 'lark' || (!cancelling && (view.kind === 'form' || (view.kind === 'job' && (view.job.status === 'completed' || view.job.status === 'failed' || view.job.status === 'waiting_for_scan' || view.job.status === 'needs_hosted_enrollment'))));
 
   // 企业微信是旁路入口，不占飞书流程的步骤：飞书表单首屏最下方一条次要链接，只在服务端声明
   // 可创建企业微信机器人时出现（克隆是飞书概念，克隆模式下不出现）。放在表单之后，打开弹窗时的

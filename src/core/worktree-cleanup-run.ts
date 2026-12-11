@@ -7,6 +7,7 @@
  * and the `/dismiss` receipt button delete through this one path.
  */
 import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { config } from '../config.js';
 import {
   isLinkedWorktree,
@@ -29,6 +30,51 @@ export type WorktreeCleanupRun =
 
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
+type CheckedWorktreeRemoval =
+  | { status: 'identity_changed' | 'changed' | 'removed'; dir: string }
+  | { status: 'busy'; dir: string; activeCount: number }
+  | { status: 'dirty'; dir: string }
+  | { status: 'unpushed'; dir: string }
+  | { status: 'unpushed_unknown'; dir: string }
+  | { status: 'dirty_and_unpushed'; dir: string }
+  | { status: 'failed'; dir: string; error: string };
+
+/** The single destructive core shared by fingerprint-confirmed receipt jobs and
+ *  host-requested clean-only cleanup. Every check that guards deletion is
+ *  repeated under the target lock; neither path deletes a main checkout. */
+async function removeCheckedWorktree(
+  dir: string,
+  policy: { expectedMain: string; expectedFingerprint: string; afterRemoved?: () => void } | { cleanOnly: true },
+): Promise<CheckedWorktreeRemoval> {
+  try {
+    return await withWorktreeTargetLock(dir, async (): Promise<CheckedWorktreeRemoval> => {
+      const containingRoot = await worktreeRootFor(dir);
+      const main = containingRoot ? await mainWorktreeFor(containingRoot) : undefined;
+      if (!containingRoot || resolve(containingRoot) !== resolve(dir)
+        || !(await isLinkedWorktree(containingRoot))
+        || ('expectedMain' in policy && resolve(main ?? '') !== resolve(policy.expectedMain))) {
+        return { status: 'identity_changed', dir };
+      }
+      const active = sessionStore.findActiveSessionsByWorkingDirStrict(dir);
+      if (active.length > 0) return { status: 'busy', dir, activeCount: active.length };
+      const safety = await worktreeSafetyStatus(dir);
+      if ('expectedFingerprint' in policy) {
+        if (safety.fingerprint !== policy.expectedFingerprint) return { status: 'changed', dir };
+      } else {
+        if (safety.dirty && safety.ahead > 0) return { status: 'dirty_and_unpushed', dir };
+        if (safety.dirty) return { status: 'dirty', dir };
+        if (safety.ahead > 0) return { status: 'unpushed', dir };
+        if (safety.aheadKnown !== true) return { status: 'unpushed_unknown', dir };
+      }
+      await removeRepoWorktree(main!, dir);
+      if ('afterRemoved' in policy) policy.afterRemoved?.();
+      return { status: 'removed', dir };
+    });
+  } catch (err) {
+    return { status: 'failed', dir, error: message(err) };
+  }
+}
+
 /** Run one job owned by `larkAppId`; the job is kept unless the worktree is removed. */
 export async function runWorktreeCleanupJob(larkAppId: string, id: string): Promise<WorktreeCleanupRun> {
   let job;
@@ -38,27 +84,78 @@ export async function runWorktreeCleanupJob(larkAppId: string, id: string): Prom
     return { status: 'unreadable', error: message(err) };
   }
   if (!job || job.larkAppId !== larkAppId) return { status: 'not_found' };
-  const dir = job.worktreeDir;
-  try {
-    const containingRoot = await worktreeRootFor(dir);
-    const main = containingRoot ? await mainWorktreeFor(containingRoot) : undefined;
-    if (!containingRoot || resolve(containingRoot) !== resolve(dir)
-      || resolve(main ?? '') !== resolve(job.worktreeMain)
-      || !(await isLinkedWorktree(containingRoot))) {
-      return { status: 'identity_changed', dir };
+  const outcome = await removeCheckedWorktree(job.worktreeDir, {
+    expectedMain: job.worktreeMain,
+    expectedFingerprint: job.safetyFingerprint,
+    afterRemoved: () => { deleteWorktreeCleanupJob(config.session.dataDir, job.id); },
+  });
+  return outcome.status === 'dirty' || outcome.status === 'unpushed' || outcome.status === 'unpushed_unknown' || outcome.status === 'dirty_and_unpushed'
+    ? { status: 'changed', dir: outcome.dir }
+    : outcome;
+}
+
+export interface DismissWorktreeSkip {
+  dir: string;
+  reason: 'not_found' | 'not_a_worktree' | 'main_worktree' | 'identity_changed'
+    | 'busy' | 'dirty' | 'unpushed' | 'unpushed_unknown' | 'dirty_and_unpushed' | 'failed';
+  activeCount?: number;
+  error?: string;
+}
+
+export interface DismissWorktreeCleanup {
+  worktreesRemoved: string[];
+  worktreesSkipped: DismissWorktreeSkip[];
+}
+
+/** Immediately remove only clean linked worktrees associated with this
+ *  dismissal. Dirty (including ignored) content, unpushed commits, active
+ *  sessions, identity changes and unknown Git outcomes all preserve the path. */
+export async function cleanupDismissWorktrees(workingDirs: readonly string[]): Promise<DismissWorktreeCleanup> {
+  const result: DismissWorktreeCleanup = { worktreesRemoved: [], worktreesSkipped: [] };
+  const seen = new Set<string>();
+  for (const workingDir of workingDirs) {
+    const input = resolve(workingDir);
+    if (!existsSync(input)) {
+      result.worktreesSkipped.push({ dir: input, reason: 'not_found' });
+      continue;
     }
-    return await withWorktreeTargetLock(dir, async (): Promise<WorktreeCleanupRun> => {
-      const active = sessionStore.findActiveSessionsByWorkingDirStrict(dir);
-      if (active.length > 0) return { status: 'busy', dir, activeCount: active.length };
-      const safety = await worktreeSafetyStatus(dir);
-      if (safety.fingerprint !== job.safetyFingerprint) return { status: 'changed', dir };
-      await removeRepoWorktree(job.worktreeMain, dir);
-      deleteWorktreeCleanupJob(config.session.dataDir, job.id);
-      return { status: 'removed', dir };
-    });
-  } catch (err) {
-    return { status: 'failed', dir, error: message(err) };
+    let root: string | null;
+    try {
+      root = await worktreeRootFor(input);
+    } catch (err) {
+      result.worktreesSkipped.push({ dir: input, reason: 'failed', error: message(err) });
+      continue;
+    }
+    if (!root) {
+      result.worktreesSkipped.push({ dir: input, reason: 'not_a_worktree' });
+      continue;
+    }
+    root = resolve(root);
+    if (seen.has(root)) continue;
+    seen.add(root);
+    try {
+      if (!(await isLinkedWorktree(root))) {
+        result.worktreesSkipped.push({ dir: root, reason: 'main_worktree' });
+        continue;
+      }
+    } catch (err) {
+      result.worktreesSkipped.push({ dir: root, reason: 'failed', error: message(err) });
+      continue;
+    }
+    const outcome = await removeCheckedWorktree(root, { cleanOnly: true });
+    if (outcome.status === 'removed') {
+      result.worktreesRemoved.push(root);
+    } else if (outcome.status === 'changed') {
+      result.worktreesSkipped.push({ dir: root, reason: 'identity_changed' });
+    } else if (outcome.status === 'busy') {
+      result.worktreesSkipped.push({ dir: root, reason: 'busy', activeCount: outcome.activeCount });
+    } else if (outcome.status === 'failed') {
+      result.worktreesSkipped.push({ dir: root, reason: 'failed', error: outcome.error });
+    } else {
+      result.worktreesSkipped.push({ dir: root, reason: outcome.status });
+    }
   }
+  return result;
 }
 
 export type WorktreeCleanupOffer =

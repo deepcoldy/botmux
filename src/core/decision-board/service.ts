@@ -103,6 +103,7 @@ import {
   sidebarAppLink,
   stewardGuidePreset,
   stewardCloseHintsOn,
+  stewardBoardSyncHookOn,
   stewardReady,
   stewardTaskHintsOn,
   stewardTaskBoardCardOn,
@@ -731,9 +732,18 @@ export class DecisionBoardService {
       return { guide: this.guide().effective };
     }
     this.requireSteward();
+    if (action === 'hook-sync-target' && !stewardBoardSyncHookOn(this.deps.steward())) return { synced: false };
     const store = this.store();
     const app = this.appId;
     switch (action) {
+      case 'hook-sync-target': {
+        if (!Array.isArray(req.links) || !req.links.length || req.links.length > 64) throw new BoardError('invalid_link', '缺少重派话题关联');
+        const links = req.links.map(raw => typeof raw === 'string' ? parseLinkSpec(raw) : { error: 'invalid_link' });
+        if (links.some(link => 'error' in link || (link.kind !== 'session' && link.kind !== 'thread'))) throw new BoardError('invalid_link', '重派只接受精确会话或话题关联');
+        const item = store.activateReassignedTarget(app, links as BoardLink[], ctx.sessionId, undefined, this.deps.locale());
+        if (item) this.syncCard(item.seq);
+        return { synced: !!item };
+      }
       case 'list': {
         const view: BoardView = isBoardView(req.view) ? req.view : 'all';
         const items = store.listItems(app, view).map(i => ({

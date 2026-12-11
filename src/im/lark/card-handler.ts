@@ -143,6 +143,7 @@ import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
 import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
+import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
@@ -1814,6 +1815,83 @@ export function clickedCardMoreActionsPinned(
     return undefined;
   }
   return ds.session.streamMoreActionsPinned === true;
+}
+
+/**
+ * Pre-admission cancellation for card stop actions (`stop_turn` and `term_action`
+ * `ctrlc`/`esc`). When a quota fallback chain switch already holds the bot-wide
+ * mutation gate (e.g. awaiting identity preparation), `withBotTurnAdmission`
+ * blocks inbound card callbacks until the switch finishes. Replicating the
+ * exact `canOperate` and target/staleness checks here lets an authorized, live
+ * stop button cancel the switch before its commit point without bypassing any
+ * permission or stale-card guard.
+ */
+export function noteCardStopBeforeAdmission(
+  input: unknown,
+  activeSessions: Map<string, DaemonSession>,
+  larkAppId?: string,
+): boolean {
+  const data = normalizeCardActionData(input);
+  const value = data?.action?.value;
+  if (!value) return false;
+  const actionType = value.action;
+  const isStopCard = actionType === 'stop_turn'
+    || (actionType === 'term_action' && (value.key === 'ctrlc' || value.key === 'esc'));
+  if (!isStopCard) return false;
+
+  const rootId = value?.root_id;
+  const ds = rootId
+    ? (larkAppId
+        ? getSessionByActionValue(activeSessions, rootId, larkAppId, value?.session_id, actionType)
+        : activeSessions.get(rootId))
+    : undefined;
+  const activeSwitch = ds?.quotaFallbackChainSwitch;
+  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+
+  const operatorOpenId = data?.operator?.open_id;
+  const effectiveAppId = larkAppId ?? ds.larkAppId;
+  if (!canOperate(effectiveAppId, ds.chatId, operatorOpenId)) return false;
+  if (!validateCardCliBinding(ds, value)) return false;
+  if (isSessionTransferring(ds)) return false;
+  if (!ds.worker || ds.worker.killed) return false;
+  const cliId = sessionCliId(ds);
+  if (ds.session.pendingForkSession && cliId === 'antigravity') return false;
+
+  if (actionType === 'stop_turn') {
+    if (cliId !== 'codex-app' && ds.initConfig?.codexRpcInput === true) return false;
+    const cardMessageId = data?.context?.open_message_id ?? data?.open_message_id;
+    const replyKey = typeof value.reply_card_turn_id === 'string'
+      ? replyCardKey(ds, value.reply_card_turn_id,
+          typeof value.reply_card_attempt === 'number' ? value.reply_card_attempt : undefined)
+      : undefined;
+    if (replyKey) {
+      const record = new TurnReplyCardStore(config.session.dataDir).read(replyKey);
+      if (!record || record.messageId !== cardMessageId || replyCardIsTerminal(record) || record.finalDelivered) {
+        return false;
+      }
+      if (cliId !== 'codex-app' && ds.replyCardRunningTurnId !== replyKey.turnId) return false;
+    }
+    if (cliId === 'codex-app') {
+      const target = ds.codexAppInterruptTarget;
+      const streamTarget = codexAppStopCardTarget(ds);
+      if (!target || (replyKey
+        ? target.replyTurnId !== replyKey.turnId || target.dispatchAttempt !== replyKey.dispatchAttempt
+        : !cardMessageId || cardMessageId !== ds.streamCardId || value.card_nonce !== ds.streamCardNonce
+          || !streamTarget || value.codex_app_stop_target !== streamTarget)) {
+        return false;
+      }
+      return cancelQuotaFallbackChainSwitch(ds, {
+        worker: ds.worker,
+        ...(target.replyTurnId ? { turnId: target.replyTurnId } : {}),
+      });
+    }
+    return cancelQuotaFallbackChainSwitch(ds, {
+      worker: ds.worker,
+      ...(replyKey ? { turnId: replyKey.turnId } : {}),
+    });
+  }
+
+  return cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker });
 }
 
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {

@@ -24,7 +24,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
   usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
-  refreshStreamingCardUsage, buildStreamingCardJson,
+  refreshStreamingCardUsage, buildStreamingCardJson, refreshElapsedCards,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
@@ -333,7 +333,7 @@ async function withActivityClock(run: () => Promise<void>): Promise<void> {
   }
 }
 
-async function beginActivity(cliId: 'traex' | 'codex', usageDisplay: 'streaming' | 'footer' | 'off'): Promise<void> {
+async function beginActivity(cliId: 'traex' | 'codex' | 'antigravity' | 'claude-code', usageDisplay: 'streaming' | 'footer' | 'off'): Promise<void> {
   registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId, replyCardMode: 'legacy', usageDisplay });
   ds.session.cliId = cliId;
   ds.currentTurnId = 'om_turn';
@@ -350,6 +350,67 @@ async function activityScreen(content: string): Promise<void> {
 }
 
 describe('activity-triggered refresh boundaries', () => {
+  it.each([
+    ['antigravity', 'group'], ['antigravity', 'p2p'], ['claude-code', 'group'], ['codex', 'p2p'],
+  ] as const)('refreshes an existing %s %s card only for live verified work', async (cliId, chatType) => {
+    await withActivityClock(async () => {
+      ds.chatType = chatType;
+      expect(refreshElapsedCards(activeSessions)).toBe(0);
+      await beginActivity(cliId, 'off');
+      const sweep = () => refreshElapsedCards(activeSessions);
+      vi.setSystemTime(Date.now() + 28_000);
+      expect(sweep()).toBe(0);
+      vi.setSystemTime(Date.now() + 1_000);
+      const firstPatchAt = Date.now();
+      expect(sweep()).toBe(1);
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      const line = card.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
+      expect(line).toContain(t('card.status.worker_alive', undefined, 'zh'));
+      expect(line).toContain(t('card.status.activity_elapsed', { seconds: 30 }, 'zh'));
+      expect(streamCardLabel(ds)).not.toHaveProperty('progressAgeSeconds');
+      vi.setSystemTime(firstPatchAt + 29_999);
+      expect(sweep()).toBe(0);
+      vi.setSystemTime(firstPatchAt + 30_000);
+      expect(sweep()).toBe(1);
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      vi.setSystemTime(Date.now() + 30_000);
+      worker.killed = true;
+      expect(sweep()).toBe(0);
+      worker.killed = false;
+      for (const status of ['idle', 'stalled'] as const) {
+        ds.lastScreenStatus = status;
+        expect(sweep()).toBe(0);
+      }
+      ds.lastScreenStatus = 'working';
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId, noCardChats: [ds.chatId] });
+      expect(sweep()).toBe(0);
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId });
+      await worker.listeners('message')[0]({ type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn', dispatchAttempt: 1, status: 'completed' });
+      expect(sweep()).toBe(0);
+    });
+  });
+
+  it('uses the scheduled usage paint for active cards and skips a suppressed turn', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'streaming');
+      await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'model_output' });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      mocks.patch.mockClear();
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS * 3);
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      const line = content.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
+      expect(line).toContain(t('card.status.activity_progress_age', { seconds: 36 }, 'zh'));
+      expect(refreshElapsedCards(activeSessions)).toBe(0);
+
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'codex', usageDisplay: 'off' });
+      ds.lastScreenStatusFromSuppressedFrame = true;
+      expect(refreshElapsedCards(activeSessions)).toBe(0);
+      expect(streamCardLabel(ds)).toBeUndefined();
+    });
+  });
+
   it('reads queue notification live while keeping the shared queue observation', async () => {
     await beginActivity('traex', 'streaming');
     ds.lastScreenContent = '◆ Queued for capacity (3s • esc to interrupt)';
@@ -1018,12 +1079,12 @@ describe('Dashboard execution activity patches', () => {
     expect(activity).not.toHaveProperty('lastProgressAtMs');
   });
 
-  it.each(['streaming', 'footer', 'off'] as const)('leaves a non-Trae card on the plain working header (usage %s)', async usageDisplay => {
+  it.each(['streaming', 'footer', 'off'] as const)('adds verified elapsed time under the working header (usage %s)', async usageDisplay => {
     registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'legacy', usageDisplay });
     ds.lastScreenStatus = 'idle';
     await startTurn('om_turn');
     expect(composeRowFromActive(ds, { includeTokenUsage: false }).executionActivity).toMatchObject({ source: 'turn-start' });
-    expect(streamCardLabel(ds)).toBeUndefined();
+    expect(streamCardLabel(ds)).toMatchObject({ activity: 'working', workerAlive: true });
     expect(patchedHeaders().at(-1)).toContain(t('card.status.working', undefined, 'zh'));
     if (usageDisplay !== 'streaming') expect(usageRefreshShouldRun(ds)).toBe(false);
   });

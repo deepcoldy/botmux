@@ -21,15 +21,10 @@ const baseUrl = `https://${dacuHost}/preview_platform/problem`;
 const fullUrl = baseUrl
   + '?b=2&a=1&a=&redirect=%2Ffoo%3Fx%3D1#timeline';
 
-// The card rendering layer reversibly percent-encodes Markdown-special chars in
-// URLs (`_` in `preview_platform` -> `%5F`) so Feishu's parser does not mangle
-// them. These LinkRef expansion assertions check exact URL delivery through the
-// capture boundary, so normalize that transport encoding before matching.
-// Pre-existing percent-encoding in the fixtures (`%2F`, `%3F`, `%3D`) is left
-// untouched because the card protector never re-encodes `%`.
-function restoreCardUrlEncoding(capturedRequest: string): string {
-  return capturedRequest.replace(/%5F/gi, '_');
-}
+// The card rendering layer leaves RFC 3986 unreserved `_` raw in link
+// destinations (#4989); pre-existing percent-encoding in the fixtures
+// (`%2F`, `%3F`, `%3D`) is untouched because the protector never re-encodes
+// `%`. Assertions match the captured request verbatim.
 
 const managedOriginChannel = 'ab'.repeat(32);
 
@@ -122,8 +117,7 @@ function run(input: {
   });
   const lines = String(result.stdout).split('\n');
   const requests = lines
-    .filter(line => line.startsWith('CAPTURE_REPLY='))
-    .map(restoreCardUrlEncoding);
+    .filter(line => line.startsWith('CAPTURE_REPLY='));
   const resolves = lines.filter(line => line.startsWith('CAPTURE_LINK_REF_RESOLVE='));
   return { ...state, preparedPath, result, requests, resolves };
 }
@@ -139,6 +133,8 @@ describe('botmux send LinkRef expansion', () => {
       expect(output.resolves).toHaveLength(1);
       expect(output.requests).toHaveLength(1);
       expect(output.requests[0]).toContain(fullUrl);
+      // #4989: underscores in the registered URL survive the card layer raw.
+      expect(output.requests[0]).not.toContain('%5F');
       expect(output.requests[0]).not.toContain(placeholder);
     } finally { rmSync(output.root, { recursive: true, force: true }); }
   });
@@ -164,8 +160,7 @@ describe('botmux send LinkRef expansion', () => {
     });
     try {
       const requests = String(result.stdout).split('\n')
-        .filter(line => line.startsWith('CAPTURE_REPLY='))
-        .map(restoreCardUrlEncoding);
+        .filter(line => line.startsWith('CAPTURE_REPLY='));
       expect(result.status, String(result.stderr)).toBe(0);
       expect(requests).toHaveLength(1);
       expect(requests[0]).toContain(fullUrl);
@@ -299,8 +294,7 @@ describe('botmux send LinkRef expansion', () => {
     });
     try {
       const requests = String(result.stdout).split('\n')
-        .filter(line => line.startsWith('CAPTURE_REPLY='))
-        .map(restoreCardUrlEncoding);
+        .filter(line => line.startsWith('CAPTURE_REPLY='));
       expect(result.status, String(result.stderr)).toBe(0);
       expect(requests).toHaveLength(1);
       expect(requests[0]).toContain('主回答');

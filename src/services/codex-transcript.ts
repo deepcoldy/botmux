@@ -384,8 +384,24 @@ export interface CodexBridgeEvent {
    *     and holds it until its current work ends; the head keeps its place
    *     instead of expiring, but is NOT started (the running work is not it)
    *   - 'cli_settled' (Pi) says the CLI finished all queued work; a head
-   *     still held by it was not taken up and resumes its normal lease */
-  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question';
+   *     still held by it was not taken up and resumes its normal lease
+   *   - 'scheduled_task_created' binds a CLI-native recurring/scheduled daemon
+   *     task id to the creating turn's Lark topic anchor
+   *   - 'scheduled_turn_start' opens an autonomous turn triggered by a
+   *     CLI-native scheduled daemon wakeup (no explicit user input)
+   *   - 'scheduled_task_retired' removes a killed or terminally exited
+   *     scheduled task's topic anchor */
+  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question' | 'scheduled_task_created' | 'scheduled_turn_start' | 'scheduled_task_retired';
+  /** CLI-native scheduled task id for scheduled_task_created / scheduled_turn_start /
+   *  scheduled_task_retired events (e.g. Antigravity's `<cid>/task-N`). */
+  scheduledTaskId?: string;
+  /** Unique per-fire identifier for a scheduled_turn_start event so repeated
+   *  iterations mint distinct synthetic `scheduled-<fireId>` turn ids. */
+  scheduledFireId?: string;
+  /** Logical transcript step_index of the originating record, used to restore
+   *  correct event ownership when Antigravity writes records out of physical
+   *  order (e.g. a schedule planner lands before its USER_INPUT). */
+  logicalStep?: number;
   /** Concatenated text from the message's content blocks (input_text for
    *  user, output_text for assistant). Empty for 'cot' events. */
   text: string;

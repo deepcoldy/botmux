@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_HOOK_INSTALL } from '../hook-installer.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { parseAntigravityModels } from './antigravity-models.js';
 import { existsSync, statSync, openSync, readSync, closeSync, fstatSync, readFileSync } from 'node:fs';
@@ -929,6 +930,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       flushTrailingFinal: ctx.flushTrailingFinal,
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
+      ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
   stateCommit: 'ingest',
@@ -1804,7 +1806,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
     systemHints: BOTMUX_SHELL_HINTS,
     skillsDir: '~/.gemini/config/skills',
-    hookInstall: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
+    hookInstall: ANTIGRAVITY_HOOK_INSTALL,
     // The hook takes ask_question over, but falls back to agy's own picker
     // when it cannot (agy without hooks, an unparseable hooks.json, botmux
     // moved): keep the botmux-ask skill as the fallback, like TRAE does next

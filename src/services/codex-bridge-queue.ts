@@ -252,6 +252,18 @@ export interface CodexPendingTurn {
    *  formats these with both userText and finalText under a "终端本地对话"
    *  header — same rationale as Claude's BridgeTurnQueue local turns. */
   isLocal?: boolean;
+  /** Set when this turn was opened by a CLI-native scheduled daemon wakeup
+   *  (e.g. Antigravity `schedule(IsDaemon: true)`). Forwarded into the
+   *  originating Lark thread using {@link replyAnchorTurnId} rather than
+   *  being suppressed as ambient local typing or wrapped as a local-turn card. */
+  isScheduled?: boolean;
+  /** Native scheduled task ID that triggered this turn (when {@link isScheduled}). */
+  scheduledTaskId?: string;
+  /** Originating Lark turnId captured when the scheduled task was created, so
+   *  future fires route back to that topic even after newer turns or restarts. */
+  replyAnchorTurnId?: string;
+  /** Previous local/scheduled turn id for zero-prompt reply context inheritance. */
+  replyContextTurnId?: string;
   /** For local turns: the user's typed text, surfaced alongside the
    *  assistant reply so the Lark thread sees both sides of the exchange. */
   userText?: string;
@@ -384,6 +396,17 @@ export class CodexBridgeQueue {
   private nextRestoredMarkOrder = 0;
   private lastTranscriptEventTimeMs: number | undefined;
   private collecting: CodexPendingTurn | null = null;
+  private codexRolloutHandoff?: {
+    predecessors: Map<CodexPendingTurn, number | undefined>;
+    /** Predecessors protected at the previous observed tick. A release edge
+     * gets one fresh grace for transcript rows delayed beyond RPC ownership. */
+    protected: Set<CodexPendingTurn>;
+    /** Live exclusion check (e.g. an RPC turn still inside its transcript
+     *  hydration window). Read at settlement time so a turn that enters the
+     *  protected window after the handoff was armed stays parked, then resumes
+     *  its existing deadline if the RPC owner clears without a terminal. */
+    isProtected?: (turn: CodexPendingTurn) => boolean;
+  };
   /** Recently closed native turns. Providers can replay terminal/CoT records
    *  after the owning local turn has already drained; without this tombstone
    *  those stable-id events could fall back onto a newer id-less turn. */
@@ -403,6 +426,12 @@ export class CodexBridgeQueue {
   /** A Lark turn's own user record reached the transcript: the CLI has its
    *  input. Never affects attribution; exceptions are swallowed. */
   private turnStartObserver?: (turn: CodexPendingTurn, evidence?: CodexTurnStartEvidence) => void;
+  /** CLI-native scheduled taskId → originating Lark turnId captured at task
+   *  creation (`undefined` means created from a local turn with no Lark topic). */
+  private scheduledTaskAnchors = new Map<string, string | undefined>();
+  private lastLocalTurnId: string | undefined;
+  private scheduledTaskAnchorObserver?: (taskId: string, anchor: string | undefined) => void;
+  private scheduledTaskRetiredObserver?: (taskId: string) => void;
   private localTurnsEnabled = false;
   /** See wholeInputSuccessor. Off unless the worker enables it for a driver
    *  whose transcript timestamps and submit order it trusts. */
@@ -714,6 +743,29 @@ export class CodexBridgeQueue {
       && turn.taskStartedRollbackAtMs !== undefined);
   }
 
+  /** Retire older open owners of the exact same native execution and carry
+   * their receipt attribution into the latest managed steer. Called at the
+   * user handoff, and again at a terminal to cover provisional corroboration
+   * or another path that left the old owner outside `collecting`. */
+  private supersedeEarlierSameNativeTurns(successor: CodexPendingTurn, ev: CodexBridgeEvent): number {
+    if (!ev.sourceTurnId) return 0;
+    const successorIndex = this.queue.indexOf(successor);
+    if (successorIndex < 0) return 0;
+    const superseded = this.queue.slice(0, successorIndex).filter(turn =>
+      turn.started && turn.finalText === undefined && !this.isProvisionalTaskStart(turn)
+      && turn.sourceTurnId === ev.sourceTurnId && turn.sourceSessionId === ev.sourceSessionId);
+    for (const previous of superseded) {
+      successor.supersededTurns = [...(successor.supersededTurns ?? []),
+        ...(previous.supersededTurns ?? []),
+        { turnId: previous.turnId, dispatchAttempt: previous.dispatchAttempt }];
+      successor.steeredMidTurn = true;
+      this.queue.splice(this.queue.indexOf(previous), 1);
+      if (this.collecting === previous) this.collecting = null;
+      try { this.cotSupersededObserver?.(previous); } catch { /* cosmetic only */ }
+    }
+    return superseded.length;
+  }
+
   private targetForNativeEvent(ev: CodexBridgeEvent): CodexPendingTurn | null {
     if (ev.cursorInputMarker) {
       return this.queue.find(turn => turn.started && turn.finalText === undefined
@@ -724,10 +776,17 @@ export class CodexBridgeQueue {
       return this.isProvisionalTaskStart(this.collecting)
         || cursorInputMarkerForFingerprint(this.collecting?.contentFingerprint) ? null : this.collecting;
     }
-    const exact = this.queue.find(turn => turn.started && turn.finalText === undefined
+    const isTerminal = ev.kind === 'assistant_final' || ev.kind === 'turn_aborted';
+    const matchesNativeTurn = (turn: CodexPendingTurn) => turn.started && turn.finalText === undefined
       && !this.isProvisionalTaskStart(turn)
       && turn.sourceTurnId === ev.sourceTurnId
-      && this.sourceSessionsCompatible(turn.sourceSessionId, ev.sourceSessionId));
+      && this.sourceSessionsCompatible(turn.sourceSessionId, ev.sourceSessionId);
+    // Several logical steers can remain open for one native execution after
+    // provisional corroboration or a delayed handoff. Its terminal belongs to
+    // the newest exact owner; older owners are superseded with receipt credit,
+    // not left ahead of the answer as an eternal FIFO blocker.
+    const exact = isTerminal ? [...this.queue].reverse().find(matchesNativeTurn) : this.queue.find(matchesNativeTurn);
+    if (exact && isTerminal) this.supersedeEarlierSameNativeTurns(exact, ev);
     if (exact) return exact;
     const fallback = this.collecting;
     // A same-native HOL steer can inherit an abandoned task_started id X,
@@ -777,10 +836,66 @@ export class CodexBridgeQueue {
 
   /** Register events as historical without producing pending-turn side
    *  effects. Used at attach time when resume mode wants to swallow prior
-   *  conversation as already-processed. */
+   *  conversation as already-processed. Still observes scheduled task
+   *  creation/retirement so surviving pre-attach crons stay recognized
+   *  (with an explicit `undefined` anchor unless restored from disk). */
   absorb(events: CodexBridgeEvent[]): void {
     this.observeTranscriptEventTimes(events);
-    for (const ev of events) this.seen.add(ev.uuid);
+    for (const ev of events) {
+      this.seen.add(ev.uuid);
+      if (ev.kind === 'scheduled_task_created' && ev.scheduledTaskId) {
+        if (!this.scheduledTaskAnchors.has(ev.scheduledTaskId)) {
+          this.scheduledTaskAnchors.set(ev.scheduledTaskId, undefined);
+          // A cron first observed in absorbed/offline history still needs a
+          // durable null anchor; otherwise the next EOF-baselined worker would
+          // forget the surviving task even though this worker recognized it.
+          try { this.scheduledTaskAnchorObserver?.(ev.scheduledTaskId, undefined); } catch { /* observer only */ }
+        }
+      } else if (ev.kind === 'scheduled_task_retired' && ev.scheduledTaskId) {
+        // Historical retirement still reconciles the durable store and daemon
+        // pins: a kill folded into absorbed history must not leave a zombie
+        // anchor that a later restore treats as a live cron.
+        if (this.scheduledTaskAnchors.delete(ev.scheduledTaskId)) {
+          try { this.scheduledTaskRetiredObserver?.(ev.scheduledTaskId); } catch { /* observer only */ }
+        }
+      }
+    }
+  }
+
+  /** Register persistence/sync observers for CLI-native scheduled task anchors. */
+  setScheduledTaskAnchorObserver(
+    onAnchored?: (taskId: string, anchor: string | undefined) => void,
+    onRetired?: (taskId: string) => void,
+  ): void {
+    this.scheduledTaskAnchorObserver = onAnchored;
+    this.scheduledTaskRetiredObserver = onRetired;
+  }
+
+  /** Restore task→anchor pairs from the worker's durable store after a
+   *  restart. Live entries established this process win over disk. */
+  restoreScheduledTaskAnchors(restored: ReadonlyMap<string, string | undefined>): void {
+    for (const [taskId, anchor] of restored) {
+      if (!this.scheduledTaskAnchors.has(taskId)) {
+        this.scheduledTaskAnchors.set(taskId, anchor);
+      }
+    }
+  }
+
+  /** Anchor recorded for a known CLI-native scheduled task. */
+  scheduledTaskAnchor(taskId: string): string | undefined {
+    return this.scheduledTaskAnchors.get(taskId);
+  }
+
+  /** Known scheduled task IDs (including pre-attach/restored tasks) for
+   *  drivers that need to recognize daemon wakeups after baselining to EOF. */
+  scheduledTaskIds(): ReadonlySet<string> {
+    return new Set(this.scheduledTaskAnchors.keys());
+  }
+
+  /** Full taskId → create-time turnId snapshot for daemon LRU pin sync. */
+  scheduledTaskAnchorsSnapshot(): Array<{ taskId: string; turnId: string | null }> {
+    return [...this.scheduledTaskAnchors.entries()]
+      .map(([taskId, turnId]) => ({ taskId, turnId: turnId ?? null }));
   }
 
   /** Toggle adopt-mode local-turn synthesis. `lowerBoundMs` (typically
@@ -978,6 +1093,7 @@ export class CodexBridgeQueue {
     const dropped = this.queue.splice(0);
     if (this.collecting && dropped.includes(this.collecting)) this.collecting = null;
     this.bufferedUnmatched = [];
+    this.codexRolloutHandoff = undefined;
     this.recentlyDroppedInputs.length = 0;
     this.lastClosedAssistantFinalTimeMs = undefined;
     this.lastTranscriptEventTimeMs = undefined;
@@ -1457,15 +1573,139 @@ export class CodexBridgeQueue {
     this.turnStartObserver = fn;
   }
 
+  noteCodexRolloutRotation(
+    _path: string,
+    nativeSessionId: string,
+    isProtected?: (turn: CodexPendingTurn) => boolean,
+  ): void {
+    const predecessors = this.queue.filter(turn => turn.started && turn.finalText === undefined
+      && turn.transcriptStartTimeMs !== undefined && turn.sourceTurnId
+      && turn.sourceSessionId === nativeSessionId);
+    if (predecessors.length === 0) {
+      this.codexRolloutHandoff = undefined;
+      return;
+    }
+    // A second rotation can arrive while the first handoff's grace is still
+    // running (the rotation checker is throttled to the same 5s scale as the
+    // grace). Rebuilding the map from scratch would reset every armed deadline
+    // to "wait for a later terminal" on the new path, which may never arrive
+    // there and would re-wedge the queue. Carry the absolute deadlines over
+    // for turns already tracked; only newly selected predecessors start with
+    // an unarmed deadline. The guard is re-evaluated live at settlement.
+    const previous = this.codexRolloutHandoff;
+    const previousDeadlines = new Map<CodexPendingTurn, number | undefined>(previous?.predecessors ?? []);
+    const handoff = {
+      predecessors: new Map(predecessors.map(turn => [turn, previousDeadlines.get(turn)])),
+      protected: new Set([...previous?.protected ?? []].filter(turn => predecessors.includes(turn))),
+      isProtected: isProtected ?? previous?.isProtected,
+    };
+    this.codexRolloutHandoff = handoff;
+    // The worker drains the old file BEFORE noting the rotation. A successor
+    // final consumed there is already in the queue, and its copied record on
+    // the new file will be suppressed by stable-id replay. Arm from that
+    // existing queue evidence now rather than requiring a future terminal.
+    const now = this.now();
+    for (const [predecessor, deadline] of handoff.predecessors) {
+      if (deadline === undefined && this.hasLaterFinalCodexSuccessor(predecessor)) {
+        handoff.predecessors.set(predecessor, now + UNMATCHED_REPLAY_WINDOW_MS);
+      }
+    }
+  }
+
+  /** Queue order is native start order among started turns. Unlike timestamps,
+   * it also distinguishes equal-time records; unlike unequal native ids, it
+   * proves which execution is later. A same-native steer is one execution and
+   * can never prove that its predecessor was replaced. */
+  private hasLaterFinalCodexSuccessor(predecessor: CodexPendingTurn): boolean {
+    const predecessorIndex = this.queue.indexOf(predecessor);
+    if (predecessorIndex < 0) return false;
+    return this.queue.some((successor, index) => index > predecessorIndex
+      && successor.started && successor.finalText !== undefined
+      && successor.sourceSessionId === predecessor.sourceSessionId
+      && !!successor.sourceTurnId && successor.sourceTurnId !== predecessor.sourceTurnId);
+  }
+
+  /** A live successor sharing the native turn still owns its transcript rows.
+   * Settling the predecessor would tombstone that id and reject those rows. */
+  private hasLiveSharedNativeSuccessor(predecessor: CodexPendingTurn): boolean {
+    const predecessorIndex = this.queue.indexOf(predecessor);
+    if (predecessorIndex < 0) return false;
+    return this.queue.some((successor, index) => index > predecessorIndex
+      && successor.finalText === undefined
+      && successor.sourceSessionId === predecessor.sourceSessionId
+      && successor.sourceTurnId === predecessor.sourceTurnId);
+  }
+
+  private settleCodexRolloutPredecessors(): boolean {
+    const handoff = this.codexRolloutHandoff;
+    if (!handoff) return false;
+    let settled = false;
+    const now = this.now();
+    for (const [predecessor, deadline] of handoff.predecessors) {
+      if (predecessor.transcriptStartTimeMs === undefined || predecessor.finalText !== undefined
+        || !this.queue.includes(predecessor)) {
+        handoff.predecessors.delete(predecessor);
+        handoff.protected.delete(predecessor);
+        continue;
+      }
+      if (predecessor.rpcActive || handoff.isProtected?.(predecessor)
+        || this.hasLiveSharedNativeSuccessor(predecessor)) {
+        // Park, rather than delete, an RPC-owned/shared-native predecessor.
+        // If its owner finishes without producing a transcript user/final, the
+        // next tick must still be able to use the already-armed deadline.
+        handoff.protected.add(predecessor);
+        continue;
+      }
+      if (handoff.protected.delete(predecessor)) {
+        // Owner release is not proof that its delayed transcript has landed.
+        // Re-arm once from this edge; an empty tick at the old deadline must
+        // not tombstone the native id before a late same-native steer arrives.
+        handoff.predecessors.set(predecessor, now + UNMATCHED_REPLAY_WINDOW_MS);
+        continue;
+      }
+      if (deadline === undefined) {
+        // Ingest has processed the whole batch. Evaluate final queue evidence
+        // now, so a newer predecessor can release an older one regardless of
+        // Map iteration order; older finals cannot arm newer turns.
+        if (this.hasLaterFinalCodexSuccessor(predecessor)) {
+          handoff.predecessors.set(predecessor, now + UNMATCHED_REPLAY_WINDOW_MS);
+        }
+        continue;
+      }
+      if (now < deadline) continue;
+      predecessor.finalText = '';
+      predecessor.terminalStatus = 'ambiguous';
+      predecessor.terminalErrorCode = 'codex_rollout_replaced';
+      this.rememberClosedNativeTurn(predecessor);
+      if (this.collecting === predecessor) this.collecting = null;
+      handoff.predecessors.delete(predecessor);
+      settled = true;
+    }
+    if (handoff.predecessors.size === 0) this.codexRolloutHandoff = undefined;
+    // Match real final/abort handoff semantics before the worker's immediate
+    // expiry pass: a long event-loop stall must not expire a queued successor
+    // whose lease was last refreshed when the rollout grace was armed.
+    if (settled) this.refreshNextPreStartLease();
+    return settled;
+  }
+
   /** Process newly-appended events. Idempotent on uuid: events with seen
-   *  uuids are skipped, so callers can replay safely. */
-  ingest(events: CodexBridgeEvent[]): void {
+   *  uuids are skipped, so callers can replay safely.
+   *  `recoveredScheduledTurnUuids` explicitly exempts `scheduled_turn_start`
+   *  events proven unconsumed by a durable post-frontier recovery scan from
+   *  `localLowerBoundMs` (whose wall-clock floor is set when the replacement
+   *  worker boots and can easily lag a detached cron fire by >5s). */
+  ingest(
+    events: CodexBridgeEvent[],
+    opts?: { recoveredScheduledTurnUuids?: ReadonlySet<string> },
+  ): boolean {
     this.observeTranscriptEventTimes(events);
     for (const ev of events) {
       if (!ev.uuid || this.seen.has(ev.uuid)) continue;
       this.seen.add(ev.uuid);
-      this.ingestOne(ev, true);
+      this.ingestOne(ev, true, opts?.recoveredScheduledTurnUuids);
     }
+    return this.settleCodexRolloutPredecessors();
   }
 
   private replayBufferedUnmatched(markTimeMs: number): void {
@@ -1516,7 +1756,11 @@ export class CodexBridgeQueue {
     }
   }
 
-  private ingestOne(ev: CodexBridgeEvent, bufferUnmatched: boolean): void {
+  private ingestOne(
+    ev: CodexBridgeEvent,
+    bufferUnmatched: boolean,
+    recoveredScheduledTurnUuids?: ReadonlySet<string>,
+  ): void {
     if (ev.softNewlineInput && this.ambiguousSoftNewlineInputs.has(ev.softNewlineInput)) return;
     // A stable-id replay from a closed turn is never evidence for the current
     // id-less turn. Reject it before any compatibility fallback can run.
@@ -1539,6 +1783,91 @@ export class CodexBridgeQueue {
       target.sourceTurnId = ev.sourceTurnId;
       if (ev.sourceMessageId) target.sourceMessageId = ev.sourceMessageId;
       this.rememberNativeUserMessage(ev);
+      return;
+    }
+    if (ev.kind === 'scheduled_task_created') {
+      const taskId = ev.scheduledTaskId;
+      if (!taskId) return;
+      // Bind ONLY to a turn that positively owns this creation in stream
+      // order. Antigravity records can be physically reordered (a planner that
+      // launches the cron may be read before its USER_INPUT), in which case the
+      // current collector is either the previous turn or null. Borrowing the
+      // last started Lark turn here would pin the new task's future reports to
+      // the wrong topic. Leave the anchor undefined (durable null): the
+      // scheduled final still routes to this session's topic by default, and a
+      // restored anchor from disk is never overwritten.
+      const anchor = this.collecting
+        ? (!this.collecting.isLocal
+          ? this.collecting.turnId
+          : (this.collecting.isScheduled ? this.collecting.replyAnchorTurnId : undefined))
+        : undefined;
+      if (anchor === undefined && this.scheduledTaskAnchors.has(taskId)) {
+        return;
+      }
+      this.scheduledTaskAnchors.set(taskId, anchor);
+      try { this.scheduledTaskAnchorObserver?.(taskId, anchor); } catch { /* observer only */ }
+      return;
+    }
+    if (ev.kind === 'scheduled_task_retired') {
+      const taskId = ev.scheduledTaskId;
+      if (!taskId) return;
+      if (this.scheduledTaskAnchors.delete(taskId)) {
+        try { this.scheduledTaskRetiredObserver?.(taskId); } catch { /* observer only */ }
+      }
+      return;
+    }
+    if (ev.kind === 'scheduled_turn_start') {
+      const recoveredByFrontier = recoveredScheduledTurnUuids?.has(ev.uuid) === true;
+      if (!recoveredByFrontier
+        && this.localLowerBoundMs > 0
+        && ev.timestampMs < this.localLowerBoundMs - UNMATCHED_REPLAY_WINDOW_MS) {
+        return;
+      }
+      if (this.collecting && this.collecting.finalText === undefined) {
+        if (!this.collecting.isLocal) {
+          // Never splice or discard an active explicit Lark turn on a
+          // scheduled wakeup; the active turn retains ownership until closed.
+          return;
+        }
+        if (!this.isProvisionalTaskStart(this.collecting)) {
+          const superseded = this.collecting;
+          const idx = this.queue.indexOf(superseded);
+          if (idx >= 0) this.queue.splice(idx, 1);
+          this.collecting = null;
+          if (idx >= 0) {
+            try { this.cotSupersededObserver?.(superseded); } catch { /* cosmetic only */ }
+          }
+        }
+      }
+      const fireId = ev.scheduledFireId || ev.uuid;
+      const taskId = ev.scheduledTaskId;
+      const recoveryPath = ev.rolloutPath ?? rolloutLinePath(ev.uuid);
+      const recoveryOffset = codexBridgeEventRolloutOffset(ev);
+      const anchor = taskId && this.scheduledTaskAnchors.has(taskId)
+        ? this.scheduledTaskAnchors.get(taskId)
+        : undefined;
+      const scheduledTurn: CodexPendingTurn = {
+        turnId: `scheduled-${fireId}`,
+        started: true,
+        isLocal: true,
+        isScheduled: true,
+        ...(taskId ? { scheduledTaskId: taskId } : {}),
+        ...(anchor ? { replyAnchorTurnId: anchor } : {}),
+        ...(this.lastLocalTurnId ? { replyContextTurnId: this.lastLocalTurnId } : {}),
+        userUuid: ev.uuid,
+        ...(ev.sourceSessionId ? { sourceSessionId: ev.sourceSessionId } : {}),
+        ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}),
+        markTimeMs: ev.timestampMs,
+        transcriptStartTimeMs: ev.timestampMs,
+        ...(recoveryPath ? { recoveryJsonlPathAtMark: recoveryPath } : {}),
+        ...(recoveryOffset !== undefined ? { recoveryOffsetAtMark: recoveryOffset } : {}),
+      };
+      const insertAt = this.queue.findIndex(t => !t.started);
+      if (insertAt === -1) this.queue.push(scheduledTurn);
+      else this.queue.splice(insertAt, 0, scheduledTurn);
+      this.collecting = scheduledTurn;
+      this.lastLocalTurnId = scheduledTurn.turnId;
+      try { this.onLocalTurnStarted?.(scheduledTurn); } catch { /* observer only */ }
       return;
     }
     if (ev.kind === 'turn_started') {
@@ -1760,6 +2089,11 @@ export class CodexBridgeQueue {
       // The handoff does not tombstone X: a late terminal may still be absorbed
       // by a later started turn lacking a native id. This unhandled ordering
       // boundary is synthetically reachable, without production evidence (#2707).
+      // Prefer every exact same-native predecessor, including one no longer
+      // in `collecting`; unrelated native turns retain the distinct-id guard.
+      if (willStartNext && ev.preserveCollecting !== true) {
+        this.supersedeEarlierSameNativeTurns(next!, ev);
+      }
       const isDistinctNativeTurn = !!ev.sourceTurnId
         && !!this.collecting?.sourceTurnId
         && ev.sourceTurnId !== this.collecting.sourceTurnId
@@ -1869,6 +2203,7 @@ export class CodexBridgeQueue {
         if (insertAt === -1) this.queue.push(localTurn);
         else this.queue.splice(insertAt, 0, localTurn);
         this.collecting = localTurn;
+        this.lastLocalTurnId = localTurn.turnId;
         this.rememberNativeUserMessage(ev);
         this.onLocalTurnStarted?.(localTurn);
       } else if (bufferUnmatched && !this.localTurnsEnabled) {

@@ -23128,6 +23128,17 @@ async function cmdHook(cliId: string): Promise<void> {
     process.exit(0);
   }
 
+  if (cliId === 'antigravity' && payload && typeof payload === 'object'
+    && ['PostToolUse', 'Stop'].includes(String((payload as Record<string, unknown>).hookEventName))) {
+    let result: Record<string, unknown> = {};
+    try {
+      const { runStewardBoardSyncPayload } = await import('./services/steward-board-sync-command.js');
+      result = await runStewardBoardSyncPayload(payload);
+    } catch { /* Optional board synchronization never blocks the native CLI. */ }
+    try { await writeAndFlush(process.stdout, JSON.stringify(result) + '\n'); } catch { /* passthrough */ }
+    process.exit(0);
+  }
+
   const { getHookAdapter } = await import('./core/ask-hook/registry.js');
   const adapter = getHookAdapter(cliId);
   // 未知 cliId → 静默放行
@@ -26308,6 +26319,15 @@ switch (command) {
     process.exitCode = await runApiTokenCommand(process.argv.slice(3));
     break;
   }
+  case 'hosted': {
+    const { runHostedCommand } = await import('./cli/hosted-command.js');
+    process.exitCode = await runHostedCommand(process.argv.slice(3), {
+      isRunning: appId => listOnlineDaemons().some(daemon => daemon.larkAppId === appId),
+      startBot: appId => ensureBotDaemonStarted(appId, { quiet: true }),
+      stopBot: appId => ensureBotDaemonStopped(appId, { quiet: true }),
+    });
+    break;
+  }
   case 'bind': {
     // `botmux bind <platform-url>|<code>` — URL 登录或一次性凭证绑定
     const { cmdBind } = await import('./platform/bind.js');
@@ -26526,7 +26546,12 @@ switch (command) {
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');
       runLeadOnlyGuardHook();
     }
-    await cmdHook(cliId);
+    if (cliId === 'antigravity' && process.argv[4] === 'board-sync') {
+      const { runStewardBoardSyncCommand } = await import('./services/steward-board-sync-command.js');
+      await runStewardBoardSyncCommand();
+    } else {
+      await cmdHook(cliId);
+    }
     break;
   }
   case 'codex-watch-hook': {
