@@ -171,27 +171,36 @@ export async function hydrateInternalTaskResult(envelope:InternalTaskEnvelope,tr
  }
  return {...envelope,payload};
 }
-export async function publishInternalWorkerResultArtifacts(report:Record<string,unknown>,workingDir:string,transport:InternalTaskTransport,offer:InternalTaskEnvelope):Promise<Record<string,unknown>> {
+/**
+ * Normalize the RESULT artifact list for the cross-app transport.
+ *
+ * Security contraction (route A, 2026-12): worker-local `path` artifacts are
+ * NOT published in this version. Reading a worker-supplied absolute path from a
+ * shared-namespace/unsandboxed worker cannot be made safe by path pinning alone
+ * — a hardlink/bind-mount alias or a static ancestor swap before this call still
+ * resolves to host bytes, and the fleet commonly runs the CLI as the same uid.
+ * Such artifacts fail closed with a stable code instead of being read. Only
+ * artifacts that are already uploaded to the fixed topic and carry a verified
+ * digest ref (messageId/key/sha256/size) pass through; the receiver downloads
+ * and re-checks the digest. Worker file return via an upload-ref channel plus a
+ * mandatory OS sandbox / session-root anchor is a tracked follow-up.
+ *
+ * `workingDir`/`transport`/`offer` are retained for the call seam and that
+ * follow-up; this contraction deliberately performs no filesystem read or
+ * upload here.
+ */
+export async function publishInternalWorkerResultArtifacts(report:Record<string,unknown>,_workingDir:string,_transport:InternalTaskTransport,_offer:InternalTaskEnvelope):Promise<Record<string,unknown>> {
  const output=report.output;if(!output||typeof output!=='object'||Array.isArray(output)||!Object.hasOwn(output,'artifacts'))return report;
  const artifacts=(output as Record<string,unknown>).artifacts;
  if(!Array.isArray(artifacts)||artifacts.length>32)throw new Error('invalid_internal_result_artifacts');
  const refs:InternalVerifiedArtifact[]=[];
- const pin=pinWorkspaceRoot(workingDir);
- try {
  for(const value of artifacts){
   if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid_internal_result_artifact');
-  if(!Object.hasOwn(value,'path')){validateInternalArtifact(value);refs.push(value);continue;}
   const item=value as Record<string,unknown>;
-  if(Object.keys(item).some(k=>!['path','type','name'].includes(k))||typeof item.path!=='string'||!isAbsolute(item.path)
-    ||(item.type!=='image'&&item.type!=='file')||typeof item.name!=='string'||!item.name)throw new Error('invalid_internal_result_artifact');
-  const path=realpathSync(item.path),rel=assertResolvedInsideRoot(path,pin.real);
-  // Pin via a single O_NOFOLLOW descriptor and verify the opened object is
-  // still the pinned workspace file; never reopen by path after the checks.
-  const bytes=readPinnedWorkspaceArtifact(path,pin),sha256=createHash('sha256').update(bytes).digest('hex');
-  const id=createHash('sha256').update(`${offer.eventId}:${rel}`).digest('hex');
-  const ref=await transport.publishArtifact(offer.executionRootId,`result_${id}`,{type:item.type,name:item.name,bytes});refs.push({...ref,sha256,size:bytes.length});
+  if(Object.hasOwn(item,'path'))throw new Error('internal_worker_path_artifact_disabled');
+  validateInternalArtifact(value);
+  refs.push(value);
  }
- } finally { closePinnedRoot(pin); }
  return {...report,output:{...(output as Record<string,unknown>),artifacts:refs}};
 }
 

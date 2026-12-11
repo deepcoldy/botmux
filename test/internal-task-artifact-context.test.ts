@@ -44,20 +44,31 @@ it('refuses digest substitution, forged identity in offloaded context and cancel
  await expect(hydrateInternalTaskOffer({...offer,payload:{...offer.payload,contextArtifact:{...ref,sha256:'a'.repeat(64)}}},transport,dir())).rejects.toThrow('digest_mismatch');
 });
 
-it('large RESULT and generated output files cross isolated sender/receiver stores and preserve result content',async()=>{
+it('large RESULT content crosses stores; worker path artifacts fail closed while verified refs pass',async()=>{
  const uploads=new Map<string,Buffer>(),writes:InternalTaskWireWrite[]=[];
- const provider={upload:async(_a,_t,b:Buffer)=>{const key=`file_${uploads.size}`;uploads.set(key,b);return key;},write:async(w:InternalTaskWireWrite)=>{writes.push(w);return `om_${writes.length}`;},download:async(i)=>{writeFileSync(i.savePath,uploads.get(i.key)!);}};
+ let uploadCalls=0;
+ const provider={upload:async(_a,_t,b:Buffer)=>{uploadCalls++;const key=`file_${uploads.size}`;uploads.set(key,b);return key;},write:async(w:InternalTaskWireWrite)=>{writes.push(w);return `om_${writes.length}`;},download:async(i)=>{writeFileSync(i.savePath,uploads.get(i.key)!);}};
  const workerRoot=dir(),worker=new InternalTaskTransport(dir(),{appId:'cli_remote',fixedChatId:'oc_internal',peers:[{appId:'cli_main',openId:'ou_main'}]},provider);
  const generated=join(workerRoot,'result.txt');writeFileSync(generated,'verified artifact');
- const original={outcome:'completed',sideEffect:'none',evidence:['result proof'],output:{content:'large code '.repeat(4000),artifacts:[{path:generated,type:'file',name:'result.txt'}]}};
- const published=await publishInternalWorkerResultArtifacts(original,workerRoot,worker,offer);
+ const largeContent='large code '.repeat(4000);
+ const pathReport={outcome:'completed',sideEffect:'none',evidence:['result proof'],output:{content:largeContent,artifacts:[{path:generated,type:'file' as const,name:'result.txt'}]}};
+ // Route A: a worker-local path is rejected with the stable code and never read/uploaded.
+ await expect(publishInternalWorkerResultArtifacts(pathReport,workerRoot,worker,offer)).rejects.toThrow('internal_worker_path_artifact_disabled');
+ expect(uploadCalls).toBe(0);
+ const outside=join(dir(),'outside.txt');writeFileSync(outside,'not transferable');
+ await expect(publishInternalWorkerResultArtifacts({...pathReport,output:{content:largeContent,artifacts:[{path:outside,type:'file' as const,name:'outside'}]}},workerRoot,worker,offer)).rejects.toThrow('internal_worker_path_artifact_disabled');
+
+ // Already-uploaded digest refs pass through and cross sender/receiver stores.
+ const artifactBytes=Buffer.from('verified artifact');
+ const ref={messageId:'om_artifact',key:'file_result_ref',type:'file' as const,name:'result.txt',sha256:createHash('sha256').update(artifactBytes).digest('hex'),size:artifactBytes.length};
+ uploads.set(ref.key,artifactBytes);
+ const refReport={outcome:'completed',sideEffect:'none',evidence:['result proof'],output:{content:largeContent,artifacts:[ref]}};
+ const published=await publishInternalWorkerResultArtifacts(refReport,workerRoot,worker,offer);
  const result={...offer,kind:'RESULT' as const,sourceAppId:'cli_remote',targetAppId:'cli_main',payload:published};await worker.sendEnvelope(result);
  const wire=JSON.parse(writes.at(-1)!.content.split(INTERNAL_TASK_PREFIX)[1]);expect(wire.payload.contextArtifact).toBeDefined();
  const main=new InternalTaskTransport(dir(),config,provider),hydrated=await hydrateInternalTaskResult(wire,main,dir());
- expect(hydrated.payload).toEqual(published);expect(hydrated.payload.output).toMatchObject({content:original.output.content,artifacts:[{name:'result.txt',type:'file'}]});
+ expect(hydrated.payload).toEqual(published);expect(hydrated.payload.output).toMatchObject({content:largeContent,artifacts:[{name:'result.txt',type:'file',sha256:ref.sha256}]});
  expect(JSON.stringify(wire)).not.toContain(workerRoot);
- const outside=join(dir(),'outside.txt');writeFileSync(outside,'not transferable');
- await expect(publishInternalWorkerResultArtifacts({...original,output:{artifacts:[{path:outside,type:'file',name:'outside'}]}},workerRoot,worker,offer)).rejects.toThrow('outside_workspace');
 });
 
 it('cancellation during large context upload prevents the addressed OFFER after upload finishes',async()=>{
