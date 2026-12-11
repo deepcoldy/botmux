@@ -225,62 +225,91 @@ function destinationEnd(input: string, pos: number): number {
   return Math.min(end, input.length);
 }
 
-/** Extent of the destination opened by the `](` whose `]` is at `at`, including
- * optional whitespace and the closing ')'. `target` has wrapping angle brackets
- * removed and is left escaped for `localDestination` to decode. */
-function tailDestinationSpan(input: string, at: number, lastAngleClose: number): { end: number; target: string } | undefined {
+/** Single forward scan of the destination opened by the `](` whose `]` is at
+ * `at`. Each candidate is scanned once and candidate ranges are disjoint, so
+ * the tail pass stays linear. Unlike a plain parse this is nesting-aware: a
+ * nested `](<...>)` angle target may contain spaces, so the outer scan enters
+ * the angle frame instead of stopping at those spaces and skipping the inner
+ * link. Returns the destination text (wrapping angle brackets removed) and the
+ * index after the destination plus its optional closing ')'. */
+function scanTailDestination(input: string, at: number): { end: number; target: string } | undefined {
   let pos = at + 2;
   while (pos < input.length && /\s/.test(input[pos]!)) pos++;
   if (pos >= input.length) return undefined;
-  // With no '>' left an unfinished angle destination is read to the end,
-  // like the label walk does.
-  let end = input[pos] === '<' && lastAngleClose < pos ? input.length : destinationEnd(input, pos);
-  if (end <= pos) return undefined;
-  const raw = input.slice(pos, end);
+  const start = pos;
+  let destEnd = input.length;
+
+  if (input[pos] === '<') {
+    // A leading angle destination ends at the first unescaped '>' or newline.
+    let i = pos + 1;
+    while (i < input.length && input[i] !== '>' && input[i] !== '\n') {
+      if (input[i] === '\\') i++;
+      i++;
+    }
+    if (input[i] === '>') i++;
+    destEnd = i;
+  } else {
+    let i = pos;
+    let depth = 0;
+    let angle = 0;
+    while (i < input.length) {
+      const ch = input[i]!;
+      if (angle > 0) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '>') angle--;
+        i++;
+        continue;
+      }
+      const code = input.charCodeAt(i);
+      if (code <= 0x20 || code === 0x7f) { destEnd = i; break; }
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '(') { depth++; i++; continue; }
+      if (ch === ')') {
+        if (depth === 0) { destEnd = i; break; }
+        depth--; i++; continue;
+      }
+      // A nested `](<` opens an angle target whose spaces must not terminate
+      // the outer destination scan.
+      if (ch === '<' && i >= 2 && input[i - 1] === '(' && input[i - 2] === ']') {
+        angle++;
+      }
+      i++;
+    }
+    if (i >= input.length) destEnd = input.length;
+  }
+
+  // An empty destination (`]()` or `]( )`) is left for neutralizeClosers,
+  // which neutralizes the ']' because it is immediately followed by '('.
+  if (destEnd <= start) return undefined;
+
+  const raw = input.slice(start, destEnd);
   const target = raw.startsWith('<') ? raw.slice(1, raw.endsWith('>') && raw.length > 1 ? -1 : undefined) : raw;
-  let after = end;
+  let end = destEnd;
+  let after = destEnd;
   while (after < input.length && /\s/.test(input[after]!)) after++;
   if (input[after] === ')') end = after + 1;
   return { end, target };
 }
 
-/** A spurious outer `](` can parse as a short plain destination that stops at
- * a space inside a nested angle destination (angle destinations allow spaces).
- * Absorb every nested `](` whose destination runs past `end` so advancing to
- * the next candidate cannot skip the inner destination and leave its tail behind. */
-function absorbNestedTailDestinations(input: string, outerAt: number, outerEnd: number, lastAngleClose: number): number {
-  let end = outerEnd;
-  let from = outerAt + 2;
-  while (from < end) {
-    const nestedAt = input.indexOf('](', from);
-    if (nestedAt < 0 || nestedAt >= end) break;
-    const nested = tailDestinationSpan(input, nestedAt, lastAngleClose);
-    if (nested && nested.end > end) end = nested.end;
-    from = nestedAt + 2;
-  }
-  return end;
-}
-
 /** Past the label-scan budget the rest of the text is not read as links.
  * Every destination after a `](` is replaced: a local one as the label walk
  * would rewrite it, any other with the unavailable label, so no destination
- * bytes are left for later text rules to misread. Each candidate's span absorbs
- * nested links and the search resumes after it, so the pass is linear.
+ * bytes are left for later text rules to misread. Candidates are scanned once
+ * over disjoint ranges, so the pass is linear even for dense `]((` runs.
  * neutralizeClosers then keeps the labels left behind from closing. */
-function maskTailDestinations(input: string, from: number, lastAngleClose: number, ctx: Context): string {
+function maskTailDestinations(input: string, from: number, ctx: Context): string {
   let out = '';
   let cursor = from;
   let at = input.indexOf('](', from);
   while (at >= 0) {
-    const span = tailDestinationSpan(input, at, lastAngleClose);
+    const span = scanTailDestination(input, at);
     if (span) {
-      const end = absorbNestedTailDestinations(input, at, span.end, lastAngleClose);
       // A destination holding a link tail spans more than one link; echoed as
       // a workspace path it would bring the inner destination back.
       const local = !span.target.includes('](') && localDestination(span.target, ctx);
       out += input.slice(cursor, at + 1) + (local ? localLinkLabel('', span.target, ctx) : ctx.unavailableLink);
-      cursor = end;
-      at = input.indexOf('](', Math.max(end, at + 2));
+      cursor = span.end;
+      at = input.indexOf('](', Math.max(span.end, at + 2));
     } else {
       at = input.indexOf('](', at + 2);
     }
@@ -479,7 +508,7 @@ function scrubLinks(input: string, ctx: Context): string {
   if (start >= 0) {
     out += input.slice(cursor, start);
     tail = out.length;
-    out += maskTailDestinations(input, start, lastAngleClose, ctx);
+    out += maskTailDestinations(input, start, ctx);
   } else {
     out += input.slice(cursor);
   }

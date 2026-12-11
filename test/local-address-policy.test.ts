@@ -629,17 +629,34 @@ describe('local address presentation policy', () => {
 
     // A spurious outer '](' parses as a short plain destination that stops at a
     // space inside a nested angle destination (angle targets allow spaces). The
-    // tail scan must absorb the inner link instead of skipping it, otherwise the
-    // space-split path suffix survives the address regex.
+    // single-pass tail scan must enter the nested angle frame instead of
+    // stopping there and skipping the inner link, otherwise the space-split
+    // path suffix survives the address regex.
     it.each([
       ['closed inner angle', 'x](ignored[a](</home/alice/My Skills/UNIQUE_LOCAL_SECRET>)\n'],
       ['unclosed inner angle', 'x](ignored[a](</home/alice/My Skills/UNIQUE_LOCAL_SECRET'],
       ['closed after a real first link', '[ok](https://example.test/a) x](ignored[a](</tmp/My Dir/UNIQUE_LOCAL_SECRET>)'],
       ['deeply nested angle', 'o](p[q](r[s](</home/alice/My Deep Dir/UNIQUE_LOCAL_SECRET>))'],
-    ])('absorbs a nested space-bearing angle destination (%s)', (_name, tail) => {
-      const output = timed(dense + ' ' + tail);
+    ])('keeps a nested space-bearing angle destination safe (%s)', (_name, tail) => {
+      const output = timed(dense + tail);
       expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
       expect(output).not.toMatch(/(?<!\\)\]\(</);
+    });
+
+    // Repeated `]((` candidates used to be re-parsed to the end of the text for
+    // every nested opener (quadratic: ~3 s at 32k pairs). The disjoint
+    // single-pass scan must stay fast as the input grows.
+    it('stays linear on dense repeated opener pairs', () => {
+      for (const n of [8_000, 16_000, 32_000]) {
+        const text = dense + '](('.repeat(n);
+        const started = Date.now();
+        const output = sanitizeLocalAddressText(text);
+        const elapsed = Date.now() - started;
+        expect(output).not.toContain(']((');
+        // The linear pass scans ~100 KB in a few ms; the quadratic overlap
+        // scan exceeds 3000 ms at 32k, so 1000 ms keeps a wide load margin.
+        expect(elapsed).toBeLessThan(1000);
+      }
     });
   });
 });
