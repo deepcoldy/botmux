@@ -622,4 +622,28 @@ describe('AntigravityQuotaStateMachine (SSOT)', () => {
     sm2.noteTurnAnswered();
     expect(sm2.classify({ screen: fixedE2, nativeViewportCaptured: true, runtimeStatus: 'idle', supportsReadyFooterQuota: true, nowMs: T0 + 6_000 }).status).toBe('idle');
   });
+
+  it('promotes 1.5.15+ shortcuts-footer third-party quota banners to limited even when runtimeStatus is working', () => {
+    const sm = createAntigravityQuotaStateMachine();
+    const screen = `⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 24h56m14s.${FOOTER_READY}`;
+    const result = sm.classify({
+      screen,
+      nativeViewportCaptured: true,
+      runtimeStatus: 'working',
+      supportsReadyFooterQuota: true,
+      nativeLogQuota: {
+        nativeEpisodeKey: 'log:E1207 13:35:04.331374',
+        text: 'Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 24h56m14s.',
+        inputSequence: 1,
+      },
+      nowMs: T0,
+    });
+    expect(result.status).toBe('limited');
+    expect(result.usageLimit).toMatchObject({
+      source: 'antigravity-native-log',
+      nativeEpisodeKey: 'log:E1207 13:35:04.331374',
+      retryLabel: '24h56m14s',
+    });
+    expect(result.detectedThisTurn).toBe(true);
+  });
 });
