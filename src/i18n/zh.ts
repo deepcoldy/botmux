@@ -505,6 +505,8 @@ export const messages: Record<string, string> = {
   'card.grant.toast_no_repo_perm': '无操作权限',
   'card.grant.toast_failed': '授权失败：{reason}',
   'card.grant.result_chat': '✅ 已授权本群使用',
+  // Bot↔Bot 熔断按发送方计数、丢弃消息时的话题内提示（每个话题每窗口一次）
+  'bot_loop.dropped_notice': '⚠️ 同一机器人在这个话题 {minutes} 分钟内点名我已超过 {limit} 条，为防止机器人互相循环，暂时忽略它后续的消息。真人在话题里发一条消息即可恢复。',
   'card.grant.result_global': '✅ 已全局授权',
   'card.grant.result_deny': '🚫 已拒绝该申请',
   'card.grant.partial_failed': '⚠️ 以下目标授权失败（可重新 /grant 重试）：{names}',
@@ -529,9 +531,6 @@ export const messages: Record<string, string> = {
 
   // 被授权人命令限制（restrictGrantCommands 开启时）
   'cmd.grant_restricted': '⚠️ 当前授权仅允许普通对话，不能使用 {cmd} 等命令。如需放开请联系 owner。',
-
-  // Bot↔Bot 熔断丢弃消息时的话题内提示（每个窗口一次）
-  'bot_loop.dropped_notice': '⚠️ 这个话题 {minutes} 分钟内点名我的机器人消息已超过 {limit} 条，为防止机器人互相循环，后面的机器人消息暂不处理。真人在话题里发一条消息即可恢复。',
 
   // /grant、/revoke 命令回执
   'cmd.grant.owner_only': '仅 Bot 管理员可使用 /grant。',
@@ -733,7 +732,7 @@ export const messages: Record<string, string> = {
   'cmd.close.tag_failed': '⚠️ 会话已关闭，但标签切换未完成；群聊与历史保留，请检查标签授权或手动调整分组。',
   'cmd.dismiss.owner_only': '⚠️ 仅建群用户本人且具备 Bot 操作权限时可以解散会话群。',
   'cmd.dismiss.operator_only': '⚠️ 只有具备 Bot 操作权限的用户可以解散本群。',
-  'cmd.dismiss.no_permission': '⚠️ 当前机器人没有解散本群的权限（需要机器人是群主，并且群里只有它一个机器人），未关闭任何会话。',
+  'cmd.dismiss.no_permission': '⚠️ 无法确认本群完全由本机 Bot 控制（需要无人类群主、无 Agent，且群内每个 Bot 都已通过本机在线 daemon 核验），未关闭任何会话。',
   'cmd.dismiss.unsupported': '⚠️ /dismiss 不适用于私聊；在当前 Bot 创建的专属会话群里只能在顶层使用，且不支持接入的共享会话。',
   'cmd.dismiss.usage': '用法：发送 `/dismiss`，阅读确认卡片上的影响说明后点击「确认解散」。',
   'cmd.dismiss.card_title': '解散会话群',
@@ -753,7 +752,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.changed': '⚠️ 群的会话状态发生变化（例如关闭期间又出现了新会话），未解散群。请重新发送 /dismiss 确认。',
   'cmd.dismiss.close_failed': '⚠️ 未能确认会话安全关闭，未解散群；已关闭的会话保持关闭。请检查会话状态后重试 /dismiss。',
   'cmd.dismiss.residual': '⚠️ 会话关闭后仍有未确认清理的运行时残留，未解散群。请先人工检查。',
-  'cmd.dismiss.disband_failed': '⚠️ 群内会话已关闭，但飞书未确认群解散。请检查 Bot 是否有群主或创建者代群主权限，再发送 /dismiss 重试。',
+  'cmd.dismiss.disband_failed': '⚠️ 群内会话已关闭，但飞书未确认群解散。请检查本机 Bot 是否有群主或创建者代群主权限，再发送 /dismiss 重试；已保留的 worktree 清理回执会在成功后合并。',
   'cmd.dismiss.receipt_title': '会话群已解散',
   'cmd.dismiss.group_receipt_title': '群已解散',
   'cmd.dismiss.receipt_body': '飞书群已解散。',
@@ -1634,7 +1633,7 @@ export const messages: Record<string, string> = {
 
   // ─── /help ───────────────────────────────────────────────────────────────
   'help.heading_session': '📌 会话管理：',
-  'help.dismiss': '/dismiss    - 卡片确认后关闭群内本机 Bot 的全部会话并解散群（专属会话群，或 Bot 是群主且是群里唯一 Bot 的普通群）',
+  'help.dismiss': '/dismiss    - 卡片确认后关闭群内本机 Bot 的全部会话并解散群（专属会话群，或群内 Bot 全部经本机在线 daemon 核验的普通群）',
   'help.close': '/close      - 关闭当前会话，终止 {cliName} 进程',
   'help.cleanup_wt': '/cleanup-wt <ID> - 重试失败的 worktree 清理任务',
   'help.lane': '/lane status|close - 查看或安全关闭本人的独立 lane（关闭前会保护未提交和未推送成果）',

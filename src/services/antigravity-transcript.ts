@@ -447,6 +447,10 @@ export interface AntigravityTranscriptState {
    *  user-facing progress for the new collecting turn. Step-less legacy records
    *  retain their historical best-effort behavior. */
   currentUserInputStep?: number;
+  /** True while a turn opened by USER_INPUT or scheduled_turn_start is still
+   *  open (cleared when the turn flushes or is reset). Lets a recurring cron
+   *  wakeup distinguish an idle session from an active foreground turn. */
+  hasOpenTurn?: boolean;
   /** Legacy command wait, separate from subagent waits: foreground work can
    *  clear this even when an agy build omitted the command callback. */
   hasPendingTask?: boolean;
@@ -524,18 +528,18 @@ export interface AntigravityTranscriptState {
    *  (removed on confirmed kill, non-schedule terminal exit, or global cancel). */
   activeDaemonTaskIds?: string[];
   /** Subset of `activeDaemonTaskIds` launched via `schedule(IsDaemon: true)`.
-   *  Their sender-bearing wakeups carry arbitrary user-defined prompts and must
-   *  never be mistaken for terminal task exits. */
+   *  Their sender-bearing wakeups carry arbitrary user-defined prompts (never
+   *  mistaken for terminal task exits) and open autonomous scheduled turns. */
   scheduleDaemonTaskIds?: string[];
   /** Turn-scoped subset of `activeDaemonTaskIds` launched since the latest
    *  explicit `USER_INPUT`. Cleared on `USER_INPUT` and turn flush so late
    *  attach replay never classifies pre-existing history daemons as new. */
   currentTurnDaemonTaskIds?: string[];
-  /** `manage_task(Action="kill")` calls for active daemons awaiting their
+  /** `manage_task(Action="kill")` calls for active/known daemons awaiting their
    *  `GENERIC` `DONE` confirmation (a `GENERIC ERROR` leaves the daemon active).
    *  Carried across turn/interrupt resets via `ignoredDaemonTaskState` so a
    *  late kill result still settles the daemon after an interrupt or new input. */
-  pendingDaemonKills?: { taskId: string; stepIndex?: number }[];
+  pendingDaemonKills?: { taskId: string; stepIndex?: number; isSchedule?: boolean }[];
   /** Ephemeral launch hints for `IsDaemon: true` background calls in the latest
    *  tool_calls batch so standing daemons (dev servers / standing crons) are
    *  not latched as turn-blocking waits. Mixed batches retain ordinary
@@ -654,6 +658,9 @@ export interface AntigravityDrainOptions {
   expectedTrailingFinal?: { uuid: string; offset: number };
   /** Bind replies to native inputs when a person can also type in the pane. */
   adoptMode?: boolean;
+  /** Scheduled daemon task IDs restored from the durable anchor store so a
+   *  restarted worker recognizes recurring cron wakeups after baselining to EOF. */
+  knownScheduledTaskIds?: ReadonlySet<string>;
 }
 
 export function recordTimestampMs(rec: any): number {
@@ -671,6 +678,7 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
     ...transcriptCursorState(state),
     ...(state?.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {}),
     ...(state?.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
+    ...(state?.hasOpenTurn ? { hasOpenTurn: true } : {}),
     ...(state?.endedWithError ? { endedWithError: true } : {}),
     ...(state?.endedWithError && !state.errorLatchMixed
       && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
@@ -1065,9 +1073,12 @@ function antigravityRecordLocation(
   lineStart: number,
   generation: number | undefined,
 ): Pick<CodexBridgeEvent, 'uuid' | 'rolloutPath' | 'rolloutOffset'> {
-  if (generation === undefined) return { uuid: `${path}:${lineStart}` };
   return {
-    uuid: `${path}#antigravity-generation-${generation}:${lineStart}`,
+    uuid: generation === undefined
+      ? `${path}:${lineStart}`
+      : `${path}#antigravity-generation-${generation}:${lineStart}`,
+    // Keep physical coordinates on synthetic scheduled lifecycle events too.
+    // Their UUID suffixes deliberately prevent offset recovery from the id.
     rolloutPath: path,
     rolloutOffset: lineStart,
   };
@@ -1325,7 +1336,8 @@ function pendingState(state: AntigravityTranscriptState | undefined): Antigravit
 
 function ignoredDaemonTaskState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const active = state?.activeDaemonTaskIds;
-  const activeKills = state?.pendingDaemonKills?.filter(entry => !active || active.includes(entry.taskId));
+  const activeKills = state?.pendingDaemonKills?.filter(entry =>
+    !active || active.includes(entry.taskId) || entry.isSchedule === true);
   return {
     ...(state?.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
     ...(active?.length ? { activeDaemonTaskIds: [...active] } : {}),
@@ -2100,11 +2112,13 @@ function abandonSubagentWaits(state: AntigravityTranscriptState, toolCalls: any[
  *  background task wait without clearing unrelated tasks or subagents.
  *  Standing daemon kills are deferred until their `GENERIC DONE` result
  *  confirms the kill succeeded (a failed kill leaves the daemon running in
- *  the TUI footer). */
+ *  the TUI footer and keeps scheduled task anchors intact). */
 function abandonCommandWaits(
   state: AntigravityTranscriptState,
   toolCalls: any[],
   plannerStepIndex?: number,
+  knownScheduledTaskIds?: ReadonlySet<string>,
+  retiredScheduledTaskIds?: string[],
 ): AntigravityTranscriptState {
   for (const [callIndex, call] of toolCalls.entries()) {
     if ((call?.name ?? call?.function?.name) !== 'manage_task') continue;
@@ -2116,12 +2130,16 @@ function abandonCommandWaits(
     // Completion notifications retain their legacy recovery semantics, but an
     // explicit kill for another/unknown task must not erase that wait.
     const normalizedTaskId = taskId.trim();
-    if (state.activeDaemonTaskIds?.includes(normalizedTaskId)) {
+    const isActiveDaemon = state.activeDaemonTaskIds?.includes(normalizedTaskId) === true;
+    const isScheduleDaemon = state.scheduleDaemonTaskIds?.includes(normalizedTaskId) === true
+      || knownScheduledTaskIds?.has(normalizedTaskId) === true;
+    if (isActiveDaemon || isScheduleDaemon) {
       const killStep = typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex)
         ? plannerStepIndex + callIndex + 1
         : undefined;
       if (killStep !== undefined && state.unmatchedDoneSteps?.includes(killStep)) {
         state = removeActiveDaemonTaskId(state, normalizedTaskId);
+        if (isScheduleDaemon) retiredScheduledTaskIds?.push(normalizedTaskId);
         const remainingDone = (state.unmatchedDoneSteps ?? []).filter(s => s !== killStep);
         state = replaceCommandState(state, commandState({
           ...state,
@@ -2132,7 +2150,11 @@ function abandonCommandWaits(
           ...state,
           pendingDaemonKills: [
             ...(state.pendingDaemonKills ?? []),
-            { taskId: normalizedTaskId, ...(killStep !== undefined ? { stepIndex: killStep } : {}) },
+            {
+              taskId: normalizedTaskId,
+              ...(killStep !== undefined ? { stepIndex: killStep } : {}),
+              ...(isScheduleDaemon ? { isSchedule: true } : {}),
+            },
           ],
         };
       }
@@ -2154,8 +2176,16 @@ function abandonBackgroundWaits(
   state: AntigravityTranscriptState,
   toolCalls: any[],
   plannerStepIndex?: number,
+  knownScheduledTaskIds?: ReadonlySet<string>,
+  retiredScheduledTaskIds?: string[],
 ): AntigravityTranscriptState {
-  return abandonCommandWaits(abandonSubagentWaits(state, toolCalls), toolCalls, plannerStepIndex);
+  return abandonCommandWaits(
+    abandonSubagentWaits(state, toolCalls),
+    toolCalls,
+    plannerStepIndex,
+    knownScheduledTaskIds,
+    retiredScheduledTaskIds,
+  );
 }
 
 /** Tool calls that are part of the background-task mechanism itself —
@@ -2202,6 +2232,12 @@ function foldRecord(
   state: AntigravityTranscriptState,
   adoptMode: boolean,
   eventGeneration?: number,
+  knownScheduledTaskIds?: ReadonlySet<string>,
+  /** Drain-local tombstones for scheduled tasks whose confirmed retirement was
+   *  folded earlier in THIS drain. `knownScheduledTaskIds` is a fixed snapshot
+   *  taken before the drain, so without this a kill confirmed mid-drain would
+   *  still be recognized as alive by a later wake in the same batch. */
+  retiredScheduledIds?: Set<string>,
 ): AntigravityTranscriptState {
   const type = obj?.type;
   const step = recordStepIndex(obj);
@@ -2210,6 +2246,7 @@ function foldRecord(
   const turn = {
     ...eventTurn,
     ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
+    ...(state.hasOpenTurn ? { hasOpenTurn: true } : {}),
   };
   if (type === 'USER_INPUT') {
     // Only agy's own explicit submits start bridge turns. Any other source is
@@ -2257,8 +2294,10 @@ function foldRecord(
       const nextState = {
         ...nextEventTurn,
         ...(step !== undefined ? { currentUserInputStep: step } : {}),
+        hasOpenTurn: true,
       };
       events.push({ ...location, uuid, timestampMs, kind: 'user', text, ...nextEventTurn,
+        ...(step !== undefined ? { logicalStep: step } : {}),
         ...(adoptMode ? { inputTextAliases: [] } : {}),
       });
       return { ...nextState, ...carriedDaemonIds };
@@ -2300,7 +2339,19 @@ function foldRecord(
       //    that wrapped up on its own (NO completion SYSTEM_MESSAGE, e.g.
       //    session 098f4ab3's 491-char release summary) still emit its real
       //    final instead of latching forever.
-      state = abandonBackgroundWaits(state, obj.tool_calls, step);
+      const retiredScheduledTaskIds: string[] = [];
+      state = abandonBackgroundWaits(state, obj.tool_calls, step, knownScheduledTaskIds, retiredScheduledTaskIds);
+      for (const retiredId of retiredScheduledTaskIds) {
+        retiredScheduledIds?.add(retiredId);
+        events.push({
+          ...location,
+          uuid: `${location.uuid}:scheduled-retired:${retiredId}`,
+          timestampMs,
+          kind: 'scheduled_task_retired',
+          text: '',
+          scheduledTaskId: retiredId,
+        });
+      }
       const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
       const timerHints = timerLaunchHintsFromToolCalls(obj.tool_calls, step);
       const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
@@ -2425,12 +2476,24 @@ function foldRecord(
     if (daemonKind) {
       // Standing daemon processes (`IsDaemon: true`, e.g. dev servers or
       // recurring crons meant to outlive the turn) must not block turn idle.
-      // Retain their IDs both to distinguish their notifications from an
-      // anonymous ordinary command completion and to account for them in
-      // TUI footer task guards (separating pre-existing vs current-turn launches
-      // and schedule vs command daemons).
+      // Retain their IDs to distinguish their notifications from an anonymous
+      // ordinary command completion, account for them in TUI footer guards, and
+      // emit a creation event for scheduled daemons so the bridge queue can
+      // anchor their future wakeups to the creating turn's topic.
       const daemonTaskId = backgroundTaskId(obj);
       const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
+      if (daemonKind === 'schedule' && daemonTaskId) {
+        events.push({
+          ...location,
+          uuid: `${location.uuid}:scheduled-created:${daemonTaskId}`,
+          timestampMs,
+          kind: 'scheduled_task_created',
+          text: '',
+          scheduledTaskId: daemonTaskId,
+          ...(step !== undefined ? { logicalStep: step } : {}),
+          ...eventTurn,
+        });
+      }
       const withDaemonId = {
         ...state,
         ...(daemonTaskId ? {
@@ -2581,7 +2644,21 @@ function foldRecord(
           ...(remainingKills.length ? { pendingDaemonKills: remainingKills } : {}),
         };
         if (!isErrorGeneric) {
+          const wasSchedule = matchedKill.isSchedule === true
+            || withCommandResult.scheduleDaemonTaskIds?.includes(matchedKill.taskId) === true
+            || knownScheduledTaskIds?.has(matchedKill.taskId) === true;
           withCommandResult = removeActiveDaemonTaskId(withCommandResult, matchedKill.taskId);
+          if (wasSchedule) {
+            retiredScheduledIds?.add(matchedKill.taskId);
+            events.push({
+              ...location,
+              uuid: `${location.uuid}:scheduled-retired:${matchedKill.taskId}`,
+              timestampMs,
+              kind: 'scheduled_task_retired',
+              text: '',
+              scheduledTaskId: matchedKill.taskId,
+            });
+          }
         }
       }
     }
@@ -2661,7 +2738,8 @@ function foldRecord(
       const trimmedPayload = payload.trim();
       if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
         return {
-          ...turn,
+          ...eventTurn,
+          ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
           ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
           ...errorLatchState(state),
         };
@@ -2675,11 +2753,15 @@ function foldRecord(
       }
       return state;
     }
+    const isKnownScheduledDaemon = (id: string | undefined): boolean =>
+      !!id
+      && retiredScheduledIds?.has(id) !== true
+      && (state.scheduleDaemonTaskIds?.includes(id) === true || knownScheduledTaskIds?.has(id) === true);
     const ids = state.pendingSubagentIds?.filter(id => id !== sender);
     const ignoredDaemonCompletion = (taskSender && sender !== undefined
-      && state.ignoredDaemonTaskIds?.includes(sender) === true)
+      && (state.ignoredDaemonTaskIds?.includes(sender) === true || isKnownScheduledDaemon(sender)))
       || (legacyTaskResult && legacyTaskId !== undefined
-        && state.ignoredDaemonTaskIds?.includes(legacyTaskId) === true);
+        && (state.ignoredDaemonTaskIds?.includes(legacyTaskId) === true || isKnownScheduledDaemon(legacyTaskId)));
     // While a daemon launch is still awaiting its RUNNING record, an unrelated
     // or early completion cannot prove that an anonymous ordinary task ended.
     // Keep both the wait and launch hints so a later RUNNING can establish the
@@ -2698,15 +2780,73 @@ function foldRecord(
       // Only a legacy unheaded task result matching this daemon ID, or a
       // non-schedule (`run_command`) daemon's own exact-ID terminal result,
       // removes the daemon from `activeDaemonTaskIds`.
-      const daemonId = taskSender && sender !== undefined && state.ignoredDaemonTaskIds?.includes(sender)
+      const daemonId = taskSender && sender !== undefined
+        && (state.ignoredDaemonTaskIds?.includes(sender) === true || isKnownScheduledDaemon(sender))
         ? sender
         : legacyTaskId;
-      const isScheduleDaemon = !!daemonId && state.scheduleDaemonTaskIds?.includes(daemonId) === true;
+      const isScheduleDaemon = isKnownScheduledDaemon(daemonId);
       const payloadResultMatch = LEGACY_TASK_RESULT_RE.exec(payload.trim());
       const provenTerminalExit = !!daemonId && (
         (!taskSender && legacyTaskResult && legacyTaskId === daemonId)
         || (taskSender && !taskStillRunning && !isScheduleDaemon && payloadResultMatch?.[1] === daemonId)
       );
+      if (provenTerminalExit && isScheduleDaemon && daemonId) {
+        retiredScheduledIds?.add(daemonId);
+        events.push({
+          ...location,
+          uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
+          timestampMs,
+          kind: 'scheduled_task_retired',
+          text: '',
+          scheduledTaskId: daemonId,
+        });
+      }
+      if (!provenTerminalExit && isScheduleDaemon && daemonId
+        && wakingSender !== undefined && !taskStillRunning && !hasAntigravityPendingTasks(state)) {
+        const midUnfinishedTurn = state.hasOpenTurn === true
+          && !state.provisionalFinal
+          && !state.endedWithError;
+        if (!midUnfinishedTurn) {
+          if (state.provisionalFinal) {
+            events.push(state.provisionalFinal);
+          } else if (state.endedWithError && (state.sourceTurnId || state.hasOpenTurn)) {
+            events.push({
+              ...location,
+              uuid: `${location.uuid}:abort`,
+              timestampMs,
+              kind: 'turn_aborted',
+              text: '',
+              ...eventTurn,
+            });
+          }
+          const fireId = step !== undefined ? `${daemonId}@step-${step}` : location.uuid;
+          const nextEventTurn = adoptMode ? { sourceTurnId: location.uuid } : {};
+          events.push({
+            ...location,
+            uuid: location.uuid,
+            timestampMs,
+            kind: 'scheduled_turn_start',
+            text: '',
+            scheduledTaskId: daemonId,
+            scheduledFireId: fireId,
+            ...(step !== undefined ? { logicalStep: step } : {}),
+            ...nextEventTurn,
+          });
+          // A wake from a restored anchor is current liveness evidence. Rebuild
+          // the daemon identity even when the post-restart driver state began
+          // empty; the durable routing anchor alone never supplies this proof.
+          return {
+            ...nextEventTurn,
+            ...(step !== undefined ? { currentUserInputStep: step } : {}),
+            hasOpenTurn: true,
+            ...ignoredDaemonTaskState(state),
+            ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonId])],
+            activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonId])],
+            scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonId])],
+            ...daemonHintState(state),
+          };
+        }
+      }
       const daemonState = provenTerminalExit
         ? removeActiveDaemonTaskId(state, daemonId)
         : state;
@@ -2791,6 +2931,80 @@ function foldRecord(
  * unconsumed content or a mapped sibling view. Exact consumed step/type ranges
  * and legacy raw-record occurrence counts suppress history in that window.
  */
+/**
+ * Stable-reorder `scheduled_task_created` events so each follows the logical
+ * turn owner: the greatest USER_INPUT or scheduled_turn_start step below the
+ * creation's step. The latter matters when a running cron creates another cron
+ * in the same drain as an unrelated explicit turn. Events without a matching
+ * owner in this batch are untouched; the queue then applies its positive-owner
+ * / anchorless rule.
+ */
+function reorderScheduledCreationsAfterOwners(events: CodexBridgeEvent[]): void {
+  const ownerByStep = new Map<number, CodexBridgeEvent>();
+  for (const ev of events) {
+    if ((ev.kind === 'user' || ev.kind === 'scheduled_turn_start') && typeof ev.logicalStep === 'number') {
+      // Keep the first owner at a given step; steps are unique per record.
+      if (!ownerByStep.has(ev.logicalStep)) ownerByStep.set(ev.logicalStep, ev);
+    }
+  }
+  if (ownerByStep.size === 0) return;
+  const ownerSteps = [...ownerByStep.keys()].sort((a, b) => a - b);
+  // Process from the end so earlier moves do not shift indices of later ones.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]!;
+    if (ev.kind !== 'scheduled_task_created' || typeof ev.logicalStep !== 'number') continue;
+    let ownerStep: number | undefined;
+    for (let s = ownerSteps.length - 1; s >= 0; s--) {
+      if (ownerSteps[s]! < ev.logicalStep) { ownerStep = ownerSteps[s]!; break; }
+    }
+    if (ownerStep === undefined) continue;
+    const owner = ownerByStep.get(ownerStep)!;
+    const ownerIndex = events.indexOf(owner);
+    if (ownerIndex === -1) continue;
+    if (i === ownerIndex + 1) continue; // already immediately after its owner
+    events.splice(i, 1);
+    const newOwnerIndex = events.indexOf(owner);
+    events.splice(newOwnerIndex + 1, 0, ev);
+  }
+}
+
+/** Streaming, read-only daemon reconciliation for a pre-frontier migration.
+ *  Uses the same fold/tombstone rules as live drains but bounded 64 KiB reads,
+ *  so a large historical transcript never becomes one giant JS string. The
+ *  caller partitions emitted events against its pre-scan baseline. */
+export function reconcileAntigravityDaemonHistory(
+  path: string,
+  knownScheduledTaskIds?: ReadonlySet<string>,
+): { events: CodexBridgeEvent[]; state: AntigravityTranscriptState } {
+  const before = statSync(path);
+  const events: CodexBridgeEvent[] = [];
+  const retiredScheduledIds = new Set<string>();
+  let state: AntigravityTranscriptState = {};
+  let scanError: unknown;
+  const scanned = scanJsonlFromOffset(path, 0, {
+    onLine: (line, lineStart) => {
+      if (!line) return;
+      let obj: any;
+      try { obj = JSON.parse(line); } catch { return; }
+      state = foldRecord(
+        path, lineStart, obj, recordTimestampMs(obj), events, state,
+        false, undefined, knownScheduledTaskIds, retiredScheduledIds,
+      );
+    },
+    onError: error => { scanError = error; },
+  });
+  if (scanError) throw scanError;
+  if (!scanned) throw new Error('antigravity_daemon_reconcile_read_failed');
+  const after = statSync(path);
+  // Ordinary appends are handled by the caller's baseline partition. Replacing
+  // the inode mid-scan has no single coherent history, so fail this attempt.
+  if (before.dev !== after.dev || before.ino !== after.ino) {
+    throw new Error('antigravity_daemon_reconcile_identity_changed');
+  }
+  reorderScheduledCreationsAfterOwners(events);
+  return { events, state };
+}
+
 export function drainAntigravityTranscript(
   path: string,
   fromOffset: number,
@@ -2834,21 +3048,27 @@ export function drainAntigravityTranscript(
   const events: CodexBridgeEvent[] = [];
   let state = preamble.state;
   const replayed = createAntigravityReplayFilter(incomingState);
+  // Tasks retired by a confirmed kill/exit earlier in THIS drain stay retired
+  // for the rest of the batch even though `knownScheduledTaskIds` is fixed.
+  const retiredScheduledIds = new Set<string>();
   const fold = (obj: any, lineStart: number, rawLine: string) => {
     if (preamble.reanchored && replayed(rawLine, obj)) return;
     const wasPending = hasAntigravityPendingTasks(state);
     const previousSettlement = state.backgroundWorkSettledUuid;
     const explicitlyAbandoned = isExplicitBackgroundKillRecord(state, obj);
     const cursor = transcriptCursorState(state);
+    const prevEventsLen = events.length;
     const folded = foldRecord(
       path, lineStart, obj, recordTimestampMs(obj), events, state,
-      options.adoptMode === true, preamble.eventGeneration,
+      options.adoptMode === true, preamble.eventGeneration, options.knownScheduledTaskIds,
+      retiredScheduledIds,
     );
     const next = { ...folded, ...cursor };
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
-    const settled = !explicitUser && (obj?.type === 'SYSTEM_MESSAGE' || explicitlyAbandoned)
+    const startedScheduledTurn = events.slice(prevEventsLen).some(event => event.kind === 'scheduled_turn_start');
+    const settled = !explicitUser && !startedScheduledTurn && (obj?.type === 'SYSTEM_MESSAGE' || explicitlyAbandoned)
       && wasPending && !hasAntigravityPendingTasks(next);
-    const settlement = explicitUser ? undefined : settled
+    const settlement = (explicitUser || startedScheduledTurn) ? undefined : settled
       ? antigravityRecordLocation(path, lineStart, preamble.eventGeneration).uuid
       : previousSettlement;
     state = withConsumedRecord(
@@ -2875,6 +3095,14 @@ export function drainAntigravityTranscript(
       // Still being written.
     }
   }
+
+  // Antigravity may append a planner record (which launches the cron) before
+  // its USER_INPUT record is physically flushed. Stable-reorder each creation
+  // to immediately follow its owning explicit/scheduled turn start (the greatest
+  // owner step below the creation step) so the queue anchors it to the correct
+  // turn. A creation with no matching owner in this batch is left in place; the
+  // it only to a positive owner or records it anchorless.
+  reorderScheduledCreationsAfterOwners(events);
 
   // Release the candidate only when the flush is requested AND no background
   // command or subagent is outstanding. The candidate rides another tick

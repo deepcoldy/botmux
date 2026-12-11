@@ -703,4 +703,26 @@ describe('durable Lark primary ingress', () => {
     expect(store.releaseSessionLease).not.toHaveBeenCalled();
     await ingress.stop();
   });
+
+  it('passes the validated eventId to the ordering resolver', async () => {
+    const store = fakeStore();
+    const resolveOrderingKey = vi.fn(() => undefined);
+    const ingress = startDurableLarkPrimaryIngress({
+      store,
+      larkAppId: 'cli_test',
+      ownerId: 'ingress-boot-1',
+      electionIntervalMs: 60_000,
+      resolveOrderingKey,
+    });
+    await ingress.ready;
+    const input = message('om_ordering_event_identity');
+
+    await ingress.enqueueClusterBeforeAck(input);
+    expect(resolveOrderingKey).toHaveBeenCalledWith({
+      eventId: input.eventId,
+      eventType: 'lark.im.message.receive_v1',
+      data: input.data,
+    });
+    await ingress.stop();
+  });
 });

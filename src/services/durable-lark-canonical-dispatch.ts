@@ -1,3 +1,4 @@
+import type { ChatModeEventAttempt } from '../im/lark/client.js';
 import type { Session } from '../types.js';
 import type {
   DurableInboxPrimaryDispatchContext,
@@ -39,6 +40,9 @@ export type DurableLarkCanonicalHandlerResult =
 export interface DurableLarkCanonicalHandlerContext extends DurableInboxPrimaryDispatchContext {
   /** Raw event data after the durable envelope identity has been validated. */
   data: unknown;
+  /** Process-local topology attempt for this event. Never serialized into the
+   * durable envelope; a missing value after restart/failover means re-query. */
+  chatModeAttempt?: ChatModeEventAttempt;
   /**
    * Fence and persist pre-admission state for an existing active Session.
    * Await this before starting task input. This preserves earlier admissions
