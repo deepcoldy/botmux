@@ -477,11 +477,33 @@ export class InternalTaskRuntimeStore {
         else if (operation.executions.some(id => document.executions[id].facts.length === 0)) operation.status = 'inflight';
         else operation.status = 'none';
         const lateUnsafe = !activeExecution && !sameSemanticFact && (result.sideEffect !== 'none' || outcome === 'completed');
+        let reconciledNow = false;
         if (conflict || lateUnsafe || operation.status === 'conflict') {
           const actions = this.reconcile(document, execution.operationId, 'conflicting or late execution fact requires reconciliation', `fact:${eventKey}:${fingerprint}`);
           for (const action of actions) if (!document.outbox.some(r => r.action.id === action.id)) document.outbox.push({ action, delivered: false });
+          reconciledNow = true;
         } else if (activeExecution && execution.facts.length === 1) {
           this.apply(document, { ...identity, kind: outcome === 'completed' ? 'result' : 'failed', result });
+        }
+        // F2 repair: the operation ledger proves EVERY execution is terminally
+        // side-effect-free (status 'none' excludes confirmed/unknown/conflict and
+        // any in-flight execution without a terminal fact) and this fact did not
+        // trigger reconciliation. If the current task was wedged failed-unknown
+        // by an in-flight contract change + replay barrier, release the barrier
+        // and recompute the current contract. Never fire on a single old none
+        // fact, a reconciled operation, or while any attempt is live.
+        if (!reconciledNow && !conflict && !lateUnsafe && operation.status === 'none'
+          && !document.state.reconciledOperations.includes(execution.operationId)) {
+          const wedgeTask = own(document.state.tasks, execution.taskId);
+          if (wedgeTask && wedgeTask.operationId === execution.operationId
+            && wedgeTask.status === 'failed' && wedgeTask.result?.sideEffect === 'unknown'
+            && document.state.replayBarriers.includes(execution.taskId)) {
+            this.apply(document, {
+              kind: 'release_no_effect', eventId: `release-no-effect:${execution.operationId}:${fingerprint}`,
+              parentTaskId, planRevision: document.state.planRevision, taskId: execution.taskId,
+              reason: 'all executions proven terminally side-effect-free',
+            } as InternalTaskEvent);
+          }
         }
       } else if (envelope.kind === 'STARTED' && activeExecution) this.apply(document, { ...identity, kind: 'started' });
       else if ((envelope.kind === 'BLOCKED' || envelope.kind === 'RESUMED') && activeExecution) {
