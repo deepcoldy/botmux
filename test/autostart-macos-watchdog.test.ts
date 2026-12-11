@@ -31,6 +31,7 @@ const state: {
   bootedOut: boolean;
   staleReload: boolean;
   staleUnknownConsumed: boolean;
+  printArgs: string;
 } = {
   loaded: new Set(),
   calls: [],
@@ -44,6 +45,7 @@ const state: {
   bootedOut: false,
   staleReload: false,
   staleUnknownConsumed: false,
+  printArgs: '',
 };
 
 vi.mock('node:child_process', () => ({
@@ -70,7 +72,7 @@ vi.mock('node:child_process', () => ({
           return { status: 1, stdout: '', stderr: 'launchctl print: unknown domain state' };
         }
         return state.loaded.has(label)
-          ? { status: 0, stdout: 'service = ...', stderr: '' }
+          ? { status: 0, stdout: state.printArgs || 'service = ...', stderr: '' }
           : { status: 3, stdout: '', stderr: notFound };
       }
       if (a[0] === 'bootstrap') {
@@ -173,6 +175,7 @@ describe('macOS watchdog plist rendering', () => {
     state.bootedOut = false;
     state.staleReload = false;
     state.staleUnknownConsumed = false;
+    state.printArgs = '';
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -264,6 +267,7 @@ describe('macOS autostart enable/disable/status', () => {
     state.bootedOut = false;
     state.staleReload = false;
     state.staleUnknownConsumed = false;
+    state.printArgs = '';
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -574,6 +578,7 @@ describe('macOS autostart refresh / upgrade', () => {
     state.bootedOut = false;
     state.staleReload = false;
     state.staleUnknownConsumed = false;
+    state.printArgs = '';
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -698,6 +703,35 @@ describe('macOS autostart refresh / upgrade', () => {
     state.calls.length = 0;
 
     expect(refreshAutostart(opts())).toBe(false);
+    expect(launchCalls((c) => c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
+  });
+
+  it('skips the destructive reload when the live watchdog arguments already match', () => {
+    // An unchanged, healthy registration must not be bootout'd, otherwise a
+    // transient bootstrap failure can open a protection gap. First render the
+    // plist to disk, then make launchd report matching arguments.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    refreshAutostart(opts());
+    state.calls.length = 0;
+    state.printArgs = '\t0 = /opt/botmux\n\t1 = __watchdog\n';
+
+    expect(refreshAutostart(opts())).toBe(false);
+    expect(launchCalls((c) => c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(0);
+  });
+
+  it('reloads when the live watchdog arguments are stale', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.printArgs = '\t0 = /opt/old-botmux\n\t1 = __watchdog\n';
+    state.calls.length = 0;
+
+    refreshAutostart(opts());
     expect(launchCalls((c) => c.args[0] === 'bootout'
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
   });

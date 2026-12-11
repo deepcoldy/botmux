@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -300,6 +300,21 @@ describe('Dashboard autostart toggle — the same __dirname bug, second call sit
     await controller.setEnabled(false);
 
     expect(readFileSync(argvLog, 'utf-8').trim().split('\n')).toEqual(['autostart', 'disable']);
+  });
+
+  it('runs `enable` even when inspect already reports enabled (repairs a partial install)', async () => {
+    // A watchdog-only plist makes the OR-based inspect report enabled=true even
+    // though the daemon plist is missing. Explicit Enable must still reconcile
+    // both agents instead of no-op'ing on the equal state.
+    const run = vi.fn(async () => {});
+    const controller = createDashboardAutostartController({
+      opts: opts({ execPath: '/opt/botmux/bin/botmux' }),
+      inspect: async () => ({ supported: true, enabled: true }),
+      run,
+    });
+
+    await controller.setEnabled(true);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   it('Node: still invokes `node <pkgRoot>/dist/cli.js autostart enable`', async () => {

@@ -107,7 +107,12 @@ export function createDashboardAutostartController(input: {
             '当前平台不支持开机自启',
           );
         }
-        if (before.enabled === enabled) return before;
+        // Disabling when already off is a safe no-op. Enabling must ALWAYS run
+        // the CLI even when inspect reports enabled: a partial install (e.g. a
+        // watchdog-only plist left by a failed disable) makes the OR-based
+        // inspect report enabled=true, and the CLI `enable` reconciles both the
+        // daemon and watchdog plists, rebuilding a missing primary item.
+        if (before.enabled === enabled && !enabled) return before;
 
         await run(enabled);
         const after = await inspect();

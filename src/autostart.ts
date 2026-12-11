@@ -828,6 +828,41 @@ function launchctlPrintState(r: LaunchctlCall): LabelState {
   return 'unknown';
 }
 
+// Best-effort extraction of the ordered `arguments = { 0 = ..., 1 = ... }`
+// vector from `launchctl print`. Returns undefined when the output does not
+// expose a complete numbered vector (callers then treat the registration as
+// unconfirmed and reconcile conservatively).
+function launchctlRegisteredArgs(r: LaunchctlCall): string[] | undefined {
+  if (r.status !== 0) return undefined;
+  const numbered = new Map<number, string>();
+  const re = /^\s*(\d+)\s*=\s*(.*?)\s*$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(r.output)) !== null) {
+    numbered.set(Number(m[1]), m[2]);
+  }
+  if (numbered.size === 0) return undefined;
+  const max = Math.max(...numbered.keys());
+  const args: string[] = [];
+  for (let i = 0; i <= max; i += 1) {
+    const v = numbered.get(i);
+    if (v === undefined) return undefined;
+    args.push(v);
+  }
+  return args;
+}
+
+// Compare the live registration's program arguments with what the plist should
+// contain. `true` = healthy and identical (no destructive reload needed);
+// `false` = loaded but stale; `undefined` = cannot determine (reconcile).
+function macWatchdogRegistrationMatches(opts: AutostartOpts): boolean | undefined {
+  const r = launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]);
+  if (r.status !== 0) return undefined;
+  const live = launchctlRegisteredArgs(r);
+  if (!live) return undefined;
+  const desired = [...launchProgram(opts), '__watchdog'];
+  return live.length === desired.length && live.every((v, i) => v === desired[i]);
+}
+
 type MacReloadResult = 'reloaded' | 'failed' | 'not-loaded';
 
 // Strict verified reload for an agent confirmed loaded before the call. The
@@ -1623,15 +1658,17 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
         writeFileSync(watchdogPath, nextWatchdog);
         changed = true;
       }
-      // Reconcile a loaded watchdog on every refresh (start/restart only). This
-      // guarantees a previous unverified/failed reload is retried even once the
-      // rendered content is identical — a content-gated reload would otherwise
-      // leave the stale registration permanently. The watchdog is RunAtLoad=
-      // false, so bootout/bootstrap never starts the fleet; a stop marker
-      // still makes each tick no-op.
+      // Reconcile a loaded watchdog. A destructive bootout/bootstrap must not
+      // run when the registration already matches the desired plist (a transient
+      // bootstrap failure could otherwise create a protection gap). Reload when
+      // the file changed, or the live arguments are stale / unconfirmable — the
+      // latter also retries a previous failed reload once content is identical.
       const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
       if (wdState === 'loaded') {
-        if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
+        const matches = contentChanged ? false : macWatchdogRegistrationMatches(opts);
+        if (matches === true) {
+          // Healthy and identical: leave the live agent untouched.
+        } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
           console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
         }
       } else if (wdState === 'absent' && existsSync(watchdogPath)) {
