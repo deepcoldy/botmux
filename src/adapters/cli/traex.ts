@@ -16,7 +16,7 @@ import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallati
 import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   resolveTraexResumeSessionId,
-  traexHistoryMatchDelta,
+  createTraexHistoryDeltaCursor,
   traexHistorySize,
   findTraexRolloutSetByPid,
   traexHistorySidIsOwned,
@@ -564,9 +564,16 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       //     any-text hit end the loop early (a sibling's identical line can land
       //     on poll N while our owned line appears on poll N+k — returning
       //     no-SID on the first foreign sighting would permanently drop our id).
+      // One incremental cursor per writeInput: the in-band loop and the
+      // worker's deferred 20s receipt recheck all share it, so each poll reads
+      // only newly appended bytes and the owned/any-text closures firing on the
+      // same tick do not re-read the delta twice (#3583). Previously observed
+      // same-text lines keep being re-probed for late pane ownership inside
+      // the cursor, preserving the poll N+k lazy-fd semantics below.
+      const historyCursor = createTraexHistoryDeltaCursor(historyPath, baseByte);
       const ownedMatch = (owned: Set<string> | undefined) =>
-        traexHistoryMatchDelta(historyPath, baseByte, content, (sid) => traexHistorySidIsOwned(sid ?? '', owned));
-      const anyMatch = () => traexHistoryMatchDelta(historyPath, baseByte, content);
+        historyCursor.match(content, (sid) => traexHistorySidIsOwned(sid ?? '', owned));
+      const anyMatch = () => historyCursor.match(content);
 
       // Every Enter first asks whether the input surface is still the
       // composer: TRAE's question page can pop up in between (an agent asking

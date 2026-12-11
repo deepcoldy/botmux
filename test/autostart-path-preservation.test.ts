@@ -198,6 +198,17 @@ describe('boot hook PATH parsing', () => {
     expect(plistPathFromContent(plist)).toBe('/a:/b');
     expect(plistPathFromContent('<dict></dict>')).toBeUndefined();
   });
+
+  it('decodes XML entities exactly once when reading a persisted PATH', () => {
+    // escapeXml encodes & < > as &amp; &lt; &gt;; reading must recover the
+    // literal PATH so a render→read→re-render cycle does not double-encode.
+    const plist = '<key>PATH</key><string>/tmp/R&amp;D&lt;tools&gt;/bin:/usr/bin</string>';
+    expect(plistPathFromContent(plist)).toBe('/tmp/R&D<tools>/bin:/usr/bin');
+    // A value that was already double-encoded by an older buggy render must only
+    // be unwound one level per read (the XML parser's own semantics).
+    const double = '<key>PATH</key><string>/tmp/R&amp;amp;D</string>';
+    expect(plistPathFromContent(double)).toBe('/tmp/R&amp;D');
+  });
 });
 
 describe('login shell PATH', () => {

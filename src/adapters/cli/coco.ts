@@ -8,7 +8,7 @@ import { detectModelsViaExec, parseDebugModelsJson } from './model-catalog-json.
 import { cocoCacheRoot } from '../../services/coco-paths.js';
 import { cocoEventsPathForSession, cocoResumeSessionId, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
 import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath } from '../../services/traex-paths.js';
-import { traexHistoryMatchDelta } from '../../services/traex-transcript.js';
+import { createTraexHistoryDeltaCursor } from '../../services/traex-transcript.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { installCocoAskPlugin } from '../coco-ask-plugin.js';
 import { traeMigrationDoneMarkers } from './traex.js';
@@ -241,15 +241,19 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       // whichever records it. The legacy ~/.cache/coco/history.jsonl uses
       // mode+content PREFIX matching (historyDeltaContains); the new
       // $TRAE_HOME/cli/history.jsonl uses Codex-shaped {session_id,ts,text}
-      // EXACT matching (traexHistoryMatchDelta, shared with the traex adapter).
-      // Paths are resolved per submit so a TRAE_HOME set after process start
-      // is honored. Retry Enter up to 3 times, then return
+      // EXACT matching (createTraexHistoryDeltaCursor, shared with the traex
+      // adapter). Paths are resolved per submit so a TRAE_HOME set after
+      // process start is honored. Retry Enter up to 3 times, then return
       // {submitted:false, recheck} for the worker's deferred recheck + Lark
       // warning path.
       const legacyHistoryPath = join(cocoCacheRoot(), 'history.jsonl');
       const traeHistory = traeHistoryPath();
       const baseByteLegacy = currentFileSize(legacyHistoryPath);
       const baseByteTrae = currentFileSize(traeHistory);
+      // One incremental cursor for the in-band loop and the worker's deferred
+      // 20s rechecks: each poll reads only newly appended bytes instead of
+      // rescanning the whole post-baseByte delta (#3583).
+      const traeHistoryCursor = createTraexHistoryDeltaCursor(traeHistory, baseByteTrae);
 
       // Submit confirmation is ownership-INDEPENDENT: any full-content match
       // in either global submit log proves the Enter committed (mirrors the
@@ -257,7 +261,7 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       // pid must never suppress the confirmation).
       const submitConfirmed = (): boolean =>
         historyDeltaContains(legacyHistoryPath, baseByteLegacy, content)
-        || traexHistoryMatchDelta(traeHistory, baseByteTrae, content).found;
+        || traeHistoryCursor.match(content).found;
 
       try {
         if (pty.pasteText) {

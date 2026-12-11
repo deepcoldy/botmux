@@ -30,7 +30,7 @@
  * Run: pnpm vitest run test/ready-gate.test.ts
  */
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { ReadyGate, shouldArmReadyGate } from '../src/utils/ready-gate.js';
+import { ReadyGate, lateStartupSessionStartFollowsFallbackWrite, shouldArmReadyGate } from '../src/utils/ready-gate.js';
 import { resolveReadySignalTimeoutMs, shouldReleaseFirstPromptTimeout } from '../src/utils/input-gate.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
 
@@ -79,6 +79,31 @@ describe('shouldArmReadyGate', () => {
     // hook is ALSO in ~/.claude/settings.json (hookInstall.sessionStartCommand),
     // which aiden's real Claude still reads → the signal fires → keep the gate.
     expect(shouldArmReadyGate(base)).toBe(true);
+  });
+});
+
+describe('late startup SessionStart replay boundary', () => {
+  const fallbackWriteThenStartup = {
+    timeoutFallbackReleased: true,
+    source: 'startup',
+    managedWrites: 1,
+  };
+
+  it('accepts only timeout fallback → managed write → startup SessionStart', () => {
+    expect(lateStartupSessionStartFollowsFallbackWrite(fallbackWriteThenStartup)).toBe(true);
+  });
+
+  it.each([
+    { name: 'a normal signal before the fallback', change: { timeoutFallbackReleased: false } },
+    { name: 'a signal before the first write', change: { managedWrites: 0 } },
+    { name: 'resume', change: { source: 'resume' } },
+    { name: 'clear', change: { source: 'clear' } },
+    { name: 'compact', change: { source: 'compact' } },
+  ])('rejects $name', ({ change }) => {
+    expect(lateStartupSessionStartFollowsFallbackWrite({
+      ...fallbackWriteThenStartup,
+      ...change,
+    })).toBe(false);
   });
 });
 

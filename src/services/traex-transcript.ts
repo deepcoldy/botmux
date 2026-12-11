@@ -45,6 +45,7 @@ import {
   readdirSync,
   statSync,
   type Dirent,
+  type Stats,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.js';
@@ -1531,11 +1532,42 @@ function readTraexHistorySid(parsed: unknown): string | undefined {
     : undefined;
 }
 
+/** Parse one complete history.jsonl line and test its `text` against the
+ *  expected submit text (newline normalization / TRAE skill-link expansion
+ *  live in traexHistoryInputMatches). Returns the record's session id when it
+ *  is a same-text line, null otherwise (invalid JSON / non-text record /
+ *  different text). */
+function traexHistoryLineMatch(
+  line: string,
+  expectedText: string,
+): { cliSessionId?: string } | null {
+  if (line.length === 0) return null;
+  let parsed: any;
+  try { parsed = JSON.parse(line); } catch { return null; }
+  if (typeof parsed?.text !== 'string') return null;
+  if (!traexHistoryInputMatches(parsed.text, expectedText)) return null;
+  return { cliSessionId: readTraexHistorySid(parsed) };
+}
+
+function applySidFilter(
+  cliSessionId: string | undefined,
+  acceptSid?: TraexHistorySidFilter,
+): boolean {
+  // Skip a same-text line owned by a DIFFERENT pane (shared-TRAE_HOME
+  // collision). Keep scanning — the owned line may be later in this delta
+  // or arrive on a later poll.
+  return !acceptSid || acceptSid(cliSessionId);
+}
+
 /** Scan the byte delta appended to history.jsonl since `fromByte` for a line
  *  whose decoded `text` matches `expectedText` after newline normalization
  *  or TRAE's native skill-link expansion. Skill arguments still match in full.
  *  Never parses a non-newline-terminated tail, so a half-written line can't
- *  manufacture a false match — a later poll sees the completed entry. */
+ *  manufacture a false match — a later poll sees the completed entry.
+ *
+ *  Stateless: every call re-reads and re-parses the whole [fromByte, size)
+ *  delta. Polled callers should use {@link createTraexHistoryDeltaCursor} so
+ *  a long quarantine does not rescan an ever-growing delta every interval. */
 export function traexHistoryMatchDelta(
   path: string,
   fromByte: number,
@@ -1548,25 +1580,278 @@ export function traexHistoryMatchDelta(
   if (size <= fromByte) return { found: false };
   const len = size - fromByte;
   const buf = Buffer.alloc(len);
-  const fd = openSync(path, 'r');
-  try { readSync(fd, buf, 0, len, fromByte); } finally { closeSync(fd); }
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    readSync(fd, buf, 0, len, fromByte);
+  } catch {
+    return { found: false };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
   const delta = buf.toString('utf8');
   // Drop a trailing partial line (no newline yet) — it may still be mid-write.
   const lines = delta.endsWith('\n') ? delta.split('\n') : delta.split('\n').slice(0, -1);
   for (const line of lines) {
-    if (line.length === 0) continue;
-    let parsed: any;
-    try { parsed = JSON.parse(line); } catch { continue; }
-    if (typeof parsed?.text !== 'string') continue;
-    if (!traexHistoryInputMatches(parsed.text, expectedText)) continue;
-    const cliSessionId = readTraexHistorySid(parsed);
-    // Skip a same-text line owned by a DIFFERENT pane (shared-TRAE_HOME
-    // collision). Keep scanning — the owned line may be later in this delta
-    // or arrive on a later poll.
-    if (acceptSid && !acceptSid(cliSessionId)) continue;
-    return { found: true, cliSessionId };
+    const hit = traexHistoryLineMatch(line, expectedText);
+    if (!hit || !applySidFilter(hit.cliSessionId, acceptSid)) continue;
+    return { found: true, cliSessionId: hit.cliSessionId };
   }
   return { found: false };
+}
+
+/** Stateful, per-submit counterpart of {@link traexHistoryMatchDelta} for
+ *  polled receipt observers (the worker polls a deferred recheck every
+ *  SUBMIT_DEFERRED_RECHECK_MS, and two closures — owned / any-text — fire on
+ *  the same tick). One cursor is created per paste at its baseByte and:
+ *
+ *  - reads only bytes appended since the previous call and carries an
+ *    incomplete trailing line across polls (UTF-8 safe: raw bytes are kept
+ *    until the newline lands, so a multibyte character straddling two writes
+ *    is decoded whole), turning O(total-delta-bytes × polls) rescans into
+ *    O(total-delta-bytes) over the whole quarantine;
+ *  - remembers session ids of complete same-text lines already seen and
+ *    re-runs the ownership filter over them on every call, so a lazily-opened
+ *    owned rollout fd that appears AFTER its history line (#3444 lazy
+ *    ownership) is still accepted later without rescanning old bytes;
+ *  - on shrink (same-inode truncation) or an atomic replacement (dev/ino
+ *    change, e.g. rename-based rotation — which a size check alone misses when
+ *    the new file is already as large as `pos`), restarts the read at the
+ *    paste-time `baseByte` floor rather than 0. Bytes at or below that floor
+ *    predate this submit and must never be confirmed as its receipt; the
+ *    observed candidates are retained since a line already seen stays valid
+ *    submit evidence and ownership must keep being re-probed;
+ *  - dev/ino/size cannot by themselves prove a same-inode truncate-and-regrow
+ *    (copytruncate) or an unlink/recreate that reuses an inode and returns to
+ *    the same size before the next poll. The cursor therefore keeps bounded
+ *    head/tail content anchors of the consumed prefix and re-checks them each
+ *    poll; a mismatch forces the same baseFloor re-base, so a rewrite-inserted
+ *    receipt in `[baseFloor, pos)` is not permanently skipped;
+ *  - bounds the candidate cache to 64 distinct session ids; if a distinct id
+ *    has to be dropped, ownership queries fall back to the authoritative
+ *    stateless baseline scan so a late-owned dropped line is still found.
+ *
+ *  One cursor must serve exactly one `expectedText` (one writeInput); the
+ *  stateless helper remains available for one-off scans. */
+export interface TraexHistoryDeltaCursor {
+  /** Scan newly appended bytes for the submit text; `acceptSid` is re-evaluated
+   *  live, including against same-text lines observed on earlier polls. */
+  match(expectedText: string, acceptSid?: TraexHistorySidFilter): TraexHistoryMatch;
+  /** Bytes pulled into the matching/parse path since creation (the incremental
+   *  data-read bound; bounded head/tail anchor verification reads are a fixed
+   *  per-poll constant and are excluded). Tests/benchmarks assert the bound. */
+  bytesRead(): number;
+}
+
+// Same-text lines are exact duplicates of one submitted message; only a handful
+// of sibling panes can produce them under one shared TRAE_HOME. The bound only
+// guards pathological repetition. A dropped candidate is made safe for the
+// ownership query by falling back to the authoritative full baseline scan
+// (see `overflowed`), so the bound can never lose a late-owned receipt.
+const TRAEX_HISTORY_CURSOR_MAX_CANDIDATES = 64;
+// Bounded content anchors of the consumed prefix. dev/ino/size alone cannot prove
+// a same-inode truncate-and-regrow (copytruncate) or unlink/recreate that
+// reuses an inode and returns to the same size before the next poll. Verifying
+// these two windows each poll is O(ANCHOR_BYTES) and detects a rewrite of the
+// head/tail of the read window, after which the cursor re-bases to baseFloor.
+const TRAEX_HISTORY_CURSOR_ANCHOR_BYTES = 8192;
+
+export function createTraexHistoryDeltaCursor(
+  path: string,
+  fromByte: number,
+): TraexHistoryDeltaCursor {
+  // The paste-time boundary: bytes at or below it predate this submit and must
+  // never be treated as its receipt, even after the file is truncated or
+  // replaced. The incremental position starts there and only moves forward on
+  // the same file lineage.
+  const baseFloor = Number.isFinite(fromByte) && fromByte > 0 ? fromByte : 0;
+  let pos = baseFloor;
+  let pending = Buffer.alloc(0);
+  // Identity of the file `pos` refers to. Atomic rename/replace (logrotate)
+  // changes dev/ino even when the new size equals or exceeds `pos`; a bare
+  // size comparison cannot see that case.
+  let identity: { dev: number; ino: number } | undefined;
+  // Content anchors over the consumed prefix, used to detect a same-inode
+  // rewrite that metadata (ino/size/ctime) cannot distinguish from an append.
+  let tailAnchor = Buffer.alloc(0);
+  let headAnchor: Buffer | undefined;
+  // Session ids of complete same-text lines seen so far, in arrival order,
+  // deduped (undefined at most once). Earliest-first preserves the stateless
+  // scan's "earliest passing line wins" ordering.
+  const candidateSids: (string | undefined)[] = [];
+  const seenSids = new Set<string>();
+  let overflowed = false;
+  let totalBytesRead = 0;
+
+  const readRange = (offset: number, length: number): Buffer | undefined => {
+    if (length <= 0) return Buffer.alloc(0);
+    const out = Buffer.alloc(length);
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, 'r');
+      const n = readSync(fd, out, 0, length, offset);
+      return n === length ? out : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  };
+
+  // True when the bytes at the recorded frontier still match what was read.
+  // A mismatch means the file was rewritten/recreated underneath us, so the
+  // monotonic `pos` no longer indexes a stable append-only generation.
+  const anchorsIntact = (): boolean => {
+    if (tailAnchor.length > 0) {
+      const start = pos - tailAnchor.length;
+      const current = readRange(start, tailAnchor.length);
+      if (!current || !current.equals(tailAnchor)) return false;
+    }
+    if (headAnchor && headAnchor.length > 0) {
+      const currentHead = readRange(baseFloor, headAnchor.length);
+      if (!currentHead || !currentHead.equals(headAnchor)) return false;
+    }
+    return true;
+  };
+
+  const rememberCandidate = (cliSessionId: string | undefined): void => {
+    const key = cliSessionId ?? '';
+    if (seenSids.has(key)) return;
+    if (candidateSids.length >= TRAEX_HISTORY_CURSOR_MAX_CANDIDATES) {
+      // A distinct sid had to be dropped. Ownership re-probing from the cache
+      // alone could then miss it after a late fd appears; the owned query
+      // falls back to a full baseline scan while this stays true.
+      overflowed = true;
+      return;
+    }
+    seenSids.add(key);
+    candidateSids.push(cliSessionId);
+  };
+
+  const resolveCandidates = (
+    acceptSid: TraexHistorySidFilter | undefined,
+  ): TraexHistoryMatch | undefined => {
+    if (candidateSids.length === 0) return undefined;
+    for (const cliSessionId of candidateSids) {
+      if (!applySidFilter(cliSessionId, acceptSid)) continue;
+      return cliSessionId === undefined
+        ? { found: true }
+        : { found: true, cliSessionId };
+    }
+    return undefined;
+  };
+
+  const match = (
+    expectedText: string,
+    acceptSid?: TraexHistorySidFilter,
+  ): TraexHistoryMatch => {
+    // Re-probe previously observed same-text lines first: the owned rollout fd
+    // may appear only now even though its history line landed polls ago.
+    const prior = resolveCandidates(acceptSid);
+    if (prior) return prior;
+
+    // The candidate cache overflowed and no retained candidate passes: an
+    // ownership query must consult every sid, so run the authoritative
+    // stateless scan over the baseline window. This only happens in the
+    // pathological >64-distinct-sibling case; the common path stays incremental.
+    if (overflowed && acceptSid) {
+      return traexHistoryMatchDelta(path, baseFloor, expectedText, acceptSid);
+    }
+
+    let st: Stats;
+    try { st = statSync(path); } catch { return { found: false }; }
+
+    const nextIdentity = { dev: st.dev, ino: st.ino };
+    const identityChanged = identity !== undefined
+      && (identity.dev !== nextIdentity.dev || identity.ino !== nextIdentity.ino);
+    // Content anchors catch the cases inode/size miss: same-inode
+    // truncate-and-regrow to the same size, or unlink/recreate whose inode is
+    // reused. Verify before trusting `pos`; a broken anchor forces a re-base.
+    const anchorBroken = identity !== undefined && !anchorsIntact();
+    if (identity === undefined) {
+      identity = nextIdentity;
+    } else if (identityChanged || st.size < pos || anchorBroken) {
+      // The path now points at a different inode (atomic rename/replace), the
+      // same inode was truncated, or the read window's content was rewritten.
+      // Restart the read at the paste-time boundary rather than 0: rescanning
+      // below `baseFloor` would confirm a same-text line from an EARLIER turn
+      // as this submit's receipt. Observed candidates are retained (a line
+      // already seen stays valid evidence); the fresh scan may add the
+      // rewrite-inserted receipt.
+      identity = nextIdentity;
+      pos = baseFloor;
+      pending = Buffer.alloc(0);
+      tailAnchor = Buffer.alloc(0);
+      headAnchor = undefined;
+    }
+    if (st.size <= pos) return { found: false };
+
+    const len = st.size - pos;
+    const buf = Buffer.alloc(len);
+    let bytes = 0;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, 'r');
+      bytes = readSync(fd, buf, 0, len, pos);
+    } catch {
+      return { found: false };
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    if (bytes <= 0) return { found: false };
+    totalBytesRead += bytes;
+    const raw = buf.subarray(0, bytes);
+    pos += bytes;
+
+    // Roll the bounded tail anchor and capture the head window once, so the
+    // next poll can prove the consumed prefix was not rewritten.
+    tailAnchor = tailAnchor.length > 0
+      ? Buffer.concat([tailAnchor, raw])
+      : Buffer.from(raw);
+    if (tailAnchor.length > TRAEX_HISTORY_CURSOR_ANCHOR_BYTES) {
+      tailAnchor = tailAnchor.subarray(
+        tailAnchor.length - TRAEX_HISTORY_CURSOR_ANCHOR_BYTES,
+      );
+    }
+    if (headAnchor === undefined) {
+      headAnchor = Buffer.from(raw.subarray(
+        0, Math.min(TRAEX_HISTORY_CURSOR_ANCHOR_BYTES, raw.length),
+      ));
+    }
+
+    const chunk = pending.length > 0
+      ? Buffer.concat([pending, raw])
+      : raw;
+    const lastNewline = chunk.lastIndexOf(0x0a);
+    let complete: Buffer;
+    if (lastNewline < 0) {
+      // No complete line yet; carry the raw (possibly partial-UTF8) tail.
+      pending = chunk;
+      complete = Buffer.alloc(0);
+    } else {
+      pending = chunk.subarray(lastNewline + 1);
+      complete = chunk.subarray(0, lastNewline);
+    }
+    if (complete.length > 0) {
+      const lines = complete.toString('utf8').split('\n');
+      for (const line of lines) {
+        const hit = traexHistoryLineMatch(line, expectedText);
+        if (!hit) continue;
+        rememberCandidate(hit.cliSessionId);
+        if (applySidFilter(hit.cliSessionId, acceptSid)) {
+          return hit.cliSessionId === undefined
+            ? { found: true }
+            : { found: true, cliSessionId: hit.cliSessionId };
+        }
+      }
+    }
+    return resolveCandidates(acceptSid) ?? { found: false };
+  };
+
+  return {
+    match,
+    bytesRead: () => totalBytesRead,
+  };
 }
 
 /** Current byte size of history.jsonl (0 when absent), captured before a paste

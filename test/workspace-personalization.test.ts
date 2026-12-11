@@ -457,9 +457,9 @@ describe('workspace personalization', () => {
     expect(search('no such capability')).toEqual([]);
   });
 
-  it('maps each of the 26 built-ins exactly once and translates each descriptor in both locales', () => {
+  it('maps every built-in exactly once and translates each descriptor in both locales', () => {
     const ids = [...CORE_NAV_IDS, ...CAPABILITY_CATALOG.map(cap => cap.id)];
-    expect(CAPABILITY_CATALOG).toHaveLength(21);
+    expect(new Set(ids).size).toBe(ids.length);
     expect([...ids].sort()).toEqual(NAV_ITEMS.map(item => item.id).sort());
     expect(NAV_GROUPS.flatMap(group => group.items).sort()).toEqual([...ids].sort());
     for (const cap of CAPABILITY_CATALOG) {

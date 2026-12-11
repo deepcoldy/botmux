@@ -299,6 +299,30 @@ describe.sequential('TRAE adapter submit verification (history.jsonl)', () => {
     expect(late).toEqual({ submitted: true });
   });
 
+  it('P2-1: deferred recheck does not confirm a pre-baseByte same-text line after truncation', async () => {
+    // The identical text was submitted in an EARLIER turn and already sits in
+    // history.jsonl before this write's baseByte, followed by noise.
+    const prompt = 'identical prompt from an earlier turn';
+    mkdirSync(join(traeHome, 'cli'), { recursive: true });
+    writeFileSync(
+      historyPath,
+      historyLine(SID_1, prompt) + historyLine(SID_2, `noise ${'x'.repeat(120)}`),
+    );
+    const adapter = createTraexAdapter('/bin/traex');
+    const pty = ptyThatNeverCommits();
+
+    const result = await adapter.writeInput(pty, prompt);
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof (result as any).recheck).toBe('function');
+
+    // This submit's Enter never wrote a receipt; truncation leaves only the
+    // pre-baseByte same-text prefix. The recheck must stay unconfirmed rather
+    // than falsely settling the quarantine / suppressing the warning.
+    writeFileSync(historyPath, historyLine(SID_1, prompt));
+    const late = await (result as any).recheck();
+    expect(late).toBe(false);
+  });
+
   it.each(['launcher', 'missing'] as const)('late recheck follows a %s ownership PID rewired after the write', async initial => {
     const ownedPid = await spawnRolloutHolder(SID_1);
     const launcher = initial === 'launcher' ? spawn('sleep', ['60'], { stdio: 'ignore' }) : undefined;
