@@ -87,6 +87,66 @@ describe('chat mode cache provenance', () => {
     await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('topic');
   });
 
+  it('recognizes a bare system code in the message with no .code and reuses strict topic', async () => {
+    // Review P2: a wrapped layer can drop `.code` and keep only `read ECONNRESET`.
+    const staleTopicChat = 'oc_mode_cache_message_code_token';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, staleTopicChat);
+
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(new Error('read ECONNRESET'));
+
+    await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('topic');
+  });
+
+  it('matches the structured .code branch even when the message carries no network wording', async () => {
+    // Independently pins the code path (the combined code+message cases do not).
+    const staleTopicChat = 'oc_mode_cache_code_only';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, staleTopicChat);
+
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(Object.assign(new Error('read failed'), { code: 'ECONNRESET' }));
+
+    await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('topic');
+  });
+
+  it('matches a wrapped cause.code and the timeout error name', async () => {
+    const causeChat = 'oc_mode_cache_cause_code';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, causeChat);
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(Object.assign(new Error('wrapped'), { cause: { code: 'ETIMEDOUT' } }));
+    await expect(getChatMode(APP, causeChat)).resolves.toBe('topic');
+
+    const nameChat = 'oc_mode_cache_timeout_name';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, nameChat);
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(Object.assign(new Error('deadline'), { name: 'LarkCallTimeoutError' }));
+    await expect(getChatMode(APP, nameChat)).resolves.toBe('topic');
+  });
+
+  it('coalesces concurrent call sites for one event into a single chat.get, then retries next event', async () => {
+    // Review P2: warmer + ordering refresh + routing share one in-flight lookup.
+    const chat = 'oc_mode_cache_single_flight';
+    mockLarkGet.mockRejectedValue(new Error('timeout of 15000ms exceeded'));
+
+    async function oneEvent() {
+      await Promise.all([
+        getChatModeStrict(APP, chat).catch(() => 'unknown' as const),
+        getChatMode(APP, chat).catch(() => 'group' as const),
+        getChatMode(APP, chat),
+      ]);
+    }
+
+    await oneEvent();
+    expect(mockLarkGet).toHaveBeenCalledTimes(1);
+    await oneEvent();
+    // The failure is not cached: the next event re-confirms.
+    expect(mockLarkGet).toHaveBeenCalledTimes(2);
+  });
+
   it('re-confirms a converted topology on recovery instead of keeping the stale mode', async () => {
     const staleTopicChat = 'oc_mode_cache_recovery';
     mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });

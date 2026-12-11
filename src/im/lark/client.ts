@@ -1427,24 +1427,40 @@ type ChatModeResolveResult =
   | { mode: ChatMode }
   | { mode: 'unknown'; failure: 'api' | 'unrecognized' | 'transport' | 'unexpected' };
 
+// System/network error codes that mean the request never reached a definitive
+// answer. Used both for the structured `.code` (and wrapped `cause.code`) and
+// for codes embedded in a plain Error message (some layers drop `.code` and keep
+// only e.g. `read ECONNRESET` in the message text).
+const CHAT_MODE_TRANSPORT_CODES = new Set([
+  'ECONNABORTED',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EPIPE',
+  'ENOTFOUND',
+  'ERR_NETWORK',
+]);
+const CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE = new RegExp(
+  `\\b(?:${[...CHAT_MODE_TRANSPORT_CODES].join('|')}|UND_ERR_[A-Z0-9_]+)\\b`,
+  'i',
+);
+
 function isTransientChatModeTransportError(error: unknown): boolean {
-  const err = error as { code?: unknown; message?: unknown } | null | undefined;
-  if ((err as { name?: unknown } | null | undefined)?.name === 'LarkCallTimeoutError') return true;
-  const code = typeof err?.code === 'string' ? err.code.toUpperCase() : '';
-  if (
-    code === 'ECONNABORTED'
-    || code === 'ECONNRESET'
-    || code === 'ECONNREFUSED'
-    || code === 'ETIMEDOUT'
-    || code === 'EAI_AGAIN'
-    || code === 'ENETUNREACH'
-    || code === 'EHOSTUNREACH'
-    || code === 'EPIPE'
-  ) {
-    return true;
-  }
-  const message = String(err?.message ?? '').toLowerCase();
-  return /timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|fetch failed/.test(message);
+  const err = error as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    cause?: { code?: unknown } | null;
+  } | null | undefined;
+  if (err?.name === 'LarkCallTimeoutError') return true;
+  const code = [err?.code, err?.cause?.code].find((c): c is string => typeof c === 'string');
+  if (code && CHAT_MODE_TRANSPORT_CODES.has(code.toUpperCase())) return true;
+  const message = String(err?.message ?? '');
+  if (CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE.test(message)) return true;
+  return /timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|fetch failed/.test(message.toLowerCase());
 }
 
 /** `strict` records provenance: true only when the mode came from a successful
@@ -1456,7 +1472,18 @@ const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number;
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode
 
 /**
- * Hit chat.get directly and classify the outcome. Returns `'unknown'` with a
+ * In-flight strict lookups keyed by (appId, chatId). Several stages of one
+ * inbound event — the ordering warmer, the background ordering refresh and the
+ * real routing decision — all resolve the same chat concurrently. Coalescing
+ * them onto one request keeps a sustained outage from multiplying chat.get
+ * calls per message. The entry is dropped as soon as the lookup settles, so the
+ * next event still re-confirms instead of reusing a cached failure.
+ */
+const chatModeInFlight = new Map<string, Promise<ChatModeResolveResult>>();
+
+/**
+ * Hit chat.get directly and classify the outcome. Concurrent callers for the
+ * same (appId, chatId) share one in-flight lookup. Returns `'unknown'` with a
  * failure category (`api` / `unrecognized` / `transport` / `unexpected`) when
  * the chat type can't be confirmed — it does NOT guess `'group'`. Always
  * queries the API (no cache read), but populates the shared cache on success so
@@ -1464,7 +1491,18 @@ const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a
  * {@link getChatMode} distinguish a reusable transport failure from a definitive
  * API/parse rejection.
  */
-async function resolveChatModeStrict(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
+function resolveChatModeStrict(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
+  const key = `${larkAppId}::${chatId}`;
+  const existing = chatModeInFlight.get(key);
+  if (existing) return existing;
+  const pending = resolveChatModeStrictOnce(larkAppId, chatId).finally(() => {
+    if (chatModeInFlight.get(key) === pending) chatModeInFlight.delete(key);
+  });
+  chatModeInFlight.set(key, pending);
+  return pending;
+}
+
+async function resolveChatModeStrictOnce(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
