@@ -29776,32 +29776,39 @@ function setupWorkerHandlers(
    * folded or steered follow-up while another turn still holds capture, and
    * activate host-turn starting-card health when no live working frame has
    * proved the capture pipeline alive yet. Never clears `stalled` and never
-   * disarms a cold capture watchdog. */
+   * disarms a cold capture watchdog. Returns:
+   * - `'patched'`: visibly starting card was patched out of `starting`;
+   * - `'not_starting'`: acceptance recorded and card repaint is not suppressed,
+   *   but the card was already past `starting`;
+   * - `'suppressed'`: not applicable or card updates are suppressed (aux UI,
+   *   recovery card, or `stalled`). */
   const reconcileFoldedOrSteeredStartingCard = (
     turnId: string,
     dispatchAttempt: number | undefined,
     opts: { requireNotCapturing: boolean },
-  ): void => {
+  ): 'patched' | 'not_starting' | 'suppressed' => {
     const notCapturing = unifiedReplyTurnNotCapturing(ds, turnId);
-    if (opts.requireNotCapturing && !notCapturing) return;
+    if (opts.requireNotCapturing && !notCapturing) return 'suppressed';
     // Native acceptance is evidence for its explicit attempt. Advance only the
     // current turn (never a late predecessor) before testing terminal identity:
     // a strictly newer attempt is live retry evidence, while acceptance from the
     // just-terminalized attempt must not recreate the history cleared by close.
     if (turnId === ds.currentTurnId) noteTurnDispatchAttempt(ds, turnId, dispatchAttempt);
-    if (startingCardTurnTerminalCurrent(ds, turnId)) return;
+    if (startingCardTurnTerminalCurrent(ds, turnId)) return 'suppressed';
     noteStartingCardNativeAcceptance(ds, turnId, dispatchAttempt);
     if (managedAuxUiSuppressed(turnId, dispatchAttempt)
       || ds.suppressRecoveryCard
-      || startingCardHealthStalledStatus(ds, turnId)) return;
+      || startingCardHealthStalledStatus(ds, turnId)) return 'suppressed';
+    let patched = false;
     if (ds.currentTurnId === turnId
       && liveCardIsVisiblyStarting(ds)) {
-      reconcilePostedStartingCard(ds, turnId, -1, ds.usageLimit ? 'limited' : 'working');
+      patched = reconcilePostedStartingCard(ds, turnId, -1, ds.usageLimit ? 'limited' : 'working') !== undefined;
       syncUsageRefreshTimer(ds);
     }
     if (notCapturing && !workerHasProvenLiveWorking(ds)) {
       activateFoldedStartingCardHealth(ds, turnId, currentCaptureIdentity(ds, workerGeneration)?.turnId);
     }
+    return patched ? 'patched' : 'not_starting';
   };
   /** Shared owner notice + backup-bot handoff for screen and terminal quota
    * episodes. The caller supplies terminal ownership when no limited screen
@@ -32191,24 +32198,26 @@ function setupWorkerHandlers(
               .catch(() => { /* correction is best-effort */ });
           }
         }
-        reconcileFoldedOrSteeredStartingCard(msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true });
-        // The consumption fact refreshes the waiting projection (Dashboard /
-        // waiting-aware renders). Do NOT run the full streaming-card repaint
-        // here: it rebuilds the card with the host's lastScreenStatus (often
-        // still 'idle' before the host's first working frame) and schedules a
-        // status patch that overrides the 'working' reconcile above, regressing
-        // the folded/steered follow-up card to idle (post-terminal-status-settle
-        // guards). The reconcile patch and subsequent screen edges own card
-        // status; the waiting patch carries the queue-state change.
-        // The consumption fact refreshes the waiting projection (Dashboard /
-        // waiting-aware renders). Do NOT run the full streaming-card repaint
-        // here: it rebuilds the card with the host's lastScreenStatus (often
-        // still 'idle' before the host's first working frame) and schedules a
-        // status patch that overrides the 'working' reconcile above, regressing
-        // the folded/steered follow-up card to idle (post-terminal-status-settle
-        // guards). The reconcile patch and subsequent screen edges own card
-        // status; the waiting patch carries the queue-state change.
-        publishWaitingPatch(ds);
+        const prevWaiting = sessionWaiting(ds);
+        const reconcileOutcome = reconcileFoldedOrSteeredStartingCard(
+          msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true },
+        );
+        // Only trigger the full streaming-card repaint when native acceptance
+        // actually cleared a live `previous_turn` wait while the host is
+        // already `working` and the card was not already patched or suppressed
+        // (e.g. `stalled`). Otherwise stay on the Dashboard-only waiting patch:
+        // when the host's `lastScreenStatus` is still `'idle'` before its first
+        // working frame, a full repaint would rebuild the card with stale
+        // `'idle'` and regress the `'working'` reconcile above
+        // (post-terminal-status-settle guards).
+        if (reconcileOutcome === 'not_starting'
+          && prevWaiting?.reason === 'previous_turn'
+          && ds.lastScreenStatus === 'working'
+          && sessionWaiting(ds)?.reason !== 'previous_turn') {
+          publishWaitingStateChange(ds);
+        } else {
+          publishWaitingPatch(ds);
+        }
         try {
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {

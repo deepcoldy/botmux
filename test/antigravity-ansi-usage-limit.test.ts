@@ -226,4 +226,19 @@ describe('raw ANSI tmux quota classification', () => {
     expect(result.usageLimitRecovery).toBeUndefined();
     expect(result.status).toBe('limited');
   });
+
+  it('recognizes Third-party quota reached banners on footerless error composers', () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date('2026-12-07T10:00:00Z'));
+    const screen = '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20h34m35s.\nError ID: third-party-1' + composer;
+    const { classify } = classifier(() => screen);
+    const result = classify('', 'working');
+    expect(result.status).toBe('limited');
+    expect(result.usageLimit).toMatchObject({
+      limited: true,
+      kind: 'usage',
+      source: 'antigravity-error-composer',
+      nativeEpisodeKey: 'composer:third-party-1',
+      retryLabel: '20h34m35s',
+    });
+  });
 });
