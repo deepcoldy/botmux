@@ -586,13 +586,13 @@ describe('requestCredentialGrant against a real server (postJson transport)', ()
 });
 
 describe('optional actual Lark grant scope metadata',()=>{
- it.each([undefined,[],['docx:document:read','docx:document:read']])('retains authenticated actual metadata, absent remains unknown: %j',async grantedScopes=>{
+ it.each([{grantedScopes:undefined},{grantedScopes:[]},{grantedScopes:['docx:document:read','docx:document:read']}])('retains authenticated actual metadata, absent remains unknown: %j',async ({grantedScopes})=>{
   const {http}=fakeHttp([{status:200,json:{ok:true,tool:'lark-cli',unionId:'on_alice',expiresAt:future(),
    variables:{LARKSUITE_CLI_APP_ID:'cli_platform',LARKSUITE_CLI_USER_ACCESS_TOKEN:'u-at'},...(grantedScopes!==undefined?{grantedScopes}:{})}}]);
   const r=await requestCredentialGrant(REQ,{binding:BINDING,http});expect(r.ok).toBe(true);
   if(r.ok)expect(r.value.grantedScopes).toEqual(grantedScopes===undefined?undefined:[...new Set(grantedScopes)]);
  });
- it.each(['docs:write',[5],['bad scope']])('rejects malformed scope metadata rather than guessing: %j',async grantedScopes=>{
+ it.each([{grantedScopes:'docs:write'},{grantedScopes:[5]},{grantedScopes:['bad scope']}])('rejects malformed scope metadata rather than guessing: %j',async ({grantedScopes})=>{
   const {http}=fakeHttp([{status:200,json:{ok:true,tool:'lark-cli',unionId:'on_alice',expiresAt:future(),grantedScopes,
    variables:{LARKSUITE_CLI_APP_ID:'cli_platform',LARKSUITE_CLI_USER_ACCESS_TOKEN:'u-at'}}}]);
   expect(await requestCredentialGrant(REQ,{binding:BINDING,http})).toMatchObject({ok:false,reason:'invalid_response'});
