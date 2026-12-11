@@ -400,17 +400,29 @@ describe('mcode ACP wire client', () => {
   });
   it('aborts the human waiter and reaps the process on cancellation', async () => {
     const f = fixture(); const controller = new AbortController(); let inputSignal: AbortSignal | undefined;
+    const stdinWrites: string[] = [];
     const input = vi.fn().mockImplementation((_method, _params, signal) => {
       inputSignal = signal; return new Promise((_r, reject) => signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }));
     });
-    const run = runMinimaxAcp({ ...f.options, content: 'ask', onUserInput: input }, controller.signal);
+    const run = runMinimaxAcp({ ...f.options, content: 'ask', onUserInput: input,
+      onStdinWrite: chunk => stdinWrites.push(chunk) }, controller.signal);
     // Bun's promise matcher can wait synchronously; trigger cancellation
     // before invoking it so the test does not deadlock its own producer.
-    await waitFor(() => input.mock.calls.length === 1); controller.abort();
+    await waitFor(() => input.mock.calls.length === 1);
+    const writesBeforeAbort = stdinWrites.length;
+    controller.abort();
     await expect(run).rejects.toThrow('aborted');
     expect(inputSignal?.aborted).toBe(true);
     await stopped(f.calls()[0].pid);
-    expect(f.calls().some(c => c.message?.id === 'native-question' && c.message.result)).toBe(false);
+    const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+    expect(cancelWrites).toHaveLength(1);
+    expect(cancelWrites[0]!.trim().split('\n').map(line => JSON.parse(line))).toEqual([
+      { jsonrpc: '2.0', id: 'native-question', result: { action: 'cancel' } },
+      { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'session_fixture' } },
+    ]);
+    const loggedReplies = f.calls().filter(c => c.message?.id === 'native-question' && c.message.result);
+    expect(loggedReplies.length).toBeLessThanOrEqual(1);
+    expect(loggedReplies.every(c => c.message.result?.action === 'cancel')).toBe(true);
   });
   it('stops instead of replying empty when a human question fails', async () => {
     const f = fixture();

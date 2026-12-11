@@ -15,6 +15,8 @@ import {
   SettingsBody,
   SettingsNav,
   SettingsPage,
+  SessionTmpIdleMaxDaysRow,
+  SessionTmpRootRow,
   TimeZoneRow,
   UpdateBadge,
   UpdateCard,
@@ -226,6 +228,56 @@ describe('GroupNamePrefixRow & WorktreeRootRow', () => {
     const ro = mount(React.createElement(WorktreeRootRow, { value: '', disabled: true, onSave: vi.fn() }));
     expect(ro.root.findByType('input').props.disabled).toBe(true);
     expect(ro.root.findByProps({ className: 'page-primary-action' }).props.disabled).toBe(true);
+  });
+});
+
+describe('Session temporary directory settings', () => {
+  it('parses safe defaults and persisted values', () => {
+    expect(parseSettings({}).sessionTmpRoot).toBe('');
+    expect(parseSettings({}).sessionTmpIdleMaxDays).toBe(0);
+    expect(parseSettings({ sessionTmpRoot: '/data00/session-tmp', sessionTmpIdleMaxDays: 7 })).toMatchObject({
+      sessionTmpRoot: '/data00/session-tmp', sessionTmpIdleMaxDays: 7,
+    });
+    expect(parseSettings({ sessionTmpRoot: 42, sessionTmpIdleMaxDays: -1 })).toMatchObject({
+      sessionTmpRoot: '', sessionTmpIdleMaxDays: 0,
+    });
+  });
+
+  it('edits and clears the backing root while showing only the saved value', () => {
+    const onSave = vi.fn();
+    const r = mount(React.createElement(SessionTmpRootRow, { value: '', disabled: false, onSave }));
+    const input = () => r.root.findByProps({ 'data-input': 'sessionTmpRoot' });
+    const save = () => r.root.findByProps({ 'data-action': 'session-tmp-root-save' });
+    expect(save().props.disabled).toBe(true);
+    act(() => input().props.onChange({ currentTarget: { value: ' /data00/session-tmp ' } }));
+    act(() => save().props.onClick());
+    expect(onSave).toHaveBeenCalledWith('/data00/session-tmp');
+    act(() => r.update(React.createElement(SessionTmpRootRow, { value: '/data00/session-tmp', disabled: false, onSave })));
+    expect(r.root.findByProps({ 'data-session-tmp-root-hint': true }).children.join('')).toContain('/data00/session-tmp');
+    act(() => input().props.onChange({ currentTarget: { value: '' } }));
+    act(() => input().props.onKeyDown({ key: 'Enter', preventDefault: vi.fn() }));
+    expect(onSave).toHaveBeenLastCalledWith('');
+  });
+
+  it('accepts non-negative integer days, saves zero as off, and rejects invalid drafts', () => {
+    const onSave = vi.fn();
+    const r = mount(React.createElement(SessionTmpIdleMaxDaysRow, { value: 0, disabled: false, onSave }));
+    const input = () => r.root.findByProps({ 'data-input': 'sessionTmpIdleMaxDays' });
+    const save = () => r.root.findByProps({ 'data-action': 'session-tmp-idle-save' });
+    expect(save().props.disabled).toBe(true);
+    for (const invalid of ['', '-1', '1.5']) {
+      act(() => input().props.onChange({ currentTarget: { value: invalid } }));
+      expect(save().props.disabled).toBe(true);
+      act(() => save().props.onClick());
+    }
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => input().props.onChange({ currentTarget: { value: '7' } }));
+    act(() => save().props.onClick());
+    expect(onSave).toHaveBeenCalledWith(7);
+    act(() => r.update(React.createElement(SessionTmpIdleMaxDaysRow, { value: 7, disabled: false, onSave })));
+    act(() => input().props.onChange({ currentTarget: { value: '0' } }));
+    act(() => save().props.onClick());
+    expect(onSave).toHaveBeenLastCalledWith(0);
   });
 });
 

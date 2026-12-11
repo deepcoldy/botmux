@@ -40,7 +40,7 @@ afterEach(async () => {
       // after the worker has stopped, without touching other sessions' roots.
       const alias = dirname(dirname(TMPDIR));
       if (lstatSync(alias, { throwIfNoEntry: false })?.isSymbolicLink()
-        && realpathSync(alias) === realpathSync(join(root, '.cache', 'botmux', 'session-tmp'))) {
+        && realpathSync(alias).startsWith(`${realpathSync(root)}/`)) {
         unlinkSync(alias);
       }
     }
@@ -49,11 +49,21 @@ afterEach(async () => {
 });
 
 describe('real worker session temp injection', () => {
-  it.each(['inherit', 'strict'] as const)('pins worker and CLI temp directories with %s environment', async mode => {
+  it.each([
+    { mode: 'inherit', pinned: false },
+    { mode: 'strict', pinned: false },
+    { mode: 'inherit', pinned: true },
+  ] as const)('pins worker and CLI temp directories with $mode environment (pinned=$pinned)', async ({ mode, pinned }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-temp-'));
-    const dataDir = join(root, 'data');
+    const dataDir = join(root, '.botmux', 'data');
     const ambientTemp = join(root, 'ambient');
-    mkdirSync(dataDir); mkdirSync(ambientTemp);
+    const customTemp = join(root, 'data-disk', 'session-tmp');
+    mkdirSync(dataDir, { recursive: true }); mkdirSync(ambientTemp);
+    if (pinned) {
+      mkdirSync(customTemp, { recursive: true, mode: 0o700 });
+      // Once init pins the root, a later bad global edit must not move this worker.
+      writeFileSync(join(root, 'config.json'), JSON.stringify({ sessionTmpRoot: 'relative-after-pin' }));
+    }
     const cliObservation = join(root, 'cli-env.json');
     const workerObservation = join(root, 'worker-env.json');
     const cli = join(root, 'fake-pi');
@@ -72,6 +82,7 @@ setInterval(() => {}, 1000);
       cwd: resolve('.'), stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       env: { ...process.env, HOME: root, USERPROFILE: root, SESSION_DATA_DIR: dataDir,
         TMPDIR: ambientTemp, TMP: ambientTemp, TEMP: ambientTemp,
+        BOTMUX_GLOBAL_CONFIG_FILE: join(root, 'config.json'),
         SESSION_TEMP_CLI_OBSERVATION: cliObservation, SESSION_TEMP_WORKER_OBSERVATION: workerObservation,
         BOTMUX_SESSION_ID: 'temp-env-probe', BOTMUX_TIME_SCALE: '0.05',
         LARK_APP_ID: 'app_temp_test', LARK_APP_SECRET: 'fixture-only',
@@ -82,13 +93,14 @@ setInterval(() => {}, 1000);
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.on('message', msg => logs.push(JSON.stringify(msg)));
     child.send({ type: 'init', sessionId: 'temp-env-probe', chatId: 'oc_temp', rootMessageId: 'om_temp',
+      sessionTmpRoot: pinned ? customTemp : undefined,
       workingDir: dataDir, cliId: 'pi', cliPathOverride: cli, backendType: 'pty', prompt: '',
       envPolicy: { mode }, larkAppId: 'app_temp_test', larkAppSecret: 'fixture-only',
     } satisfies DaemonToWorker);
     await until(() => hasCompleteJson(workerObservation) && hasCompleteJson(cliObservation), logs);
     const profile = createHash('sha256').update(resolve(dataDir)).digest('hex').slice(0, 8);
     const key = createHash('sha256').update('temp-env-probe').digest('hex').slice(0, 16);
-    const expected = join(root, '.cache', 'botmux', 'session-tmp', profile, key);
+    const expected = join(pinned ? customTemp : join(root, '.cache', 'botmux', 'session-tmp'), profile, key);
     const worker = JSON.parse(readFileSync(workerObservation, 'utf8'));
     for (const file of [workerObservation, cliObservation]) {
       const observation = JSON.parse(readFileSync(file, 'utf8'));
