@@ -1566,6 +1566,8 @@ export interface SessionGroupConfig {
 
 
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+  /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
+  internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
   larkAppId: string;
   larkAppSecret: string;
   /** Additive transport selection. Absent and explicit direct are identical. */

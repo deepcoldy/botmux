@@ -1,3 +1,7 @@
+import { InternalTaskConsumer } from './services/internal-task-consumer.js';
+import { InternalTaskRuntimeStore } from './core/internal-task-runtime-store.js';
+import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskIngressConfig } from './services/internal-task-protocol.js';
+import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
@@ -41141,6 +41145,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // into the routing registry. Otherwise an inbound same-anchor turn can create
   // a second owner while the old unsettled row exists only on disk.
   const startEventDispatchers: Array<() => void> = [];
+  const stopInternalTaskConsumers: Array<() => void> = [];
 
   // Per-bot initialization
   for (const bot of getAllBots()) {
@@ -41421,7 +41426,65 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     });
     setInputCaptureRuntime(cfg.larkAppId, inputCapture);
     inputCapture.start();
+    const internalTaskIngressConfig = validInternalTaskIngressConfig(cfg.internalTaskIngress)
+      ? cfg.internalTaskIngress : undefined;
+    if (cfg.internalTaskIngress?.enabled && !internalTaskIngressConfig) {
+      logger.warn('[internal-task] invalid ingress configuration; internal transport disabled');
+    }
+    let internalTaskInbox: InternalTaskInboxStore | undefined;
+    let internalTaskRuntime: InternalTaskRuntimeStore | undefined;
+    let internalTaskConsumer: InternalTaskConsumer | undefined;
+    let unsubscribeInternalReady: (() => void) | undefined;
+    const internalTaskResources = () => {
+      internalTaskInbox ??= new InternalTaskInboxStore(config.session.dataDir, cfg.larkAppId);
+      if (!internalTaskRuntime) {
+        internalTaskRuntime = new InternalTaskRuntimeStore(config.session.dataDir, cfg.larkAppId);
+        unsubscribeInternalReady = internalTaskRuntime.onReady(parentTaskId => {
+          const epoch = internalTaskRuntime?.readyEpoch(parentTaskId);
+          if (epoch) internalTaskConsumer?.notifyReady(parentTaskId, epoch);
+        });
+      }
+      return { inbox: internalTaskInbox, runtime: internalTaskRuntime };
+    };
+    if (internalTaskIngressConfig) {
+      // Construction and recovery occur on the background program timer. Failed
+      // storage is retried without waiting for a new IM or blocking bot startup.
+      internalTaskConsumer = new InternalTaskConsumer({
+        getResources: internalTaskResources,
+        onError: () => logger.warn('[internal-task] background reconciliation deferred; durable input retained'),
+      });
+      internalTaskConsumer.start();
+      stopInternalTaskConsumers.push(() => { internalTaskConsumer?.stop(); unsubscribeInternalReady?.(); });
+    }
     const botEventHandlers: EventHandlers = {
+      ...(internalTaskIngressConfig?.enabled ? {
+        internalTaskIngressChatId: internalTaskIngressConfig.fixedChatId,
+        handleInternalTaskMessage: async (input: import('./services/internal-task-protocol.js').InternalTaskProviderInput) => {
+          const admitted = admitInternalTaskMessage(input.text, {
+            verifiedSourceAppId: resolveInternalTaskSource(input, internalTaskIngressConfig),
+            senderType: input.sender.type, receiverAppId: input.receiverAppId,
+            chatId: input.chatId, rootId: input.rootId,
+            fixedChatId: internalTaskIngressConfig.fixedChatId,
+            allowedAppIds: new Set([cfg.larkAppId, ...internalTaskIngressConfig.peers.map(peer => peer.appId)]),
+          });
+          if (admitted.kind === 'accepted') {
+            try {
+              internalTaskInbox ??= new InternalTaskInboxStore(config.session.dataDir, cfg.larkAppId);
+              const outcome = internalTaskInbox.accept(admitted.envelope, admitted.fingerprint);
+              if (outcome === 'conflict') logger.warn('[internal-task] rejected conflicting event replay');
+              // Reliable intake is the ACK boundary. Never consume reports here.
+              internalTaskConsumer?.notifyAccepted();
+            } catch {
+              internalTaskConsumer?.notifyAccepted();
+              return { kind: 'retry' as const, reason: 'internal task storage unavailable' };
+            }
+          } else if (admitted.kind === 'rejected') {
+            logger.warn(`[internal-task] rejected protocol: ${admitted.reason}`);
+          }
+          // Receipt-only stage: no ACK, model turn or user-visible output.
+          return { kind: 'consumed' as const };
+        },
+      } : {}),
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.
@@ -43908,6 +43971,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     daemonShuttingDown = true;
+    for (const stop of stopInternalTaskConsumers) stop();
     syncPrimaryInboxClaims();
     // Stop the CPU guard before the worker fleet is drained: a tick that
     // started just before shutdown must not park a worker the shutdown path is

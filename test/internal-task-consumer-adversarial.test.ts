@@ -1,0 +1,146 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { InternalTaskInboxStore } from '../src/core/internal-task-inbox-store.js';
+import { InternalTaskRuntimeStore } from '../src/core/internal-task-runtime-store.js';
+import { InternalTaskConsumer } from '../src/services/internal-task-consumer.js';
+import { internalTaskEventKey, type InternalTaskEnvelope } from '../src/services/internal-task-protocol.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+
+const dirs: string[] = [], consumers: InternalTaskConsumer[] = [];
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_000); });
+afterEach(() => { for (const consumer of consumers.splice(0)) consumer.stop(); vi.useRealTimers(); vi.restoreAllMocks(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'internal-independent-')); dirs.push(dir);
+  const inbox = new InternalTaskInboxStore(dir, 'main'), runtime = new InternalTaskRuntimeStore(dir, 'main');
+  runtime.transition({ kind: 'plan', parentTaskId: 'parent', eventId: 'plan', planRevision: 1,
+    tasks: [{ taskId: 'task', operationId: 'business-write', dependencies: [], inputDigest: 'input', contractDigest: 'contract', producerId: 'worker' }] });
+  return { dir, inbox, runtime };
+}
+function report(eventId = 'result', sideEffect = 'none'): InternalTaskEnvelope {
+  return { version: 1, eventId, kind: 'RESULT', taskId: 'task', parentTaskId: 'parent', attempt: 1, planRevision: 1, seq: 1,
+    sourceAppId: 'worker', targetAppId: 'main', executionChatId: 'group', executionRootId: 'root',
+    payload: { outcome: 'completed', evidence: ['receipt'], output: 'answer', sideEffect } };
+}
+function route(runtime: InternalTaskRuntimeStore) { runtime.bindExecutionRoute('parent', 'task', 1, 1, { producerId: 'worker', chatId: 'group', rootId: 'root' }); }
+function run(options: ConstructorParameters<typeof InternalTaskConsumer>[0]) { const c = new InternalTaskConsumer(options); consumers.push(c); c.start(); return c; }
+
+describe('independent consumer crash and cancellation attacks', () => {
+  it('keeps cancellation authoritative when a delayed confirmed write arrives after restart', async () => {
+    const { dir, inbox, runtime } = fixture(); route(runtime);
+    runtime.transition({ kind: 'park', parentTaskId: 'parent', eventId: 'park', planRevision: 1 });
+    inbox.accept(report('late', 'confirmed'), 'a'.repeat(64));
+    runtime.transition({ kind: 'cancel', parentTaskId: 'parent', eventId: 'human-cancel', planRevision: 1 });
+    const restored = new InternalTaskRuntimeStore(dir, 'main');
+    run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: restored }) });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(restored.snapshot('parent')?.phase).toBe('cancelled');
+    expect(restored.executionFacts('parent')[0].facts[0].result.sideEffect).toBe('confirmed');
+    expect(restored.pendingActions('parent').every(action => action.kind === 'cancel')).toBe(true);
+    expect(inbox.receipt(report('late'))?.status).toBe('processed');
+  });
+  it('recovers runtime commit followed by failed inbox settlement even on the last permitted attempt', async () => {
+    const { dir, inbox, runtime } = fixture(); route(runtime);
+    inbox.accept(report(), 'a'.repeat(64));
+    const settle = inbox.settle.bind(inbox);
+    vi.spyOn(inbox, 'settle').mockImplementationOnce(() => { throw new Error('simulated power loss after runtime commit'); }).mockImplementation(settle);
+    const first = run({ getResources: () => ({ inbox, runtime }), maxAttempts: 1, baseDelayMs: 100 });
+    await vi.advanceTimersByTimeAsync(1); first.stop();
+    expect(runtime.executionFacts('parent')[0].facts).toHaveLength(1);
+    const reopened = new InternalTaskInboxStore(dir, 'main'), restored = new InternalTaskRuntimeStore(dir, 'main');
+    const repeatedMutation = vi.spyOn(restored, 'acceptReport');
+    run({ getResources: () => ({ inbox: reopened, runtime: restored }), maxAttempts: 1, baseDelayMs: 100 });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reopened.receipt(report())?.status).toBe('processed');
+    expect(restored.executionFacts('parent')[0].facts).toHaveLength(1);
+    expect(repeatedMutation).not.toHaveBeenCalled();
+  });
+  it('survives another lost settlement during read-only reconciliation without spending execution attempts', async () => {
+    const { dir, inbox, runtime } = fixture(); route(runtime);
+    inbox.accept(report(), 'a'.repeat(64));
+    vi.spyOn(inbox, 'settle').mockImplementation(() => { throw new Error('first process marker unavailable'); });
+    const first = run({ getResources: () => ({ inbox, runtime }), maxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(1); first.stop();
+    const secondInbox = new InternalTaskInboxStore(dir, 'main'), secondRuntime = new InternalTaskRuntimeStore(dir, 'main');
+    const secondMutation = vi.spyOn(secondRuntime, 'acceptReport');
+    vi.spyOn(secondInbox, 'settle').mockImplementation(() => { throw new Error('second process marker unavailable'); });
+    const second = run({ getResources: () => ({ inbox: secondInbox, runtime: secondRuntime }), maxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(30_001); second.stop();
+    const thirdInbox = new InternalTaskInboxStore(dir, 'main'), thirdRuntime = new InternalTaskRuntimeStore(dir, 'main');
+    const thirdMutation = vi.spyOn(thirdRuntime, 'acceptReport');
+    run({ getResources: () => ({ inbox: thirdInbox, runtime: thirdRuntime }), maxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(thirdInbox.receipt(report())).toMatchObject({ status: 'processed', attempts: 1 });
+    expect(thirdRuntime.executionFacts('parent')[0].facts).toHaveLength(1);
+    expect(secondMutation).not.toHaveBeenCalled(); expect(thirdMutation).not.toHaveBeenCalled();
+  });
+  it('bounds a failed read-only lookup across restart and never re-enters mutating report handling', async () => {
+    const { dir, inbox, runtime } = fixture(); route(runtime); inbox.accept(report(), 'a'.repeat(64));
+    // Exhaust the execution lease without settlement, modelling process death.
+    inbox.claimDue(Date.now(), 1, 1, 100);
+    const readonly = vi.spyOn(runtime, 'hasProcessedReport').mockImplementation(() => { throw new Error('runtime read unavailable'); });
+    const mutating = vi.spyOn(runtime, 'acceptReport');
+    const first = run({ getResources: () => ({ inbox, runtime }), maxAttempts: 1, baseDelayMs: 10 });
+    await vi.advanceTimersByTimeAsync(101); first.stop();
+    expect(inbox.receipt(report())).toMatchObject({ status: 'suspended', reason: 'reconciliation_limit' });
+    run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime }), maxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(7 * 24 * 3600_000);
+    expect(readonly).toHaveBeenCalledTimes(1); expect(mutating).not.toHaveBeenCalled();
+  });
+  it('rejects settlement from an expired claim once another process owns the lease', () => {
+    const { dir, inbox } = fixture(); inbox.accept(report(), 'a'.repeat(64));
+    const old = inbox.claimDue(Date.now(), 1, 8, 100)[0];
+    const other = new InternalTaskInboxStore(dir, 'main');
+    expect(other.claimDue(Date.now() + 99, 1, 8, 100)).toEqual([]);
+    const replacement = other.claimDue(Date.now() + 100, 1, 8, 100)[0];
+    expect(() => inbox.settle(old, 'processed', 0)).toThrow('claim lost');
+    other.settle(replacement, 'processed', 0);
+    expect(inbox.receipt(report())?.status).toBe('processed');
+  });
+  it('revives long-suspended work once on durable ready epoch and not on repeated notifications', async () => {
+    const { dir, inbox, runtime } = fixture(); inbox.accept(report(), 'a'.repeat(64));
+    const accept = vi.spyOn(runtime, 'acceptReport');
+    const first = run({ getResources: () => ({ inbox, runtime }), maxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(inbox.receipt(report())?.status).toBe('suspended');
+    for (let i = 0; i < 100; i++) { first.notifyAccepted(); first.notifyReady('parent', runtime.readyEpoch('parent')); }
+    await vi.advanceTimersByTimeAsync(7 * 24 * 3600_000);
+    expect(accept).toHaveBeenCalledTimes(1); first.stop();
+    route(runtime); // Lost callback: only persisted epoch remains.
+    const restored = new InternalTaskRuntimeStore(dir, 'main');
+    run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: restored }), maxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(inbox.receipt(report())?.status).toBe('processed');
+  });
+  it('isolates a corrupted first inbox payload instead of starving a valid later task', async () => {
+    const { dir, inbox, runtime } = fixture(); route(runtime);
+    const poison = report('poison'), good = report('good');
+    inbox.accept(poison, 'a'.repeat(64)); inbox.accept(good, 'b'.repeat(64));
+    const database = join(dir, 'internal-task-inbox-v1', createHash('sha256').update('main').digest('hex') + '.sqlite');
+    const db = openDatabaseSyncOrThrow(database);
+    try { db.prepare('UPDATE internal_inbox SET payload=? WHERE event_key=?').run('{broken', internalTaskEventKey(poison)); } finally { db.close(); }
+    run({ getResources: () => ({ inbox, runtime }), baseDelayMs: 10, maxDelayMs: 20 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(inbox.receipt(good)?.status).toBe('processed');
+    expect(inbox.receipt(poison)?.status).toBe('quarantined');
+  });
+  it('deduplicates rejected floods and altered result replays without suppressing conflict evidence', async () => {
+    const { inbox, runtime } = fixture(); route(runtime);
+    const accept = vi.spyOn(runtime, 'acceptReport');
+    const consumer = run({ getResources: () => ({ inbox, runtime }) });
+    const invalid = { ...report('rejected'), sourceAppId: 'intruder' };
+    inbox.accept(invalid, 'c'.repeat(64)); consumer.notifyAccepted(); await vi.advanceTimersByTimeAsync(1);
+    for (let i = 0; i < 100; i++) { inbox.accept(invalid, 'c'.repeat(64)); consumer.notifyAccepted(); }
+    await vi.advanceTimersByTimeAsync(1); expect(accept).toHaveBeenCalledTimes(1);
+    const original = report(), conflict = report('result', 'confirmed');
+    inbox.accept(original, 'a'.repeat(64)); consumer.notifyAccepted(); await vi.advanceTimersByTimeAsync(1);
+    for (let i = 0; i < 100; i++) { inbox.accept(conflict, 'b'.repeat(64)); consumer.notifyAccepted(); }
+    await vi.advanceTimersByTimeAsync(1);
+    expect(runtime.executionFacts('parent')[0].facts).toHaveLength(2);
+    expect(inbox.conflicts(original)).toHaveLength(1);
+    expect(inbox.conflicts(original)[0].status).toBe('quarantined');
+    expect(accept).toHaveBeenCalledTimes(3);
+  });
+});
