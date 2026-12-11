@@ -27,6 +27,10 @@ const state: {
   printFailBeforeOnly: boolean;
   printCount: number;
   bootoutKeepsLoaded: boolean;
+  postBootoutUnknown: boolean;
+  bootedOut: boolean;
+  staleReload: boolean;
+  staleUnknownConsumed: boolean;
 } = {
   loaded: new Set(),
   calls: [],
@@ -36,6 +40,10 @@ const state: {
   printFailBeforeOnly: false,
   printCount: 0,
   bootoutKeepsLoaded: false,
+  postBootoutUnknown: false,
+  bootedOut: false,
+  staleReload: false,
+  staleUnknownConsumed: false,
 };
 
 vi.mock('node:child_process', () => ({
@@ -51,25 +59,40 @@ vi.mock('node:child_process', () => ({
         if (state.printFailBeforeOnly && state.printCount === 1) {
           return { status: 1, stdout: '', stderr: 'print failed transiently' };
         }
+        if (state.postBootoutUnknown && state.bootedOut) {
+          return { status: 1, stdout: '', stderr: 'launchctl print: unknown domain state' };
+        }
+        // Kimi round-7 stale-reload combo: the single print right after bootout
+        // is unknown, but later prints (after a no-op legacy load) show the old
+        // registration still loaded.
+        if (state.staleReload && state.bootedOut && !state.staleUnknownConsumed) {
+          state.staleUnknownConsumed = true;
+          return { status: 1, stdout: '', stderr: 'launchctl print: unknown domain state' };
+        }
         return state.loaded.has(label)
           ? { status: 0, stdout: 'service = ...', stderr: '' }
           : { status: 3, stdout: '', stderr: notFound };
       }
       if (a[0] === 'bootstrap') {
-        if (state.failLoad) return { status: 1, stdout: '', stderr: 'boom' };
+        // In the stale-reload combo the modern bootstrap fails; the caller falls
+        // back to legacy `load -w`, which exits 0 but does not replace the label.
+        if (state.failLoad || state.staleReload) return { status: 1, stdout: '', stderr: 'bootstrap failed' };
         const plist = a[2] ?? '';
         state.loaded.add(basename(plist).replace(/\.plist$/, ''));
         return { status: 0, stdout: '', stderr: '' };
       }
       if (a[0] === 'bootout') {
+        state.bootedOut = true;
         if (state.failBootout) return { status: 1, stdout: '', stderr: 'bootout denied' };
         const label = a[1]?.split('/').pop() ?? '';
         // Simulate bootout reporting success while launchd still registers the
         // label (a re-add/race): the post-print must catch it.
-        if (!state.bootoutKeepsLoaded) state.loaded.delete(label);
+        if (!state.bootoutKeepsLoaded && !state.staleReload) state.loaded.delete(label);
         return { status: 0, stdout: '', stderr: '' };
       }
       if (a[0] === 'load') {
+        // Legacy no-op over an already-registered label: exit 0, registry unchanged.
+        if (state.staleReload) return { status: 0, stdout: '', stderr: '' };
         if (state.failLoad) return { status: 1, stdout: '', stderr: 'boom' };
         const plist = a[a.length - 1] ?? '';
         state.loaded.add(basename(plist).replace(/\.plist$/, ''));
@@ -146,6 +169,10 @@ describe('macOS watchdog plist rendering', () => {
     state.printFailBeforeOnly = false;
     state.printCount = 0;
     state.bootoutKeepsLoaded = false;
+    state.postBootoutUnknown = false;
+    state.bootedOut = false;
+    state.staleReload = false;
+    state.staleUnknownConsumed = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -233,6 +260,10 @@ describe('macOS autostart enable/disable/status', () => {
     state.printFailBeforeOnly = false;
     state.printCount = 0;
     state.bootoutKeepsLoaded = false;
+    state.postBootoutUnknown = false;
+    state.bootedOut = false;
+    state.staleReload = false;
+    state.staleUnknownConsumed = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -413,6 +444,23 @@ describe('macOS autostart enable/disable/status', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
   });
 
+  it('P2-1g: post-bootout unknown with a no-op legacy load must not claim reload success', () => {
+    // Kimi round-7 exact combo: initial loaded; the print right after bootout
+    // is unknown; modern bootstrap fails; legacy `load -w` exits 0 but leaves
+    // the OLD registration (final print loaded). Strict post-bootout absent
+    // requirement must stop before bootstrap and warn, never log "路径已更新".
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    state.loaded.add(DAEMON_LABEL);
+    state.staleReload = true;
+
+    enableAutostart(opts());
+
+    const out = logSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
+    expect(out).not.toContain('路径已更新');
+    expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('重新加载未确认'))).toBe(true);
+  });
+
   it('P2-3: after a failed disable, launchd recovery lets a retry disable succeed and remove the plist', () => {
     // Recovery sequence: first disable fails (bootout denied, re-check loaded)
     // and retains the plist; once launchd recovers the retry unloads and removes.
@@ -522,6 +570,10 @@ describe('macOS autostart refresh / upgrade', () => {
     state.printFailBeforeOnly = false;
     state.printCount = 0;
     state.bootoutKeepsLoaded = false;
+    state.postBootoutUnknown = false;
+    state.bootedOut = false;
+    state.staleReload = false;
+    state.staleUnknownConsumed = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -610,6 +662,26 @@ describe('macOS autostart refresh / upgrade', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
   });
 
+  it('round-7: an intentional stop marker suppresses the RunAtLoad daemon reload (no resurrection)', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    state.loaded.add(DAEMON_LABEL);
+    // `botmux stop` wrote the marker before taking the fleet lock.
+    mkdirSync(opts().configDir, { recursive: true });
+    writeFileSync(join(opts().configDir, 'watchdog-stopped'), new Date().toISOString());
+
+    const changed = refreshAutostart(opts());
+    expect(changed).toBe(true); // plist content is still updated on disk
+    // But the RunAtLoad=true daemon must NOT be bootout/bootstrap-reloaded,
+    // which would run `botmux start`, clear the marker and revive the fleet.
+    const daemonMutation = state.calls.filter((c) =>
+      c.cmd === 'launchctl'
+      && (c.args[0] === 'bootout' || c.args[0] === 'bootstrap' || c.args[0] === 'load')
+      && c.args.join(' ').includes(DAEMON_LABEL));
+    expect(daemonMutation).toHaveLength(0);
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('主动停止标记'))).toBe(true);
+  });
+
   it('P2-1a: refresh tolerates an unreadable watchdog plist (path is a directory) and warns', () => {
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
@@ -638,7 +710,7 @@ describe('macOS autostart refresh / upgrade', () => {
     state.failLoad = true;
 
     expect(() => refreshAutostart(opts())).not.toThrow();
-    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护加载失败'))).toBe(true);
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护加载'))).toBe(true);
   });
 
   it('autostartHookFileExists and inspectAutostart see watchdog-only installs', () => {

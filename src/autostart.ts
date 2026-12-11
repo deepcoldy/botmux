@@ -809,29 +809,31 @@ function launchctlPrintState(r: LaunchctlCall): LabelState {
   return 'unknown';
 }
 
-export type MacReloadResult = 'reloaded' | 'failed' | 'not-loaded';
+type MacReloadResult = 'reloaded' | 'failed' | 'not-loaded';
 
-/**
- * Re-register an already-loaded LaunchAgent from `plist` and VERIFY the new
- * registration is live. A plain legacy `launchctl load -w` can exit 0 as a
- * no-op while the OLD label is still registered (e.g. bootout failed), which
- * would make callers log "path updated" while launchd still runs the old
- * ProgramArguments. We therefore confirm the old registration is gone before
- * bootstrap and the label is loaded afterwards.
- *
- * Returns 'not-loaded' when the label was not registered to begin with (the
- * caller should bootstrap it fresh); 'failed' when the reload cannot be
- * confirmed (the plist on disk is still correct and loads at next login).
- */
+// Strict verified reload for an agent confirmed loaded before the call. The
+// post-bootout state must be explicitly `absent` (a bare non-zero print is not
+// enough) and the post-bootstrap state must be `loaded`; otherwise the caller
+// must not claim the new registration is live.
 function reloadMacAgent(label: string, plist: string): MacReloadResult {
   const uid = userInfo().uid;
   const domain = `gui/${uid}/${label}`;
   if (launchctlPrintState(launchctlCall(['print', domain])) !== 'loaded') return 'not-loaded';
   launchctlBootoutLabel(label, plist);
-  if (launchctlPrintState(launchctlCall(['print', domain])) === 'loaded') return 'failed';
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'absent') return 'failed';
   if (!launchctlBootstrapPlist(plist)) return 'failed';
   if (launchctlPrintState(launchctlCall(['print', domain])) !== 'loaded') return 'failed';
   return 'reloaded';
+}
+
+// Fresh bootstrap only when the label is positively absent. Bootstrapping over
+// an unknown/already-registered label can make legacy `load -w` exit 0 as a
+// no-op while the old configuration keeps running.
+function bootstrapMacAgentVerified(label: string, plist: string): boolean {
+  const domain = `gui/${userInfo().uid}/${label}`;
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'absent') return false;
+  if (!launchctlBootstrapPlist(plist)) return false;
+  return launchctlPrintState(launchctlCall(['print', domain])) === 'loaded';
 }
 
 // Serializes the macOS enable/disable/refresh read-modify-write sequences
@@ -843,11 +845,15 @@ function reloadMacAgent(label: string, plist: string): MacReloadResult {
 // Keep this below the Dashboard child-process timeout (30s) so a contended CLI
 // gives up waiting BEFORE the Dashboard timer can SIGTERM it mid-critical-section.
 const MAC_AUTOSTART_LOCK_WAIT_MS = 10_000;
-function withMacAutostartLock<T>(configDir: string, fn: () => T): T {
+// Refresh runs on the restart/start hot path (and, for restart, INSIDE the
+// fleet mutation lock). It must not extend that hold on a contended autostart
+// lock; skip the pass instead and retry on the next start/restart.
+const MAC_REFRESH_LOCK_WAIT_MS = 2_000;
+function withMacAutostartLock<T>(configDir: string, fn: () => T, maxWaitMs: number = MAC_AUTOSTART_LOCK_WAIT_MS): T {
   mkdirSync(configDir, { recursive: true });
   // withFileLockSync appends '.lock' itself, so target 'autostart' yields the
   // real lock file `<configDir>/autostart.lock`.
-  return withFileLockSync(join(configDir, 'autostart'), fn, { maxWaitMs: MAC_AUTOSTART_LOCK_WAIT_MS });
+  return withFileLockSync(join(configDir, 'autostart'), fn, { maxWaitMs });
 }
 
 function enableMac(opts: AutostartOpts): void {
@@ -870,7 +876,8 @@ function enableMac(opts: AutostartOpts): void {
   // RunAtLoad=true plist would immediately fire `botmux start`, which
   // surprises users who just wanted to register autostart. launchd reads
   // ~/Library/LaunchAgents/*.plist at the next login and starts the agent then.
-  if (launchctlIsLoadedLabel(LABEL)) {
+  const daemonState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${LABEL}`]));
+  if (daemonState === 'loaded') {
     // If a previous version was already loaded, reload it so the freshly
     // written plist (with possibly updated paths) takes effect immediately.
     if (reloadMacAgent(LABEL, path) === 'reloaded') {
@@ -878,8 +885,10 @@ function enableMac(opts: AutostartOpts): void {
     } else {
       console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
     }
-  } else {
+  } else if (daemonState === 'absent') {
     console.log(`   下次登录时自动启动。立即启动: botmux start`);
+  } else {
+    console.warn(`⚠️  无法确认 daemon 启动项的 launchd 状态；plist 已写入，将在下次登录时生效: ${path}`);
   }
   enableMacWatchdog(opts);
 }
@@ -913,7 +922,8 @@ function enableMacWatchdog(opts: AutostartOpts): void {
   }
   console.log(`✅ 已写入崩溃守护 LaunchAgent: ${path}`);
   try {
-    if (launchctlIsLoadedLabel(WATCHDOG_LABEL)) {
+    const state = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+    if (state === 'loaded') {
       if (reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded') {
         console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
       } else {
@@ -921,13 +931,19 @@ function enableMacWatchdog(opts: AutostartOpts): void {
       }
       return;
     }
-    // Load it now (parity with `systemctl enable --now` for the Linux timer).
-    // The plist has RunAtLoad=false, so bootstrap only schedules the first tick
-    // one interval out — it does not immediately start the fleet here.
-    if (launchctlBootstrapPlist(path)) {
+    if (state === 'unknown') {
+      // Do not blindly bootstrap: a legacy `load -w` could no-op over an
+      // unconfirmed registration and report a false success.
+      console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不加载；plist 已写入，下次登录生效: ${path}`);
+      return;
+    }
+    // State is explicitly absent. Load it now (parity with
+    // `systemctl enable --now` for the Linux timer). RunAtLoad=false means the
+    // first tick is one interval out and does not start the fleet immediately.
+    if (bootstrapMacAgentVerified(WATCHDOG_LABEL, path)) {
       console.log(`✅ 崩溃守护已启用：每 ${WATCHDOG_INTERVAL_SEC}s 检查一次，fleet 意外退出自动拉起`);
     } else {
-      console.warn(`⚠️  崩溃守护加载失败，将在下次登录时加载: ${path}`);
+      console.warn(`⚠️  崩溃守护加载未确认，将在下次登录时加载: ${path}`);
     }
   } catch (err) {
     console.warn(`⚠️  崩溃守护加载 launchd 失败，plist 已写入、下次登录生效: ${err instanceof Error ? err.message : String(err)}`);
@@ -1549,8 +1565,15 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     if (prev !== next) {
       writeFileSync(path, next);
       changed = true;
-      if (launchctlIsLoadedLabel(LABEL)) {
-        if (reloadMacAgent(LABEL, path) !== 'reloaded') {
+      // Reloading the RunAtLoad=true daemon bootstraps it and immediately runs
+      // `botmux start`, which clears the stop marker. When an intentional stop
+      // is pending, do not trigger that resurrection; the updated plist applies
+      // on the next explicit start / login.
+      if (watchdogStopRequested(opts.configDir)) {
+        console.warn(`ℹ️  存在主动停止标记，跳过 daemon 启动项即时重载，下次 start 生效: ${path}`);
+      } else {
+        const daemonState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${LABEL}`]));
+        if (daemonState === 'loaded' && reloadMacAgent(LABEL, path) !== 'reloaded') {
           console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
         }
       }
@@ -1581,17 +1604,21 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
         writeFileSync(watchdogPath, nextWatchdog);
         changed = true;
       }
-      if (launchctlIsLoadedLabel(WATCHDOG_LABEL)) {
+      const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+      if (wdState === 'loaded') {
         if (prevWatchdog !== nextWatchdog
           && reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
           console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${watchdogPath}`);
         }
-      } else if (existsSync(watchdogPath)) {
+      } else if (wdState === 'absent' && existsSync(watchdogPath)) {
         // Arm the watchdog immediately for upgraded installs, equivalent to
         // the Linux refresh's `systemctl enable --now` of the timer.
-        if (!launchctlBootstrapPlist(watchdogPath)) {
-          console.warn(`⚠️  崩溃守护加载失败，将在下次登录时加载: ${watchdogPath}`);
+        // RunAtLoad=false; an intentional stop marker still makes ticks no-op.
+        if (!bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
+          console.warn(`⚠️  崩溃守护加载未确认，将在下次登录时加载: ${watchdogPath}`);
         }
+      } else if (wdState === 'unknown') {
+        console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不重载: ${watchdogPath}`);
       }
     } catch (err) {
       console.warn(`⚠️  崩溃守护刷新失败（不影响开机自启主项）: ${err instanceof Error ? err.message : String(err)}`);
@@ -1610,7 +1637,7 @@ export function refreshAutostart(opts: AutostartOpts): boolean {
       // skip this maintenance pass rather than racing unlocked or breaking
       // start/restart. The next start/restart refreshes again.
       try {
-        return withMacAutostartLock(opts.configDir, () => refreshMacAutostart(opts));
+        return withMacAutostartLock(opts.configDir, () => refreshMacAutostart(opts), MAC_REFRESH_LOCK_WAIT_MS);
       } catch (err) {
         if (err instanceof FileLockTimeoutError) {
           console.warn('⚠️  autostart 状态正被另一个操作占用，本次跳过启动项刷新，下次 start/restart 重试');

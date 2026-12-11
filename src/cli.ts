@@ -4307,23 +4307,24 @@ async function cmdRestart(): Promise<void> {
 
     await reconcilePluginServicesForCli(undefined, { autoOnly: true });
     console.log('✅ daemon 已重启');
+    // Keep the boot-hook refresh INSIDE the fleet mutation lock (the base
+    // ordering): this serializes it against concurrent `restart`/`stop` so a
+    // stale older restart cannot write its old launch path last and a delayed
+    // refresh cannot race an intentional `stop`. refresh takes the separate
+    // autostart lock with a BOUNDED wait and skips on contention, so it cannot
+    // extend the fleet-lock hold enough to make a concurrent `stop` time out.
+    if (refreshAutostart({
+      pkgRoot: PKG_ROOT,
+      configDir: CONFIG_DIR,
+      logDir: LOG_DIR,
+      // Same reason as the start path: the unit's PATH must come from the
+      // user's login shell, not from this process's (possibly narrowed) PATH.
+      // Probed above, outside this lock.
+      loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
+    })) {
+      console.log(`autostart 启动项已同步到当前启动路径`);
+    }
   }, { maxWaitMs: 5_000 });
-  // Sync the boot hook only AFTER releasing the fleet mutation lock (aligned
-  // with the start path). refresh takes its own cross-process autostart lock
-  // and may wait for a concurrent enable/disable; holding the fleet lock across
-  // that wait would stall other fleet mutations (5s wait budget) and could
-  // make a concurrent `stop` time out and roll back its stop-intent marker.
-  if (refreshAutostart({
-    pkgRoot: PKG_ROOT,
-    configDir: CONFIG_DIR,
-    logDir: LOG_DIR,
-    // Same reason as the start path: the unit's PATH must come from the
-    // user's login shell, not from this process's (possibly narrowed) PATH.
-    // Probed above, outside this lock.
-    loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
-  })) {
-    console.log(`autostart 启动项已同步到当前启动路径`);
-  }
   // WeCom members, after the health gate above and outside the lock (it waits,
   // and reads nothing the lock protects). Silent without WeCom members.
   await reportWecomMembersAfterFleetStart();

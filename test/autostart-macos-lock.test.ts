@@ -159,4 +159,23 @@ esac
     expect(log).toContain(`gui/${userInfo().uid}/com.botmux.watchdog`);
     expect(log).toContain('bootout');
   }, 30_000);
+
+  it('refresh skips promptly (bounded wait) instead of blocking on a held lock', async () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(join(agentsDir(), 'com.botmux.daemon.plist'), '<plist/>');
+
+    // Holder keeps the lock well beyond refresh's short bound.
+    const holder = holdLockInChild(3200);
+    await waitForReady();
+
+    const start = Date.now();
+    const changed = refreshAutostart(opts());
+    const elapsed = Date.now() - start;
+
+    const { code, stderr } = await holder;
+    expect(code, stderr).toBe(0);
+    // Timeout → skip this pass (false), without waiting for the full hold.
+    expect(changed).toBe(false);
+    expect(elapsed).toBeLessThan(4000);
+  }, 30_000);
 });
