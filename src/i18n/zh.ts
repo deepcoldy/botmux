@@ -505,6 +505,8 @@ export const messages: Record<string, string> = {
   'card.grant.toast_no_repo_perm': '无操作权限',
   'card.grant.toast_failed': '授权失败：{reason}',
   'card.grant.result_chat': '✅ 已授权本群使用',
+  // Bot↔Bot 熔断按发送方计数、丢弃消息时的话题内提示（每个话题每窗口一次）
+  'bot_loop.dropped_notice': '⚠️ 同一机器人在这个话题 {minutes} 分钟内点名我已超过 {limit} 条，为防止机器人互相循环，暂时忽略它后续的消息。真人在话题里发一条消息即可恢复。',
   'card.grant.result_global': '✅ 已全局授权',
   'card.grant.result_deny': '🚫 已拒绝该申请',
   'card.grant.partial_failed': '⚠️ 以下目标授权失败（可重新 /grant 重试）：{names}',
@@ -529,9 +531,6 @@ export const messages: Record<string, string> = {
 
   // 被授权人命令限制（restrictGrantCommands 开启时）
   'cmd.grant_restricted': '⚠️ 当前授权仅允许普通对话，不能使用 {cmd} 等命令。如需放开请联系 owner。',
-
-  // Bot↔Bot 熔断丢弃消息时的话题内提示（每个窗口一次）
-  'bot_loop.dropped_notice': '⚠️ 这个话题 {minutes} 分钟内点名我的机器人消息已超过 {limit} 条，为防止机器人互相循环，后面的机器人消息暂不处理。真人在话题里发一条消息即可恢复。',
 
   // /grant、/revoke 命令回执
   'cmd.grant.owner_only': '仅 Bot 管理员可使用 /grant。',
