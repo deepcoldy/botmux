@@ -23,7 +23,7 @@
  * 见到**新** message_id 时写一次快照；重复命中直接返回、不写盘。聊天桥接是人类节奏，
  * 每条新消息一次小快照写（个位数 ms）远在 3s ACK 预算之内。
  */
-import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { config } from '../config.js';
@@ -33,11 +33,26 @@ import { logger } from '../utils/logger.js';
 const TTL_MS = 8 * 60 * 60_000;
 /** 有界：超限按最旧（Map 迭代序即插入序）淘汰，防文件无界增长。 */
 const MAX_ENTRIES = 5000;
+/** 补收视野是 24h；证据不再受 8h 投递去重期和 5000 条实时表上限约束。 */
+const CLAIM_EVIDENCE_TTL_MS = 24 * 60 * 60_000;
+/** 追加写攒到多少条后做一次原子压缩，避免长驻进程的 sidecar 无限增长。 */
+const EVIDENCE_COMPACT_WRITES = 1000;
 const LISTENER_PREFLIGHT_PREFIX = 'listener-preflight-';
+
+interface ClaimEvidenceState {
+  /** message_id → 认领时间；仅时间上限，不做条数淘汰。 */
+  claims: Map<string, number>;
+  /** 显式释放必须留墓碑，防止旧平铺 JSON 在下次启动时把认领复活。 */
+  releases: Map<string, number>;
+  pendingWrites: number;
+  /** 本次从盘读到的、未被 sidecar 覆盖的旧格式证据，用于判断旧版是否可能已裁剪。 */
+  legacy: { rawCount: number; latestAt?: number };
+}
 
 interface AppCache {
   /** message_id → 过期时间戳（ms）。 */
   map: Map<string, number>;
+  evidence: ClaimEvidenceState;
   loaded: boolean;
 }
 const caches = new Map<string, AppCache>();
@@ -46,21 +61,124 @@ function fileFor(larkAppId: string): string {
   return join(config.session.dataDir, 'dedup', `seen-messages-${larkAppId}.json`);
 }
 
-/** 懒加载：进程内首次用到某 app 时从盘载入（已过期的条目载入时即丢弃）。 */
+function evidenceFileFor(larkAppId: string): string {
+  return join(config.session.dataDir, 'dedup', `seen-message-evidence-${larkAppId}.ndjson`);
+}
+
+function applyEvidenceClaim(state: ClaimEvidenceState, messageId: string, at: number, allowEqualRelease: boolean): boolean {
+  if (!messageId || messageId.startsWith(LISTENER_PREFLIGHT_PREFIX)) return false;
+  const releasedAt = state.releases.get(messageId);
+  if (releasedAt !== undefined && (releasedAt > at || (!allowEqualRelease && releasedAt === at))) return false;
+  // 日志里的后一次同毫秒认领会覆盖前一次释放；压实只保留这个最终状态，不能在下次
+  // reload 时让旧墓碑反过来吞掉新认领。原始平铺回收则用 allowEqualRelease=false，避免复活。
+  let changed = false;
+  if (allowEqualRelease && releasedAt === at) {
+    state.releases.delete(messageId);
+    changed = true;
+  }
+  if ((state.claims.get(messageId) ?? -Infinity) >= at) return changed;
+  state.claims.set(messageId, at);
+  return true;
+}
+
+function applyEvidenceRelease(state: ClaimEvidenceState, messageId: string, at: number): boolean {
+  if (!messageId || messageId.startsWith(LISTENER_PREFLIGHT_PREFIX)) return false;
+  if ((state.releases.get(messageId) ?? -Infinity) >= at) return false;
+  if ((state.claims.get(messageId) ?? -Infinity) > at) return false;
+  state.claims.delete(messageId);
+  state.releases.set(messageId, at);
+  return true;
+}
+
+function readEvidence(larkAppId: string, now: number): ClaimEvidenceState {
+  const state: ClaimEvidenceState = { claims: new Map(), releases: new Map(), pendingWrites: 0, legacy: { rawCount: 0 } };
+  const file = evidenceFileFor(larkAppId);
+  if (!existsSync(file)) return state;
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line) continue;
+      try {
+        const record = JSON.parse(line);
+        const at = record?.at;
+        const id = record?.id;
+        if (record?.v !== 1 || typeof id !== 'string' || !Number.isSafeInteger(at) || at < now - CLAIM_EVIDENCE_TTL_MS) continue;
+        if (record.kind === 'claim') applyEvidenceClaim(state, id, at, true);
+        else if (record.kind === 'release') applyEvidenceRelease(state, id, at);
+      } catch { /* 单行损坏不抹掉其它仍可用的证据。 */ }
+    }
+  } catch (err) {
+    logger.warn(`[seen-message-store] evidence load failed (${file}): ${err}`);
+  }
+  return state;
+}
+
+/** 启动回收后、以及每积累一批追加写后，把 24h 视野内的证据原子压实。 */
+function compactEvidence(larkAppId: string, state: ClaimEvidenceState, now = Date.now()): void {
+  const cutoff = now - CLAIM_EVIDENCE_TTL_MS;
+  for (const [id, at] of state.claims) if (at < cutoff) state.claims.delete(id);
+  for (const [id, at] of state.releases) if (at < cutoff) state.releases.delete(id);
+  const lines: string[] = [];
+  for (const [id, at] of state.claims) lines.push(JSON.stringify({ v: 1, kind: 'claim', id, at }));
+  for (const [id, at] of state.releases) lines.push(JSON.stringify({ v: 1, kind: 'release', id, at }));
+  const file = evidenceFileFor(larkAppId);
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    atomicWriteFileSync(file, lines.length > 0 ? `${lines.join('\n')}\n` : '');
+    state.pendingWrites = 0;
+  } catch (err) {
+    logger.warn(`[seen-message-store] evidence compact failed (${file}): ${err}`);
+  }
+}
+
+function appendEvidence(larkAppId: string, state: ClaimEvidenceState, kind: 'claim' | 'release', messageId: string, at: number): void {
+  const file = evidenceFileFor(larkAppId);
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify({ v: 1, kind, id: messageId, at })}\n`);
+  } catch (err) {
+    logger.warn(`[seen-message-store] evidence append failed (${file}): ${err}`);
+  }
+  state.pendingWrites += 1;
+  if (state.pendingWrites >= EVIDENCE_COMPACT_WRITES) compactEvidence(larkAppId, state);
+}
+
+function recordEvidenceClaim(larkAppId: string, state: ClaimEvidenceState, messageId: string, at: number): void {
+  if (applyEvidenceClaim(state, messageId, at, true)) appendEvidence(larkAppId, state, 'claim', messageId, at);
+}
+
+function recordEvidenceRelease(larkAppId: string, state: ClaimEvidenceState, messageId: string, at: number): void {
+  if (applyEvidenceRelease(state, messageId, at)) appendEvidence(larkAppId, state, 'release', messageId, at);
+}
+
+/** 懒加载：先回收原始平铺 JSON 与 sidecar，再让任何后续裁剪写入发生。 */
 function load(larkAppId: string): AppCache {
   const existing = caches.get(larkAppId);
   if (existing?.loaded) return existing;
 
   const map = new Map<string, number>();
   const file = fileFor(larkAppId);
+  const now = Date.now();
+  const evidence = readEvidence(larkAppId, now);
+  let rawDeliveryCount = 0;
+  let legacyLatestAt: number | undefined;
   try {
     if (existsSync(file)) {
       const parsed = JSON.parse(readFileSync(file, 'utf-8'));
       // 兜底：只接受 `{ key: number }` 形态；数组/损坏内容当空表，绝不抛。
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const now = Date.now();
         for (const [k, exp] of Object.entries(parsed)) {
-          if (typeof exp === 'number' && exp > now) map.set(k, exp);
+          if (typeof exp !== 'number') continue;
+          if (exp > now) map.set(k, exp);
+          const claimedAt = exp - TTL_MS;
+          if (k.startsWith(LISTENER_PREFLIGHT_PREFIX) || claimedAt < now - CLAIM_EVIDENCE_TTL_MS) continue;
+          rawDeliveryCount += 1;
+          const releasedAt = evidence.releases.get(k);
+          const covered = (releasedAt !== undefined && releasedAt >= claimedAt)
+            || (evidence.claims.get(k) ?? -Infinity) >= claimedAt;
+          if (!covered) {
+            legacyLatestAt = Math.max(legacyLatestAt ?? -Infinity, claimedAt);
+            applyEvidenceClaim(evidence, k, claimedAt, false);
+          }
         }
       }
     }
@@ -68,8 +186,11 @@ function load(larkAppId: string): AppCache {
     logger.warn(`[seen-message-store] load failed (${file}): ${err}`);
   }
 
-  const cache: AppCache = { map, loaded: true };
+  if (legacyLatestAt !== undefined) evidence.legacy = { rawCount: rawDeliveryCount, latestAt: legacyLatestAt };
+  const cache: AppCache = { map, evidence, loaded: true };
   caches.set(larkAppId, cache);
+  // 必须在第一次 claimMessageOnce 触发平铺 prune + rewrite 之前，把回收结果独立落盘。
+  if (legacyLatestAt !== undefined || existsSync(evidenceFileFor(larkAppId))) compactEvidence(larkAppId, evidence, now);
   return cache;
 }
 
@@ -105,30 +226,69 @@ function pruneAndCap(map: Map<string, number>, now: number, screening: boolean):
 }
 
 /** 只读检查是否已经结算，供需要「先查准入、再决定是否终态丢弃」的入口避免重复外部查询。 */
-export function hasClaimedMessage(larkAppId: string, messageId: string, now = Date.now()): boolean {
+export function hasClaimedMessage(
+  larkAppId: string,
+  messageId: string,
+  now = Date.now(),
+  options: { recoveryWindow24h?: boolean } = {},
+): boolean {
   if (!messageId) return false;
-  const exp = load(larkAppId).map.get(messageId);
+  const cache = load(larkAppId);
+  if (options.recoveryWindow24h) {
+    const claimedAt = cache.evidence.claims.get(messageId);
+    return claimedAt !== undefined && claimedAt >= now - CLAIM_EVIDENCE_TTL_MS;
+  }
+  const exp = cache.map.get(messageId);
   return !!exp && exp > now;
 }
 
 /**
- * 投递认领记录覆盖的时间：`retainedSince` 起收到的消息一定还有记录（没过 TTL，也没被
- * 条数上限挤掉），更早收到的查不到也不能断定没处理过；`latestAt` 是最近一次新认领的时间。
+ * `retainedSince` 仍描述 8h 实时去重表；`latestAt` 来自独立的 24h 补收证据，过期或
+ * 5000 条实时表淘汰都不会抹掉。
  */
 export function claimTimes(larkAppId: string, now = Date.now()): { retainedSince: number; latestAt?: number } {
+  const cache = load(larkAppId);
   let retained = 0;
   let oldestExpiry = Infinity;
-  let newestExpiry = -Infinity;
-  for (const [key, expiry] of load(larkAppId).map) {
+  for (const [key, expiry] of cache.map) {
     if (expiry <= now || key.startsWith(LISTENER_PREFLIGHT_PREFIX)) continue;
     retained += 1;
     oldestExpiry = Math.min(oldestExpiry, expiry);
-    newestExpiry = Math.max(newestExpiry, expiry);
+  }
+  let latestAt: number | undefined;
+  for (const claimedAt of cache.evidence.claims.values()) {
+    if (claimedAt < now - CLAIM_EVIDENCE_TTL_MS) continue;
+    latestAt = Math.max(latestAt ?? -Infinity, claimedAt);
   }
   return {
     retainedSince: retained >= MAX_ENTRIES ? oldestExpiry - TTL_MS : now - TTL_MS,
-    ...(retained > 0 ? { latestAt: newestExpiry - TTL_MS } : {}),
+    ...(latestAt !== undefined ? { latestAt } : {}),
   };
+}
+
+/**
+ * 外来活动含旧格式证据时，能否已经发生过「旧进程自己裁掉过期/超限认领」。
+ * 距我方最后存活不足一个 TTL 且未碰条数上限时，旧版没有时间/条件提前裁剪，证据完整。
+ */
+export function legacyEvidenceMayBeIncomplete(
+  larkAppId: string,
+  aliveAt: number | undefined,
+  foreignAfter: number,
+): boolean {
+  const legacy = load(larkAppId).evidence.legacy;
+  if (legacy.latestAt === undefined || legacy.latestAt <= foreignAfter) return false;
+  if (legacy.rawCount >= MAX_ENTRIES || aliveAt === undefined) return true;
+  return legacy.latestAt - aliveAt >= TTL_MS;
+}
+
+/** 24h 证据中严格晚于 after 的最早认领；用于寻找真实的外来覆盖起点。 */
+export function firstClaimAtAfter(larkAppId: string, after: number, now = Date.now()): number | undefined {
+  let first: number | undefined;
+  for (const claimedAt of load(larkAppId).evidence.claims.values()) {
+    if (claimedAt <= after || claimedAt < now - CLAIM_EVIDENCE_TTL_MS) continue;
+    first = Math.min(first ?? Infinity, claimedAt);
+  }
+  return first;
 }
 
 /**
@@ -143,6 +303,7 @@ export function claimMessageOnce(larkAppId: string, messageId: string, now = Dat
   if (exp && exp > now) return false; // 命中未过期记录 → 重投
   pruneAndCap(cache.map, now, messageId.startsWith(LISTENER_PREFLIGHT_PREFIX));
   cache.map.set(messageId, now + TTL_MS);
+  recordEvidenceClaim(larkAppId, cache.evidence, messageId, now);
   persist(larkAppId, cache.map);
   return true;
 }
@@ -156,9 +317,12 @@ export function claimMessageOnce(larkAppId: string, messageId: string, now = Dat
 export function releaseMessageClaim(larkAppId: string, messageId: string): void {
   if (!messageId) return;
   const cache = load(larkAppId);
-  if (!cache.map.has(messageId)) return;
+  const hadLiveClaim = cache.map.has(messageId);
+  const hadRecoveryClaim = cache.evidence.claims.has(messageId);
+  if (!hadLiveClaim && !hadRecoveryClaim) return;
   cache.map.delete(messageId);
-  persist(larkAppId, cache.map);
+  recordEvidenceRelease(larkAppId, cache.evidence, messageId, Date.now());
+  if (hadLiveClaim) persist(larkAppId, cache.map);
 }
 
 // Lark message IDs start with om_. Screening keys record its own state
@@ -189,6 +353,7 @@ export function markListenerPreflightRejected(larkAppId: string, messageId: stri
   if ((cache.map.get(messageId) ?? 0) <= now) {
     pruneAndCap(cache.map, now, false);
     cache.map.set(messageId, now + TTL_MS);
+    recordEvidenceClaim(larkAppId, cache.evidence, messageId, now);
   }
   persist(larkAppId, cache.map);
 }

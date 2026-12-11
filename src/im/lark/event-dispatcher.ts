@@ -124,7 +124,8 @@ import { claimTopicLeaseMessage, isTopicLeaseActive, readTopicLeaseMessageClaim,
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import {
-  claimMessageOnce, claimTimes, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
+  claimMessageOnce, claimTimes, firstClaimAtAfter, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
+  legacyEvidenceMayBeIncomplete,
   markListenerPreflightPending, markListenerPreflightRejected, releaseMessageClaim, _resetCacheForTest as _resetSeenMessagesForTest,
 } from '../../services/seen-message-store.js';
 import {
@@ -4981,7 +4982,7 @@ export async function recoverIngressGapOnce(input: {
     p2pCoverage = 'unavailable';
     logger.warn(`[ingress-gap:${larkAppId}] known p2p chats unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const isDeduped = (messageId: string) => hasClaimedMessage(larkAppId, messageId)
+  const isDeduped = (messageId: string) => hasClaimedMessage(larkAppId, messageId, Date.now(), { recoveryWindow24h: true })
     || isMessageTriggerClaimed(larkAppId, messageId);
   const buffers = new Map<string, any[]>();
   const truncatedChats: string[] = [];
@@ -5121,8 +5122,17 @@ function startIngressGapTracker(input: {
     logger.warn(`[ingress-gap:${larkAppId}] checkpoint unreadable; this start does not backfill;${kept}`);
   }
   let checkpoint: IngressGapCheckpoint = read.kind === 'ok' ? read.checkpoint : {};
-  let { outageFrom, liveSince } = read.kind === 'ok'
-    ? restartOutageFrom(checkpoint, claimTimes(larkAppId).latestAt)
+  let { outageFrom, liveSince, legacyEvidenceIncomplete } = read.kind === 'ok'
+    ? (() => {
+      const foreignAfter = checkpoint.aliveAt === undefined
+        ? Number.NEGATIVE_INFINITY
+        : checkpoint.aliveAt + 2 * INGRESS_GAP_FLUSH_MS;
+      return restartOutageFrom(checkpoint, {
+        ...claimTimes(larkAppId),
+        firstForeignAt: firstClaimAtAfter(larkAppId, foreignAfter),
+        legacyEvidenceIncomplete: legacyEvidenceMayBeIncomplete(larkAppId, checkpoint.aliveAt, foreignAfter),
+      });
+    })()
     : {};
   let pendingWindow: IngressGapWindow | undefined;
   let run: AbortController | undefined;
@@ -5138,6 +5148,7 @@ function startIngressGapTracker(input: {
       aliveAt: Date.now(),
       outageFrom,
       liveSince,
+      legacyEvidenceIncomplete,
     };
     try {
       writeIngressGapCheckpoint(larkAppId, checkpoint);
@@ -5173,6 +5184,7 @@ function startIngressGapTracker(input: {
       if (outageFrom !== undefined) {
         outageFrom = undefined;
         liveSince = undefined;
+        legacyEvidenceIncomplete = undefined;
         save();
       }
       return;
@@ -5209,10 +5221,16 @@ function startIngressGapTracker(input: {
             + `${audit.truncatedChats.join(', ')}; oldest messages remain unscanned`,
           );
         }
+        // 旧版可能已经提前裁掉认领，未知消息既不能重放，也不能按成功清除；模糊标记已随
+        // 断点落盘，后续启动不会被新 sidecar 的“证据变全”假象洗掉。
+        if (legacyEvidenceIncomplete) {
+          throw new Error('legacy claim evidence may be incomplete; uncertain messages withheld and outage kept');
+        }
         // 私聊清单读不到时这一遍不算补齐：保留断点重试，已补完的群不重扫。
         if (audit.p2pCoverage === 'unavailable') throw new Error('known p2p chats unavailable');
         outageFrom = undefined;
         liveSince = undefined;
+        legacyEvidenceIncomplete = undefined;
         pendingWindow = undefined;
         doneChats.clear();
         checkpoint = { ...checkpoint, lastScan: audit };

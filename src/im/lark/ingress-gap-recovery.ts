@@ -31,6 +31,8 @@ export interface IngressGapCheckpoint {
   outageFrom?: number;
   /** 这次断线还没补齐期间第一次连上（或别的版本开始收）的时刻，此后的消息可能已经实时送达。 */
   liveSince?: number;
+  /** 旧版证据可能已提前裁剪：只能保守跳过未知消息，绝不能把这一遍记成补齐。 */
+  legacyEvidenceIncomplete?: boolean;
   lastScan?: IngressGapScanAudit;
 }
 
@@ -106,6 +108,9 @@ export function readIngressGapCheckpoint(larkAppId: string, now = Date.now()): I
     if (!times.every(optionalTime) || times.some(value => value !== undefined && value > now + INGRESS_GAP_FLUSH_MS)) {
       return { kind: 'corrupt' };
     }
+    if (parsed.legacyEvidenceIncomplete !== undefined && typeof parsed.legacyEvidenceIncomplete !== 'boolean') {
+      return { kind: 'corrupt' };
+    }
     return { kind: 'ok', checkpoint: parsed as IngressGapCheckpoint };
   } catch {
     return { kind: 'corrupt' };
@@ -127,25 +132,39 @@ export function writeIngressGapCheckpoint(larkAppId: string, checkpoint: Ingress
 }
 
 /**
- * 重启时还没补齐的起点。去重库在上个进程存活之后还有新认领，说明期间有别的版本在收这个
- * bot（例如回退后再切回）。别的版本只收实时消息、不补收：上个进程留下了没补齐的断线时，
- * 起点不动，别的版本开始收之后的消息记为可能已送达；没有断线时从它最后收到帧算起，
- * 别的版本收过的时段已经处理，只从它最后一次认领算起。
+ * 重启时还没补齐的起点。真实晚于我方存活边界的第一个认领才是外来覆盖起点；我方 aliveAt
+ * 本身不能证明外部版本在收。旧版可能已提前裁剪认领时，只能沿用保守覆盖边界防止重复，
+ * 并返回持久化的不完整标记：这一遍可以补明确安全的前段，但永远不能据此清掉断点。
  */
 export function restartOutageFrom(
   checkpoint: IngressGapCheckpoint,
-  latestClaimAt: number | undefined,
-): { outageFrom?: number; liveSince?: number } {
-  const foreign = latestClaimAt !== undefined
-    && (checkpoint.aliveAt === undefined || latestClaimAt > checkpoint.aliveAt + 2 * INGRESS_GAP_FLUSH_MS);
+  evidence: {
+    latestAt?: number;
+    firstForeignAt?: number;
+    legacyEvidenceIncomplete?: boolean;
+  },
+): { outageFrom?: number; liveSince?: number; legacyEvidenceIncomplete?: boolean } {
+  const foreign = evidence.firstForeignAt !== undefined;
   if (checkpoint.outageFrom !== undefined) {
-    const foreignFrom = foreign ? checkpoint.aliveAt ?? checkpoint.outageFrom : undefined;
-    const liveSince = Math.min(checkpoint.liveSince ?? Infinity, foreignFrom ?? Infinity);
-    return { outageFrom: checkpoint.outageFrom, ...(Number.isFinite(liveSince) ? { liveSince } : {}) };
+    const legacyEvidenceIncomplete = checkpoint.legacyEvidenceIncomplete === true
+      || (foreign && evidence.legacyEvidenceIncomplete === true);
+    if (legacyEvidenceIncomplete) {
+      const uncertainFrom = Math.min(
+        checkpoint.liveSince ?? Infinity,
+        checkpoint.aliveAt ?? evidence.firstForeignAt ?? Infinity,
+      );
+      return {
+        outageFrom: checkpoint.outageFrom,
+        ...(Number.isFinite(uncertainFrom) ? { liveSince: uncertainFrom } : {}),
+        legacyEvidenceIncomplete: true,
+      };
+    }
+    const liveSince = foreign ? evidence.firstForeignAt : checkpoint.liveSince;
+    return { outageFrom: checkpoint.outageFrom, ...(liveSince !== undefined ? { liveSince } : {}) };
   }
   const recorded = checkpoint.healthyAt;
   if (recorded === undefined) return {};
-  return { outageFrom: foreign ? Math.max(recorded, latestClaimAt!) : recorded };
+  return { outageFrom: foreign ? Math.max(recorded, evidence.latestAt!) : recorded };
 }
 
 export function planIngressGapWindow(

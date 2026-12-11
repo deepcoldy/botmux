@@ -479,7 +479,7 @@ describe('单机长断线补收', () => {
     await reconnect(bot, T0 + 9 * HOUR);
 
     expect(turnIds(bot)).toEqual(['om_gap_edge', 'om_gap_after']);
-    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { 'dedup-expired': 1 } });
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { deduped: 1 } });
   });
 
   it('回退到旧版本运行一段后再切回：从旧版本最后一次认领算起，不重扫它已收过的时段', async () => {
@@ -819,6 +819,10 @@ describe('断线、重试、关闭与在途补收交叠', () => {
       await vi.advanceTimersByTimeAsync(HOUR);
       await drain(10);
     }
+    // 模拟旧版证据在上限淘汰后已无法回收；liveSince 仍须独立挡住未知右边缘。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-messages-${bot.appId}.json`), { force: true });
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
     net.historyFailure.clear();
     await vi.advanceTimersByTimeAsync(61_000);
     await drain();
@@ -904,6 +908,109 @@ describe('断线、重试、关闭与在途补收交叠', () => {
 });
 
 describe('人工干预与断点异常', () => {
+  it('旧版证据完整时，我方关闭到旧版首个认领之间的死区仍可补收', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_foreign_dead_zone';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+    expect(checkpoint(bot)).toMatchObject({ outageFrom: T0, aliveAt: T0 + HOUR });
+
+    // 01:00 关闭后直到 07:00 都没有版本运行；02:00 的消息不可能被实时认领。
+    // 首个旧版认领距我方 aliveAt 不到 8h，旧版运行期间还没来得及裁掉任何认领。
+    restartProcess();
+    vi.setSystemTime(T0 + 7 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_foreign_late');
+    // 模拟尚未写新 sidecar 的旧版本：只留下原始平铺认领文件。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_unclaimed_dark', chatId, at: T0 + 2 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_foreign_late', chatId, at: T0 + 7 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 11 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_unclaimed_dark']);
+  });
+
+  it('旧版证据可能已提前裁剪时不派发未知消息，保留断点而不是静默清除', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_foreign_unknown';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    // 距 aliveAt 已超过 8h：旧版可能在 10:00 前裁掉过其它认领，原始 JSON 不能证明完整覆盖。
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_foreign_late_only');
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_unknown_before_foreign', chatId, at: T0 + 2 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_foreign_late_only', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 11 * HOUR);
+    const ambiguous = start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+
+    // sidecar 已回收 late 后，下一次启动不能忘记原始 legacy 证据曾经不完整。
+    ambiguous.close();
+    restartProcess();
+    vi.setSystemTime(T0 + 12 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('旧版本认领超过 8h 后仍从原始 JSON 回收 24h 证据，合并首条不重复派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_expired_foreign';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 7 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_old_merged_first');
+    claimMessageOnce(bot.appId, 'om_gap_old_merged_second');
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_old_merged_first', chatId, at: T0 + 7 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_old_merged_second', chatId, at: T0 + 7 * HOUR + 1, mentions: [bot.openId] }),
+      row({ id: 'om_gap_old_answer', chatId, at: T0 + 7 * HOUR + 2, bot: bot.appId, parentId: 'om_gap_old_merged_second' }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ deduped: 1, 'already-replied': 1 });
+  });
+
   it('补收没跑完就回退旧版本、旧版本收过消息后再切回：原断线窗口里的 @ 仍补上', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_rollback_mid';
@@ -931,7 +1038,7 @@ describe('人工干预与断点异常', () => {
     expect(turnIds(bot)).toEqual(['om_gap_lost_in_outage']);
   });
 
-  it('停机前断线没补齐、旧版本运行超过 8 小时后切回：旧版本收过且去重已过期的不再派发，断线期间的照常补上', async () => {
+  it('旧版长回滚已裁剪过期认领：不重复派发，模糊断点保持未补齐', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_rollback_long';
     net.chats.set(bot.appId, [{ chatId }]);
@@ -946,6 +1053,8 @@ describe('人工干预与断点异常', () => {
     claimMessageOnce(bot.appId, 'om_gap_old_early');
     vi.setSystemTime(T0 + 19 * HOUR);
     claimMessageOnce(bot.appId, 'om_gap_old_late');
+    // 旧版在 19:00 已把 02:00 的过期认领裁掉；sidecar 不存在时无法还原它。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
 
     restartProcess();
     net.history.set(chatId, [
@@ -959,7 +1068,8 @@ describe('人工干预与断点异常', () => {
     lifecycle(bot).onReady();
     await drain();
     expect(turnIds(bot)).toEqual(['om_gap_lost_before_rollback']);
-    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ 'dedup-expired': 1, deduped: 1 });
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
   });
 
   it('运行中最后收帧时间跳到未来又回落：断点跟着回落，之后停机 7 小时再启动照常补收', async () => {
@@ -1055,7 +1165,7 @@ describe('补收消息的判定口径', () => {
     ]);
     await reconnect(bot, T0 + 10 * HOUR);
     expect(turnIds(bot)).toEqual(['om_gap_live_a', 'om_gap_live_b', 'om_gap_dark']);
-    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ 'dedup-expired': 1, 'already-replied': 1 });
+    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ deduped: 1, 'already-replied': 1 });
   });
 
   it('断线期间新建的输入捕获绑定，不把补收回来的旧消息当成它的回答', async () => {
