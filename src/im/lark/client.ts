@@ -1447,6 +1447,14 @@ const CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE = new RegExp(
   `\\b(?:${[...CHAT_MODE_TRANSPORT_CODES].join('|')}|UND_ERR_[A-Z0-9_]+)\\b`,
   'i',
 );
+const CHAT_MODE_UNDICI_CODE_RE = /^UND_ERR_[A-Z0-9_]+$/;
+
+/** One structured code layer (top-level `.code` or a wrapped `cause.code`). */
+function isTransientTransportCode(code: unknown): code is string {
+  if (typeof code !== 'string') return false;
+  const upper = code.toUpperCase();
+  return CHAT_MODE_TRANSPORT_CODES.has(upper) || CHAT_MODE_UNDICI_CODE_RE.test(upper);
+}
 
 function isTransientChatModeTransportError(error: unknown): boolean {
   const err = error as {
@@ -1456,8 +1464,11 @@ function isTransientChatModeTransportError(error: unknown): boolean {
     cause?: { code?: unknown } | null;
   } | null | undefined;
   if (err?.name === 'LarkCallTimeoutError') return true;
-  const code = [err?.code, err?.cause?.code].find((c): c is string => typeof c === 'string');
-  if (code && CHAT_MODE_TRANSPORT_CODES.has(code.toUpperCase())) return true;
+  // Check EVERY code layer: a non-transport outer code (e.g. axios
+  // ERR_BAD_REQUEST) must not mask a transient inner cause code
+  // (ECONNRESET / UND_ERR_SOCKET). Structured codes and message tokens share
+  // the same transient-code definition.
+  if ([err?.code, err?.cause?.code].some(isTransientTransportCode)) return true;
   const message = String(err?.message ?? '');
   if (CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE.test(message)) return true;
   return /timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|fetch failed/.test(message.toLowerCase());

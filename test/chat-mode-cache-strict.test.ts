@@ -127,6 +127,26 @@ describe('chat mode cache provenance', () => {
     await expect(getChatMode(APP, nameChat)).resolves.toBe('topic');
   });
 
+  it('does not let a non-transport outer code mask a transient cause.code', async () => {
+    const chat = 'oc_mode_cache_outer_masks_cause';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, chat);
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(
+      Object.assign(new Error('wrapped'), { code: 'ERR_BAD_REQUEST', cause: { code: 'ECONNRESET' } }),
+    );
+    await expect(getChatMode(APP, chat)).resolves.toBe('topic');
+  });
+
+  it('recognizes a structured Undici code in cause.code without relying on the message', async () => {
+    const chat = 'oc_mode_cache_undici_structured';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, chat);
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(Object.assign(new Error('wrapped'), { cause: { code: 'UND_ERR_SOCKET' } }));
+    await expect(getChatMode(APP, chat)).resolves.toBe('topic');
+  });
+
   it('coalesces concurrent call sites for one event into a single chat.get, then retries next event', async () => {
     // Review P2: warmer + ordering refresh + routing share one in-flight lookup.
     const chat = 'oc_mode_cache_single_flight';
