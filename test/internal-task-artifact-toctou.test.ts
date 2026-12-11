@@ -3,11 +3,13 @@ import {afterEach,describe,expect,it,vi} from 'vitest';
 import {
  mkdtempSync,rmSync,writeFileSync,mkdirSync,symlinkSync,copyFileSync,realpathSync,
  readFileSync as fsReadFileSync,statSync as fsStatSync,lstatSync,
+ openSync as fsOpenSync,closeSync as fsCloseSync,constants as fsConstants,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {InternalTaskTransport} from '../src/services/internal-task-transport.js';
 import {publishInternalWorkerResultArtifacts} from '../src/services/internal-task-artifact-context.js';
+import {assertOpenedInsideTree} from '../src/core/context-rewind.js';
 
 const dirs:string[]=[];
 afterEach(()=>{dirs.splice(0).forEach(d=>rmSync(d,{recursive:true,force:true}));});
@@ -162,5 +164,95 @@ describe('worker result artifact symlink/TOCTOU containment',()=>{
   race.openArmed=false;
   expect(race.openSwaps).toBe(1);
   expect(secretInside(captured)).toBe(false);
+ });
+
+ it('fails closed when the WORKSPACE ROOT itself is swapped in the open gap',async()=>{
+  const root=dir(),outsideRoot=dir(),worker=join(root,'worker');mkdirSync(worker,{recursive:true});
+  // The swap replaces `worker` with a link to outsideRoot, so the reported
+  // `worker/result.txt` resolves to outsideRoot/result.txt (secret at top level).
+  writeFileSync(join(worker,'result.txt'),'workspace-safe');
+  writeFileSync(join(outsideRoot,'result.txt'),SECRET);
+  const target=join(worker,'result.txt');
+  race.openTarget=realpathSync(target);
+  race.openSwap={kind:'dir',link:realpathSync(worker),target:realpathSync(outsideRoot)};
+  race.openArmed=true;race.openSwaps=0;
+  const captured:Buffer[]=[];const transport=makeTransport(captured);
+  await expect(publishInternalWorkerResultArtifacts(resultReport(target),worker,transport,offer as any)).rejects.toThrow();
+  race.openArmed=false;
+  expect(race.openSwaps).toBe(1);
+  expect(secretInside(captured)).toBe(false);
+ });
+
+ it('fails closed when an ancestor ABOVE the workspace root is swapped in the open gap',async()=>{
+  const base=dir(),outsideRoot=dir();
+  const mid=join(base,'mid'),worker=join(mid,'worker');mkdirSync(worker,{recursive:true});
+  mkdirSync(join(outsideRoot,'worker'),{recursive:true});
+  writeFileSync(join(worker,'result.txt'),'workspace-safe');
+  writeFileSync(join(outsideRoot,'worker','result.txt'),SECRET);
+  const target=join(worker,'result.txt');
+  race.openTarget=realpathSync(target);
+  race.openSwap={kind:'dir',link:realpathSync(mid),target:realpathSync(outsideRoot)};
+  race.openArmed=true;race.openSwaps=0;
+  const captured:Buffer[]=[];const transport=makeTransport(captured);
+  await expect(publishInternalWorkerResultArtifacts(resultReport(target),worker,transport,offer as any)).rejects.toThrow();
+  race.openArmed=false;
+  expect(race.openSwaps).toBe(1);
+  expect(secretInside(captured)).toBe(false);
+ });
+
+ it('rejects a pre-existing symlink at the workspace root (worker self-swap to / style)',async()=>{
+  const root=dir(),secretRoot=dir();
+  writeFileSync(join(secretRoot,'result.txt'),SECRET);
+  const linkWorker=join(root,'worker');symlinkSync(secretRoot,linkWorker,'dir');
+  const reported=join(linkWorker,'result.txt');
+  const captured:Buffer[]=[];const transport=makeTransport(captured);
+  await expect(publishInternalWorkerResultArtifacts(resultReport(reported),linkWorker,transport,offer as any)).rejects.toThrow();
+  expect(secretInside(captured)).toBe(false);
+ });
+
+ it('repeated open-gap final-component swaps never publish the secret',async()=>{
+  const root=dir(),worker=join(root,'worker');mkdirSync(worker,{recursive:true});
+  const secret=join(root,'host-secret.txt');writeFileSync(secret,SECRET);
+  const safe=join(worker,'result.safe');writeFileSync(safe,'workspace-safe');
+  const target=join(worker,'result.txt');writeFileSync(target,'workspace-safe');
+  race.openTarget=realpathSync(target);
+  race.openSwap={kind:'file',secret:realpathSync(secret)};
+  const captured:Buffer[]=[];const transport=makeTransport(captured);
+  for(let i=0;i<5;i++){
+   resetSafeTarget(target,safe);race.openSwaps=0;race.openArmed=true;
+   await expect(publishInternalWorkerResultArtifacts(resultReport(target),worker,transport,offer as any)).rejects.toThrow();
+   race.openArmed=false;
+   expect(race.openSwaps).toBe(1);
+   expect(secretInside(captured)).toBe(false);
+  }
+ });
+
+ it('no-/proc fallback rejects a swapped pinned root and accepts an unchanged one',()=>{
+  const base=dir();
+  const rootRaw=join(base,'root');mkdirSync(rootRaw);
+  const secretRoot=dir();
+  writeFileSync(join(rootRaw,'f.txt'),'safe');
+  writeFileSync(join(secretRoot,'f.txt'),SECRET);
+  const rootReal=realpathSync(rootRaw);
+  const pinned=lstatSync(rootReal);
+
+  // Unchanged root: fallback walk + inode match must pass.
+  const goodFd=fsOpenSync(join(rootReal,'f.txt'),fsConstants.O_RDONLY);
+  try{
+   expect(()=>assertOpenedInsideTree(goodFd,join(rootReal,'f.txt'),rootReal,()=>{throw new Error('no proc');},
+    {rootReal,dev:pinned.dev,ino:pinned.ino})).not.toThrow();
+  }finally{fsCloseSync(goodFd);}
+
+  // Swap the root itself to a symlink to the secret dir, then open through it.
+  rmSync(rootReal,{recursive:true,force:true});
+  symlinkSync(realpathSync(secretRoot),rootReal,'dir');
+  const evilFd=fsOpenSync(join(rootReal,'f.txt'),fsConstants.O_RDONLY);
+  let threw=false;
+  try{
+   assertOpenedInsideTree(evilFd,join(rootReal,'f.txt'),rootReal,()=>{throw new Error('no proc');},
+    {rootReal,dev:pinned.dev,ino:pinned.ino});
+  }catch{threw=true;}
+  finally{fsCloseSync(evilFd);}
+  expect(threw).toBe(true);
  });
 });

@@ -10,26 +10,47 @@ import type {TaskResult} from '../core/internal-task-state.js';
 import type {LarkAttachment} from '../types.js';
 export type InternalVerifiedArtifact=InternalTaskArtifact & {sha256:string;size:number};
 const MAX_WORKSPACE_ARTIFACT_BYTES=50*1024*1024;
+type PinnedWorkspaceRoot={real:string;fd:number;dev:number;ino:number};
+/**
+ * Pin the workspace root identity ONCE before the per-artifact open window.
+ * The raw path is opened with O_NOFOLLOW|O_DIRECTORY before realpath: a
+ * pre-planted symlink at the root's final component (e.g. the worker renames
+ * its cwd and links the path to `/`) fails closed here instead of being
+ * canonicalized into the trusted root. The fd pins the original directory
+ * inode; its dev/ino are handed to assertOpenedInsideTree so the checker never
+ * re-resolves a root that may have been swapped.
+ */
+function pinWorkspaceRoot(workingDir:string):PinnedWorkspaceRoot {
+ const fd=openSync(workingDir,constants.O_RDONLY|constants.O_NOFOLLOW|(constants.O_DIRECTORY??0));
+ try {
+  const st=fstatSync(fd);
+  if(!st.isDirectory())throw new Error('internal_result_artifact_root_not_directory');
+  return {real:realpathSync(workingDir),fd,dev:st.dev,ino:st.ino};
+ } catch(error) { closeSync(fd); throw error; }
+}
+function closePinnedRoot(pin:PinnedWorkspaceRoot|undefined):void { if(pin)try{closeSync(pin.fd);}catch{/* already closed */} }
 /**
  * Read a worker-referenced artifact through a single O_NOFOLLOW descriptor and
  * pin it to the workspace tree. The old realpath/stat then readFileSync(path)
- * sequence reopened the path, so a concurrent swap of the final component or an
- * ancestor directory to a symlink to a host secret could be read between the
- * checks and the read (TOCTOU). Here the open object is identity-checked via
- * /proc/self/fd (or per-component lstat+inode fallback), bounded-read from the
- * same fd, and re-stat'ed before close. External bytes can never reach the
- * transport: any redirect/identity change throws before bytes are returned.
+ * sequence reopened the path, so a concurrent swap of the final component, an
+ * ancestor directory, OR the root itself to a symlink to a host secret could be
+ * read between the checks and the read (TOCTOU). Here the open object is
+ * identity-checked via /proc/self/fd (or per-component lstat+inode fallback,
+ * including the pinned root), bounded-read from the same fd, and re-stat'ed
+ * before close. External bytes can never reach the transport: any redirect or
+ * identity change throws before bytes are returned.
  */
-function readPinnedWorkspaceArtifact(resolvedPath:string,rootReal:string):Buffer {
+function readPinnedWorkspaceArtifact(resolvedPath:string,pin:PinnedWorkspaceRoot):Buffer {
  const fd=openSync(resolvedPath,constants.O_RDONLY|constants.O_NOFOLLOW);
+ const rootPin={rootReal:pin.real,dev:pin.dev,ino:pin.ino};
  let before:ReturnType<typeof fstatSync>|undefined;
  try {
   before=fstatSync(fd);
   if(!before.isFile())throw new Error('internal_result_artifact_not_file');
   if(before.size>MAX_WORKSPACE_ARTIFACT_BYTES)throw new Error('internal_artifact_too_large');
-  // Reject a final-symlink swap and an ancestor-directory swap that redirected
-  // the open to an object outside root, before reading any byte.
-  assertOpenedInsideTree(fd,resolvedPath,rootReal);
+  // Reject a final-symlink swap, an ancestor-directory swap, or a root swap
+  // that redirected the open to an object outside the pinned root, pre-read.
+  assertOpenedInsideTree(fd,resolvedPath,pin.real,undefined,rootPin);
   const buffer=Buffer.alloc(before.size);
   let count=0;
   while(count<buffer.length){
@@ -41,7 +62,7 @@ function readPinnedWorkspaceArtifact(resolvedPath:string,rootReal:string):Buffer
   const after=fstatSync(fd);
   if(after.dev!==before.dev||after.ino!==before.ino||after.size!==before.size)
    throw new Error('internal_artifact_identity_changed');
-  assertOpenedInsideTree(fd,resolvedPath,rootReal);
+  assertOpenedInsideTree(fd,resolvedPath,pin.real,undefined,rootPin);
   return buffer;
  } finally { closeSync(fd); }
 }
@@ -114,7 +135,8 @@ export async function publishInternalTaskAttachments(input:{
   download:async(appId:string,messageId:string,key:string,type:'image'|'file',path:string)=>{const api=await import('../im/lark/client.js');await api.downloadMessageResource(appId,messageId,key,type,path,undefined,{allowUserTokenFallback:false,quiet:true});},
  };
  mkdirSync(input.stagingDir,{recursive:true,mode:0o700});const output:InternalVerifiedArtifact[]=[];
- const stagingRoot=realpathSync(input.stagingDir);
+ const pin=pinWorkspaceRoot(input.stagingDir);
+ try {
  for(const ref of input.references){
   if(!input.isCurrent())throw new Error('internal_offer_cancelled');
   const response=await native.detail(input.appId,ref.messageId);
@@ -124,8 +146,8 @@ export async function publishInternalTaskAttachments(input:{
     ||(input.origin.replyMode==='thread'&&message.message_id!==input.origin.rootId&&message.root_id!==input.origin.rootId))throw new Error('internal_source_artifact_origin_mismatch');
   const key=createHash('sha256').update(JSON.stringify(ref)).digest('hex'),path=join(input.stagingDir,key);
   await native.download(input.appId,ref.messageId,ref.key,ref.type,path);
-  const resolved=realpathSync(path);assertResolvedInsideRoot(resolved,stagingRoot);
-  const bytes=readPinnedWorkspaceArtifact(resolved,stagingRoot);
+  const resolved=realpathSync(path);assertResolvedInsideRoot(resolved,pin.real);
+  const bytes=readPinnedWorkspaceArtifact(resolved,pin);
   const size=bytes.length;if(size>50*1024*1024)throw new Error('internal_artifact_too_large');
   const sha256=createHash('sha256').update(bytes).digest('hex');
   if(ref.sha256!==undefined&&(ref.sha256!==sha256||ref.size!==size))throw new Error('internal_input_digest_mismatch');
@@ -133,6 +155,7 @@ export async function publishInternalTaskAttachments(input:{
   const artifact=await input.transport.publishArtifact(input.rootId,`input_${key}`,{type:ref.type,name:ref.name,bytes},{isCurrent:input.isCurrent});
   output.push({...artifact,size,sha256});
  }
+ } finally { closePinnedRoot(pin); }
  return output;
 }
 
@@ -152,20 +175,23 @@ export async function publishInternalWorkerResultArtifacts(report:Record<string,
  const output=report.output;if(!output||typeof output!=='object'||Array.isArray(output)||!Object.hasOwn(output,'artifacts'))return report;
  const artifacts=(output as Record<string,unknown>).artifacts;
  if(!Array.isArray(artifacts)||artifacts.length>32)throw new Error('invalid_internal_result_artifacts');
- const refs:InternalVerifiedArtifact[]=[];const root=realpathSync(workingDir);
+ const refs:InternalVerifiedArtifact[]=[];
+ const pin=pinWorkspaceRoot(workingDir);
+ try {
  for(const value of artifacts){
   if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid_internal_result_artifact');
   if(!Object.hasOwn(value,'path')){validateInternalArtifact(value);refs.push(value);continue;}
   const item=value as Record<string,unknown>;
   if(Object.keys(item).some(k=>!['path','type','name'].includes(k))||typeof item.path!=='string'||!isAbsolute(item.path)
     ||(item.type!=='image'&&item.type!=='file')||typeof item.name!=='string'||!item.name)throw new Error('invalid_internal_result_artifact');
-  const path=realpathSync(item.path),rel=assertResolvedInsideRoot(path,root);
+  const path=realpathSync(item.path),rel=assertResolvedInsideRoot(path,pin.real);
   // Pin via a single O_NOFOLLOW descriptor and verify the opened object is
-  // still the workspace file; never reopen by path after the checks.
-  const bytes=readPinnedWorkspaceArtifact(path,root),sha256=createHash('sha256').update(bytes).digest('hex');
+  // still the pinned workspace file; never reopen by path after the checks.
+  const bytes=readPinnedWorkspaceArtifact(path,pin),sha256=createHash('sha256').update(bytes).digest('hex');
   const id=createHash('sha256').update(`${offer.eventId}:${rel}`).digest('hex');
   const ref=await transport.publishArtifact(offer.executionRootId,`result_${id}`,{type:item.type,name:item.name,bytes});refs.push({...ref,sha256,size:bytes.length});
  }
+ } finally { closePinnedRoot(pin); }
  return {...report,output:{...(output as Record<string,unknown>),artifacts:refs}};
 }
 
