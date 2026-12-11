@@ -58,7 +58,14 @@ export interface CliLaunchNoticeDeliveryHooks {
   deliver: (report: CliLaunchNoticeReport) => Promise<void>;
   /** Best-effort worker settlement. Failure is retryable on a later report. */
   acknowledge: (key: string) => void;
+  /** Normal trajectory trace (info). */
   log: (line: string) => void;
+  /** Genuine failure (ACK/delivery). Falls back to {@link log} when absent. */
+  warn?: (line: string) => void;
+}
+
+function warnLog(hooks: CliLaunchNoticeDeliveryHooks, line: string): void {
+  (hooks.warn ?? hooks.log)(line);
 }
 
 function safeAcknowledge(key: string, hooks: CliLaunchNoticeDeliveryHooks): void {
@@ -67,7 +74,7 @@ function safeAcknowledge(key: string, hooks: CliLaunchNoticeDeliveryHooks): void
   } catch (error) {
     // Delivery has already settled. Keep the daemon latch: a later report will
     // retry the ACK without posting a second user-visible notice.
-    hooks.log(`CLI launch notice ${key}: ACK failed (${String(error)})`);
+    warnLog(hooks, `CLI launch notice ${key}: ACK failed (${String(error)})`);
   }
 }
 
@@ -206,7 +213,7 @@ async function deliverVisible(
       try {
         await hooks.deliver(delivery);
       } catch (error) {
-        hooks.log(`CLI launch notice ${key}: delivery failed (${String(error)}); pending retained`);
+        warnLog(hooks, `CLI launch notice ${key}: delivery failed (${String(error)}); pending retained`);
         return false;
       }
       // Settle BEFORE resolving the shared attempt. Waiters then either see the
@@ -291,13 +298,20 @@ export function resolveCliLaunchNoticeForSupportedLaunch(input: {
     ...(resolution.workerGeneration !== undefined ? { workerGeneration: resolution.workerGeneration } : {}),
     ...(resolution.launchEpoch !== undefined ? { launchEpoch: resolution.launchEpoch } : {}),
   });
-  hooks.log(`CLI launch option ${group} supported by ${resolution.version}; pending notices settled`);
   const keys = new Set<string>();
   for (const [key, pending] of ds.cliLaunchNoticePending ?? []) {
     if (groupOf(pending) === group) keys.add(key);
   }
   for (const key of resolution.pendingKeys) {
     if (key.startsWith(`${group}\0`)) keys.add(key);
+  }
+  // A supported launch is normal (the common case: the installed CLI is new
+  // enough). Log it at info level; only say "settled" when an actual stale
+  // pending notice was superseded, so the line never reads as a warning/failure.
+  if (keys.size > 0) {
+    hooks.log(`CLI launch option ${group} supported by ${resolution.version}; ${keys.size} pending notice(s) settled`);
+  } else {
+    hooks.log(`CLI launch option ${group} supported by ${resolution.version}; no pending notices`);
   }
   for (const key of keys) supersede(ds, key, hooks, 'a known-supported launch resolved this option');
 }
