@@ -1,4 +1,6 @@
 import { executableDirectoryPath, executableLinks } from '../../utils/executable-links.js';
+import { mountsAtOrUnder } from '../../utils/mounts.js';
+export { mountsAtOrUnder } from '../../utils/mounts.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -1033,34 +1035,6 @@ function isScratchSessionTree(sessionRoot: string): boolean {
 
 function entryExistsNoFollow(path: string): boolean {
   try { lstatSync(path); return true; } catch { return false; }
-}
-
-function decodeMountinfoPath(raw: string): string {
-  return raw.replace(/\\([0-7]{3})/g, (_m, oct: string) => String.fromCharCode(parseInt(oct, 8)));
-}
-
-/** Mount points AT or BELOW `root` in this process's mount namespace (the host
- *  namespace for the daemon and workers — botmux never unshares mounts there),
- *  deepest first. null = cannot tell (Linux without a readable mountinfo):
- *  callers that are about to delete must then treat the tree as mounted. Only
- *  Linux scratch puts host-side mounts into a session tree; elsewhere botmux
- *  creates none, so other platforms answer "none". */
-export function mountsAtOrUnder(rootInput: string): string[] | null {
-  if (process.platform !== 'linux') return [];
-  let raw: string;
-  try { raw = readFileSync('/proc/self/mountinfo', 'utf8'); } catch { return null; }
-  // mountinfo lists canonical paths; a symlinked prefix must not hide a mount.
-  let root = rootInput;
-  try { root = realpathSync(rootInput); } catch { /* absent: lexical */ }
-  const prefix = root.endsWith('/') ? root : `${root}/`;
-  const out: string[] = [];
-  for (const line of raw.split('\n')) {
-    const separator = line.indexOf(' - ');
-    if (separator < 0) continue;
-    const mountPoint = decodeMountinfoPath(line.slice(0, separator).split(' ')[4] ?? '');
-    if (mountPoint === root || mountPoint.startsWith(prefix)) out.push(mountPoint);
-  }
-  return out.sort((a, b) => b.length - a.length);
 }
 
 /** Remove the known-empty mode-000 mask before recursive traversal. rmdir

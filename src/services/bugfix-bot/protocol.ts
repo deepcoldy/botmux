@@ -30,6 +30,29 @@ export type BugfixDisposition = typeof bugfixDispositions[number];
 
 const SAMPLE_MAX = 400;
 
+export const remediationOutcomes = [
+  'needs_human',
+  'resolved',
+  'escalated',
+  'pr_opened',
+  'ready_for_review',
+  'gate_failed',
+  'abstained',
+  'failed',
+] as const;
+export type RemediationOutcome = typeof remediationOutcomes[number];
+
+/** What bugfix-bot did (or why a human is needed). Absent on legacy incidents. */
+export const bugfixRemediation = z.object({
+  action: z.enum(['restart_bot', 'code_fix', 'none', 'human']),
+  outcome: z.enum(remediationOutcomes),
+  detail: z.string().max(1_000),
+  humanStep: z.string().max(300).optional(),
+  url: z.string().regex(/^https:\/\/\S{1,290}$/).optional(),
+  branch: z.string().max(200).optional(),
+}).strict();
+export type BugfixRemediation = z.infer<typeof bugfixRemediation>;
+
 export const bugfixIncident = z.object({
   /** Stable id: hash of (signature, first-seen window). Doubles as the
    *  invocation requestId and the Lark message uuid, so a retried dispatch
@@ -48,6 +71,7 @@ export const bugfixIncident = z.object({
   count: z.number().int().min(1),
   /** Redacted, length-bounded evidence lines (never raw transcripts). */
   samples: z.array(z.string().max(SAMPLE_MAX)).min(1).max(5),
+  remediation: bugfixRemediation.optional(),
 }).strict();
 export type BugfixIncident = z.infer<typeof bugfixIncident>;
 

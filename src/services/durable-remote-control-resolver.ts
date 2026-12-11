@@ -61,7 +61,7 @@ export interface DurableRemoteControlResolverOptions {
   awaitRedeliveredFinalPersistence?(session: DaemonSession): Promise<boolean>;
   isResumeReady(session: DaemonSession): boolean;
   handoffReleasesRecoveryCard?(session: DaemonSession): boolean;
-  buildOrphanedCard?(session: DaemonSession | Session): string;
+  buildOrphanedCard?(session: DaemonSession | Session): string | Promise<string>;
   orphanedNoticeText?(): string;
   resumeReadinessPollMs?: number;
   resumeReadinessStabilityMs?: number;
@@ -243,12 +243,11 @@ export function createDurableRemoteControlResolver(
     } as unknown as DurableJson;
 
     const effectiveCardMessageId = canonicalSession.streamCardId;
-    const orphanCard = control.action === 'terminalize_orphan'
+    const shouldBuildOrphanCard = control.action === 'terminalize_orphan'
       && !options.privateCard
       && typeof effectiveCardMessageId === 'string'
-      && effectiveCardMessageId.startsWith('om_')
-      ? options.buildOrphanedCard?.(session)
-      : undefined;
+      && effectiveCardMessageId.startsWith('om_');
+    let orphanCard: string | undefined;
 
     const result = (
       status: 'closed' | 'active',
@@ -263,6 +262,12 @@ export function createDurableRemoteControlResolver(
       ...(cardJson ? { cardJson } : {}),
       ...extra,
     }) as unknown as DurableJson;
+
+    const ensureOrphanCard = async (): Promise<void> => {
+      if (shouldBuildOrphanCard && orphanCard === undefined) {
+        orphanCard = await options.buildOrphanedCard?.(session);
+      }
+    };
 
     const observed = (): { result: DurableJson; evidence: DurableJson } | undefined => {
       const current = options.getPersistedSession(control.sessionId);
@@ -353,6 +358,10 @@ export function createDurableRemoteControlResolver(
           if (signal.aborted) {
             return { kind: 'not_applied', error: 'control claim aborted before effect' };
           }
+          await ensureOrphanCard();
+          if (signal.aborted) return { kind: 'not_applied', error: 'control claim aborted before effect' };
+          // As in the Lark lifecycle resolver, card construction is deferred
+          // until the Session lease is held, followed by a fresh observation.
           const already = observed();
           if (already) return { kind: 'completed', result: already.result };
           if (control.action === 'handoff') {
@@ -374,6 +383,23 @@ export function createDurableRemoteControlResolver(
               return { kind: 'not_applied', error: 'remote handoff did not materialize locally' };
             }
             return waitForHandoffReadiness(signal);
+          }
+
+          if (control.action === 'terminalize_orphan') {
+            const currentRecord = await options.store.readSession(canonicalKey);
+            if (signal.aborted) return { kind: 'not_applied', error: 'control claim aborted before effect' };
+            const current = canonicalPrimarySession(currentRecord)
+              ?? options.getPersistedSession(control.sessionId);
+            const currentRemote = normalizeRemoteRunnerBackendState(current?.remoteBackendState);
+            const canonicalRemote = normalizeRemoteRunnerBackendState(canonicalSession.remoteBackendState);
+            const revisionChanged = current?.sessionContractRevision !== undefined
+              && canonicalSession.sessionContractRevision !== undefined
+              && current.sessionContractRevision !== canonicalSession.sessionContractRevision;
+            if (current?.status !== 'active' || revisionChanged
+                || currentRemote?.generation !== canonicalRemote?.generation
+                || currentRemote?.provider !== canonicalRemote?.provider) {
+              return { kind: 'not_applied', error: 'orphan target changed before effect' };
+            }
           }
 
           // terminalize_orphan: optionally run read-only precheck first.
@@ -571,7 +597,9 @@ export function createDurableRemoteControlResolver(
             await abandonProofOwner();
           }
         },
-        reconcile: async () => {
+        reconcile: async (signal) => {
+          await ensureOrphanCard();
+          if (signal.aborted) throw signal.reason;
           if (control.action === 'terminalize_orphan') {
             const reconciled = observed();
             return reconciled

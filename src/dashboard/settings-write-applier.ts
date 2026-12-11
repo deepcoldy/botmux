@@ -51,6 +51,7 @@ import { normalizeExecutionConcurrencyConfig, type ExecutionConcurrencyConfig } 
 import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
+import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 
 /**
  * Snapshot returned by `resolveDashboardSettings` — mirrors the existing
@@ -67,6 +68,10 @@ export interface ResolvedDashboardSettingsView {
    *  `botToBotSerialInput` tri-state overrides it. */
   botToBotSerialInput: boolean;
   worktreeRoot: string;
+  /** Backing root for per-session TMPDIR; '' = historical user cache. */
+  sessionTmpRoot: string;
+  /** 0/OFF keeps every active session's scratch; positive = opt-in idle days. */
+  sessionTmpIdleMaxDays: number;
   /** User-owned per-brand OpenAPI origins; empty string means unset. */
   larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
@@ -323,6 +328,8 @@ export type ApplySettingsWriteError =
   | 'invalid_groupOwnerNotice'
   | 'invalid_botToBotSerialInput'
   | 'invalid_worktreeRoot'
+  | 'invalid_sessionTmpRoot'
+  | 'invalid_sessionTmpIdleMaxDays'
   | 'invalid_publicReadOnly'
   | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
@@ -574,6 +581,21 @@ export async function applySettingsWrite(
       }
       worktreeRootPatch = worktreeRoot;
     }
+  }
+
+  let sessionTmpRootPatch: string | null | undefined;
+  if ('sessionTmpRoot' in obj) {
+    const validated = validateSessionTmpRootWrite(obj.sessionTmpRoot);
+    if (!validated.ok) return { ok: false, error: 'invalid_sessionTmpRoot' };
+    sessionTmpRootPatch = validated.value;
+  }
+
+  let sessionTmpIdleMaxDaysPatch: number | null | undefined;
+  if ('sessionTmpIdleMaxDays' in obj) {
+    if (!isValidSessionTmpIdleMaxDays(obj.sessionTmpIdleMaxDays)) {
+      return { ok: false, error: 'invalid_sessionTmpIdleMaxDays' };
+    }
+    sessionTmpIdleMaxDaysPatch = obj.sessionTmpIdleMaxDays === 0 ? null : obj.sessionTmpIdleMaxDays;
   }
 
   const patch: DashboardGlobalConfig = {};
@@ -1229,6 +1251,16 @@ export async function applySettingsWrite(
 
   if (worktreeRootPatch !== undefined) {
     deps.mergeGlobalConfig({ worktreeRoot: worktreeRootPatch });
+    touched = true;
+  }
+
+  if (sessionTmpRootPatch !== undefined) {
+    deps.mergeGlobalConfig({ sessionTmpRoot: sessionTmpRootPatch });
+    touched = true;
+  }
+
+  if (sessionTmpIdleMaxDaysPatch !== undefined) {
+    deps.mergeGlobalConfig({ sessionTmpIdleMaxDays: sessionTmpIdleMaxDaysPatch });
     touched = true;
   }
 
